@@ -657,7 +657,7 @@ fn approval_notice_does_not_clear_another_wait_or_an_incomplete_redraw() {
 }
 
 const UNNAMED: Option<ScreenQuestion> = Some(ScreenQuestion::Permission(
-    std::borrow::Cow::Borrowed("Waiting for your answer"),
+    std::borrow::Cow::Borrowed("Open the session to review the choices."),
 ));
 
 /// A recording of Claude Code 2.1.357. The person opens the pane in two other sizes while
@@ -850,9 +850,9 @@ fn a_menu_that_gets_a_name_stays_one_wait() {
     assert_eq!(
         said,
         [
-            "Waiting for your answer",
+            "Open the session to review the choices.",
             "Trust the folder /tmp/vapor-fixture/project? Files here can run code without asking.",
-            "Waiting for your answer"
+            "Open the session to review the choices."
         ]
     );
 }

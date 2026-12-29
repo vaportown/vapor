@@ -797,6 +797,75 @@ fn prices_are_asked_once_a_day_and_an_answer_that_fails_is_asked_again() {
     assert_eq!(week(&bed).map(|week| week.fuel()), Some(ALL));
 }
 
+// [missions.fuel]
+#[test]
+fn a_transcript_missing_at_first_discovery_is_retried() {
+    let mut bed = Bed::whole();
+    let file = bed.path(&rollout(2));
+    let away = bed.path("away");
+    std::fs::rename(&file, &away).unwrap();
+    assert_eq!(bed.fuel().gap, Some(Gap::Week));
+    assert!(bed.books.shown[&bed.mission.id].week.unwrap().at_least);
+    std::fs::rename(away, file).unwrap();
+    bed.now += SEARCH + 1;
+    assert_eq!(bed.fuel(), exactly(ALL));
+}
+
+// [missions.fuel]
+#[test]
+fn an_unreadable_transcript_keeps_the_count_partial_until_it_returns() {
+    let mut bed = Bed::whole();
+    assert_eq!(bed.fuel(), exactly(ALL));
+    let file = bed.path(&chat("one"));
+    let away = bed.path("away");
+    std::fs::rename(&file, &away).unwrap();
+    // Other files can contribute while this one is missing.
+    bed.write(
+        &steps(),
+        &[antigravity(3, NOON + HOUR, [10_000, 0, 0, 0, 2_000])],
+    );
+    assert_eq!(bed.fuel(), at_least(ALL + 6));
+    assert!(bed.books.shown[&bed.mission.id].week.unwrap().at_least);
+    // Metadata alone cannot prove that a file is readable.
+    std::fs::create_dir(&file).unwrap();
+    assert_eq!(bed.fuel(), at_least(ALL + 6));
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&away, &file).unwrap();
+    bed.write(&chat("one"), &[claude("f", NOON + HOUR, WORK)]);
+    assert_eq!(bed.fuel(), exactly(ALL + 26));
+}
+
+// [missions.fuel]
+#[test]
+fn an_archived_mission_waits_for_its_last_file_and_its_sessions() {
+    let mut bed = Bed::new();
+    bed.session("chat", ProviderKind::Claude, "one", &id(1));
+    let file = bed.path(&chat("one"));
+    bed.write(&chat("one"), &[claude("a", NOON + 60, WORK)]);
+    assert_eq!(bed.fuel(), exactly(20));
+    bed.sql("UPDATE missions SET status='archived', busy=0, check_at=NULL, revision=revision+1");
+    let settled = |bed: &Bed| bed.db().counted_missions(NOON).unwrap().0[0].settled;
+    let away = bed.path("away");
+    std::fs::rename(&file, &away).unwrap();
+    assert_eq!(bed.fuel(), at_least(20));
+    assert!(!settled(&bed));
+    std::fs::rename(&away, &file).unwrap();
+    bed.write(&chat("one"), &[claude("b", NOON + HOUR, WORK)]);
+    let past = SystemTime::now() - Duration::from_secs(120);
+    std::fs::File::options()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    bed.sql("UPDATE core_tasks SET record_json='{}' WHERE id='chat'");
+    assert!(bed.tries().is_err());
+    assert!(!settled(&bed));
+    bed.session("chat", ProviderKind::Claude, "one", &id(1));
+    assert_eq!(bed.fuel(), exactly(40));
+    assert!(settled(&bed));
+}
+
 #[test]
 fn an_archived_mission_rests_once_everything_is_read() {
     let mut bed = Bed::whole();

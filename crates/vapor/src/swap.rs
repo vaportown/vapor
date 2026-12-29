@@ -98,10 +98,10 @@ use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stag
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
     AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
-    CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
-    VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501, offers_paid_usage,
-    read_account_copy_question_lines, read_approval_request_lines, read_folder_question_lines,
-    shows_draft,
+    ClaudePanel, CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification,
+    StatusFrame, VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501,
+    offers_paid_usage, read_account_copy_question_lines, read_approval_request_lines,
+    read_folder_question_lines, shows_draft,
 };
 
 use crate::approvals::{
@@ -113,7 +113,9 @@ use crate::autopilot::{
     INBOX_PERSON_QUIET_MS, Inbox, InboxAction, Observed, Pace, ScreenQuestion, Status,
     StatusTracker, TermModes,
 };
-use crate::followup::{AutoFollowup, FollowupAction, FollowupFrame, TurnRead, TurnSnapshot};
+use crate::followup::{
+    AutoFollowup, FinishCheck, FollowupAction, FollowupFrame, TurnRead, TurnSnapshot,
+};
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::session_approval::{Policy as SessionPolicy, ReviewRoute, SessionApproval};
 use crate::shared::label;
@@ -133,11 +135,16 @@ pub type FollowupJudgeResult = Result<
     String,
 >;
 type FollowupJudgeFn = Arc<dyn Fn(&str) -> FollowupJudgeResult + Send + Sync>;
+type AnswerCallback = Box<dyn Fn(SessionId, vapor_proto::work::Answer) + Send + Sync>;
+type FinishCallback = Box<dyn Fn(SessionId, vapor_proto::work::Completion) + Send + Sync>;
 
 const SCREEN_SCROLLBACK: usize = 256;
 /// Prompt delivery waits, in steps of [`Pace::enter_delay`]: at most this long for typed text
 /// to be drawn.
 const PROMPT_DRAWN_STEPS: u32 = 20;
+/// A resumed Claude Code works for a moment to note what was cut off, and no turn runs. The final
+/// check waits, in steps of [`Pace::enter_delay`], at most this long for it to rest.
+const RESUMED_REST_STEPS: u32 = 20;
 
 /// How a prompt typed into a client fared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1184,7 +1191,7 @@ impl LivePty {
         let reads = Arc::new(AtomicU64::new(0));
         let reader_progress = Arc::clone(&reads);
         #[cfg(all(test, unix))]
-        let gate = tests::READER_GATE.with(|gate| gate.borrow_mut().take());
+        let mut gate = tests::READER_GATE.with(|gate| gate.borrow_mut().take());
         std::thread::spawn(move || {
             struct EofOnDrop(Option<mpsc::Sender<PtyEvent>>);
             impl Drop for EofOnDrop {
@@ -1201,10 +1208,11 @@ impl LivePty {
                 // Count EOF and errors too. The consumer cannot acknowledge either
                 // as a complete screen, even before the EOF event reaches it.
                 reader_progress.fetch_add(1, Ordering::Release);
-                // A test holds what the reader read until the session waits for it.
                 #[cfg(all(test, unix))]
-                if let Some(gate) = &gate {
-                    let _ = gate.recv();
+                if let Some(gate) = &mut gate
+                    && gate.hold(&read, &buf, &tx)
+                {
+                    continue;
                 }
                 match read {
                     Ok(0) => break,
@@ -1887,11 +1895,29 @@ impl LivePty {
         })
     }
 
+    /// What has the keyboard instead of Claude Code's editor. `lines` are the visible rows, and
+    /// `menu` is whether they end in one.
+    fn claude_panel(&self, lines: &[String], menu: bool) -> Option<ClaudePanel> {
+        let cols = self.screen.cols();
+        let panel = vapor_vt::claude_panel(lines, cols);
+        let reported = self.reported.as_ref();
+        let waits = menu || reported.is_some_and(ReportedStatuses::unnamed_dialog);
+        // The alternate screen has no rows above it, and Claude Code fits its panels to it.
+        if !waits || self.screen.alternate() || matches!(panel, Some(ClaudePanel::Opened(_))) {
+            return panel;
+        }
+        let rows = self.screen.tail_text(SCREEN_SCROLLBACK + lines.len());
+        let rows: Vec<_> = rows.lines().map(str::to_owned).collect();
+        // The rows of a draft can still be there, over the dialog that took its place.
+        vapor_vt::claude_reported_panel(&rows, cols).or(panel)
+    }
+
     fn pending_question(&self, view: &ScreenView, answering: bool) -> Option<ScreenQuestion> {
         // A live answer panel takes priority over a delivery warning.
         // Keep the saved handoff available after the question clears.
         if view.person_question() {
-            Some(ScreenQuestion::Answer)
+            let asks = self.reported.as_ref().and_then(ReportedStatuses::question);
+            Some(ScreenQuestion::answer(asks))
         } else if self.blocked_handoff.is_some() || answering {
             None
         } else if view.model_change {
@@ -1904,14 +1930,24 @@ impl LivePty {
             Some(ScreenQuestion::Permission(
                 "Asking whether to copy this conversation from another account".into(),
             ))
-        } else if view.menu
-            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
-            && (self.reported.as_ref())
-                .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
-        {
-            Some(ScreenQuestion::Permission("Waiting for your answer".into()))
         } else {
-            None
+            let reported = self.reported.as_ref();
+            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
+            let unnamed = reported.is_some_and(ReportedStatuses::waits_at_unnamed_dialog);
+            let menu =
+                view.menu && reported.is_none_or(ReportedStatuses::allows_limit_dialog_beside_work);
+            match &view.panel {
+                // The person can leave it open while nothing waits for it.
+                Some(ClaudePanel::Opened(title)) if unnamed => {
+                    Some(ScreenQuestion::behind_panel(title))
+                }
+                Some(ClaudePanel::Opened(title) | ClaudePanel::Titled(title))
+                    if unnamed || menu =>
+                {
+                    Some(ScreenQuestion::titled(title))
+                }
+                _ => menu.then(|| ScreenQuestion::Permission(vapor_proto::CLIENT_CHOICES.into())),
+            }
         }
     }
 
@@ -1925,7 +1961,7 @@ impl LivePty {
     ) -> Result<(), String> {
         let drawn = self.screen.frame_complete() && self.screen.drawn_since_resize();
         if let Some(blocked) = &self.blocked_handoff
-            && question != Some(ScreenQuestion::Answer)
+            && !matches!(question, Some(ScreenQuestion::Answer(_)))
         {
             // A live question temporarily outranks the unsent handoff. A
             // permission menu cannot resolve it, nor can a partial redraw.
@@ -1935,7 +1971,7 @@ impl LivePty {
             }
             return Ok(());
         }
-        let approval = if question == Some(ScreenQuestion::Answer) {
+        let approval = if matches!(question, Some(ScreenQuestion::Answer(_))) {
             None
         } else {
             approval
@@ -2418,6 +2454,14 @@ impl LivePty {
 
     fn screen_erased(&self) -> bool {
         self.screen.grid().iter().rev().flatten().all(|c| *c == ' ')
+    }
+
+    /// Whether a resumed Claude Code runs with nothing but its own work in the way of a prompt.
+    fn only_has_to_rest(&mut self) -> bool {
+        self.resumed.is_some()
+            && matches!(self.child.try_wait(), Ok(None))
+            && self.delivery_refusal(true, true).is_none()
+            && !shows_draft(to_vt_provider(self.provider), &self.screen)
     }
 
     fn editor_current(&self) -> bool {
@@ -3226,6 +3270,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     judge: Option<JudgeFn>,
     /// Decides post-turn follow-ups in place of the configured judges. For tests.
     followup_judge: Option<FollowupJudgeFn>,
+    on_answer: Option<AnswerCallback>,
+    on_finished: Option<FinishCallback>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_claude_signed_out: Option<ClaudeSignedOutCallback>,
     open_in: Option<OpenIn>,
@@ -3325,6 +3371,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             check_network: None,
             judge: None,
             followup_judge: None,
+            on_answer: None,
+            on_finished: None,
             on_claim_reset: None,
             on_claude_signed_out: None,
             open_in: None,
@@ -3459,6 +3507,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&str) -> FollowupJudgeResult + Send + Sync + 'static,
     {
         self.followup_judge = Some(Arc::new(f));
+        self
+    }
+
+    /// Send local Work suggestions from a verified answer to the session's host.
+    #[must_use]
+    pub fn on_followup_answer(
+        mut self,
+        report: impl Fn(SessionId, vapor_proto::work::Answer) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_answer = Some(Box::new(report));
+        self
+    }
+
+    /// [sessions.open] Report a verified final reply to this session's host.
+    #[must_use]
+    pub fn on_finished_answer(
+        mut self,
+        callback: impl Fn(SessionId, vapor_proto::work::Completion) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_finished = Some(Box::new(callback));
         self
     }
 
@@ -4284,6 +4352,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             allow_live_followup,
         );
         let mut followup = AutoFollowup::new(true, turns.followups, history_ms, self.config.pace);
+        followup.capture_answers(self.on_answer.is_some());
+        followup.capture_finished(
+            self.on_finished.is_some() && !adopted && self.opens().is_none() && !self.config.worker,
+        );
         struct CancelOnDrop(Option<Arc<AtomicBool>>);
         impl CancelOnDrop {
             fn cancel(&mut self) {
@@ -4420,6 +4492,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Half a frame doesn't tell whether the question is gone.
             if active.screen.frame_complete() && active.screen.drawn_since_resize() {
                 router.asks.store(view.asks(), Ordering::Relaxed);
+                router.set_side_question(view.side_question);
             }
             let output = pending_output.take().map_or_else(
                 || {
@@ -4934,7 +5007,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None => !warning,
             };
             let can_confirm_log = active.provider == ProviderKind::Codex
-                || (view.at_empty_prompt && failures.child_pid.is_some());
+                || ((view.at_empty_prompt || view.elsewhere) && failures.child_pid.is_some());
             let transcript_failure = if can_confirm_log
                 && untouched
                 && screen_limit.is_none()
@@ -4952,7 +5025,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && view.folder_question.is_none()
                 && view.account_copy.is_none()
                 && view.approval.is_none()
-                && !shows_draft(to_vt_provider(active.provider), &active.screen)
+                && !active.holds_draft(&view)
                 && !router.has_draft()
                 && router
                     .since_last_typed()
@@ -6768,7 +6841,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 &mut tracker,
                 active
                     .pending_question(&view, answering)
-                    .or_else(|| questions.clipped(&active).then_some(ScreenQuestion::Answer)),
+                    .or_else(|| (questions.clipped(&active)).then(|| ScreenQuestion::answer(None))),
                 approver.notice(),
                 &mut host_out,
                 &mut last_osc_status,
@@ -6853,6 +6926,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 link.receive(&mut inbox);
             }
             let was_quiet = continuation.is_quiet();
+            // An inbox message may cancel a probe before this frame is reviewed.
+            let was_checking_route = network.checking_route();
             let network_owner = (active.started, input_at_detection, policy.revision);
             if let Some(check) = self.check_network.as_deref()
                 && (view.network != network::Frame::Other || network.pending())
@@ -6990,6 +7065,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !at_work(view.classification)
                 && !tracker.is_working()
                 && typed_ago.is_none();
+            let allows_review = view.allows_review(was_checking_route || network.checking_route());
             let inbox_no_dialogs_base = !reserved
                 && !verifying_handoff
                 && !router.has_draft()
@@ -7004,6 +7080,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         supports_btw.store(cap, Ordering::Relaxed);
                     }
                 }
+                inbox.suit(active.provider);
                 let no_dialogs_or_block = inbox_no_dialogs_base && !followup.typing();
                 let (mut inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
@@ -7046,26 +7123,61 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
                 };
                 let waiting_for_enter = inbox.needs_enter().is_some();
+                if no_dialogs_or_block
+                    && !inbox.typing()
+                    && let Some(message) = inbox.current_message()
+                {
+                    followup.yield_to_message(message);
+                }
                 if current && inbox_seen.at_empty_prompt {
                     tracker.unverified_draft(false);
                 }
                 match inbox.tick_frame(inbox_seen, &active.modes, current, &mut inbox_draft_shown) {
                     InboxAction::Type(bytes) => {
-                        match active.send_turn_while(&bytes, &router, input_at_detection, || {
-                            inbox.write_current(Instant::now(), unix_ms(SystemTime::now()))
-                        }) {
-                            Ok(true) => {
-                                inbox.written(Instant::now());
-                                if let Some(text) = inbox.needs_enter() {
-                                    followup.watch(text, router.typing().generation);
+                        // The next transcript may already be the reply to this message.
+                        // Inspect the last answer before the first byte goes in.
+                        if inbox.needs_enter().is_some()
+                            && let Some(message) = inbox.current_message()
+                            && followup.before_message(
+                                message,
+                                FollowupFrame {
+                                    seen,
+                                    policy,
+                                    selection_generation: router.typing().generation,
+                                    blocked: !no_dialogs_or_block || !allows_review,
+                                    idle_non_modal: no_dialogs_or_block && allows_review,
+                                    screen_settled: current,
+                                    screen_epoch: active.screen.screen_epoch(),
+                                },
+                                &mut || match failures.read_completed_turn(active.last_change) {
+                                    CompletedTurnRead::Found(turn) => TurnRead::Ready(turn.into()),
+                                    CompletedTurnRead::Pending => TurnRead::Pending,
+                                    _ => TurnRead::None,
+                                },
+                            )
+                        {
+                            inbox.withheld();
+                        } else {
+                            match active.send_turn_while(
+                                &bytes,
+                                &router,
+                                input_at_detection,
+                                || inbox.write_current(Instant::now(), unix_ms(SystemTime::now())),
+                            ) {
+                                Ok(true) => {
+                                    inbox.written(Instant::now());
+                                    if let Some(text) = inbox.needs_enter() {
+                                        followup.watch(text, router.typing().generation);
+                                    }
+                                    self.note_reply(&inbox);
                                 }
-                                self.note_reply(&inbox);
+                                Ok(false) => inbox.withheld(),
+                                Err(_) => inbox.write_failed(),
                             }
-                            Ok(false) => inbox.withheld(),
-                            Err(_) => inbox.write_failed(),
                         }
                     }
                     InboxAction::Settled { id, outcome } => {
+                        followup.message_settled(&id, outcome);
                         // Only the transition out of a live paste can raise this
                         // notice. Replaying its receipt must not put it back.
                         if waiting_for_enter
@@ -7092,11 +7204,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let followup_blocked = verifying_handoff
                     || tracker.hold_kind().is_some()
                     || rotation.phase() != RotationPhase::Running
-                    || view.approval.is_some()
-                    || view.account_copy.is_some()
-                    || view.folder_question.is_some()
-                    || view.model_change
-                    || view.dialog.is_some()
+                    || !allows_review
                     || active.blocked_handoff.is_some()
                     || active.readings.offers_paid_usage(&active.screen)
                     || router.has_draft()
@@ -7106,11 +7214,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || continuation.typing()
                     || inbox.typing()
                     || (!followup.typing() && inbox.holding());
-                let idle_non_modal = view.approval.is_none()
-                    && view.folder_question.is_none()
-                    && view.account_copy.is_none()
-                    && !view.model_change
-                    && view.dialog.is_none()
+                let idle_non_modal = allows_review
                     && is_limit_state(view.classification).is_none()
                     && !active.readings.offers_paid_usage(&active.screen);
                 if let Some(recorder) = &mut recovery {
@@ -7163,17 +7267,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let screen_settled = active.editor_current();
                 let followup_typing = router.typing();
                 let mut read_turn = || match failures.read_completed_turn(active.last_change) {
-                    CompletedTurnRead::Found(turn) => TurnRead::Ready(TurnSnapshot {
-                        id: turn.id,
-                        at_ms: turn.at_ms,
-                        earlier_requests: turn.earlier_requests,
-                        user_prompt: turn.user_prompt,
-                        assistant_response: turn.assistant_response,
-                        recent_turns: turn.recent_turns,
-                        from_screen_tail: false,
-                        has_active_background: turn.has_active_background,
-                        has_pending_question: turn.has_pending_question,
-                    }),
+                    CompletedTurnRead::Found(turn) => TurnRead::Ready(turn.into()),
                     CompletedTurnRead::Pending => TurnRead::Pending,
                     CompletedTurnRead::NotCompleted => TurnRead::None,
                     CompletedTurnRead::NoTranscript => {
@@ -7208,16 +7302,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     vapor_core::followup::followup_floor(prompt, &floor_facts)
                 };
                 let mut followup_draft_shown = |text: &str| draft_shown(text);
+                let frame = FollowupFrame {
+                    seen,
+                    policy,
+                    selection_generation: followup_typing.generation,
+                    blocked: reserved || followup_blocked,
+                    idle_non_modal,
+                    screen_settled,
+                    screen_epoch: active.screen.screen_epoch(),
+                };
                 let action = followup.tick(
-                    FollowupFrame {
-                        seen,
-                        policy,
-                        selection_generation: followup_typing.generation,
-                        blocked: reserved || followup_blocked,
-                        idle_non_modal,
-                        screen_settled,
-                        screen_epoch: active.screen.screen_epoch(),
-                    },
+                    frame,
                     active.provider,
                     &context.facts.cwd,
                     context.followup_goal(),
@@ -7226,6 +7321,85 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut check_floor,
                     &mut followup_draft_shown,
                 );
+                if let (Some(report), Some(answer)) = (&self.on_answer, followup.take_answer()) {
+                    report(self.config.session_id.clone(), answer);
+                }
+                // [sessions.open] The judge says only that this turn is done.
+                // The host checks durable work and ownership separately.
+                if let Some(report) = &self.on_finished
+                    && followup.checking_finish()
+                {
+                    let input = router.arrived();
+                    let recipient = inbox_link.and_then(|link| link.inbox_recipient.as_ref());
+                    let quiet = inbox_no_dialogs_base
+                        && inbox_child != 0
+                        && !awaiting_codex_launch
+                        && active.started == first_start
+                        && active.keeper.is_none()
+                        && active.redraw_restore.is_none()
+                        && active.turn_over()
+                        && active.native_activity() == SessionActivity::Idle
+                        && !at_work(view.classification)
+                        && !view.asks()
+                        && !view.working_question
+                        && !view.recap_card
+                        && !shows_draft(to_vt_provider(active.provider), &active.screen)
+                        && tracker.notice().is_none()
+                        && questions.is_quiet()
+                        && approver.is_quiet()
+                        && continuation.is_quiet()
+                        && inbox.is_quiet()
+                        && recipient.is_some_and(|r| r.quiet_for_finish())
+                        && pending_output.is_none()
+                        && pending_pty.is_none()
+                        && pending_handoff.is_none()
+                        && rotation.queued_prompts().is_empty()
+                        && park.is_none()
+                        && limit == LimitLatch::default()
+                        && limit_input.is_none()
+                        && active.editor_current()
+                        && followup_typing.current()
+                        && input.current();
+                    let activity = quiet.then_some((input.generation, active.absorbed_reads));
+                    let mut checked = frame;
+                    checked.seen.now = Instant::now();
+                    match followup.finish_check(checked, activity) {
+                        Some(FinishCheck::Start) => {
+                            if !idle_transcript.begin_finish(
+                                &mut failures,
+                                active.last_change,
+                                now,
+                                self.config.pace,
+                            ) {
+                                followup.transcript_changed(now);
+                            }
+                        }
+                        Some(FinishCheck::Verify(proof)) => {
+                            if let Some(link) = inbox_link
+                                && let Some(latest) =
+                                    idle_transcript.final_turn(&mut failures, active.last_change)
+                                && let Some(completion) = proof.candidate(&latest)
+                                && active.allows(&mut pending_output, |s| {
+                                    s.followup_turns
+                                        && s.approvals.max_auto_followups == turns.followups
+                                }) == Allowed::Yes
+                            {
+                                link.receive(&mut inbox);
+                                self.approval_control.if_current(policy, || {
+                                    if inbox.is_quiet()
+                                        && recipient.is_some_and(|r| r.quiet_for_finish())
+                                        && !router.has_draft()
+                                        && input.current()
+                                        && active.editor_current()
+                                    {
+                                        report(self.config.session_id.clone(), completion);
+                                    }
+                                });
+                            }
+                        }
+                        None => {}
+                    }
+                }
                 if !followup.judging() {
                     followup_cancel.cancel();
                 }
@@ -7334,7 +7508,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                         if inbox.holding() {
-                            followup.withheld();
+                            followup.inbox_preempted_paste(inbox.current_message());
                         } else {
                             let sent = self.approval_control.if_current(policy, || {
                                 active.send_turn_if(&bytes, || {
@@ -7858,6 +8032,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut outcome = WalkOutcome::Exhausted;
                 let mut retargeted_at = None;
                 let mut looks_again = 0;
+                let mut rest_steps = 0;
                 let mut turn = None;
                 let mut walk_signed_out: HashSet<AccountId> = HashSet::new();
                 // The next login goes on with the conversation that runs now, however the person
@@ -8300,6 +8475,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                         RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
                             looks_again = 0;
+                            rest_steps = 0;
                             admitted_rep_progress = None;
                             rep_compromised = false;
                             let same = running
@@ -8619,6 +8795,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     } else {
                                         std::thread::sleep(delay);
                                     }
+                                    queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                                    continue;
+                                }
+                                Decision::Discard {
+                                    record_miss: true, ..
+                                } if rest_steps < RESUMED_REST_STEPS
+                                    && pending_pty
+                                        .as_mut()
+                                        .is_some_and(LivePty::only_has_to_rest) =>
+                                {
+                                    rest_steps += 1;
+                                    if let Some(rep) = pending_pty.as_mut() {
+                                        let step = self.config.pace.enter_delay;
+                                        rep.pump(&mut io::sink(), true, step, |_| false)?;
+                                        admitted_rep_progress = Some(rep.progress_seq);
+                                    }
+                                    // Both clients get the whole check again.
+                                    rep_compromised = false;
+                                    looks_again = 0;
                                     queue.push_front(RotationEffect::CheckOriginalBeforeStop);
                                     continue;
                                 }
@@ -10409,6 +10604,13 @@ struct ScreenView {
     account_copy: Option<AccountCopyQuestion>,
     /// The client waits at a menu or a form that no reader above can name.
     menu: bool,
+    /// Claude Code shows a panel or a dialog that no reader above can name.
+    panel: Option<ClaudePanel>,
+    /// Claude Code's answer to `/btw` stands in place of its editor until the person closes it.
+    side_question: bool,
+    /// Claude Code's editor is empty and writes to an open agent or to the person's team. What
+    /// Vapor types for the session may not go there.
+    elsewhere: bool,
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
@@ -10431,6 +10633,9 @@ impl Default for ScreenView {
             remembered: false,
             account_copy: None,
             menu: false,
+            panel: None,
+            side_question: false,
+            elsewhere: false,
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
@@ -10451,6 +10656,18 @@ impl ScreenView {
             && self.approval.is_none()
             && osc_status_for_screen(self.classification) != Some(ProgramStatus::Blocked)
             && tracker.hold_kind().is_none()
+    }
+
+    // Codex can show an empty editor before it records the interrupted turn.
+    // Only network recovery can retry it. The last saved reply may be older.
+    fn allows_review(&self, checking_route: bool) -> bool {
+        !checking_route
+            && self.network == network::Frame::Other
+            && self.approval.is_none()
+            && self.folder_question.is_none()
+            && self.account_copy.is_none()
+            && !self.model_change
+            && self.dialog.is_none()
     }
 
     fn person_question(&self) -> bool {
@@ -10523,6 +10740,9 @@ impl ScreenView {
                 remembered: false,
                 account_copy: None,
                 menu: false,
+                panel: None,
+                side_question: false,
+                elsewhere: false,
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
@@ -10585,6 +10805,13 @@ impl ScreenView {
                 .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
                 .flatten(),
             menu: false,
+            panel: None,
+            side_question: pty.provider == ProviderKind::Claude
+                && vapor_vt::claude_side_question_open(&lines),
+            elsewhere: pty.provider == ProviderKind::Claude
+                && dialog.is_none()
+                && !at_work(classification)
+                && pty.screen.claude_writes_elsewhere(),
             at_empty_working_composer: editor.empty_while_working,
             network: network::frame(classification, &lines, cols),
             mode: mode::on_screen(pty.provider, &lines),
@@ -10605,8 +10832,12 @@ impl ScreenView {
             || view.person_question()
             || is_limit_state(classification).is_some()
             || at_work(classification);
+        let menu = !known && vapor_vt::menu_waits(provider, &lines, cols);
         Self {
-            menu: !known && vapor_vt::menu_waits(provider, &lines, cols),
+            menu,
+            panel: (!known && pty.provider == ProviderKind::Claude)
+                .then(|| pty.claude_panel(&lines, menu))
+                .flatten(),
             ..view
         }
     }
@@ -11057,14 +11288,16 @@ impl BeforeSwap {
                     active.native_dialog_progress == self.dialog_progress
                         && active.transcript_limit_frame()
                         && transcript_confirmed
-                        && (active.provider == ProviderKind::Codex || check_view.at_empty_prompt)
+                        && (active.provider == ProviderKind::Codex
+                            || check_view.at_empty_prompt
+                            || check_view.elsewhere)
                         && check_view.dialog.is_none()
                         && active.screen.drawn_since_resize()
                         && !at_work(check_view.classification)
                         && check_view.folder_question.is_none()
                         && check_view.account_copy.is_none()
                         && check_view.approval.is_none()
-                        && !shows_draft(to_vt_provider(active.provider), &active.screen)
+                        && !active.holds_draft(&check_view)
                         && !router.has_draft()
                 }
                 _ => {
@@ -11528,8 +11761,12 @@ impl FailureReader {
     /// complete scan without a writer permits falling back to the named log
     /// or to a screen-only switch.
     fn antigravity_conversation(&self) -> Result<Option<PathBuf>, AntigravityWriterError> {
+        self.antigravity_writer(self.antigravity_files()?)
+    }
+
+    fn antigravity_files(&self) -> Result<Vec<PathBuf>, AntigravityWriterError> {
         let Some(pid) = self.child_pid else {
-            return self.antigravity_writer(Vec::new());
+            return Ok(Vec::new());
         };
         let deadline = Instant::now() + Duration::from_millis(250);
         let folder = self.agy_brain.as_deref().and_then(Path::parent);
@@ -11538,10 +11775,7 @@ impl FailureReader {
             WriterScan::Incomplete => look(),
             scan => scan,
         };
-        self.antigravity_writer(
-            scan.into_files()
-                .ok_or(AntigravityWriterError::Unverified)?,
-        )
+        scan.into_files().ok_or(AntigravityWriterError::Unverified)
     }
 
     fn antigravity_writer(
@@ -13022,13 +13256,44 @@ mod tests {
     mod limit_record;
     mod look;
     mod matrix;
+    mod open_agent;
     mod renderer;
     mod reopen;
     mod replies;
     mod second_look;
     mod second_reading;
+    mod side_question;
     mod wish;
     mod worker;
+
+    // [sessions.open] An old final answer can outlive a stalled Codex turn in the rollout.
+    #[test]
+    fn a_network_interruption_cannot_reuse_the_previous_answer() {
+        let editor = |network| ScreenView {
+            network,
+            at_empty_prompt: true,
+            ..ScreenView::default()
+        };
+        assert!(editor(network::Frame::Other).allows_review(false));
+        assert!(!editor(network::Frame::Interrupted).allows_review(false));
+        assert!(!editor(network::Frame::Waiting).allows_review(false));
+    }
+
+    // [settings.now] A routing failure can leave an empty editor with no
+    // interruption banner while the wrapper checks the service.
+    #[test]
+    fn a_route_check_cannot_reuse_the_previous_answer() {
+        let editor = ScreenView {
+            network: network::Frame::Other,
+            at_empty_prompt: true,
+            ..ScreenView::default()
+        };
+        let now = Instant::now();
+        let mut recovery = network::Recovery::default();
+        assert!(editor.allows_review(recovery.checking_route()));
+        recovery.check_route((now, 1, 1), "first".into(), now, 0);
+        assert!(!editor.allows_review(recovery.checking_route()));
+    }
 
     #[test]
     fn a_session_from_the_app_can_find_its_own_cli() {
@@ -14175,14 +14440,48 @@ mod tests {
         assert!(seen.contains(&ScreenClassification::Codex(CodexState::EmptyInputBox)));
     }
 
+    pub(super) enum ReaderGate {
+        Each(mpsc::Receiver<()>),
+        UntilEof {
+            chunks: Vec<Vec<u8>>,
+            open: mpsc::Receiver<()>,
+        },
+    }
+
+    impl ReaderGate {
+        /// Keep reading until EOF is counted, then publish the pending output
+        /// while the gate holds back the EOF event itself.
+        pub(super) fn hold(
+            &mut self,
+            read: &io::Result<usize>,
+            buf: &[u8],
+            tx: &mpsc::Sender<PtyEvent>,
+        ) -> bool {
+            let gate = match self {
+                Self::Each(open) => open,
+                Self::UntilEof { chunks, open } => {
+                    if let Ok(n @ 1..) = *read {
+                        chunks.push(buf[..n].to_vec());
+                        return true;
+                    }
+                    for chunk in chunks.drain(..) {
+                        let _ = tx.send(PtyEvent::Output(chunk));
+                    }
+                    open
+                }
+            };
+            let _ = gate.recv();
+            false
+        }
+    }
+
     thread_local! {
         /// Runs once when the session loop, having seen the client exit, starts waiting
         /// for the rest of its output.
         pub(super) static WAITING_FOR_REST: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
-        /// Taken by the next client started on this thread: its reader holds each read
-        /// until the gate lets it through.
-        pub(super) static READER_GATE: std::cell::RefCell<Option<mpsc::Receiver<()>>> =
+        /// Taken by the next client started on this thread.
+        pub(super) static READER_GATE: std::cell::RefCell<Option<ReaderGate>> =
             const { std::cell::RefCell::new(None) };
         /// Replaces [`EXIT_OUTPUT_WAIT`] for sessions run on this thread.
         pub(super) static EXIT_WAIT: std::cell::Cell<Option<Duration>> =
@@ -14242,7 +14541,7 @@ mod tests {
         write_script(&script, body);
         let program = script.to_string_lossy().into_owned();
         let (open, gate) = mpsc::channel::<()>();
-        READER_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
+        READER_GATE.with(|slot| *slot.borrow_mut() = Some(ReaderGate::Each(gate)));
         // Dropping the last sender opens the gate for every read after it.
         let mut open = Some(open);
         if release {
@@ -15762,6 +16061,7 @@ mod tests {
         exited: Arc<AtomicBool>,
         pid: Option<u32>,
         on_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+        each_poll: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     impl std::fmt::Debug for FakeChild {
@@ -15786,6 +16086,9 @@ mod tests {
     impl Child for FakeChild {
         fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
             if let Some(poll) = self.on_poll.take() {
+                poll();
+            }
+            if let Some(poll) = &self.each_poll {
                 poll();
             }
             Ok(
@@ -15915,6 +16218,26 @@ mod tests {
         assert!(reader.active_path().is_none());
         reader.set_native_id(Some(current));
         assert_eq!(reader.active_path().as_deref(), Some(path.as_path()));
+
+        // [sessions.open] A named log alone can be a previous conversation.
+        let locks = profile.canonicalize().unwrap().join("presence");
+        let present = locks.join(format!("{current}.lock"));
+        let other = locks.join("11111111-2222-4333-8444-000000000003.lock");
+        assert!(reader.antigravity_finish(Vec::new()).is_none());
+        assert_eq!(
+            reader.antigravity_finish(vec![present.clone()]),
+            Some(path.clone())
+        );
+        assert_eq!(
+            reader.antigravity_finish(vec![path.clone()]),
+            Some(path.clone())
+        );
+        assert!(
+            reader
+                .antigravity_finish(vec![other.clone(), path.clone()])
+                .is_none()
+        );
+        assert!(reader.antigravity_finish(vec![present, other]).is_none());
 
         // The old ID can survive /new and switching sessions. A complete
         // writer scan names the live conversation even while both files exist.
@@ -24357,18 +24680,9 @@ esac
         let mark = stage::capture_watermark(&rollout).unwrap();
 
         let idle_file = frame_file(&dir, "codex_idle", vapor_vt::samples::CODEX_IDLE);
-        let eof_ready = dir.join("attempt1-eof-ready");
-        // Attempt 1 prints CODEX_IDLE (read #1 -> held by READER_GATE until slave FDs close),
-        // closes all PTY FDs, creates `eof_ready`, and exits. Releasing 1 gate token lets
-        // admission read CODEX_IDLE while EOF is held behind the gate, so admission admits and
-        // CheckOriginalBeforeStop deterministically sees replacement_missing (exited + unread EOF).
-        let s1 = format!(
-            "cat '{idle_file}'\n\
-             exec </dev/null >/dev/null 2>&1\n\
-             touch '{}'\n\
-             exit 0",
-            eof_ready.display()
-        );
+        // Admit the first prompt, then observe an exited replacement before
+        // the reader publishes EOF. A marker before exit races the last check.
+        let s1 = format!("exec cat '{idle_file}'");
         let s2 =
             format!("{MOCK_CLIENT_TIMEOUT}\ncat '{idle_file}'\nwhile IFS= read -r _; do :; done");
 
@@ -24390,25 +24704,18 @@ esac
         config.admission_timeout = Duration::from_secs(5);
 
         let (open_gate, gate) = mpsc::channel::<()>();
-        READER_GATE.with(|slot| *slot.borrow_mut() = Some(gate));
-        let release_gate = Arc::new(Mutex::new(Some(open_gate)));
-        let releaser_gate = Arc::clone(&release_gate);
-        let eof_marker = eof_ready.clone();
-        let releaser = std::thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(5);
-            while !eof_marker.exists() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            if let Some(tx) = releaser_gate.lock().unwrap().as_ref() {
-                let _ = tx.send(());
-            }
+        READER_GATE.with(|slot| {
+            *slot.borrow_mut() = Some(ReaderGate::UntilEof {
+                chunks: Vec::new(),
+                open: gate,
+            });
         });
+        let gate_drop = Mutex::new(Some(open_gate));
 
         let seen_argvs: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
         let seen_cb = Arc::clone(&seen_argvs);
         let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let events_cb = Arc::clone(&events);
-        let gate_drop = Arc::clone(&release_gate);
         let runner = PtySessionRunner::new(config, store)
             .with_event_callback(move |ev| {
                 if matches!(
@@ -24514,7 +24821,6 @@ esac
             "expected PreCommit rejection before anew retry: {recorded:?}"
         );
         active.kill_and_reap();
-        let _ = releaser.join();
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -25928,7 +26234,7 @@ exit 1
                 rep.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
             }
             let expected_msg = if native_status {
-                "Waiting for your answer"
+                vapor_proto::CLIENT_DIALOG
             } else {
                 is_limit_state(ScreenView::read(&active).classification).expect("limit reason")
             };

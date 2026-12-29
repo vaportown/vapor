@@ -182,7 +182,7 @@ fn a_session_refused_during_a_claim_goes_on_in_the_new_week() {
     let file = |name: &str| dir.path().join(name);
     let (codex, journal) = (file("codex"), file("codex-resets.json"));
     let end = (now_secs() + 4 * DAY).to_string();
-    vapor_test_support::write_executable(&codex, CODEX.replace("END", &end), 0o755);
+    vapor_test_support::write_ready_script(&codex, &CODEX.replace("END", &end), 0o755);
     let began = now_secs();
     let claim = std::thread::spawn(move || {
         let (bin, within) = (codex.to_str().unwrap(), Duration::from_secs(15));

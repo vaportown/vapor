@@ -77,9 +77,8 @@ That command runs in this terminal. You can add one quoted prompt. The connectio
 
 On the Vapor screen, press Tab and use the arrow keys to choose the connection. Check the folder, model, and payer label.
 
-- Press Tab again to keep that choice without sending.
-- Press Esc in the picker to restore your previous choice. The draft stays in the prompt.
-- With a draft, Enter starts the session on the displayed choice.
+- Press Enter or Tab to keep that choice, or Esc to restore your previous one. The draft stays in the prompt.
+- With the picker closed, press Enter to start the session on the displayed choice.
 
 The Rex pane that starts the client needs access to the variable. A variable set only in another terminal might not reach it.
 
@@ -96,7 +95,9 @@ vapor connections here
 
 Check the model and payer label. In a folder without a rule, `vapor codex` starts on `work`. If you include a prompt and Vapor picks a default, it asks before sending. Other clients and running sessions keep their choices.
 
-On Home, press Tab in a folder without a rule. **Team default** and **Your default** are recommendations. Choose a connection with the arrow keys. Press Ctrl+S to remember it for that client without sending your draft. If an administrator sets the client’s default, you can choose another approved connection for one session.
+On Home, press F4 and open **New sessions**. Choose Codex, then `work`. Check the model and payer label and confirm. You can also press Tab in a folder without a rule, highlight the connection, and press Ctrl+S. Esc cancels the change. Saving never sends your draft.
+
+Before sending a prompt from Home, use Tab to choose the connection or a subscription model. To switch back to a subscription for future starts, [choose its model](settings.md#pick-a-default-model-for-each-client) and confirm. Editing the subscription model in `config.toml` leaves `work` in place. If an administrator sets the client’s default, you can choose another approved connection for one session.
 
 For a personal session, run `vapor codex --subscription` where subscriptions are allowed. To remove your preference across projects, run this instead.
 
@@ -181,7 +182,7 @@ An agent in a subscription session can check the choice offline. Give it this re
 Run vapor connections here --json in the project. Check clients.codex.route and tell me what a new Codex session would use. For a connection, include the model and payer label. If I need to choose, show my options from vapor connections list --json. Leave the start to me. Don’t read credentials or change settings.
 ```
 
-A null top-level `connection` means there’s no folder rule. Check `clients.codex`, `clients.claude`, or `clients.agy` for each client’s decision. These results describe new starts. They can’t tell you who pays for a running session.
+A null top-level `connection` means there’s no folder rule. Check `clients.codex`, `clients.claude`, or `clients.agy` for each client’s decision. For a login, check `subscription.preferred_model`, `subscription.available_model`, and `subscription.reason`. An agent can see a saved preference with `unverified` when it has no access to the person’s list of available models. These results describe new starts. They can’t tell you who pays for a running session.
 
 An agent running inside a connection can read `vapor guide` but has no Vapor session access. Run the inspection commands in your own terminal. Only you can set up a connection, change a preference, or start a connection session.
 

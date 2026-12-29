@@ -1765,6 +1765,14 @@ pub(crate) fn request_text(row: &Value) -> Option<String> {
 }
 
 pub(crate) fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
+    parse_turn(val, str::trim)
+}
+
+pub(crate) fn recent_turn(val: &Value) -> Option<PublicTurn> {
+    parse_turn(val, str::trim_end)
+}
+
+fn parse_turn(val: &Value, assistant: fn(&str) -> &str) -> Option<PublicTurn> {
     let msg = val.get("message").unwrap_or(val);
     // A worker's reply or Claude's own refusal is not the final answer.
     if !main_record(val)
@@ -1795,7 +1803,11 @@ pub(crate) fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
     if role == "user" && has_result(content) {
         return None;
     }
-    let text = extract_text_content(content)?;
+    let text = if role == "assistant" {
+        text_blocks(content, assistant)
+    } else {
+        extract_text_content(content)
+    }?;
     if text.is_empty()
         || (role == "user" && crate::completed_turn::is_claude_synthetic_user_text(&text))
     {
@@ -1809,30 +1821,18 @@ pub(crate) fn parse_claude_turn(val: &Value) -> Option<PublicTurn> {
 }
 
 pub(crate) fn extract_text_content(content: &Value) -> Option<String> {
-    if let Some(s) = content.as_str() {
-        let trimmed = s.trim();
-        return (!trimmed.is_empty()).then(|| trimmed.to_string());
-    }
+    text_blocks(content, str::trim)
+}
 
-    let arr = content.as_array()?;
-    let mut parts = Vec::new();
-    for item in arr {
-        let item_type = item.get("type").and_then(Value::as_str);
-        if matches!(item_type, Some("text" | "input_text" | "output_text"))
-            && let Some(text) = item.get("text").and_then(Value::as_str)
-        {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                parts.push(trimmed);
-            }
-        }
-    }
-
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("\n"))
-    }
+fn text_blocks(content: &Value, trim: fn(&str) -> &str) -> Option<String> {
+    crate::message_text(
+        content,
+        |kind| matches!(kind, "text" | "input_text" | "output_text"),
+        |text| {
+            let text = trim(text);
+            (!text.is_empty()).then_some(text)
+        },
+    )
 }
 
 /// Set the workflow notice for supervised launches while honoring an owner's

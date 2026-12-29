@@ -17,8 +17,8 @@ pub const RESTRICTED: &str = "Vapor blocked a tool outside this model’s permis
 pub struct Automation {
     /// Auto-approve tools permitted by [`Review`] (OpenCode `--auto`).
     pub auto_approve: bool,
-    /// Permit OpenCode continuation across `length` finishes and synchronous
-    /// auto-compaction within the weekly allowance.
+    /// Permit OpenCode to retry interrupted steps, continue at output limits,
+    /// and compact the conversation within the weekly allowance.
     pub continue_turns: bool,
 }
 
@@ -230,6 +230,11 @@ impl Prompt {
             messages,
             tools,
         })
+    }
+
+    /// A retry must match the messages that will reach the model.
+    pub fn messages(&self) -> &Value {
+        &self.messages
     }
 
     pub fn body(self, id: &str, offer: Option<&Offer>) -> Value {

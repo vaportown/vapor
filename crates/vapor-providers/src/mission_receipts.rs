@@ -6,17 +6,21 @@
 //! The daemon asks Rex for a pane, and it may never hear whether that pane opened. The pane
 //! can still appear much later. The wrapper calls [`try_claim`] before it starts the
 //! client, and the daemon calls [`fence`] before it tries again. At most one succeeds.
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use vapor_os::private_file::{self, Create};
-use vapor_proto::SessionId;
+use vapor_proto::dispatch::Started;
+use vapor_proto::home::{Cost, OpenRouterReview};
+use vapor_proto::{SessionId, TaskRecord, TaskState};
 
 /// What the file of a stopped opening holds. A claimed one holds its wrapper's process ID.
 const VOID: &str = "void";
 /// Before the key of the only opening that may still be claimed.
 const NEXT: &str = "next ";
+const OPENROUTER: &str = "openrouter-v1 ";
 
 /// The variable in a pane that holds the key of its opening.
 pub const OPENING: &str = "VAPOR_OPENING";
@@ -57,6 +61,94 @@ pub fn prepare(home: &Path, session: &str) -> io::Result<()> {
     open(home, session).map(drop)
 }
 
+/// The local screen reviewed this opening. Keep the binding in the private
+/// receipt, never in a task facet, an argument, or a restartable draft.
+pub fn prepare_openrouter(
+    home: &Path,
+    task: &TaskRecord,
+    review: &OpenRouterReview,
+) -> io::Result<()> {
+    let mark = review_mark(task, review).ok_or(ErrorKind::InvalidInput)?;
+    let (mut file, prior) = locked(home, &task.id)?.ok_or(ErrorKind::WouldBlock)?;
+    if !prior.is_empty() {
+        return Err(ErrorKind::AlreadyExists.into());
+    }
+    write_mark(&mut file, &mark)?;
+    file.sync_data()?;
+    release(&file)
+}
+
+fn review_mark(task: &TaskRecord, review: &OpenRouterReview) -> Option<String> {
+    let choice = Started::of(task)?;
+    if !task.origin.is_dispatch()
+        || task.state != TaskState::Launching
+        || task.session_id.is_some()
+        || task.account_id.is_some()
+        || task.facets.contains_key(vapor_proto::missions::FACET)
+        || task.facets.contains_key(vapor_proto::RESUME_FACET)
+        || task.facets.contains_key(vapor_proto::NATIVE_SESSION_FACET)
+        || Cost::for_family(choice.family) != Cost::PerRequest
+        || choice.release.as_deref() != Some(review.model.as_str())
+    {
+        return None;
+    }
+    let bytes = serde_json::to_vec(&(
+        &task.id,
+        task.created_at_secs,
+        &task.host_id,
+        &task.cwd,
+        &task.prompt,
+        task.facets.get(vapor_proto::home::PROJECT_IDENTITY),
+        choice,
+        review,
+    ))
+    .ok()?;
+    Some(format!("{OPENROUTER}{:x}", Sha256::digest(bytes)))
+}
+
+/// Keeps the opening locked for the lifetime of the wrapper. The mark on disk
+/// is already the process ID, so an interruption cannot replay the review.
+#[derive(Debug)]
+pub struct OpenCodeClaim {
+    _lock: File,
+    review: Option<String>,
+}
+
+impl OpenCodeClaim {
+    /// End the claim immediately, even if a fork copied the descriptor.
+    /// The receipt keeps its process ID so the review cannot be reused.
+    pub fn release(self) -> io::Result<()> {
+        release(&self._lock)
+    }
+
+    pub fn reviewed(&self) -> bool {
+        self.review.is_some()
+    }
+
+    /// Match the two-minute window in which Rex may open the first pane.
+    pub fn matches(&self, task: &TaskRecord, review: &OpenRouterReview, now: u64) -> bool {
+        now.checked_sub(task.created_at_secs)
+            .is_some_and(|age| age < 120)
+            && self.review.is_some()
+            && self.review == review_mark(task, review)
+    }
+}
+
+pub fn claim_opencode(
+    home: &Path,
+    session: &str,
+    opening: Option<&str>,
+    pid: u32,
+) -> io::Result<Option<OpenCodeClaim>> {
+    take(
+        home,
+        session,
+        opening.unwrap_or(session),
+        pid,
+        opening == Some(session),
+    )
+}
+
 /// Whether this wrapper may start the client of `session`. Call it once, before the
 /// client starts. Report an error to the daemon so it can retry a failed launch.
 ///
@@ -92,7 +184,7 @@ pub fn fence(home: &Path, session: &str) -> bool {
         let Some((mut file, mark)) = locked(home, session)? else {
             return Ok(false);
         };
-        let free = mark.is_empty() || mark.starts_with(NEXT);
+        let free = mark.is_empty() || mark.starts_with(NEXT) || mark.starts_with(OPENROUTER);
         if free {
             write_mark(&mut file, VOID)?;
         }
@@ -245,17 +337,31 @@ fn path(home: &Path, session: &str) -> io::Result<PathBuf> {
 /// Like [`try_claim`], returning the locked file so a wrapper can keep it across
 /// an update. Keep the file open for the whole session.
 pub fn hold(home: &Path, session: &str, opening: &str, pid: u32) -> io::Result<Option<File>> {
+    Ok(take(home, session, opening, pid, false)?.map(|claim| claim._lock))
+}
+
+fn take(
+    home: &Path,
+    session: &str,
+    opening: &str,
+    pid: u32,
+    first_opencode: bool,
+) -> io::Result<Option<OpenCodeClaim>> {
     let Some((mut file, mark)) = locked(home, session)? else {
         return Ok(None);
     };
-    if !mark.is_empty() && mark.strip_prefix(NEXT) != Some(opening) {
+    let reviewed = first_opencode && mark.starts_with(OPENROUTER);
+    if !reviewed && !mark.is_empty() && mark.strip_prefix(NEXT) != Some(opening) {
         release(&file)?;
         return Ok(None);
     }
     write_mark(&mut file, &pid.to_string())?;
     // A buffered write can report a full disk only when the data is flushed.
     file.sync_data()?;
-    Ok(Some(file))
+    Ok(Some(OpenCodeClaim {
+        _lock: file,
+        review: reviewed.then_some(mark),
+    }))
 }
 
 fn open(home: &Path, session: &str) -> io::Result<File> {
@@ -300,6 +406,109 @@ fn write_mark(file: &mut File, mark: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [prompt.start] Losing Rex before it opens the pane must cancel the review.
+    #[test]
+    fn fence_cancels_a_paid_opening_before_the_pane_claims_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let mut file = open(home, "delayed").unwrap();
+        write_mark(&mut file, &format!("openrouter-v1 {}", "a".repeat(64))).unwrap();
+        drop(file);
+        assert!(fence(home, "delayed"));
+        assert!(fenced(home, "delayed"));
+    }
+
+    // [prompt.start] Only the first pane of the exact reviewed request can
+    // skip the question. A task record from another endpoint is insufficient.
+    #[test]
+    fn paid_review_is_private_exact_and_consumed_once() {
+        use vapor_proto::{TaskRecord, home::OpenRouterReview};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let task: TaskRecord = serde_json::from_value(serde_json::json!({
+            "id":"once","prompt":"Check the build","title":"","provider":"claude",
+            "cwd":"/src","project":"src","rex_session":"","state":"launching",
+            "headline":"","created_at_secs":42,"updated_at_secs":42,
+            "facets":{"vapor.choice":{"family":"openrouter","release":"lab/model"}}
+        }))
+        .unwrap();
+        let review = OpenRouterReview {
+            model: "lab/model".to_owned().try_into().unwrap(),
+            terms: [7; 32],
+            permissions: vapor_proto::session_approval::PermissionMode::Review,
+            continue_turns: false,
+        };
+        prepare(home, &task.id).unwrap();
+        prepare_openrouter(home, &task, &review).unwrap();
+        assert!(prepare_openrouter(home, &task, &review).is_err());
+        let mark = read_mark(home, &task.id).unwrap();
+        assert!(!mark.contains("lab/model") && !mark.contains("build"));
+        assert!(hold(home, &task.id, &task.id, 22).unwrap().is_none());
+        assert!(
+            claim_opencode(home, &task.id, Some("other"), 22)
+                .unwrap()
+                .is_none()
+        );
+        assert!(claim_opencode(home, &task.id, None, 22).unwrap().is_none());
+        let start = claim_opencode(home, &task.id, Some(&task.id), 22)
+            .unwrap()
+            .unwrap();
+        assert!(start.reviewed());
+        assert!(start.matches(&task, &review, 43));
+        assert!(!start.matches(&task, &review, 41));
+        assert!(!start.matches(&task, &review, 200));
+        assert!(!start.matches(
+            &task,
+            &OpenRouterReview {
+                terms: [8; 32],
+                ..review.clone()
+            },
+            43
+        ));
+        for (field, value) in [
+            ("prompt", "New request"),
+            ("id", "other"),
+            ("cwd", "/elsewhere"),
+        ] {
+            let mut changed = serde_json::to_value(&task).unwrap();
+            changed[field] = value.into();
+            assert!(!start.matches(&serde_json::from_value(changed).unwrap(), &review, 43));
+        }
+        let mut resumed = task.clone();
+        resumed
+            .facets
+            .insert(vapor_proto::RESUME_FACET.into(), true.into());
+        assert!(!start.matches(&resumed, &review, 43));
+        assert!(!fence(home, &task.id));
+        // A concurrent fork can keep a copy of the descriptor until exec.
+        let inherited = start._lock.try_clone().unwrap();
+        assert!(runs(home, &task.id));
+        start.release().unwrap();
+        assert!(!runs(home, &task.id));
+        drop(inherited);
+        assert!(
+            claim_opencode(home, &task.id, Some(&task.id), 23)
+                .unwrap()
+                .is_none()
+        );
+        allow(home, &task.id, "again").unwrap();
+        let again = claim_opencode(home, &task.id, Some("again"), 23)
+            .unwrap()
+            .unwrap();
+        assert!(!again.reviewed());
+        let fresh = claim_opencode(home, "ordinary", None, 23).unwrap().unwrap();
+        assert!(!fresh.reviewed());
+        let mut cancelled = task;
+        cancelled.id = "cancelled".into();
+        prepare_openrouter(home, &cancelled, &review).unwrap();
+        assert!(fence(home, &cancelled.id));
+        assert!(
+            claim_opencode(home, &cancelled.id, Some(&cancelled.id), 23)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     fn temporary(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vapor-{name}-{:032x}", rand::random::<u128>()))

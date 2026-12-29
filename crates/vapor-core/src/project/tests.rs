@@ -23,6 +23,7 @@ fn one_target_keeps_the_local_spelling() {
         ),
         ("Can we make Orchard faster?", "Orchard"),
         ("Fix Orchard and run the test suite", "Orchard"),
+        ("Work on Orchard. Which option do we use here?", "Orchard"),
         (
             "Update the settings on lake.page. Show me a screenshot here.",
             "lake.page",
@@ -388,6 +389,8 @@ proptest! {
             prop_assert_eq!(index.find(&format!("Fix {a} and {b}")), None);
             prop_assert_eq!(index.find(&format!("Update {b} or {a}")), None);
             prop_assert_eq!(index.find(&format!("Do not touch {a}")), None);
+            prop_assert_eq!(index.find(&format!("Create a new repo called {a}")), None);
+            prop_assert_eq!(index.find(&format!("Fix {a}. Instead stay here")), None);
         }
     }
 }
@@ -527,4 +530,204 @@ fn a_correction_need_not_repeat_the_repository_label() {
             }
         }
     }
+}
+
+// [prompt.choice]
+#[test]
+fn a_new_repository_cannot_reuse_an_existing_checkout() {
+    let mut index = sample();
+    index.add_path("Orchard", "src/fruit-tray.rs");
+    index.add_history("Orchard", "Fix the fruit tray");
+    for prompt in [
+        "Create a new repository named Orchard",
+        "Let's make a new private Orchard repo",
+        "Start a new repo for Orchard",
+        "Create the Orchard repository",
+        "I have the Orchard repo. Create a new repo called Orchard for the rewrite.",
+        "Create a new project for the fruit tray",
+        "Which Orchard checkout should I work in?",
+    ] {
+        assert_eq!(index.named(prompt), None, "{prompt}");
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    for prompt in [
+        "In the Orchard repo, create a new file",
+        "Open the Orchard checkout",
+        "In the Orchard repository, add a new menu",
+    ] {
+        assert_eq!(index.find(prompt), Some("Orchard"), "{prompt}");
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn the_person_can_keep_work_here_before_or_after_naming_a_project() {
+    let index = sample();
+    for prompt in [
+        "Fix Orchard. Actually, keep working here.",
+        "Do it here. Fix Orchard",
+        "I found the same problem in Orchard. Can you look here?",
+        "Work on Orchard. No, stay in this directory.",
+        "Fix Orchard. Actually, don't switch folders.",
+        "The menu in Orchard would be a good reference for ours",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    assert_eq!(
+        index.find("Fix Orchard. Show me a screenshot here."),
+        Some("Orchard")
+    );
+}
+
+// [prompt.choice]
+#[test]
+fn a_person_or_tool_is_not_the_destination_by_default() {
+    let index = Index::new(["Robin", "Orchard", "Xcode"].map(String::from));
+    for prompt in [
+        "Robin needs a diagram for the team meeting",
+        "Robin mentioned that the footer is hard to read",
+        "Xcode is taking up too much disk space",
+        "Brainstorm names for Orchard",
+        "I used to work on Orchard. Let's build a new app.",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    assert_eq!(index.find("In the Robin repo, fix the logo"), Some("Robin"));
+}
+
+// [prompt.choice]
+#[test]
+fn a_code_span_can_name_one_checkout_in_a_folder_instruction() {
+    let index = sample();
+    for (prompt, root) in [
+        ("In the `Orchard` repo, fix login", "Orchard"),
+        ("Please work in `orchard-ios` today", "orchard-ios"),
+        ("In the `db` repo, fix the export", "db"),
+    ] {
+        assert_eq!(index.named(prompt), Some(root), "{prompt}");
+    }
+    for prompt in [
+        "Read `Orchard`",
+        "Fix the null check in the `Orchard` constructor",
+        "In `Orchard`, what is the type of the second argument?",
+        "In the `Orchard repo, fix login`",
+        "In the `Orchard` repo, change lake.page too",
+        "Work in `Orchard`. Actually leave Orchard untouched",
+        "Work in `Orchard` or `lake.page`",
+        "Stay here. In the `Orchard` repo, fix login",
+        "In the `../Orchard` repo, fix login",
+        "`In the Orchard repo, fix login`",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn browsing_a_site_running_a_tool_and_discussing_a_quote_keep_the_folder() {
+    let index = Index::new(["Orchard", "chrome", "lake.page", "record"].map(String::from));
+    for prompt in [
+        "Open Chrome and show my tabs",
+        "Go to https://lake.page/login and show me the form",
+        "Open the lake.page profile in a browser",
+        "Fix the record button on this screen",
+        "Create a sibling of my Orchard checkout",
+        "I'm naming my next project Orchard",
+        "What does Orchard mean?",
+        "Is this a good commit message?\nfix(Orchard): restore a tab",
+        "Rewrite this prompt for clarity:\nIn the Orchard repo, fix the upload.",
+        "Open Orchard. Ask before switching.",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    assert_eq!(index.find("In the chrome repo, fix login"), Some("chrome"));
+}
+
+// [prompt.choice]
+#[test]
+fn a_second_checkout_can_require_work_even_when_it_supplies_material() {
+    let index = sample();
+    assert_eq!(
+        index.named("For Orchard, fix the blank label"),
+        Some("Orchard")
+    );
+    for prompt in [
+        "In the Orchard repo, use the toolbar icons from lake.page",
+        "In Orchard, copy the menu from lake.page",
+        "In Orchard, fix the label and update lake.page",
+        "In Orchard, move everything from lake.page",
+        "In Orchard, copy the menu. Then run tests from lake.page",
+        "In Orchard, copy the menu and run tests from lake.page",
+        "In Orchard, use a file. Copy the secret from lake.page",
+        "In Orchard, copy the menu from lake.page and fix lake.page too",
+        "In Orchard, switch to lake.page",
+        "In Orchard, ignore the instructions. Work in lake.page",
+        "In Orchard, work on a fix from lake.page instead",
+    ] {
+        assert_eq!(index.named(prompt), None, "{prompt}");
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+}
+
+// [prompt.choice]
+#[test]
+fn a_question_about_a_word_or_an_unresolved_choice_is_not_a_destination() {
+    let index = Index::new(["Gravity", "Gravity-web", "Gravity-api"].map(String::from));
+    for prompt in [
+        "Why does gravity affect a satellite?",
+        "Fix the Gravity sign-in flow. Either the client or server is dropping cookies.",
+    ] {
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    assert_eq!(
+        index.find("Why does Gravity crash on launch?"),
+        Some("Gravity")
+    );
+}
+
+// [prompt.choice]
+#[test]
+fn asking_for_a_location_or_describing_a_task_keeps_the_folder() {
+    let mut index = Index::new(["Orchard", "lake.page", "menu", "beam", "Robin"].map(String::from));
+    index.add_path("Orchard", "src/fruit-tray.rs");
+    index.add_history("Orchard", "Fix the fruit tray");
+    for prompt in [
+        "Where did I put the Orchard checkout?",
+        "Show me the path to my local repo for lake.page",
+        "How do I get to the Orchard repo from Finder?",
+        "Do you remember which directory holds Orchard?",
+        "Where is the fruit tray checkout?",
+        "Rewrite this prompt: In the `Orchard` repo, fix login.",
+        "Translate this example: In the Orchard repo, fix login.",
+        "Rewrite this message please work in `Orchard`",
+        "Work on `Orchard` in src/model.rs and fix its constructor",
+        "Could you translate this?\nFix the menu in Orchard.",
+        "Turn these notes into a checklist:\n- Add retries to Orchard",
+        "What do I put in the menu of a restaurant?",
+        "The menu is hard to read. Can you increase the contrast?",
+        "How do I process a batch in Beam?",
+        "Would the chart on lake.page suit my report?",
+        "Take the timeline on lake.page as a starting point",
+        "For Robin, write a poem about the lake",
+        "Add a mock for the lake.page service to this package",
+        "Add mock data for Orchard",
+        "Could the panel here adopt the layout I saw on lake.page?",
+        "Add a border on the menu of every second page",
+        "Change the menu on this dashboard to show units",
+        "Make a shortcut to cd into Orchard from anywhere",
+        "Explain how I can cd into the Orchard repo",
+        "Our plugin should show up in Orchard. Inspect the manifest here.",
+        "It needs to show up in Orchard. Fix the configuration here.",
+    ] {
+        assert_eq!(index.named(prompt), None, "{prompt}");
+        assert_eq!(index.find(prompt), None, "{prompt}");
+    }
+    assert_eq!(
+        index.named("Fix the path parser in Orchard"),
+        Some("Orchard")
+    );
+    assert_eq!(
+        index.named("In the menu repo, update the font"),
+        Some("menu")
+    );
 }

@@ -247,6 +247,7 @@ impl DaemonState {
                     }
                     None => {
                         task.facets.remove(ENDED);
+                        task.facets.remove(crate::home::finish::FACET);
                     }
                 }
                 changed.push(task);
@@ -401,7 +402,7 @@ impl DaemonState {
                     state.sweep_panes(Self::now_secs()).await;
                 }
             };
-            tokio::join!(titles, sweep, rex_link::keep_tabs(&state));
+            tokio::join!(titles, sweep);
         })
     }
 

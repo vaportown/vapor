@@ -5,7 +5,7 @@
 //! path from a launch, timeout, parse failure or charge back to selection.
 use super::*;
 use automatic::opencode;
-use vapor_providers::digest::{self, Usage};
+use vapor_providers::digest::{self, Skip, Usage};
 
 type Seat = (ModelRoute, AccountRecord, Lease, Headroom);
 enum Helper {
@@ -51,6 +51,35 @@ impl Job<'_> {
         input: &'i Input<'i>,
         abbreviated: Option<&'i Input<'i>>,
     ) -> Result<Selection<'i>, &'static str> {
+        let reader = self.state.clone();
+        let (local_summaries_on, preferred_local) = crate::blocking::run(move || {
+            let on =
+                crate::settings::is_on(&reader, vapor_proto::settings::Setting::LocalSummaries);
+            let preferred = crate::settings::local_model(&reader);
+            (on, preferred)
+        })
+        .await
+        .unwrap_or((false, None));
+
+        // When the person enabled local summaries and the source login allows
+        // sharing, try local Ollama before spending subscription usage.
+        let tried_local_first = local_summaries_on
+            && self.fallbacks().contains(&Fallback::Opencode)
+            && self.can_share();
+        if tried_local_first {
+            if !automatic::current(self.state, &self.approval).await {
+                return Err("withdrawn");
+            }
+            if let Some((model, input)) =
+                opencode::probe(preferred_local.as_deref(), input, abbreviated).await
+            {
+                return Ok(Selection {
+                    helper: Helper::Local(model),
+                    input,
+                });
+            }
+        }
+
         let choice = &self.approval.job.policy.choice;
         let own = self.login();
         let first = qualified(
@@ -69,14 +98,6 @@ impl Job<'_> {
                 });
             }
             Err(reason) => reason,
-        };
-        // An absent subscription can be skipped. An enrolled account that is
-        // temporarily busy can still qualify when its capacity returns.
-        let retryable = |reason: &str| {
-            matches!(
-                reason,
-                "capacity" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
-            )
         };
         let mut deferred = Vec::new();
         if blocked == "login" || retryable(blocked) {
@@ -100,8 +121,11 @@ impl Job<'_> {
                     blocked = deferral(blocked, "capacity");
                     continue;
                 }
+                Fallback::Opencode if tried_local_first => continue,
                 Fallback::Opencode => {
-                    if let Some((model, input)) = opencode::probe(input, abbreviated).await {
+                    if let Some((model, input)) =
+                        opencode::probe(preferred_local.as_deref(), input, abbreviated).await
+                    {
                         return Ok(Selection {
                             helper: Helper::Local(model),
                             input,
@@ -229,8 +253,19 @@ impl Job<'_> {
                 // Discovery can outlive the grant. Avoid another model probe
                 // if it changed, without repeating the Trail context read.
                 self.check_local_approval().await?;
+                let reader = self.state.clone();
+                let preferred = crate::blocking::run(move || crate::settings::local_model(&reader))
+                    .await
+                    .ok()
+                    .flatten();
                 let name = format!("ollama:{}", model.id);
-                let prepared = opencode::prepare(&model, self.grant.max_microfuel, input).await?;
+                let prepared = opencode::prepare(
+                    preferred.as_deref(),
+                    &model,
+                    self.grant.max_microfuel,
+                    input,
+                )
+                .await?;
                 // Recheck source and permission after all model discovery.
                 // A refusal here cannot select another helper.
                 verify.await?;
@@ -323,8 +358,18 @@ fn estimated_usage(input: &Input<'_>) -> Option<Usage> {
     })
 }
 
+// An absent subscription can be skipped. An enrolled account that is
+// temporarily busy can still qualify when its capacity returns.
+fn retryable(reason: &str) -> bool {
+    matches!(
+        reason,
+        "capacity" | "credits" | "model" | "meter" | "price" | automatic::QUOTE_UNAVAILABLE
+    )
+}
+
 // Every attempted estimate must be conclusive before publishing a limit
 // notice. A missed quote is still unknown after a different helper quotes.
+// Paid credits take the place of "capacity", which is less exact.
 fn deferral(previous: &'static str, next: &'static str) -> &'static str {
     use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
     match (previous, next) {
@@ -332,8 +377,18 @@ fn deferral(previous: &'static str, next: &'static str) -> &'static str {
         (QUOTE_UNAVAILABLE, _) | (_, QUOTE_UNAVAILABLE) => QUOTE_UNAVAILABLE,
         (QUOTE_EXCEEDED, _) | (_, QUOTE_EXCEEDED) => QUOTE_EXCEEDED,
         ("meter", _) | (_, "meter") => "meter",
+        ("credits", _) | (_, "credits") => "credits",
         (_, "capacity") => "capacity",
         _ => previous,
+    }
+}
+
+// Why no login of one client can write. The order of the skipped logins doesn't matter.
+pub(super) fn why_blocked(blocked: &'static str, skips: &[Skip]) -> &'static str {
+    if skips.contains(&Skip::Credits) {
+        deferral(blocked, "credits")
+    } else {
+        blocked
     }
 }
 
@@ -381,17 +436,21 @@ async fn estimate(path: &Path, reference: &pricing::Reference, input: &Input<'_>
         .filter(|&n| n > 0)
 }
 
-pub(super) async fn preflight(account: &AccountRecord, route: &ModelRoute, max: u64) -> bool {
+pub(super) async fn preflight(
+    account: &AccountRecord,
+    route: &ModelRoute,
+    max: u64,
+) -> Result<(), Skip> {
     // A pre-input handshake may launch a client. Never hold the pool or
     // history locks while probing it and never probe a leased subscription.
     if account.active_sessions != 0 || account.provider != route.provider {
-        return false;
+        return Err(Skip::Other);
     }
     let account = account.clone();
     let route = route.clone();
     crate::blocking::run(move || digest::eligible(&account, &route, max))
         .await
-        .unwrap_or(false)
+        .unwrap_or(Err(Skip::Other))
 }
 
 fn healthy(provider: ProviderKind, usage: &vapor_proto::UsageSnapshot, now: u64) -> bool {
@@ -447,6 +506,7 @@ pub(super) fn can_meter(account: &AccountRecord, meter: &crate::trail::Capacity)
 // For Gemini the host alone knows the unique group that funds this model.
 pub(super) fn matches_report(
     account: &AccountRecord,
+    plan: &str,
     fit: &Value,
     quote: CapacityQuote,
     max: u64,
@@ -455,7 +515,7 @@ pub(super) fn matches_report(
     let Some(usage) = &account.usage else {
         return false;
     };
-    let Some(mut buckets) = current_buckets(fit, quote, now) else {
+    let Some(mut buckets) = current_buckets(fit, plan, quote, now) else {
         return false;
     };
     // AGY reports Gemini and third-party quotas separately. The account's
@@ -820,6 +880,45 @@ mod tests {
     }
 
     #[test]
+    fn paid_credits_replace_only_a_wait_for_capacity() {
+        use automatic::{QUOTE_EXCEEDED, QUOTE_UNAVAILABLE};
+
+        let named = |reason| match reason {
+            "capacity" => "credits",
+            other => other,
+        };
+        for other in [
+            "unqualified",
+            "login",
+            "model",
+            "capacity",
+            "meter",
+            "price",
+            QUOTE_UNAVAILABLE,
+            QUOTE_EXCEEDED,
+        ] {
+            assert_eq!(
+                deferral(other, "credits"),
+                named(deferral(other, "capacity"))
+            );
+            assert_eq!(
+                deferral("credits", other),
+                named(deferral("capacity", other))
+            );
+        }
+        for skips in [[Skip::Credits, Skip::Other], [Skip::Other, Skip::Credits]] {
+            assert_eq!(why_blocked("capacity", &skips), "credits");
+            assert_eq!(why_blocked("meter", &skips), "meter");
+        }
+        assert_eq!(why_blocked("capacity", &[Skip::Other]), "capacity");
+        assert!(retryable("credits"));
+        assert!(matches!(
+            summary_failure("credits"),
+            Some(SummaryResult::Credits)
+        ));
+    }
+
+    #[test]
     fn a_busy_authorized_helper_defers_the_status_while_a_signed_out_profile_does_not() {
         let host = vapor_proto::HostId("local-host".into());
         let waiting = [ProviderKind::Claude];
@@ -1138,6 +1237,7 @@ esac
         let bucket = |name: &str, w: &QuotaWindow| {
             json!({
                 "provider":vapor_providers::trail::provider(provider),
+                "plan":if agy{"Google AI Pro"}else{"pro"},
                 "bucket":if agy{format!("group-gemini-{name}")}else{name.to_owned()},
                 "model_scope":if agy{"unknown"}else{"shared"},
                 "used_percent":20.5,"resets_at":w.resets_at_secs,"historical_plan":false,
@@ -1161,12 +1261,20 @@ esac
     fn only_complete_matching_codex_windows_can_back_a_small_estimate() {
         for primary in [true, false] {
             let (a, report) = fixture(ProviderKind::Codex, primary);
-            let ok = |r: &Value| matches_report(&a, r, QUOTE, 2_000_000, NOW + 1);
+            let ok = |r: &Value| matches_report(&a, "pro", r, QUOTE, 2_000_000, NOW + 1);
             assert!(ok(&report));
-            assert!(!matches_report(&a, &report, QUOTE, 2_000_001, NOW));
-            assert!(!matches_report(&a, &report, QUOTE, 2_000_000, NOW + 301));
+            assert!(!matches_report(&a, "pro", &report, QUOTE, 2_000_001, NOW));
             assert!(!matches_report(
                 &a,
+                "pro",
+                &report,
+                QUOTE,
+                2_000_000,
+                NOW + 301
+            ));
+            assert!(!matches_report(
+                &a,
+                "pro",
                 &report,
                 CapacityQuote {
                     charged_since: 2_000_001,
@@ -1178,6 +1286,8 @@ esac
             for (key, value) in [
                 ("stale", json!(true)),
                 ("provider", json!("google")),
+                ("plan", json!("promax")),
+                ("plan", Value::Null),
                 ("bucket", json!("unknown")),
                 ("conflicting_plan", json!(true)),
                 ("used_percent", json!(20.4)),
@@ -1203,21 +1313,30 @@ esac
                 .as_mut()
                 .unwrap()
                 .used = BasisPoints(9501);
-            assert!(!matches_report(&limited, &report, QUOTE, 2_000_000, NOW));
+            assert!(!matches_report(
+                &limited, "pro", &report, QUOTE, 2_000_000, NOW
+            ));
             let mut clear = report;
             clear["fit"] = json!("yes");
             for b in clear["buckets"].as_array_mut().unwrap() {
                 b["fit"] = json!("yes");
             }
-            assert!(matches_report(&a, &clear, QUOTE, 3_000_000, NOW));
+            assert!(matches_report(&a, "pro", &clear, QUOTE, 3_000_000, NOW));
+            clear["buckets"][0]["plan"] = json!("promax");
+            assert!(!ok(&clear));
         }
     }
 
     #[test]
     fn a_known_disjoint_meter_does_not_hide_gemini_or_authorize_a_mixed_limit() {
         let (mut a, mut report) = fixture(ProviderKind::Antigravity, true);
-        let ok = |a: &AccountRecord, r: &Value| matches_report(a, r, QUOTE, 2_000_000, NOW);
+        let ok = |a: &AccountRecord, r: &Value| {
+            matches_report(a, "Google AI Pro", r, QUOTE, 2_000_000, NOW)
+        };
         assert!(ok(&a, &report));
+        let mut old = report.clone();
+        old["buckets"][0]["plan"] = json!("Google AI Ultra");
+        assert!(!ok(&a, &old));
         let group = QuotaGroup {
             name: "3p".into(),
             models: vec!["claude".into()],

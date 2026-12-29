@@ -126,12 +126,12 @@ fn a_tool_free_terra_turn_checks_the_native_meter_and_dispatches_exactly_once() 
     fs::create_dir_all(profile.join("env")).unwrap();
     let (a, r, payer) = fixture(&profile);
     let calls = profile.join("dispatched");
-    assert!(crate::digest::eligible(&a, &r, 2_000_000));
+    assert_eq!(crate::digest::eligible(&a, &r, 2_000_000), Ok(()));
     fs::write(profile.join("mode"), "empty-balance").unwrap();
-    assert!(crate::digest::eligible(&a, &r, 2_000_000));
+    assert_eq!(crate::digest::eligible(&a, &r, 2_000_000), Ok(()));
     fs::remove_file(profile.join("auth.json")).unwrap();
     fs::write(profile.join("mode"), "keyring").unwrap();
-    assert!(crate::digest::eligible(&a, &r, 2_000_000));
+    assert_eq!(crate::digest::eligible(&a, &r, 2_000_000), Ok(()));
     assert!(!calls.exists());
     let result = crate::digest::run_authorized(&a, &r, 2_000_000, &payer, &INPUT, || true).unwrap();
     assert!(result.digest.is_some());
@@ -166,7 +166,7 @@ fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
     let dir = PrivateTempDir::create().unwrap();
     let (a, mut r, payer) = fixture(dir.path());
     let calls = dir.path().join("dispatched");
-    assert!(!eligible(&a, &r, 0));
+    assert!(eligible(&a, &r, 0).is_err());
     assert!(run(&a, &r, 1, "changed", &INPUT, || true).is_err());
     for mode in [
         "warning",
@@ -185,19 +185,24 @@ fn a_changed_profile_identity_or_missing_protection_never_receives_a_prompt() {
         "swapped",
     ] {
         fs::write(dir.path().join("mode"), mode).unwrap();
-        assert!(!eligible(&a, &r, 1), "{mode}");
+        let why = if mode == "credits" {
+            Skip::Credits
+        } else {
+            Skip::Other
+        };
+        assert_eq!(eligible(&a, &r, 1), Err(why), "{mode}");
         assert!(run(&a, &r, 1, &payer, &INPUT, || true).is_err(), "{mode}");
         assert!(!calls.exists(), "{mode}");
     }
     fs::write(dir.path().join("mode"), "").unwrap();
     r.effort = "medium".into();
-    assert!(!eligible(&a, &r, 1));
+    assert!(eligible(&a, &r, 1).is_err());
     r.effort = "low".into();
     r.model = "gpt-6.1-astra".into();
-    assert!(!eligible(&a, &r, 1));
+    assert!(eligible(&a, &r, 1).is_err());
     r.model = MODEL.into();
     fs::write(&r.program, "#!/bin/sh\nexit 1\n").unwrap();
-    assert!(!eligible(&a, &r, 1));
+    assert!(eligible(&a, &r, 1).is_err());
 }
 
 #[test]

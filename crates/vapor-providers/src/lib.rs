@@ -26,6 +26,7 @@ pub mod completed_turn;
 pub mod connection_launch;
 pub mod connections;
 pub mod conversation;
+pub mod defaults;
 pub mod digest;
 pub mod folder_trust;
 pub mod host_identity;
@@ -61,6 +62,26 @@ pub use import::discover_local_accounts;
 
 use vapor_core::ProviderAdapter;
 use vapor_proto::ProviderKind;
+
+/// A message can be a string or a list of text and tool blocks. Each client
+/// names its public blocks. Preserve indentation in the reader so that a
+/// question inside an example stays part of the example. [queue.unsure]
+fn message_text(
+    content: &serde_json::Value,
+    accepts: impl Fn(&str) -> bool,
+    words: impl Fn(&str) -> Option<&str>,
+) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return words(text).map(str::to_owned);
+    }
+    let parts: Vec<_> = content
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"].as_str().is_some_and(&accepts))
+        .filter_map(|block| words(block["text"].as_str()?))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
 
 /// Construct the default adapter for a given provider kind.
 pub fn adapter_for(kind: ProviderKind) -> Box<dyn ProviderAdapter> {

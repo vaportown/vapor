@@ -114,9 +114,10 @@ public final class VaporPopoverController: NSViewController {
     private var inDesktopWindow = false
     private var currentBadge = BadgeState()
     var wake: WakeState? {
-        didSet { if oldValue != wake { wakeError = nil } }
+        // The feed can show a change after the reply that came with a warning about it.
+        didSet { if oldValue != wake, wake?.mode != wakeError?.unsaved { wakeError = nil } }
     }
-    private var wakeError: String?
+    private var wakeError: (unsaved: WakeMode?, say: String)?
     private var changingWake = false
 
     public init(
@@ -127,6 +128,14 @@ public final class VaporPopoverController: NSViewController {
         self.defaults = defaults
         self.sizePreset = PopoverSizePreset.load(from: defaults)
         super.init(nibName: nil, bundle: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(motionChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil
+        )
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                     NSWindow.didChangeOcclusionStateNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(motionChanged), name: name, object: nil)
+        }
     }
 
     @available(*, unavailable)
@@ -255,6 +264,17 @@ public final class VaporPopoverController: NSViewController {
 
     // MARK: - Screen Lifecycle
 
+    private var reduceMotion: Bool {
+        guard isOpen, let window = view.window, window.isKeyWindow,
+              window.occlusionState.contains(.visible) else { return true }
+        return NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    @objc private func motionChanged(_ notification: Notification) {
+        if let window = notification.object as? NSWindow, window !== terminalView.window { return }
+        pty?.reduceMotion(reduceMotion)
+    }
+
     func screenDidOpen(in desktop: NSWindow?) {
         inDesktopWindow = desktop != nil
         isOpen = true
@@ -265,6 +285,8 @@ public final class VaporPopoverController: NSViewController {
         view.layoutSubtreeIfNeeded()
         if !isTerminalRunning {
             startTerminal()
+        } else {
+            pty?.reduceMotion(reduceMotion)
         }
         view.window?.makeFirstResponder(terminalView)
     }
@@ -273,6 +295,7 @@ public final class VaporPopoverController: NSViewController {
         guard isOpen else { return }
         inDesktopWindow = false
         isOpen = false
+        pty?.reduceMotion(true)
         scheduleIdleTeardown()
     }
 
@@ -401,6 +424,7 @@ public final class VaporPopoverController: NSViewController {
                 widthPx: widthPx,
                 heightPx: heightPx,
                 autoStart: false,
+                reduceMotion: reduceMotion,
                 onOutput: { [weak newEngine] data in
                     guard let newEngine else { return }
                     newEngine.writeVT(data)
@@ -589,14 +613,14 @@ public final class VaporPopoverController: NSViewController {
             }
             let awake = wake.mode != .automatic
             add("Keep awake", on: awake, to: awake ? .automatic : .awake,
-                help: "Keep this Mac awake until you turn this off or the Vapor service restarts.")
+                help: "Keep this Mac awake until you turn this off.")
             if awake && wake.support == "display" {
                 let lit = wake.mode == .unlocked
                 add("Keep unlocked", on: lit, to: lit ? .awake : .unlocked,
                     help: "Keep the display on while idle. Your Mac can lock for other reasons.")
             }
             if let wakeError {
-                menu.addItem(NSMenuItem(title: wakeError, action: nil, keyEquivalent: ""))
+                menu.addItem(NSMenuItem(title: wakeError.say, action: nil, keyEquivalent: ""))
             }
             menu.addItem(.separator())
         }
@@ -642,7 +666,7 @@ public final class VaporPopoverController: NSViewController {
 
     @objc private func changeWake(_ sender: NSMenuItem) {
         guard !changingWake, let request = sender.representedObject as? HomeRequest,
-              case .setWake(let from, _) = request, wake?.mode == from else { return }
+              case .setWake(let from, let to) = request, wake?.mode == from else { return }
         changingWake = true
         DispatchQueue.global(qos: .userInitiated).async { [daemonClient] in
             let result = daemonClient.act(request)
@@ -652,10 +676,10 @@ public final class VaporPopoverController: NSViewController {
                 switch result {
                 case .success(.done):
                     self.wakeError = nil
-                case .success(.refused(_, let say)):
-                    self.wakeError = say
+                case .success(.refused(let why, let say)):
+                    self.wakeError = (unsaved: why == "unsaved" ? to : nil, say: say)
                 default:
-                    self.wakeError = "Check the switches and try again."
+                    self.wakeError = (unsaved: nil, say: "Check the switches and try again.")
                 }
             }
         }

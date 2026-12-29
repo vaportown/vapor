@@ -49,7 +49,11 @@ pub(crate) fn opens(asked: &[Value]) -> Vec<&Value> {
     asked.iter().filter(|ask| ask["run"] == "open").collect()
 }
 
-fn add_connection(home: &Path, id: &str, payer: &str) -> vapor_proto::connection::Selection {
+pub(in crate::home) fn add_connection(
+    home: &Path,
+    id: &str,
+    payer: &str,
+) -> vapor_proto::connection::Selection {
     use vapor_providers::connections::{Edit, edit};
     let c = serde_json::from_value(json!({
         "id": id, "source": "codex-api", "model": "code-eu",
@@ -1023,6 +1027,23 @@ async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folde
             &repo_link.to_string_lossy()
         ));
     }
+}
+
+// [prompt.choice] Old screens can send an ID without opening search.
+#[test]
+fn deepseek_flash_is_refused_before_creating_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let mut new = session("key", "Fix the build");
+    new.family = Family::OpenRouter;
+    new.openrouter_model = Some(
+        "deepseek/deepseek-v4.1-flash-1214"
+            .to_owned()
+            .try_into()
+            .unwrap(),
+    );
+    assert!(record(&state, "one".into(), new).is_err());
 }
 
 #[tokio::test]
@@ -2922,4 +2943,522 @@ trust_level="{level}"
         }
     ));
     assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+}
+
+mod reviewed_openrouter {
+    use super::*;
+    use crate::http::Peer;
+    use axum::body::{Body, to_bytes};
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    use vapor_proto::home::{ACT, HomeRequest, OpenRouterReview};
+
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+    fn screen(state: &DaemonState) -> axum::Router {
+        let profile = state
+            .effective_home_dir()
+            .join(".local/share/vapor-opencode");
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(
+            profile.join("allowance.json"),
+            r#"{"connection":"fixture"}"#,
+        )
+        .unwrap();
+        state.set_local_token("person".into());
+        crate::http::router(state.clone())
+    }
+
+    fn request(family: Family, model: &str, folder: &str) -> Value {
+        let model: OpenRouterModel = model.to_owned().try_into().unwrap();
+        json!(HomeRequest::StartOpenRouter {
+            key: KEY.into(),
+            prompt: "Look around".into(),
+            choice: Choice {
+                target: Target::Model(family),
+                openrouter_model: (family == Family::OpenRouter).then(|| model.clone()),
+                folder: Some(folder.into()),
+                login: None,
+                effort: None,
+                ultra: false,
+            },
+            review: Some(OpenRouterReview {
+                model,
+                terms: [7; 32],
+                permissions: vapor_proto::session_approval::PermissionMode::Review,
+                continue_turns: false,
+            }),
+            project: None,
+        })
+    }
+
+    async fn send(
+        app: &axum::Router,
+        body: &Value,
+        peer: Option<Peer>,
+        token: &str,
+    ) -> Result<HomeReply, StatusCode> {
+        let mut req = Request::post(ACT)
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        if let Some(peer) = peer {
+            req.extensions_mut().insert(ConnectInfo(peer));
+        }
+        let reply = app.clone().oneshot(req).await.unwrap();
+        if !reply.status().is_success() {
+            return Err(reply.status());
+        }
+        let bytes = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+        Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+
+    async fn enter(app: &axum::Router, body: &Value) -> HomeReply {
+        send(app, body, Some(Peer::Process(std::process::id())), "person")
+            .await
+            .unwrap()
+    }
+
+    // [screen.person-only] [prompt.start] A lost reply can only recover the original start.
+    #[tokio::test]
+    async fn the_persons_search_result_opens_one_pane_and_one_private_receipt() {
+        let fake = FakeRex::new();
+        let state = fake.daemon();
+        let app = screen(&state);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        let home = state.effective_home_dir();
+        let start = request(Family::OpenRouter, "lab/coder", "/");
+        let mut check = start.clone();
+        check["review"] = Value::Null;
+        let forbidden = Err(StatusCode::FORBIDDEN);
+        assert_eq!(send(&app, &start, None, "person").await, forbidden);
+        assert_eq!(
+            send(&app, &start, Some(Peer::Unknown), "person").await,
+            forbidden
+        );
+        let (_, session) = state.tokens().issue("agent", "report").unwrap().unwrap();
+        assert_eq!(
+            send(&app, &start, Some(Peer::Process(1)), &session).await,
+            forbidden
+        );
+        assert!(matches!(
+            crate::home::carry_out(&state, serde_json::from_value(start.clone()).unwrap()).await,
+            HomeReply::Refused { .. }
+        ));
+        assert!(matches!(
+            enter(&app, &check).await,
+            HomeReply::Refused { .. }
+        ));
+        assert!(state.get_task(KEY).is_none());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+
+        state.connections_only_for_test(true);
+        assert!(matches!(
+            enter(&app, &start).await,
+            HomeReply::Refused {
+                why: Refusal::Changed,
+                ..
+            }
+        ));
+        assert!(state.get_task(KEY).is_none());
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+        state.connections_only_for_test(false);
+
+        let started = HomeReply::Started { id: KEY.into() };
+        let (first, retry) = tokio::join!(enter(&app, &start), enter(&app, &start));
+        assert_eq!(first, started);
+        assert_eq!(retry, started);
+        let task = state.get_task(KEY).unwrap();
+        assert_eq!(
+            Started::of(&task).unwrap().release.as_deref(),
+            Some("lab/coder")
+        );
+        assert!(!task.facets.contains_key(OPENING));
+        assert_eq!(task.facets[OPTIONS]["permissions"], "review");
+        assert_eq!(task.facets[OPTIONS]["retries"], false);
+        assert!(
+            !json!(task)
+                .to_string()
+                .contains(&start["review"]["terms"].to_string())
+        );
+        let review = serde_json::from_value(start["review"].clone()).unwrap();
+        let claim = mission_receipts::claim_opencode(&home, KEY, Some(KEY), 71)
+            .unwrap()
+            .unwrap();
+        assert!(claim.reviewed() && claim.matches(&task, &review, task.created_at_secs));
+        claim.release().unwrap();
+
+        // The active model can change before the retry arrives.
+        let mut switched = task.clone();
+        switched.account_id = Some(vapor_proto::AccountId(models::OPENCODE.into()));
+        let mut original = super::session(KEY, "Look around");
+        original.family = Family::OpenRouter;
+        original.openrouter_model = Some(review.model.clone());
+        let mut legacy = switched.clone();
+        legacy.facets.insert(OPENROUTER_START.into(), true.into());
+        assert!(confirm_start(&legacy, &original, None, Some(&review)).is_ok());
+        let mut current = Started::new(Family::Glm, None);
+        current.release = Some("z-ai/glm-5.3-flash".into());
+        switched
+            .facets
+            .insert(Started::FACET.into(), json!(current));
+        assert!(confirm_start(&switched, &original, None, Some(&review)).is_ok());
+        original.openrouter_model = Some("z-ai/glm-5.3-flash".to_owned().try_into().unwrap());
+        assert!(confirm_start(&switched, &original, None, None).is_err());
+
+        // An earlier request is safe to look up after a policy change.
+        state.connections_only_for_test(true);
+        fs::remove_file(home.join(".local/share/vapor-opencode/allowance.json")).unwrap();
+        for body in [&check, &start] {
+            assert_eq!(enter(&app, body).await, started);
+        }
+        // Losing the first reply and looking up a new price for the
+        // same draft must not give Home permission to try a new key.
+        let mut repriced = start.clone();
+        repriced["review"]["terms"][0] = json!(8);
+        assert_eq!(enter(&app, &repriced).await, started);
+        for (field, value) in [
+            ("/prompt", json!("Another prompt")),
+            ("/choice/folder", json!("/different")),
+            ("/choice/openrouter_model", json!("lab/other")),
+            ("/review/model", json!("lab/other")),
+            ("/project", json!({"folder": "/", "identity":"other"})),
+        ] {
+            let mut other = start.clone();
+            *other.pointer_mut(field).unwrap() = value;
+            assert!(
+                matches!(
+                    enter(&app, &other).await,
+                    HomeReply::Refused {
+                        why: Refusal::Failed,
+                        ..
+                    }
+                ),
+                "{field}"
+            );
+        }
+        assert!(
+            mission_receipts::claim_opencode(&home, KEY, Some(KEY), 72)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+    }
+
+    // [prompt.choice] [prompt.start] Recheck an inferred checkout and pin the named release.
+    #[tokio::test]
+    async fn a_named_model_requires_the_same_release_and_unbound_trusted_folder() {
+        use vapor_providers::connections::{Edit, edit};
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let app = screen(&state);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        let home = state.effective_home_dir();
+        let path = home.join("src/app");
+        fs::create_dir_all(path.join(".git")).unwrap();
+        let folder = path
+            .canonicalize()
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap();
+        let config = home.join("logins/codex/config.toml");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            format!("[projects.\"{folder}\"]\ntrust_level=\"trusted\"\n"),
+        )
+        .unwrap();
+        let project = crate::home::projects::list(&state).pop().unwrap();
+        let model = "moonshotai/kimi-k3";
+        let mut start = request(Family::Kimi, model, &folder);
+        start["project"] = json!(project);
+        for (field, value) in [
+            ("/choice/target", json!({"model":"local"})),
+            ("/choice/target", json!("mission")),
+            ("/choice/folder", json!("/")),
+            ("/project/identity", json!("replaced")),
+            ("/review/model", json!("lab/other")),
+        ] {
+            let mut other = start.clone();
+            *other.pointer_mut(field).unwrap() = value;
+            assert!(
+                matches!(enter(&app, &other).await, HomeReply::Refused { .. }),
+                "{field}"
+            );
+        }
+        let selected = add_connection(&home, "work", "Tools");
+        edit(
+            &home,
+            Edit::Bind {
+                id: selected.id,
+                path: path.clone(),
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            enter(&app, &start).await,
+            HomeReply::Refused { .. }
+        ));
+        edit(&home, Edit::Unbind(path)).unwrap();
+        assert!(opens(&rex.lock().unwrap()).is_empty());
+        let started = HomeReply::Started { id: KEY.into() };
+        assert_eq!(enter(&app, &start).await, started);
+        let task = state.get_task(KEY).unwrap();
+        assert_eq!(
+            task.facets[vapor_proto::home::PROJECT_IDENTITY],
+            project.identity
+        );
+        assert_eq!(Started::of(&task).unwrap().release.as_deref(), Some(model));
+        // The daemon can go offline after the first attachment and miss
+        // the wrapper's later report of the launch options.
+        let mut recovered = task;
+        let provider = recovered.provider;
+        let native = "ses_abcdefghijklmnopqrstuvwxyz";
+        crate::tasks::note_conversation(
+            &mut recovered,
+            provider,
+            &AccountId(models::OPENCODE.into()),
+            Some(native),
+        );
+        open_again(&mut recovered, "next", None);
+        let resume = &recovered.facets[RESUME_FACET];
+        assert_eq!(resume["id"], native);
+        assert_eq!(resume["options"]["model"], model);
+        assert!(resume.get("prompt").is_none());
+        fs::remove_file(config).unwrap();
+        assert_eq!(enter(&app, &start).await, started);
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+    }
+
+    // [prompt.start] Rex can refuse a recovered open while the first wrapper
+    // is checking prices. Only that wrapper can still attach and spend.
+    #[tokio::test]
+    async fn a_refusal_while_the_paid_pane_holds_the_claim_keeps_the_original_key() {
+        let fake = FakeRex::new();
+        let state = fake.daemon();
+        let app = screen(&state);
+        let home = state.effective_home_dir();
+        let (send_claim, claimed) = std::sync::mpsc::channel();
+        let rex = fake.serve(groups(), move |ask| {
+            if ask["run"] != "open" {
+                return willing(ask);
+            }
+            let claim = mission_receipts::claim_opencode(&home, KEY, Some(KEY), 71)
+                .unwrap()
+                .unwrap();
+            send_claim.send(claim).unwrap();
+            Some(json!({"no":"code=bad_request"}))
+        });
+        until(&state, Rex::Connected).await;
+        let mut start = request(Family::OpenRouter, "lab/coder", "/");
+        let uncertain = HomeReply::Refused {
+            why: Refusal::Rex,
+            say: UNCLEAR.into(),
+        };
+        assert_eq!(enter(&app, &start).await, uncertain);
+        let claim = claimed.try_recv().unwrap();
+        assert!(claim.reviewed());
+        assert!(starting(&state.get_task(KEY).unwrap()));
+        assert_eq!(enter(&app, &start).await, uncertain);
+        start["review"] = Value::Null;
+        settle_timeout(&state, KEY, None).await;
+        assert_eq!(enter(&app, &start).await, uncertain);
+        // A concurrent fork can keep the claim locked after close.
+        claim.release().unwrap();
+        settle_timeout(&state, KEY, None).await;
+        assert!(matches!(
+            enter(&app, &start).await,
+            HomeReply::Refused {
+                why: Refusal::Changed,
+                ..
+            }
+        ));
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+    }
+
+    // [prompt.start] A failed start needs the person to review a fresh request.
+    #[tokio::test]
+    async fn a_refused_pane_cannot_rearm_or_change_into_an_ordinary_start() {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let app = screen(&state);
+        let rex = fake.serve(groups(), |ask| {
+            if ask["run"] == "open" {
+                Some(json!({"no":"code=bad_request"}))
+            } else {
+                willing(ask)
+            }
+        });
+        until(&state, Rex::Connected).await;
+        let mut start = request(Family::OpenRouter, "lab/coder", "/");
+        assert!(matches!(
+            enter(&app, &start).await,
+            HomeReply::Refused {
+                why: Refusal::Changed,
+                ..
+            }
+        ));
+        assert!(mission_receipts::fenced(&state.effective_home_dir(), KEY));
+        let original = state.get_task(KEY).unwrap();
+        assert_eq!(original.state, TaskState::Failed);
+        assert!(matches!(
+            enter(&app, &start).await,
+            HomeReply::Refused {
+                why: Refusal::Changed,
+                ..
+            }
+        ));
+        start["review"] = Value::Null;
+        assert!(matches!(
+            enter(&app, &start).await,
+            HomeReply::Refused {
+                why: Refusal::Changed,
+                ..
+            }
+        ));
+        assert!(begin(&state, session(KEY, "Different")).await.is_err());
+        assert_eq!(state.get_task(KEY).unwrap(), original);
+        assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
+    }
+}
+
+// [prompt.default] [settings.now]
+#[tokio::test]
+async fn personal_models_change_independently_of_home_and_require_the_reviewed_payer() {
+    use vapor_proto::home::{DefaultEdit, HomeReply, HomeRequest};
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    let work = add_connection(&home, "work", "Tools");
+    let snapshot = || crate::home::read(&state).choices;
+    let update = |edit| HomeRequest::ChangeDefault {
+        revision: snapshot().personal.revision,
+        edit,
+    };
+    let apply = |edit| crate::home::carry_out(&state, update(edit));
+    let sol = |previous| DefaultEdit::Model {
+        client: Client::Codex,
+        model: Some(Family::Sol),
+        effort: Some(Effort::Low),
+        ultra: false,
+        previous,
+    };
+    let old = update(sol(None));
+    assert_eq!(
+        apply(DefaultEdit::Home {
+            client: Some(Client::Claude)
+        })
+        .await,
+        HomeReply::Done
+    );
+    assert!(matches!(
+        crate::home::carry_out(&state, old).await,
+        HomeReply::Refused { .. }
+    ));
+    assert_eq!(apply(sol(None)).await, HomeReply::Done);
+    let before = snapshot();
+    assert_eq!(before.default.target, Target::Model(Family::Opus));
+    assert_eq!(before.personal.models, [Family::Sol]);
+    assert_eq!(
+        apply(DefaultEdit::Connection {
+            selection: work.clone(),
+            previous: None,
+            folder: None
+        })
+        .await,
+        HomeReply::Done
+    );
+    assert!(matches!(apply(sol(None)).await, HomeReply::Refused { .. }));
+    let paid = snapshot();
+    let reviewed = paid.connection_policy.defaults[&ProviderKind::Codex].clone();
+    assert!(reviewed.matches(&work));
+    assert_eq!(paid.personal, before.personal);
+    assert_eq!(apply(sol(Some(reviewed))).await, HomeReply::Done);
+    assert!(snapshot().connection_policy.defaults.is_empty());
+    assert_eq!(
+        apply(DefaultEdit::ResetEffort {
+            family: Family::Sol
+        })
+        .await,
+        HomeReply::Done
+    );
+    let next = snapshot();
+    assert_eq!(next.personal.models, [Family::Sol]);
+    assert!(next.efforts.is_empty());
+    assert_eq!(next.personal.home, Some(Client::Claude));
+    assert!(next.recent.is_empty());
+}
+
+#[tokio::test]
+async fn missing_offers_leave_the_saved_family_intact_and_reject_stale_edits() {
+    use vapor_proto::home::{DefaultEdit, HomeReply, HomeRequest};
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let config = state.effective_home_dir().join(".config/vapor/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        "[defaults]\nhome='codex'\ncodex='sol'\nclaude='sonnet'\n",
+    )
+    .unwrap();
+    let mut rows = models::read(&state);
+    let offered = models::choices_for(&state, &rows);
+    assert_eq!(offered.default.target, Target::Model(Family::Sol));
+    for row in &mut rows {
+        row.models.retain(|m| m.family != Family::Sol);
+    }
+    let temporary = models::choices_for(&state, &rows);
+    assert_eq!(temporary.default.target, Target::Model(Family::Astra));
+    assert_eq!(temporary.personal, offered.personal);
+    let edit = |client, model| HomeRequest::ChangeDefault {
+        revision: offered.personal.revision.clone(),
+        edit: DefaultEdit::Model {
+            client,
+            model: Some(model),
+            effort: None,
+            ultra: false,
+            previous: None,
+        },
+    };
+    for bad in [
+        edit(Client::Claude, Family::Sol),
+        edit(Client::Antigravity, Family::Carbon),
+        edit(Client::OpenCode, Family::DeepSeek),
+    ] {
+        assert!(matches!(
+            crate::home::carry_out(&state, bad).await,
+            HomeReply::Refused { .. }
+        ));
+    }
+    let bad = "[defaults]\ncodex='opus'\nclaude='sonnet'\n";
+    fs::write(&config, bad).unwrap();
+    let choices = models::choices(&state);
+    assert!(choices.personal.problems.contains_key(&Client::Codex));
+    assert_eq!(choices.default.target, Target::Model(Family::Sonnet));
+    assert_eq!(fs::read_to_string(config).unwrap(), bad);
+}
+
+// [sessions.open] A fast wrapper can report its block before Rex acknowledges the opening.
+#[test]
+fn only_the_opened_block_gets_its_group_and_reopening_retires_the_result() {
+    let mut task = crate::home::sessions::tests::task("a");
+    task.rex_block = Some("original".into());
+    note_opening(&mut task, "ignored", "another");
+    assert!(task.rex_session.is_empty());
+    note_opening(&mut task, "group", "original");
+    assert_eq!(task.rex_session, "group");
+    task.facets.insert(
+        NATIVE_SESSION_FACET.into(),
+        json!({"id":CONVERSATION,"provider":"claude","account_id":"claude:a"}),
+    );
+    crate::home::finish::mark(&mut task, 30, [1; 32]);
+    open_again(&mut task, "other", None);
+    assert!(!task.facets.contains_key(crate::home::finish::FACET));
+    assert_eq!(task.facets[RESUME_FACET]["id"], CONVERSATION);
+    assert!(task.facets[RESUME_FACET].get("prompt").is_none());
 }

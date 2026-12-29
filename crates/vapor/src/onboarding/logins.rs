@@ -310,12 +310,8 @@ pub(crate) fn rows(pool: PoolSnapshot, client: ProviderKind, home: &Path) -> Vec
     rows
 }
 
-/// The login whose folder the person's shell names, as in
-/// `CLAUDE_CONFIG_DIR=~/.claude-work vapor claude`, if no session goes there by itself: a separate
-/// one, or one that can be billed per token. Among the others Vapor picks, whatever the shell
-/// names.
-pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Option<AccountId> {
-    let (client, folder) = match client {
+pub(crate) fn shell_profile(client: Client) -> Option<(ProviderKind, PathBuf)> {
+    Some(match client {
         Client::Claude => (ProviderKind::Claude, claude_auth::inherited_profile()?),
         // In a session that Vapor started, the variable names the folder of its login.
         Client::Codex if std::env::var_os("VAPOR_ACCOUNT_ID").is_none() => {
@@ -323,7 +319,15 @@ pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Optio
             (ProviderKind::Codex, PathBuf::from(folder))
         }
         _ => return None,
-    };
+    })
+}
+
+/// The login whose folder the person's shell names, as in
+/// `CLAUDE_CONFIG_DIR=~/.claude-work vapor claude`, if no session goes there by itself: a separate
+/// one, or one that can be billed per token. Among the others Vapor picks, whatever the shell
+/// names.
+pub(crate) async fn named_in_shell(vapor: &VaporClient, client: Client) -> Option<AccountId> {
+    let (client, folder) = shell_profile(client)?;
     let home = vapor_os::paths::local_client_home()?;
     let logins = rows(vapor.snapshot().await.ok()?, client, &home);
     let is_named = |login: &&AccountRecord| {

@@ -223,24 +223,34 @@ pub fn restart() -> Result<(), String> {
     systemctl_ok(&["restart", UNIT])
 }
 
+/// Ends the service. An open screen starts a missing service once, and that cancels a stop
+/// which still goes on. Several screens can be open.
+fn end() -> Result<(), String> {
+    let stop = || systemctl_ok(&["stop", UNIT]);
+    (0..4).fold(stop(), |ended, _| ended.or_else(|_| stop()))
+}
+
 pub fn stop() -> Result<(), String> {
-    systemctl_ok(&["stop", UNIT])?;
+    end()?;
     println!("Stopped `{UNIT}`.");
     Ok(())
 }
 
 pub fn uninstall(unit_path: &Path) -> Result<(), String> {
-    let _ = systemctl(&["disable", "--now", UNIT]);
+    let _ = systemctl(&["disable", UNIT]);
+    let remove = |file: &Path| {
+        fs::remove_file(file).map_err(|e| format!("failed to remove `{}`: {e}", file.display()))
+    };
     // Remove the marker while the unit occupies its name. A fresh setup can
     // publish after the single unlink below and must keep its own marker.
-    if let Some(marker) = pending_install(unit_path) {
-        fs::remove_file(marker).map_err(|e| e.to_string())?;
+    let mut removed = pending_install(unit_path).map_or(Ok(()), |marker| remove(&marker));
+    // Without its file, an open screen can't start the service again. It ends in any case.
+    if removed.is_ok() && unit_path.exists() {
+        removed = remove(unit_path);
     }
-    if unit_path.exists() {
-        std::fs::remove_file(unit_path)
-            .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))?;
-    }
+    let _ = end();
     let _ = systemctl(&["daemon-reload"]);
+    removed?;
     println!("Uninstalled `{UNIT}` ({}).", unit_path.display());
     Ok(())
 }
@@ -331,6 +341,7 @@ echo "$*" >> "$HOME/calls"
             fs::read_to_string(home.join("calls")).unwrap(),
             "--user daemon-reload\n--user enable --now vapord.service\n".repeat(2)
         );
+        let ended = "--user stop vapord.service\n--user daemon-reload\n";
         for left in [Some(first.as_str()), None] {
             fs::remove_file(&path).unwrap();
             fs::remove_file(&retry).unwrap();
@@ -342,14 +353,29 @@ echo "$*" >> "$HOME/calls"
             if left.is_some() {
                 install(&path, first).unwrap();
             } else {
+                // The service ends even if its files can't go. Only root could remove them here.
+                if vapor_os::update::is_root() == Some(false) {
+                    let folder = path.parent().unwrap();
+                    let open = fs::metadata(folder).unwrap().permissions();
+                    let mut shut = open.clone();
+                    shut.set_readonly(true);
+                    fs::set_permissions(folder, shut).unwrap();
+                    let stuck = uninstall(&path);
+                    fs::set_permissions(folder, open).unwrap();
+                    let stuck = stuck.unwrap_err();
+                    assert!(stuck.contains(marker.to_str().unwrap()), "{stuck}");
+                    assert_eq!(pending_install(&path).as_ref(), Some(&marker));
+                    let calls = fs::read_to_string(home.join("calls")).unwrap();
+                    assert!(calls.ends_with(ended), "{calls}");
+                }
                 uninstall(&path).unwrap();
             }
             assert_eq!(fs::read_to_string(&path).ok().as_deref(), left);
             assert_eq!(files(), usize::from(left.is_some()));
             // A service that already runs gets its new settings only from a restart.
-            let last = left.map_or("daemon-reload", |_| "restart vapord.service");
+            let last = left.map_or(ended, |_| "--user restart vapord.service\n");
             let calls = fs::read_to_string(home.join("calls")).unwrap();
-            assert!(calls.ends_with(&format!("--user {last}\n")), "{calls}");
+            assert!(calls.ends_with(last), "{calls}");
         }
     }
 

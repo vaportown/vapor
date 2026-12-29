@@ -808,6 +808,119 @@ mod unix_e2e {
         }
     }
 
+    // [sessions.by-hand] [prompt.default] A saved model reaches each native
+    // client, including a one-time login when a connection is the default.
+    fn real_pty_each_fresh_subscription_uses_its_own_model() {
+        use std::io::{BufRead, BufReader};
+        use vapor_proto::home::{self, Family, HomeEvent, Room};
+        use vapor_providers::{connections, defaults, model_cache};
+
+        for (command, provider, family) in [
+            ("codex", ProviderKind::Codex, Family::Sol),
+            ("claude", ProviderKind::Claude, Family::Sonnet),
+            ("agy", ProviderKind::Antigravity, Family::Carbon),
+        ] {
+            let dir = unique_temp_dir("personal-model");
+            let store = LocalPoolStore::open(dir.join(".config/vapor/pool.json")).unwrap();
+            let mut login = make_claude_account("fixture", "Fixture", &dir);
+            login.provider = provider;
+            store.upsert_account(login).unwrap();
+            let config = dir.join(".config/vapor/config.toml");
+            let raw = "[defaults]\ncodex='sol'\nclaude='sonnet'\nagy='carbon'\neffort='balanced'\n";
+            vapor_telemetry::fsutil::write_private_atomic(&config, raw.as_bytes()).unwrap();
+            let mut board = vapor_home::sample::quiet();
+            let personal = defaults::read(&dir).unwrap().unwrap();
+            board.choices.models = personal.models.clone();
+            board.choices.quality = personal.quality.unwrap();
+            board.choices.personal = personal;
+            for model in board.models.iter_mut().flat_map(|row| &mut row.models) {
+                model.room = Room::Ready;
+            }
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_vapor"));
+            cmd.arg(command);
+            if provider == ProviderKind::Codex {
+                let connection = serde_json::from_value(serde_json::json!({
+                    "id":"team", "source":"codex-api", "model":"paid-model",
+                    "payer":"Team", "credential_env":"TEAM_KEY"
+                }))
+                .unwrap();
+                let selected = connections::edit(&dir, connections::Edit::Add(connection))
+                    .unwrap()
+                    .unwrap();
+                connections::set_default(&dir, &selected).unwrap();
+                board.choices.connection_policy = connections::read(&dir).unwrap().policy;
+                board.choices.connections.push(selected);
+                cmd.arg("--subscription");
+            }
+            // Serve the first feed only. The wrapper uses its local pool to lease the login.
+            let body = serde_json::to_string(&HomeEvent::All(Box::new(board))).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let daemon = format!("http://{}", listener.local_addr().unwrap());
+            let feed = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                drop(listener);
+                let mut lines = BufReader::new(&stream).lines();
+                let request = lines.next().unwrap().unwrap();
+                assert!(
+                    request.starts_with(&format!("GET {}?format={} ", home::FEED, home::FORMAT)),
+                    "{request}"
+                );
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}\n"
+                )
+                .unwrap();
+            });
+            let mock = dir.join(command);
+            write_executable_script(
+                &mock,
+                "#!/bin/sh\n[ -t 0 ] || exit 0\nprintf '%s\\n' \"$@\" > started\n",
+            );
+            let out = cmd
+                .current_dir(&*dir)
+                .env_clear()
+                .env("HOME", &*dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+                .env("VAPOR_AGY_BIN", &mock)
+                .env("VAPOR_DAEMON_URL", daemon)
+                .env("VAPOR_AUTH_TOKEN", "fixture")
+                .env("DO_NOT_TRACK", "1")
+                .args(["--here", "--no-primer", "--approvals", "off", "one request"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let args = fs::read_to_string(dir.join("started")).unwrap();
+            feed.join().unwrap();
+            let model = args.lines().skip_while(|a| *a != "--model").nth(1).unwrap();
+            assert_eq!(
+                vapor_core::choice::family_for(model_cache::client(provider), model),
+                Some(family),
+                "{args}"
+            );
+            assert!(
+                args.contains("medium") && args.contains("one request"),
+                "{args}"
+            );
+            assert!(!args.contains("paid-model") && !args.contains("--subscription"));
+            assert_eq!(fs::read_to_string(&config).unwrap(), raw);
+            if provider == ProviderKind::Codex {
+                assert_eq!(
+                    connections::read(&dir).unwrap().policy.defaults[&provider].id,
+                    "team"
+                );
+            }
+        }
+    }
+
     fn real_pty_codex_starts_without_retired_notice_settings() {
         let home = unique_temp_dir("codex-options");
         let store = LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
@@ -3633,7 +3746,10 @@ exit 8
     /// A session reaches its limit while another one of this computer starts its next client,
     /// which takes that one `other` from then on. Tells how long this session needed to start
     /// its own, and whether the other one was done by then.
-    fn next_client_beside_another_one(typed: Option<&str>, other: Duration) -> (Duration, bool) {
+    fn next_client_beside_another_one(
+        typed: Option<&'static [u8]>,
+        other: Duration,
+    ) -> (Duration, bool) {
         let dir = unique_temp_dir("one-after-the-other");
         let store = LocalPoolStore::in_memory();
         for id in ["first", "next"] {
@@ -3672,11 +3788,18 @@ exit 8
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.pace = fast_pace();
         config.handoff_dir = dir.join("handoffs");
-        let (keys, rx) = mpsc::channel::<Vec<u8>>();
-        if let Some(typed) = typed {
-            keys.send(format!("{typed}\r").into_bytes()).unwrap();
-        }
+        let (tx, rx) = mpsc::channel();
         let screen = SharedBuf::default();
+        // A slow client start can outlast the recent-key window. Type at the first prompt.
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: typed
+                .into_iter()
+                .map(|keys| ("? for shortcuts", keys))
+                .collect(),
+            tx,
+            signal: None,
+        };
         let outcome = PtySessionRunner::new(config, store)
             .with_turns(turns)
             .with_event_callback(move |event| {
@@ -3706,9 +3829,8 @@ exit 8
                 spec.program = script.to_string_lossy().into_owned();
                 spec
             })
-            .run_with_writer(screen.clone(), Some(rx))
+            .run_with_writer(host, Some(rx))
             .unwrap();
-        drop(keys);
         let screen = screen.as_string();
         assert_eq!(outcome.active_account_id.0, "next", "{screen}");
         assert_eq!(outcome.exit_code, 0, "{screen}");
@@ -3725,7 +3847,7 @@ exit 8
     /// The person waits for the answer to a message, so this session comes first.
     fn real_pty_a_person_at_the_pane_waits_for_no_other_session() {
         let other = Duration::from_secs(300);
-        let (after, _) = next_client_beside_another_one(Some("Ship the patch."), other);
+        let (after, _) = next_client_beside_another_one(Some(b"Ship the patch.\r"), other);
         assert!(after < Duration::from_secs(20), "it waited {after:?}");
     }
 
@@ -7452,8 +7574,9 @@ test -z "$text"
 
     /// Runs a session over the mock client `script` with one message waiting in its
     /// inbox, offered twice, and once more when its outcome is first reported, as the
-    /// daemon does when a report is lost. Returns what the client printed and every
-    /// outcome the session reported.
+    /// daemon does when a report is lost. The client can read in the file `asks` what the
+    /// session waits for. Returns what the client printed and every outcome the session
+    /// reported.
     fn run_inbox(dir: &Path, script: &str) -> (String, Vec<(String, &'static str)>) {
         run_inbox_message(
             dir,
@@ -7539,8 +7662,18 @@ test -z "$text"
             signal: None,
         };
         let (events, sink) = event_log();
+        let asks = dir.join("asks");
         let outcome = PtySessionRunner::new(config, store)
-            .with_event_callback(sink)
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionStatus {
+                    attention: Some(why),
+                    ..
+                } = &event
+                {
+                    fs::write(&asks, &why.message).unwrap();
+                }
+                sink(event);
+            })
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
                 spec
@@ -7757,6 +7890,156 @@ test -z "$text"
         );
     }
 
+    /// Claude Code answers `/btw` in a panel that nobody closes for a sender. It holds an ordinary
+    /// message above its editor until the next tool result, and a hint takes the message's place.
+    /// A client that stalls gets no second Enter, which could send the message and stop the turn.
+    fn real_pty_inbox_types_a_question_for_claude_code_into_its_turn() {
+        let dir = unique_temp_dir("inbox-claude-turn");
+        let mut message = InboxMessage::simple("msg/status/1", "[from build] Which checks passed?");
+        message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        let expected = format!("Vapor: {}", message.text);
+        let rule = "─".repeat(80);
+        let frame = |name, held: &str, editor: &str, keys: &str| {
+            frame_file(
+                &dir,
+                name,
+                &format!(
+                    "\x1b[2J\x1b[H⏺ Bash(make check)\r\n  ⎿  Running…\r\n\r\n{held}\
+                     ✳ Checking… (4s · ↓ 40 tokens)\r\n\r\n{rule}\r\n❯\u{a0}\x1b7{editor}\r\n{rule}\r\n  \
+                     ⏵⏵ auto mode on (shift+tab to cycle){keys}\x1b8"
+                ),
+            )
+        };
+        let keys = " · esc to interrupt · ← for agents";
+        let working = frame("working", "", "", keys);
+        let draft = frame("draft", "", &expected, "");
+        let held = frame(
+            "held",
+            &format!("❯ {expected}\r\n  ⎿  Queued · ctrl+x ctrl+s to send now\r\n\r\n"),
+            // The first letter stands under the cursor that the client draws itself.
+            "\x1b[7mP\x1b[27m\x1b[2mress up to edit queued messages\x1b[22m",
+            keys,
+        );
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{working}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{expected}' ] || exit 2\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             sleep 0.9\n\
+             cat '{draft}'\n\
+             sleep 0.1\n\
+             cat '{held}'\n\
+             stty raw -echo min 0 time 12\n\
+             {READ_TEXT}\n\
+             test -z \"$text\"\n"
+        );
+        let (_, settled) = run_inbox_message(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            80,
+            Duration::from_secs(60),
+            message,
+            None,
+        );
+        let id = "msg/status/1".to_owned();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
+    }
+
+    // [queue.unsure]
+    /// Work that ended behind the person's own `/btw` waits until they close its panel. Vapor
+    /// says which key does that and leaves the panel alone. The person copies the answer first,
+    /// and that key is no draft that would keep a message out of the editor afterwards.
+    fn real_pty_inbox_goes_on_after_the_person_closes_a_side_question() {
+        let dir = unique_temp_dir("inbox-side-question");
+        let rule = "▔".repeat(100);
+        let panel = |name, above: &str| {
+            frame_file(
+                &dir,
+                name,
+                &format!(
+                    "\x1b[2J\x1b[H❯ Check the parser.\r\n\r\n⏺ It accepts an empty list.\r\n\r\n\
+                     {above}\r\n{rule}\r\n  /btw Which empty input failed?\r\n\r\n    \
+                     1. The one without a newline.\r\n\r\n  c to copy · f to fork · esc to close"
+                ),
+            )
+        };
+        let said =
+            |state, words| format!("\\033]7501;state={state}:app=claude-code:msg={words}\\007");
+        let frames = inbox_frames(&dir);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 1 time 0\n\
+             cat '{panel}'\n\
+             printf '{blocked}'\n\
+             until [ -s '{asks}' ]; do sleep 0.02; done\n\
+             cat '{update}'\n\
+             {first}\n\
+             {second}\n\
+             [ \"$first$second\" = 631b ] || exit 2\n\
+             stty raw -echo min 0 time 90\n\
+             printf '{done}'\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{INBOX_E2E_TYPED}' ] || exit 3\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             cat '{working}'\n\
+             sleep 0.1\n",
+            panel = panel("panel", ""),
+            blocked = said("blocked", "ZGlhbG9nIG9wZW4="), // "dialog open"
+            asks = dir.join("asks").display(),
+            update = panel(
+                "update",
+                "Background update waiting while this panel is open"
+            ),
+            first = read_key("first"),
+            second = read_key("second"),
+            idle = frames.idle,
+            done = said("done", ""),
+            draft = frames.draft,
+            working = frames.working,
+        );
+        let (_, settled, events) = run_inbox_events(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            100,
+            Duration::from_millis(60),
+            InboxMessage::simple(
+                INBOX_E2E_ID,
+                "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
+            ),
+            Some(("Background update waiting", b"c\x1b")),
+        );
+        let waits = events.iter().filter_map(|event| match event {
+            PoolEvent::SessionStatus { attention, .. } => attention.as_ref(),
+            _ => None,
+        });
+        assert_eq!(
+            waits
+                .map(|why| (why.kind, why.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                AttentionKind::Question,
+                "Press Esc in this session to close its /btw panel. Its work waits until then."
+            )]
+        );
+        let id = INBOX_E2E_ID.to_string();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
+    }
+
     /// A message the daemon holds for the session is typed and submitted once the prompt
     /// is empty, not into the approval menu that stood before it, and not a second time
     /// when the daemon offers it again.
@@ -7769,7 +8052,9 @@ test -z "$text"
         // next 0.4 s is recorded. A message goes in within 0.1 s of a prompt it may be
         // typed at. Read the key and paint the turn in the same process.
         // Leaving the draft on screen while formatting the key can trigger
-        // the retry for clients that swallow Enter.
+        // the retry for clients that swallow Enter. Send more than one PTY
+        // read of output with the turn. The extra returns leave the same
+        // working screen visible as the reader catches up.
         let menu =
             samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
         let script = format!(
@@ -7793,7 +8078,7 @@ test -z "$text"
                alarm 10;\n\
                print STDERR $draft;\n\
                sysread(STDIN, my $key, 1) == 1 or exit 2;\n\
-               print STDERR $working;\n\
+               print STDERR $working, \"\\r\" x 8192;\n\
                print $key;\n\
              ' '{draft}' '{working}' 2>&3 | od -An -tx1 | tr -d ' \\n')\n\
              sleep 0.1\n\
@@ -10446,18 +10731,37 @@ perl -0777 -MIO::Select -e '
         let menu = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let launched = dir.join("b-launched");
         let script_a = dir.join("mock_claude_a.sh");
-        // A walks through the menu as Claude does: Down moves the pointer, Enter on the
-        // wait choice starts the client's own wait. Any other key fails the test.
+        // Have all three frames in hand before offering the menu. Starting a new
+        // process between Enter and the redraw let a retry see the old menu.
         write_executable_script(
             &script_a,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{first}'\n\
-                 key=$(dd bs=3 count=1 2>/dev/null)\n\
-                 [ \"$key\" = \"$(printf '\\033[B')\" ] || {{ printf 'BAD_KEY_1'; exit 5; }}\n\
-                 cat '{second}'\n\
-                 key=$(dd bs=1 count=1 2>/dev/null)\n\
-                 [ \"$key\" = \"$(printf '\\r')\" ] || {{ printf 'BAD_KEY_2'; exit 6; }}\n\
-                 printf '\\033]0;CHOSE_WAIT\\007'\ncat '{waiting}'\nsleep 30\n"
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -0777 -e '
+    use strict;
+    $| = 1;
+    my ($first, $second, $waiting) = <>;
+    sub key {{
+        my ($want, $step) = @_;
+        for my $byte (split //, $want) {{
+            my $got;
+            unless (sysread(STDIN, $got, 1) && $got eq $byte) {{
+                print "BAD_KEY_$step";
+                exit(4 + $step);
+            }}
+        }}
+    }}
+    print $first;
+    key("\e[B", 1);
+    print $second;
+    key("\r", 2);
+    my $frame = $waiting . "\e]0;CHOSE_WAIT\a";
+    syswrite(STDOUT, $frame) == length($frame) or exit 7;
+    sleep 30;
+' '{first}' '{second}' '{waiting}'
+"#
             ),
         );
         // B is at its limit when first launched, and has room the next time.
@@ -11744,6 +12048,12 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         check_rollout_limit(RolloutLimit::Append);
     }
 
+    // [limit.switch] [limit.safe] The earlier turn's command exits after the
+    // next refusal, while the hidden client is opening the conversation.
+    fn real_pty_codex_retries_after_a_late_exit_from_the_previous_refused_turn() {
+        check_rollout_limit(RolloutLimit::LateExit);
+    }
+
     fn real_pty_goes_on_after_a_rewrite_with_the_same_size_and_mtime() {
         check_rollout_limit(RolloutLimit::Rewritten);
     }
@@ -11820,6 +12130,7 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         Truncated,
         Replaced,
         Append,
+        LateExit,
         UnknownScreen,
         SignInExpired,
         AccountHeld,
@@ -11950,7 +12261,8 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
                 | RolloutLimit::Truncated
                 | RolloutLimit::Replaced
         );
-        let appended = case == RolloutLimit::Append;
+        let late_exit = case == RolloutLimit::LateExit;
+        let appended = case == RolloutLimit::Append || late_exit;
         let clipped = matches!(
             case,
             RolloutLimit::ClippedAbort | RolloutLimit::ClippedWrong
@@ -12055,7 +12367,7 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
                     if case == RolloutLimit::CleanExit { 0 } else { 3 }
                 )
             }
-            RolloutLimit::ForeignUser | RolloutLimit::RetryRewrite | RolloutLimit::Rewritten | RolloutLimit::Grown | RolloutLimit::Truncated | RolloutLimit::Replaced | RolloutLimit::Append => format!(
+            RolloutLimit::ForeignUser | RolloutLimit::RetryRewrite | RolloutLimit::Rewritten | RolloutLimit::Grown | RolloutLimit::Truncated | RolloutLimit::Replaced | RolloutLimit::Append | RolloutLimit::LateExit => format!(
                 "cat '{}'",
                 frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
             ),
@@ -12202,7 +12514,13 @@ exec perl -0777 -MTime::HiRes=time,sleep -MPOSIX=strftime -e '
         } else {
             r#""last_agent_message":null,"error":{"message":"You hit your usage limit.","codex_error_info":"usage_limit_exceeded"}"#
         };
-        let begin = if closed_echo {
+        let old = vapor_os::time::now_secs() - 5;
+        let begin = if late_exit {
+            let at = vapor_os::time::rfc3339(old).replace('Z', ".000Z");
+            format!(
+                r#"printf '{{"timestamp":"{at}","type":"event_msg","payload":{{"type":"task_started","turn_id":"old"}}}}\n' >&3"#
+            )
+        } else if closed_echo {
             format!(
                 r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old","last_agent_message":"First build passed."}}}}\n' "$now" >&3
 {start_turn}
@@ -12214,7 +12532,16 @@ printf '%s\n' "$new_turn" >&3"#
             String::new()
         };
         let large_result = r#"perl -MJSON::PP -e 'print encode_json({type=>"response_item",timestamp=>$ARGV[0],payload=>{type=>"function_call_output",call_id=>"build",output=>("x" x 2120000)}}),"\n"' "$now" >&3"#;
-        let last_row = if stale {
+        let last_row = if late_exit {
+            // Codex can open the queued turn in the same millisecond.
+            format!(
+                r#"printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"old",{result}}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_started","turn_id":"new"}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"response_item","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"Vapor: Pull request example/repo#7 merged."}}]}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"item_completed","turn_id":"new","item":{{"type":"UserMessage","content":[{{"type":"text","text":"Vapor: Pull request example/repo#7 merged."}}]}}}}}}\n' "$now" >&3
+printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"new",{result}}}}}\n' "$({STAMP})" >&3"#
+            )
+        } else if stale {
             let cancel = if matches!(case, RolloutLimit::Aborted | RolloutLimit::ClippedAbort) {
                 r#"printf '{"timestamp":"%s","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"new"}}\n' "$now" >&3"#
             } else {
@@ -12395,14 +12722,22 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                             .append(true)
                             .open(&root_rollout)
                             .unwrap();
-                        writeln!(
-                            original,
-                            "{}",
+                        let row = if late_exit {
+                            let done = vapor_os::time::now_secs() + 1;
+                            serde_json::json!({
+                                "type":"event_msg",
+                                "timestamp":vapor_os::time::rfc3339(done).replace('Z', ".000Z"),
+                                "payload":{"type":"item_completed","turn_id":"old",
+                                    "started_at_ms":(old + 1) * 1000, "completed_at_ms":done * 1000,
+                                    "item":{"type":"CommandExecution","id":"cmd","process_id":"42",
+                                        "source":"unified_exec_startup","status":"completed"}}
+                            })
+                        } else {
                             serde_json::json!({
                                 "type":"event_msg","payload":{"type":"token_count"}
                             })
-                        )
-                        .unwrap();
+                        };
+                        writeln!(original, "{row}").unwrap();
                     }
                     if resumed {
                         let mut original = fs::OpenOptions::new()
@@ -14153,6 +14488,69 @@ cat handoffs/* >> received 2>/dev/null || :
         let start: String = given.chars().take(3000).collect();
         assert_eq!(given.matches(WAITS).count(), 1, "{start}");
         assert!(!given.contains(TAKEN_BACK), "{start}");
+    }
+
+    // [limit.switch]
+    /// The resumed client is busy for a moment to note what was cut off, and no turn runs. Vapor's
+    /// text stands in its editor by then. Enter follows once the client rests.
+    fn real_pty_claude_busy_for_a_moment_after_a_move_still_gets_enter() {
+        let history = claude_turn("Move the export to the new interface.", 1);
+        let text = CONTINUE_PROMPT.replace(". Check", ".\r\n  Check");
+        let says = |state: &str, frame: &str| {
+            let frame = frame.replace("❯ ", &format!("❯ {text}"));
+            format!("printf '%s' '\x1b]7501;state={state}:app=claude-code\x07{frame}'")
+        };
+        let takes = format!(
+            "stty raw -echo min 0 time 90\ncat idle\n{READ_TEXT}\n{}\nsleep 0.3\n{}\n\
+             {READ_ENTER}\nprintf '%s' \"$text\" > received\n",
+            says("working", samples::CLAUDE_WORKING),
+            says("idle", samples::CLAUDE_IDLE),
+        );
+        let session = AtLimit {
+            takes: &takes,
+            ..AtLimit::after(&history)
+        };
+        let (given, _) = session.run("claude-busy-after-move");
+        assert_eq!(given, CONTINUE_PROMPT);
+    }
+
+    // [limit.switch]
+    /// The person looks at the transcript of an agent when Claude Code 2.1.358 reaches its limit.
+    /// The empty editor writes to that agent then, and the session goes on elsewhere all the same.
+    /// The client says so below the editor, or, before 2.1.332, only in its record.
+    fn real_pty_claude_limit_moves_a_session_whose_agent_is_open() {
+        const NOTICE: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
+                              Continuing automatically at 2am · esc to cancel\r\n";
+        let history = claude_turn("Look for an empty input.", 1);
+        for (label, hint, notice) in [
+            (
+                "open-agent-notice",
+                "\x1b[7mM\x1b[27m\x1b[2message @general-purpose…\x1b[22m",
+                NOTICE,
+            ),
+            (
+                "open-agent-record",
+                "\x1b[2mMessage @general-purpose…\x1b[22m",
+                "",
+            ),
+        ] {
+            let task = "Look for empty input";
+            let screen = format!(
+                "\x1b[2J\x1b[H⏺ Found no empty input.\r\n\r\n{} {task} ─\r\n❯\u{a0}{hint}\r\n{}\r\n\
+                 {notice}  ⏵⏵ accept edits on (shift+tab to cycle) · ↓ to manage\r\n\r\n  ◯ main\r\n  \
+                 ⏺ general-purpose  {task}   14s · ↑ 52 tokens\x1b[4;3H",
+                "─".repeat(57),
+                "─".repeat(80),
+            );
+            let session = AtLimit {
+                screen: &screen,
+                recorded: notice.is_empty(),
+                ..AtLimit::after(&history)
+            };
+            let (given, limits) = session.run(label);
+            assert_eq!(given, CONTINUE_PROMPT, "{label}");
+            assert_eq!(limits, ["claude:a"], "{label}");
+        }
     }
 
     /// Claude Code 2.1.357 goes on with paid credits and says so above its editor. A tool of
@@ -18457,6 +18855,7 @@ exec perl -e '
         real_pty_claude_whose_rows_moved_goes_on_after_its_opus_limit,
         real_pty_claude_whose_rows_moved_goes_on_after_the_five_hour_limit,
         real_pty_claude_menu_that_comes_late_costs_no_second_start,
+        real_pty_each_fresh_subscription_uses_its_own_model,
         real_pty_codex_starts_without_retired_notice_settings,
         real_pty_turning_off_continue_turns_cancels_a_retry_in_wait,
         real_pty_a_later_client_follows_the_switch_of_that_time,
@@ -18498,6 +18897,8 @@ exec perl -e '
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
+        real_pty_claude_busy_for_a_moment_after_a_move_still_gets_enter,
+        real_pty_claude_limit_moves_a_session_whose_agent_is_open,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
         real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex,
@@ -18618,6 +19019,8 @@ exec perl -e '
         real_pty_inbox_submits_a_wrapped_notice_when_codex_changes_shortcuts,
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
+        real_pty_inbox_types_a_question_for_claude_code_into_its_turn,
+        real_pty_inbox_goes_on_after_the_person_closes_a_side_question,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_inbox_types_a_message_in_place_of_the_clients_suggestion,
         real_pty_rotation_sends_a_handoff_that_the_replacement_folds,
@@ -18707,6 +19110,7 @@ exec perl -e '
         real_pty_rechecks_a_shorter_rewrite_during_admission,
         real_pty_rechecks_a_replacement_file_during_admission,
         real_pty_rechecks_a_genuine_append_during_admission,
+        real_pty_codex_retries_after_a_late_exit_from_the_previous_refused_turn,
         real_pty_goes_on_after_a_rewrite_with_the_same_size_and_mtime,
         real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission,
         real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission,

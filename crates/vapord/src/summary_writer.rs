@@ -300,6 +300,31 @@ async fn source(job: &Job<'_>, metadata_only: bool) -> Result<Selected, &'static
     Ok(ready)
 }
 
+// A classification qualifies the prose in the approved digest only. It
+// cannot authorize a follow-up or mark any Work request complete.
+fn turn_label(outcome: vapor_proto::chapters::DigestOutcome, text: &str) -> String {
+    use vapor_proto::chapters::{DigestOutcome, TURN_SUMMARY_CHARS};
+    let label = match outcome {
+        DigestOutcome::Asked => "Possible question",
+        DigestOutcome::Partial => "Work remains",
+        DigestOutcome::Stuck => "Blocked",
+        DigestOutcome::Failed => "Failed",
+        DigestOutcome::Done | DigestOutcome::Answered => "",
+    };
+    // Redact before shortening. Cutting a secret can hide its shape from the filter.
+    let mut line = if label.is_empty() {
+        cleaned(text)
+    } else {
+        cleaned(&format!("{label} · {text}"))
+    };
+    if let Some((end, _)) = line.char_indices().nth(TURN_SUMMARY_CHARS) {
+        line.truncate(end);
+        line.pop();
+        line.push('…');
+    }
+    line
+}
+
 /// `text` without secrets and personal details. The filter for secrets runs first, because
 /// the other one cuts a long text.
 fn cleaned(text: &str) -> String {
@@ -443,6 +468,7 @@ pub(crate) async fn qualified_helper(
             .any(|a| a.id == route.account_id && a.active_sessions == 0)
     });
     let mut blocked = None;
+    let mut skips = Vec::new();
     for mut route in free.into_iter().chain(shared) {
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
@@ -467,7 +493,8 @@ pub(crate) async fn qualified_helper(
             blocked = Some(why);
             continue;
         }
-        if fallback && !fallback::preflight(account, &route, max_microfuel).await {
+        if fallback && let Err(skip) = fallback::preflight(account, &route, max_microfuel).await {
+            skips.push(skip);
             continue;
         }
         let req = AcquireLeaseRequest {
@@ -500,7 +527,7 @@ pub(crate) async fn qualified_helper(
         }
         let _ = state.release_lease(lease.token).await;
     }
-    Err(blocked.unwrap_or(waiting))
+    Err(fallback::why_blocked(blocked.unwrap_or(waiting), &skips))
 }
 
 pub(crate) struct Headroom {
@@ -531,6 +558,7 @@ async fn headroom(
     }
     let limit = SummaryLimit {
         usage: account.usage.as_ref().ok_or("meter")?,
+        plan: meter.identity.plan.as_deref().ok_or("meter")?,
         windows: meter.windows,
         max,
     };
@@ -558,7 +586,7 @@ async fn headroom(
     let now = DaemonState::now_secs();
     let fits = match account.provider {
         ProviderKind::Claude => helper_fits(&fit, quote, now, &limit),
-        _ => fallback::matches_report(account, &fit, quote, max, now),
+        _ => fallback::matches_report(account, limit.plan, &fit, quote, max, now),
     };
     let fits = fits
         && state
@@ -576,6 +604,7 @@ async fn headroom(
 
 struct SummaryLimit<'a> {
     usage: &'a vapor_proto::UsageSnapshot,
+    plan: &'a str,
     windows: Option<SummaryWindows>,
     max: u64,
 }
@@ -595,7 +624,7 @@ impl SummaryLimit<'_> {
             && self.usage.weekly.as_ref().is_none_or(|w| w.used.0 <= 9_500)
     }
 
-    fn permits(&self, buckets: &[&Value], quote: CapacityQuote) -> bool {
+    fn permits_sparse(&self, buckets: &[&Value], quote: CapacityQuote) -> bool {
         const TWO_FUEL: u64 = 2_000_000;
         match self.windows {
             Some(SummaryWindows::SessionAndWeek) if self.usage.five_hour.is_some() => {}
@@ -616,6 +645,14 @@ impl SummaryLimit<'_> {
             return false;
         }
         let required = (2 * self.max + quote.charged_since) as f64 / 1_000_000.0;
+        self.covers(buckets, |b| {
+            b["fit"] == "yes" || (b["fit"] == "unknown" && enough_fuel(b, required))
+        })
+    }
+
+    // Trail can omit a window whose reset is missing. Even a calibrated fit
+    // needs to cover every shared limit on the login's current plan.
+    fn covers(&self, buckets: &[&Value], fits: impl Fn(&Value) -> bool) -> bool {
         let matches = |name: &str, meter: &vapor_proto::QuotaWindow| {
             buckets.iter().any(|b| {
                 b["provider"] == "anthropic"
@@ -625,7 +662,7 @@ impl SummaryLimit<'_> {
                     && b["conflicting_plan"] == false
                     && b["used_percent"].as_f64() == Some(f64::from(meter.used.0) / 100.0)
                     && b["resets_at"].as_u64() == meter.resets_at_secs
-                    && (b["fit"] == "yes" || (b["fit"] == "unknown" && enough_fuel(b, required)))
+                    && fits(b)
             })
         };
         buckets.len() == 1 + usize::from(self.usage.five_hour.is_some())
@@ -657,20 +694,25 @@ fn enough_fuel(bucket: &Value, required: f64) -> bool {
 }
 
 fn helper_fits(fit: &Value, quote: CapacityQuote, now: u64, limit: &SummaryLimit<'_>) -> bool {
-    let Some(applicable) = current_buckets(fit, quote, now) else {
+    let Some(applicable) = current_buckets(fit, limit.plan, quote, now) else {
         return false;
     };
     if !limit.has_room(quote) {
         return false;
     }
     match fit["fit"].as_str() {
-        Some("yes") => applicable.iter().all(|b| b["fit"] == "yes"),
-        Some("unknown") => limit.permits(&applicable, quote),
+        Some("yes") => limit.covers(&applicable, |b| b["fit"] == "yes"),
+        Some("unknown") => limit.permits_sparse(&applicable, quote),
         _ => false,
     }
 }
 
-fn current_buckets(fit: &Value, quote: CapacityQuote, now: u64) -> Option<Vec<&Value>> {
+fn current_buckets<'a>(
+    fit: &'a Value,
+    plan: &str,
+    quote: CapacityQuote,
+    now: u64,
+) -> Option<Vec<&'a Value>> {
     let buckets = fit["buckets"].as_array()?;
     let applicable: Vec<_> = buckets
         .iter()
@@ -681,6 +723,7 @@ fn current_buckets(fit: &Value, quote: CapacityQuote, now: u64) -> Option<Vec<&V
         || fit["conflicting_observations"] != 0
         || !applicable.iter().all(|b| {
             b["stale"] == false
+                && b["plan"] == plan
                 && b["observed_at"].as_u64() == Some(quote.observed_at)
                 && b["resets_at"].as_u64().is_some_and(|n| n > now)
         })
@@ -712,7 +755,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     };
     let bucket = |name: &str, window: &QuotaWindow| {
         json!({
-            "provider":"anthropic", "bucket":name, "used_percent":window.used.0 / 100,
+            "provider":"anthropic", "bucket":name, "plan":"max_20x", "used_percent":window.used.0 / 100,
             "resets_at":window.resets_at_secs, "historical_plan":false, "model_scope":"shared",
             "observed_at":observed, "fit":"unknown", "conflicting_plan":false, "stale":false,
             "fuel_range_at_observation":null, "validation":{"spans":0,"held_out":0},
@@ -734,6 +777,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
             observed + 1,
             &SummaryLimit {
                 usage,
+                plan: "max_20x",
                 windows,
                 max,
             },
@@ -771,6 +815,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
             usage.observed_at_secs + 1,
             &SummaryLimit {
                 usage,
+                plan: "max_20x",
                 windows: parsed.summary_windows,
                 max: 2_000_000,
             },
@@ -791,6 +836,7 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
         ("/has_reference_price", json!(false)),
         ("/conflicting_observations", json!(1)),
         ("/buckets/0/fit", json!("no")),
+        ("/buckets/0/plan", json!("max_5x")),
         ("/buckets/0/stale", json!(true)),
         ("/buckets/0/model_scope", json!("unknown")),
         ("/buckets/0/observed_at", json!(observed - 1)),
@@ -807,8 +853,47 @@ fn automatic_summaries_can_start_with_native_headroom_before_calibration() {
     }
     let mut short = report.clone();
     short["buckets"].as_array_mut().unwrap().remove(0);
+    let calibrated = |mut report: Value| {
+        report["fit"] = json!("yes");
+        for bucket in report["buckets"].as_array_mut().unwrap() {
+            bucket["fit"] = json!("yes");
+        }
+        report
+    };
+    let complete = calibrated(report.clone());
+    assert!(fits(&complete, &meter, both, 3_000_000, 0));
+    let only_week = calibrated(short.clone());
+    assert!(
+        !permitted(&only_week),
+        "an estimate for the week alone cannot cover the session limit"
+    );
+    let mut extra = complete.clone();
+    let mut previous = complete["buckets"][0].clone();
+    previous["plan"] = json!("max_5x");
+    previous["fit"] = json!("no");
+    previous["historical_plan"] = json!(true);
+    extra["buckets"].as_array_mut().unwrap().push(previous);
+    assert!(permitted(&extra));
+    extra["buckets"][2] = complete["buckets"][0].clone();
+    assert!(!permitted(&extra), "a shared meter appears twice");
+    for (field, value) in [
+        ("plan", json!("max_5x")),
+        ("conflicting_plan", json!(true)),
+        ("historical_plan", json!(true)),
+        ("provider", json!("openai")),
+        ("model_scope", json!("unknown")),
+        ("bucket", json!("weekly")),
+        ("used_percent", json!(31)),
+        ("resets_at", json!(observed + 100)),
+        ("fit", json!("unknown")),
+    ] {
+        let mut bad = complete.clone();
+        bad["buckets"][0][field] = value;
+        assert!(!permitted(&bad), "{field}");
+    }
     let mut weekly = meter.clone();
     weekly.five_hour = None;
+    assert!(fits(&only_week, &weekly, week, 3_000_000, 0));
     assert!(
         !permitted(&short),
         "a partial report cannot replace the native reading"
@@ -1081,7 +1166,7 @@ impl Job<'_> {
         if let Some(summary) = attempt.turn_only {
             // Preserve the last verified revision just as for local excerpts.
             source(self, true).await?;
-            let summary = cleaned(&summary);
+            let summary = turn_label(summary.outcome, &summary.text);
             return self.publish_local(record, generation, prev, summary).await;
         }
         let digest = attempt.digest.ok_or("unqualified")?;
@@ -1089,13 +1174,7 @@ impl Job<'_> {
         source(self, true).await?;
         self.verify_context(&record, generation, prev).await?;
         let text = DigestText {
-            // The approved digest already found exact question spans. Reuse
-            // its classification without a second call or storing the quotes.
-            short_turn: if digest.asks.is_empty() {
-                cleaned(&digest.turn_summary)
-            } else {
-                cleaned(&format!("Possible question · {}", digest.turn_summary))
-            },
+            short_turn: turn_label(digest.outcome, &digest.turn_summary),
             chapter: ChapterText {
                 title: cleaned(&digest.chapter_title),
                 summary: cleaned(&digest.chapter_summary),
@@ -1360,6 +1439,7 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
     match reason {
         "model" => Some(SummaryResult::Model),
         "capacity" => Some(SummaryResult::Capacity),
+        "credits" => Some(SummaryResult::Credits),
         "login" => Some(SummaryResult::Login),
         "price" => Some(SummaryResult::Price),
         "meter" => Some(SummaryResult::Meter),
@@ -1421,6 +1501,51 @@ pub(crate) async fn generate(
         Err(reason) => Err(reason),
     }
 }
+
+// [sessions.chapters] A label shares the history limit with the turn.
+#[test]
+fn a_label_fits_even_when_the_summary_uses_every_character() {
+    use vapor_proto::chapters::DigestOutcome::*;
+    let full = "界".repeat(512);
+    for (outcome, prefix) in [
+        (Partial, "Work remains · "),
+        (Asked, "Possible question · "),
+        (Stuck, "Blocked · "),
+        (Failed, "Failed · "),
+    ] {
+        let room = 512 - prefix.chars().count();
+        let exact = "界".repeat(room);
+        assert_eq!(turn_label(outcome, &exact), format!("{prefix}{exact}"));
+        let line = turn_label(outcome, &full);
+        assert_eq!(line.chars().count(), 512);
+        assert_eq!(line, format!("{prefix}{}…", "界".repeat(room - 1)));
+    }
+    for outcome in [Done, Answered] {
+        assert_eq!(turn_label(outcome, &full), full);
+    }
+}
+
+// [sessions.chapters] Keep progress and dependencies visible even if the
+// helper led with a successful part of the turn.
+#[test]
+fn summaries_distinguish_a_partial_success_and_a_wait_from_completion() {
+    use vapor_proto::chapters::DigestOutcome::*;
+    let text = "The build passed.";
+    assert_eq!(
+        turn_label(Partial, text),
+        "Work remains · The build passed."
+    );
+    assert_eq!(turn_label(Stuck, text), "Blocked · The build passed.");
+    assert_eq!(turn_label(Failed, text), "Failed · The build passed.");
+    assert_eq!(
+        turn_label(Asked, text),
+        "Possible question · The build passed."
+    );
+    for outcome in [Done, Answered] {
+        assert_eq!(turn_label(outcome, text), text);
+    }
+}
+
 #[test]
 fn a_codex_rendering_placeholder_never_leads_the_pending_turn() {
     let placeholder = "Unable to render here.";

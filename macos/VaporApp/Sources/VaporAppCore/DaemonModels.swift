@@ -4,7 +4,7 @@
 import Foundation
 
 /// Wire format version for `GET /v1/home/feed?format=...`, matching `vapor_proto::home::FORMAT`.
-public let homeWireFormat: UInt32 = 10
+public let homeWireFormat: UInt32 = 16
 
 public enum RexState: String, Codable, Equatable, Sendable {
     case connected
@@ -23,10 +23,12 @@ public enum RexState: String, Codable, Equatable, Sendable {
 
 public enum NeedKind: String, Codable, Equatable, Sendable {
     case question
+    case checkSession = "check_session"
     case permission
     case signIn = "sign_in"
     case usage
     case review
+    case missionResult = "mission_result"
     case unknown
 
     public init(from decoder: Decoder) throws {
@@ -148,7 +150,7 @@ public struct Need: Equatable, Sendable, Decodable {
 
     /// True when work is blocked waiting for a person's decision or sign-in.
     public var isBlocking: Bool {
-        kind != .review
+        kind != .review && kind != .missionResult
     }
 
     /// Session or mission ID that opens this item in Rex.

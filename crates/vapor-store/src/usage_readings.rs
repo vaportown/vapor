@@ -131,7 +131,9 @@ fn same(old: &QuotaWindow, new: &QuotaWindow) -> bool {
         (Some(a), Some(b)) => a.abs_diff(b) <= SAME_RESET_SECS,
         (a, b) => a == b,
     };
-    old.used == new.used && (resets || new.used == BasisPoints::ZERO)
+    old.window_secs == new.window_secs
+        && old.used == new.used
+        && (resets || new.used == BasisPoints::ZERO)
 }
 
 /// Allow a small difference between the provider's clock and ours.
@@ -166,7 +168,8 @@ impl VaporStore {
             .iter()
             .find(|g| is_third_party_group_name(&g.name))
             .and_then(|g| g.weekly.as_ref().map(|w| (w, g.five_hour.as_ref())));
-        if usage.weekly.is_none() && third_party.is_none() {
+        let (long, five_hour) = usage.shared_limits();
+        if long.is_none() && third_party.is_none() {
             return Ok(());
         }
         let latest = latest_reading_time(now);
@@ -174,9 +177,8 @@ impl VaporStore {
         if at > latest {
             return Ok(());
         }
-        let five_hour = usage.five_hour.as_ref();
         self.write_tx(|conn| {
-            if let Some(weekly) = &usage.weekly {
+            if let Some(weekly) = long {
                 keep_window_reading(conn, id.0.as_str(), at, weekly, five_hour, latest)?;
             }
             if let Some((tp_weekly, tp_five)) = third_party {
@@ -291,6 +293,19 @@ mod tests {
                     .collect()
             })
         }
+    }
+
+    #[test]
+    fn a_monthly_limit_has_its_own_history_even_at_the_same_percentage() {
+        let kept = Kept::new();
+        let month = |n| percent(n, RESET, 30 * 86_400);
+        kept.read(NOW, percent(10, RESET, 604_800), None);
+        kept.read(NOW + 180, None, month(10));
+        kept.read(NOW + 360, None, month(20));
+        assert_eq!(kept.runs(0), [(0, 0, 10), (180, 180, 10), (360, 360, 20)]);
+        let all = kept.0.usage_readings(0, NOW + 360).unwrap();
+        assert_eq!(all[&kept.1][1].weekly, month(10).unwrap());
+        assert!(all[&kept.1][1].five_hour.is_none());
     }
 
     #[test]

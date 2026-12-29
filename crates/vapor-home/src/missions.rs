@@ -1,22 +1,17 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! The list of missions. Each has one row: what it is called, the code of its repository, what
-//! it used in the last seven days, and what it does or when Vapor looks at it again. A bar
-//! compares the active ones with each other. Where every mission can have two rows, the title
-//! has the first one almost for itself, and the manager's last word stands in the second.
+//! Each mission tile shows its title, project, and state above the manager's
+//! latest update and seven days of fuel. A bar compares active missions.
 //!
-//! The list only looks. Enter opens the mission's chat, which is where the person changes it.
-//! Right shows more in place: the brief, what it used, its workers, the newest lines of its
-//! log, and the few things that can be done from here.
-//!
-//! The preview tells the whole story: the brief, the manager's last word, what each worker
-//! does, and the log.
+//! Tap a mission or press Enter to read its brief and log. Opening the
+//! detail puts actions and worker links above the updates.
 
+use crate::controls::{ChoiceRows, pill_rows};
 use crate::fit::{self, Token};
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
-    age, cut, wrap,
+    CellWidth, Code, Cx, Did, Foot, From, Group, HEAD, Head, Key, Line, Part, Piece, Tap, Then,
+    Tiles, Tone, Which, age, cut, wrap,
 };
 use crate::{queue, tiles};
 use vapor_core::usage_outlook::{clock, short, until, when};
@@ -63,6 +58,8 @@ pub struct Missions {
     index: usize,
     /// Shows more of the mission that has the highlight.
     more: bool,
+    /// Tapping back to the Missions tab restores the brief for the same row.
+    resume_brief: bool,
     /// Which of its actions is highlighted.
     action: Action,
     /// Shows the archived missions.
@@ -202,6 +199,10 @@ const fn active(mission: &Mission) -> bool {
         && !(matches!(mission.state, MissionState::Done | MissionState::NeedsYou)
             && mission.auto_stop.is_some()
             && mission.next_check.is_none())
+}
+
+pub(crate) fn any_active(home: &Home) -> bool {
+    home.missions.iter().any(active)
 }
 
 /// For a week after the last archive, the heading stays, so that the mission is within reach.
@@ -382,13 +383,11 @@ struct Scale {
 }
 
 impl Scale {
-    fn of(missions: &[&Mission]) -> Self {
-        let known = missions.iter().filter_map(|m| Some((active(m), week(m)?)));
-        let compared = known.clone().filter(|(active, _)| *active).map(|(_, n)| n);
-        Self {
-            most: compared.clone().max().filter(|_| compared.count() > 1),
-            digits: known.map(|(_, n)| few(n).len()).max().unwrap_or(0),
-        }
+    fn bars(home: &Home) -> Self {
+        // Only compare active missions. A single reading has nothing to compare with.
+        let mut compared = home.missions.iter().filter(|m| active(m)).filter_map(week);
+        let most = compared.next().zip(compared.max()).map(|(a, b)| a.max(b));
+        Self { most, digits: 0 }
     }
 
     /// How much of the most this one used, in percent. A paused one is compared with nothing.
@@ -452,14 +451,59 @@ fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     let title = one_line(&mission.title);
     // The sign and the cell after it have theirs already.
     let least = usize::from(cx.width).saturating_sub(2 + DOES);
-    let least = title.width().min(least);
-    let title = Token::title(Tone::Title, title, least).gap(" ");
-    let left = vec![Token::of(sign(mission, home)), title];
+    let mut least = title.width().min(least);
+    let mut right = Vec::new();
     let mut state = state(mission, cx);
-    if cx.narrow() {
+    if cx.tiles {
+        let project = match crate::names::last(&mission.folder) {
+            "" | "~" | "/" => mission.code.as_str(),
+            project => project,
+        };
+        if !project.is_empty() {
+            let (tone, badge) = tiles::project(project, 12);
+            least = least.min(16);
+            right.push(Token::new(tone, badge).or(10, ""));
+            state = state.gap("  ");
+        }
+    } else if cx.narrow() {
         state = state.tap(format!("details {}", mission.id));
     }
-    fit::line(left, vec![state], cx.width)
+    right.push(state);
+    let title = Token::title(Tone::Title, title, least).gap(" ");
+    let left = vec![Token::of(sign(mission, home)), title];
+    fit::line(left, right, cx.width)
+}
+
+/// The right edge aligns the fuel across tiles. Keep room for the update
+/// before adding the next check or the comparison bar.
+fn update(mission: &Mission, home: &Home, cx: &Cx) -> Line {
+    let width = cx.width.saturating_sub(2);
+    let mut words = status(mission);
+    if words.is_empty() {
+        words = mission.every.map(every).unwrap_or_else(|| models(mission));
+    }
+    let mut right = Vec::new();
+    if mission.state != MissionState::Resting
+        && let Some(next) = check(mission, cx)
+    {
+        right.push(Token::new(Tone::Dim, next).or(1, ""));
+    }
+    if let Some(used) = week(mission).filter(|_| mission.state != MissionState::Archived) {
+        if cx.width >= 36
+            && let Some(part) = Scale::bars(home).part(mission)
+        {
+            right.push(Token::of(bar(part, BAR[1])).gap("  "));
+        }
+        right.push(Token::new(warns(mission), format!("{}f", few(used))).gap(" "));
+    }
+    let least = words
+        .width()
+        .min(16)
+        .min(usize::from(width.saturating_sub(9)));
+    Line {
+        indent: 2,
+        ..fit::line(vec![Token::title(Tone::Dim, words, least)], right, width)
+    }
 }
 
 /// The second row: where it works, what it used, and these words, as many as fit.
@@ -489,8 +533,7 @@ fn below(mission: &Mission, scale: Scale, words: &str, cx: &Cx, more: bool) -> L
         Token::title(Tone::Dim, words, 8),
     ];
     let width = cx.width.saturating_sub(2).min(LONGEST as u16);
-    // [missions.list] Keep the title for opening the chat. The second row
-    // also has a way to read the brief and log without an arrow key.
+    // [missions.list] Show the way back on the row the person tapped.
     let mut right = Vec::new();
     if cx.narrow() {
         let (label, short) = if more {
@@ -590,7 +633,9 @@ fn voice(entry: &LogLine) -> Tone {
 
 /// The log for the preview: when, who, and what.
 fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
-    let width = usize::from(cx.width.saturating_sub(LOG));
+    // On a phone, the time and author would leave only a few cells for the entry.
+    let column = if cx.tiles && cx.narrow() { 2 } else { LOG };
+    let width = usize::from(cx.width.saturating_sub(column));
     let mut lines = Vec::new();
     for entry in &mission.log {
         let time = tiles::time(entry.at, cx.now, cx.utc_offset);
@@ -604,9 +649,12 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
         let by = cut(&entry.by, NAME - 1);
         let by = format!("  {by}{}", " ".repeat(NAME - by.width()));
         let mut head = vec![Piece::new(Tone::Dim, time), Piece::new(Tone::Dim, by)];
+        if column == 2 {
+            lines.push(under(std::mem::take(&mut head)));
+        }
         let tone = voice(entry);
         for row in tiles::start(&tiles::plain(&entry.text), width, ENTRY) {
-            let indent = if head.is_empty() { LOG } else { 2 };
+            let indent = if head.is_empty() { column } else { 2 };
             let mut left = std::mem::take(&mut head);
             left.push(Piece::new(tone, row));
             lines.push(Line {
@@ -666,6 +714,9 @@ impl Missions {
     /// how many there are and never on what they say, so nothing moves by itself.
     fn shown(&self, missions: &[&Mission], cx: &Cx) -> (usize, Vec<usize>) {
         let all = missions.len();
+        if cx.tiles {
+            return (2, (0..all).collect());
+        }
         // The open list can have the rows of all the other parts. The details of one mission
         // leave the others as they are, unless nobody says how many rows there are.
         let (open, room) = match cx.room {
@@ -709,8 +760,10 @@ impl Missions {
         if !shown.is_empty() && shown.len() < missions.len() {
             rows.push(Row::Rest);
         }
-        if self.open && !archived.is_empty() {
-            rows.push(Row::Archived);
+        if (self.open || cx.tiles) && !archived.is_empty() {
+            if !cx.tiles {
+                rows.push(Row::Archived);
+            }
             if self.archived {
                 rows.extend(archived.into_iter().flat_map(mission));
             }
@@ -743,6 +796,7 @@ impl Missions {
         self.action = Action::Open;
         if old.as_deref() != self.chosen() {
             self.more = false;
+            self.resume_brief = false;
         }
         // The rows of the mission above may have gone away, so this one moved up.
         self.find(home, cx);
@@ -760,6 +814,16 @@ impl Missions {
             (self.at, self.index) = (row, index);
         } else {
             self.go(home, cx, self.index);
+        }
+    }
+
+    /// The grid scrolls to the newest archived mission when the heading opens it.
+    fn toggle_archive(&mut self, home: &Home, cx: &Cx) {
+        if self.archived {
+            self.fold(home, cx);
+        } else if let Some(first) = in_order(home, true).first() {
+            self.archived = true;
+            self.go_to(Row::Mission(first.id.clone()), home, cx);
         }
     }
 
@@ -812,7 +876,11 @@ impl Missions {
         lines[0].marked = cx.focused && self.at == Row::Mission(id.into());
         if let Some(scale) = scale {
             // The details begin with the same words, and there they are whole.
-            let words = if more { String::new() } else { status(mission) };
+            let words = if more && !cx.tiles {
+                String::new()
+            } else {
+                status(mission)
+            };
             let below = below(mission, scale, &words, cx, more);
             lines.extend(Some(below).filter(|row| !more || !row.left.is_empty()));
         }
@@ -827,16 +895,24 @@ impl Missions {
         lines
     }
 
+    fn detail_width(cx: &Cx) -> usize {
+        usize::from(cx.width).saturating_sub(2).min(LONGEST)
+    }
+
     fn details(&self, mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
-        let id = mission.id.as_str();
-        let width = usize::from(cx.width).saturating_sub(2).min(LONGEST);
+        if cx.tiles {
+            let mut lines = self.actions(mission, cx, home);
+            lines.extend(self.workers(mission, home, cx));
+            return lines;
+        }
+        let width = Self::detail_width(cx);
         let status = status(mission);
         let mut lines: Vec<_> = words_in(Tone::Text, wrap(&status, width, 0)).collect();
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty();
         if has_work {
-            lines.extend(self.actions(mission, width, cx, home));
+            lines.extend(self.actions(mission, cx, home));
             lines.extend(work);
         }
         // Its first line stands above as long as the manager has said nothing.
@@ -846,6 +922,34 @@ impl Missions {
         let brief = brief.skip(known).collect::<Vec<_>>().join("\n");
         lines.extend(words_in(Tone::Dim, tiles::start(&brief, width, BRIEF)));
         lines.extend(facts(mission, width, cx));
+        lines.extend(self.workers(mission, home, cx));
+        lines.extend(
+            mission
+                .waiting
+                .iter()
+                .map(|words| under(vec![waits(words)])),
+        );
+        // The newest entry often is the status, which stands above.
+        let newest = mission.log.first().map(|entry| one_line(&entry.text));
+        let known = newest.is_some_and(|text| text == status);
+        for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
+            let mut head = format!("{:<4} ", age(cx.now, entry.at));
+            // In a narrow pane, the words need all the room.
+            if cx.width >= ROOMY {
+                head += &format!("{:<9} ", cut(&entry.by, 9));
+            }
+            let text = Piece::new(voice(entry), one_line(&entry.text));
+            lines.push(under(vec![Piece::new(Tone::Dim, head), text]));
+        }
+        if !has_work {
+            lines.extend(self.actions(mission, cx, home));
+        }
+        lines
+    }
+
+    fn workers(&self, mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
+        let id = mission.id.as_str();
+        let mut lines = Vec::new();
         for session in open_workers(mission, home) {
             let title = Piece::new(Tone::Text, session.title.as_str());
             let mut line = under(vec![
@@ -867,48 +971,24 @@ impl Missions {
                 .push(Piece::new(Tone::Dim, age(cx.now, session.updated)));
             lines.push(line);
         }
-        lines.extend(
-            mission
-                .waiting
-                .iter()
-                .map(|words| under(vec![waits(words)])),
-        );
-        // The newest entry often is the status, which stands above.
-        let newest = mission.log.first().map(|entry| one_line(&entry.text));
-        let known = newest.is_some_and(|text| text == status);
-        for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
-            let mut head = format!("{:<4} ", age(cx.now, entry.at));
-            // In a narrow pane, the words need all the room.
-            if cx.width >= ROOMY {
-                head += &format!("{:<9} ", cut(&entry.by, 9));
-            }
-            let text = Piece::new(voice(entry), one_line(&entry.text));
-            lines.push(under(vec![Piece::new(Tone::Dim, head), text]));
-        }
-        if !has_work {
-            lines.extend(self.actions(mission, width, cx, home));
-        }
         lines
     }
 
     /// The pills, in as many rows as they need.
-    fn actions(&self, mission: &Mission, width: usize, cx: &Cx, home: &Home) -> Vec<Line> {
+    fn actions(&self, mission: &Mission, cx: &Cx, home: &Home) -> Vec<Line> {
         let id = mission.id.as_str();
+        let width = Self::detail_width(cx);
         let marked = cx.focused && self.at == Row::Mission(id.into());
-        let mut rows: Vec<Vec<Piece>> = Vec::new();
-        for action in Action::available(mission, home) {
+        let pills = Action::available(mission, home).map(|action| {
             let on = marked && action == self.action;
             let tone = if on { Tone::On } else { Tone::Text };
-            let pill = Piece::tap(tone, action.word(), format!("action {} {id}", action.key()));
-            let taken = |row: &Vec<Piece>| row.iter().map(Piece::width).sum::<usize>();
-            match rows.last_mut() {
-                Some(row) if taken(row) + 2 + pill.width() <= width => {
-                    row.extend([Piece::new(Tone::Text, "  "), pill]);
-                }
-                _ => rows.push(vec![pill]),
-            }
+            Piece::tap(tone, action.word(), format!("action {} {id}", action.key()))
+        });
+        let mut rows = pill_rows(pills.collect(), width, false);
+        for row in &mut rows {
+            row.indent = 2;
         }
-        rows.into_iter().map(under).collect()
+        rows
     }
 
     /// The action this many places to the right of the highlighted one.
@@ -961,6 +1041,62 @@ impl Part for Missions {
         Some(head.right(archived.into_iter().collect()).tap("count"))
     }
 
+    fn tiles(&self, home: &Home, cx: &Cx) -> Tiles {
+        if !cx.tiles || !any(home, cx.now) {
+            return Tiles::default();
+        }
+        let mut groups = Vec::new();
+        for archived in [false, true]
+            .into_iter()
+            .filter(|archived| !archived || self.archived)
+        {
+            let missions = in_order(home, archived);
+            if missions.is_empty() {
+                continue;
+            }
+            let name = archived.then(|| {
+                let mut line = Line::heading("archived", format!("{} archived", missions.len()));
+                line.tap = Some(Tap("archived".into()));
+                line
+            });
+            groups.push(Group {
+                name,
+                items: missions.iter().map(|m| m.id.clone()).collect(),
+                ..Group::default()
+            });
+        }
+        Tiles {
+            groups,
+            at: self.chosen().map(str::to_owned),
+            ..Tiles::default()
+        }
+    }
+
+    fn tile(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
+        let Some(mission) = by_id(home, key) else {
+            return Vec::new();
+        };
+        let mut lines = vec![titled(mission, home, cx), update(mission, home, cx)];
+        for line in &mut lines {
+            line.key = key.into();
+            line.tap = Some(Tap(format!("mission {key}")));
+        }
+        lines
+    }
+
+    fn go_to(&mut self, key: &str, home: &Home, cx: &Cx) {
+        if let Some(mission) = by_id(home, key) {
+            self.go_to(Row::Mission(mission.id.clone()), home, cx);
+        } else if key == HEAD
+            && home
+                .missions
+                .iter()
+                .any(|m| m.state == MissionState::Archived)
+        {
+            self.go_to(Row::Head, home, cx);
+        }
+    }
+
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         if !any(home, cx.now) {
             return Vec::new();
@@ -968,7 +1104,15 @@ impl Part for Missions {
         let missions = in_order(home, false);
         let (each, shown) = self.shown(&missions, cx);
         // All of them make the columns, so nothing moves when the list opens.
-        let scale = Scale::of(&missions);
+        let scale = Scale {
+            digits: missions
+                .iter()
+                .filter_map(|m| week(m))
+                .map(|n| few(n).len())
+                .max()
+                .unwrap_or(0),
+            ..Scale::bars(home)
+        };
         let (mut rows, two) = match each {
             2 => (
                 missions.iter().map(|m| titled(m, home, cx)).collect(),
@@ -1025,6 +1169,7 @@ impl Part for Missions {
             let all = in_order(home, false).len();
             let does = match self.at {
                 Row::Archived if self.archived => does("hide archived"),
+                Row::Head if cx.tiles && self.archived => does("hide archived"),
                 Row::Head if self.open => does("show less"),
                 Row::Rest => does("show all"),
                 Row::Head if self.rows(home, cx).len() <= all => does("show all"),
@@ -1037,6 +1182,7 @@ impl Part for Missions {
         };
         let does = match (&self.at, self.action) {
             (Row::Worker(..), _) => does("open session"),
+            _ if !self.more => does("details"),
             (_, action) => does(&action.word().trim().to_lowercase()),
         };
         let mut left = Vec::new();
@@ -1067,16 +1213,43 @@ impl Part for Missions {
         }
         // The pane may have another size since the last key.
         self.find(home, cx);
-        let last = self.rows(home, cx).len() - 1;
+        if self.more
+            && !key.shift
+            && matches!(key.code, Code::Up | Code::Down)
+            && let Row::Mission(id) = &self.at
+            && let Some(mission) = by_id(home, id)
+            && let Some(next) = ChoiceRows::new(&self.actions(mission, cx, home)).step(key.code)
+            && let Some(action) = Action::available(mission, home).nth(next)
+        {
+            self.action = action;
+            return Did::Done;
+        }
+        let rows = self.rows(home, cx);
+        let last = rows.len() - 1;
         let (each, _) = self.shown(&in_order(home, false), cx);
         let page = (usize::from(cx.rows) / each).max(1);
         match (key.code, self.at.clone()) {
+            // Stay inside the detail until the person goes back to the grid.
+            (Code::Up, Row::Mission(_)) | (Code::Right, Row::Worker(..))
+                if cx.tiles && self.more =>
+            {
+                return Did::Done;
+            }
+            (Code::Down, _)
+                if cx.tiles
+                    && self.more
+                    && !matches!(rows.get(self.index + 1), Some(Row::Worker(..))) =>
+            {
+                return Did::Done;
+            }
             (Code::Up, _) if self.index == 0 => return Did::Pass,
             (Code::Down, _) if self.index == last => return Did::Pass,
             (Code::Up, _) => self.go(home, cx, self.index - 1),
             (Code::Down, _) => self.go(home, cx, self.index + 1),
+            (Code::Enter | Code::Right, Row::Mission(_)) if !self.more => self.more = true,
             (Code::Enter, Row::Mission(id)) => return carry_out(&id, self.action),
             (Code::Enter, Row::Worker(_, session)) => return open_session(&session),
+            (Code::Enter, Row::Head) if cx.tiles => self.toggle_archive(home, cx),
             (Code::Enter, Row::Head) if self.open => self.fold(home, cx),
             (Code::Enter, Row::Head | Row::Rest) => self.unfold(home, cx),
             (Code::Enter, Row::Archived) => self.archived = !self.archived,
@@ -1085,7 +1258,6 @@ impl Part for Missions {
             (Code::Right, Row::Head | Row::Rest) => self.unfold(home, cx),
             (Code::Right, Row::Archived) => self.archived = true,
             (Code::Left, Row::Archived) => self.archived = false,
-            (Code::Right, Row::Mission(_)) if !self.more => self.more = true,
             (Code::Right, Row::Mission(id)) => self.action = self.beside(&id, 1, home),
             (Code::Left, Row::Mission(id)) if self.action != Action::Open => {
                 self.action = self.beside(&id, -1, home);
@@ -1093,6 +1265,12 @@ impl Part for Missions {
             (Code::Left | Code::Esc, Row::Mission(id) | Row::Worker(id, _)) if self.more => {
                 self.more = false;
                 self.go_to(Row::Mission(id), home, cx);
+            }
+            (Code::Esc, _) if cx.tiles && self.archived => self.fold(home, cx),
+            (Code::PageUp | Code::PageDown, _)
+                if self.more && (cx.tiles || cx.beside.is_some()) =>
+            {
+                return Did::Pass;
             }
             _ if !self.open => return Did::Pass,
             (Code::PageUp, _) => self.go(home, cx, self.index.saturating_sub(page)),
@@ -1110,6 +1288,7 @@ impl Part for Missions {
             return Did::Pass;
         }
         match tap.0.split_once(' ').unwrap_or((&tap.0, "")) {
+            ("count" | "archived", _) if cx.tiles => self.toggle_archive(home, cx),
             ("count", _) if self.open => self.fold(home, cx),
             ("count" | "rest", _) => self.unfold(home, cx),
             ("archived", _) => {
@@ -1130,15 +1309,9 @@ impl Part for Missions {
                 self.go_to(Row::Mission(id.into()), home, cx);
                 self.more = true;
             }
-            ("details", id) if by_id(home, id).is_some() => {
+            ("details" | "mission", id) if by_id(home, id).is_some() => {
                 self.go_to(Row::Mission(id.into()), home, cx);
                 self.more = !self.more;
-            }
-            ("mission", id) => {
-                if self.chosen() != Some(id) {
-                    self.go_to(Row::Mission(id.into()), home, cx);
-                }
-                return open_session(id);
             }
             ("open", id) => return open_session(id),
             ("action", of) => {
@@ -1157,6 +1330,7 @@ impl Part for Missions {
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
         match from {
             From::Tab if self.at != Row::Head => {
+                self.more = self.resume_brief;
                 self.action = Action::Open;
                 self.find(home, cx);
             }
@@ -1171,17 +1345,36 @@ impl Part for Missions {
         }
     }
 
+    fn leave(&mut self) {
+        // Only a tab switch can restore the brief. A list visit starts with inspection.
+        self.resume_brief = self.more;
+        self.more = false;
+        self.action = Action::Open;
+        if let Row::Worker(id, _) = &self.at {
+            self.at = Row::Mission(id.clone());
+        }
+    }
+
     fn open(&self) -> bool {
         self.open || self.more
+    }
+
+    fn inspected(&self) -> Option<&str> {
+        self.chosen().filter(|_| self.more)
     }
 
     /// The title, and what the mission does, as in its row.
     fn preview_head(&self, key: &str, home: &Home, cx: &Cx) -> Option<Head> {
         let mission = by_id(home, key)?;
         let title = one_line(&mission.title);
-        let least = usize::from(Head::room(cx.width)).saturating_sub(DOES);
-        let title = Token::title(Tone::Title, &title, title.width().min(least));
-        let head = Head::about(sign(mission, home), vec![title]).tap(format!("open {key}"));
+        let mut left = Vec::new();
+        let mut least = usize::from(Head::room(cx.width)).saturating_sub(DOES);
+        if self.shows_more(mission) {
+            left.push(Token::new(Tone::Changed, "‹ Back").tap(format!("details {key}")));
+            least = least.saturating_sub(9);
+        }
+        left.push(Token::title(Tone::Title, &title, title.width().min(least)));
+        let head = Head::about(sign(mission, home), left).tap(format!("details {key}"));
         Some(head.right(vec![state(mission, cx)]))
     }
 
@@ -1192,6 +1385,16 @@ impl Part for Missions {
         let width = usize::from(cx.width).saturating_sub(2);
         let workers = open_workers(mission, home);
         let mut lines = Vec::new();
+        if cx.tiles && self.shows_more(mission) {
+            lines = self.details(mission, home, cx);
+            for row in &mut lines {
+                row.marked |= row
+                    .left
+                    .iter()
+                    .any(|piece| matches!(piece, Piece::Text { tone: Tone::On, .. }));
+            }
+            lines.push(Line::blank());
+        }
         // The list and the heading cut a long title, so here is the place to read it.
         let title = Piece::new(Tone::Title, one_line(&mission.title));
         let head = self.preview_head(key, home, cx);

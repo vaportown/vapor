@@ -66,9 +66,9 @@ const EVERYWHERE: &[Does] = &[
     ("↵", "Enter", "do what the row says"),
     ("Esc", "Esc", "go one step back"),
     ("^F", "Ctrl+F", "search the sessions"),
+    ("^L", "Ctrl+L", "fold or expand list"),
     ("^T", "Ctrl+T", "open views"),
     ("^O", "Ctrl+O", "preview session rows"),
-    ("?", "?", "show these keys"),
 ];
 
 /// Where a text can also be spoken. The page has it only on a machine that can listen.
@@ -87,7 +87,7 @@ const PARTS: [(Which, &[Does]); 5] = [
             ("/", "/", "commands"),
             ("@", "@", "names and files"),
             SPEAK,
-            ("^S", "Ctrl+S", "keep as the default"),
+            ("^S", "Ctrl+S", "save client default"),
             ("^G", "Ctrl+G", "write in your editor"),
             ("^C", "Ctrl+C", "clear, then quit"),
         ],
@@ -95,7 +95,7 @@ const PARTS: [(Which, &[Does]); 5] = [
     (
         Which::Queue,
         &[
-            ("← →", "← →", "choose an answer"),
+            ("↔↕", "← → ↑ ↓", "choose an answer"),
             ("L", "L", "decide later"),
             SPEAK,
         ],
@@ -104,12 +104,18 @@ const PARTS: [(Which, &[Does]); 5] = [
         Which::Sessions,
         &[
             ("/", "/", "find a session"),
-            ("→", "→", "show the chapters"),
+            ("→", "→", "chapters or next"),
             ("↵", "Enter", "read and reply"),
         ],
     ),
-    (Which::Missions, &[("→", "→", "details and actions")]),
-    (Which::Usage, &[("↵", "Enter", "what a login can do")]),
+    (Which::Missions, &[("↵", "Enter", "details and actions")]),
+    (
+        Which::Usage,
+        &[
+            ("↵", "Enter", "what a login can do"),
+            ("F4", "F4", "new session settings"),
+        ],
+    ),
 ];
 
 /// Cells for a key's sign, for its name, and for what it does, with the space after each.

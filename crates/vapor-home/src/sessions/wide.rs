@@ -38,6 +38,10 @@ impl Sessions {
             });
         }
         if !list.outside.is_empty() {
+            // A session opened from Updates can be in the folded group.
+            // Keep its tile in the grid while selected, without saving a new fold.
+            let selected = cx.focused
+                && matches!(&self.at, Item::Session(id) if list.outside.iter().any(|s| s.id == *id));
             let title = if self.outside_open {
                 "Outside Rex".to_owned()
             } else {
@@ -51,7 +55,7 @@ impl Sessions {
                 }),
                 items: ids(list.outside),
                 list: false,
-                last: !self.outside_open,
+                last: !self.outside_open && !selected,
             });
         }
         let empty = groups.is_empty();

@@ -5,7 +5,10 @@
 //! queued message may be typed into a wrapped session, whether to route it
 //! through `/btw` side-chat, and how to attach bidirectional reply handles.
 
-use vapor_proto::{MessageDeliveryMode, SessionDeliveryState, selection_effects::PREFIX};
+use vapor_proto::{
+    InboxMessage, MessageDeliveryMode, ProviderKind, SessionDeliveryState,
+    selection_effects::PREFIX,
+};
 
 /// Who queues lines for a session, by the first segment of a line's key. Add a
 /// new sender here, and the daemon's test that goes through every line asks
@@ -92,6 +95,38 @@ pub const fn can_deliver(
             }
         }
         MessageDeliveryMode::UrgentInterrupt => DeliveryDecision::DeliverMain,
+    }
+}
+
+/// How the message `id`, sent with `mode`, reaches a session of `client`.
+///
+/// A question goes on the side when the session's wrapper says that its client can take it there,
+/// and otherwise waits for the main prompt.
+///
+/// Claude Code has `/btw`, but answers it in a panel. The panel holds the keyboard until the
+/// person closes it, the conversation gets neither the question nor the answer, and the answer
+/// can't run `vapor msg reply`. A prompt typed during a turn does reach the model there, with the
+/// next tool result. So Claude Code gets a question that expires as an urgent message. A reminder
+/// doesn't expire and waits for the main prompt.
+#[must_use]
+pub fn mode_in_session(
+    id: &str,
+    mode: MessageDeliveryMode,
+    client: Option<ProviderKind>,
+    supports_btw: bool,
+) -> MessageDeliveryMode {
+    match (mode, client) {
+        (MessageDeliveryMode::BtwSideChat, Some(ProviderKind::Claude))
+            if InboxMessage::is_live(id, mode) =>
+        {
+            MessageDeliveryMode::UrgentInterrupt
+        }
+        (MessageDeliveryMode::BtwSideChat, client)
+            if !supports_btw || client == Some(ProviderKind::Claude) =>
+        {
+            MessageDeliveryMode::MainTurn
+        }
+        _ => mode,
     }
 }
 
@@ -239,6 +274,41 @@ mod tests {
             ),
             DeliveryDecision::Defer
         );
+    }
+
+    #[test]
+    fn claude_code_never_gets_a_side_question() {
+        use MessageDeliveryMode::{BtwSideChat, MainTurn, UrgentInterrupt};
+        use ProviderKind::{Antigravity, Claude, Codex};
+        for (id, client, supports_btw, reached) in [
+            ("msg/a", Some(Claude), true, UrgentInterrupt),
+            ("msg/a", Some(Claude), false, UrgentInterrupt),
+            ("reply/a/1", Some(Claude), true, UrgentInterrupt),
+            ("shepherd/a/review/1", Some(Claude), true, MainTurn),
+            ("shepherd/a/review/1", Some(Claude), false, MainTurn),
+            ("msg/a", Some(Codex), true, BtwSideChat),
+            ("shepherd/a/review/1", Some(Codex), true, BtwSideChat),
+            ("msg/a", Some(Antigravity), true, BtwSideChat),
+            ("msg/a", Some(Antigravity), false, MainTurn),
+            ("msg/a", None, true, BtwSideChat),
+            ("msg/a", None, false, MainTurn),
+        ] {
+            assert_eq!(
+                mode_in_session(id, BtwSideChat, client, supports_btw),
+                reached,
+                "{id} {client:?} {supports_btw}"
+            );
+            // Only a side question changes.
+            for mode in [MainTurn, UrgentInterrupt] {
+                assert_eq!(mode_in_session(id, mode, client, supports_btw), mode);
+            }
+        }
+        for client in [Claude, Codex, Antigravity] {
+            assert_eq!(
+                mode_in_session("msg/a", BtwSideChat, Some(client), true) == BtwSideChat,
+                client.supports_btw(),
+            );
+        }
     }
 
     #[test]

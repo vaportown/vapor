@@ -327,6 +327,10 @@ fn a_wrong_command_says_what_to_write() {
         (&["worker", "tell", "w2"], "Write what to tell"),
         (&["worker", "stop", "w2", "--model", "sol"], "new worker"),
         (&["worker", "start", "a", "--model", "gpt"], "called gpt"),
+        (
+            &["worker", "start", "a", "--model", "deepseek"],
+            "called deepseek",
+        ),
         (&["worker"], "worker start"),
         (&["edit"], "Say what to change"),
         (&["edit", "docs", "--json"], "Say what to change"),
@@ -746,7 +750,7 @@ fn auto_stop_create_edit_validation_and_show_output() {
     };
     let output = show(&shown, NOW, 0);
     assert!(
-        output.contains("Stops automatically when done, at most 3 checks, deadline 6:30pm"),
+        output.contains("Stops automatically when done, at most 3 manager checks, deadline 6:30pm"),
         "{output}"
     );
 }
@@ -838,6 +842,9 @@ fn preview_calls_out_early_stops_and_dependencies_without_running_them() {
     assert!(preview(&["--every", "30d", "--for", "5d"]).contains("first scheduled"));
     assert!(!preview(&["--every", "1d", "--for", "5d"]).contains("first scheduled"));
     assert!(preview(&["--until-done", "--until", "5d"]).contains("extension"));
+    let scheduled = preview(&["--every", "6h", "--until-done", "--max-checks", "3"]);
+    assert!(scheduled.contains("manager checks"));
+    assert!(!preview(&["--every", "6h", "--for", "1d"]).contains("manager checks"));
     let watch = preview(&["--github-run", "example/project#42", "--notify-only"]);
     assert!(watch.contains("gh api repos/example/project/actions/runs/42"));
     assert!(!watch.contains("worker folder"));

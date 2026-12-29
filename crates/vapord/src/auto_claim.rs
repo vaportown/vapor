@@ -140,7 +140,8 @@ while IFS= read -r line; do
             printf '{"id":%s,"result":{"account":{"type":"chatgpt","accountId":"seat","email":"%s@example.test","planType":"pro","workspaceName":"%s"}}}\n' "$id" "$email" "$workspace"
             continue
         fi
-        reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"pro"}}'
+        setting tier pro
+        reply='"result":{"account":{"type":"chatgpt","email":"seat@example.test","planType":"'"$value"'"}}'
         [ -f "$root/signed_out" ] && reply='"result":{"account":null,"requiresOpenaiAuth":true}' ;;
     *'"method":"account/rateLimits/read"'*)
         if [ -f "$root/reads" ]; then echo 1 >> "$root/reads"; fi
@@ -156,6 +157,11 @@ while IFS= read -r line; do
             value=$ends
         fi
         [ -f "$root/no_credit" ] && credits=''
+        if [ -f "$root/other_tier" ]; then
+            reply='"result":{"rateLimits":{"planType":"plus","secondary":{"usedPercent":10,"windowDurationMins":10080}}}'
+            printf '{"id":%s,%s}\n' "$id" "$reply"
+            continue
+        fi
         reply="\"result\":{\"rateLimits\":{\"secondary\":{\"usedPercent\":$used,\"windowDurationMins\":10080,\"resetsAt\":$((now + value))}},\"ordinaryUsageAllowed\":$allowed,\"rateLimitResetCredits\":{\"credits\":[$credits]}}" ;;
     *'"method":"account/rateLimitResetCredit/consume"'*)
         echo 1 >> "$root/consumed"
@@ -617,6 +623,18 @@ esac
         let row = state.local_snapshot().await.accounts.remove(0);
         assert_eq!(row.label, "seat@example.test (local)");
         assert_eq!(row.facets["vapor-native-login"]["plan"], "pro");
+        fixture.set("tier", "promax");
+        fixture.probe(&state).await;
+        let row = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(row.facets["vapor-native-login"]["plan"], "promax");
+        fixture.set("tier", "pro");
+        fixture.probe(&state).await;
+        let row = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(row.login_plan(), Some("Pro 200"));
+        fixture.set("other_tier", "");
+        fixture.probe(&state).await;
+        let row = state.local_snapshot().await.accounts.remove(0);
+        assert_eq!(row.login_plan(), None);
     }
 
     #[tokio::test]

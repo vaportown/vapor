@@ -305,8 +305,18 @@ mod tests {
         assert!(!PRIMER.contains('\u{2014}'), "no em dashes");
         assert!(PRIMER.contains("vapor guide"));
         assert!(PRIMER.contains("vapor guidance")); // [field.project]
+        let guidance = PRIMER
+            .lines()
+            .find(|line| line.contains("vapor guidance"))
+            .unwrap();
+        assert!(guidance.contains("start") && guidance.contains("switch"));
+        assert!(PRIMER.contains("standing permission") && PRIMER.contains("review")); // [land.commit]
+        assert!(
+            PRIMER.contains("Before pushing") && PRIMER.contains("preference <repo-url> <base>")
+        );
         assert!(PRIMER.contains("vapor mission create"));
-        assert!(PRIMER.contains("vapor monitor"));
+        assert!(PRIMER.contains("`vapor monitor` wakes this session"));
+        assert!(PRIMER.contains("outlives it"));
         assert_eq!(PRIMER.matches("`vapor work`").count(), 1);
         assert!(PRIMER.contains("vapor field find --file PATH"));
         assert!(PRIMER.contains("vapor land --no-merge"));

@@ -62,10 +62,11 @@ impl ProviderKind {
         }
     }
 
-    /// Returns whether harnesses for this provider support `/btw` side-chat delivery.
+    /// Whether Vapor asks a session of this client on the side with `/btw`. Claude Code has the
+    /// command, but its panel holds the keyboard until the person closes it.
     #[must_use]
     pub const fn supports_btw(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
+        matches!(self, Self::Codex | Self::Antigravity)
     }
 
     /// Returns whether harnesses for this provider can run concurrently on one host
@@ -168,6 +169,17 @@ pub struct UsageSnapshot {
     pub weekly: Option<QuotaWindow>,
     pub groups: Vec<QuotaGroup>,
     pub earned_reset_available: bool,
+}
+
+impl UsageSnapshot {
+    /// Long and short limits for the forecast. A single monthly limit can occupy
+    /// the same slot as a five-hour limit in the provider's reply.
+    pub fn shared_limits(&self) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
+        match (&self.weekly, &self.five_hour) {
+            (None, Some(month)) if month.window_secs > 7 * 86_400 => (Some(month), None),
+            (long, short) => (long.as_ref(), short.as_ref()),
+        }
+    }
 }
 
 /// Current operational readiness of an account in the pool.
@@ -861,6 +873,15 @@ impl TaskAttention {
 /// A request closed without a new report from the client. The session
 /// remains active, but this does not establish work or a successful switch.
 pub const AWAITING_CLIENT: &str = "Waiting for client status";
+
+/// [queue.unsure] The client reports a dialog but gives no kind or prompt.
+pub const CLIENT_DIALOG: &str = "Vapor couldn’t read the prompt. Open the session.";
+
+/// The client reports a question without its text or controls.
+pub const CLIENT_QUESTION: &str = "Open the session to read the question.";
+
+/// [queue.unsure] A menu is visible, but its choices may have nothing to do with permission.
+pub const CLIENT_CHOICES: &str = "Open the session to review the choices.";
 
 /// Wrapper status reported while walking candidate logins at a limit.
 pub const SWITCHING_LOGIN: &str = "Looking for a login with room";

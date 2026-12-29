@@ -21,7 +21,7 @@
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, OurGroup, Secs};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, OurGroup, Secs, Session};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,9 +57,10 @@ pub enum Tone {
     Working,
     /// A session at work, with its client's pattern and recent output.
     Spin(crate::motion::Spinner),
-    /// Text about active work, lit one letter at a time.
+    /// Words about work that goes on after a turn, such as a landing. Green, and a gray light
+    /// passes behind them from time to time. No light ever changes the words.
     Flow,
-    /// A count or sign that requires attention.
+    /// The count that lights once when a request arrives.
     Pulse,
     /// The microphone is open. This `●` is purple, and it stands still, because the level of the
     /// voice moves beside it.
@@ -462,7 +463,7 @@ pub struct Cx {
     pub tall: bool,
     /// The terminal shows pictures, so a client's mark can take the place of its letters.
     pub pictures: bool,
-    /// The sessions stand beside the preview, in columns of their own. See [`Part::tiles`].
+    /// Sessions have a grid apart from the lists, even while a detail covers it. See [`Part::tiles`].
     pub tiles: bool,
     /// The width and the rows of the preview, or nothing while there is none.
     pub beside: Option<(u16, u16)>,
@@ -561,6 +562,11 @@ impl Which {
 pub enum Then {
     /// Pin this session and give its reply field the keyboard.
     Detail(String),
+    /// Read the conversation and return to this version of the request.
+    ReadMessage {
+        session: String,
+        request: (String, String),
+    },
     Views,
     View(vapor_proto::views::Subject),
     /// Send this. The reply comes back to the same part.
@@ -643,6 +649,9 @@ pub trait Part {
     /// must be quick and must not change anything.
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line>;
 
+    /// Extra rows for the selected request after measuring the lists in their usual places.
+    fn set_spare_rows(&mut self, _rows: usize) {}
+
     /// The heading above these rows, or none when there is nothing to say. A part can have a
     /// heading and no rows, such as sessions in a very low pane. The heading has the highlight
     /// then, and Enter goes to the part as always. Only the queue's "All clear" leads nowhere.
@@ -709,6 +718,9 @@ pub trait Part {
     /// The terminal pane gained or lost OS window focus.
     fn focus(&mut self, _here: bool, _home: &Home, _cx: &Cx) {}
 
+    /// Change the microphone meter without interrupting dictation.
+    fn set_motion(&mut self, _enabled: bool) {}
+
     /// The highlight or the whole pane has gone to another place, so nobody speaks into this part
     /// any more. An open microphone closes, and the words stay. True when one was open.
     fn hush(&mut self) -> bool {
@@ -762,6 +774,11 @@ pub trait Part {
     /// The daemon's state changed. Keep the highlight on the same item if it is still there.
     fn changed(&mut self, _home: &Home, _cx: &Cx) {}
 
+    /// A detail the person opened. It takes priority over a passing pointer.
+    fn inspected(&self) -> Option<&str> {
+        None
+    }
+
     /// More about the item with this key, for the column beside the list. The part returns
     /// every row it has, and the loop scrolls them. `cx` has the width and the rows of that
     /// column. Every tap in it has to name its item, because the highlight may be on another
@@ -787,6 +804,11 @@ pub trait Part {
         false
     }
 
+    /// Closed results come from a separate search and do not appear in Home.sessions.
+    fn closed_session(&self, _key: &str) -> Option<&Session> {
+        None
+    }
+
     /// Something that the part has to ask for by itself, once, such as what only a wide pane
     /// shows. The loop calls this with every new frame.
     fn wants(&mut self, _home: &Home, _cx: &Cx) -> Option<HomeRequest> {
@@ -798,9 +820,14 @@ pub trait Part {
         None
     }
 
-    /// What the part shows beside the preview in a wide pane. Its [`Part::lines`] aren't on
+    /// A short summary that opens the full list.
+    fn compact(&self, _home: &Home, _cx: &Cx) -> Vec<Line> {
+        Vec::new()
+    }
+
+    /// What the part shows in a grid. Its [`Part::lines`] aren't on
     /// screen then. The loop decides how many tiles stand side by side, how high they are, and
-    /// what scrolls. Only sessions have tiles.
+    /// what scrolls.
     fn tiles(&self, _home: &Home, _cx: &Cx) -> Tiles {
         Tiles::default()
     }

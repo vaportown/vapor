@@ -27,7 +27,7 @@ pub const USUAL: u64 = 48 * HOUR;
 /// say when a five-hour limit fills.
 pub const RECENT: u64 = 3 * HOUR;
 /// A shorter history than this gives no forecast.
-const ENOUGH: u64 = 3 * HOUR;
+pub const ENOUGH: u64 = 3 * HOUR;
 /// Vapor reads each login every few minutes, so a reading this old is late.
 pub const LATE: u64 = 10 * 60;
 /// Four sessions on one login can use a tenth of its week in an hour. A reading older than
@@ -154,7 +154,7 @@ fn say(
     let left: f64 = pool.iter().map(|t| t.left).sum();
     let full: f64 = pool.iter().map(|t| t.full).sum();
     let too_soon = Outlook::TooSoon {
-        left: whole(left / full * 100.0),
+        left: remaining(left, full),
     };
     let Some(walk) = walk else {
         return too_soon;
@@ -202,8 +202,11 @@ pub fn left<'a>(meters: impl IntoIterator<Item = &'a Meter>, now: u64) -> Option
     let pool = pool(meters, now);
     let left: f64 = pool.iter().map(|tank| tank.left).sum();
     let full: f64 = pool.iter().map(|tank| tank.full).sum();
-    let least = u8::from(left > NOTHING);
-    (full > 0.0).then(|| whole(left / full * 100.0).max(least))
+    (full > 0.0).then(|| remaining(left, full))
+}
+
+fn remaining(left: f64, full: f64) -> u8 {
+    whole(left / full * 100.0).max(u8::from(left > NOTHING))
 }
 
 /// Include the managers' reserve in the total. Only sessions have to leave it alone.
@@ -566,7 +569,9 @@ impl<'a> Tank<'a> {
         if let Some(at) = reset.filter(|at| *at <= now) {
             // It has started over since the last reading.
             left = 100.0;
-            reset = Some(at + period * (1 + (now - at) / period));
+            // A provider can return a duration whose next reset won't fit on the clock.
+            let elapsed = (now - at) % period;
+            reset = now.checked_add(period - elapsed);
         }
         if meter.slides && left >= 100.0 {
             reset = None;
@@ -663,13 +668,20 @@ impl<'a> Tank<'a> {
         (demoted, self.reset.unwrap_or(u64::MAX), self.id)
     }
 
-    /// Fills up at a reset. What the login loses at its first one goes into `lost`.
-    fn refill(&mut self, t: u64, lost: &mut Option<(f64, u64)>) {
-        if let Some(at) = self.reset.filter(|at| *at <= t) {
+    /// Return the gain in weekly points at a reset. What the login loses
+    /// at its first one goes into `lost`.
+    fn refill(&mut self, t: u64, lost: &mut Option<(f64, u64)>) -> Option<(u64, f64)> {
+        let gain = self.reset.filter(|at| *at <= t).map(|at| {
             lost.get_or_insert((self.left, at));
+            let gain = self.full - self.left;
             self.left = self.full;
-            self.reset = (!self.slides).then_some(at + self.period);
-        }
+            self.reset = if self.slides {
+                None
+            } else {
+                at.checked_add(self.period)
+            };
+            (at, gain)
+        });
         if let Some(five) = self
             .five
             .as_mut()
@@ -678,12 +690,13 @@ impl<'a> Tank<'a> {
             five.left = 100.0;
             five.reset = None;
         }
+        gain.filter(|&(_, points)| points > NOTHING)
     }
 
     /// Spend points that both limits allow.
     fn take(&mut self, taken: f64, t: u64) {
-        if self.slides {
-            self.reset.get_or_insert(t + self.period);
+        if self.slides && self.reset.is_none() {
+            self.reset = t.checked_add(self.period);
         }
         if let Some(five) = &mut self.five {
             five.reset.get_or_insert(t + FIVE_HOURS);
@@ -711,9 +724,8 @@ impl<'a> Tank<'a> {
         self.limited_until = 0;
         // Claude's week keeps the reset that it had.
         if self.slides {
-            let next = t + self.period;
-            self.claim_after = self.claim_after.max(next);
-            self.reset = Some(next);
+            self.reset = t.checked_add(self.period);
+            self.claim_after = self.claim_after.max(self.reset.unwrap_or(u64::MAX));
         }
         self.left = self.full;
         if let Some(five) = &mut self.five {
@@ -800,7 +812,8 @@ struct Walk {
     end: BTreeMap<Option<Client>, u64>,
     /// What expires unused at each login's next reset, and when.
     lost: Vec<(Client, f64, u64)>,
-    /// The points that are left at each step, also those held back.
+    /// Points left at each step, including the reserve. Both ends of a
+    /// refill have the same time, even when the new balance lasts one step.
     path: Vec<(u64, f64)>,
 }
 
@@ -829,10 +842,7 @@ impl Walk {
         };
         let mut t = now;
         while t < end {
-            for (tank, lost) in pool.iter_mut().zip(&mut lost) {
-                tank.refill(t, lost);
-            }
-            walk.path.push((t, total(&pool)));
+            walk.refill(&mut pool, &mut lost, t);
             let mut waits = false;
             for demand in work {
                 let own = Some(demand.client);
@@ -860,7 +870,9 @@ impl Walk {
                         Some((i, None)) => {
                             // Only the balance before the first reset belongs to this week.
                             lost[i].get_or_insert((pool[i].left, t));
+                            walk.path.push((t, total(&pool)));
                             pool[i].claim(t);
+                            walk.path.push((t, total(&pool)));
                         }
                         None => break,
                     }
@@ -880,14 +892,32 @@ impl Walk {
             };
             t = at.max(t + 1);
         }
-        for (tank, lost) in pool.iter_mut().zip(&mut lost) {
-            tank.refill(end, lost);
-        }
-        walk.path.push((end, total(&pool)));
+        walk.refill(&mut pool, &mut lost, end);
         let lost = pool.iter().zip(lost);
         let lost = lost.filter_map(|(tank, lost)| lost.map(|(left, at)| (tank.client, left, at)));
         walk.lost = lost.collect();
         walk
+    }
+
+    /// Several weeks can reset during a wait for another limit. Put each
+    /// increase at the time of the reset, before work can spend it.
+    fn refill(&mut self, pool: &mut [Tank], lost: &mut [Option<(f64, u64)>], t: u64) {
+        let mut gains = Vec::new();
+        let mut left = 0.0;
+        for (tank, lost) in pool.iter_mut().zip(lost) {
+            left += tank.left;
+            if let Some((at, gain)) = tank.refill(t, lost) {
+                let from = self.path.last().map_or(at, |&(time, _)| time);
+                gains.push((at.max(from), gain));
+            }
+        }
+        gains.sort_unstable_by_key(|&(at, _)| at);
+        for (at, gain) in gains {
+            self.path.push((at, left));
+            left += gain;
+            self.path.push((at, left));
+        }
+        self.path.push((t, left));
     }
 
     /// These logins are empty. Sessions have to wait, unless one of them is back soon.
@@ -961,7 +991,7 @@ pub fn when(at: Secs, now: Secs, utc_offset: i32) -> String {
 
 /// `in 44m`. Nothing from the moment when the minutes round up to an hour.
 fn countdown(at: Secs, now: Secs) -> Option<String> {
-    let minutes = (at.saturating_sub(now) + 30) / 60;
+    let minutes = at.saturating_sub(now).saturating_add(30) / 60;
     (minutes < 60).then(|| format!("in {}m", minutes.max(1)))
 }
 

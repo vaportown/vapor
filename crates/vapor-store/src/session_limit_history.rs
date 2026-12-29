@@ -35,6 +35,32 @@ fn login_id(account: &AccountId) -> SqlVal {
 }
 
 impl VaporStore {
+    /// [shepherd.disk] A cancelled switch can leave an idle session without an
+    /// answer. A later limit on any login supersedes the earlier one.
+    pub fn unresolved_session_limit(
+        &self,
+        session: &SessionId,
+        account: &AccountId,
+        provider: ProviderKind,
+    ) -> Result<Option<u64>, String> {
+        self.read(|db| {
+            let rows = db.query_cached(
+                "SELECT seen_at_secs FROM session_limit_history
+                 WHERE session_id = ?1 AND account_id = ?2 AND provider = ?3
+                   AND action = 'nothing' AND person_typed = 0
+                   AND moved_at_secs IS NULL AND first_answer_at_secs IS NULL AND outcome IS NULL
+                   AND seen_at_secs = (SELECT MAX(seen_at_secs) FROM session_limit_history
+                                       WHERE session_id = ?1)",
+                &[
+                    session.0.as_str().into(),
+                    login_id(account),
+                    provider.as_str().into(),
+                ],
+            )?;
+            Ok(rows.first().map(|row| row.get_u64(0)))
+        })
+    }
+
     /// Count sessions hitting a limit, even when several share a login.
     pub fn session_limits(
         &self,
@@ -392,12 +418,13 @@ mod tests {
             reason: "not stored".into(),
             resolved_by_reset: reset,
         };
+        let before = rows(store).len();
         for now in [NOW, NOW + 1] {
             store
                 .observe_session_limit(&event, Some(&facts), now)
                 .unwrap();
         }
-        assert_eq!(rows(store).len(), 1);
+        assert_eq!(rows(store).len(), before + 1);
         facts
     }
 
@@ -422,6 +449,61 @@ mod tests {
             .observe_session_limit(&event, Some(&facts), at)
             .unwrap();
         facts
+    }
+
+    // [shepherd.disk] Only the latest limit on the session's current login counts.
+    #[test]
+    fn sweep_ignores_other_logins_and_limits_with_a_response() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let session = SessionId::new(1, NOW - 10);
+        let own = AccountId("codex:first".into());
+        let other = AccountId("codex:other".into());
+        let unresolved = |session: &SessionId| {
+            store
+                .unresolved_session_limit(session, &own, ProviderKind::Codex)
+                .unwrap()
+        };
+        refused(&store, &session, false);
+        assert_eq!(unresolved(&session), Some(NOW));
+        assert_eq!(
+            store
+                .unresolved_session_limit(&session, &own, ProviderKind::Claude)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .unresolved_session_limit(&session, &other, ProviderKind::Codex)
+                .unwrap(),
+            None
+        );
+        let mut next = limit(&session, NOW + 1);
+        next.account = other;
+        store.record_session_limit_at(&next, NOW + 1).unwrap();
+        store
+            .session_waiting_for_room(&session.0, &next.account)
+            .unwrap();
+        assert_eq!(unresolved(&session), None);
+
+        let reset = SessionId::new(2, NOW - 10);
+        refused(&store, &reset, true);
+        let switched = SessionId::new(3, NOW - 10);
+        moved(&store, &switched);
+        let waiting = SessionId::new(4, NOW - 10);
+        refused(&store, &waiting, false);
+        store.session_waiting_for_room(&waiting.0, &own).unwrap();
+        let typed = SessionId::new(5, NOW - 10);
+        let mut facts = refused(&store, &typed, false);
+        facts.person_typed = true;
+        store
+            .observe_session_limit(&report(&typed), Some(&facts), NOW + 1)
+            .unwrap();
+        let closed = SessionId::new(6, NOW - 10);
+        refused(&store, &closed, false);
+        store.end_session_limits(&closed.0, NOW + 1).unwrap();
+        for id in [&reset, &switched, &waiting, &typed, &closed] {
+            assert_eq!(unresolved(id), None, "{id:?}");
+        }
     }
 
     #[test]

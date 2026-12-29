@@ -196,6 +196,31 @@ private final class ProcessReaper: @unchecked Sendable {
 /// controlling terminal via the slave device path, coordinates `waitpid` and `kill` under one
 /// lock to prevent PID reuse, and closes the master descriptor only after read/write queues drain.
 public final class PTYSession: @unchecked Sendable {
+    // The --here child reserves descriptor 63 for this pipe, outside the PTY.
+    // A change while an editor is open must never be typed into the editor.
+    private struct MotionPipe {
+        let reader: FileHandle
+        let writer: FileHandle
+        let identity: String
+
+        init?() {
+            var pair = [Int32](repeating: -1, count: 2)
+            guard Darwin.pipe(&pair) == 0 else { return nil }
+            let reader = FileHandle(fileDescriptor: pair[0], closeOnDealloc: true)
+            let writer = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
+            var metadata = stat()
+            guard fcntl(pair[0], F_SETFD, FD_CLOEXEC) == 0,
+                  fcntl(pair[1], F_SETFD, FD_CLOEXEC) == 0,
+                  fcntl(pair[0], F_SETFL, O_NONBLOCK) == 0,
+                  fcntl(pair[1], F_SETFL, O_NONBLOCK) == 0,
+                  fcntl(pair[1], F_SETNOSIGPIPE, 1) == 0,
+                  fstat(pair[0], &metadata) == 0 else { return nil }
+            self.reader = reader
+            self.writer = writer
+            identity = "\(metadata.st_dev):\(metadata.st_ino)"
+        }
+    }
+
     private let lock = NSLock()
     private let readQueue = DispatchQueue(label: "town.vapor.app.pty.read", qos: .userInteractive)
     private let writeQueue = DispatchQueue(label: "town.vapor.app.pty.write", qos: .userInteractive)
@@ -205,6 +230,8 @@ public final class PTYSession: @unchecked Sendable {
     private var readingStarted = false
     private var closed = false
     private let reaper: ProcessReaper
+    private let motionWriter: FileHandle?
+    private var reduced: Bool?
 
     private let onOutput: (Data) -> Void
 
@@ -218,6 +245,7 @@ public final class PTYSession: @unchecked Sendable {
         widthPx: UInt16 = 1280,
         heightPx: UInt16 = 816,
         autoStart: Bool = true,
+        reduceMotion: Bool? = nil,
         onOutput: @escaping (Data) -> Void,
         onExit: @escaping (Int32) -> Void
     ) throws {
@@ -244,13 +272,24 @@ public final class PTYSession: @unchecked Sendable {
             _ = fcntl(master, F_SETFL, masterFlags | O_NONBLOCK)
         }
 
-        let resolvedEnv = Self.buildChildEnvironment(overrides: environment)
+        var resolvedEnv = Self.buildChildEnvironment(overrides: environment)
+        var motion: MotionPipe?
+        if let reduceMotion {
+            resolvedEnv["VAPOR_DESKTOP_REDUCE_MOTION"] = reduceMotion ? "1" : "0"
+            if (resolvedEnv["VAPOR_REDUCE_MOTION"] ?? "").isEmpty {
+                motion = MotionPipe()
+            }
+        }
+        defer { try? motion?.reader.close() }
+        motionWriter = motion?.writer
+        reduced = reduceMotion
         let pid: pid_t
         do {
             pid = try Self.spawnChild(
                 executablePath: executablePath,
                 arguments: arguments,
                 environment: resolvedEnv,
+                motion: motion,
                 workingDirectory: workingDirectory,
                 slaveFD: slave,
                 slavePath: slavePath
@@ -314,6 +353,16 @@ public final class PTYSession: @unchecked Sendable {
         guard !data.isEmpty else { return }
         writeQueue.async { [weak self] in
             self?.writeSync(data)
+        }
+    }
+
+    func reduceMotion(_ reduce: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let motionWriter, !closed, reduced != reduce else { return }
+        var byte = UInt8(ascii: reduce ? "1" : "0")
+        if Darwin.write(motionWriter.fileDescriptor, &byte, 1) == 1 {
+            reduced = reduce
         }
     }
 
@@ -458,6 +507,8 @@ public final class PTYSession: @unchecked Sendable {
         for key in strippedSessionEnvKeys {
             env.removeValue(forKey: key)
         }
+        env.removeValue(forKey: "VAPOR_DESKTOP_MOTION_PIPE")
+        env.removeValue(forKey: "VAPOR_DESKTOP_REDUCE_MOTION")
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["TERM_PROGRAM"] = "vapor-app"
@@ -476,6 +527,7 @@ public final class PTYSession: @unchecked Sendable {
         executablePath: String,
         arguments: [String],
         environment: [String: String],
+        motion: MotionPipe?,
         workingDirectory: String?,
         slaveFD: Int32,
         slavePath: String?
@@ -515,6 +567,10 @@ public final class PTYSession: @unchecked Sendable {
         posix_spawnattr_setsigdefault(&attr, &defaultSignals)
 
         let argvStrings = [executablePath] + arguments
+        var environment = environment
+        if let motion, posix_spawn_file_actions_adddup2(&fileActions, motion.reader.fileDescriptor, 63) == 0 {
+            environment["VAPOR_DESKTOP_MOTION_PIPE"] = motion.identity
+        }
         let envStrings = environment.map { "\($0.key)=\($0.value)" }
 
         let cArgv = argvStrings.map { strdup($0) } + [nil]

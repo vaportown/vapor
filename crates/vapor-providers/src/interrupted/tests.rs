@@ -649,6 +649,99 @@ fn late_codex_command_exits_keep_the_same_turns_usage_limit() {
 }
 
 #[test]
+// [limit.switch] The next message can reach Codex before the previous commands exit.
+fn late_codex_exits_across_two_refusals_preserve_only_the_latest_failure() {
+    let first = codex_quota_end();
+    let next = codex(1_800, json!({"type":"task_started","turn_id":"notice"}));
+    let mut refused = failed(1_500, json!("usage_limit_exceeded"));
+    refused["payload"]["turn_id"] = json!("notice");
+    let mut rows = vec![
+        codex(5_000, json!({"type":"task_started","turn_id":"build"})),
+        first,
+        codex(1_900, json!({"type":"thread_settings_applied"})),
+        next,
+        codex(
+            1_700,
+            json!({"type":"item_completed","turn_id":"notice",
+            "item":{"type":"UserMessage","content":[{"type":"text","text":"Vapor: A pull request merged."}]}}),
+        ),
+        codex(1_600, json!({"type":"token_count"})),
+        refused,
+    ];
+    let latest = codex_turn_failure(&lines(&rows)).unwrap();
+    assert_eq!(latest.at_ms, NOW_MS - 1_500);
+    for i in 1..=3 {
+        rows.push(prior_command_exit(1_500 - 400 * i as u64, i));
+        let log = lines(&rows);
+        assert!(codex_limit_still_current(&log, NOW_MS - 1_000, None));
+        assert_eq!(codex_turn_failure(&log).as_ref(), Some(&latest));
+        assert!(codex_failure_candidate(&log));
+    }
+
+    // [limit.safe] Do not infer ownership from timestamps or the screen alone.
+    let blocked = |rows: &[Value]| {
+        let log = lines(rows);
+        assert!(!codex_limit_still_current(&log, NOW_MS - 1_000, None));
+        assert!(codex_turn_failure(&log).is_none());
+    };
+    blocked(&rows[2..]);
+    // A network lookup failure cannot connect two turns for a switch.
+    for index in [1, 6] {
+        let mut mixed = rows.clone();
+        mixed[index]["payload"]["error"] = codex_routing_error();
+        blocked(&mixed);
+    }
+    // A queued turn can open in the same millisecond as the previous refusal.
+    let mut adjacent = rows.clone();
+    adjacent.remove(2);
+    adjacent[2]["timestamp"] = adjacent[1]["timestamp"].clone();
+    let tied = lines(&adjacent);
+    assert_eq!(codex_turn_failure(&tied).as_ref(), Some(&latest));
+    assert!(codex_limit_still_current(&tied, latest.at_ms, None));
+    for index in [1, 2] {
+        let mut coarse = adjacent.clone();
+        coarse[index]["timestamp"] = json!(stamp(NOW_MS - 2_000).replace(".000Z", "Z"));
+        blocked(&coarse);
+    }
+    adjacent[2]["timestamp"] = json!(stamp(NOW_MS - 2_001));
+    blocked(&adjacent);
+    let mut disputed = rows.clone();
+    disputed[1]["payload"]["error"]["turn_id"] = json!("other");
+    blocked(&disputed);
+    let partial = lines(&rows);
+    assert!(codex_turn_failure(partial.trim_end()).is_none());
+    assert!(!codex_limit_still_current(
+        partial.trim_end(),
+        latest.at_ms,
+        None
+    ));
+    for (row, path, value) in [
+        (1, "/payload/turn_id", json!("unrelated")),
+        (1, "/payload/last_agent_message", json!("Finished")),
+        (1, "/payload/error/codex_error_info", json!("other")),
+        (3, "/payload/turn_id", json!("build")),
+        (7, "/payload/started_at_ms", json!(NOW_MS - 1_900)),
+        (8, "/payload/turn_id", json!("unrelated")),
+        (9, "/payload/item/status", json!("inProgress")),
+    ] {
+        let mut bad = rows.clone();
+        *bad[row].pointer_mut(path).unwrap() = value;
+        blocked(&bad);
+    }
+    for activity in [
+        started(200),
+        codex(200, json!({"type":"turn_aborted","turn_id":"notice"})),
+        codex(200, json!({"type":"user_message","message":"Stop"})),
+        codex(200, json!({"type":"agent_message","message":"Continuing"})),
+    ] {
+        let mut more = rows.clone();
+        more.push(activity);
+        more.push(prior_command_exit(100, 9));
+        blocked(&more);
+    }
+}
+
+#[test]
 fn late_codex_command_exits_allow_rollout_write_skew_and_failed_exit_status() {
     let mut skewed = prior_command_exit(500, 7);
     // Process exited 8 ms before the rollout writer stamped the JSON line.
@@ -1042,10 +1135,14 @@ fn codex_failures_that_asking_again_can_get_past() {
     );
 }
 
+fn codex_routing_error() -> Value {
+    json!({"message":"workspace routing discovery failed","codex_error_info":"other"})
+}
+
 // [sessions.by-hand] The editor can be idle for hours after the connection drops.
 #[test]
 fn codex_workspace_routing_failure_requires_an_unanswered_completion() {
-    let error = json!({"message":"workspace routing discovery failed","codex_error_info":"other"});
+    let error = codex_routing_error();
     let completion = |error: Value| {
         codex(
             5_000,
@@ -3512,6 +3609,34 @@ fn check(failure: Option<TurnFailure>, now_ms: u64) {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(96))]
 
+    // [limit.switch] [limit.safe] Command completion order need not match turn order.
+    #[test]
+    fn late_codex_exits_require_each_command_to_start_before_its_own_refusal(
+        owners in prop::collection::vec((0usize..3, 0u64..5), 1..7),
+    ) {
+        let mut rows = Vec::new();
+        let turns = [("build", 2_000), ("notice", 1_500), ("retry", 1_000)];
+        for (id, at) in turns {
+            rows.push(codex(at + 300, json!({"type":"task_started", "turn_id":id})));
+            let mut end = failed(at, json!("usage_limit_exceeded"));
+            end["payload"]["turn_id"] = json!(id);
+            rows.push(end);
+        }
+        let refusal = codex_turn_failure(&lines(&rows)).unwrap();
+        let mut valid = true;
+        for (i, (owner, offset)) in owners.into_iter().enumerate() {
+            let mut exit = prior_command_exit(900 - i as u64 * 100, i as u32);
+            let (id, at) = turns[owner];
+            exit["payload"]["turn_id"] = json!(id);
+            exit["payload"]["started_at_ms"] = json!(NOW_MS - at + 1 - offset);
+            valid &= offset > 1;
+            rows.push(exit);
+        }
+        let tail = lines(&rows);
+        prop_assert_eq!(codex_limit_still_current(&tail, refusal.at_ms, None), valid);
+        prop_assert_eq!(codex_turn_failure(&tail), valid.then_some(refusal));
+    }
+
     #[test]
     fn only_an_ordered_suffix_of_prior_command_exits_preserves_a_refusal(
         times in prop::collection::vec((1_950u64..4_000, 10u64..2_100), 1..6),
@@ -3540,7 +3665,7 @@ proptest! {
         // already finished when the notice appears cannot supersede it.
         prop_assert_eq!(codex_limit_still_current(&tail, NOW_MS - 2_101, None), expected);
 
-        rows[0]["payload"]["error"] = json!({"message":"workspace routing discovery failed","codex_error_info":"other"});
+        rows[0]["payload"]["error"] = codex_routing_error();
         let mut routing = lines(&rows);
         if !complete {
             routing.pop();

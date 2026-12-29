@@ -135,6 +135,7 @@ impl Bed {
 pub(in crate::home) fn view(tiles: &[&str], rows: &[&str]) -> View {
     let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
     View {
+        drafts: Vec::new(),
         detail: false,
         tiles: own(tiles),
         rows: own(rows),
@@ -1369,6 +1370,7 @@ async fn only_the_person_can_look() {
     let look = |token| {
         let (sessions, rows) = (vec!["a".to_owned()], vec!["b".to_owned()]);
         let look = serde_json::to_vec(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false,
@@ -1382,6 +1384,7 @@ async fn only_the_person_can_look() {
     let numbered = async |number: u64, sessions| {
         let rows = Vec::new();
         let body = serde_json::to_vec(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false,
@@ -1463,24 +1466,31 @@ async fn visible_work_shows_recent_output_once_and_stops_at_turn_end() {
 // [sessions.open] Pinning and leaving change the amount read even when
 // the file and selected session haven't changed.
 #[tokio::test(start_paused = true)]
-async fn session_detail_reads_the_whole_answer_only_while_pinned() {
+async fn session_detail_reads_the_whole_answer_and_update_only_while_pinned() {
     let bed = Bed::new().await;
     let message = format!("{}End of the answer", "line of text\n".repeat(640));
     bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
         &json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":message}]}}));
+    let update = format!("{}End of the update", "a completed step\n".repeat(640));
+    bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":update}]}}));
     let mut screen = Screen::open(&bed, None).await;
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    let preview = screen.words("a").last().unwrap().to_string();
-    assert!(preview.ends_with('…'));
+    let preview: Vec<_> = screen.words("a").into_iter().map(str::to_owned).collect();
+    assert_eq!(preview.len(), 3);
+    assert!(preview[1..].iter().all(|s| s.ends_with('…')));
     let mut detail = view(&["a"], &[]);
     detail.detail = true;
     bed.state.home_signal().looks.update(None, detail, None);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["One", message.as_str()]);
+    assert_eq!(
+        screen.words("a"),
+        ["One", message.as_str(), update.as_str()]
+    );
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["One", preview.as_str()]);
+    assert_eq!(screen.words("a"), preview);
 }
 
 // [sessions.open]
@@ -1641,5 +1651,480 @@ async fn session_column_returns_the_whole_unchanged_answer_after_a_quick_switch_
         seq = next[0].seq;
         assert_eq!(next[0].moments.last().unwrap().text, text);
         assert!(eyes.news().await.recent.is_empty());
+    }
+}
+
+// [sessions.open] OpenCode 2.6.4 keeps user text inline and assistant text
+// in separate parts, including partial output from an interrupted turn.
+const OPEN: &str = "ses_12345678901234567890123456";
+
+fn opencode_task() -> TaskRecord {
+    let mut row = talks("open", "claude", OPEN);
+    row.account_id = Some(AccountId("opencode".into()));
+    row.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["account_id"] = json!("opencode");
+    row.facets.insert(
+        vapor_proto::dispatch::Started::FACET.into(),
+        json!({"family":"local"}),
+    );
+    row.state = TaskState::Idle;
+    row
+}
+
+fn open_history(bed: &Bed, profile: &str) -> rusqlite::Connection {
+    let root = bed.home.path().join(".local/share/vapor-opencode");
+    vapor_os::private_file::create_dir(&root, true).unwrap();
+    let dir = root.join("managed").join(profile).join("data/opencode");
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = vapor_store::sqlite_ffi::open_raw_for_tests(dir.join("opencode.db")).unwrap();
+    db.execute_batch(
+        "
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT, revert TEXT);
+        CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+            time_created INTEGER, time_updated INTEGER, data TEXT, UNIQUE(session_id,seq));
+        CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+            data TEXT, PRIMARY KEY(message_id,ordinal));
+    ",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO session_v2 VALUES (?1,'/work/api',NULL,NULL)",
+        [OPEN],
+    )
+    .unwrap();
+    db
+}
+
+fn open_line(db: &rusqlite::Connection, seq: i64, kind: &str, data: Value) {
+    db.execute(
+        "INSERT INTO session_message VALUES (?1,?2,?3,?4,?5,?5,?6)",
+        rusqlite::params![
+            format!("m{seq}"),
+            OPEN,
+            kind,
+            seq,
+            seq * 1000,
+            data.to_string()
+        ],
+    )
+    .unwrap();
+}
+
+fn open_part(db: &rusqlite::Connection, seq: i64, ordinal: i64, kind: &str, words: &str) {
+    db.execute(
+        "INSERT INTO session_part VALUES (?1,?2,?3,?4,?5)",
+        rusqlite::params![
+            format!("m{seq}"),
+            OPEN,
+            ordinal,
+            kind,
+            json!({"type":kind,"text":words}).to_string()
+        ],
+    )
+    .unwrap();
+}
+
+// [sessions.open] A bad older record must not hide a completed reply.
+#[tokio::test(start_paused = true)]
+async fn opencode_keeps_the_last_answer_after_a_failure_and_a_second_idle_event() {
+    use vapor_proto::home::MomentKind::{Asked, Said, Update};
+    let bed = Bed::new().await;
+    let mut task = opencode_task();
+    task.facets.remove(vapor_proto::dispatch::Started::FACET);
+    bed.put(task);
+    let db = open_history(&bed, "ollama");
+    open_line(&db, 1, "user", json!({"text":"Earlier question"}));
+    open_line(&db, 2, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 2, 0, "text", "Partial");
+    open_part(&db, 2, 1, "text", "Broken");
+    open_line(&db, 3, "idle", json!({"outcome":"succeeded"}));
+    db.execute_batch(
+        "UPDATE session_message SET time_created=-1 WHERE seq=1;
+        UPDATE session_part SET data=x'ff' WHERE ordinal=1;",
+    )
+    .unwrap();
+    open_line(&db, 4, "user", json!({"text":"Run the tests"}));
+    open_line(&db, 5, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 5, 0, "text", "First result");
+    open_line(&db, 6, "idle", json!({"outcome":"succeeded"}));
+    open_line(&db, 7, "user", json!({"text":"Try again"}));
+    open_line(&db, 8, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 8, 0, "text", "Unfinished");
+    open_line(&db, 9, "idle", json!({"outcome":"failed"}));
+    open_line(&db, 10, "idle", json!({"outcome":"succeeded"}));
+    open_line(&db, 11, "user", json!({"text":"Check the build"}));
+    open_line(&db, 12, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 12, 0, "text", "Build passed");
+    open_line(&db, 13, "idle", json!({"outcome":"succeeded"}));
+    let read = || conversation(&bed.state, "open").unwrap_or_default();
+    let words = read();
+    assert_eq!(
+        words.iter().map(|m| m.kind).collect::<Vec<_>>(),
+        [Asked, Said, Asked, Update, Asked, Said]
+    );
+    assert_eq!(words.last().unwrap().text, "Build passed");
+    db.execute("UPDATE session_v2 SET parent_id='parent'", [])
+        .unwrap();
+    assert!(read().is_empty());
+    db.execute("UPDATE session_v2 SET parent_id=NULL,revert='{}'", [])
+        .unwrap();
+    assert!(read().is_empty());
+}
+
+// [sessions.open] A damaged request still starts a new turn.
+#[tokio::test(start_paused = true)]
+async fn opencode_never_attaches_an_old_answer_to_an_unreadable_request() {
+    use vapor_proto::home::MomentKind::{Said, Update};
+    let bed = Bed::new().await;
+    bed.put(opencode_task());
+    let db = open_history(&bed, "ollama");
+    open_line(&db, 1, "user", json!({"text":"First request"}));
+    open_line(&db, 2, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 2, 0, "text", "Old answer");
+    open_line(&db, 3, "idle", json!({"outcome":"succeeded"}));
+    open_line(&db, 4, "user", json!({"text":"Next request"}));
+    let place = Place::at(&bed.state, "open").unwrap();
+    let read = |detail| opencode::read(&bed.state.effective_home_dir(), &place, detail).unwrap();
+    for damage in [
+        "data=x'ff'",
+        "data='{'",
+        "data='{}'",
+        r#"data='{"text":" "}'"#,
+        r#"data='{"text":"Next request"}',time_created=-1"#,
+    ] {
+        db.execute(
+            &format!("UPDATE session_message SET {damage} WHERE seq=4"),
+            [],
+        )
+        .unwrap();
+        for detail in [false, true] {
+            assert!(read(detail).is_empty(), "{damage}, detail={detail}");
+        }
+    }
+    open_line(&db, 5, "idle", json!({"outcome":"failed"}));
+    for detail in [false, true] {
+        let failed = read(detail);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].kind, Update);
+    }
+    open_line(&db, 6, "user", json!({"text":"Retry"}));
+    open_line(&db, 7, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 7, 0, "text", "New answer");
+    open_line(&db, 8, "idle", json!({"outcome":"succeeded"}));
+    for detail in [false, true] {
+        let words = read(detail);
+        assert_eq!(words.iter().filter(|m| m.kind == Said).count(), 1);
+        assert_eq!(words.last().unwrap().text, "New answer");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn opencode_reads_the_selected_exchange_and_never_finishes_an_interrupted_answer() {
+    use vapor_proto::home::MomentKind::{Asked, Said};
+    let bed = Bed::new().await;
+    bed.put(opencode_task());
+    let db = open_history(&bed, "ollama");
+    open_line(&db, 1, "user", json!({"text":"Run the test"}));
+    open_line(
+        &db,
+        2,
+        "assistant",
+        json!({"content":[],"finish":"tool-calls"}),
+    );
+    open_part(&db, 2, 0, "tool", "tool output");
+    open_line(&db, 3, "assistant", json!({"content":[],"finish":"stop"}));
+    open_part(&db, 3, 2, "text", "tests passed.");
+    open_part(&db, 3, 1, "text", "Two ");
+    open_part(&db, 3, 0, "reasoning", "private reasoning");
+    open_line(&db, 4, "idle", json!({"outcome":"succeeded"}));
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["open"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("open"), ["Run the test", "Two tests passed."]);
+    let words = &screen.home.recent("open").unwrap().moments;
+    assert_eq!(
+        (words[0].kind, words[1].kind, words[1].at),
+        (Asked, Said, 3)
+    );
+    assert!(!screen.next().await);
+    open_line(&db, 5, "user", json!({"text":"Run again"}));
+    open_line(&db, 6, "assistant", json!({"finish":"error"}));
+    open_part(&db, 6, 0, "text", "partial");
+    open_line(&db, 7, "idle", json!({"outcome":"interrupted"}));
+    assert!(screen.next().await);
+    assert_eq!(
+        screen.words("open"),
+        ["Run again", "OpenCode was interrupted before it finished."]
+    );
+    assert_eq!(
+        screen
+            .home
+            .recent("open")
+            .unwrap()
+            .moments
+            .last()
+            .unwrap()
+            .kind,
+        vapor_proto::home::MomentKind::Update
+    );
+    assert!(!screen.next().await);
+    let answer = "line of text\n".repeat(660);
+    open_line(&db, 8, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 8, 0, "text", answer.trim_end());
+    open_line(&db, 9, "idle", json!({"outcome":"succeeded"}));
+    assert!(screen.next().await);
+    assert!(screen.words("open").last().unwrap().ends_with('…'));
+    let mut detail = view(&["open"], &[]);
+    detail.detail = true;
+    bed.state.home_signal().looks.update(None, detail, None);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("open").last().unwrap(), &answer.trim_end());
+    assert_eq!(
+        conversation(&bed.state, "open")
+            .unwrap()
+            .last()
+            .unwrap()
+            .text,
+        answer.trim_end()
+    );
+    open_line(&db, 10, "user", json!({"text":"What happened?"}));
+    open_line(&db, 11, "idle", json!({"outcome":"failed"}));
+    open_line(&db, 12, "idle", json!({"outcome":"succeeded"}));
+    assert!(screen.next().await);
+    let words = conversation(&bed.state, "open").unwrap();
+    assert_eq!(words.iter().filter(|m| m.kind == Said).count(), 2);
+    assert_eq!(
+        words.last().unwrap().kind,
+        vapor_proto::home::MomentKind::Update
+    );
+    assert!(words.last().unwrap().text.contains("failed"));
+}
+
+// [sessions.open] A different connection gets its own OpenCode profile.
+// A matching conversation in another profile or folder is never a fallback.
+#[tokio::test(start_paused = true)]
+async fn opencode_uses_only_the_active_profile_and_exact_conversation() {
+    use vapor_providers::opencode::allowance::Ledger;
+    let bed = Bed::new().await;
+    let mut row = opencode_task();
+    row.facets.insert(
+        vapor_proto::dispatch::Started::FACET.into(),
+        json!({"family":"deepseek"}),
+    );
+    bed.put(row.clone());
+    let id = "0123456789abcdef0123456789abcdef";
+    let db = open_history(&bed, &format!("openrouter/{id}"));
+    let other = open_history(&bed, "ollama");
+    open_line(&other, 1, "user", json!({"text":"A local conversation"}));
+    open_line(
+        &db,
+        1,
+        "user",
+        json!({"text":"Check sk-ant-api03-abcdefgh"}),
+    );
+    open_line(&db, 2, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 2, 0, "text", "Answer sk-ant-api03-");
+    open_part(&db, 2, 1, "text", "abcdefgh");
+    open_line(&db, 3, "idle", json!({"outcome":"succeeded"}));
+    db.execute_batch(r#"
+        INSERT INTO session_part VALUES ('m2','different',2,'text','{"type":"text","text":"wrong chat"}');
+        INSERT INTO session_message VALUES ('bad','ses_12345678901234567890123456','user',0,0,0,'{');
+    "#).unwrap();
+    let path = bed
+        .home
+        .path()
+        .join(".local/share/vapor-opencode/allowance.json");
+    let grant = |id: &str| {
+        let mut ledger = Ledger::default();
+        ledger.connection = Some(id.to_owned());
+        let mut file =
+            vapor_os::private_file::open(&path, vapor_os::private_file::Create::OpenOrCreate)
+                .unwrap();
+        file.set_len(0).unwrap();
+        serde_json::to_writer(&mut file, &ledger).unwrap();
+    };
+    let read = || conversation(&bed.state, "open").unwrap_or_default();
+    assert!(read().is_empty());
+    grant(id);
+    let words = read();
+    assert_eq!(words.len(), 2);
+    assert_eq!(words[0].text, "Check [redacted]");
+    assert_eq!(words[1].text, "Answer [redacted]");
+    // A shell start has no board choice. Two matches must stay private.
+    let mut shell = row.clone();
+    shell.facets.remove(vapor_proto::dispatch::Started::FACET);
+    bed.put(shell);
+    assert!(read().is_empty());
+    bed.put(row.clone());
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["open"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("open").len(), 2);
+    grant("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    assert!(screen.next().await);
+    assert!(screen.words("open").is_empty());
+    assert!(read().is_empty());
+    grant(id);
+    row.cwd = "/unrelated".into();
+    bed.put(row.clone());
+    assert!(read().is_empty());
+    row.cwd = "/work/api".into();
+    row.facets.get_mut(NATIVE_SESSION_FACET).unwrap()["id"] = json!("ses_bad");
+    db.execute("UPDATE session_v2 SET id='ses_bad'", [])
+        .unwrap();
+    db.execute("UPDATE session_message SET session_id='ses_bad'", [])
+        .unwrap();
+    bed.put(row);
+    assert!(read().is_empty());
+}
+
+// [sessions.open] The client normalizes each block before reporting a
+// completion. The live transcript can show its indentation independently.
+#[tokio::test]
+async fn notification_context_preserves_the_clients_completion_receipt() {
+    use sha2::{Digest, Sha256};
+    let bed = Bed::new().await;
+    let blocks = json!([
+        {"type":"text","text":"All requested work is complete."},
+        {"type":"text","text":"    Tests passed."}
+    ]);
+    bed.append(
+        &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","content":blocks,"stop_reason":"end_turn"}}),
+    );
+    bed.put(talks("b", "codex", OTHER));
+    let path = format!(".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-{OTHER}.jsonl");
+    for item in [
+        json!({"type":"UserMessage","content":[{"type":"text","text":"One"}]}),
+        json!({"type":"AgentMessage","phase":"final_answer","content":blocks}),
+    ] {
+        bed.append(
+            &path,
+            &json!({"type":"event_msg","payload":{"type":"item_completed","item":item}}),
+        );
+    }
+    let digest = |words: &str| <[u8; 32]>::from(Sha256::digest(words.as_bytes()));
+    for id in ["a", "b"] {
+        let state = bed.state.clone();
+        crate::blocking::run(move || {
+            let words = conversation(&state, id).unwrap();
+            let displayed = &words.last().unwrap().text;
+            assert_eq!(
+                displayed,
+                "All requested work is complete.\n    Tests passed."
+            );
+            let proof = digest("All requested work is complete.\nTests passed.");
+            assert!(matches_finish(&state, id, digest("One"), proof), "{id}");
+            assert!(!matches_finish(
+                &state,
+                id,
+                digest("One"),
+                digest(displayed)
+            ));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+// [sessions.open]
+#[tokio::test(start_paused = true)]
+async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return() {
+    use crate::home::{actions, finish};
+    use sha2::{Digest, Sha256};
+    use vapor_proto::home::HomeReply;
+    let bed = Bed::new().await;
+    let reply = format!(
+        "All requested work is complete.\n{}End of answer",
+        "Fixture text.\n".repeat(560)
+    );
+    let digest: [u8; 32] = Sha256::digest(reply.as_bytes()).into();
+    let (first, rest) = reply.split_once('\n').unwrap();
+    bed.append(
+        &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":first},{"type":"text","text":format!("    {rest}")}
+        ]}}),
+    );
+    let mut done = bed.state.get_task("a").unwrap();
+    done.state = vapor_proto::TaskState::Idle;
+    finish::mark(&mut done, 23, digest);
+    assert!(
+        !serde_json::to_string(&done)
+            .unwrap()
+            .contains("Fixture text")
+    );
+    bed.put(done);
+    let row = || sessions::read(&bed.state, &[]).1.remove(0);
+    assert!(row().finished());
+    assert_eq!(row().updated, 23);
+    let mut screen = Screen::open(&bed, None).await;
+    let mut detail = view(&["a"], &[]);
+    detail.detail = true;
+    bed.state
+        .home_signal()
+        .looks
+        .update(None, detail.clone(), None);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), [reply.as_str()]);
+    bed.state.home_signal().looks.update(None, detail, None);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), [reply.as_str()]);
+    assert!(finish::archive(&bed.state, "a", 22).await.is_err());
+    assert!(row().finished());
+    assert!(matches!(
+        finish::archive(&bed.state, "a", 23).await,
+        Ok(HomeReply::Done)
+    ));
+    let archived = bed.state.get_task("a").unwrap();
+    assert_eq!(actions::ended(&archived), Some(actions::Ended::Closed));
+    assert_eq!(sessions::state_of(&archived), SessionState::Closed);
+    assert!(sessions::read(&bed.state, &[]).1.is_empty());
+}
+
+// [sessions.open] A busy client or a newer request cannot be closed on an older reply.
+#[tokio::test]
+async fn each_native_reader_can_verify_a_proposal_and_reject_a_late_one() {
+    use sha2::{Digest, Sha256};
+    let bed = Bed::new().await;
+    let answer = "Yes, it is safe to close this session.\n\nThe changes merged.";
+    let request = "Can I close this?";
+    let digest: [u8; 32] = Sha256::digest(answer.as_bytes()).into();
+    for provider in ["codex", "antigravity", "claude"] {
+        let append = |asked: bool, text: &str| {
+            match provider {
+            "codex" => {
+                let kind=if asked {"UserMessage"}else{"AgentMessage"};
+                let item=json!({"type":kind,"content":[{"type":"text","text":text}]});
+                let name=format!("rollout-2026-12-22T10-00-00-{OTHER}.jsonl");
+                bed.append(&format!(".codex/sessions/2026/12/22/{name}"),
+                    &json!({"type":"event_msg","payload":{"type":"item_completed","item":item}}));
+            }
+            "antigravity" => {
+                let kind=if asked {"USER_INPUT"}else{"PLANNER_RESPONSE"};
+                let step=if text==request {1}else if asked {3}else{2};
+                for name in ["transcript.jsonl","transcript_full.jsonl"] {
+                    bed.append(&format!(".gemini/antigravity-cli/brain/{OTHER}/.system_generated/logs/{name}"),
+                        &json!({"step_index":step,"type":kind,"status":"DONE","content":text}));
+                }
+            }
+            _ if asked => bed.asks(OTHER,text),
+            _ => bed.append(&format!(".claude/projects/-work-api/{OTHER}.jsonl"),
+                 &json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":text}]}})),
+        }
+        };
+        bed.put(talks("b", provider, OTHER));
+        let matches = |asked, proof| {
+            let state = bed.state.clone();
+            crate::blocking::run(move || matches_finish(&state, "b", asked, proof))
+        };
+        let asked = Sha256::digest(request.as_bytes()).into();
+        append(true, request);
+        append(false, answer);
+        assert!(matches(asked, digest).await.unwrap(), "{provider}");
+        assert!(!matches(asked, [0; 32]).await.unwrap(), "{provider}");
+        assert!(!matches([0; 32], digest).await.unwrap(), "{provider}");
+        append(true, "Wait for the next build.");
+        assert!(!matches(asked, digest).await.unwrap(), "{provider}");
     }
 }

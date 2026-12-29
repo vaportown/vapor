@@ -236,11 +236,15 @@ pub(crate) struct ProbeScope<'a> {
     /// or how many Antigravity slots are enrolled.
     pub rotation: Option<&'a BTreeSet<AccountId>>,
     pub payers: Option<&'a Payers>,
+    pub plans: Option<&'a crate::home::usage::plans::Plans>,
 }
 
 pub(crate) struct Observation {
     pub account: AccountRecord,
     pub identity: Option<Identity>,
+    /// Local continuity can survive a missing Trail payer. It never authorizes spending.
+    pub subscription: Option<String>,
+    pub codex_plan: Option<(String, Option<String>)>,
     pub native: bool,
     /// The client confirmed a drop in use after the session reached a limit.
     pub renewed: bool,
@@ -258,6 +262,8 @@ impl Observation {
         Self {
             account,
             identity: None,
+            subscription: None,
+            codex_plan: None,
             native: false,
             renewed: false,
             login: None,
@@ -288,6 +294,7 @@ pub(crate) async fn probe_observations(
         collect_identity,
         rotation,
         payers,
+        plans,
     } = scope;
     let capacity = Arc::new(if rotation.is_none() {
         load_vapor_usage_json(home_dir)
@@ -339,6 +346,7 @@ pub(crate) async fn probe_observations(
         let trouble = Arc::clone(&trouble);
         let id = account.id.clone();
         let last_payer = payers.and_then(|payers| payers.known().get(&id).cloned());
+        let last_plan = plans.and_then(|plans| plans.stamp(&id));
         let released = payers.is_some_and(|payers| payers.released().contains(&id));
         let failed = move |why: &str| {
             let mut trouble = trouble.lock().unwrap_or_else(|e| e.into_inner());
@@ -353,6 +361,11 @@ pub(crate) async fn probe_observations(
             let mut banked = None;
             let mut login = None;
             let mut signed_in = None;
+            let mut subscription = None;
+            let mut codex_plan = None;
+            let stamp_for = |key: &str, plan: Option<&str>| {
+                crate::home::usage::plans::fingerprint(account.provider, key, plan)
+            };
             let mut same_payer = false;
             let stamp = if show_logins && unique_profile {
                 Profile::read(&account)
@@ -439,6 +452,15 @@ pub(crate) async fn probe_observations(
                                 return None;
                             }
                             discard = confirmed != signed_in;
+                            if !discard
+                                && reading.is_ok()
+                                && let (Some(b), Some(key)) = (&after, &confirmed)
+                            {
+                                let plan = vapor_providers::trail::claude_plan(a);
+                                if plan == vapor_providers::trail::claude_plan(b) {
+                                    subscription = Some(stamp_for(key, plan));
+                                }
+                            }
                             if let (Ok(report), Some(b), Some(path)) = (&reading, &after, scope)
                                 && !discard
                                 && collect_identity
@@ -536,6 +558,22 @@ pub(crate) async fn probe_observations(
                         };
                         allows_usage =
                             r.verified_chatgpt && r.ordinary_usage_allowed && !r.rate_limit_reached;
+                        if unique_profile
+                            && let Some(address) =
+                                r.email.as_deref().and_then(vapor_proto::login_address)
+                        {
+                            // A conflict between the two account reads or the quota reply
+                            // invalidates the cached label even if the profile file is unchanged.
+                            let plan = r
+                                .plan
+                                .as_deref()
+                                .filter(|_| r.verified_chatgpt)
+                                .and_then(vapor_proto::login_plan_code);
+                            if r.verified_chatgpt {
+                                subscription = Some(stamp_for(&address.to_ascii_lowercase(), plan));
+                            }
+                            codex_plan = Some((address.to_owned(), plan.map(str::to_owned)));
+                        }
                         let credits = r.available_credits.iter();
                         banked = Some(credits.map(|credit| credit.expires_at_secs).collect());
                         (r.usage, identity)
@@ -571,11 +609,14 @@ pub(crate) async fn probe_observations(
                 account.usage = None;
                 return readiness_changed.then_some((idx, Observation::without_meter(account)));
             };
+            if let Some(seat) = &identity {
+                subscription = Some(stamp_for(&seat.key, seat.plan.as_deref()));
+            }
             // Only a single native reading can authorize spending. A mix of
             // readings can keep a limit in effect, but cannot certify a reset.
             let carried = same_payer
                 && account.usage.as_ref().is_some_and(|previous| {
-                    if native {
+                    if native && (last_plan.is_none() || last_plan == subscription) {
                         hold_use(previous, &mut usage);
                     }
                     retain_claude_limits(previous, &mut usage, now_secs, native)
@@ -592,6 +633,11 @@ pub(crate) async fn probe_observations(
                 Observation {
                     account,
                     identity: identity.filter(|_| !carried),
+                    // A carried limit can have the old meter's clock. This reading goes
+                    // on with a series of its plan. A new plan waits for a whole reading.
+                    subscription: subscription
+                        .filter(|plan| !carried || last_plan.as_ref() == Some(plan)),
+                    codex_plan,
                     native,
                     renewed,
                     login,

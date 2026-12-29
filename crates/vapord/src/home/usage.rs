@@ -6,6 +6,7 @@
 mod acts;
 mod files;
 pub(crate) mod items;
+pub(crate) mod plans;
 mod rows;
 
 pub(crate) use acts::{act, add};
@@ -42,6 +43,7 @@ const LOOK: Secs = 7 * 24 * 3_600;
 /// What the daemon remembers about usage from one read to the next.
 #[derive(Debug, Default)]
 pub(crate) struct Notes {
+    pub(crate) plans: plans::Plans,
     same_client: AtomicBool,
     pub(crate) settings: crate::settings::Notes,
     /// Only writers wait here. A lease reads the reserve while holding the ledger.
@@ -258,6 +260,7 @@ fn display(
             .collect();
         let switches = crate::settings::is_on(state, Setting::SwitchLogins);
         Facts {
+            plans: notes.plans.snapshot(now),
             trouble: state.login_trouble(&rows),
             rows,
             cooldowns,
@@ -280,7 +283,8 @@ fn display(
             let db = state.vapor_store().map_err(|e| e.to_string());
             let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK), now));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
-            keep_times(last.as_ref().map(|last| &last.usage), &mut usage, now);
+            let prior = last.as_ref().filter(|last| last.facts.plans == facts.plans);
+            keep_times(prior.map(|last| &last.usage), &mut usage, now);
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
             let same = |last: &Shown| {
@@ -322,7 +326,22 @@ fn display(
 /// Keeps each time that the screen shows, until it has moved by enough. Once every login is
 /// empty, those of each client are, so the time of a client never passes that of all.
 fn keep_times(last: Option<&Usage>, usage: &mut Usage, now: Secs) {
-    usage.outlook = steady(last.map(|last| last.outlook), usage.outlook, now);
+    // A pause on the other side of a refill belongs to another run of work.
+    let previous = last.map(|last| last.outlook).filter(|old| {
+        let (Outlook::Depleted { at: before, .. }, Outlook::Depleted { at, .. }) =
+            (*old, usage.outlook)
+        else {
+            return true;
+        };
+        let between = before.min(at)..=before.max(at);
+        before == at
+            || !usage
+                .curve
+                .iter()
+                .flat_map(|c| &c.refills)
+                .any(|r| between.contains(&r.at))
+    });
+    usage.outlook = steady(previous, usage.outlook, now);
     for new in &mut usage.clients {
         let mut before = last.into_iter().flat_map(|last| &last.clients);
         let said = before.find(|old| old.client == new.client);
@@ -340,7 +359,8 @@ pub(crate) fn all_empty(state: &DaemonState) -> bool {
     matches!(read(state).outlook, Outlook::Empty { .. })
 }
 
-/// Takes each curve from before that ends with the same percentage.
+/// Keep a login's curve while its percentage holds. The combined balance
+/// must also agree with the dates and refills we show beside it.
 fn keep_curves(before: Usage, usage: &mut Usage) {
     let keep = |old: Option<Curve>, new: &mut Option<Curve>| {
         if let (Some(old), Some(new)) = (old, new)
@@ -349,7 +369,13 @@ fn keep_curves(before: Usage, usage: &mut Usage) {
             *new = old;
         }
     };
-    keep(before.curve, &mut usage.curve);
+    if before.outlook == usage.outlook
+        && let (Some(old), Some(new)) = (&before.curve, &usage.curve)
+        && old.refills == new.refills
+        && old.ahead == new.ahead
+    {
+        keep(before.curve, &mut usage.curve);
+    }
     for old in before.logins {
         if let Some(login) = usage.logins.iter_mut().find(|login| login.id == old.id) {
             keep(old.week, &mut login.week);
@@ -719,6 +745,80 @@ mod tests {
         assert!(!usage.logins[0].claims_itself);
         assert!(matches!(usage.outlook, Outlook::Empty { resets: Some(at), .. } if at == tomorrow));
         assert_eq!(usage.curve.unwrap().ahead[0], 0);
+    }
+
+    // [usage.forecast] A corrected reset can move the jump while the balance stays put.
+    #[test]
+    fn a_new_return_keeps_its_own_curve() {
+        let forecast = |back, ahead| {
+            let mut usage = vapor_proto::home::Home::empty().usage;
+            usage.outlook = Outlook::Depleted {
+                at: NOW + 3_600,
+                resets: Some(back),
+                to_claim: 0,
+            };
+            usage.curve = Some(Curve {
+                refills: Vec::new(),
+                read: NOW,
+                step: 3_600,
+                past: vec![100],
+                ahead,
+            });
+            usage
+        };
+        let old = forecast(NOW + 7_200, vec![0, 1_000, 900]);
+        let mut fresh = forecast(NOW + 10_800, vec![0, 0, 1_000]);
+        let expected = fresh.clone();
+        keep_curves(old, &mut fresh);
+        assert_eq!(fresh, expected);
+
+        // The same amount can arrive and be spent between two readings.
+        let with_refill = |minute: u64| {
+            let mut usage = forecast(NOW + 7_200, vec![0, 0, 0]);
+            usage
+                .curve
+                .as_mut()
+                .unwrap()
+                .refills
+                .push(vapor_proto::home::Refill {
+                    at: NOW + minute * 60,
+                    before: 0,
+                    after: 100,
+                });
+            usage
+        };
+        let mut new = with_refill(85);
+        keep_curves(with_refill(75), &mut new);
+        assert_eq!(new, with_refill(85));
+    }
+
+    // [usage.line] An estimate before a refill describes a different pause.
+    #[test]
+    fn a_pause_cannot_stay_on_the_other_side_of_a_refill() {
+        const HOUR: u64 = 3_600;
+        let at = |h: u64| NOW + h * HOUR;
+        let outlook = |h| Outlook::Depleted {
+            at: at(h),
+            resets: Some(at(30)),
+            to_claim: 0,
+        };
+        let mut old = vapor_proto::home::Home::empty().usage;
+        old.outlook = outlook(22);
+        let mut new = old.clone();
+        new.outlook = outlook(25);
+        new.curve = Some(Curve {
+            read: NOW,
+            step: HOUR,
+            past: vec![100],
+            ahead: vec![0; 30],
+            refills: vec![vapor_proto::home::Refill {
+                at: at(23),
+                before: 0,
+                after: 100,
+            }],
+        });
+        keep_times(Some(&old), &mut new, NOW);
+        assert_eq!(new.outlook, outlook(25));
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@ pub(crate) mod actions;
 pub(crate) mod connections;
 pub(crate) mod disk;
 mod feed;
+pub(crate) mod finish;
 mod live;
 pub(crate) mod missions;
 pub(crate) mod models;
@@ -79,9 +80,10 @@ pub(crate) fn touch(state: &DaemonState) {
 
 /// Reads every part. The feed sets the version.
 pub(crate) fn read(state: &DaemonState) -> Home {
-    let needs = needs::read(state);
+    let mut needs = needs::read(state);
     let (groups, sessions, chapters, closed, recently_closed) = sessions::read(state, &needs);
     let missions = missions::read(state, &sessions, &needs);
+    needs::with_missions(&mut needs, &missions);
     let now = DaemonState::now_secs();
     let (usage, models, choices) = usage::screen(state, now, state.logins_now(now));
     let update = state.home_signal().update.lock().unwrap().clone();
@@ -93,7 +95,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         chapters,
         closed,
         recently_closed,
-        settings: crate::settings::for_models(state, &models),
+        settings: crate::settings::for_models(state, &models, &choices.personal),
         wake: state.home_signal().manual.read(),
         update,
         needs,
@@ -135,6 +137,26 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
+    if let HomeRequest::StartOpenRouter {
+        key,
+        prompt,
+        choice,
+        project,
+        review,
+    } = request
+    {
+        if matches!(peer, None | Some(crate::http::Peer::Unknown)) {
+            return axum::http::StatusCode::FORBIDDEN.into_response();
+        }
+        let result =
+            actions::start_openrouter(&state, key, prompt, choice, project.map(|p| *p), review)
+                .await;
+        return (
+            [(axum::http::header::CACHE_CONTROL, "no-store")],
+            Json(reply(&state, result)),
+        )
+            .into_response();
+    }
     if let HomeRequest::Input { action } = request {
         if peer.is_none() {
             return axum::http::StatusCode::FORBIDDEN.into_response();
@@ -165,6 +187,7 @@ async fn act(
         return Json(reply.unwrap_or(HomeReply::Done)).into_response();
     }
     if let HomeRequest::Look {
+        drafts,
         sessions,
         rows,
         detail,
@@ -173,6 +196,7 @@ async fn act(
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         let view = recent::View {
+            drafts: drafts.clone(),
             detail: *detail,
             tiles: sessions.clone(),
             rows: rows.clone(),
@@ -186,8 +210,10 @@ async fn act(
 
 pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> HomeReply {
     let result = match request {
-        // Input also requires the originating process, checked in act.
-        HomeRequest::Input { .. } => Err(No::new(Refusal::Failed, "Open this session from Vapor.")),
+        // These actions also require the originating connection, checked in act.
+        HomeRequest::Input { .. } | HomeRequest::StartOpenRouter { .. } => {
+            Err(No::new(Refusal::Failed, "Open this session from Vapor."))
+        }
         HomeRequest::View { subject, edit } => views::act(state, subject, edit).await,
         HomeRequest::DiskWatch { action } => disk::act(state, action).await,
         HomeRequest::Start {
@@ -219,14 +245,32 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             }
             _ => Err(projects::changed()),
         },
+        HomeRequest::ArchiveSession { session, updated } => {
+            finish::archive(state, &session, updated).await
+        }
         HomeRequest::Open { session, from } => match missions::chat(state, session).await {
             Ok(session) => actions::open(state, session, from).await,
             Err(no) => Err(no),
         },
+        HomeRequest::ArchivePane { session, seen } => {
+            sessions::archive(state, &session, seen).await
+        }
         HomeRequest::Answer { need, seen, given } => needs::answer(state, need, seen, given).await,
         HomeRequest::Later { need } => needs::later(state, need).await,
         HomeRequest::SetWake { from, to } => crate::awake::set(state, from, to).await,
-        HomeRequest::SetDefault { choice } => models::set_default(state, choice).await,
+        HomeRequest::ChangeDefault { revision, edit } => {
+            models::change_default(state, revision, edit).await
+        }
+        HomeRequest::SetDefault { choice }
+            if matches!(
+                choice.target,
+                Target::Mission | Target::Model(wire::Family::Local)
+            ) =>
+        {
+            models::set_default(state, choice).await
+        }
+        // A subscription or connection change needs the reviewed revision.
+        HomeRequest::SetDefault { .. } => Err(connections::changed()),
         HomeRequest::Mission { id, act } => missions::act(state, id, act).await,
         HomeRequest::Login { id, act } => usage::act(state, id, act).await,
         HomeRequest::AddLogin { client } => usage::add(state, client).await,
@@ -234,8 +278,9 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Set {
             to,
             quality,
+            local_model,
             confirm,
-        } => crate::settings::set_choices(state, to, quality, confirm).await,
+        } => crate::settings::set_choices(state, to, quality, local_model, confirm).await,
         // [`act`] knows which screen asks, so it has done this.
         HomeRequest::Look { .. } | HomeRequest::ShowNeed { .. } => Ok(HomeReply::Done),
         HomeRequest::Show {
@@ -258,6 +303,10 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             Err(no) => Err(no),
         },
     };
+    reply(state, result)
+}
+
+fn reply(state: &DaemonState, result: Reply) -> HomeReply {
     // The configuration may have changed on disk while the person was choosing.
     if matches!(&result, Err(No(Refusal::Changed, _))) {
         touch(state);

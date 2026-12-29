@@ -445,7 +445,12 @@ fn format_reason(reason: &SweepReason) -> String {
         SweepReason::MissingNeedsNotification => "waiting without Needs you item".into(),
         SweepReason::WaitingTooLong { age_secs } => format!("waiting for {age_secs}s"),
         SweepReason::WorkingWithoutUpdate { age_secs } => format!("no update for {age_secs}s"),
-        SweepReason::Upgrade { work, age_secs } => format!("work {work} · {age_secs}s"),
+        SweepReason::UnresolvedLimit { age_secs } => {
+            format!("idle after a usage limit {age_secs}s ago with no recorded switch or reply")
+        }
+        SweepReason::Work { work, age_secs } | SweepReason::Upgrade { work, age_secs } => {
+            format!("work {work} · {age_secs}s")
+        }
         SweepReason::MissionWorkerNoReport => "worker ended without mission log entry".into(),
         SweepReason::MissionNotActive { status } => format!("mission is {status}"),
     }
@@ -481,7 +486,7 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
     };
     let s = &report.summary;
     let mut out = vec![format!(
-        "Session sweep: {} ({} high, {} medium, {} low) across {}, {}, {}, {}, and {}. {}.",
+        "Session sweep: {} ({} high, {} medium, {} low) across {}, {}, {}, {}, {}, and {}. {}.",
         plural(s.findings_total, "finding", "findings"),
         s.high,
         s.medium,
@@ -490,6 +495,7 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
         plural(s.worktrees_scanned, "worktree", "worktrees"),
         plural(s.prs_scanned, "PR", "PRs"),
         plural(s.landings_scanned, "landing", "landings"),
+        plural(s.work_scanned, "work request", "work requests"),
         plural(s.upgrades_scanned, "upgrade", "upgrades"),
         rex
     )];
@@ -645,6 +651,10 @@ mod tests {
             unknowns: vec![],
         };
         assert!(!describe_sweep(&report).contains("--dir"));
+        report.summary.work_scanned = 1;
+        assert!(describe_sweep(&report).contains("1 work request,"));
+        report.summary.work_scanned = 2;
+        assert!(describe_sweep(&report).contains("2 work requests,"));
         report.summary.truncated = true;
         assert!(describe_sweep(&report).contains("--dir"));
     }

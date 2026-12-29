@@ -991,3 +991,392 @@ fn overview_keeps_the_decisions_and_watch_from_the_record_snapshot() {
     assert_eq!(after[0].1.changed, before[0].0.dependencies[..1]);
     assert!(after[0].1.landing_error.is_some());
 }
+
+// [work.request] A retry after a lost reply must not reset an edit or revive a closed item.
+#[test]
+fn answer_replay_keeps_a_blocker_and_the_owners_resolution_across_restart() {
+    let dir = crate::TestDir::new("answer");
+    let path = dir.join("store");
+    let answer = vapor_proto::work::Answer {
+        items: vec![
+            vapor_proto::work::Followup {
+                action: "Check the preview.".into(),
+                wait: None,
+            },
+            vapor_proto::work::Followup {
+                action: "Move the repository".into(),
+                wait: Some("once approved.".into()),
+            },
+        ],
+    };
+    let db = VaporStore::open(&path, "local").unwrap();
+    db.work_followups("author", PROJECT, &answer, 15).unwrap();
+    let rows = db.work_list(Some(&session())).unwrap();
+    assert_eq!(rows.len(), 2);
+    let blocked = rows.iter().find(|r| r.wait.is_some()).unwrap();
+    assert_eq!(blocked.wait.as_deref(), Some("once approved."));
+    let finished = db
+        .work_change(
+            blocked.id,
+            1,
+            "person",
+            &Edit::Cancel,
+            20,
+            None,
+            None,
+            |r| {
+                r.cancelled = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+    drop(db);
+    let db = VaporStore::open(&path, "local").unwrap();
+    db.work_followups("author", PROJECT, &answer, 30).unwrap();
+    assert_eq!(db.work_list(None).unwrap().len(), 1);
+    assert_eq!(db.work_get(finished.id).unwrap(), finished);
+    let open = db.work_list(None).unwrap().remove(0);
+    assert_eq!(open.updated, 15);
+    assert!(open.pending.is_none() && open.target.is_none() && open.until.is_none());
+    assert!(open.key.starts_with("followup-"));
+}
+
+#[test]
+// [sessions.open] [sessions.live]
+fn neither_a_new_watch_nor_a_new_turn_can_be_lost_at_completion() {
+    use crate::landings::{LandingSave, LandingWaitMessage, NewLanding};
+    let dir = crate::TestDir::new("finish");
+    let db = VaporStore::open(&dir.join("store"), "local").unwrap();
+    let may_finish = || db.session_can_finish("local", "author", "wrapper").unwrap();
+    assert!(may_finish());
+    assert!(
+        !db.session_can_finish("another", "author", "wrapper")
+            .unwrap()
+    );
+    let register = |id: &str, pr| {
+        db.landing_register(
+            &NewLanding {
+                id,
+                host: "local",
+                repo: "demo/client",
+                pr,
+                url: &format!("https://github.com/demo/client/pull/{pr}"),
+                merge: false,
+                merge_method: "squash",
+                upgrade_merge: false,
+                preserve_merge: false,
+                phase: "checking",
+                state_json: "{}",
+                session: Some(("author", Some("wrapper"))),
+            },
+            1,
+        )
+        .unwrap();
+    };
+    register("a", 7);
+    register("b", 8);
+    assert_eq!(db.session_landings("local").unwrap().len(), 2);
+    assert!(!may_finish());
+    db.landing_save(
+        &LandingSave {
+            id: "a",
+            phase: "merged",
+            next_poll: None,
+            head_sha: None,
+            merge_sha: None,
+            state_json: "{}",
+        },
+        2,
+    )
+    .unwrap();
+    assert_eq!(db.session_landings("local").unwrap().len(), 1);
+    assert!(!may_finish());
+    let recipient = db.landing_recipient("author", Some("wrapper"));
+    let message = LandingWaitMessage {
+        recipient: &recipient,
+        key: "landing/b/merged",
+        text: "Merged.",
+        merge_only: false,
+    };
+    db.landing_save_with_waiters(
+        &LandingSave {
+            id: "b",
+            phase: "merged",
+            next_poll: None,
+            head_sha: None,
+            merge_sha: None,
+            state_json: "{}",
+        },
+        3,
+        1,
+        &[message],
+    )
+    .unwrap();
+    assert!(db.session_landings("local").unwrap().is_empty());
+    assert!(!may_finish());
+    db.landing_release_waiters("local", |_, _, _, _| false)
+        .unwrap();
+    assert!(!may_finish());
+    let (id, _) = db.inbox_claim("wrapper", 4).unwrap().unwrap();
+    assert!(!may_finish());
+    assert!(db.inbox_settle("wrapper", &id, "sent", 5).unwrap());
+    assert!(may_finish());
+    register("c", 9);
+    assert!(!may_finish());
+    db.inbox_reset("wrapper", Some("author"), 6).unwrap();
+    assert!(db.session_landings("local").unwrap().is_empty());
+    assert!(may_finish());
+    start(&db);
+    assert!(!may_finish());
+    assert!(db.session_can_finish("local", "other", "second").unwrap());
+}
+
+// [sessions.open] A claimed input has no body left in the store.
+#[test]
+fn an_input_claim_keeps_the_current_wrapper_until_the_outcome_is_known() {
+    use vapor_proto::{
+        ProviderKind,
+        selection_effects::{SelectionBinding, WrapperObservation},
+        session_input::{SendInput, SettleInput, Timing},
+    };
+    let db = VaporStore::open_in_memory("local").unwrap();
+    let may_finish = || db.session_can_finish("local", "author", "wrapper").unwrap();
+    let send = SendInput {
+        target: vapor_proto::session_input::Target {
+            subject: vapor_proto::session_approval::Subject {
+                host_id: "local".into(),
+                task_id: "author".into(),
+                created_at_secs: 1,
+                session_id: "wrapper".into(),
+            },
+            instance: "1".repeat(32),
+            generation: "2".repeat(32),
+        },
+        request_id: "a".repeat(32),
+        prompt_revision: 1,
+        timing: Timing::Queue,
+        steer_turn: None,
+        text: "Check another example.".into(),
+    };
+    db.queue_input(&send, 1).unwrap();
+    assert!(!may_finish());
+    let receiver = SelectionBinding {
+        pid: 2,
+        child_pid: 3,
+        provider: ProviderKind::Codex,
+        payer: "codex:test".into(),
+    };
+    assert!(
+        db.claim_input(&send.target, &receiver, 2)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!may_finish());
+    assert!(
+        db.session_can_finish("local", "author", "replacement")
+            .unwrap()
+    );
+    db.settle_input(
+        &send.target,
+        &SettleInput {
+            request_id: send.request_id,
+            observation: WrapperObservation::Submitted,
+        },
+    )
+    .unwrap();
+    assert!(may_finish());
+}
+
+// [sessions.open] A resolved question can have a reply waiting to reach its owner.
+#[test]
+fn an_answer_waiting_for_delivery_keeps_the_session_open() {
+    use crate::notifications::{Step, Write};
+    use vapor_events::{Timestamp, Trust};
+    let db = VaporStore::open_in_memory("local").unwrap();
+    let may_finish = || db.session_can_finish("local", "author", "wrapper").unwrap();
+    let write = |ms: u64| Write {
+        host: "local",
+        request_id: None,
+        writer: "user",
+        trust: Trust::Internal,
+        now: Timestamp::from_millis(1_800_000_000_000 + ms),
+    };
+    let question = serde_json::from_value(serde_json::json!({
+        "need":"question", "origin":{"how":"declared","signal":"agent"}, "urgency":"active",
+        "title":"Which file?", "refs":{"session":"author"},
+        "request":{"actions":[{"id":"reply","label":"Reply"}],"answer_path":"mailbox"}
+    }))
+    .unwrap();
+    db.open_notification(write(0), "ntf_1", "session/author/ask/file", question)
+        .unwrap()
+        .unwrap();
+    assert!(!may_finish());
+    let step = Step::Answer {
+        given: vapor_notify::Given {
+            action: "reply".into(),
+            value: None,
+            text: Some("Test file.".into()),
+        },
+        seen: None,
+    };
+    db.notification_step(write(1), "ntf_1", &step)
+        .unwrap()
+        .unwrap();
+    assert!(!db.session_needs_you("author").unwrap());
+    assert!(!may_finish());
+    db.finish_ask_answer("ntf_1").unwrap();
+    assert!(may_finish());
+    let note = serde_json::from_value(serde_json::json!({
+        "need":"followup", "origin":{"how":"extracted","signal":"summary"}, "urgency":"passive",
+        "title":"An optional example.", "refs":{"session":"author"}
+    }))
+    .unwrap();
+    db.open_notification(write(2), "ntf_2", "session/author/note", note)
+        .unwrap()
+        .unwrap();
+    assert!(may_finish());
+}
+
+// [sessions.open] The monitor and its final wake have separate lifetimes.
+#[test]
+fn a_registered_monitor_blocks_completion_until_its_last_wake_settles() {
+    use crate::monitors::{MonitorCommit, MonitorInsert, MonitorWakePut};
+    use vapor_proto::monitors::{MonitorPhase, MonitorRecord, MonitorTarget};
+    for cancel in [false, true] {
+        let db = VaporStore::open_in_memory("local").unwrap();
+        let may_finish = || db.session_can_finish("local", "author", "wrapper").unwrap();
+        let mut monitor = MonitorRecord {
+            id: "mon-1".into(),
+            session_id: "wrapper".into(),
+            target: MonitorTarget::Timer,
+            phase: MonitorPhase::Active,
+            label: "Release".into(),
+            prompt: "Check the build.".into(),
+            key: None,
+            interval_secs: 60,
+            checks_fired: 0,
+            max_checks: if cancel { 2 } else { 1 },
+            created_at_secs: 10,
+            updated_at_secs: 10,
+            next_check_at_secs: Some(70),
+            expires_at_secs: 200,
+            last_checked_at_secs: None,
+            last_status: None,
+            last_conclusion: None,
+            last_error: None,
+            consecutive_errors: 0,
+            pending_message_id: None,
+            detail: None,
+        };
+        assert!(matches!(
+            db.monitor_insert(&monitor, 16).unwrap(),
+            MonitorInsert::Created(_)
+        ));
+        assert!(!may_finish());
+        assert!(db.session_can_finish("local", "other", "second").unwrap());
+        let wake = MonitorWakePut {
+            id: "monitor/mon-1/1".into(),
+            session_record: "author".into(),
+            wrapper_session: "wrapper".into(),
+            text: "Check the build.".into(),
+            source: "monitor".into(),
+        };
+        monitor.checks_fired = 1;
+        monitor.updated_at_secs = 70;
+        monitor.last_checked_at_secs = Some(70);
+        monitor.pending_message_id = Some(wake.id.clone());
+        monitor.next_check_at_secs = cancel.then_some(130);
+        if !cancel {
+            monitor.phase = MonitorPhase::Completed;
+        }
+        assert_eq!(
+            db.monitor_commit_step(&monitor, std::slice::from_ref(&wake), 70)
+                .unwrap(),
+            MonitorCommit::Committed { queued_any: true }
+        );
+        assert!(!may_finish());
+        if cancel {
+            db.monitor_finish(&monitor.id, MonitorPhase::Cancelled, None, 71)
+                .unwrap();
+        } else {
+            assert_eq!(db.inbox_claim("wrapper", 71).unwrap().unwrap().0, wake.id);
+            assert!(!may_finish());
+            assert!(db.inbox_settle("wrapper", &wake.id, "sent", 72).unwrap());
+        }
+        let ended = db.monitor_get(&monitor.id).unwrap().unwrap();
+        assert!(ended.phase.is_terminal());
+        assert_eq!(ended.pending_message_id, Some(wake.id));
+        assert!(may_finish());
+    }
+}
+
+// [sessions.open] A merge is not a receipt for work it triggered.
+#[test]
+fn a_merged_pr_can_gain_a_followup_and_a_revival_keeps_its_original_owner() {
+    use vapor_proto::{
+        ForgeKind, PrFollowupObligation, RevivalPacket, TrackedPrAction, TrackedPrKind,
+        TrackedPrRecord,
+    };
+    let db = VaporStore::open_in_memory("local").unwrap();
+    let may_finish = || db.session_can_finish("local", "author", "wrapper").unwrap();
+    let mut pr = TrackedPrRecord {
+        id: "pr-1".into(),
+        forge: ForgeKind::GitHub,
+        forge_host: String::new(),
+        repo: "demo/client".into(),
+        pr: 7,
+        url: "https://github.com/demo/client/pull/7".into(),
+        kind: TrackedPrKind::External,
+        origin_session: Some("wrapper".into()),
+        head_sha: "a".repeat(40),
+        is_draft: false,
+        conflicting: false,
+        checks_failed: false,
+        state: "open".into(),
+        last_action: TrackedPrAction::None,
+        last_notified_key: None,
+        last_review_notified_at: 0,
+        followup: None,
+        created_at_secs: 1,
+        updated_at_secs: 1,
+    };
+    db.tracked_pr_upsert("local", &pr).unwrap();
+    assert!(!may_finish());
+    pr.state = "merged".into();
+    db.tracked_pr_save(&pr).unwrap();
+    assert!(may_finish());
+    pr.state = "open".into();
+    pr.followup = Some(PrFollowupObligation {
+        target_repo: "demo/app".into(),
+        goal: "Update the client.".into(),
+        context_ref: None,
+        triggered_at_secs: None,
+    });
+    pr = db.tracked_pr_upsert("local", &pr).unwrap();
+    assert_eq!(pr.state, "merged");
+    assert!(!may_finish());
+    pr.followup.as_mut().unwrap().triggered_at_secs = Some(5);
+    db.tracked_pr_save(&pr).unwrap();
+    assert!(may_finish());
+    let packet = RevivalPacket {
+        event_key: "revive".into(),
+        forge: pr.forge,
+        repo: pr.repo.clone(),
+        pr: pr.pr,
+        url: pr.url.clone(),
+        head_sha: pr.head_sha.clone(),
+        action: TrackedPrAction::MergedFollowup,
+        summary: "Merged.".into(),
+        evaluation_prompt: "Check the dependency.".into(),
+        origin_session: pr.origin_session.clone(),
+    };
+    assert!(db.pr_revival_put("local", &packet, 6).unwrap());
+    pr.origin_session = Some("other".into());
+    db.tracked_pr_upsert("local", &pr).unwrap();
+    assert!(!may_finish());
+    assert!(db.session_can_finish("local", "other", "second").unwrap());
+    assert!(db.tracked_pr_delete("local", &pr.id).unwrap());
+    assert!(!may_finish());
+    assert!(db.pr_revival_ack("local", &packet.event_key, 7).unwrap());
+    assert!(may_finish());
+}

@@ -196,7 +196,7 @@ pub(crate) fn column(choices: &[Choice], room: usize, home: &Home, cx: &Cx) -> V
 }
 
 fn who_starts(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
-    if pick.unselected() {
+    if pick.unselected(home) {
         return Vec::new();
     }
     if let Some(choice) = pick.shown(home) {
@@ -231,10 +231,10 @@ pub(crate) fn head(pick: &Pick, home: &Home, cx: &Cx) -> Head {
             .tap(Hit::Models.tap());
     }
     let only = picker::connections_only(&choice, home);
-    if only || pick.unselected() || matches!(choice.target, Target::Connection(_)) {
+    if only || pick.unselected(home) || matches!(choice.target, Target::Connection(_)) {
         let action = if picker::blocked(home).is_some() {
             "Check connections"
-        } else if pick.unselected() && !only {
+        } else if pick.unselected(home) && !only {
             "Choose a destination"
         } else if let Some(id) = picker::binding(&choice, home)
             && choice.connection_id() != Some(id)
@@ -398,7 +398,7 @@ pub(crate) fn of_pick(pick: &Pick, home: &Home, cx: &Cx, voice: bool) -> Vec<(&'
     let choice = pick.choice(home);
     let mut keys = of_prompt(cx, voice);
     let only = picker::connections_only(&choice, home);
-    if only || pick.unselected() || matches!(choice.target, Target::Connection(_)) {
+    if only || pick.unselected(home) || matches!(choice.target, Target::Connection(_)) {
         keys.retain(|(_, hit)| *hit != Hit::Raise);
     }
     if picker::blocked(home).is_some() {
@@ -513,7 +513,7 @@ pub(crate) fn low_foot(
 pub(crate) enum Enter {
     Start,
     Search,
-    /// A list is open, and nothing is written yet.
+    /// It takes what is highlighted in a list, and nothing starts.
     Choose,
     /// It does what a command says.
     Run,
@@ -532,7 +532,7 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     };
     let key = if cx.width < WORDS { "↵" } else { "Enter" };
     let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
-    let undo = open.then(|| undo.or(5, ""));
+    let undo = open.then(|| undo.or(5, "Esc").or(6, ""));
     let does = Token::new(Tone::Dim, format!("{key} {does}")).tap(hit.tap());
     let does = does.or(95, "");
     undo.into_iter().chain([does]).collect()
@@ -553,7 +553,7 @@ pub(crate) fn foot_of_voice(keys: Vec<Token>, pick: &Pick, home: &Home, cx: &Cx)
             right: keys,
         };
     }
-    if pick.unselected() || picker::needs_connection(&choice, home) {
+    if pick.unselected(home) || picker::needs_connection(&choice, home) {
         let action = if picker::blocked(home).is_some() {
             "Check connections"
         } else if picker::connections_only(&choice, home) {
@@ -604,7 +604,7 @@ pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
 pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
     let choice = pick.choice(home);
     if matches!(enter, Enter::Start | Enter::Choose)
-        && (pick.unselected() || picker::needs_connection(&choice, home))
+        && (pick.unselected(home) || picker::needs_connection(&choice, home))
     {
         if picker::blocked(home).is_some() {
             return Foot {
@@ -627,8 +627,10 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
                         Tone::Dim,
                         if home.choices.connections.is_empty() {
                             "↑↓ pick a model"
-                        } else {
+                        } else if picker::connections_only(&choice, home) {
                             "↑↓ pick a connection"
+                        } else {
+                            "↑↓ model or connection"
                         },
                     )
                     .or(5, "↑↓ pick"),
@@ -642,8 +644,10 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
                     Tone::Dim,
                     if home.choices.connections.is_empty() {
                         key(cx, "Tab models", "⇥ models")
-                    } else {
+                    } else if picker::connections_only(&choice, home) {
                         key(cx, "Tab connections", "⇥ connections")
+                    } else {
+                        key(cx, "Tab models and connections", "⇥ models + API")
                     },
                 )
                 .tap(Hit::Models.tap()),
@@ -666,18 +670,14 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     }
 }
 
-/// Keep all three choices below the list, even when its heading scrolls away.
+/// Keep both choices below the list, even when its heading scrolls away.
 pub(crate) fn on_connection(c: &Selection, cx: &Cx, enter: Enter) -> Foot {
-    let keep = Token::new(Tone::Dim, "Tab keep")
-        .or(45, "⇥ keep")
-        .or(70, "⇥")
-        .tap(Hit::Models.tap());
     let undo = Token::new(Tone::Dim, "Esc undo")
         .or(50, "Esc")
         .tap(Hit::Undo.tap());
-    let mut right = vec![keep, undo];
+    let mut right = vec![undo];
     right.extend(keys_of(cx, enter, false));
-    // Room for "⇥ keep · Esc · ↵ choose" and the gap before the keys.
+    // Room for "Esc undo · Enter choose" and the gap before the keys.
     Foot {
         left: payer(c, cx.width.saturating_sub(25)),
         right,

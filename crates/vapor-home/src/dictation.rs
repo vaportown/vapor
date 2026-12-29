@@ -122,6 +122,10 @@ pub struct Taps {
 }
 
 impl Dictation {
+    pub(crate) fn set_motion(&mut self, enabled: bool) {
+        self.still = !enabled;
+    }
+
     /// `motion` is off for somebody who wants a screen that keeps still.
     pub fn new(voice: Voice, motion: bool) -> Self {
         Self {

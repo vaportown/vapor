@@ -9,3 +9,9 @@ pub mod request;
 pub mod routing;
 pub mod search;
 pub mod usage;
+
+/// Managed sessions use OpenCode's native prefix and 26 ASCII characters.
+pub fn session_id(id: &str) -> bool {
+    id.strip_prefix("ses_")
+        .is_some_and(|s| s.len() == 26 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}

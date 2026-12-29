@@ -50,6 +50,8 @@ const OTHER_ANSWER: &str = "The daemon answered something else. Run `vapor daemo
 /// Rex has one screen, in a group of its own, and `vapor` goes there from any terminal. The screen
 /// runs in this terminal with `here`, and when Rex or the daemon can't be reached.
 pub(crate) async fn run(here: bool) -> Result<(), String> {
+    // Keep the desktop's pipe out of the service and other child commands.
+    vapor_os::terminal::desktop_reduces_motion();
     let mut daemon = Daemon::local()?;
     // After an update the screen starts itself again, and nobody typed `vapor`.
     let typed = !daemon.restarted;
@@ -88,6 +90,9 @@ pub(crate) async fn run(here: bool) -> Result<(), String> {
         setup: crate::onboarding::computer::this_computer(daemon.start.is_some()),
         feed: Some(daemon.feed_limit.clone()),
         openrouter: Some(|| runtime()?.block_on(crate::command::openrouter_models())),
+        openrouter_launch: Some(|selection, check| {
+            runtime()?.block_on(crate::command::openrouter_launch::prepare(selection, check))
+        }),
         usage_history: Some(|| {
             let daemon = Daemon::local().ok()?;
             runtime()
@@ -440,6 +445,7 @@ async fn start_again(marker: &str, installation: Option<ScreenInstall>) -> Strin
             command
                 .args(std::env::args_os().skip(1))
                 .env(RESTARTED, marker);
+            vapor_os::terminal::pass_desktop_motion(&mut command);
             vapor_os::update::exec(&mut command)
         }
         Err(error) => error,
@@ -606,6 +612,7 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
             Feature::HomeMission
         }
         HomeRequest::Start { .. }
+        | HomeRequest::StartOpenRouter { .. }
         | HomeRequest::StartInProject { .. }
         | HomeRequest::Run { .. } => Feature::HomeLaunch,
         HomeRequest::Answer { .. } => Feature::HomeAnswer,
@@ -618,15 +625,18 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         HomeRequest::Login { .. } => Feature::HomeLogin,
         HomeRequest::SetWake { .. }
         | HomeRequest::SetDefault { .. }
+        | HomeRequest::ChangeDefault { .. }
         | HomeRequest::Set { .. }
         | HomeRequest::DiskWatch {
             action: wire::DiskAction::Watch { .. } | wire::DiskAction::Pause,
         } => Feature::HomeSettings,
         HomeRequest::View { edit: Some(_), .. } => Feature::HomeView,
         HomeRequest::Open { .. } => Feature::HomeOpen,
-        HomeRequest::Input { .. }
+        HomeRequest::ArchivePane { .. }
+        | HomeRequest::Input { .. }
         | HomeRequest::View { .. }
         | HomeRequest::FindClosed { .. }
+        | HomeRequest::ArchiveSession { .. }
         | HomeRequest::Look { .. }
         | HomeRequest::ShowNeed { .. }
         | HomeRequest::Show { .. }
@@ -637,7 +647,7 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
     };
     let code = match reply {
         HomeReply::Refused {
-            why: Refusal::Failed,
+            why: Refusal::Failed | Refusal::Unsaved,
             ..
         } => ResultCode::Error,
         HomeReply::Refused { .. } | HomeReply::Draft { .. } => ResultCode::Blocked,
@@ -887,6 +897,18 @@ impl Daemon {
 
     /// Sends one request to the daemon. An error is the words of a refusal.
     async fn act(&self, request: &HomeRequest) -> Result<HomeReply, String> {
+        if let HomeRequest::StartOpenRouter {
+            choice,
+            review: Some(review),
+            ..
+        } = request
+        {
+            let folder = choice
+                .folder
+                .as_deref()
+                .ok_or("Choose a folder before starting.")?;
+            crate::command::openrouter_launch::recheck(folder, review).await?;
+        }
         self.exchange(request, None).await
     }
 
@@ -904,7 +926,9 @@ impl Daemon {
         let exchange = async {
             let retries = if matches!(
                 request,
-                HomeRequest::Start { .. } | HomeRequest::StartInProject { .. }
+                HomeRequest::Start { .. }
+                    | HomeRequest::StartInProject { .. }
+                    | HomeRequest::StartOpenRouter { .. }
             ) {
                 self.tries
             } else {

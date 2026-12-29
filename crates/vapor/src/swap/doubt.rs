@@ -77,6 +77,7 @@ impl ScreenView {
             || self.folder_question.is_some()
             || self.account_copy.is_some()
             || self.model_change
+            || self.side_question
     }
 }
 
@@ -88,7 +89,13 @@ impl LivePty {
         limit: impl FnOnce(&Self) -> Option<u64>,
         now: Instant,
     ) -> Option<Doubt> {
+        let reported = self.reported.as_ref();
+        // The client says why it waits. Any other title can be all that the picture kept of a
+        // question.
+        let opened = matches!(view.panel, Some(ClaudePanel::Opened(_)))
+            && reported.is_some_and(ReportedStatuses::unnamed_dialog);
         let asks = view.shows_question()
+            || opened
             || is_limit_state(view.classification).is_some()
             || self.stop_screen.get().is_some();
         let works = at_work(view.classification);

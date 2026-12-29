@@ -37,9 +37,32 @@ pub(super) enum ToDaemon {
     InboxSettled(String, &'static str),
     /// What the client's terminal shows of its work.
     Sight(Sight),
+    /// Review items bound to the local wrapper that saw the answer.
+    Followups(vapor_proto::SessionId, vapor_proto::work::Answer),
+    Finished(vapor_proto::SessionId, vapor_proto::work::Finish),
 }
 
 impl ToDaemon {
+    pub(super) fn finished(
+        id: vapor_proto::SessionId,
+        answer: vapor_proto::work::Completion,
+    ) -> Self {
+        use sha2::{Digest, Sha256};
+        let observed_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        Self::Finished(
+            id,
+            vapor_proto::work::Finish {
+                asked: Sha256::digest(answer.request.trim().as_bytes()).into(),
+                digest: Sha256::digest(answer.reply.trim().as_bytes()).into(),
+                observed_ms,
+                reviewed: answer.reviewed,
+            },
+        )
+    }
+
     pub(super) fn event(event: PoolEvent) -> Self {
         Self::report(event, None)
     }
@@ -98,16 +121,19 @@ pub(super) enum Registration {
     Adopt(WithOptions<AdoptSessionRequest>),
 }
 
-/// Before starting the client, confirm that this wrapper owns the resume.
+/// Confirm the wrapper and its conversation together. If the daemon goes
+/// away after this reply, recovery must resume without repeating a prompt.
 /// The daemon may have accepted the first request and lost only the reply.
-pub(super) async fn register_resume(
+pub(super) async fn confirm_attachment(
     client: &VaporClient,
     id: &str,
-    request: &vapor_proto::AttachTaskRequest,
+    mut request: vapor_proto::AttachTaskRequest,
+    native: &str,
 ) -> Result<(), String> {
+    request.native_session_id = Some(native.to_owned());
     let confirm = async {
         loop {
-            match client.attach_task(id, request).await {
+            match client.attach_task(id, &request).await {
                 Ok(_) => return Ok(()),
                 Err(no) if no.later => tokio::time::sleep(START_PAUSE).await,
                 Err(no) => return Err(String::from(no)),
@@ -209,6 +235,50 @@ impl Report {
     }
 }
 
+/// Unlike a sight, one answer cannot replace another. Hold a bounded queue
+/// across registration delays. The daemon deduplicates after a lost reply.
+#[derive(Default)]
+struct Answers {
+    pending: std::collections::VecDeque<vapor_proto::work::Answer>,
+    retry: Option<Instant>,
+}
+
+impl Answers {
+    fn push(&mut self, mut answer: vapor_proto::work::Answer) {
+        use vapor_search::history::scrub;
+        for item in &mut answer.items {
+            item.action = scrub(&item.action);
+            item.wait = item.wait.as_deref().map(scrub);
+        }
+        if self.pending.len() < 12
+            && vapor_core::obligations::valid(&answer)
+            && !self.pending.contains(&answer)
+        {
+            self.pending.push_back(answer);
+            self.retry.get_or_insert_with(Instant::now);
+        }
+    }
+
+    fn sent(&mut self, accepted: bool) {
+        if accepted {
+            self.pending.pop_front();
+        }
+        self.retry = (!self.pending.is_empty()).then(|| {
+            if accepted {
+                Instant::now()
+            } else {
+                Instant::now() + REPORT_AGAIN
+            }
+        });
+    }
+
+    async fn send(&mut self, client: &VaporClient, session: &str) {
+        if let Some(answer) = self.pending.front() {
+            self.sent(client.tell_followups(session, answer).await);
+        }
+    }
+}
+
 /// The daemon keeps the last sight and nothing else, so only the newest one matters, and a daemon
 /// that started anew has none.
 #[derive(Default)]
@@ -286,6 +356,7 @@ pub(super) async fn tell(
     let mut title: Option<Report> = None;
     let mut approvals = Approvals::default();
     let mut seen = Seen::default();
+    let mut answers = Answers::default();
     let mut start = daemon_start(&client);
     let mut check = tokio::time::interval_at(Instant::now() + REPORT_AGAIN, REPORT_AGAIN);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -297,7 +368,12 @@ pub(super) async fn tell(
             .filter_map(|report| Some((report.retry?, report)))
             .min_by_key(|(at, _)| *at);
         let registering = binding.as_ref().and_then(|b| b.retry);
-        let reporting = due.as_ref().map(|r| r.0).into_iter().chain(seen.retry);
+        let reporting = due
+            .as_ref()
+            .map(|r| r.0)
+            .into_iter()
+            .chain(seen.retry)
+            .chain(answers.retry);
         let next = registering.or_else(|| reporting.min());
         let receive = async {
             loop {
@@ -332,6 +408,8 @@ pub(super) async fn tell(
                         binding = register(&client, waits.registration, waits.pause).await;
                     } else if seen.retry == next {
                         seen.send(&client, &session).await;
+                    } else if answers.retry == next {
+                        answers.send(&client, &session).await;
                     } else if let Some((_, report)) = due {
                         report.send(&client).await;
                     }
@@ -362,8 +440,29 @@ pub(super) async fn tell(
                     report.retry = Some(now);
                 }
                 seen.retry = (!seen.is_empty()).then_some(now);
+                answers.retry = (!answers.pending.is_empty()).then_some(now);
+            }
+            Some(ToDaemon::Finished(source, finish)) => {
+                if source.0 == session
+                    && answers.pending.is_empty()
+                    && registering.is_none()
+                    && binding.is_some()
+                {
+                    client.tell_finished(&session, &finish).await;
+                }
+            }
+            Some(ToDaemon::Followups(source, answer)) => {
+                if source.0 == session {
+                    let ready = answers.pending.is_empty() && registering.is_none();
+                    answers.push(answer);
+                    if ready {
+                        answers.send(&client, &session).await;
+                    }
+                }
             }
             Some(ToDaemon::End(mut end)) => {
+                answers.send(&client, &session).await;
+                answers = Answers::default();
                 if end.progress.is_none()
                     && let Some(last) = &mut activity
                 {
@@ -456,6 +555,39 @@ mod tests {
         AccountId, ApprovalActionKind, ApprovalRecord, ApprovalState, AttentionKind, ProviderKind,
         SessionActivity, SessionId, TaskAttention,
     };
+
+    #[test]
+    fn private_values_stay_out_of_the_queue_without_losing_other_items() {
+        let answer = vapor_core::obligations::extract(
+            "Finish",
+            "Next steps:\n- Check https://example.test/preview\n- Publish the guide.",
+        )
+        .unwrap();
+        let mut answers = Answers::default();
+        answers.push(answer);
+        let report = answers.pending.front().unwrap();
+        assert_eq!(report.items.len(), 2);
+        assert!(!report.items[0].action.contains("example.test"));
+        assert_eq!(report.items[1].action, "Publish the guide.");
+    }
+
+    #[test]
+    fn a_retry_preserves_independent_followups_in_order() {
+        let one = vapor_core::obligations::extract("Finish", "Next step: publish docs").unwrap();
+        let two = vapor_core::obligations::extract("Finish", "Next step: check links").unwrap();
+        let mut answers = Answers::default();
+        answers.push(one.clone());
+        answers.push(one.clone());
+        answers.push(two.clone());
+        answers.sent(false);
+        assert_eq!(answers.pending.front(), Some(&one));
+        assert!(answers.retry.is_some());
+        answers.sent(true);
+        assert_eq!(answers.pending.front(), Some(&two));
+        assert!(answers.retry.is_some());
+        answers.sent(true);
+        assert_eq!(answers.retry, None);
+    }
 
     async fn connection(listener: &TcpListener) -> tokio::net::TcpStream {
         let asked = timeout(Duration::from_secs(10), listener.accept()).await;
@@ -906,13 +1038,14 @@ mod tests {
             session_id: SessionId("s".into()),
             account_id: AccountId("claude:a".into()),
             rex_block: Some("pane".into()),
-            native_session_id: Some("conversation".into()),
+            native_session_id: None,
         };
         let path = "POST /v1/tasks/task/attach ";
-        let register = || register_resume(&client, "task", &request);
+        let register = || confirm_attachment(&client, "task", request.clone(), "conversation");
         let (result, ()) = tokio::join!(register(), async {
             drop(connection(&listener).await);
             let first = answer(&listener, path, 503).await;
+            assert_eq!(first["native_session_id"], "conversation");
             assert_eq!(answer(&listener, path, 409).await, first);
             assert_eq!(answer(&listener, path, 200).await, first);
         });

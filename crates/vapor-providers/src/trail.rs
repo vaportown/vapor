@@ -11,7 +11,7 @@ use std::{
 use vapor_proto::ProviderKind;
 
 /// The `trail` binary from the pinned vapor-trail release, staged beside `vapor` and `vapord`.
-pub const EXECUTABLE: &str = "vapor-trail-0.6.22";
+pub const EXECUTABLE: &str = "vapor-trail-0.6.23";
 
 pub fn executable_path() -> io::Result<PathBuf> {
     let mut name = std::ffi::OsString::from(EXECUTABLE);
@@ -117,10 +117,16 @@ pub fn codex_subject(reading: &crate::codex_rpc::CodexRateLimitsReading) -> Opti
         return None;
     }
     let id = reading.account_id.as_deref()?;
-    match reading.plan.as_deref() {
-        Some("plus" | "pro" | "prolite" | "promax" | "pro_lite" | "pro_plus" | "free" | "go") => {
-            Some(id.to_owned())
-        }
+    match reading
+        .plan
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some(
+            "plus" | "pro" | "prolite" | "promax" | "pro_lite" | "pro_max" | "pro_plus" | "free"
+            | "go",
+        ) => Some(id.to_owned()),
         _ => {
             let seat = reading.email.as_deref()?.trim().to_ascii_lowercase();
             if seat.is_empty() {
@@ -174,6 +180,28 @@ pub fn model_id(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/._:-".contains(&b))
+}
+
+#[test]
+fn a_personal_codex_seat_keeps_its_payer_across_pro_tiers() {
+    let mut reading = crate::codex_rpc::parse_rate_limits_response(
+        &serde_json::json!({"accountId":"test-seat","email":"seat@example.test"}),
+        30,
+    )
+    .unwrap();
+    reading.verified_chatgpt = true;
+    for plan in ["pro", "prolite", "promax", "pro_max", "PRO_LITE"] {
+        reading.plan = Some(plan.to_owned());
+        assert_eq!(
+            codex_subject(&reading).as_deref(),
+            Some("test-seat"),
+            "{plan}"
+        );
+    }
+    reading.plan = Some("business".into());
+    assert_ne!(codex_subject(&reading).as_deref(), Some("test-seat"));
+    reading.verified_chatgpt = false;
+    assert_eq!(codex_subject(&reading), None);
 }
 
 #[test]

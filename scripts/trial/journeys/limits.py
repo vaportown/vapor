@@ -11,6 +11,7 @@ from pathlib import Path
 
 from home import comes, until
 from journeys import journey
+from journeys.usage import ROW
 
 WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", "five", 7200]]}
 
@@ -57,7 +58,7 @@ def other_login(home):
     new = moved(home, first, "claude")
     home.check(new["account"] != first["account"], "it has the same login as before")
     home.front("Copied to ben@example.com", "Done.", picture="continued")  # Vapor's own line stands on the screen behind Claude's.
-    me.sees("1 done")
+    me.sees("1 idle")
     me.picture("after")
     with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
         def answered():
@@ -94,7 +95,7 @@ def with_a_label(home, client, model):
     new = moved(home, first, client)
     home.front("Done.", picture="continued")
     home.check([r["pid"] for r in home.calls("label")] == [new["pid"]], f"no client drew a label, so nothing is proven: {home.calls('label')}")
-    me.sees("1 done")
+    me.sees("1 idle")
 
 
 @journey("limit.other-client", limit=150)
@@ -127,7 +128,7 @@ def nobody_has_room(home, client, model):
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "it doesn't go on after the reset", 150)
     home.check(said[0]["at"] >= reset, f"it went on {reset - said[0]['at']:.0f} s before the reset")
     home.say(f"it went on {said[0]['at'] - reset:.0f} s after the reset")
-    me.sees("1 done")
+    me.sees("1 idle")
     me.picture("after")
     home.check(not comes(lambda: len(home.calls("prompt")) > 2, 6), "it was told to go on more than once")
 
@@ -185,7 +186,7 @@ def four_panes(home):
         home.check(copied.get(c["pid"]) == old[session]["id"], f"“{old[session]['first']}” goes on with another conversation")
     drawn_as_recorded(home)
     until(lambda: recorded(home) == {c["id"] for c in new.values()}, lambda: "Vapor has the old conversations on record", 20)
-    me.sees("4 done", within=40)
+    me.sees("4 idle", within=40)
     me.picture("after")
     home.front("It is done.", picture="continued")
     home.check(not comes(lambda: len(home.calls("prompt")) != 8, 6), f"{len(home.calls('prompt')) - 4} texts for four sessions")
@@ -272,7 +273,7 @@ def five_to_codex(home):
     with_their_work(end)
     for c in end.values():
         home.tell(c["pid"], "steps", steps=[["say", "It is done."], ["wait"]])
-    me.sees("5 done", within=60)
+    me.sees("5 idle", within=60)
     me.picture("after")
     # The last two are full in the same moment. A session may still try the other one, which nobody knew to be full.
     tried = sum(r["at"] > since and r["client"] == "codex" for r in home.calls("prompt"))
@@ -302,8 +303,8 @@ def copied_twice(home):
         """What the newest copy has of the work, in its order."""
         text = next(home.root.glob(f".claude*/projects/*/{last['id']}.jsonl")).read_text()
         return re.findall(r'"text": "(Step \d is done\.)"', text)
-    until(lambda: words()[2:], lambda: f"the newest copy has {words()}", 40)  # The list says "1 done" for a moment in every switch.
-    me.sees("1 done")
+    until(lambda: words()[2:], lambda: f"the newest copy has {words()}", 40)  # The list says "1 idle" for a moment in every switch.
+    me.sees("1 idle")
     home.check(second["id"] in last["args"], f"the third login was started with {last['args']}, and the second one's conversation is {second['id']}")
     home.check(len({c["login"] for c in (first, second, last)}) == 3, "it came back to a login that is used up")
     home.check(len({c["id"] for c in (first, second, last)}) == 3, "Claude made no copy")
@@ -352,7 +353,7 @@ def lost_question(home):
     second = moved(home, home.client("Fix the upload"), "claude")
     until(lambda: home.calls("prompt")[1:], "nobody tells it to go on")
     until(lambda: redrawn(home) == [("dialog", "CSI k", True)], lambda: f"redraws at the limit: {redrawn(home)}")
-    me.sees("1 done", within=40)
+    me.sees("1 idle", within=40)
 
     # The person closes it, and its login is used up when they open it again. So it opens with another one, and the person answers.
     home.approvals("off")
@@ -411,7 +412,7 @@ def worktree(home):
     if goes_on:
         yes = [r for r in home.calls("chose") if r["choice"] == "Yes, I trust this repository"]
         home.check(len(yes) == 2, f"{len(yes)} of 2 say yes to the repository")
-        me.sees("2 done")
+        me.sees("2 idle")
 
 
 @journey("limit.wait", limit=240)
@@ -488,8 +489,10 @@ def free_reset(home):
     me.picture("claimed")
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 200)[0]["at"]
     home.check(said - claimed < 45, f"the session goes on {said - claimed:.0f} s after the claimed reset, with the next reading of every login")
-    me.sees("1 done", "100%", within=60)
+    me.sees("1 idle", within=60)
     me.misses("No login has room", "free reset")
+    me.tap(ROW.format("ana"), row=-1, cols=54)
+    me.sees("100% left", within=60)
     me.picture("after")
     home.check(len(home.calls("reset claimed")) == 1 and len(home.calls("prompt")) == 2, "it claimed or went on more than once")
 
@@ -520,7 +523,7 @@ def codex_free_reset(home):
     said = until(lambda: [r for r in home.calls("step") if r["step"] == "say"][1:], "the session doesn't go on after the claimed reset", 60)[0]["at"]
     home.say(f"it went on after {said - refused:.0f} s")
     home.front("It waits for the lock.", picture="goes-on")
-    me.sees("1 done", within=60)
+    me.sees("1 idle", within=60)
     me.misses("No login has room")
     me.picture("after")
     home.check([c["pid"] for c in home.clients()] == [first["pid"]], "the session moved, although its login has a new week")
@@ -561,7 +564,7 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     since = time.time()
     until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
     home.say(f"it went on after {time.time() - since:.0f} s")
-    me.sees("1 done")
+    me.sees("1 idle")
     me.misses("No login has room", "limit")
     me.picture("after")
     home.check(len(home.calls("prompt")) == 2, "it was told to go on more than once")

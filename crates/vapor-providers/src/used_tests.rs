@@ -566,6 +566,150 @@ fn fields(value: &Value, at: String, found: &mut Vec<String>) {
     }
 }
 
+// [missions.fuel]
+#[test]
+fn a_claude_manager_can_report_totals_without_a_breakdown() {
+    let run = |models: Value, usage: Value| {
+        of_run(
+            ProviderKind::Claude,
+            "asked",
+            &json!({"modelUsage": models, "usage": usage}),
+        )
+    };
+    let total = json!({"input_tokens": 120, "output_tokens": 27});
+    let tokens = Tokens {
+        input: 120,
+        output: 27,
+        ..Tokens::default()
+    };
+    assert_eq!(
+        run(json!({}), total.clone()),
+        Some(vec![("asked".into(), tokens)])
+    );
+    assert_eq!(
+        run(json!({"answered": {}}), total.clone()),
+        Some(vec![("answered".into(), tokens)])
+    );
+    assert_eq!(
+        run(
+            json!({"answered": {"inputTokens": 0, "outputTokens": 0}}),
+            total.clone()
+        ),
+        Some(vec![("answered".into(), tokens)])
+    );
+    assert_eq!(
+        run(json!({"answered": {}, "second": {}}), total),
+        Some(vec![(String::new(), tokens)])
+    );
+    assert_eq!(run(json!({}), json!({})), None);
+    assert_eq!(run(json!({"answered": {}}), Value::Null), None);
+    assert_eq!(
+        run(json!({"answered": {}, "second": {}}), Value::Null),
+        None
+    );
+}
+
+// [missions.fuel]
+#[test]
+fn an_incomplete_model_breakdown_keeps_the_unpriced_remainder() {
+    let run = |models: Value, usage: Value| {
+        of_run(
+            ProviderKind::Claude,
+            "asked",
+            &json!({"modelUsage":models,"usage":usage}),
+        )
+        .unwrap()
+    };
+    let partial = run(
+        json!({"first":{"inputTokens":20},"second":{}}),
+        json!({"input_tokens":120,"output_tokens":27}),
+    );
+    assert_eq!(
+        partial,
+        [
+            (
+                "first".into(),
+                Tokens {
+                    input: 20,
+                    ..Default::default()
+                }
+            ),
+            (
+                String::new(),
+                Tokens {
+                    input: 100,
+                    output: 27,
+                    ..Default::default()
+                }
+            ),
+        ]
+    );
+    let unknown_time = run(
+        json!({"first":{"inputTokens":20,"cacheCreationInputTokens":5}}),
+        json!({"input_tokens":20,"cache_creation_input_tokens":5,"cache_creation":{"ephemeral_1h_input_tokens":6}}),
+    );
+    assert_eq!(
+        unknown_time[0],
+        (
+            "first".into(),
+            Tokens {
+                input: 20,
+                ..Default::default()
+            }
+        )
+    );
+    assert_eq!(unknown_time[1].0, "");
+    assert_eq!(unknown_time[1].1.cache_write, 5);
+}
+
+// [missions.fuel] A cache read and a write cannot spend the same input.
+#[test]
+fn impossible_cache_counts_leave_a_gap_instead_of_a_price() {
+    let mut record = codex_record(OWN, "one", 100, 80, 10);
+    let usage = &mut record["payload"]["usage"];
+    usage["cache_write_input_tokens"] = json!(40);
+    assert_eq!(
+        of_run(ProviderKind::Codex, "asked", &json!({"usage": usage})),
+        None
+    );
+    assert_eq!(read(Writer::Codex, &[record])[0].tokens, None);
+    let agy = json!({"result":{"usage":{"input_tokens":1, "cache_read_tokens":2}}});
+    assert_eq!(of_run(ProviderKind::Antigravity, "asked", &agy), None);
+    let bad = json!({"input_tokens": 3, "cache_creation_input_tokens": 5,
+        "cache_creation": {"ephemeral_1h_input_tokens": 6}});
+    let mut row = claude_row("req-1", "a");
+    row["message"]["usage"] = bad.clone();
+    assert_eq!(read(Writer::Claude, &[row])[0].tokens, None);
+    let mut mixed = claude_row("req-2", "a");
+    mixed["message"]["usage"]["iterations"] = json!([bad, call_of("message", None, 60, 50)]);
+    let answers = read(Writer::Claude, &[mixed]);
+    assert_eq!(answers[0].tokens.unwrap().output, 50);
+    assert_eq!(answers[1].tokens, None);
+    assert_ne!(answers[0].id, answers[1].id);
+    assert_eq!(
+        of_run(ProviderKind::Claude, "asked", &json!({"usage": bad})),
+        None
+    );
+}
+
+// [missions.fuel]
+proptest! {
+    #[test]
+    fn cache_buckets_must_fit_the_input(input in any::<u64>(), read in any::<u64>(), write in any::<u64>()) {
+        let usage = json!({
+            "input_tokens": input, "cached_input_tokens": read,
+            "cache_write_input_tokens": write, "output_tokens": 1,
+        });
+        let result = of_run(ProviderKind::Codex, "asked", &json!({"usage": usage}));
+        let fits = u128::from(read) + u128::from(write) <= u128::from(input);
+        prop_assert_eq!(result.is_some(), fits);
+        if let Some(models) = result {
+            let tokens = models[0].1;
+            prop_assert_eq!(tokens.input + tokens.cache_read + tokens.cache_write, input);
+        }
+    }
+}
+
 #[test]
 fn a_run_without_a_conversation_says_what_each_model_used() {
     let run = |client, frame: Value| of_run(client, "asked", &frame);

@@ -47,7 +47,19 @@ Both commands use the same installer. It checks the release against the withdraw
 
 The default install directory is `~/.local/bin`. If your shell cannot find Vapor, run `export PATH="$HOME/.local/bin:$PATH"` and try `vapor --version`.
 
-For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenRouter. If the installer printed a path to Vapor, add `opencode` after that path. Then run `vapor`, press Tab to choose your OpenCode model, and [start a session](#start-a-session).
+For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenRouter. If the installer printed a path to Vapor, add `opencode` after that path. For guided setup of [local open models](docs/local-models.md) in Ollama, run `vapor local setup`. Then run `vapor`, press Tab to choose your OpenCode model, and [start a session](#start-a-session).
+
+## Choose a model for each client
+
+To start with Astra in Codex and Opus in Claude Code, run `vapor`, press F4, and open **New sessions**. Pick each model, then choose which client Home starts with. Saving Sonnet for Claude Code leaves your Codex choice alone. You can also [set the same defaults in one file](docs/settings.md#use-a-file-instead).
+
+Check what a new session would use in the current folder without sending a prompt.
+
+```sh
+vapor connections here
+```
+
+A subscription uses your model preference. A connection uses its own model and payer. If your download lacks **New sessions**, [build from source](#build-from-source).
 
 ## Use an API or cloud account
 
@@ -79,7 +91,7 @@ With no rule or default, `vapor codex` uses a login unless your administrator re
 
 At a limit, a subscription can switch logins. It never switches to a connection. A connection stays on its selected source. The payer label is a reminder. Only your provider or gateway can confirm billing.
 
-[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Tab again keeps the choice. Esc in the picker restores the previous one. With a draft, Enter starts the session. Ctrl+S [remembers your choice](docs/connections.md#remember-a-connection-for-one-client) without sending.
+[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Enter keeps the choice and leaves your draft in the prompt. Esc in the picker restores the previous one. Press Enter again to start the session. Press Ctrl+S to [remember your choice](docs/connections.md#remember-a-connection-for-one-client). Review the payer and confirm without sending.
 
 **Ask your agent**
 
@@ -114,7 +126,7 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 - **Pick up a request.** Open the session or mission to see what’s blocking it and what to try next. [Keep the review when you hand off the work](docs/work.md).
 - **Find unfinished work.** [Vapor Shepherd](docs/missions.md#find-unfinished-work-with-vapor-shepherd) can flag a closed Rex pane with uncommitted changes. In a trusted project, run `vapor shepherd sweep --dir .` once without starting a mission.
 - **Check usage.** A forecast such as `Codex ~Sat 11am` estimates when you’ll run out. [At a limit](#at-a-usage-limit), Vapor can switch logins or wait in the same pane.
-- **Keep a job running.** Give a [mission](docs/missions.md) a brief. Its manager starts agents, checks their work, and tries another approach when a worker fails.
+- **Keep a job running.** A [mission](docs/missions.md) continues after you close the session. For a reminder in the open conversation, use a [monitor](docs/monitors.md).
 
 ### Choose a model and folder
 
@@ -148,7 +160,7 @@ In a Rex pane, the session runs right there. In another terminal, it opens in a 
 
 For a subscription session, your login pays for Claude Code even if your shell has `ANTHROPIC_API_KEY` or another key set. Claude Code, its hooks, and its MCP servers start without the key, and the commands that the agent runs get it. If `CLAUDE_CODE_OAUTH_TOKEN` is your only sign-in, run `vapor harness login claude` once. If you set `ANTHROPIC_BASE_URL` to another service or use a cloud provider, Vapor changes nothing.
 
-Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription. `vapor harness status` shows which logins have room.
+Use `vapor codex` for Codex or `vapor agy` for Antigravity. [OpenCode](docs/opencode.md) uses Ollama or OpenRouter in place of a subscription, and `vapor local setup` configures an [offline Ollama model](docs/local-models.md) for OpenCode, question hints, and zero-cost session summaries. `vapor harness status` shows which logins have room.
 
 ### Logins and setup without the screen
 
@@ -156,7 +168,7 @@ A login is one subscription set up on this machine. Commands call it a harness. 
 
 Switching Codex logins can change which `AGENTS.md` a session reads. Run `vapor doctor` to see what differs. [Keep a work login separate](docs/logins.md#keep-a-work-login-separate) to stop sessions moving to or from it.
 
-To share a personal preference across Claude Code, Codex, and Antigravity, [check who can read it](docs/logins.md#share-a-preference-across-clients). The source build includes `vapor guidance`. Every login of a selected client can read matching instructions, including separate logins.
+Share a preference once across Claude Code, Codex, and Antigravity. The source build lets you [preview what a login can read](docs/logins.md#share-a-preference-across-clients) with `vapor guidance --for LOGIN`. New logins of a selected client receive matching preferences automatically. **Keep separate** turns off future reads.
 
 To set up Vapor without the screen, run these commands. If the client needs you to sign in, it handles that step itself.
 
@@ -188,7 +200,13 @@ On a Mac with [Vapor Browser](https://vapor.town/browser#example), choose **Open
 
 ### Read the screen
 
-At 92 columns, a preview opens on the right for the row you point at. For a session, it shows what the agent is doing, its chapters, and its last steps. For a login, it shows the curves of its limits and the sessions that use it. At 219 columns, two sessions fit side by side, and taller panes also show their recent activity.
+Scroll **Sessions** and **Missions** separately. Each card shows a title and a second line with session details, a request, or a mission update. Tap a card or press Enter on it to read more. Esc brings you back to that card.
+
+- **Below 92 columns**, both grids share the space under the prompt. Open a card to fill the pane. Tap the usage chart or the daily token count to see the logins. Press Esc to close the list.
+- **From 92 columns**, both grids move to the right. Press → from an empty prompt to reach them. Opening a card replaces the grids with its details.
+- **From 219 columns**, the middle column shows the item you point at. The grids stay on the right.
+
+Tap the arrow beside a heading or press Ctrl+L to fold or expand that list. On a phone, tap **Sessions**, **Missions**, or **Usage** at the bottom to give that list the space under the prompt.
 
 The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset times, and how much of a weekly allowance may expire unused. [Vapor Trail](https://vapor.town/trail) shows what past sessions used at reference API prices.
 
@@ -226,15 +244,24 @@ Ask your agent in a session or a mission.
 
 Run `vapor work` to see open requests. A new commit needs a new review. You can [transfer the request](docs/work.md#change-who-follows-up) to a mission when you want its manager to keep it moving.
 
-### Leave the next decision with a mission
+### Choose a mission or a monitor
 
-Use a [mission](docs/missions.md#choose-what-wakes-the-mission) when work must continue after you close the session. With matching builds of the CLI and daemon from this source, preview a five-day assignment from the project folder.
+Should closing this conversation end the check? Suppose a beta build is waiting for review.
+
+| Ask your agent | Use | If you close the session |
+| --- | --- | --- |
+| Remind me here in 15 minutes to check the review. | [Monitor](docs/monitors.md) | The reminder ends. Switching logins keeps it. |
+| Check every six hours until the build passes. Report changes. | [Mission](docs/missions.md#choose-what-wakes-the-mission) | Workers can keep checking and recording results in the mission log. |
+
+For the second request, suppose your project has a read-only `./beta-status` command. Preview the assignment in that folder with matching builds of the CLI and daemon.
 
 ```sh
-vapor mission create "Check the example tests. Fix failures in a branch. Report the evidence. Leave publishing to me." --every 6h --judge --for 5d --preview
+vapor mission list
+vapor mission create "Run ./beta-status 42. Report changes or access errors. Finish only when the review says approved. Never submit a build." \
+  --every 6h --for 6d --until-done --preview
 ```
 
-Read the folder and schedule. Remove `--preview` to start. Every six hours the manager checks for a reason to assign work. At five days Vapor pauses new assignments and sends a progress report. For a timer that wakes your open session, use a monitor.
+Check the folder and schedule. If no mission covers this build, remove `--preview` to start. The manager can finish the mission on proof of approval. If review takes six days, Vapor pauses new assignments and reports progress.
 
 To [wait for one GitHub Actions attempt](docs/missions.md#wait-for-one-result-and-keep-other-work-moving) and keep checking a file independently, name each source. Use the run ID and attempt number from your workflow.
 
@@ -244,13 +271,10 @@ vapor mission create "Review attempt 2 and check the examples when the guide cha
 
 The manager can cancel a wait, follow another attempt of the same run, or set a timeout. Inspect pending conditions and the evidence for each objective with `vapor mission show ID --json`.
 
-### Watch a schedule or GitHub run across switches
-
-Client-side timers and loops stop when a session switches logins or clients at a usage limit. Register a workflow run or recurring check with [`vapor monitor`](docs/monitors.md) so `vapord` keeps watching across switches and restarts, then wakes whichever harness runs the session next.
+For the first request, set one reminder inside the session.
 
 ```sh
-vapor monitor add --github-run owner/repo#123456 "Report any failed job."
-vapor monitor add --every 10m --max-checks 24 --key release-review "Check release status."
+vapor monitor add --in 15m --key beta-reminder "Remind me here to check the beta review."
 ```
 
 ### Share a decision between agents

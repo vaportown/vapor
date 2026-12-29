@@ -119,7 +119,7 @@ impl Paid {
             && match state {
                 ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox) => true,
                 ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown) => {
-                    screen.claude_rests_on_credits()
+                    screen.claude_rests_on_credits() || screen.claude_writes_elsewhere()
                 }
                 _ => false,
             };
@@ -323,18 +323,22 @@ mod tests {
         let editor = |above: &str, draft: &str| {
             let mut screen = VtScreen::new(12, 60, 0);
             let frame = format!(
-                "⏺ Done.\r\n{above:>38}\r\n{rule}\r\n❯ {draft}\r\n{rule}\r\n  ? for shortcuts"
+                "⏺ Done.\r\n{above:>38}\r\n{rule}\r\n❯ {draft}\r\n{rule}\r\n  ? for shortcuts\x1b[4;3H"
             );
             screen.feed(frame.as_bytes());
             screen
         };
         let pays = "Now using usage credits";
+        let agent = "\x1b[2mMessage @reviewer…\x1b[22m";
         let waiting = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
         let stopped = Client::stopped().paid;
         for (screen, at_limit) in [
             (editor("", ""), true),
             (editor(pays, ""), true),
             (editor(pays, "Go on"), false),
+            // The editor of an open agent is empty, too.
+            (editor("", agent), true),
+            (editor(pays, agent), true),
         ] {
             let state = classify(vapor_vt::ProviderKind::ClaudeCode, &screen);
             assert_ne!(state, waiting);

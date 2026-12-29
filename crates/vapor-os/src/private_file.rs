@@ -495,6 +495,13 @@ pub fn entries_below(root: &Path, relative: &Path, max: usize) -> io::Result<Vec
     }
 }
 
+/// Serialize edits to config.toml across the updater and the defaults editor.
+/// Hold a separate file because both writers rename over the settings file.
+pub fn lock_config(dir: &Path) -> io::Result<File> {
+    create_dir(dir, true)?;
+    lock(&dir.join("config.lock"))
+}
+
 /// Opens (creating, owner-only) the lock file `path` and takes an exclusive lock on
 /// it, waiting for other holders. The lock is released when the returned file is dropped.
 pub fn lock(path: &Path) -> io::Result<File> {
@@ -910,5 +917,21 @@ mod tests {
         drop(held);
         rx.recv().unwrap();
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn config_lock_survives_replacing_config_and_rejects_a_link() {
+        let root = temp("config-lock");
+        let dir = root.0.join("vapor");
+        let held = lock_config(&dir).unwrap();
+        assert_eq!(mode(&dir), 0o700);
+        let path = dir.join("config.lock");
+        assert_eq!(mode(&path), 0o600);
+        std::fs::write(dir.join("config.toml"), b"[defaults]").unwrap();
+        assert!(File::open(&path).unwrap().try_lock().is_err());
+        drop(held);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.join("config.toml"), &path).unwrap();
+        assert!(lock_config(&dir).is_err());
     }
 }

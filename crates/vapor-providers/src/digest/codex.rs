@@ -4,10 +4,14 @@
 //! A single subscription turn. Only the host-selected low Terra release is
 //! eligible. There is no fallback to Codex's default model or an API key.
 use super::{
-    AccountReadiness, AccountRecord, Attempt, Input, ModelFamily, ProviderKind, Usage,
+    AccountReadiness, AccountRecord, Attempt, Input, ModelFamily, ProviderKind, Skip, Usage,
     parse_answer, prompt,
 };
-use crate::{adapter_for, codex_rpc::isolated::Session, mission_routing::ModelRoute};
+use crate::{
+    adapter_for,
+    codex_rpc::{PAID_CREDITS, isolated::Session},
+    mission_routing::ModelRoute,
+};
 use serde_json::Value;
 use std::path::Path;
 
@@ -68,8 +72,19 @@ fn session(account: &AccountRecord, route: &ModelRoute, reserved: u64) -> Option
     .ok()
 }
 
-pub(super) fn eligible(account: &AccountRecord, route: &ModelRoute, reserved: u64) -> bool {
-    session(account, route, reserved).is_some_and(|mut worker| worker.verify(account, None).is_ok())
+pub(super) fn eligible(
+    account: &AccountRecord,
+    route: &ModelRoute,
+    reserved: u64,
+) -> Result<(), Skip> {
+    let mut worker = session(account, route, reserved).ok_or(Skip::Other)?;
+    worker.verify(account, None).map_err(|why| {
+        if why == PAID_CREDITS {
+            Skip::Credits
+        } else {
+            Skip::Other
+        }
+    })
 }
 
 // Codex counts cache reads and writes in input, and reasoning in output.

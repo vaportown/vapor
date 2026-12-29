@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use crate::layout::{Frame, Region};
+use crate::keys::Input;
+use crate::layout::{Frame, Region, Row};
 use crate::paint::Canvas;
 use crate::sample::{NOW, busy, rough};
 use crate::saved::Saved;
 use crate::screen::{Effect, Screen, parts};
 use crate::theme::Theme;
+use crate::view::Which;
 use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::dispatch::Launched;
@@ -73,6 +75,39 @@ fn text(rows: &[Line]) -> Vec<String> {
 fn upload_tile(rows: u16) -> Vec<Line> {
     let session = session(SessionState::Working);
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
+}
+
+// [sessions.live]
+#[test]
+fn a_landing_rerun_replaces_the_old_check_in_the_tile_and_preview() {
+    let mut session = session(SessionState::Done);
+    session.title = "Upload".into();
+    session.turn_end = Some(TurnEnd::Landing);
+    session.summary = "demo/client#8 rerun passed".into();
+    let mut home = busy();
+    home.live = vec![Now {
+        id: session.id.clone(),
+        live: vec![Live::Pull {
+            number: 8,
+            state: PullState::Failed,
+            passed: 2,
+            checks: 3,
+        }],
+    }];
+    for width in [40, 80] {
+        let cx = cx(width, 20);
+        for rows in [
+            tile(&session, None, &home, &cx),
+            preview(&session, None, &[], &home, &cx),
+        ] {
+            let shown = text(&rows).join("\n");
+            assert!(
+                shown.contains("Landing · demo/client#8 rerun passed"),
+                "{shown}"
+            );
+            assert!(!shown.contains("checks failed"), "{shown}");
+        }
+    }
 }
 
 // [sessions.options]
@@ -286,6 +321,7 @@ fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
     assert_eq!(text(&rows)[14], "Cld·clb · Opus high  fix-upload-lock");
 }
 
+// [sessions.live]
 #[test]
 fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
     let has = |rows, words: &str| {
@@ -315,9 +351,20 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         }
     }
     let last = |rows| text(&upload_tile(rows)).pop().unwrap();
-    assert_eq!(last(3), "Cld·clb · Opus high  fix-upload-lock");
-    // What goes on right now stays longest.
-    assert_eq!(last(2), "flaky-upload 4/8 · Editing upload_test.rs  3 bg");
+    for rows in [2, 3] {
+        assert_eq!(last(rows), "Cld·clb · Opus high  fix-upload-lock");
+    }
+    // Outside the grid, the second row can describe the current step.
+    let list = Cx {
+        tiles: false,
+        ..cx(49, 2)
+    };
+    let task = session(SessionState::Working);
+    let lines = tile(&task, Some(&upload()), &busy(), &list);
+    assert_eq!(
+        text(&lines)[1],
+        "flaky-upload 4/8 · Editing upload_test.rs  3 bg"
+    );
     assert_eq!(
         text(&upload_tile(7))[4],
         "The retry starts before the lock is released,…"
@@ -536,6 +583,13 @@ fn a_waiting_session_has_the_sign_and_the_name_of_its_request() {
             "permission",
         ),
         (NeedKind::Question, false, Tone::Text, "?", "question"),
+        (
+            NeedKind::CheckSession,
+            false,
+            Tone::Caution,
+            "▣",
+            "session prompt",
+        ),
         (NeedKind::SignIn, false, Tone::Text, "◇", "sign-in"),
     ] {
         let need = Need {
@@ -1195,29 +1249,21 @@ proptest! {
 }
 
 #[test]
-fn the_words_above_a_request_never_hide_a_step() {
+fn the_words_beside_a_request_never_hide_a_step() {
     let moments = upload().moments;
     let said = |moment: &Moment| moment.kind == MomentKind::Said;
     let at = moments.iter().rposition(said).unwrap();
     assert!(at + 1 < moments.len());
 
-    let (rows, rest) = last_words(&moments[..=at], 60, 6);
-    assert_eq!(text(&rows).join(" "), moments[at].text);
-    assert_eq!(rest[..], moments[..at]);
-    // What happened after the words is in the record without them.
-    let (_, rest) = last_words(&moments, 60, 6);
-    assert_eq!(
-        (&rest[..at], &rest[at..]),
-        (&moments[..at], &moments[at + 1..])
-    );
-    // Words that are cut above it stand there in full.
-    let (rows, rest) = last_words(&moments, 20, 2);
-    assert_eq!((rows.len(), text(&rows)[1].ends_with('…')), (2, true));
-    assert_eq!(rest[..], moments);
-
-    let silent: Vec<_> = moments.iter().filter(|m| !said(m)).cloned().collect();
-    let (rows, rest) = last_words(&silent, 60, 6);
-    assert_eq!((rows, &rest[..]), (Vec::new(), &silent[..]));
+    assert_eq!(last_words(&moments), Some(&moments[at]));
+    let silent: Vec<_> = moments
+        .iter()
+        .filter(|m| !said(m) && m.kind != MomentKind::Update)
+        .cloned()
+        .collect();
+    assert_eq!(steps(&moments)[..], silent);
+    assert_eq!(last_words(&silent), None);
+    assert_eq!(steps(&silent)[..], silent);
 }
 
 #[test]
@@ -1391,28 +1437,45 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
     let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
     let mut screen = Screen::new(parts(), Some(saved), None);
     screen.clock(NOW, 0);
+    let session_tile = |r: &&Row| {
+        r.region == Region::Tiles && r.which == Which::Sessions && home.session(&r.key).is_some()
+    };
     let columns = |frame: &Frame| {
-        let rows = frame.rows.iter().filter(|r| r.region == Region::Tiles);
+        let rows = frame.rows.iter().filter(session_tile);
         rows.map(|r| r.margins.from).collect::<BTreeSet<_>>().len()
     };
-    for (cols, rows, across) in [(218, 60, 0), (219, 60, 2), (360, 93, 4)] {
+    for (cols, rows, across) in [
+        (75, 60, 1),
+        (76, 60, 2),
+        (91, 60, 2),
+        (92, 60, 1),
+        (131, 60, 1),
+        (132, 60, 2),
+        (218, 60, 2),
+        (219, 60, 2),
+        (360, 93, 4),
+    ] {
         screen.resize(cols, rows);
         assert_eq!(columns(screen.frame()), across, "{cols}");
     }
     let frame = screen.frame();
-    let tiles = frame.rows.iter().filter(|r| r.region == Region::Tiles);
     let mut heights = BTreeMap::new();
-    for row in tiles.filter(|r| home.session(&r.key).is_some()) {
+    for row in frame.rows.iter().filter(session_tile) {
         *heights.entry(row.key.clone()).or_insert(0) += 1;
     }
     let shown = Canvas::new(frame, 93, &Theme::default()).grid.text();
-    screen.settle(1_000);
-    let mut effects = screen.effects().into_iter();
-    let read = effects.find_map(|effect| match effect {
-        Effect::Ask(_, HomeRequest::Look { sessions, .. }) => Some(sessions),
-        _ => None,
-    });
-    let read = read.expect("the screen asks for what it shows");
+    let look = |screen: &mut Screen, ms| {
+        screen.settle(ms);
+        screen
+            .effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Ask(_, HomeRequest::Look { sessions, rows, .. }) => Some((sessions, rows)),
+                _ => None,
+            })
+            .expect("the screen asks for what it shows")
+    };
+    let (read, _) = look(&mut screen, 1_000);
     // The closed ones have a row each, which says nothing of what they did.
     let high = heights.into_iter().filter(|(_, rows)| *rows > 3);
     assert_eq!(read, high.map(|(id, _)| id).collect::<Vec<_>>());
@@ -1426,6 +1489,29 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
         let start: String = text.chars().take(20).collect();
         assert!(shown.contains(&start), "{start}");
     }
+
+    // Inline grids request live rows only for the sessions the person can see.
+    screen.resize(80, 24);
+    let visible = |screen: &mut Screen, ms| {
+        let rows = screen.frame().rows.iter().filter(session_tile);
+        let ids = rows.map(|r| r.key.clone()).collect::<BTreeSet<_>>();
+        let (words, live) = look(screen, ms);
+        assert!(words.is_empty());
+        assert!(ids.iter().eq(live.iter()), "{ids:?} vs {live:?}");
+        ids
+    };
+    let before = visible(&mut screen, 2_000);
+    let first = screen.frame().rows.iter().find(session_tile).unwrap();
+    let first_id = first.key.clone();
+    let wheel = Input::Wheel {
+        by: 5,
+        col: first.margins.left,
+        row: first.y,
+    };
+    screen.input(wheel, 2_100);
+    let after = visible(&mut screen, 3_000);
+    assert!(before.contains(&first_id) && !after.contains(&first_id));
+    assert!(!after.is_subset(&before));
 }
 
 // [sessions.live] [sessions.search]
@@ -1622,4 +1708,66 @@ fn session_column_shortens_ultra_before_losing_the_icon_or_login() {
     ];
     let line = fit::line(identity(s, &home, &cx), status, cx.width);
     assert_eq!(line.text(), "(Claude) clb · Fable ultra  ● Working");
+}
+
+// [sessions.chapters] OpenCode has no grant to send the conversation
+// to another model. Shorten the visible answer on this screen.
+#[test]
+fn opencode_shows_a_local_summary_only_for_the_current_turn() {
+    for width in [40, 60, 80, 120, 240] {
+        let mut home = busy();
+        let mut session = session(SessionState::Done);
+        session.client = Client::OpenCode;
+        session.summary.clear();
+        session.turn_end = None;
+        session.title = "Check the upload and report which tests need another run".into();
+        home.recent.clear();
+        let compact = |home: &Home| {
+            let recent = home.recent(&session.id);
+            text(&tile(&session, recent, home, &cx(width, 2)))
+        };
+        let before = compact(&home);
+        assert!(!before[1].is_empty());
+        let mut recent = upload();
+        recent.session.clone_from(&session.id);
+        recent.moments = vec![
+            moment(MomentKind::Asked, "Fix the test"),
+            moment(
+                MomentKind::Said,
+                "**Two tests passed.**\n\nTest output follows.",
+            ),
+        ];
+        home.recent = vec![recent];
+        let cx = cx(width, 10);
+        assert_eq!(doing(&session, &home, &cx), "Two tests passed.");
+        assert_eq!(compact(&home)[1], "Two tests passed.");
+        let line = doing::line(&session, &[], &home, &cx, width);
+        assert_eq!(line.text(), "Two tests passed.");
+        let inline = activity::inline(&session, &home.recent[0].moments, width.into(), 4);
+        let shown = text(&inline).join("\n");
+        assert!(
+            shown.contains("Two tests passed.") && !shown.contains("No summary yet"),
+            "{shown}"
+        );
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Asked, "Repeat"));
+        assert_eq!(doing(&session, &home, &cx), "");
+        assert_eq!(compact(&home), before);
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Update, "Turn interrupted."));
+        assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
+        assert_eq!(compact(&home)[1], "Turn interrupted.");
+        let preview = preview(&session, Some(&home.recent[0]), &[], &home, &cx);
+        let shown = text(&preview).join("\n");
+        assert!(
+            shown.contains("Turn interrupted.") && !shown.contains("Two tests passed."),
+            "{shown}"
+        );
+        session.state = SessionState::Closed;
+        assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
+        session.summary = "A saved summary.".into();
+        assert_eq!(doing(&session, &home, &cx), session.summary);
+    }
 }

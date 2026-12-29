@@ -118,7 +118,11 @@ impl Review {
     }
 
     fn inspect_next(&mut self, frame: &Frame, backwards: bool) {
-        let mut ids: Vec<_> = session_targets(frame).collect();
+        // All lines of a tile open the same session. Step over it once.
+        let mut seen = std::collections::HashSet::new();
+        let mut ids: Vec<_> = session_targets(frame)
+            .filter(|id| seen.insert(*id))
+            .collect();
         if ids.is_empty() {
             self.inspected = None;
             return;

@@ -109,6 +109,8 @@ impl fmt::Display for UpdateError {
 pub struct Context {
     pub layout: Layout,
     pub config_dir: PathBuf,
+    /// Install receipts follow the installation, even when config.toml is in XDG.
+    pub receipt_dir: PathBuf,
     pub state_dir: PathBuf,
     /// The release archive target to install.
     pub target: String,
@@ -127,6 +129,7 @@ impl Context {
         let running = Version::parse(running).ok_or("this build has no release version")?;
         let folders = vapor_os::paths::Folders::current().ok_or("HOME is not set")?;
         let env = |name: &str| std::env::var(name).ok();
+        let config_dir = vapor_os::paths::settings_dir().ok_or("HOME is not set")?;
         let receipt = Receipt::load(&folders.config);
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -169,9 +172,9 @@ impl Context {
                 .file_name()
                 .is_some_and(|name| name == "vapord")
         }) {
-            rollback::resume(&layout, &folders.config, &folders.state, &running);
+            rollback::resume(&layout, &config_dir, &folders.state, &running);
         }
-        let config = std::fs::read_to_string(folders.config.join("config.toml")).ok();
+        let config = std::fs::read_to_string(config_dir.join("config.toml")).ok();
         let settings = Settings::resolve(env, config.as_deref(), method);
         let canonical_home = std::fs::canonicalize(&home).unwrap_or(home.clone());
         let canonical_bin =
@@ -185,7 +188,8 @@ impl Context {
             || !canonical_bin.starts_with(&canonical_home);
         Ok(Self {
             layout,
-            config_dir: folders.config,
+            config_dir,
+            receipt_dir: folders.config,
             state_dir: folders.state,
             target,
             running,
@@ -526,7 +530,7 @@ impl Updater<'_> {
             installed_at: rfc3339(now_secs()),
             layout: Some("linked".into()),
         };
-        let _ = receipt.save(&self.ctx.config_dir);
+        let _ = receipt.save(&self.ctx.receipt_dir);
         self.ctx
             .layout
             .prune(std::slice::from_ref(&self.ctx.running));
@@ -791,6 +795,7 @@ mod tests {
         Context {
             layout: layout(root),
             config_dir: root.join("config"),
+            receipt_dir: root.join("config"),
             state_dir: root.join("state"),
             target: "test".into(),
             running: v(running),

@@ -6,12 +6,12 @@
 //! The feed reads all of this again after every change. So the records and Rex's layout come
 //! from memory, and a chapter is read from the database once.
 
-use super::actions::{self, Started};
+use super::actions::{self, Ended, Started};
 use super::{No, Reply};
 use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
 use crate::state::rex_panes::{NAMED, chosen_label};
-use crate::state::{DaemonState, TitleFrom, base_title, named_by_chapter};
+use crate::state::{DaemonState, TaskControlError, TitleFrom, base_title, named_by_chapter};
 use crate::trail::trail_session_id;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -24,8 +24,8 @@ use vapor_core::find::{CLOSED, Found, Query};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
-    Chapter, Client, Effort, Family, Group, HomeReply, Need, NeedKind, Place, Refusal, Role,
-    SUMMARY_FUEL, Secs, Session, SessionState,
+    Chapter, Client, Effort, Family, Group, HomeReply, Need, Place, Refusal, Role, SUMMARY_FUEL,
+    Secs, Session, SessionState, TurnEnd,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
@@ -55,57 +55,6 @@ pub(crate) fn read(state: &DaemonState, needs: &[Need]) -> Open {
     let mut open = open(state, rex_link::layout(state).as_deref());
     wait_for_answers(needs, &mut open.1);
     open
-}
-
-/// [sessions.count] Read the same title, project, and state as the screen.
-/// Summaries, chapters, and reset times never affect a tab's position.
-pub(crate) fn tab_order(
-    state: &DaemonState,
-    layout: &Layout,
-    openings: &HashMap<&str, bool>,
-) -> Option<Vec<u32>> {
-    let panes = Panes::of(Some(layout));
-    let mut rows = state.with_tasks(|tasks| {
-        let mut by_block = HashMap::new();
-        for task in tasks.records() {
-            let Some(pane) = panes.pane(task) else {
-                continue;
-            };
-            let Some(&recorded) = openings.get(pane.block.as_str()) else {
-                continue;
-            };
-            if !is_here(state, task) || state_of(task) == SessionState::Closed {
-                continue;
-            }
-            // A pane with two live claimants stays where it is.
-            by_block
-                .entry(&pane.block)
-                .and_modify(|row| *row = None)
-                .or_insert_with(|| {
-                    let opened =
-                        recorded || (actions::opened_here(task) && task.rex_session == pane.group);
-                    (opened && mission_of(task).is_none()).then(|| session(task, &panes))
-                });
-        }
-        by_block.into_values().flatten().collect::<Vec<_>>()
-    })?;
-    if rows.len() < 2 {
-        return None;
-    }
-    for row in &mut rows {
-        checkout(state, row);
-    }
-    wait_for_answers(&super::needs::read(state), &mut rows);
-    let mut sorted: Vec<_> = rows.iter().collect();
-    sorted.sort_by_cached_key(|s| s.list_key());
-    let slots: Vec<_> = sorted
-        .into_iter()
-        .filter_map(|s| match s.place {
-            Place::Rex { order, .. } => Some(order),
-            _ => None,
-        })
-        .collect();
-    (!slots.is_sorted()).then_some(slots)
 }
 
 fn open(state: &DaemonState, layout: Option<&Layout>) -> Open {
@@ -150,7 +99,13 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
                 !ended
             });
             let rows = open
-                .map(|task| (session(task, &panes), Source::of(task)))
+                .map(|task| {
+                    let mut row = session(task, &panes);
+                    if matches!(row.place, Place::Rex { .. }) {
+                        row.archive_revision = kept.archive_revision(task);
+                    }
+                    (row, Source::of(task))
+                })
                 .unzip();
             // The list shows a resumed conversation only once, under its newest record.
             recent += ended_here.difference(&live).count() as u32;
@@ -161,11 +116,14 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
     let stories = kept.stories(state, &sources);
     let mut chapters = Vec::new();
     for (session, story) in sessions.iter_mut().zip(&stories) {
-        session.updated = kept.since(&session.id, session.state, session.updated);
+        if !session.finished() {
+            session.updated = kept.since(&session.id, session.state, session.updated);
+        }
         checkout(state, session);
         story.fill(session, &mut chapters);
     }
     say_until(state, sessions.iter_mut());
+    mark_landings(state, &mut sessions);
     (
         groups(layout, &sessions),
         sessions,
@@ -173,6 +131,55 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
         closed,
         recent,
     )
+}
+
+/// Reading a session blocks automatic closure. A manual close may come
+/// from the reader itself, but must keep drafts and background commands.
+pub(crate) fn busy_for_archive(state: &DaemonState, task: &TaskRecord) -> bool {
+    let signal = state.home_signal();
+    signal.looks.has_draft(&task.id)
+        || task
+            .session_id
+            .as_ref()
+            .is_none_or(|s| signal.sights.busy(&s.0))
+}
+
+/// [sessions.open] Only the pane the person saw, and never a request to stop work.
+pub(super) async fn archive(state: &DaemonState, id: &str, seen: u64) -> Reply {
+    let layout = rex_link::layout(state);
+    let task = state.get_task(id).filter(|task| {
+        is_here(state, task)
+            && state.home_kept().archive_revision(task) == Some(seen)
+            && layout.as_ref().is_none_or(|layout| {
+                task.rex_block
+                    .as_deref()
+                    .is_some_and(|block| layout.pane(block).is_some())
+            })
+    });
+    let Some(task) = task else {
+        return Err(No::new(
+            Refusal::Changed,
+            "Session changed. Check it before archiving.",
+        ));
+    };
+    if busy_for_archive(state, &task) {
+        return Err(No::new(
+            Refusal::Changed,
+            "Check for an unsent reply or a running command before archiving.",
+        ));
+    }
+    match state.archive_from_detail(task).await {
+        Ok(()) => Ok(HomeReply::Done),
+        Err(TaskControlError::Conflict(say)) => Err(No::new(Refusal::Changed, say)),
+        Err(TaskControlError::Rex(_)) => Err(No::new(
+            Refusal::Rex,
+            "Check Rex to see if the pane closed.",
+        )),
+        Err(TaskControlError::Store(_)) => Err(No::new(
+            Refusal::Failed,
+            "Vapor couldn’t confirm the archive.",
+        )),
+    }
 }
 
 /// Closed sessions that can be reopened: the best matches for these words, or the newest ones
@@ -258,7 +265,11 @@ fn matching_in(
         story.fill(&mut session, &mut chapters);
         session
     });
-    (sessions.collect(), chapters)
+    let mut sessions: Vec<_> = sessions.collect();
+    if open_too {
+        mark_landings(state, &mut sessions);
+    }
+    (sessions, chapters)
 }
 
 /// The open session stands for a resumed conversation, or else the newest.
@@ -700,6 +711,33 @@ impl Kept {
             .hash_one((&task.id, title, task.updated_at_secs))
     }
 
+    /// The time on screen dates the state, so it can outlive a change of wrapper or pane.
+    fn archive_revision(&self, task: &TaskRecord) -> Option<u64> {
+        if state_of(task) != SessionState::Done
+            || actions::ended(task).is_some()
+            || client(task) == Client::OpenCode
+            || turn_end(task).is_some()
+            || mission_of(task).is_some()
+            || task.id.starts_with("mission-")
+            || crate::tasks::cut_off(task)
+            || !can_reopen(task)
+        {
+            return None;
+        }
+        Some(self.numbers.hash_one((
+            &task.id,
+            &task.host_id,
+            task.origin,
+            task.session_id.as_ref()?,
+            task.pid?,
+            task.created_at_secs,
+            task.updated_at_secs,
+            &task.rex_session,
+            &task.rex_window,
+            task.rex_block.as_ref().filter(|b| !b.trim().is_empty())?,
+        )))
+    }
+
     /// What was written about each of these sessions.
     fn stories<'a>(
         &self,
@@ -995,7 +1033,15 @@ impl<'a> Panes<'a> {
 
     /// The name that a person gave the session in Rex.
     fn named(&self, task: &TaskRecord) -> Option<&'a str> {
-        chosen_label(task, self.pane(task)?)
+        let pane = self.pane(task)?;
+        // A closed session keeps its saved title even if Rex reuses the block.
+        if matches!(
+            actions::ended(task),
+            Some(Ended::Closed | Ended::GroupClosed)
+        ) {
+            return None;
+        }
+        chosen_label(task, pane)
     }
 
     fn title(&self, task: &TaskRecord) -> String {
@@ -1055,13 +1101,13 @@ fn groups(layout: Option<&Layout>, sessions: &[Session]) -> Vec<Group> {
 /// A session that ran `vapor ask` looks busy in its own record. So the list goes by the queue,
 /// and shows the same time.
 fn wait_for_answers(needs: &[Need], sessions: &mut [Session]) {
-    use NeedKind::{Permission, Question, SignIn};
     // Finished work can wait, and a session without usage already says so.
-    let stops = |need: &&Need| matches!(need.kind, Permission | Question | SignIn);
-    for need in needs.iter().filter(stops) {
+    for need in needs.iter().filter(|need| need.kind.waits_for_person()) {
         let asks = |session: &&mut Session| need.session.as_ref() == Some(&session.id);
         if let Some(session) = sessions.iter_mut().find(asks) {
             session.state = SessionState::NeedsYou;
+            session.turn_end = None;
+            session.archive_revision = None;
             session.updated = session.updated.max(need.since);
         }
     }
@@ -1083,6 +1129,9 @@ pub(super) fn is_here(state: &DaemonState, task: &TaskRecord) -> bool {
 
 pub(crate) fn state_of(task: &TaskRecord) -> SessionState {
     // The program in a closed pane runs on for a minute, so that Rex can bring the pane back.
+    if super::finish::receipt(task).is_some() {
+        return SessionState::Done;
+    }
     if actions::ended(task).is_some() {
         return SessionState::Closed;
     }
@@ -1185,8 +1234,26 @@ fn stand_in(task: &TaskRecord) -> Option<Started> {
     }
 }
 
+fn turn_end(task: &TaskRecord) -> Option<TurnEnd> {
+    [TurnEnd::Checking, TurnEnd::Input]
+        .into_iter()
+        .find(|end| task.headline == end.label())
+}
+
+/// [sessions.live] [missions.stop] The prompt is idle while Vapor checks
+/// whether to continue. The result must wait for that choice too.
+pub(crate) fn mission_activity(state: SessionState, end: Option<TurnEnd>) -> SessionState {
+    match (state, end) {
+        (SessionState::Done, Some(TurnEnd::Checking)) => SessionState::Working,
+        _ => state,
+    }
+}
+
+pub(crate) fn mission_activity_of(task: &TaskRecord) -> SessionState {
+    mission_activity(state_of(task), turn_end(task))
+}
+
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
-    use vapor_proto::home::TurnEnd;
     let started = stand_in(task).or_else(|| started(task));
     let client = client_for(task, started.as_ref());
     let launch = task
@@ -1223,18 +1290,21 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         ultra,
         launch,
         cut_off: crate::tasks::cut_off(task),
-        turn_end: [TurnEnd::Checking, TurnEnd::Input]
-            .into_iter()
-            .find(|end| state == SessionState::Done && task.headline == end.label()),
+        turn_end: turn_end(task).filter(|_| state == SessionState::Done),
         uses_current_settings: state == SessionState::Closed && actions::missing_options(task),
+        archive_revision: None,
         folder: task.cwd.clone(),
         state,
         place: match state {
             SessionState::Closed => Place::Nowhere,
+            _ if super::finish::receipt(task).is_some() => Place::Nowhere,
             _ => panes.place(task),
         },
         started: task.created_at_secs,
-        updated: updated(task, state == SessionState::Closed),
+        updated: super::finish::receipt(task).map_or_else(
+            || updated(task, state == SessionState::Closed),
+            |(at, _)| at,
+        ),
         summary: said(task).into(),
         mission: mission.map(str::to_owned),
         role,
@@ -1259,6 +1329,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
 fn said(task: &TaskRecord) -> &str {
     use vapor_proto::LiveActivity::*;
     if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+        if crate::tasks::is_closed(task) && runs(task) == Client::OpenCode {
+            // The closed list already identifies the pane's state. Leave
+            // the summary to the screen that can see the saved answer.
+            return "";
+        }
         if task.headline == "Cut off"
             || task
                 .headline
@@ -1288,7 +1363,7 @@ fn said(task: &TaskRecord) -> &str {
         CallingTools,
         Compacting,
     ];
-    match &*task.headline {
+    match vapor_proto::home::session_message(&task.headline) {
         "Ready" => "",
         said if said.starts_with("Running on ") => "",
         // The live row names the next login as soon as there is one.
@@ -1360,12 +1435,76 @@ pub(crate) fn summary_choice(state: &DaemonState) -> Result<Option<bool>, String
     Ok((setting.revision() != 0).then_some(setting.enabled))
 }
 
+/// Sync `Fallback::Opencode` into `vapor.db` when automatic summaries are already enabled
+/// with the default scope and model choice. Never turns summaries on while they are off.
+pub(crate) async fn sync_local_summaries(state: &DaemonState, local_on: bool) -> Reply {
+    use vapor_store::summaries::automatic::{Choice, Fallback, Settings};
+
+    let writer = state.clone();
+    let changed = crate::blocking::run(move || {
+        let db = writer.vapor_store().ok()?;
+        let (host, now) = (&writer.host_id().0, DaemonState::now_secs());
+        let previous = db.auto_summary_status(host, now).ok()?;
+        if !previous.enabled || previous.source != "all" || previous.choice != Choice::default() {
+            return Some(false);
+        }
+        let mut next = previous.fallbacks.clone();
+        if local_on {
+            if !next.contains(&Fallback::Opencode) {
+                next.push(Fallback::Opencode);
+                next.sort();
+            }
+        } else {
+            next.retain(|&fallback| fallback != Fallback::Opencode);
+        }
+        if next == previous.fallbacks {
+            return Some(false);
+        }
+        db.configure_summary_destinations(
+            host,
+            Settings {
+                source: "all",
+                daily: previous.daily_microfuel / 1_000_000,
+                turn: previous.per_turn_microfuel / 1_000_000,
+                choice: Choice::default(),
+                expected_revision: Some(previous.revision()),
+            },
+            Some(&next),
+            now,
+        )
+        .ok()?;
+        Some(true)
+    });
+    match changed.await {
+        Ok(Some(true)) => {
+            super::touch(state);
+            Ok(HomeReply::Done)
+        }
+        Ok(Some(false)) => Ok(HomeReply::Done),
+        _ => Err(No::new(
+            Refusal::Failed,
+            "Vapor couldn't save that. Try again.",
+        )),
+    }
+}
+
 /// Stores the person's yes or no.
+#[cfg(test)]
 pub(crate) async fn set_summaries(state: &DaemonState, on: bool) -> Reply {
     save_summaries(state, on.then_some(SummaryReaders::Claude)).await
 }
 
+#[cfg(test)]
 pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryReaders>) -> Reply {
+    save_summaries_with_local(state, readers, None).await
+}
+
+pub(crate) async fn save_summaries_with_local(
+    state: &DaemonState,
+    readers: Option<SummaryReaders>,
+    local_override: Option<bool>,
+) -> Reply {
+    use vapor_proto::settings::Setting;
     use vapor_store::summaries::automatic::{Choice, Fallback, Settings};
 
     let writer = state.clone();
@@ -1381,16 +1520,42 @@ pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryR
             true => ("all", u64::from(SUMMARY_FUEL), 2),
             false => ("off", 0, 0),
         };
+        let saved_local = on && crate::settings::is_on(&writer, Setting::LocalSummaries);
+        let local_on = on && local_override.unwrap_or(saved_local);
         let stored = if backups {
             let previous = db.auto_summary_status(host, now).ok()?;
             // The new notice covers all three clients, including for people
             // who kept the old Claude Code default. Keep custom choices.
+            let default_claude = previous.fallbacks.is_empty()
+                || ((saved_local || local_on) && previous.fallbacks == [Fallback::Opencode]);
             if previous.enabled
                 && (previous.choice != Choice::default()
                     || previous.daily_microfuel != daily * 1_000_000
                     || previous.per_turn_microfuel != turn * 1_000_000
-                    || !previous.fallbacks.is_empty())
+                    || !default_claude)
             {
+                return Some(());
+            }
+            let destinations: &[Fallback] = if local_on {
+                &Fallback::SESSION_WRITERS_WITH_LOCAL
+            } else {
+                &Fallback::SESSION_WRITERS
+            };
+            db.configure_summary_destinations(
+                host,
+                Settings {
+                    source,
+                    daily,
+                    turn,
+                    choice: Choice::default(),
+                    expected_revision: Some(previous.revision()),
+                },
+                Some(destinations),
+                now,
+            )
+        } else if local_on {
+            let previous = db.auto_summary_status(host, now).ok()?;
+            if previous.enabled {
                 return Some(());
             }
             db.configure_summary_destinations(
@@ -1402,7 +1567,7 @@ pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryR
                     choice: Choice::default(),
                     expected_revision: Some(previous.revision()),
                 },
-                Some(&Fallback::SESSION_WRITERS),
+                Some(&[Fallback::Opencode]),
                 now,
             )
         } else {
@@ -1423,3 +1588,35 @@ pub(crate) async fn save_summaries(state: &DaemonState, readers: Option<SummaryR
 #[cfg(test)]
 #[path = "sessions_tests.rs"]
 pub(crate) mod tests;
+
+// [sessions.live] A session's last facet can belong to a completed watch.
+// Read current recipients together, after releasing the task lock. A question,
+// a review of the turn, or a running client takes priority.
+fn mark_landings(state: &DaemonState, sessions: &mut [Session]) {
+    let idle = |row: &Session| {
+        row.state == SessionState::Done && !row.finished() && row.turn_end.is_none() && !row.cut_off
+    };
+    if !sessions.iter().any(idle) {
+        return;
+    }
+    let Some(store) = state.vapor_store_if_open() else {
+        return;
+    };
+    let Ok(watches) = store.session_landings(&state.host_id().0) else {
+        return;
+    };
+    let mut current: HashMap<String, Vec<String>> = HashMap::new();
+    for watch in watches {
+        let Some(line) = super::live::landing_line(&watch) else {
+            continue;
+        };
+        current.entry(watch.session).or_default().push(line);
+    }
+    for row in sessions.iter_mut().filter(|row| idle(row)) {
+        if let Some(lines) = current.get(&row.id) {
+            row.turn_end = Some(TurnEnd::Landing);
+            row.archive_revision = None;
+            row.summary = lines.join(" · ");
+        }
+    }
+}

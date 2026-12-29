@@ -8,6 +8,10 @@
 
 #[cfg(feature = "terminal")]
 pub use device::{Deaf, Ear, Stop, Terminal, end_with};
+#[cfg(feature = "terminal")]
+mod motion;
+#[cfg(feature = "terminal")]
+pub use motion::{desktop_reduces_motion, pass_desktop_motion};
 
 /// How large the terminal is, in cells and in pixels. A terminal that doesn't say its size
 /// in pixels reports zero.
@@ -26,6 +30,8 @@ pub enum Heard {
     Bytes(usize),
     /// The terminal has a new size.
     Resized,
+    /// The desktop changed its motion preference independently of keyboard input.
+    ReduceMotion(bool),
     /// This signal asks the program to end.
     End(i32),
     /// The terminal is gone.
@@ -313,6 +319,7 @@ mod device {
             let mut ear = Ear {
                 tty: self.tty.try_clone()?,
                 bell,
+                motion: super::motion::reader(),
                 ended: self.ended.clone(),
                 stopped: stopped.clone(),
                 ids: Vec::new(),
@@ -390,6 +397,7 @@ mod device {
     pub struct Ear {
         tty: File,
         bell: PipeReader,
+        motion: Option<&'static File>,
         ended: Arc<AtomicUsize>,
         stopped: Arc<AtomicBool>,
         ids: Vec<signal_hook::SigId>,
@@ -419,8 +427,10 @@ mod device {
                 let mut fds = [
                     PollFd::new(&self.tty, PollFlags::IN),
                     PollFd::new(&self.bell, PollFlags::IN),
+                    PollFd::new(self.motion.unwrap_or(&self.tty), PollFlags::IN),
                 ];
-                match poll(&mut fds, None) {
+                let count = if self.motion.is_some() { 3 } else { 2 };
+                match poll(&mut fds[..count], None) {
                     Ok(_) => {}
                     Err(Errno::INTR) => continue,
                     Err(_) => return Heard::HungUp,
@@ -436,6 +446,14 @@ mod device {
                         Ok(signal) if signal != 0 => Heard::End(signal),
                         _ => Heard::Resized,
                     };
+                }
+                if !fds[2].revents().is_empty() {
+                    if let Some(reduced) = super::motion::update(&mut self.motion) {
+                        return Heard::ReduceMotion(reduced);
+                    }
+                    if input.is_empty() {
+                        continue;
+                    }
                 }
                 if input.contains(PollFlags::IN) {
                     match (&self.tty).read(buffer) {

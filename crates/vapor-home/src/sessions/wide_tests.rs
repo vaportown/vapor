@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::sample::{NOW, busy, rough};
-use crate::sessions::{open_in_rex, tally};
 use crate::view::{CellWidth, Head, Part, Then};
 use proptest::prelude::*;
 use vapor_proto::home::{HomeReply, HomeRequest, Place, Refusal, SessionState};
@@ -95,7 +94,7 @@ fn one_grid_places_project_neighbors_together_across_rex_groups() {
     let home = busy();
     let part = Sessions::default();
     let wall = part.tiles(&home, &cx(0));
-    let counts = "◎ Sessions · 4 need you · 3 done · 5 working";
+    let counts = "◎ Sessions · 4 need you · 3 idle · 5 working";
     assert_eq!(
         (heading(&part, &home).as_str(), wall.field),
         (counts, vec![])
@@ -125,7 +124,7 @@ fn one_grid_places_project_neighbors_together_across_rex_groups() {
 fn a_search_shows_where_it_found_each_session() {
     let home = busy();
     let part = searching(&home, "");
-    let counts = "◎ Sessions · 4 need you · 3 done · 5 working";
+    let counts = "◎ Sessions · 4 need you · 3 idle · 5 working";
     assert_eq!(heading(&part, &home), counts);
     let field = text(&part.tiles(&home, &cx(0)).field);
     assert_eq!(field, ["Find in titles and chapters"]);
@@ -505,27 +504,27 @@ fn activity_review_input_and_finish_agree_in_both_views() {
         ..narrow()
     };
     for (state, end, mark, message, count) in [
-        (SessionState::Working, None, "●", "now", (1, 0)),
+        (SessionState::Working, None, "●", "now", "1 working"),
         (
             SessionState::Done,
             Some(TurnEnd::Checking),
             "◌",
             "Checking whether to continue",
-            (1, 0),
+            "1 working",
         ),
         (
             SessionState::Done,
             Some(TurnEnd::Input),
             "↵",
             "Waiting for your input",
-            (0, 1),
+            "1 idle",
         ),
-        (SessionState::Done, None, "○", "2m", (0, 1)),
+        (SessionState::Done, None, "○", "2m", "1 idle"),
     ] {
         let session = &mut home.sessions[0];
         session.state = state;
         session.turn_end = end;
-        assert_eq!(tally(open_in_rex(&home)), (0, count.1, count.0));
+        assert!(heading(&part, &home).contains(count));
         for lines in [part.lines(&home, &small), part.tile("s0", &home, &wide)] {
             let rows: Vec<_> = lines
                 .iter()
@@ -578,7 +577,7 @@ fn the_last_detail_row_explains_who_should_act() {
     home.sessions.truncate(2);
     home.recently_closed = 0;
     home.needs.clear();
-    // The session waiting for input comes second even with done sessions first.
+    // The session waiting for input is the newer of two idle sessions.
     home.sessions[0].state = SessionState::Done;
     home.sessions[0].started = 0;
     home.sessions[0].title = "Start the build".into();
@@ -594,6 +593,90 @@ fn the_last_detail_row_explains_who_should_act() {
     assert_eq!(rows.len(), 3);
     assert!(
         rows[2].text().contains("Waiting for your input"),
+        "{rows:?}"
+    );
+}
+
+// [sessions.open] [sessions.live]
+#[test]
+fn done_stays_visible_beside_idle_and_landing_sessions() {
+    use vapor_proto::home::TurnEnd;
+    let mut home = busy();
+    home.sessions.truncate(3);
+    home.needs.clear();
+    home.live.clear();
+    home.recently_closed = 0;
+    for s in &mut home.sessions {
+        s.state = SessionState::Done;
+        s.turn_end = None;
+    }
+    home.sessions[0].place = Place::Nowhere;
+    home.sessions[1].turn_end = Some(TurnEnd::Landing);
+    home.sessions[1].summary = "#7 held for review".into();
+    let mut part = Sessions::default();
+    let small = Cx {
+        room: Some(15),
+        ..narrow()
+    };
+    let head = part.head(&home, &small).unwrap().rows(88, false, false)[0].text();
+    assert!(head.contains("1 done · 1 idle · 1 landing"), "{head}");
+    for rows in [part.lines(&home, &small), part.tile("s1", &home, &cx(3))] {
+        let shown = text(&rows).join(" ");
+        assert!(
+            shown.contains("Landing") && shown.contains("#7 held"),
+            "{shown}"
+        );
+    }
+    let wall = part.tiles(&home, &cx(3));
+    assert_eq!(wall.groups.len(), 1);
+    assert_eq!(wall.groups[0].items, ["s0", "s2", "s1"]);
+    assert!(text(&part.tile("s0", &home, &cx(3)))[0].contains("Done"));
+    let order = ["s0", "s2", "s1"].map(|id| Item::Session(id.into()));
+    assert_eq!(part.items(&home, &small), order);
+    assert_eq!(part.key(Key::plain(Code::Tab), &home, &small), Did::Pass);
+    assert_eq!(part.items(&home, &small), order);
+    assert_eq!(
+        part.key(Key::plain(Code::Enter), &home, &small),
+        Did::And(Then::Detail("s0".into()))
+    );
+    home.sessions.truncate(1);
+    part = Sessions::default();
+    assert!(part.head(&home, &small).is_some());
+    let rows = part.lines(&home, &small);
+    let Piece::Text { tap: Some(tap), .. } = &rows[0].left[0] else {
+        panic!("The Done sign needs a tap target");
+    };
+    assert_eq!(
+        part.tap(tap, &home, &small),
+        Did::And(Then::Detail("s0".into()))
+    );
+}
+
+// [sessions.open]
+#[test]
+fn an_input_request_keeps_the_last_row_ahead_of_a_watch() {
+    use vapor_proto::home::TurnEnd;
+    let mut home = busy();
+    home.sessions.truncate(2);
+    home.needs.clear();
+    home.live.clear();
+    home.recently_closed = 0;
+    for (s, end) in home
+        .sessions
+        .iter_mut()
+        .zip([TurnEnd::Landing, TurnEnd::Input])
+    {
+        s.state = SessionState::Done;
+        s.turn_end = Some(end);
+        s.title = "Prepare".into();
+    }
+    let small = Cx {
+        room: Some(3),
+        ..narrow()
+    };
+    let rows = Sessions::default().lines(&home, &small);
+    assert!(
+        rows[1].key == "s1" && rows[1].text().contains("Waiting for your input"),
         "{rows:?}"
     );
 }

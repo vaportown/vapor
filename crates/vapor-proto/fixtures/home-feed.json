@@ -96,26 +96,26 @@
           {
             "from": "Example",
             "id": "c",
-            "kind": "question",
+            "kind": "check_session",
             "reply": {
               "with": "pane"
             },
             "seen": "1",
             "session": "c",
             "since": 1,
-            "text": "Continue?"
+            "text": "Review the prompt in the session."
           },
           {
             "from": "Example",
             "id": "d",
-            "kind": "question",
+            "kind": "mission_result",
+            "mission": "m",
             "reply": {
               "with": "pane"
             },
             "seen": "1",
-            "session": "d",
             "since": 1,
-            "text": "Continue?"
+            "text": "Mission finished"
           }
         ],
         "version": 5,
@@ -156,26 +156,26 @@
           {
             "from": "Example",
             "id": "c",
-            "kind": "question",
+            "kind": "check_session",
             "reply": {
               "with": "pane"
             },
             "seen": "1",
             "session": "c",
             "since": 1,
-            "text": "Continue?"
+            "text": "Review the prompt in the session."
           },
           {
             "from": "Example",
             "id": "d",
-            "kind": "question",
+            "kind": "mission_result",
+            "mission": "m",
             "reply": {
               "with": "pane"
             },
             "seen": "1",
-            "session": "d",
             "since": 1,
-            "text": "Continue?"
+            "text": "Mission finished"
           }
         ],
         "recently_closed": 0,
@@ -210,5 +210,5 @@
       }
     }
   ],
-  "format": 10
+  "format": 16
 }

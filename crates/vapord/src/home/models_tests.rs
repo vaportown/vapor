@@ -687,11 +687,11 @@ async fn opencode_has_a_row_once_the_person_set_it_up() {
     );
     let rows = read(&place.1);
     assert_eq!(rows[1].client, Client::OpenCode);
+    assert!(launch(&place.1, Family::DeepSeek, None).is_err());
     let families: Vec<_> = rows[1].models.iter().map(|m| m.family).collect();
     assert_eq!(
         families,
         [
-            Family::DeepSeek,
             Family::Kimi,
             Family::Glm,
             Family::Mistral,
@@ -934,7 +934,7 @@ async fn a_separate_login_never_stands_in_for_the_default() {
 
 // [prompt.default]
 #[tokio::test]
-async fn fable_is_the_default_only_where_nothing_else_is_there() {
+async fn fable_requires_an_explicit_choice_even_when_it_is_the_only_offer() {
     let place = Place::new();
     place
         .login("claude:a", ProviderKind::Claude, AccountReadiness::Ready)
@@ -945,6 +945,20 @@ async fn fable_is_the_default_only_where_nothing_else_is_there() {
     place.answers(&[fable, opus]);
     assert_eq!(default(), Target::Model(Family::Opus));
     place.answers(&[fable]);
+    assert_ne!(default(), Target::Model(Family::Fable));
+    let reply = change_default(
+        &place.1,
+        String::new(),
+        vapor_proto::home::DefaultEdit::Model {
+            client: Client::Claude,
+            model: Some(Family::Fable),
+            effort: None,
+            ultra: false,
+            previous: None,
+        },
+    )
+    .await;
+    assert_eq!(reply, Ok(HomeReply::Done));
     assert_eq!(default(), Target::Model(Family::Fable));
 }
 
@@ -1038,6 +1052,57 @@ async fn a_damaged_file_costs_the_choices_and_nothing_else() {
     started(&place.1, &choice(Family::Sol, Effort::Xhigh, "/src/api"));
     std::fs::write(file(&place.1).unwrap(), "{\"chosen\": tr").unwrap();
     assert!(choices(&place.1).recent.is_empty());
+    let config = place.0.path().join(".config/vapor/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let prefs = "[defaults]\ncodex = 'sol'\n";
+    std::fs::write(&config, prefs).unwrap();
     started(&place.1, &choice(Family::Opus, Effort::High, "/src/api"));
-    assert_eq!(choices(&place.1).recent.len(), 1);
+    let again = choices(&place.1);
+    assert_eq!(again.recent.len(), 1);
+    assert_eq!(again.models, [Family::Sol]);
+    assert_eq!(std::fs::read_to_string(config).unwrap(), prefs);
+}
+
+#[tokio::test]
+async fn choosing_a_local_model_refreshes_the_opencode_watch_immediately() {
+    use vapor_proto::settings::LocalChoice;
+
+    let place = Place::new();
+    let watch = OpenCodeWatch::start(place.1.effective_home_dir());
+    watch.refresh(&place.1, opencode_offers).await;
+    assert!(read(&place.1).is_empty());
+
+    let reply = carry_out(
+        &place.1,
+        HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: None,
+            local_model: Some(LocalChoice::Use("muse-glimmer-1.5:30b".into())),
+            confirm: false,
+        },
+    )
+    .await;
+    assert_eq!(reply, HomeReply::Done);
+    let rows = read(&place.1);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].client, Client::OpenCode);
+    assert_eq!(rows[0].models.len(), 1);
+    let local = &rows[0].models[0];
+    assert_eq!(local.family, Family::Local);
+    assert_eq!(local.release.as_deref(), Some("muse-glimmer-1.5:30b"));
+    assert_eq!(local.name(), "Muse Glimmer 1.5:30b");
+
+    let cleared = carry_out(
+        &place.1,
+        HomeRequest::Set {
+            to: BTreeMap::new(),
+            quality: None,
+            local_model: Some(LocalChoice::Clear),
+            confirm: false,
+        },
+    )
+    .await;
+    assert_eq!(cleared, HomeReply::Done);
+    assert!(read(&place.1).is_empty());
+    drop(watch);
 }

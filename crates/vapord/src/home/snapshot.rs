@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use vapor_proto::{
-    home::{HomeReply, MomentKind, NeedKind, Role, SessionInput, SessionState},
+    home::{HomeReply, MomentKind, Role, SessionInput, SessionState},
     missions::{Status as MissionStatus, mission_of},
     views::{Layout, Subject, View},
 };
@@ -124,7 +124,7 @@ fn project(state: &DaemonState, id: Option<&str>) -> Option<(Value, Option<Ident
                 "id": s.id, "title": s.title, "client": s.client.name(), "model": s.family,
                 "effort": s.effort, "branch": s.branch, "status": status,
                 "started": s.started, "updated": s.updated, "summary": s.summary,
-                "review": needs.iter().any(|n| n.session.as_deref() == Some(s.id.as_str()) && matches!(n.kind, NeedKind::Question | NeedKind::SignIn | NeedKind::Permission))
+                "review": needs.iter().any(|n| n.session.as_deref() == Some(s.id.as_str()) && n.kind.waits_for_person())
             })
         })
         .collect();

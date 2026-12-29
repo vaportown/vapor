@@ -5,13 +5,14 @@ use super::*;
 use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
 use crate::view::Tap;
-use vapor_proto::home::{Moment, MomentKind};
+use vapor_proto::home::{Moment, MomentKind, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
 /// Wrap once per width and update. Each keystroke visits only the visible rows.
 #[derive(Default)]
 pub(super) struct Cache {
     stamp: Option<(u64, u64, Page, u16)>,
+    prompt: Option<(String, Option<String>)>,
     work: Vec<Card>,
     rows: Vec<(Tone, String)>,
 }
@@ -31,12 +32,59 @@ impl Cache {
             .extend(wrap(text, width, 0).into_iter().map(|s| (Tone::Text, s)));
     }
 
+    /// The same request can gain a hint or an answer receipt. An update
+    /// in a different session mustn't rewrap this whole message.
+    fn read_message(
+        &mut self,
+        session: &Session,
+        home: &Home,
+        need: Option<&Need>,
+        preview: Option<u64>,
+        width: u16,
+    ) {
+        let recent = home.recent(&session.id);
+        let seq = recent.map_or(0, |r| r.seq);
+        let stamp = (0, seq, Page::Latest, width);
+        let prompt = need.map(|n| (&n.text, &n.detail));
+        if self.stamp == Some(stamp)
+            && self.prompt.as_ref().map(|(text, detail)| (text, detail)) == prompt
+        {
+            return;
+        }
+        self.prompt = prompt.map(|(text, detail)| (text.clone(), detail.clone()));
+        self.stamp = Some(stamp);
+        self.rows.clear();
+        let width = usize::from(width).saturating_sub(1);
+        let Some(need) = need else {
+            self.words("Needs you", "This request changed or ended.", width);
+            return;
+        };
+        self.words("Needs you", &need.text, width);
+        if let Some(detail) = &need.detail {
+            self.words("", detail, width);
+        }
+        let turn = tiles::turn(session, recent);
+        let Some(last) = tiles::last_words(turn) else {
+            self.words("", "No message in this turn yet.", width);
+            return;
+        };
+        // A selected session receives the full record on the next feed change.
+        if preview == Some(seq) && queue::beyond_preview(&last.text) {
+            self.words("", "Waiting for the full message.", width);
+            return;
+        }
+        for (label, text) in queue::message(need, last) {
+            self.words(label, text, width);
+        }
+    }
+
     fn read(&mut self, page: Page, session: &Session, home: &Home, cx: &Cx) {
         let recent = home.recent(&session.id);
         // Routine updates elsewhere shouldn't rewrap a long answer.
         let version = match page {
             Page::Latest
                 if matches!(session.state, SessionState::Working | SessionState::Done)
+                    && session.turn_end.is_none()
                     && recent
                         .is_some_and(|r| r.moments.iter().any(|m| m.kind == MomentKind::Said)) =>
             {
@@ -59,7 +107,7 @@ impl Cache {
         self.stamp = Some(stamp);
         self.rows.clear();
         let width = usize::from(cx.width).saturating_sub(1);
-        let moments = tiles::past(session, recent);
+        let moments = tiles::conversation(session, recent);
         let said = moments.iter().rposition(|m| m.kind == MomentKind::Said);
         let asked = moments.iter().rposition(|m| m.kind == MomentKind::Asked);
         let moment = |this: &mut Self, title: &str, m: &Moment| {
@@ -71,8 +119,12 @@ impl Cache {
                 let current = matches!(
                     session.state,
                     SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
-                );
-                if current {
+                ) || session.state == SessionState::Done
+                    && session.turn_end.is_some();
+                if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
+                {
+                    self.words("Pull requests", &session.summary, width);
+                } else if current && session.state != SessionState::Done {
                     if let Some(need) = tiles::need(session, home) {
                         self.words("Needs you", &need.text, width);
                         if let Some(detail) = &need.detail {
@@ -125,7 +177,7 @@ impl Cache {
                     self.words("", branch, width);
                 }
                 if session.state != SessionState::NeedsYou {
-                    self.words("Summary", &session.summary, width);
+                    self.words("Summary", &tiles::summary(session, home), width);
                 }
                 for chapter in home
                     .chapters
@@ -179,7 +231,8 @@ fn status(session: &Session) -> &'static str {
         SessionState::Working => "Working",
         SessionState::NeedsYou => "Needs you",
         SessionState::WaitingForUsage { .. } => "Waiting for usage",
-        SessionState::Done => "Done",
+        SessionState::Done if session.finished() => "Done",
+        SessionState::Done => session.turn_end.map_or("Idle", |end| end.label()),
         SessionState::Closed => "Closed",
     }
 }
@@ -199,18 +252,21 @@ impl Screen {
     }
 
     pub(in crate::screen) fn draw_detail(&mut self) {
-        let mut cx = self.reply_cx();
+        if self.replies.finished() {
+            return self.draw_finished();
+        }
+        let cx = self.reply_cx();
+        let archiving = self.archiving();
+        let input = self.reply_rows(cx, archiving);
         let margin = self.columns.conversation();
         let region = if self.columns.side.is_some() {
             Region::Side
         } else {
             Region::Main
         };
+        let archive = self.archive_revision();
         let reader = self.replies.reader.as_mut().unwrap();
         let session = self.home.session(&reader.id);
-        let draft = &self.replies.drafts[&reader.id];
-        cx.focused = draft.pending.is_none();
-        let voice = &self.replies.voice;
         let narrow = margin.width < 46;
         let mut header = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];
         let attachment = session.and_then(|s| crate::sessions::attachment(&self.home, &s.id));
@@ -232,7 +288,8 @@ impl Screen {
         let mut head = vec![];
         if let Some(s) = session {
             header.push(Piece::new(Tone::Title, format!("  {}", s.title)));
-            if matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed {
+            if !archiving && matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed
+            {
                 rex.push(Piece::tap(
                     Tone::Text,
                     if narrow {
@@ -248,177 +305,32 @@ impl Screen {
             if matches!(s.state, SessionState::WaitingForUsage { .. }) {
                 label = label.or(2, "Waiting");
             }
-            let state = vec![Token::of(tiles::sign(s, &self.home)), label];
+            let mut state = vec![Token::of(tiles::sign(s, &self.home)), label];
+            let key = if let Some(seen) = archive {
+                state.push(
+                    Token::new(Tone::Text, "Ctrl+A Archive ")
+                        .or(2, "Archive ")
+                        .gap("  ")
+                        .tap("archive"),
+                );
+                format!("archive/{seen}")
+            } else {
+                "model".into()
+            };
             let model = fit::line(tiles::identity(s, &self.home, &cx), state, cx.width);
-            head.push(Line {
-                key: "model".into(),
-                ..model
-            });
-            reader.cache.read(reader.page, s, &self.home, &cx);
+            head.push(Line { key, ..model });
+            if reader.page == Page::Latest && reader.from_request.is_some() {
+                let question = reader.request(&self.home);
+                reader
+                    .cache
+                    .read_message(s, &self.home, question, reader.preview, cx.width);
+            } else {
+                reader.cache.read(reader.page, s, &self.home, &cx);
+            }
         } else {
             header.push(Piece::new(Tone::Caution, " Session closed"));
             head.push(Line::new("session", header));
             reader.cache = Cache::default();
-        }
-        let field = voice.shown(&draft.field);
-        let mut input =
-            field
-                .as_ref()
-                .unwrap_or(&draft.field)
-                .lines("reply", "Reply to this session…", &cx);
-        if draft.pending.is_some() {
-            // This is the outgoing message. It has no editable prompt.
-            for row in &mut input {
-                row.tap = None;
-                row.edge = row.edge.map(|_| '↑');
-            }
-        }
-        let timing = session.and_then(|s| reader.timing(s));
-        let question = session.and_then(|s| tiles::need(s, &self.home));
-        let available = self.away.is_none() && !self.missed;
-        let notice = if self.paste_notice.is_some() {
-            "Paste interrupted"
-        } else if !available {
-            "Offline. Draft kept."
-        } else if let Some(p) = &draft.pending {
-            p.status()
-        } else if !draft.note.is_empty() {
-            &draft.note
-        } else if !draft.field.text().trim().is_empty()
-            && !session_input::valid_text(draft.field.text().trim())
-        {
-            correction(draft.field.text().trim())
-        } else if session.is_none() || session.is_some_and(|s| s.state == SessionState::Closed) {
-            "Session closed. Draft kept."
-        } else if session.is_some_and(|s| s.state == SessionState::NeedsYou) {
-            "Reply after the request."
-        } else if timing.is_none() {
-            if !reader.checked && reader.query.is_some() {
-                "Checking session…"
-            } else {
-                "Reply unavailable. Open the pane."
-            }
-        } else if timing == Some(Timing::Queue) {
-            "Queue for the next turn"
-        } else {
-            "Reply"
-        };
-        let mut buttons = vec![];
-        if let Some(now) = voice.now() {
-            let taps = Taps {
-                speak: "speak".into(),
-                cancel: "back".into(),
-                enter: "send".into(),
-            };
-            let keys = voice.keys(&now, "↵", "finish", taps);
-            let line = fit::line(voice.head(&now), keys, cx.width);
-            input.push(line);
-            if let Some(note) = now.note {
-                input.splice(
-                    0..0,
-                    few(&note, usize::from(cx.width), 3)
-                        .into_iter()
-                        .map(|s| words(Tone::Caution, s)),
-                );
-            }
-        } else {
-            if self.paste_notice.is_some() {
-                buttons.push(Piece::tap(Tone::Text, " Esc Review ", "review-paste"));
-            } else if let Some(p) = &draft.pending {
-                buttons.push(Piece::tap(
-                    Tone::Text,
-                    if narrow { " Check " } else { " Ctrl+L Check " },
-                    "check",
-                ));
-                if p.can_cancel() {
-                    buttons.push(Piece::tap(
-                        Tone::Text,
-                        if narrow {
-                            " Cancel "
-                        } else {
-                            " Ctrl+X Cancel "
-                        },
-                        "cancel",
-                    ));
-                } else if p.progress == Progress::Unconfirmed {
-                    buttons.push(Piece::tap(
-                        Tone::Text,
-                        if narrow {
-                            " New reply "
-                        } else {
-                            " Ctrl+N New reply "
-                        },
-                        "new",
-                    ));
-                }
-            } else {
-                if voice.hears() {
-                    buttons.push(Piece::tap(
-                        Tone::Text,
-                        if narrow { " Voice " } else { " F2 Voice " },
-                        "speak",
-                    ));
-                }
-                if available && question.is_some() {
-                    buttons.push(Piece::tap(
-                        Tone::On,
-                        if narrow {
-                            " Review request "
-                        } else {
-                            " Ctrl+G Review request "
-                        },
-                        "question",
-                    ));
-                } else if available && let Some(timing) = timing {
-                    if session.is_some_and(|s| reader.steer(s)) {
-                        buttons.push(Piece::tap(
-                            Tone::Text,
-                            if narrow { " Steer " } else { " Ctrl+S Steer " },
-                            "steer",
-                        ));
-                    }
-                    let label = if timing == Timing::Queue {
-                        " ↵ Queue "
-                    } else {
-                        " ↵ Send "
-                    };
-                    buttons.push(Piece::tap(
-                        if draft.field.is_empty() {
-                            Tone::Dim
-                        } else {
-                            Tone::On
-                        },
-                        label,
-                        "send",
-                    ));
-                }
-            }
-            let mut label = Vec::new();
-            let mut tone = Tone::Dim;
-            if let Some(p) = &draft.pending {
-                if !available || p.progress == Progress::Unconfirmed {
-                    tone = Tone::Caution;
-                } else if self.paste_notice.is_none() {
-                    label.push(Piece::new(Tone::Working, "● "));
-                    tone = Tone::Text;
-                }
-            } else if notice == SUBMITTED {
-                tone = Tone::Good;
-            }
-            label.push(Piece::new(tone, notice));
-            let wide_note = buttons
-                .iter()
-                .chain(&label)
-                .map(Piece::width)
-                .sum::<usize>()
-                + 2
-                > usize::from(cx.width);
-            if wide_note && !buttons.is_empty() && self.rows >= 10 {
-                input.insert(0, Line::new("delivery", label));
-                input.push(Line::new("buttons", Vec::new()).right(buttons));
-            } else {
-                input.push(Line::new("buttons", label).right(buttons));
-            }
         }
         let bottom = self.rows.saturating_sub(input.len() as u16);
         let top = bottom.min(head.len() as u16 + 1);
@@ -495,14 +407,212 @@ impl Screen {
         for (y, line) in (bottom..self.rows).zip(input) {
             add(y, line);
         }
+        self.detail_visible(region, session.map(|s| s.id.clone()));
+    }
+
+    /// [queue.changed] Reading the words behind a request never opens a reply field.
+    /// A separate draft belongs to the session and can outlive this request.
+    fn reply_rows(&self, mut cx: Cx, archiving: bool) -> Vec<Line> {
+        let reader = self.replies.reader.as_ref().unwrap();
+        let narrow = cx.width < 46;
+        let available = self.away.is_none() && !self.missed;
+        let question = reader.request(&self.home);
+        let review = || {
+            Piece::tap(
+                Tone::On,
+                if narrow {
+                    " Review request "
+                } else {
+                    " Ctrl+G Review request "
+                },
+                "question",
+            )
+        };
+        if reader.from_request.is_some() {
+            if !available {
+                return vec![words(Tone::Caution, "Offline. Reconnecting…")];
+            }
+            return if question.is_some() {
+                vec![Line::new("buttons", Vec::new()).right(vec![review()])]
+            } else {
+                Vec::new()
+            };
+        }
+        let session = self.home.session(&reader.id);
+        let draft = &self.replies.drafts[&reader.id];
+        cx.focused = draft.pending.is_none();
+        let voice = &self.replies.voice;
+        let field = voice.shown(&draft.field);
+        let mut input =
+            field
+                .as_ref()
+                .unwrap_or(&draft.field)
+                .lines("reply", "Reply to this session…", &cx);
+        if draft.pending.is_some() {
+            // This is the outgoing message. It has no editable prompt.
+            for row in &mut input {
+                row.tap = None;
+                row.edge = row.edge.map(|_| '↑');
+            }
+        }
+        let timing = session.and_then(|s| reader.timing(s));
+        let notice = if self.paste_notice.is_some() {
+            "Paste interrupted"
+        } else if !available {
+            "Offline. Draft kept."
+        } else if archiving {
+            "Archiving…"
+        } else if let Some(p) = &draft.pending {
+            p.status()
+        } else if !draft.note.is_empty() {
+            &draft.note
+        } else if !draft.field.text().trim().is_empty()
+            && !session_input::valid_text(draft.field.text().trim())
+        {
+            correction(draft.field.text().trim())
+        } else if session.is_none() || session.is_some_and(|s| s.state == SessionState::Closed) {
+            "Session closed. Draft kept."
+        } else if session.is_some_and(|s| s.state == SessionState::NeedsYou) {
+            "Reply after the request."
+        } else if timing.is_none() {
+            if !reader.checked && reader.query.is_some() {
+                "Checking session…"
+            } else {
+                "Reply unavailable. Open the pane."
+            }
+        } else if timing == Some(Timing::Queue) {
+            "Queue for the next turn"
+        } else {
+            "Reply"
+        };
+        let mut buttons = vec![];
+        if let Some(now) = voice.now() {
+            let taps = Taps {
+                speak: "speak".into(),
+                cancel: "back".into(),
+                enter: "send".into(),
+            };
+            let keys = voice.keys(&now, "↵", "finish", taps);
+            let line = fit::line(voice.head(&now), keys, cx.width);
+            input.push(line);
+            if let Some(note) = now.note {
+                input.splice(
+                    0..0,
+                    few(&note, usize::from(cx.width), 3)
+                        .into_iter()
+                        .map(|s| words(Tone::Caution, s)),
+                );
+            }
+        } else {
+            if self.paste_notice.is_some() {
+                buttons.push(Piece::tap(Tone::Text, " Esc Review ", "review-paste"));
+            } else if let Some(p) = &draft.pending {
+                buttons.push(Piece::tap(
+                    Tone::Text,
+                    if narrow { " Check " } else { " Ctrl+L Check " },
+                    "check",
+                ));
+                if p.can_cancel() {
+                    buttons.push(Piece::tap(
+                        Tone::Text,
+                        if narrow {
+                            " Cancel "
+                        } else {
+                            " Ctrl+X Cancel "
+                        },
+                        "cancel",
+                    ));
+                } else if p.progress == Progress::Unconfirmed {
+                    buttons.push(Piece::tap(
+                        Tone::Text,
+                        if narrow {
+                            " New reply "
+                        } else {
+                            " Ctrl+N New reply "
+                        },
+                        "new",
+                    ));
+                }
+            } else if !archiving {
+                if voice.hears() {
+                    buttons.push(Piece::tap(
+                        Tone::Text,
+                        if narrow { " Voice " } else { " F2 Voice " },
+                        "speak",
+                    ));
+                }
+                if available && question.is_some() {
+                    buttons.push(review());
+                } else if available && let Some(timing) = timing {
+                    if session.is_some_and(|s| reader.steer(s)) {
+                        buttons.push(Piece::tap(
+                            Tone::Text,
+                            if narrow { " Steer " } else { " Ctrl+S Steer " },
+                            "steer",
+                        ));
+                    }
+                    let label = if timing == Timing::Queue {
+                        " ↵ Queue "
+                    } else {
+                        " ↵ Send "
+                    };
+                    buttons.push(Piece::tap(
+                        if draft.field.is_empty() {
+                            Tone::Dim
+                        } else {
+                            Tone::On
+                        },
+                        label,
+                        "send",
+                    ));
+                }
+            }
+            let mut label = Vec::new();
+            let mut tone = Tone::Dim;
+            if let Some(p) = &draft.pending {
+                if !available || p.progress == Progress::Unconfirmed {
+                    tone = Tone::Caution;
+                } else if self.paste_notice.is_none() {
+                    label.push(Piece::new(Tone::Working, "● "));
+                    tone = Tone::Text;
+                }
+            } else if notice == SUBMITTED {
+                tone = Tone::Good;
+            }
+            label.push(Piece::new(tone, notice));
+            let wide_note = buttons
+                .iter()
+                .chain(&label)
+                .map(Piece::width)
+                .sum::<usize>()
+                + 2
+                > usize::from(cx.width);
+            if wide_note && notice == draft.note && notice != SUBMITTED && self.rows >= 10 {
+                let lines = few(notice, usize::from(cx.width), 4);
+                input.splice(0..0, lines.into_iter().map(|s| words(Tone::Caution, s)));
+                if !buttons.is_empty() {
+                    input.push(Line::new("buttons", Vec::new()).right(buttons));
+                }
+            } else if wide_note && !buttons.is_empty() && self.rows >= 10 {
+                input.insert(0, Line::new("delivery", label));
+                input.push(Line::new("buttons", Vec::new()).right(buttons));
+            } else {
+                input.push(Line::new("buttons", label).right(buttons));
+            }
+        }
+        input
+    }
+
+    pub(super) fn detail_visible(&mut self, region: Region, session: Option<String>) {
         if region == Region::Main {
             self.watch(InView {
-                sessions: session.into_iter().map(|s| s.id.clone()).collect(),
+                drafts: self.replies.protected_sessions(),
+                sessions: session.iter().cloned().collect(),
                 rows: Vec::new(),
                 detail: session.is_some(),
             });
         } else {
-            self.side.shown = session.map(|s| (Which::Sessions, s.id.clone()));
+            self.side.shown = session.map(|id| (Which::Sessions, id));
             self.shade();
         }
     }

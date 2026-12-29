@@ -78,6 +78,29 @@ def command(name):
     return textwrap.dedent(step.split("        run: |\n", 1)[1])
 
 
+def check_registry_paths():
+    name = "Shorten crates.io source paths in release binaries"
+    assert WORKFLOW.index(name) < WORKFLOW.index("Build the release programs")
+    with tempfile.TemporaryDirectory(prefix="cargo home ") as tmp:
+        root = Path(tmp)
+        output = root / "env"
+        # Mimic a fresh runner. The registry directory appears only after the fetch.
+        fetch = """
+        cargo() {
+          [[ "$*" == "fetch --locked --target $TARGET" ]] || exit 1
+          mkdir -p "$CARGO_HOME/registry/src/index.crates.io-test"
+        }
+        """
+        env = dict(PATH=os.environ["PATH"], TARGET=TARGET, CARGO_HOME=root, GITHUB_ENV=output,
+                   RUSTFLAGS="-C opt-level=z")
+        subprocess.run(["bash", "-eo", "pipefail", "-c", fetch + command(name)], env=env, check=True)
+        prefix = root / "registry/src/index.crates.io-test"
+        assert output.read_text() == f"CARGO_ENCODED_RUSTFLAGS=-C\x1fopt-level=z\x1f--remap-path-prefix={prefix}=/cargo\n"
+
+
+check_registry_paths()
+
+
 def check_arm_candidate():
     # A fork must not publish a candidate. Keep the existing verified
     # package for one day without adding an artifact to release runs.

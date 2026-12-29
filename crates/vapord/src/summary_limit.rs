@@ -146,6 +146,7 @@ mod tests {
         for (action, status) in [
             ("terminal", "Interrupted"),
             ("terminal", "Failed"),
+            ("terminal", "Notice"),
             ("oversized", "Completed"),
         ] {
             let mut local = next.clone();

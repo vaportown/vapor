@@ -147,9 +147,15 @@ impl Token {
         self.gap.unwrap_or(if table { " " } else { " · " })
     }
 
-    fn at(&self, level: u8) -> &Form {
-        let mut later = self.later.iter().rev();
-        later.find(|form| form.rank <= level).unwrap_or(&self.first)
+    /// While measuring this form, remember the next rank that can change the row.
+    fn at(&self, level: u8, next: &mut Option<u8>) -> &Form {
+        for form in self.later.iter().rev() {
+            if form.rank <= level {
+                return form;
+            }
+            *next = Some(form.rank.min(next.unwrap_or(u8::MAX)));
+        }
+        &self.first
     }
 
     /// What the row shows at this level, in at most this many cells.
@@ -182,9 +188,7 @@ pub fn line(mut left: Vec<Token>, right: Vec<Token>, width: u16) -> Line {
         && token.first.title
         && token.later.is_empty()
     {
-        let (least, all) = (token.first.cells, token.first.piece.width());
-        let spare = usize::from(width).saturating_sub(least);
-        let cells = least + all.saturating_sub(least).min(spare);
+        let cells = token.first.cells.max(usize::from(width));
         let piece = left.pop().map(|token| token.piece(0, cells));
         let piece = piece.filter(|piece| piece.width() > 0);
         return Line::new("", piece.into_iter().collect());
@@ -200,28 +204,22 @@ pub fn table(rows: Vec<Ends>, width: u16) -> Vec<Line> {
 
 fn fit(rows: Vec<Ends>, width: u16, table: bool) -> Vec<Line> {
     let width = usize::from(width);
-    // At the level of a rank, everything up to that rank has given way.
-    let at = |level| {
-        let left = End::of(rows.iter().map(|row| row.0.as_slice()), level, table);
-        let right = End::of(rows.iter().map(|row| row.1.as_slice()), level, table);
+    let mut level = 0;
+    let (mut left, mut right, cells) = loop {
+        let mut next = None;
+        let left = End::of(&rows, false, level, table, &mut next);
+        let right = End::of(&rows, true, level, table, &mut next);
         // The loop wants two cells between the two ends. Without them it drops words.
         let gap = 2 * usize::from(left.cells > 0 && right.cells > 0);
         let cells = left.cells + gap + right.cells;
-        (left, right, cells)
+        if cells <= width {
+            break (left, right, cells);
+        }
+        let Some(next) = next else {
+            break (left, right, cells);
+        };
+        level = next;
     };
-    let tokens = rows
-        .iter()
-        .flat_map(|(left, right)| left.iter().chain(right));
-    let mut ranks = [false; 256];
-    for form in tokens.flat_map(|token| token.later.iter().chain([&token.first])) {
-        ranks[usize::from(form.rank)] = true;
-    }
-    let mut levels = (0..=u8::MAX).filter(|level| ranks[usize::from(*level)]);
-    let fits = |level: &u8| at(*level).2 <= width;
-    let level = levels.clone().find(fits).or_else(|| levels.next_back());
-    let level = level.unwrap_or(0);
-
-    let (mut left, mut right, cells) = at(level);
     let mut spare = width.saturating_sub(cells);
     for column in left.columns.iter_mut().chain(&mut right.columns) {
         let more = column.title.saturating_sub(column.cells).min(spare);
@@ -257,12 +255,18 @@ struct Column {
     /// The space before it. The first one that shows has none.
     gap: usize,
     cells: usize,
-    /// The cells of its longest title, or none when it has no titles.
     title: usize,
 }
 
 impl End {
-    fn of<'a>(rows: impl Iterator<Item = &'a [Token]> + Clone, level: u8, table: bool) -> Self {
+    fn of(rows: &[Ends], right: bool, level: u8, table: bool, next: &mut Option<u8>) -> Self {
+        let rows = rows.iter().map(|row| {
+            if right {
+                row.1.as_slice()
+            } else {
+                row.0.as_slice()
+            }
+        });
         let count = rows.clone().map(<[Token]>::len).max().unwrap_or(0);
         let mut end = Self {
             columns: Vec::with_capacity(count),
@@ -275,8 +279,11 @@ impl End {
                 title: 0,
             };
             for token in rows.clone().filter_map(|row| row.get(nth)) {
-                let form = token.at(level);
-                column.gap = column.gap.max(token.before(table).width());
+                let form = token.at(level, next);
+                let gap = token
+                    .gap
+                    .map_or(if table { 1 } else { 3 }, CellWidth::width);
+                column.gap = column.gap.max(gap);
                 column.cells = column.cells.max(form.cells);
                 if form.title {
                     column.title = column.title.max(form.piece.width());
@@ -447,6 +454,49 @@ mod tests {
         assert_eq!(shown(60), whole);
         assert_eq!(shown(26), whole);
         assert_eq!(shown(20), ["Move t… web  Sat 11a", "Trim    api  Sat 11a"]);
+    }
+
+    #[test]
+    fn a_title_alone_keeps_the_same_text_and_tap_as_the_general_layout() {
+        for text in ["", "鍵", "A short note", "e\u{301} 界"] {
+            for least in [0, 2, 8] {
+                let words = vec![Token::title(Tone::Title, text, least).tap("open")];
+                for width in 0..=16 {
+                    let expected = fit(vec![(words.clone(), Vec::new())], width, false);
+                    assert_eq!(line(words.clone(), Vec::new(), width), expected[0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shorter_form_on_either_side_can_choose_the_next_rank() {
+        let shown = |width| {
+            let name = Token::new(Tone::Title, "abc").or(8, "ab").or(255, "a");
+            let time = Token::new(Tone::Dim, "xyz").or(3, "xy").or(14, "x");
+            line(vec![name], vec![time], width).text()
+        };
+        assert_eq!(shown(8), "abc  xyz");
+        assert_eq!(shown(7), "abc  xy");
+        assert_eq!(shown(6), "ab  xy");
+        assert_eq!(shown(5), "ab  x");
+        assert_eq!(shown(4), "a  x");
+        assert_eq!(shown(0), "a  x");
+    }
+
+    #[test]
+    fn titles_share_spare_cells_from_the_left_at_the_chosen_rank() {
+        let shown = |width| {
+            let title = Token::title(Tone::Title, "鍵abc", 2).or(5, "x");
+            let note = Token::new(Tone::Dim, "n").gap("界");
+            let right = Token::title(Tone::Title, "12345", 2);
+            line(vec![title, note], vec![right], width).text()
+        };
+        assert_eq!(shown(15), "鍵abc界n  12345");
+        assert_eq!(shown(13), "鍵abc界n  12…");
+        assert_eq!(shown(11), "鍵a…界n  1…");
+        assert_eq!(shown(8), "x界n  1…");
+        assert_eq!(shown(0), "x界n  1…");
     }
 
     #[test]

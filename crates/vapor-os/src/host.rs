@@ -79,6 +79,41 @@ pub fn os_version() -> Option<String> {
     }
 }
 
+/// Total physical memory on this host in bytes, or `None` where it cannot be read.
+pub fn memory_bytes() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut bytes: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: `hw.memsize` writes an unsigned 64-bit integer into `bytes` of size `len`.
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&mut bytes as *mut u64).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (status == 0 && len == std::mem::size_of::<u64>() && bytes > 0).then_some(bytes)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: sysconf with standard POSIX constants has no memory preconditions.
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        // SAFETY: sysconf with standard POSIX constants has no memory preconditions.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if pages <= 0 || page_size <= 0 {
+            return None;
+        }
+        (pages as u64).checked_mul(page_size as u64)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
 /// Whether the preference `key` in the domain `domain` is set to true, as macOS
 /// configuration profiles (and `defaults write`) set it: a boolean, or a number other
 /// than zero. `Some(false)` when it is set to anything else or not set; `None` on
@@ -216,6 +251,17 @@ mod tests {
             );
         } else {
             assert!(version.is_none());
+        }
+    }
+
+    #[test]
+    fn memory_bytes_is_reported_where_the_host_has_it() {
+        let memory = memory_bytes();
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            let bytes = memory.expect("host memory");
+            assert!(bytes >= 256 * 1024 * 1024, "unexpected memory {bytes}");
+        } else {
+            assert!(memory.is_none());
         }
     }
 

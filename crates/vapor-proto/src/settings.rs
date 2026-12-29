@@ -7,6 +7,7 @@
 //! and words. The daemon knows where each setting lives. One that an earlier Vapor also reads
 //! stays where that version looks for it, and [`Saved`] is the file for the others.
 
+use crate::home::WakeMode;
 use serde::{Deserialize, Serialize};
 
 /// Which readers the person saw named when accepting summaries. Older
@@ -46,25 +47,30 @@ pub enum Setting {
     RenewSignIns,
     FocusNeeds,
     QuestionHints,
+    LocalSummaries,
     /// Default local Shepherd health and session-sweep mission.
     Shepherd,
+    /// Opt in to closing a finished session in a background Rex pane.
+    CloseFinished,
     /// Only in a Set request. An older screen sends SummarizeSessions
     /// even when it confirms the whole list. Both answer the same switch.
     SummarizeWithClaudeCodexAntigravity,
 }
 
 impl Setting {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
         Self::SwitchLogins,
         Self::SummarizeSessions,
+        Self::LocalSummaries,
         Self::OtherClients,
         Self::RenewSignIns,
         Self::FocusNeeds,
         Self::Shepherd,
         Self::QuestionHints,
+        Self::CloseFinished,
     ];
 
     /// The ones that the first run shows: Vapor acts in the person's name, uses up their limits,
@@ -104,7 +110,9 @@ impl Setting {
             Self::RenewSignIns => "renew-sign-ins",
             Self::FocusNeeds => "focus-needs",
             Self::QuestionHints => "question-hints",
+            Self::LocalSummaries => "local-summaries",
             Self::Shepherd => "shepherd",
+            Self::CloseFinished => "close-finished",
             Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
         }
     }
@@ -125,8 +133,10 @@ impl Setting {
             Self::OtherClients => "Also switch to another client",
             Self::RenewSignIns => "Renew sign-ins",
             Self::FocusNeeds => "Focus Needs you when idle",
-            Self::QuestionHints => "Muse Glimmer hints",
+            Self::QuestionHints => "Local question hints",
+            Self::LocalSummaries => "Local session summaries",
             Self::Shepherd => "Run Vapor Shepherd",
+            Self::CloseFinished => "Close finished sessions",
         }
     }
 
@@ -149,7 +159,13 @@ impl Setting {
             }
             Self::FocusNeeds => "Rex on macOS waits six seconds.",
             Self::QuestionHints => {
-                "Send question lines to local Ollama. Needs Muse Glimmer 1.5 running (19 GB)."
+                "Send question lines to local Ollama. Uses Muse Glimmer 1.5 or your chosen local model."
+            }
+            Self::LocalSummaries => {
+                "Write titles and chapters in local Ollama. Uses your local model first at zero plan cost."
+            }
+            Self::CloseFinished => {
+                "After one idle minute in a background Rex pane. Done shows the same reply from the saved conversation."
             }
             Self::Shepherd => {
                 "Checks health and lost work every 2h. Uses low effort on an available login."
@@ -165,7 +181,7 @@ impl Setting {
     }
 }
 
-/// How strong a model Vapor takes for a new session when the person names none.
+/// Effort for a new subscription session when the person has saved no level for the model.
 ///
 /// It isn't a [`Setting`], because neither value is off.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -180,7 +196,7 @@ impl Quality {
     pub const ALL: [Self; 2] = [Self::Best, Self::Balanced];
     /// Its name beside those of [`Setting`], for `vapor settings` and in [`Saved`].
     pub const NAME: &'static str = "model-quality";
-    pub const LABEL: &'static str = "Model quality";
+    pub const LABEL: &'static str = "Default effort";
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -205,7 +221,7 @@ impl Quality {
             Self::Best => {
                 "Codex uses persistent when available. Other models use their highest effort."
             }
-            Self::Balanced => "New sessions start with each client's strongest model at medium.",
+            Self::Balanced => "Models use medium effort when available.",
         }
     }
 }
@@ -231,8 +247,7 @@ pub struct QualityRow {
     pub best: String,
     #[serde(default)]
     pub balanced: String,
-    /// A default that the person saved, such as `Opus high`. It goes before both words, until
-    /// they choose one of them.
+    /// An explicit choice such as `Opus high`. Changing default effort preserves it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<String>,
     /// A temporary explanation, as in [`Row::note`].
@@ -269,6 +284,14 @@ impl Row {
     }
 }
 
+/// A change to the person's chosen local Ollama model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "set", content = "model", rename_all = "kebab-case")]
+pub enum LocalChoice {
+    Use(String),
+    Clear,
+}
+
 /// All of them, for the screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
@@ -280,6 +303,9 @@ pub struct Settings {
     /// It stands above the rows. An earlier daemon doesn't know it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityRow>,
+    /// The person's chosen local Ollama model tag (for example `muse-glimmer-1.5:30b`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
 }
 
 impl Default for Settings {
@@ -289,6 +315,7 @@ impl Default for Settings {
             confirmed: true,
             rows: Vec::new(),
             quality: None,
+            local_model: None,
         }
     }
 }
@@ -320,11 +347,22 @@ pub struct Saved {
     /// An explicit choice takes precedence over the service's launch default.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub question_hints: Option<bool>,
+    /// Prefer the chosen local Ollama model for automatic titles and chapter summaries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_summaries: Option<bool>,
+    /// Chosen local Ollama model tag (for example `muse-glimmer-1.5:30b`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_finished: Option<bool>,
     /// Before setup there may be no mission whose pause can record this choice.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shepherd_declined: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_quality: Option<Word<Quality>>,
+    /// The last choice with Keep awake or Keep unlocked. The next daemon asks the system for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake: Option<Word<WakeMode>>,
     /// When the person kept or changed the list of the first run, in Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmed: Option<u64>,
@@ -355,6 +393,7 @@ impl Saved {
             switch_logins: Some(false),
             renew_sign_ins: Some(false),
             focus_needs: Some(false),
+            close_finished: Some(false),
             ..Self::default()
         }
     }
@@ -367,6 +406,14 @@ impl Saved {
         }
     }
 
+    /// Automatic until the person chooses, and for a word that this Vapor doesn't know.
+    pub fn wake(&self) -> WakeMode {
+        match &self.wake {
+            Some(Word::Known(mode)) => *mode,
+            _ => WakeMode::Automatic,
+        }
+    }
+
     /// Whether Vapor does this. `None` for a setting that lives elsewhere.
     pub fn is_on(&self, setting: Setting) -> Option<bool> {
         let saved = match setting {
@@ -375,7 +422,9 @@ impl Saved {
             Setting::SwitchLogins => self.switch_logins,
             Setting::RenewSignIns => self.renew_sign_ins,
             Setting::FocusNeeds => self.focus_needs,
-            Setting::QuestionHints => return Some(self.question_hints.unwrap_or(false)),
+            Setting::QuestionHints => self.question_hints,
+            Setting::CloseFinished => self.close_finished,
+            Setting::LocalSummaries => self.local_summaries,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -384,7 +433,10 @@ impl Saved {
                 return None;
             }
         };
-        Some(saved.unwrap_or(true))
+        Some(saved.unwrap_or(!matches!(
+            setting,
+            Setting::QuestionHints | Setting::LocalSummaries | Setting::CloseFinished
+        )))
     }
 
     /// Returns false for a setting that lives elsewhere.
@@ -396,6 +448,8 @@ impl Saved {
             Setting::RenewSignIns => &mut self.renew_sign_ins,
             Setting::FocusNeeds => &mut self.focus_needs,
             Setting::QuestionHints => &mut self.question_hints,
+            Setting::LocalSummaries => &mut self.local_summaries,
+            Setting::CloseFinished => &mut self.close_finished,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -460,6 +514,35 @@ mod tests {
         assert_eq!(known.quality(), Some(Quality::Balanced));
     }
 
+    // [screen.foot]
+    #[test]
+    fn the_wake_choice_is_one_word_and_an_unknown_one_stays_in_the_file() {
+        use WakeMode::{Automatic, Awake, Unlocked};
+        assert_eq!(Saved::default().wake(), Automatic);
+        assert_eq!(Saved::careful().wake(), Automatic);
+        for (mode, word) in [(Awake, "awake"), (Unlocked, "unlocked")] {
+            let saved = Saved {
+                wake: Some(Word::Known(mode)),
+                ..Saved::default()
+            };
+            let file = serde_json::to_value(&saved).unwrap();
+            assert_eq!(file, serde_json::json!({ "wake": word }));
+            assert_eq!(Saved::read(Some(&file.to_string())).unwrap(), saved);
+            assert_eq!(saved.wake(), mode);
+        }
+        for later in [
+            serde_json::json!("lid-closed"),
+            serde_json::json!({"for": 60}),
+        ] {
+            let file = serde_json::json!({ "claim-resets": false, "wake": later });
+            let mut saved = Saved::read(Some(&file.to_string())).unwrap();
+            assert_eq!(saved.wake(), Automatic);
+            assert_eq!(saved.is_on(Setting::ClaimResets), Some(false));
+            assert!(saved.set(Setting::FocusNeeds, false));
+            assert_eq!(serde_json::to_value(&saved).unwrap()["wake"], later);
+        }
+    }
+
     #[test]
     fn a_row_of_an_earlier_daemon_has_no_quality() {
         let old = r#"{"confirmed":true,"rows":[]}"#;
@@ -469,17 +552,55 @@ mod tests {
     }
 
     #[test]
-    fn local_question_hints_are_the_only_opt_in() {
+    fn local_model_switches_and_closing_finished_sessions_default_off() {
         let none = Saved::read(None).unwrap();
         assert_eq!(none, Saved::read(Some("{}")).unwrap());
         assert_eq!(none.confirmed, None);
         for setting in Setting::ALL {
             assert_eq!(
                 none.is_on(setting) == Some(false),
-                setting == Setting::QuestionHints
+                matches!(
+                    setting,
+                    Setting::QuestionHints | Setting::LocalSummaries | Setting::CloseFinished
+                )
             );
             assert_ne!(Saved::careful().is_on(setting), Some(true));
         }
+    }
+
+    // [sessions.open]
+    #[test]
+    fn closing_finished_sessions_needs_a_choice_even_after_setup() {
+        let setting = Setting::CloseFinished;
+        assert_eq!(Setting::named("close-finished"), Some(setting));
+        assert!(!Setting::FIRST_RUN.contains(&setting));
+        for file in [None, Some(r#"{"confirmed":7,"focus-needs":true}"#)] {
+            let mut saved = Saved::read(file).unwrap();
+            assert_eq!(saved.is_on(setting), Some(false));
+            assert!(saved.set(setting, true));
+            let text = serde_json::to_string(&saved).unwrap();
+            assert_eq!(Saved::read(Some(&text)).unwrap().is_on(setting), Some(true));
+        }
+        assert!(Saved::read(Some(r#"{"close-finished":"yes"}"#)).is_err());
+    }
+
+    #[test]
+    fn local_choice_and_local_model_round_trip() {
+        for choice in [
+            LocalChoice::Use("muse-glimmer-1.5:30b".into()),
+            LocalChoice::Clear,
+        ] {
+            let wire = serde_json::to_string(&choice).unwrap();
+            assert_eq!(serde_json::from_str::<LocalChoice>(&wire).unwrap(), choice);
+        }
+        let saved = Saved {
+            local_model: Some("muse-glimmer-1.5:30b".into()),
+            local_summaries: Some(true),
+            question_hints: Some(true),
+            ..Saved::default()
+        };
+        let text = serde_json::to_string(&saved).unwrap();
+        assert_eq!(Saved::read(Some(&text)).unwrap(), saved);
     }
 
     #[test]

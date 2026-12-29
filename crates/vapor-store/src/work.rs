@@ -64,6 +64,8 @@ struct Landing {
     merge_commit: Option<String>,
     failed_check: Option<serde::de::IgnoredAny>,
     #[serde(default)]
+    merge_checks_pending: bool,
+    #[serde(default)]
     required_ready: bool,
 }
 
@@ -125,7 +127,7 @@ fn check_landing(
     };
     // A force merge can preserve a failed job. A merge receipt alone
     // cannot clear that failure, even for an advisory job.
-    if !ready || state.failed_check.is_some() {
+    if !ready || state.merge_checks_pending || state.failed_check.is_some() {
         return Err("The landing has no passing result for this commit.".into());
     }
     if merged {
@@ -194,6 +196,49 @@ fn open_work(conn: &SqliteConn) -> Result<Vec<Record>, String> {
 }
 
 impl VaporStore {
+    /// [sessions.open] A monitor ending, a green check, or a task going idle
+    /// cannot release another wait. Read all owners from one committed snapshot.
+    pub fn session_can_finish(&self, host: &str, id: &str, wrapper: &str) -> Result<bool, String> {
+        if host != self.device.host || id.is_empty() || wrapper.is_empty() {
+            return Ok(false);
+        }
+        self.read(|conn| conn.with_snapshot(|conn| {
+            for name in [id, wrapper] {
+                if !open_rows(conn, Some(&Subject::Session(name.to_owned())))?.is_empty() {
+                    return Ok(false);
+                }
+            }
+            // Monitors use the store's short device ID. A terminal monitor retains
+            // its last message ID even after delivery. The inbox owns that wait.
+            // An input claim clears its text before the wrapper reports the result.
+            // A revival belongs to the origin at issue, even after a new PR owner.
+            let pending = conn.query_cached(
+                "SELECT 1 WHERE
+                  EXISTS (SELECT 1 FROM session_monitors WHERE host=?4 AND session_id IN (?2,?3)
+                    AND phase NOT IN ('completed','cancelled','expired','session_closed'))
+                  OR EXISTS (SELECT 1 FROM session_inbox WHERE (session IN (?2,?3) OR wrapper_session=?3)
+                    AND state IN ('queued','claimed'))
+                  OR EXISTS (SELECT 1 FROM _vapor_session_input WHERE host=?1 AND phase IN ('queued','unknown')
+                    AND (json_extract(subject,'$.session_id')=?3
+                        OR (phase='queued' AND json_extract(subject,'$.task_id')=?2)))
+                  OR EXISTS (SELECT 1 FROM notifications WHERE session IN (?2,?3)
+                    AND kind='needs_you' AND state<>'resolved' AND (urgency<>'passive' OR need='question'))
+                  OR EXISTS (SELECT 1 FROM notification_deliveries d JOIN notifications n ON n.id=d.notification
+                    WHERE n.session IN (?2,?3) AND d.surface='session_inbox' AND d.firing='answer')
+                  OR EXISTS (SELECT 1 FROM landings l JOIN landing_sessions s ON l.id=s.landing_id
+                    WHERE l.host=?1 AND NOT s.muted AND (s.session=?2 OR s.wrapper_session=?3)
+                    AND (l.next_poll IS NOT NULL OR l.phase NOT IN ('merged','abandoned')))
+                  OR EXISTS (SELECT 1 FROM landing_wait_messages WHERE host=?1 AND (session=?2 OR wrapper_session=?3))
+                  OR EXISTS (SELECT 1 FROM tracked_prs t WHERE t.host=?1 AND t.origin_session IN (?2,?3)
+                    AND (t.state NOT IN ('merged','closed') OR (t.state='merged' AND t.followup_json IS NOT NULL
+                        AND json_extract(t.followup_json,'$.triggered_at_secs') IS NULL)))
+                  OR EXISTS (SELECT 1 FROM pr_revivals WHERE host=?1 AND acked_at_secs IS NULL
+                    AND json_extract(packet_json,'$.origin_session') IN (?2,?3))",
+                &[host.into(),id.into(),wrapper.into(),self.device_hex16().into()])?;
+            Ok(pending.is_empty())
+        }))
+    }
+
     pub fn work_fence(&self, work: &Record, fence: &Fence) -> Result<(), String> {
         self.read(|conn| conn.with_snapshot(|conn| fence.validate_work(conn, work)))
     }
@@ -269,73 +314,157 @@ impl VaporStore {
         until: Option<Goal>,
     ) -> Result<Record, String> {
         self.write_tx(|conn| {
-            let origin = owner.key();
-            let rows = conn.query_cached(
-                "SELECT state,initial_next FROM work_records WHERE origin=?1 AND start_key=?2",
-                &[origin.as_str().into(), key.into()],
-            )?;
-            if let Some(row) = rows.first() {
-                let current = record(row)?;
-                if current.until != until
-                    || current.project != project
-                    || current.title != title
-                    || row.text(1) != next
-                {
-                    return Err("That key started different work. Choose another key.".into());
-                }
-                return Ok(current);
-            }
-            let full = "SELECT 1 FROM work_records WHERE open=1 LIMIT 1 OFFSET 127";
-            if !conn.query_cached(full, &[])?.is_empty() {
-                return Err("Finish or cancel an open request before starting another.".into());
-            }
-            // The immediate transaction reserves the next number. Work is
-            // closed in place so a delayed change can never name a new record.
-            let max = conn.query_cached("SELECT coalesce(max(id),0) FROM work_records", &[])?;
-            let id = max[0]
-                .get_i64(0)
-                .checked_add(1)
-                .ok_or("No work numbers left.")?;
-            let current = Record {
-                upgrade: None,
-                until,
-                merge_commit: None,
-                id: id as u64,
-                key: key.into(),
-                revision: 1,
-                project: project.into(),
-                created: now,
-                updated: now,
-                origin: owner.clone(),
-                owner: owner.clone(),
-                title: title.into(),
-                next: next.into(),
-                wait: None,
-                hold: None,
-                target: None,
-                dependencies: Vec::new(),
-                checks: Vec::new(),
-                pending: None,
-                result: None,
-                cancelled: false,
-            };
-            let state = serde_json::to_string(&current).map_err(|e| e.to_string())?;
-            conn.execute_cached(
-                "INSERT INTO work_records(id,origin,start_key,initial_next,owner,open,state)
-                 VALUES(?1,?2,?3,?4,?2,1,?5)",
-                &[
-                    id.into(),
-                    origin.into(),
-                    key.into(),
-                    next.into(),
-                    state.into(),
-                ],
-            )?;
-            if let Subject::Mission(mission) = owner {
-                missions::work_changed(conn, mission, current.id, Some(folder), now)?;
-            }
-            Ok(current)
+            self.start_record(
+                conn, owner, project, key, title, next, now, folder, until, None,
+            )
         })
+    }
+
+    /// [work.request] Store the actions and their conditions in one commit.
+    /// Reserve room for explicit requests even if a client repeats itself or
+    /// many unrelated sessions finish at once. A closed key stays closed.
+    pub fn work_followups(
+        &self,
+        session: &str,
+        project: &str,
+        answer: &vapor_proto::work::Answer,
+        now: u64,
+    ) -> Result<bool, String> {
+        use sha2::{Digest, Sha256};
+        let owner = Subject::Session(session.to_owned());
+        self.write_tx(|conn| {
+            let open = open_work(conn)?;
+            let ours = open
+                .iter()
+                .filter(|r| r.origin == owner && r.key.starts_with("followup-"))
+                .count();
+            let room = 12_usize
+                .saturating_sub(ours)
+                .min(96_usize.saturating_sub(open.len()));
+            let mut added = 0;
+            for item in &answer.items {
+                if added == room {
+                    break;
+                }
+                let encoded = serde_json::to_vec(item).map_err(|e| e.to_string())?;
+                let digest = format!("{:x}", Sha256::digest(encoded));
+                // Keep each part below the threshold for an opaque private
+                // value so the normal Work key and snapshot checks apply.
+                let key = format!(
+                    "followup-{}.{}.{}.{}",
+                    &digest[..8],
+                    &digest[8..16],
+                    &digest[16..24],
+                    &digest[24..32]
+                );
+                let title = "Review a follow-up";
+                let record = self.start_record(
+                    conn,
+                    &owner,
+                    project,
+                    &key,
+                    title,
+                    &item.action,
+                    now,
+                    "",
+                    None,
+                    item.wait.as_deref(),
+                )?;
+                if record.open() && !open.iter().any(|r| r.id == record.id) {
+                    added += 1;
+                }
+            }
+            Ok(added > 0)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_record(
+        &self,
+        conn: &SqliteConn,
+        owner: &Subject,
+        project: &str,
+        key: &str,
+        title: &str,
+        next: &str,
+        now: u64,
+        folder: &str,
+        until: Option<Goal>,
+        wait: Option<&str>,
+    ) -> Result<Record, String> {
+        let origin = owner.key();
+        let rows = conn.query_cached(
+            "SELECT state,initial_next FROM work_records WHERE origin=?1 AND start_key=?2",
+            &[origin.as_str().into(), key.into()],
+        )?;
+        if let Some(row) = rows.first() {
+            let current = record(row)?;
+            if current.until != until
+                || current.project != project
+                || current.title != title
+                || row.text(1) != next
+            {
+                return Err("That key started different work. Choose another key.".into());
+            }
+            return Ok(current);
+        }
+        let full = "SELECT 1 FROM work_records WHERE open=1 LIMIT 1 OFFSET 127";
+        if !conn.query_cached(full, &[])?.is_empty() {
+            return Err("Finish or cancel an open request before starting another.".into());
+        }
+        // The immediate transaction reserves the next number. Work is
+        // closed in place so a delayed change can never name a new record.
+        let max = conn.query_cached("SELECT coalesce(max(id),0) FROM work_records", &[])?;
+        let id = max[0]
+            .get_i64(0)
+            .checked_add(1)
+            .ok_or("No work numbers left.")?;
+        let current = Record {
+            upgrade: None,
+            until,
+            merge_commit: None,
+            id: id as u64,
+            key: key.into(),
+            revision: 1,
+            project: project.into(),
+            created: now,
+            updated: now,
+            origin: owner.clone(),
+            owner: owner.clone(),
+            title: title.into(),
+            next: next.into(),
+            wait: wait.map(str::to_owned),
+            hold: None,
+            target: None,
+            dependencies: Vec::new(),
+            checks: Vec::new(),
+            pending: None,
+            result: None,
+            cancelled: false,
+        };
+        let state = serde_json::to_string(&current).map_err(|e| e.to_string())?;
+        conn.execute_cached(
+            "INSERT INTO work_records(id,origin,start_key,initial_next,owner,open,state)
+                 VALUES(?1,?2,?3,?4,?2,1,?5)",
+            &[
+                id.into(),
+                origin.into(),
+                key.into(),
+                next.into(),
+                state.into(),
+            ],
+        )?;
+        if let Subject::Mission(mission) = owner {
+            missions::work_changed(
+                conn,
+                &self.device.host,
+                mission,
+                current.id,
+                Some(folder),
+                now,
+            )?;
+        }
+        Ok(current)
     }
 
     /// The edit runs under SQLite's write lock. It must use only the record
@@ -495,14 +624,14 @@ impl VaporStore {
             notice::changed(conn, &self.device.host, &current, edit, at)?;
             if !current.open() || current.owner != owner {
                 if let Subject::Mission(from) = &owner {
-                    missions::work_changed(conn, from, id, None, at)?;
+                    missions::work_changed(conn, &self.device.host, from, id, None, at)?;
                 }
                 if current.open()
                     && let Subject::Mission(to) = &current.owner
                 {
                     let folder =
                         destination.ok_or("Read the destination mission's folder first.")?;
-                    missions::work_changed(conn, to, id, Some(folder), at)?;
+                    missions::work_changed(conn, &self.device.host, to, id, Some(folder), at)?;
                 }
             }
             Ok(current)

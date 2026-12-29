@@ -189,7 +189,7 @@ async fn a_login_with_other_instructions_changes_only_when_the_person_says_so() 
                         CLAUDE.md and 2 skills. With “Use them”, Vapor puts these aside in the \
                         folder before-sharing and deletes nothing. What Claude learned there about \
                         your projects is added to what it knows on Claude first. The change waits \
-                        until no session runs there.";
+                        until no session runs there. “Keep” leaves automatic switches and shared guidance on.";
         assert_eq!(asked[0], question);
         assert_eq!(bed.read("work/CLAUDE.md"), "Work.");
         assert_eq!(bed.uses("claude:work").await, "undecided");
@@ -319,6 +319,26 @@ async fn the_others_get_their_own_back_when_the_first_login_is_kept_separate() {
     bed.act("claude:first", LoginAct::Share).await;
     assert_eq!(bed.uses("claude:first").await, "undecided");
     assert_eq!(bed.read(".claude/CLAUDE.md"), "First.");
+}
+
+// [usage.same-files] Removing the other login must leave a way to restore guidance.
+#[tokio::test(start_paused = true)]
+async fn the_last_separate_login_can_resume_sharing() {
+    let bed = Bed::new(RULES).await;
+    bed.add("claude:work", Some("work"), &[]).await;
+    look(&bed.state).await;
+    bed.act("claude:first", LoginAct::KeepSeparate).await;
+    let other = AccountId("claude:work".into());
+    bed.state.remove_account(&other, true).await.unwrap();
+    look(&bed.state).await;
+    let uses = bed.page("claude:first").unwrap();
+    assert_eq!(uses.files, Files::Separate);
+    assert!(uses.first.is_none());
+    bed.act("claude:first", LoginAct::Share).await;
+    assert_eq!(bed.page("claude:first"), None);
+    assert_eq!(bed.uses("claude:first").await, "undecided");
+    assert_eq!(bed.read(".claude/CLAUDE.md"), "First.");
+    assert!(bed.asked().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

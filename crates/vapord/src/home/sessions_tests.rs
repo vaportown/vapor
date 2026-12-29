@@ -45,6 +45,20 @@ pub(crate) fn shown(id: &str) -> Session {
     session(&task(id), &Panes::of(None))
 }
 
+// [sessions.chapters] The preview can summarize a closed OpenCode session.
+#[test]
+fn opencode_closing_a_pane_leaves_room_for_its_last_answer() {
+    let mut task = task("open");
+    task.account_id = Some(AccountId("opencode".into()));
+    task.state = TaskState::Exited;
+    task.headline = crate::tasks::CLOSED_IN_REX.into();
+    let closed = session(&task, &Panes::of(None));
+    assert_eq!(closed.state, SessionState::Closed);
+    assert!(closed.summary.is_empty());
+    task.headline = "Could not finish".into();
+    assert_eq!(said(&task), "Could not finish");
+}
+
 // [sessions.open] [prompt.choice]
 #[test]
 fn a_connection_is_never_a_login_or_a_source_of_chapters_in_session_results() {
@@ -105,6 +119,263 @@ fn in_block(id: &str, block: &str) -> TaskRecord {
     let mut task = task(id);
     task.rex_block = Some(block.into());
     task
+}
+
+// [sessions.open] Idle does not prove a client has an empty prompt.
+#[test]
+fn archive_from_detail_requires_a_terminal_report() {
+    let state = daemon();
+    let mut row = in_block("quiet", "b1");
+    row.state = TaskState::Idle;
+    row.session_id = Some(SessionId("wrapper".into()));
+    row.pid = Some(std::process::id());
+    row.host_id = Some(state.host_id().clone());
+    assert!(
+        state
+            .approval_controls()
+            .archive_prompt(&state, &row)
+            .is_err()
+    );
+    row.account_id = Some(AccountId(crate::home::models::OPENCODE.into()));
+    assert_eq!(state.home_kept().archive_revision(&row), None);
+}
+
+// [sessions.open] [sessions.reopen] [screen.person-only]
+#[tokio::test]
+async fn archive_from_detail_requires_the_idle_wrapper_shown_and_keeps_history() {
+    use crate::session_approval::{input::test_prompt, register_test_wrapper, test_prompt_request};
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use std::sync::atomic::AtomicBool;
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct Rex {
+        missing: AtomicBool,
+        closed: AtomicBool,
+    }
+    impl crate::rex_client::RexClient for Rex {
+        fn block_exists(&self, block: &str) -> Result<Option<bool>, String> {
+            assert_eq!(block, "b1");
+            Ok(Some(
+                !self.missing.load(Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst),
+            ))
+        }
+        fn block_root_pid(&self, _: &str, block: &str) -> Result<Option<u32>, String> {
+            assert_eq!(block, "b1");
+            Ok((!self.missing.load(Ordering::SeqCst)).then(std::process::id))
+        }
+        fn close_block(&self, _: &str, block: &str) -> Result<(), String> {
+            assert_eq!(block, "b1");
+            assert!(!self.closed.swap(true, Ordering::SeqCst));
+            Ok(())
+        }
+    }
+
+    let rex = Arc::new(Rex::default());
+    let dir = tempfile::tempdir().unwrap();
+    let state = daemon()
+        .with_home_dir(dir.path().into())
+        .with_rex_client(rex.clone());
+    let state = actions::tests::with_logins(state).await;
+    state.set_local_token("person".into());
+    let mut row = in_block("watcher", "b1");
+    let now = DaemonState::now_secs();
+    let lease = vapor_proto::Lease {
+        token: vapor_proto::LeaseToken(1),
+        session_id: SessionId("wrapper".into()),
+        host_id: state.host_id().clone(),
+        account_id: AccountId("claude:a".into()),
+        provider: row.provider,
+        tier: vapor_proto::ModelTier::Standard,
+        acquired_at_secs: now,
+        expires_at_secs: now + 120,
+    };
+    state
+        .ledger()
+        .write()
+        .await
+        .restore_leases(vec![lease.clone()], now);
+    row.session_id = Some(lease.session_id.clone());
+    row.host_id = Some(lease.host_id.clone());
+    row.account_id = Some(lease.account_id.clone());
+    row.pid = Some(std::process::id());
+    row.state = TaskState::Idle;
+    row.updated_at_secs = now;
+    put(&state, &row);
+    let shown = || json!(open(&state, None).1[0]);
+    let first = shown();
+    let seen = first["archive_revision"]
+        .as_u64()
+        .expect("Archive for an idle session");
+    let app = crate::http::router(state.clone());
+    let post = async |who: &str, seen: u64| {
+        let request = Request::post(vapor_proto::home::ACT)
+            .header("authorization", format!("Bearer {who}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"do":"archive_pane","session":"watcher","seen":seen}).to_string(),
+            ))
+            .unwrap();
+        let reply = app.clone().oneshot(request).await.unwrap();
+        let status = reply.status();
+        let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+        )
+    };
+    let (_, agent) = state.tokens().issue("wrapper", "fixture").unwrap().unwrap();
+    assert_ne!(post(&agent, seen).await.0, StatusCode::OK);
+    row.updated_at_secs += 1;
+    put(&state, &row);
+    assert_eq!(shown()["updated"], first["updated"]);
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    let seen = shown()["archive_revision"].as_u64().unwrap();
+    row.session_id = Some(SessionId("another".into()));
+    put(&state, &row);
+    assert_eq!(shown()["updated"], first["updated"]);
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    row.session_id = Some(SessionId("wrapper".into()));
+    row.state = TaskState::Working;
+    put(&state, &row);
+    assert!(shown()["archive_revision"].is_null());
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    row.state = TaskState::Idle;
+    use vapor_proto::home::TurnEnd;
+    for end in [TurnEnd::Checking, TurnEnd::Input] {
+        row.headline = end.label().into();
+        put(&state, &row);
+        assert!(shown()["archive_revision"].is_null());
+        assert_eq!(post("person", seen).await.1["why"], "changed");
+    }
+    row.headline.clear();
+    put(&state, &row);
+    register_test_wrapper(&state, &lease.session_id);
+    test_prompt(&state, &lease, 1, true).await;
+    let confirm = async |poll, idle| {
+        let mut check = test_prompt_request(&state, &lease.session_id);
+        let response = post("person", seen);
+        tokio::pin!(response);
+        tokio::select! {
+            early = &mut response => return early.1,
+            request = check.changed() => request.unwrap(),
+        }
+        test_prompt(&state, &lease, poll, idle).await;
+        response.await.1
+    };
+    // The terminal can acquire a draft while the close is in flight.
+    assert_eq!(confirm(2, false).await["why"], "changed");
+    test_prompt(&state, &lease, 3, true).await;
+    // [sessions.live] A watch or a second editor can appear without a new task revision.
+    watch_two_pull_requests(&state);
+    assert_eq!(confirm(4, true).await["why"], "changed");
+    assert!(shown()["archive_revision"].is_null());
+    let db = state.vapor_store().unwrap();
+    for id in ["first", "second"] {
+        let saved = vapor_store::landings::LandingSave {
+            id,
+            phase: "merged",
+            head_sha: None,
+            merge_sha: None,
+            state_json: "{}",
+            next_poll: None,
+        };
+        assert!(db.landing_save(&saved, 21).unwrap());
+    }
+    let looks = &state.home_signal().looks;
+    let _screen = looks.open(None, "screen".into());
+    let mut view = crate::home::recent::View {
+        tiles: vec![row.id.clone()],
+        detail: true,
+        drafts: vec![row.id.clone()],
+        ..Default::default()
+    };
+    looks.update(None, view.clone(), None);
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    view.drafts.clear();
+    looks.update(None, view, None);
+    let working = async |beside| {
+        crate::home::sight(
+            axum::extract::State(state.clone()),
+            axum::extract::Path("wrapper".into()),
+            axum::Json(vapor_proto::home::Sight { beside, runs: None }),
+        )
+        .await
+    };
+    assert_eq!(working(1).await, StatusCode::NO_CONTENT);
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    assert_eq!(working(0).await, StatusCode::NO_CONTENT);
+    assert_eq!(shown()["archive_revision"], seen);
+    // The first layout may not have arrived. A different Rex server can own this block.
+    rex.missing.store(true, Ordering::SeqCst);
+    assert_eq!(confirm(5, true).await["result"], "refused");
+    assert_eq!(state.get_task("watcher").unwrap().state, TaskState::Idle);
+    assert!(!rex.closed.load(Ordering::SeqCst));
+    rex.missing.store(false, Ordering::SeqCst);
+    // [queue.changed] A hook can ask while the wrapper reports an idle prompt.
+    // The session revision and the last idle poll are both unchanged.
+    state
+        .register_wrapper(&lease.session_id, Some(&lease.host_id), std::process::id())
+        .await
+        .unwrap();
+    let ask = || {
+        let mut request = Request::post(vapor_notify::question::ASK)
+            .header("authorization", format!("Bearer {agent}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"prompt":"Which target?", "labels":["Desktop","Phone"], "many":false})
+                    .to_string(),
+            ))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(Peer::Process(std::process::id())));
+        app.clone().oneshot(request)
+    };
+    let question = async || {
+        let mut wake = state.home_signal().subscribe();
+        loop {
+            wake.borrow_and_update();
+            let needs = crate::home::needs::read(&state);
+            if needs.iter().any(|n| n.id.starts_with("native-")) {
+                assert!(read(&state, &needs).1[0].archive_revision.is_none());
+                return;
+            }
+            wake.changed().await.unwrap();
+        }
+    };
+    let mut hook = Box::pin(ask());
+    tokio::select! {
+        reply = &mut hook => panic!("question returned early: {reply:?}"),
+        _ = question() => {}
+    }
+    let refused = confirm(6, true).await;
+    assert_eq!(refused["why"], "changed", "{refused}");
+    assert!(!rex.closed.load(Ordering::SeqCst));
+    drop(hook);
+    // [sessions.open] Once the close starts, a new hook cannot enter the queue.
+    let pane = state.reserve_finish(&row).unwrap();
+    tokio::select! {
+        reply = ask() => assert_eq!(reply.unwrap().status(), StatusCode::CONFLICT),
+        _ = question() => panic!("asked after the close reservation"),
+    }
+    drop(pane);
+    let result = confirm(7, true).await;
+    assert_eq!(result["result"], "done", "{result}");
+    assert!(rex.closed.load(Ordering::SeqCst));
+    let (_, live, _, _, recent) = open(&state, None);
+    assert!(live.is_empty());
+    assert_eq!(recent, 1);
+    assert_eq!(search(&state, "").0[0].state, SessionState::Closed);
+    assert_eq!(post("person", seen).await.1["result"], "refused");
+    // Undo in Rex can bring a closed pane back before the wrapper exits.
+    rex.closed.store(false, Ordering::SeqCst);
+    state.note_panes(None, &layout());
+    let (_, live, _, _, recent) = open(&state, Some(&layout()));
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, "watcher");
+    assert_eq!(recent, 0);
 }
 
 #[test]
@@ -327,7 +598,7 @@ fn a_status_that_the_daemon_does_not_know_is_work() {
 
 #[test]
 fn a_session_in_the_queue_waits_for_the_person() {
-    use {NeedKind as Asks, SessionState as Is};
+    use vapor_proto::home::{NeedKind as Asks, SessionState as Is};
     let after = |kind, was| {
         let need = |session: &str, since| Need {
             id: session.into(),
@@ -349,12 +620,20 @@ fn a_session_in_the_queue_waits_for_the_person() {
         };
         let mut sessions = [shown("a")];
         sessions[0].state = was;
+        sessions[0].archive_revision = (was == Is::Done).then_some(1);
         wait_for_answers(&[need("b", 90), need("a", 50), need("a", 5)], &mut sessions);
+        if sessions[0].state == Is::NeedsYou {
+            assert_eq!(sessions[0].archive_revision, None);
+        }
         (sessions[0].state, sessions[0].updated)
     };
     // It ran `vapor ask`, and its own record only says that it works since 20.
     assert_eq!(after(Asks::Question, Is::Working), (Is::NeedsYou, 50));
+    assert_eq!(after(Asks::CheckSession, Is::Working), (Is::NeedsYou, 50));
     assert_eq!(after(Asks::SignIn, Is::Working), (Is::NeedsYou, 50));
+    assert_eq!(after(Asks::Question, Is::Done), (Is::NeedsYou, 50));
+    // [sessions.open] A session prompt also displaces the idle Archive action.
+    assert_eq!(after(Asks::CheckSession, Is::Done), (Is::NeedsYou, 50));
     // Finished work can wait.
     assert_eq!(after(Asks::Review, Is::Done), (Is::Done, 20));
     assert_eq!(after(Asks::Usage, WAITS), (WAITS, 20));
@@ -1893,4 +2172,134 @@ async fn session_column_reports_the_main_checkout_and_the_sessions_own_pull_requ
         );
         assert_eq!(shown()["folder"], row.cwd);
     }
+}
+
+fn watch_two_pull_requests(state: &DaemonState) {
+    let db = state.vapor_store().unwrap();
+    for (id, pr, detail) in [("first", 7, ""), ("second", 8, "held by the hold label")] {
+        let mut watch = vapor_core::landing::LandingState::new("demo/client", pr, id, false, 20);
+        watch.detail = detail.to_owned();
+        db.landing_register(
+            &vapor_store::landings::NewLanding {
+                id,
+                host: &state.host_id().0,
+                repo: "demo/client",
+                pr,
+                url: id,
+                merge: false,
+                merge_method: "squash",
+                upgrade_merge: false,
+                preserve_merge: false,
+                phase: "checking",
+                state_json: &serde_json::to_string(&watch).unwrap(),
+                session: Some(("watcher", None)),
+            },
+            20,
+        )
+        .unwrap();
+    }
+}
+
+// [sessions.live] [sessions.rex-untouched] [sessions.open]
+#[test]
+fn a_watch_changes_the_list_priority_without_moving_rex_tabs_or_reusing_their_titles() {
+    use vapor_proto::home::TurnEnd;
+    let state = daemon();
+    let mut layout = layout();
+    layout.panes[1].group = "api".into();
+    layout.panes[1].order = 1;
+    let mut watcher = in_block("watcher", "b1");
+    watcher.state = TaskState::Idle;
+    let mut idle = in_block("zulu", "b3");
+    idle.state = TaskState::Idle;
+    put(&state, &watcher);
+    put(&state, &idle);
+    let listed = |layout: &Layout| {
+        let mut rows = open(&state, Some(layout)).1;
+        rows.sort_by(|a, b| a.list_key().cmp(&b.list_key()));
+        rows
+    };
+    assert_eq!(listed(&layout)[0].id, "watcher");
+    watch_two_pull_requests(&state);
+    let rows = listed(&layout);
+    assert_eq!(rows[0].id, "zulu");
+    assert!(matches!(rows[0].place, Place::Rex { order: 1, .. }));
+    assert_eq!(rows[1].id, "watcher");
+    assert!(matches!(rows[1].place, Place::Rex { order: 0, .. }));
+
+    // A live pane can have the same block ID as a finished session.
+    let mut done = in_block("earlier", "b3");
+    done.state = TaskState::Exited;
+    crate::home::finish::mark(&mut done, 20, [1; 32]);
+    put(&state, &done);
+    layout.panes[1].named = Some("[live] Other task".into());
+    let rows = listed(&layout);
+    assert!(rows[0].finished());
+    assert_eq!(rows[0].id, "earlier");
+    assert_eq!(rows[0].title, "earlier");
+    assert_eq!(rows[1].title, "[live] Other task");
+
+    // Archive keeps the close. A client exit alone can leave its tab visible.
+    let panes = Panes::of(Some(&layout));
+    done.facets.remove(crate::home::finish::FACET);
+    assert_eq!(panes.title(&done), "earlier");
+    done.facets.remove(actions::ENDED);
+    assert_eq!(panes.title(&done), "[live] Other task");
+
+    watcher.headline = TurnEnd::Input.label().into();
+    put(&state, &watcher);
+    let rows = listed(&layout);
+    assert!(
+        rows.iter()
+            .all(|row| row.turn_end != Some(TurnEnd::Landing))
+    );
+}
+
+// [sessions.live]
+#[test]
+fn a_landing_names_each_watch_and_yields_to_the_person() {
+    use vapor_proto::home::TurnEnd;
+    let state = daemon();
+    let mut owner = task("watcher");
+    owner.state = TaskState::Idle;
+    put(&state, &owner);
+    watch_two_pull_requests(&state);
+    let db = state.vapor_store().unwrap();
+    let row = || open(&state, None).1.remove(0);
+    let view = row();
+    assert_eq!(view.turn_end, Some(TurnEnd::Landing));
+    assert!(
+        view.summary.contains("demo/client#7") && view.summary.contains("#8 held"),
+        "{}",
+        view.summary
+    );
+    assert!(!view.finished());
+    owner.headline = TurnEnd::Input.label().into();
+    put(&state, &owner);
+    assert_eq!(row().turn_end, Some(TurnEnd::Input));
+    owner.state = TaskState::Working;
+    put(&state, &owner);
+    assert_eq!(row().turn_end, None);
+    owner.state = TaskState::Idle;
+    owner.headline.clear();
+    put(&state, &owner);
+    // The last recipient owns a pending withdrawal until the forge confirms it.
+    db.landing_leave("first", "watcher", 21).unwrap();
+    assert!(row().summary.contains("#7 cancelling"));
+    let settle = |id, phase, at| {
+        let saved = vapor_store::landings::LandingSave {
+            id,
+            phase,
+            head_sha: None,
+            merge_sha: None,
+            state_json: "{}",
+            next_poll: None,
+        };
+        assert!(db.landing_save(&saved, at).unwrap());
+    };
+    settle("first", "abandoned", 22);
+    assert!(!row().summary.contains("#7"));
+    assert!(row().summary.contains("#8 held"));
+    settle("second", "merged", 23);
+    assert_eq!(row().turn_end, None);
 }

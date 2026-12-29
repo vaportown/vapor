@@ -46,7 +46,37 @@ const WORDS: usize = 48 << 10;
 const TELLING: &str = "subject summary description query pattern url title skill reason message \
                        Message path file_path Role prompt Prompt Action";
 
-/// The record of one conversation. OpenCode's isn't here: it is a database.
+/// OpenCode stores messages in SQLite. The daemon supplies the selected
+/// exchanges in transcript order. Apply the same limits and redaction as
+/// for the file-backed clients, after joining each answer's text parts.
+pub fn opencode(
+    messages: impl Iterator<Item = (Secs, MomentKind, String)>,
+    detail: bool,
+) -> Vec<Moment> {
+    let mut shelf = Shelf {
+        reading: if detail {
+            Reading::Detail
+        } else {
+            Reading::Preview
+        },
+        ..Shelf::default()
+    };
+    for (at, kind, text) in messages {
+        shelf.now = at;
+        shelf.words(kind, &text);
+    }
+    shelf.trim();
+    shelf
+        .entries
+        .into_iter()
+        .map(|mut entry| {
+            hide_secrets(&mut entry.moment);
+            entry.moment
+        })
+        .collect()
+}
+
+/// The record of one file-backed conversation.
 pub struct Record {
     tail: Tail,
     take: Take,
@@ -62,9 +92,16 @@ fn folder_changed(path: &Path) -> Option<SystemTime> {
 
 impl Record {
     /// [sessions.open] Only the selected conversation keeps the full exchange.
-    /// Set this before the first read, including after a rollout change.
+    /// Set this before the first read.
     pub fn for_detail(mut self) -> Self {
-        self.shelf.detail = true;
+        self.shelf.reading = Reading::Detail;
+        self
+    }
+
+    /// [sessions.open] Read the full exchange with the client's block
+    /// boundaries and whitespace rules for verifying a completion receipt.
+    pub fn for_receipt(mut self) -> Self {
+        self.shelf.reading = Reading::Receipt;
         self
     }
 
@@ -110,6 +147,7 @@ impl Record {
             && let Some(mut latest) = find()
         {
             if latest.tail.path != self.tail.path {
+                latest.shelf.reading = self.shelf.reading;
                 latest.shelf.changed = true;
                 *self = latest;
             } else {
@@ -249,10 +287,18 @@ impl Record {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Reading {
+    #[default]
+    Preview,
+    Detail,
+    Receipt,
+}
+
 /// The moments of a conversation while its record is read.
 #[derive(Default)]
 struct Shelf {
-    detail: bool,
+    reading: Reading,
     source: Option<(Writer, String)>,
     /// The last answers by ID, time, and output. Keep no words for metering.
     output: VecDeque<(u64, Secs, u64)>,
@@ -303,10 +349,19 @@ pub fn mission_request(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
+// [sessions.chapters] A reader can follow the latest progress message
+// through to its end, including while the agent is waiting on a tool.
+fn read_in_full(kind: MomentKind) -> bool {
+    matches!(
+        kind,
+        MomentKind::Asked | MomentKind::Said | MomentKind::Update
+    )
+}
+
 impl Shelf {
     fn add(&mut self, call: &str, kind: MomentKind, text: &str) -> &mut Entry {
         self.changed = true;
-        let most = if self.detail && matches!(kind, MomentKind::Asked | MomentKind::Said) {
+        let most = if self.reading != Reading::Preview && read_in_full(kind) {
             LINE as usize
         } else {
             TEXT
@@ -436,9 +491,9 @@ impl Shelf {
         let mut room = WORDS;
         let mut places = MOMENTS;
         let mut kept = vec![false; self.entries.len()];
-        // The latest request and answer are already bounded by the transcript
+        // The latest request, update, and answer are bounded by the transcript
         // line reader. Leave the regular preview budget for the other moments.
-        let full = self.detail;
+        let full = self.reading != Reading::Preview;
         let mut save = |(i, entry): (usize, &Entry), exchange: bool| {
             if kept[i] || places == 0 {
                 return;
@@ -463,7 +518,7 @@ impl Shelf {
             MomentKind::Asked,
         ] {
             if let Some(found) = newest().find(|(_, entry)| entry.moment.kind == kind) {
-                save(found, matches!(kind, MomentKind::Asked | MomentKind::Said));
+                save(found, read_in_full(kind));
             }
         }
         newest()

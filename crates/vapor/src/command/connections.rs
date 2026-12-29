@@ -3,6 +3,7 @@
 
 //! Check new starts offline. Only the person can change a connection or default.
 
+use super::subscription::{Models, Subscription};
 use crate::{client, shared::label};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -176,6 +177,7 @@ fn launch(client: ProviderKind) -> &'static str {
 struct Start {
     route: Route,
     connection: Option<Entry<'static>>,
+    subscription: Option<Subscription>,
     command: Option<&'static str>,
 }
 
@@ -185,6 +187,7 @@ fn starts(
     catalog: &Catalog,
     cwd: &Path,
     required: Option<&Bound>,
+    models: &Models<'_>,
 ) -> Result<BTreeMap<&'static str, Start>, String> {
     let mut clients = BTreeMap::new();
     for client in CLIENTS {
@@ -212,11 +215,14 @@ fn starts(
         };
         let command =
             (connection.is_some() || matches!(route, Route::Login)).then(|| launch(client));
+        let subscription = (required.is_none() && !catalog.policy.connections_only)
+            .then(|| models.preview(vapor_providers::model_cache::client(client)));
         clients.insert(
             client_key(client),
             Start {
                 route,
                 connection,
+                subscription,
                 command,
             },
         );
@@ -244,11 +250,17 @@ fn stale_message(client: ProviderKind) -> String {
 
 // Use the same physical folder lookup as launch. Never infer a subscription
 // or a running session's payer from an unbound folder.
-fn here(catalog: &Catalog, cwd: &Path, json: bool, person: bool) -> Result<String, String> {
+fn here(
+    catalog: &Catalog,
+    cwd: &Path,
+    json: bool,
+    person: bool,
+    models: &Models<'_>,
+) -> Result<String, String> {
     let binding = connections::project_binding(&catalog.projects, cwd)?;
     let mut output = policy_note(catalog);
     let Some((folder, id)) = binding else {
-        let clients = starts(catalog, cwd, None)?;
+        let clients = starts(catalog, cwd, None, models)?;
         if json {
             return Ok(json!({
                 "managed": catalog.policy.managed, "connections_only": catalog.policy.connections_only,
@@ -261,47 +273,50 @@ fn here(catalog: &Catalog, cwd: &Path, json: bool, person: bool) -> Result<Strin
         } else {
             "This folder has no required connection."
         });
-        if catalog.policy.connections_only || !catalog.policy.defaults.is_empty() {
-            for client in CLIENTS {
-                let start = &clients[client_key(client)];
-                let _ = write!(output, "\n  {}  ", launch(client));
-                match &start.connection {
-                    Some(entry) => {
-                        let by = if matches!(start.route, Route::AdminDefault) {
-                            "Team default"
-                        } else {
-                            "Your default"
-                        };
-                        let selected = &entry.selection;
-                        let _ = write!(
-                            output,
-                            "{} · {} · Payer label {} · {by}",
-                            selected.id, selected.model, selected.payer
+        for client in CLIENTS {
+            let start = &clients[client_key(client)];
+            let _ = write!(output, "\n  {}  ", launch(client));
+            match &start.connection {
+                Some(entry) => {
+                    let by = if matches!(start.route, Route::AdminDefault) {
+                        "Team default"
+                    } else {
+                        "Your default"
+                    };
+                    let selected = &entry.selection;
+                    let _ = write!(
+                        output,
+                        "{} · {} · Payer label {} · {by}",
+                        selected.id, selected.model, selected.payer
+                    );
+                }
+                None => match start.route {
+                    Route::Login => output.push_str("Subscription"),
+                    Route::Choose => output.push_str("Choose a connection with --connection NAME"),
+                    Route::Unavailable => {
+                        output.push_str("No approved connection. Ask your administrator.")
+                    }
+                    Route::Stale => output.push_str(&stale_message(client)),
+                    _ => {
+                        return Err(
+                            "The folder changed. Run `vapor connections here` again.".into()
                         );
                     }
-                    None => match start.route {
-                        Route::Login => output.push_str("Subscription login, if available"),
-                        Route::Choose => {
-                            output.push_str("Choose a connection with --connection NAME")
-                        }
-                        Route::Unavailable => {
-                            output.push_str("No approved connection. Ask your administrator.")
-                        }
-                        Route::Stale => output.push_str(&stale_message(client)),
-                        _ => {
-                            return Err(
-                                "The folder changed. Run `vapor connections here` again.".into()
-                            );
-                        }
-                    },
+                },
+            }
+            if let Some(subscription) = &start.subscription {
+                if matches!(start.route, Route::Login) {
+                    output.push_str(" · ");
+                } else {
+                    output.push_str("\n    --subscription · ");
                 }
+                output.push_str(&subscription.description());
             }
-            if !catalog.policy.connections_only {
-                output.push_str("\nFor one session, use --subscription or --connection NAME.");
-            }
-        } else {
-            output.push_str("\nUse your usual login or choose a connection for one session.");
         }
+        if !catalog.policy.connections_only && !catalog.connections.is_empty() {
+            output.push_str("\nFor one session, use --subscription or --connection NAME.");
+        }
+
         if !catalog.connections.is_empty() {
             output.push_str("\nRun `vapor connections list` to see your choices.");
         } else if !catalog.policy.managed && person {
@@ -319,7 +334,7 @@ fn here(catalog: &Catalog, cwd: &Path, json: bool, person: bool) -> Result<Strin
     let command = launch(client);
     let inherited = folder != cwd;
     if json {
-        let clients = starts(catalog, cwd, Some(bound))?;
+        let clients = starts(catalog, cwd, Some(bound), models)?;
         return Ok(json!({
             "managed": catalog.policy.managed, "connections_only": catalog.policy.connections_only,
             "connection": Entry::new(catalog, bound), "command": command,
@@ -493,7 +508,13 @@ fn preview(
     Ok(output.trim_end().into())
 }
 
-fn execute(home: &Path, action: Action, json: bool, person: bool) -> Result<String, String> {
+fn execute(
+    home: &Path,
+    action: Action,
+    json: bool,
+    person: bool,
+    board: Option<&vapor_proto::home::Home>,
+) -> Result<String, String> {
     match action {
         Action::Read(id) => preview(&connections::read(home)?, id.as_deref(), json, person),
         Action::Here => here(
@@ -501,6 +522,7 @@ fn execute(home: &Path, action: Action, json: bool, person: bool) -> Result<Stri
             &std::env::current_dir().map_err(|_| "Open an accessible folder.")?,
             json,
             person,
+            &Models::read(home, board),
         ),
         Action::Change(_) | Action::Setup | Action::Default(_) | Action::Forget(_) if !person => {
             Err(PERSON.into())
@@ -558,6 +580,7 @@ fn execute(home: &Path, action: Action, json: bool, person: bool) -> Result<Stri
                 Action::Change(Box::new(Edit::Add(connection))),
                 false,
                 person,
+                None,
             )
         }
         Action::Change(change) => {
@@ -597,7 +620,7 @@ fn execute(home: &Path, action: Action, json: bool, person: bool) -> Result<Stri
     }
 }
 
-pub(super) fn run(args: Vec<String>) -> Result<i32, String> {
+pub(super) async fn run(args: Vec<String>) -> Result<i32, String> {
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
@@ -609,7 +632,18 @@ pub(super) fn run(args: Vec<String>) -> Result<i32, String> {
     let (action, json) = parse(&args)?;
     let home = vapor_os::paths::local_client_home().ok_or("Set HOME to your home folder.")?;
     let person = !client::in_a_session() && std::env::var_os(client::AUTH_TOKEN_ENV).is_none();
-    println!("{}", execute(&home, action, json, person)?);
+    let board = if matches!(action, Action::Here)
+        && !client::in_a_session()
+        && let Ok(daemon) = client::VaporClient::local_from_env()
+    {
+        super::settings::model_board(&daemon).await
+    } else {
+        None
+    };
+    println!(
+        "{}",
+        execute(&home, action, json, person, board.as_deref())?
+    );
     Ok(0)
 }
 

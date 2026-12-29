@@ -1,7 +1,7 @@
-Keep a piece of work going until it is done.
+Keep work going after the session closes.
 
-A mission has a brief, a log, a chat, and workers. Vapor starts the workers and checks on the
-mission until its brief is met.
+Use a mission to follow a beta review until approval, even if you only need a report.
+For a reminder in this open conversation, use vapor monitor.
 
   vapor mission create "BRIEF" [--folder PATH] [--key KEY]
                        [--require-checks ID[,ID]]
@@ -35,13 +35,14 @@ mission until its brief is met.
   vapor mission pause|resume|archive|reopen [MISSION]
 
 You or an agent in a regular Vapor session can start a mission. A mission's own chat and
-workers cannot start another one. Work can continue after the session ends.
+workers cannot start another one.
 The mission starts in the current folder unless you set --folder. Repeating the same brief
 and folder in the same session returns the same mission. Change --key to start another one.
 Use 1 to 128 ASCII letters, digits, dots, hyphens, or underscores for the key.
 
-Use --preview to inspect the launch settings without starting. Use --every for scheduled
-workers. Add --judge for a manager check first, at low effort on Sonnet or Sol by default.
+Use --preview to inspect the launch settings without starting. Use --every for a worker
+to fetch fresh status. Add --judge if the manager can decide from the evidence on hand
+whether to start a worker. The default judgment uses Sonnet or Sol at low effort.
 Use --github-run instead of a schedule to wait for a workflow on github.com. Add --notify-only
 to report the outcome without a model turn. Use --for 5d to pause new work and report in five days.
 
@@ -65,9 +66,10 @@ a higher --limit permits increases, up to a tenth of the target for each new res
 From your terminal, edit with --replace-plan and repeat any --judge, --github-run, --for,
 --target, --source, --watches, --watch, --wait, --maintain, or related options to keep. The schedule and limit stay unless changed separately.
 
-Add --until-done to stop a mission automatically once its brief is met, with optional
---max-checks N and --until 6h (or an RFC3339 timestamp). At a bound, Vapor pauses and asks
-whether to extend or end the mission as failed, defaulting to ending as failed if unanswered.
+Add --until-done to stop when the manager verifies the result. Use --max-checks N to
+count manager checks, or --until 6h (or an RFC3339 timestamp) for a time limit.
+At either limit, Vapor pauses and asks whether to extend the mission. If you leave the
+question unanswered, Vapor ends the mission as failed.
 
 From your terminal, use --require-checks to pin 1 to 16 project checks. Vapor accepts
 completion only when each check has a passing Field result for the current inputs.

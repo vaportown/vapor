@@ -136,6 +136,7 @@ impl Tty {
                 let event = match ear.wait(&mut buffer) {
                     Heard::Bytes(n) => Event::bytes(&buffer[..n]),
                     Heard::Resized => Event::Resized,
+                    Heard::ReduceMotion(reduced) => Event::ReduceMotion(reduced),
                     Heard::End(signal) => Event::End(Some(signal)),
                     Heard::HungUp => Event::End(None),
                     Heard::Stopped => return ear,

@@ -30,11 +30,13 @@ mod agent;
 mod connection_session;
 mod connections;
 mod harness_login;
+mod local;
 mod opencode;
-pub use opencode::SummaryRoute;
-pub(crate) use opencode::openrouter_models;
+pub use opencode::{SummaryRoute, opencode_data};
+pub(crate) use opencode::{launch as openrouter_launch, openrouter_models};
 mod settings;
 mod shepherd;
+mod subscription;
 mod to_daemon;
 mod usage;
 use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
@@ -62,6 +64,7 @@ impl Drop for FileLock {
 enum Command {
     Agent(ProviderKind),
     AgentSetup,
+    Local(local::Action),
     OpenCode(opencode::Action),
     Connections(Vec<String>),
     ConnectionWrapper(String),
@@ -212,6 +215,7 @@ impl Command {
         match self {
             Self::Agent(_) => "agent",
             Self::AgentSetup => "agent setup",
+            Self::Local(_) => "local",
             Self::OpenCode(_) => "opencode",
             Self::Connections(_)
             | Self::ConnectionWrapper(_)
@@ -343,6 +347,7 @@ where
                 _ => Err("Choose the connection from the Vapor screen.".into()),
             }
         }
+        "local" => local::parse(iter.collect()).map(Command::Local),
         "opencode" => opencode::parse(iter.collect()).map(Command::OpenCode),
         "history" => Ok(Command::History(iter.collect())),
         "grid" => Ok(Command::Grid(iter.collect())),
@@ -1189,6 +1194,7 @@ fn only_a_text(args: &[String], parsed: &Result<Command, String>) -> bool {
                 | Command::Layout(_)
                 | Command::Bug { .. }
                 | Command::AskClient { .. }
+                | Command::Local(local::Action::Help)
                 | Command::OpenCode(opencode::Action::Version))
         )
 }
@@ -1246,6 +1252,7 @@ pub async fn run_from_env() -> ExitCode {
     if env::var_os(opencode::CHILD).is_some() || env::var_os(connection_session::CHILD).is_some() {
         let result = match parse_args(args) {
             Ok(cmd @ (Command::Guide | Command::Bug { .. } | Command::Help | Command::Version
+                | Command::Local(local::Action::Help)
                 | Command::OpenCode(opencode::Action::Help))) => run_command(cmd).await,
             _ if env::var_os(connection_session::CHILD).is_some() => Err("Connection tools have no Vapor session access. Run this command from a personal terminal.".into()),
             _ => Err("OpenCode tools have no Vapor session access. Run this command from a personal terminal.".into()),
@@ -1314,6 +1321,7 @@ pub async fn run_from_env() -> ExitCode {
             cmd,
             Command::Agent(_)
                 | Command::AgentSetup
+                | Command::Local(_)
                 | Command::OpenCode(_)
                 | Command::Connections(_)
                 | Command::Update(_)
@@ -1576,8 +1584,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
         Command::AgentSetup => crate::home_link::setup_for_app().await.map(|()| 0),
         Command::Agent(provider) => agent::run(provider).await,
+        Command::Local(action) => local::run(action).await,
         Command::OpenCode(action) => opencode::run(action).await,
-        Command::Connections(args) => connections::run(args),
+        Command::Connections(args) => connections::run(args).await,
         Command::ConnectionWrapper(id) => connection_session::from_screen(&id).await,
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
@@ -2494,12 +2503,11 @@ async fn run_provider(
     } else if restore.is_none() && handover.is_none() {
         let shown = vapor_providers::model_cache::client(provider);
         config.first_login = crate::onboarding::logins::named_in_shell(&client, shown).await;
-        if provider == ProviderKind::Codex
-            && !reopens
+        if !reopens
             && config.first_login.is_none()
-            && crate::rex::typed::fresh_codex(&extra_args)
+            && crate::rex::typed::fresh_subscription(shown, &extra_args)
         {
-            config.started = settings::codex_start(&client).await;
+            config.started = subscription::start(&client, shown).await?;
         }
     }
     // The checkpoint has only what the last login made of the person's choice.
@@ -2538,9 +2546,9 @@ async fn run_provider(
             session_id: config.session_id.clone(),
             account_id: resume.account.clone(),
             rex_block: rex_env.block.clone(),
-            native_session_id: Some(resume.id.clone()),
+            native_session_id: None,
         };
-        to_daemon::register_resume(&client, id, &request).await?;
+        to_daemon::confirm_attachment(&client, id, request, &resume.id).await?;
         native_resume = true;
     }
     config.extra_args = extra_args;
@@ -2611,17 +2619,7 @@ async fn run_provider(
         ),
     );
     let limits = vapor_proto::session_approval::Limits {
-        permissions: match permission_limit {
-            crate::approvals::ApprovalMode::Auto => {
-                vapor_proto::session_approval::PermissionMode::Auto
-            }
-            crate::approvals::ApprovalMode::Review => {
-                vapor_proto::session_approval::PermissionMode::Review
-            }
-            crate::approvals::ApprovalMode::Off => {
-                vapor_proto::session_approval::PermissionMode::Off
-            }
-        },
+        permissions: permission_mode(permission_limit),
         launch_questions: config.auto_approve_folder,
         transient_retries: config.auto_continue,
     };
@@ -2780,6 +2778,8 @@ async fn run_provider(
     };
     let register_tx = event_tx.clone();
     let sight_tx = event_tx.clone();
+    let answer_tx = event_tx.clone();
+    let finished_tx = event_tx.clone();
     // Says which installation this process runs on, so only a daemon on the same
     // machine watches its pid.
     let reset_client = client.clone();
@@ -2806,6 +2806,7 @@ async fn run_provider(
     let outcome = tokio::task::spawn_blocking(move || {
         use vapor_providers::session_options::{Choices, WithOptions};
         let register_id = attach_task_id.clone();
+        let in_rex = rex_env.block.is_some();
         let register = move |pid,
                              session_id: &vapor_proto::SessionId,
                              account_id: &AccountId,
@@ -2879,6 +2880,13 @@ async fn run_provider(
         });
         let carry_client = client.clone();
         let turns = config.handoff_dir.with_file_name("next-client.lock");
+        let capture = mission.is_none() && local_access.is_some();
+        let can_finish = capture
+            && opening.is_some()
+            && !native_resume
+            && restore.is_none()
+            && config.resume.is_none()
+            && in_rex;
         let mut runner = PtySessionRunner::new(config, client)
             .with_turns(turns)
             .with_handover(handover)
@@ -2972,6 +2980,16 @@ async fn run_provider(
                 let session = token_session.clone();
                 move || token_client.session_token_for(&session)
             });
+        if can_finish {
+            runner = runner.on_finished_answer(move |session, answer| {
+                let _ = finished_tx.send(ToDaemon::finished(session, answer));
+            });
+        }
+        if capture {
+            runner = runner.on_followup_answer(move |session, answer| {
+                let _ = answer_tx.send(ToDaemon::Followups(session, answer));
+            });
+        }
         if let Some((held, idle, readiness, supports_btw, settle_tx)) = inbox_link {
             runner = runner
                 .with_inbox_readiness(
@@ -3047,6 +3065,18 @@ fn has_open(task: &vapor_proto::TaskRecord, host: Option<&vapor_proto::HostId>, 
         && !matches!(task.state, Exited | Failed)
         && task.host_id.as_ref().is_none_or(|its| Some(its) == host)
         && task.pid.and_then(vapor_os::process::is_alive) == Some(true)
+}
+
+fn permission_mode(
+    mode: crate::approvals::ApprovalMode,
+) -> vapor_proto::session_approval::PermissionMode {
+    use crate::approvals::ApprovalMode;
+    use vapor_proto::session_approval::PermissionMode;
+    match mode {
+        ApprovalMode::Auto => PermissionMode::Auto,
+        ApprovalMode::Review => PermissionMode::Review,
+        ApprovalMode::Off => PermissionMode::Off,
+    }
 }
 
 fn check_project(task: &TaskRecord) -> Result<(), String> {
@@ -4071,6 +4101,43 @@ mod tests {
             vec!["login", "--here"],
         ] {
             assert!(parse_args(vec_s(&[vec!["opencode"], args].concat())).is_err());
+        }
+    }
+
+    #[test]
+    fn parses_local_subcommands_and_labels() {
+        for args in [
+            &["local"][..],
+            &["local", "status"],
+            &["local", "status", "--json"],
+            &["local", "--json"],
+            &["local", "setup"],
+            &["local", "setup", "--model", "qwen3.5:9b", "--yes"],
+            &["local", "models"],
+            &["local", "models", "--json"],
+            &["local", "pull", "muse-glimmer-1.5:30b"],
+            &["local", "use", "qwen3.5:9b", "--hints", "--summaries"],
+            &["local", "warm"],
+            &["local", "warm", "qwen3.5:4b"],
+            &["local", "off"],
+            &["local", "--help"],
+            &["local", "setup", "--help"],
+        ] {
+            let cmd = parse_args(vec_s(args)).unwrap_or_else(|err| panic!("{args:?}: {err}"));
+            assert!(matches!(cmd, Command::Local(_)), "{args:?}");
+            assert_eq!(cmd.label(), "local");
+            assert_eq!(cmd.session(), None);
+        }
+        assert_eq!(
+            parse_args(vec_s(&["local", "setup", "--help"])).unwrap(),
+            Command::Local(local::Action::Help)
+        );
+        for bad in [
+            &["local", "unknown"][..],
+            &["local", "pull", "deepseek:cloud"],
+            &["local", "use"],
+        ] {
+            assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
         }
     }
 
@@ -5221,17 +5288,17 @@ mod tests {
         assert_eq!(row.display_name(), "work@example.test");
         assert_eq!(
             harness_notes(&row, 10),
-            "  (Pro Lite · label Work · same login as codex:home)"
+            "  (Pro 100 · label Work · same login as codex:home)"
         );
         row.label = "Work@example.test (local)".into();
         assert_eq!(
             harness_notes(&row, 10),
-            "  (Pro Lite · same login as codex:home)"
+            "  (Pro 100 · same login as codex:home)"
         );
         row.readiness = AccountReadiness::SignedOut;
         let note = harness_notes(&row, 10);
         assert!(note.contains("Leave active sessions running"));
-        assert!(!note.contains("Pro Lite") && !note.contains("codex:home"));
+        assert!(!note.contains("Pro 100") && !note.contains("codex:home"));
         assert_eq!(row.id.0, "codex:office");
     }
 

@@ -57,9 +57,27 @@ pub(super) fn board(
 ) -> (Vec<ModelRow>, Choices) {
     let shelf = Shelf::new(state, now, local(state, accounts));
     let rows = shelf.rows();
-    let mut choices = choices_for(state, &rows);
+    let mut choices = resolve(state, &rows, shelf.choices.clone());
     choices.instead = shelf.instead(state, &choices.default);
     super::connections::offer(state, &mut choices);
+    if let Some(client) = choices.personal.home
+        && !rows.iter().any(|row| row.client == client)
+        && choices
+            .connection_policy
+            .defaults
+            .keys()
+            .any(|kind| model_cache::client(*kind) == client)
+        && !matches!(
+            choices.default.target,
+            Target::Mission | Target::Model(Family::Local)
+        )
+    {
+        // The picker reviews the paid route even if there is no subscription row.
+        choices.default.target = Target::Model(choice::first_model(&choices, client));
+        choices.default.effort = None;
+        choices.default.ultra = false;
+        choices.instead = None;
+    }
     (rows, choices)
 }
 
@@ -678,6 +696,23 @@ impl Drop for OpenCodeWatch {
     }
 }
 
+/// Refresh cached OpenCode offers immediately after a local model change.
+pub(crate) async fn refresh_opencode(state: &DaemonState) {
+    let home = state.effective_home_dir();
+    let read_home = home.clone();
+    let Ok(offers) = crate::blocking::run(move || opencode_offers(&read_home)).await else {
+        return;
+    };
+    let mut rows = OpenCodeWatch::snapshots();
+    if let Some(slot) = rows.get_mut(&home)
+        && *slot != offers
+    {
+        *slot = offers;
+        drop(rows);
+        super::touch(state);
+    }
+}
+
 fn opencode_offers(home: &Path) -> Vec<Offer> {
     // Vapor starts OpenCode with its own provider profile. The standalone CLI lists
     // a different catalog, so use the wrapper's releases and the person's preferences.
@@ -686,20 +721,34 @@ fn opencode_offers(home: &Path) -> Vec<Offer> {
 
 // ---- The choices ----
 
+mod personal;
+#[cfg(test)]
+mod personal_tests;
+use personal::current;
+pub(crate) use personal::{change_default, import};
+
+static ONE: Mutex<()> = Mutex::new(());
+
 /// What the person chose before. It lies beside the daemon's other state.
 #[derive(Serialize, Deserialize)]
 struct Saved {
     /// Whether the person set the default. Until then it follows the logins.
     chosen: bool,
+    #[serde(default)]
+    imported: bool,
     #[serde(flatten)]
     choices: Choices,
 }
 
 impl Default for Saved {
     fn default() -> Self {
+        // The placeholder Home shows before the first feed is not a saved effort.
+        let mut choices = Home::empty().choices;
+        choices.default.effort = None;
         Self {
             chosen: false,
-            choices: Home::empty().choices,
+            imported: false,
+            choices,
         }
     }
 }
@@ -710,8 +759,20 @@ fn file(state: &DaemonState) -> Option<PathBuf> {
 }
 
 fn saved(state: &DaemonState) -> Saved {
-    let bytes = file(state).and_then(|file| std::fs::read(file).ok());
-    let mut saved: Saved = serde_json::from_slice(&bytes.unwrap_or_default()).unwrap_or_default();
+    load(state).unwrap_or_default()
+}
+
+fn load(state: &DaemonState) -> io::Result<Saved> {
+    let Some(path) = file(state) else {
+        return Ok(Saved::default());
+    };
+    let mut saved: Saved = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(Saved::default());
+        }
+        Err(e) => return Err(e),
+    };
     // Older screens could save a paid model. A mission can also use the first
     // per-client default, so keep paid choices only in the recent list.
     saved
@@ -724,7 +785,7 @@ fn saved(state: &DaemonState) -> Saved {
         saved.chosen = false;
         saved.choices.default = Home::empty().choices.default;
     }
-    saved
+    Ok(saved)
 }
 
 fn paid(target: Target) -> bool {
@@ -734,11 +795,12 @@ fn paid(target: Target) -> bool {
 
 fn change(state: &DaemonState, change: impl FnOnce(&mut Saved)) -> io::Result<()> {
     // Two starts may come at once, and each one has to stay.
-    static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(file) = file(state) else {
         return Err(io::Error::other("this daemon keeps no state"));
     };
+    // Rebuild a damaged recent list on the next start. The separate
+    // preferences file never participates in this recovery write.
     let mut saved = saved(state);
     change(&mut saved);
     write_private_atomic(&file, &serde_json::to_vec(&saved)?)
@@ -777,7 +839,9 @@ pub(crate) fn has_ultra(state: &DaemonState, family: Family) -> bool {
 /// What the person saved with the default, such as `Opus high`, while it is a model. It goes
 /// before the setting.
 pub(crate) fn saved_start(state: &DaemonState) -> Option<Started> {
-    let Saved { chosen, choices } = saved(state);
+    let Saved {
+        chosen, choices, ..
+    } = current(state);
     let Target::Model(family) = choices.default.target else {
         return None;
     };
@@ -786,39 +850,20 @@ pub(crate) fn saved_start(state: &DaemonState) -> Option<Started> {
     chosen.then_some(start)
 }
 
-/// The person chose how strong the models are. That says something about every model, so what
-/// they saved for single ones before goes away. A mission stays the default.
-pub(crate) fn forget_levels(state: &DaemonState) -> io::Result<()> {
-    let Saved { chosen, choices } = saved(state);
-    if !chosen && choices.models.is_empty() && choices.efforts.is_empty() {
-        return Ok(());
-    }
-    change(state, |saved| {
-        saved.chosen &= saved.choices.default.target == Target::Mission;
-        saved.choices.default.effort = None;
-        saved.choices.default.ultra = false;
-        saved.choices.models.clear();
-        saved.choices.efforts.clear();
-    })
-}
-
-/// What the person saved, beside the quality that everything else follows.
-fn current(state: &DaemonState) -> Saved {
-    let mut saved = saved(state);
-    saved.choices.quality = crate::settings::quality(state);
-    if !saved.chosen {
-        // Nobody saved it. An earlier Vapor only wrote down what was usual then.
-        saved.choices.default.effort = None;
-        saved.choices.default.ultra = false;
-    }
-    saved
+pub(crate) fn preferences(state: &DaemonState) -> vapor_proto::home::Personal {
+    current(state).choices.personal
 }
 
 pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
-    let Saved {
-        chosen,
-        mut choices,
-    } = current(state);
+    resolve(state, rows, current(state).choices)
+}
+
+fn resolve(state: &DaemonState, rows: &[ModelRow], mut choices: Choices) -> Choices {
+    let chosen = choices.personal.home.is_some()
+        || matches!(
+            choices.default.target,
+            Target::Mission | Target::Model(Family::Local)
+        );
     // OpenCode's own default and recent models order its row. They never choose
     // what Enter starts. Keep the local-only setup and an explicit local default.
     let local = Target::Model(Family::Local);
@@ -835,18 +880,15 @@ pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
             .find(|row| row.client == preferred.client());
         let row = own.or_else(|| subscriptions.next());
         let client = row.map_or(preferred.client(), |row| row.client);
-        // The saved model, the one saved for this client, and then the strongest that is there.
-        // Fable comes only when the person saved it, or when nothing else is there.
-        let wanted = chosen
-            .then_some(preferred)
+        // A missing family can temporarily yield to the strongest available
+        // model. Never infer an opt-in to Fable or a third-party quota.
+        let wanted = [choice::first_model(&choices, client)]
             .into_iter()
-            .chain([choice::first_model(&choices, client)])
             .chain(strength::models(client).iter().copied());
         let models = row.map_or(&[][..], |row| &row.models);
         let offered = wanted
             .clone()
-            .find_map(|family| models.iter().find(|m| m.family == family))
-            .or(models.first());
+            .find_map(|family| models.iter().find(|m| m.family == family));
         let family = offered.map_or_else(
             || wanted.clone().next().unwrap_or(preferred),
             |model| model.family,
@@ -858,7 +900,8 @@ pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
             offered.map(|m| m.efforts.as_slice()),
         );
         // The switch belongs to the model that it was saved with.
-        choices.default.ultra &= family == preferred;
+        choices.default.ultra = choices.personal.ultra.contains(&family)
+            && offered.is_none_or(|m| m.efforts.contains(&Effort::Ultra));
         choices.default.target = Target::Model(family);
     }
     for folder in folders(state) {
@@ -1046,7 +1089,16 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     std::fs::write(own.join("allowance.json"), r#"{"connection":{}}"#).unwrap();
     let mut rows = read(&state);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].models.len(), 5);
+    let choices_here = [
+        Family::Kimi,
+        Family::Glm,
+        Family::Mistral,
+        Family::OpenRouter,
+    ];
+    assert_eq!(rows[0].models.len(), choices_here.len());
+    for family in choices_here {
+        assert!(rows[0].models.iter().any(|model| model.family == family));
+    }
     let opus = Target::Model(Family::Opus);
     assert_eq!(choices(&state).default.target, opus);
 
@@ -1104,7 +1156,13 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     std::fs::remove_dir(installed).unwrap();
     assert_eq!(choices(&again).default, local);
     assert!(launch(&again, Family::Local, None).is_err());
-    forget_levels(&again).unwrap();
+    change_default(
+        &again,
+        String::new(),
+        vapor_proto::home::DefaultEdit::Home { client: None },
+    )
+    .await
+    .unwrap();
     assert_eq!(choices(&again).default.target, opus);
 }
 
@@ -1136,7 +1194,6 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
         Family::Mistral,
         Family::Local,
         Family::Kimi,
-        Family::DeepSeek,
         Family::Glm,
         Family::OpenRouter,
     ];
@@ -1159,7 +1216,6 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
     );
     for (family, id) in [
         (Family::Kimi, "moonshotai/kimi-k3"),
-        (Family::DeepSeek, "deepseek/deepseek-v4.1-flash-1214"),
         (Family::Glm, "z-ai/glm-5.4"),
         (Family::Mistral, "mistralai/mistral-5-flash"),
     ] {

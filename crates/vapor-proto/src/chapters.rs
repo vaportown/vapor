@@ -5,6 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Trail accepts at most this many Unicode scalar values per turn, including its label.
+pub const TURN_SUMMARY_CHARS: usize = 512;
+
 /// A summary route must also advertise the selected level for its release.
 pub const SUMMARY_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
@@ -60,11 +63,15 @@ pub const MAX_SESSION_SUMMARIES: usize = 32;
 /// These local status entries preserve the timeline without exposing partial replies.
 pub const OVERSIZED_TURN: &str = "Summary unavailable. Turn exceeds the size limit.";
 pub const FAILED_TURN: &str = "Summary unavailable. Turn failed.";
+pub const NOTICE_TURN: &str = "Vapor sent a session update.";
 pub const INTERRUPTED_TURN: &str = "Summary unavailable. Turn interrupted.";
 
 /// A local status preserves the turn's place but has no selectable content.
 pub fn has_original(text: &str) -> bool {
-    !matches!(text, FAILED_TURN | INTERRUPTED_TURN | OVERSIZED_TURN)
+    !matches!(
+        text,
+        FAILED_TURN | INTERRUPTED_TURN | OVERSIZED_TURN | NOTICE_TURN
+    )
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

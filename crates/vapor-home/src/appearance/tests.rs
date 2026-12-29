@@ -69,7 +69,7 @@ fn both_preferences_keep_the_targets_in_lists_and_tiles() {
     let home = sample::busy();
     let mut shown = [false; 2];
     let widths = [
-        30, 40, 43, 50, 51, 52, 60, 80, 91, 92, 93, 144, 218, 219, 220, 240, 300, 360,
+        30, 40, 43, 50, 51, 52, 60, 68, 80, 91, 92, 93, 144, 218, 219, 220, 240, 300, 360,
     ];
     for width in widths {
         let height = if width >= 218 { 60 } else { 30 };
@@ -83,16 +83,26 @@ fn both_preferences_keep_the_targets_in_lists_and_tiles() {
             shown[usize::from(row.region == Region::Tiles)] = true;
         }
         match width {
-            52 | 60 => {
+            60 | 68 => {
                 let c = at(&checks).unwrap();
-                let model = if width == 52 { "Opus" } else { "Opus high" };
+                let model = if width == 60 { "Opus" } else { "Opus high" };
                 assert_eq!((&*c.before, &*c.after), (model, "2/7"));
                 assert_eq!(at(&pulls).unwrap().after, "#418");
             }
-            92 => assert!(at(&checks).is_none()),
-            144 | 218 => assert!(at(&checks).unwrap().before.is_empty()),
+            52 | 80 | 92 | 144 => assert!(at(&checks).is_none()),
+            218 => assert!(at(&checks).unwrap().before.is_empty()),
             _ => {}
         }
+    }
+    // Narrow search keeps its full-width rows and chapter targets.
+    let mut s = screen(&home, Style::Default, 80, 30);
+    input(&mut s, find(), 1_000);
+    for style in [Style::Checks, Style::Pull] {
+        let (after, report) = compare(s.frame(), &home, style);
+        let change = at(&report).unwrap();
+        assert!(change.before.is_empty());
+        let row = &after.rows[after.at(change.col, change.row).unwrap()];
+        shown[usize::from(row.region == Region::Tiles)] = true;
     }
     assert_eq!(shown, [true, true]);
 }
@@ -112,10 +122,10 @@ fn checks(passed: u32, checks: u32) -> Now {
 #[test]
 fn use_the_largest_count_to_decide_whether_to_hide_the_model() {
     let mut home = sample::busy();
-    let mut positions = [None; 2];
+    let mut positions = [None; 3];
     for passed in [9, 10, 11] {
         *home.live.iter_mut().find(|n| n.id == "s2").unwrap() = checks(passed, 11);
-        for (i, (w, h)) in [(52, 30), (144, 40)].into_iter().enumerate() {
+        for (i, (w, h)) in [(60, 30), (68, 30), (315, 60)].into_iter().enumerate() {
             let mut s = screen(&home, Style::Default, w, h);
             let (after, report) = compare(s.frame(), &home, Style::Checks);
             let change = at(&report);
@@ -125,6 +135,7 @@ fn use_the_largest_count_to_decide_whether_to_hide_the_model() {
                 assert_eq!(&after, s.frame());
             } else {
                 assert_eq!(change.unwrap().after, format!("{passed}/11"));
+                assert_eq!(report.replaced, usize::from(w == 68));
             }
             let xy = change.map(|c| (c.col, c.row));
             if passed == 9 {
@@ -400,19 +411,20 @@ fn resizing_and_reopening_after_a_gap_preserve_the_request_and_draft() {
     let mut screens = pair(Style::Checks);
     step(&mut screens, |s| s.input(Input::Paste(DRAFT.into()), 1000));
     for (w, h) in [
-        (144, 40),
+        (218, 60),
         (60, 30),
         (91, 30),
         (92, 30),
-        (218, 60),
+        (144, 40),
         (219, 60),
+        (315, 60),
         (30, 20),
         (60, 30),
     ] {
         step(&mut screens, |s| s.resize(w, h));
         assert_eq!(screens[1].saved_parts()["prompt"]["field"]["text"], DRAFT);
         assert!(screens[1].frame().rows.iter().any(|r| r.cursor.is_some()));
-        if w == 144 {
+        if matches!(w, 218 | 315) {
             let (_, report) = compare(screens[0].frame(), &sample::busy(), Style::Checks);
             let change = at(&report).unwrap();
             step(&mut screens, |s| {
@@ -424,13 +436,12 @@ fn resizing_and_reopening_after_a_gap_preserve_the_request_and_draft() {
                     2000,
                 )
             });
-            assert!(
-                screens[1]
-                    .frame()
-                    .rows
-                    .iter()
-                    .any(|r| r.region == Region::Side && r.which == Which::Queue)
-            );
+            let preview = screens[1]
+                .frame()
+                .rows
+                .iter()
+                .any(|r| r.region == Region::Side && r.which == Which::Queue);
+            assert_eq!(preview, w == 315);
         }
     }
     let shows = |s: &mut Screen, word: &str| {
@@ -472,7 +483,7 @@ fn resizing_and_reopening_after_a_gap_preserve_the_request_and_draft() {
 fn keeping_the_model_shows_either_detail_only_in_a_gap() {
     let mut home = sample::busy();
     home.live.retain(|now| now.id == "s2");
-    for (w, h) in [(60, 30), (144, 40)] {
+    for (w, h) in [(60, 30), (218, 60)] {
         let mut s = screen(&home, Style::Default, w, h);
         let original = s.frame();
         for style in [Style::Checks, Style::Pull] {

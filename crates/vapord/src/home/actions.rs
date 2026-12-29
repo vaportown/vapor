@@ -22,7 +22,8 @@ use vapor_proto::connection::{CONNECTION_FACET, FOLDER_FACET, SPACE_FACET};
 use vapor_proto::dispatch::DispatchRequestId;
 pub(crate) use vapor_proto::dispatch::Started;
 use vapor_proto::home::{
-    Choice, Client, Effort, Family, HomeReply, OpenRouterModel, Refusal, Role, Target,
+    Choice, Client, Cost, Effort, Family, HomeReply, OpenRouterModel, OpenRouterReview,
+    ProjectMatch, Refusal, Role, Target,
 };
 use vapor_proto::missions::{self, mission_of};
 use vapor_proto::{
@@ -30,9 +31,9 @@ use vapor_proto::{
     RESUME_FACET, TaskOrigin, TaskRecord, TaskState, is_conversation_id,
 };
 use vapor_providers::host_identity::local_enrollment;
-use vapor_providers::mission_receipts;
 use vapor_providers::rex_recovery::Options;
 use vapor_providers::session_options::{FACET as OPTIONS, LEFT_OUT, Saved};
+use vapor_providers::{mission_receipts, model_cache};
 use vapor_search::history::scrub;
 
 /// A session to start in the background.
@@ -58,9 +59,10 @@ pub(crate) struct NewSession {
     pub(crate) mission: Option<(String, Role)>,
 }
 
-/// Only the local screen can request a connection. A worker or dispatch names a family.
+/// Only the local screen can request a connection or review an OpenRouter start.
 enum Launch {
     Model(NewSession),
+    OpenRouter(NewSession, OpenRouterReview),
     Connection {
         key: String,
         prompt: String,
@@ -72,7 +74,14 @@ enum Launch {
 impl Launch {
     /// A retry may arrive after Rex has accepted the first request. Its key
     /// cannot be reused to send a prompt through a different connection.
-    fn settled(&self, task: &TaskRecord) -> Result<bool, No> {
+    fn settled(&self, task: &TaskRecord, project: Option<&str>) -> Result<bool, No> {
+        if let Self::OpenRouter(new, review) = self {
+            confirm_start(task, new, project, Some(review))?;
+            return Ok(true);
+        }
+        if task.facets.contains_key(OPENROUTER_START) {
+            return Err(review_again());
+        }
         match (self, connections::saved(task)?) {
             (Self::Model(_), None) => Ok(done(task)),
             (Self::Connection { choice, folder, .. }, Some(saved))
@@ -90,6 +99,67 @@ impl Launch {
             _ => Err(connections::changed()),
         }
     }
+}
+
+/// For comparing retries only. The wrapper needs the private opening receipt.
+const OPENROUTER_START: &str = "vapor.openrouter_start";
+
+fn review_again() -> No {
+    No::new(
+        Refusal::Changed,
+        "Review the OpenRouter model and price before starting again.",
+    )
+}
+
+/// A lost reply must not replace a session, even if its first pane failed.
+/// The saved prompt can ask what happened without supplying the original quote.
+fn confirm_start(
+    task: &TaskRecord,
+    new: &NewSession,
+    project: Option<&str>,
+    review: Option<&OpenRouterReview>,
+) -> Result<(), No> {
+    // A new quote can arrive after the first request ran and its reply
+    // was lost. Recover that start by identity. It can never spend again.
+    // A conflicting key must not tell Home to mint a new one.
+    let conflict = || {
+        No::new(
+            Refusal::Failed,
+            "This request may have started. Check Sessions before trying again.",
+        )
+    };
+    // [prompt.start] The active choice follows the model in the pane.
+    // Older starts saved only a flag and kept the original choice there.
+    let started = match task.facets.get(OPENROUTER_START) {
+        Some(Value::Bool(true)) => Started::of(task),
+        Some(value) => serde_json::from_value::<Started>(value.clone()).ok(),
+        None => None,
+    }
+    .ok_or_else(conflict)?;
+    let release = started.release.as_deref().ok_or_else(conflict)?;
+    if task.prompt != new.prompt
+        || task.cwd != new.folder
+        || task
+            .facets
+            .get(vapor_proto::home::PROJECT_IDENTITY)
+            .and_then(Value::as_str)
+            != project
+        || started.family != new.family
+        || new
+            .openrouter_model
+            .as_ref()
+            .is_some_and(|id| id.as_str() != release)
+        || review.is_some_and(|r| r.model.as_str() != release)
+    {
+        return Err(conflict());
+    }
+    if done(task) || task.account_id.is_some() || conversation(task).is_some() {
+        return Ok(());
+    }
+    if starting(task) {
+        return Err(No::new(Refusal::Rex, UNCLEAR));
+    }
+    Err(review_again())
 }
 
 /// Whether the client of a start ran.
@@ -182,6 +252,61 @@ fn starting(task: &TaskRecord) -> bool {
         && task.session_id.is_none()
         && opened_here(task)
         && ended(task).is_none()
+}
+
+/// Only the authenticated screen can submit a review. After a restart it can only
+/// check its key, even if the saved prompt contains a model and a folder.
+pub(super) async fn start_openrouter(
+    state: &DaemonState,
+    key: String,
+    prompt: String,
+    choice: Choice,
+    project: Option<ProjectMatch>,
+    review: Option<OpenRouterReview>,
+) -> Reply {
+    let key = DispatchRequestId::try_from(key).map_err(|why| No::new(Refusal::Changed, why))?;
+    let Target::Model(family) = choice.target else {
+        return Err(review_again());
+    };
+    let folder = choice.folder.clone().ok_or_else(review_again)?;
+    if Cost::for_family(family) != Cost::PerRequest
+        || choice.login.is_some()
+        || choice.effort.is_some()
+        || choice.ultra
+        || (family == Family::OpenRouter) != choice.openrouter_model.is_some()
+        || project.as_ref().is_some_and(|p| p.folder != folder)
+    {
+        return Err(review_again());
+    }
+    let new = NewSession {
+        key: key.as_str().into(),
+        prompt,
+        title: None,
+        family,
+        openrouter_model: choice.openrouter_model.clone(),
+        effort: None,
+        ultra: false,
+        folder,
+        mission_folder: None,
+        login: None,
+        mission: None,
+    };
+    if review.is_none() || state.get_task(&new.key).is_some() {
+        let _turn = state.session_turn().lock().await;
+        let task = state.get_task(&new.key).ok_or_else(|| {
+            No::new(
+                Refusal::Failed,
+                "Vapor couldn't confirm this start. Review the draft before trying again.",
+            )
+        })?;
+        let identity = project.as_ref().map(|p| p.identity.as_str());
+        confirm_start(&task, &new, identity, review.as_ref())?;
+        return Ok(HomeReply::Started { id: task.id });
+    }
+    let launch = Launch::OpenRouter(new, review.ok_or_else(review_again)?);
+    let id = begin_from(state, launch, None, None, project).await?;
+    models::started(state, &choice);
+    Ok(HomeReply::Started { id })
 }
 
 /// Starts a session in the background. The same `key` never starts two. While the default has no
@@ -433,22 +558,28 @@ async fn begin_from(
     let state = state.clone();
     // A start goes on when the screen that asked for it is gone.
     let begun = crate::spawn_background(async move {
-        let (key, folder) = match &launch_request {
-            Launch::Model(new) => (&new.key, &new.folder),
-            Launch::Connection { key, folder, .. } => (key, folder),
+        let (key, folder, review) = match &launch_request {
+            Launch::Model(new) => (&new.key, &new.folder, None),
+            Launch::OpenRouter(new, review) => (&new.key, &new.folder, Some(review.clone())),
+            Launch::Connection { key, folder, .. } => (key, folder, None),
         };
         let id = session_id(key);
-        if let Some(known) = state.get_task(&id)
-            && launch_request.settled(&known)?
-        {
-            return Ok(id);
-        }
-        // Check before asking a previous shell to leave its pane. The policy
-        // can change while waiting for the session lock, so check again below.
-        if matches!(launch_request, Launch::Model(_)) {
-            connections::ordinary(&state, folder).await?;
-        }
-        let old = leaves(&state, &id).await;
+        let old = if review.is_some() {
+            // A simultaneous request may already have opened this pane.
+            None
+        } else {
+            if let Some(known) = state.get_task(&id)
+                && launch_request.settled(&known, None)?
+            {
+                return Ok(id);
+            }
+            // Check before asking a previous shell to leave its pane, then
+            // recheck under the session lock before launching.
+            if matches!(launch_request, Launch::Model(_)) {
+                connections::ordinary(&state, folder).await?;
+            }
+            leaves(&state, &id).await
+        };
         // A slow --version must leave other sessions free. Its answer matters only
         // if we still need a new pane when we get the lock.
         let program = session_program(&state).await;
@@ -472,7 +603,7 @@ async fn begin_from(
         let _turn = state.session_turn().lock().await;
         let known = state.get_task(&id);
         if let Some(known) = &known
-            && launch_request.settled(known)?
+            && launch_request.settled(known, identity.as_deref())?
         {
             return Ok(id);
         }
@@ -480,9 +611,12 @@ async fn begin_from(
             return Err(super::projects::changed());
         }
         let mut task = match launch_request {
-            Launch::Model(new) => {
+            Launch::Model(new) | Launch::OpenRouter(new, _) => {
                 let (family, login) = (new.family, new.login.clone());
                 let mut task = record(&state, id, new)?;
+                if let Some(review) = &review {
+                    pin_openrouter(&state, &mut task, review)?;
+                }
                 connections::before_launch(&state, &task).await?;
                 if let Some((default, shown)) = &stands_in {
                     let (runs, login) = models::stands_in(&state, default, shown)?;
@@ -559,8 +693,26 @@ async fn begin_from(
             // The person may have changed the prompt since.
             let again = |known: &mut TaskRecord| known.clone_from(&task);
             state.change_session(&task.id, again).await;
-        } else if state.add_session(task.clone()).await.is_err() {
-            return Err(unsaved());
+        } else {
+            if let Some(review) = review {
+                let home = state.effective_home_dir();
+                let row = task.clone();
+                crate::blocking::run(move || {
+                    mission_receipts::prepare_openrouter(&home, &row, &review)
+                })
+                .await
+                .map_err(|_| unsaved())?
+                .map_err(|error| {
+                    No::new(Refusal::Changed, mission_receipts::start_error(&error))
+                })?;
+            }
+            if state.add_session(task.clone()).await.is_err() {
+                if task.facets.contains_key(OPENROUTER_START) {
+                    fence(&state, &task.id).await;
+                    return Err(No::new(Refusal::Changed, unsaved().1));
+                }
+                return Err(unsaved());
+            }
         }
         launch(&state, &task, old, program).await?;
         Ok(task.id)
@@ -604,7 +756,7 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     };
     let mut started = Started::new(new.family, effort);
     if let Some(id) = new.openrouter_model {
-        if new.family != Family::OpenRouter {
+        if new.family != Family::OpenRouter || vapor_core::choice::deepseek_flash(id.as_str()) {
             return Err(No::new(
                 Refusal::Failed,
                 "Choose an OpenRouter model in Search OpenRouter.",
@@ -635,6 +787,37 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     blank(
         state, id, provider, new.folder, new.prompt, new.title, facets,
     )
+}
+
+/// Search names the exact release. A named family must still offer the release
+/// that the person reviewed. Keep that same release for the wrapper.
+fn pin_openrouter(
+    state: &DaemonState,
+    task: &mut TaskRecord,
+    review: &OpenRouterReview,
+) -> Result<(), No> {
+    let mut started = Started::of(task).ok_or_else(review_again)?;
+    if started.family != Family::OpenRouter {
+        let login = vapor_proto::AccountId(models::OPENCODE.into());
+        let offer = model_cache::offer(&state.effective_home_dir(), &login, started.family);
+        started.release = offer.map(|offer| offer.release);
+    }
+    if started.release.as_deref() != Some(review.model.as_str()) {
+        return Err(review_again());
+    }
+    task.facets.insert(Started::FACET.into(), json!(started));
+    // Reuse the launch limits for a resumed session. The pane may
+    // restrict them further, but can never enable more automation.
+    task.facets.insert(
+        OPTIONS.into(),
+        json!({
+            "model": review.model,
+            "permissions": review.permissions,
+            "retries": review.continue_turns
+        }),
+    );
+    task.facets.insert(OPENROUTER_START.into(), json!(started));
+    Ok(())
 }
 
 /// The login that the person chose for the session's start.
@@ -819,6 +1002,15 @@ async fn session_program(state: &DaemonState) -> Result<String, No> {
         .map_err(|why| No::new(Refusal::Failed, why))
 }
 
+fn note_opening(task: &mut TaskRecord, group: &str, block: &str) {
+    if task.rex_block.is_none()
+        || task.rex_block.as_deref() == Some(block) && task.rex_session.is_empty()
+    {
+        task.rex_session = group.to_owned();
+        task.rex_block = Some(block.to_owned());
+    }
+}
+
 /// Opens the pane of a session whose record is written. The record has the key, so Rex opens
 /// one pane even when Vapor asks again after a lost answer.
 async fn launch(
@@ -874,12 +1066,22 @@ async fn launch(
             None => rex_link::open(state, pane).await,
         },
     };
+    let mut opened = opened;
+    if let Err(no) = &mut opened
+        && task.facets.contains_key(OPENROUTER_START)
+        && key.is_none()
+    {
+        // Rex can refuse a retry after the original wrapper claimed its
+        // receipt. Leave that start for registration or the timeout sweep.
+        if !fence(state, &task.id).await {
+            return Err(No::new(Refusal::Rex, UNCLEAR));
+        }
+        // A definite refusal retires this key. A fresh Enter needs a new receipt.
+        no.0 = Refusal::Changed;
+    }
     let change = |task: &mut TaskRecord| match &opened {
         // The wrapper may have told Vapor first.
-        Ok(Opened::Pane { group, block }) if task.rex_block.is_none() => {
-            task.rex_session.clone_from(group);
-            task.rex_block = Some(block.clone());
-        }
+        Ok(Opened::Pane { group, block }) => note_opening(task, group, block),
         Err(no) if task.session_id.is_none() => {
             task.state = TaskState::Failed;
             task.headline = if no.0 == Refusal::Changed {
@@ -1460,6 +1662,7 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     for facet in [
         RESUME_FACET,
         ENDED,
+        super::finish::FACET,
         MISSION_KEY,
         crate::tasks::STAND_IN,
         vapor_proto::dispatch::Launched::FACET,

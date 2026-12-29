@@ -8,6 +8,43 @@ pub use crate::views::Subject;
 use serde::{Deserialize, Serialize};
 
 pub const ROUTE: &str = "/v1/work";
+pub const FOLLOWUPS: &str = "/v1/work/followups";
+pub const COMPLETE: &str = "/v1/work/complete";
+pub const MAX_FINAL_BYTES: usize = 64 * 1024;
+
+/// Only fingerprints cross the socket. The daemon checks both sides of the
+/// exchange in the native conversation before closing its pane.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finish {
+    pub asked: [u8; 32],
+    pub digest: [u8; 32],
+    pub observed_ms: u64,
+    pub reviewed: bool,
+}
+
+/// Stays inside the wrapper. Never include the private reply in logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Completion {
+    pub request: String,
+    pub reply: String,
+    pub reviewed: bool,
+}
+
+/// Bounded excerpts from a verified reply. The wrapper supplies neither
+/// a destination nor a command, edit, reviewer, or completion decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+    pub items: Vec<Followup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Followup {
+    pub action: String,
+    pub wait: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {

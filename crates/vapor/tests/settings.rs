@@ -91,6 +91,7 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
                 },
             ],
             quality: None,
+            local_model: None,
         };
         let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
         asked.answer(200, &format!("{line}\nmore\n"));
@@ -130,6 +131,7 @@ fn settings_now_shows_the_daemons_answer_and_changes_only_one_row() {
         vec![HomeRequest::Set {
             to: [(Setting::ClaimResets, false)].into(),
             quality: None,
+            local_model: None,
             confirm: false,
         }]
     );
@@ -144,8 +146,98 @@ fn feed_with_quality(quality: Option<QualityRow>) -> String {
         note: None,
     });
     home.settings.quality = quality;
+    home.choices.personal.revision = "reviewed".into();
     let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
     format!("{line}\n")
+}
+
+// [prompt.default] Earlier services accept Set and erase saved subscription models.
+#[test]
+fn changing_effort_never_writes_to_an_older_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let at = stand_in::serve(move |asked| {
+        seen.lock().unwrap().push(asked.what.clone());
+        if asked.what.starts_with("POST ") {
+            asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+        } else {
+            asked.answer(426, "");
+        }
+    });
+    let out = command(&dir, at, "model-quality balanced")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("vapor daemon restart"));
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [format!("GET {}?format={}", wire::FEED, wire::FORMAT)]
+    );
+}
+
+// [sessions.open] [settings.now]
+#[test]
+fn close_finished_reads_and_changes_only_the_chosen_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let setting = Setting::CloseFinished;
+    let saved = Mutex::new(false);
+    let at = stand_in::serve(move |asked| {
+        if asked.what == format!("POST {}", wire::ACT) {
+            let mut on = saved.lock().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<HomeRequest>(&asked.body).unwrap(),
+                HomeRequest::Set {
+                    to: [(setting, !*on)].into(),
+                    quality: None,
+                    local_model: None,
+                    confirm: false,
+                }
+            );
+            *on = !*on;
+            asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+            return;
+        }
+        assert_eq!(
+            asked.what,
+            format!("GET {}?format={}", wire::FEED, wire::FORMAT)
+        );
+        let mut home = Home::empty();
+        home.settings.rows.push(Row {
+            setting,
+            on: *saved.lock().unwrap(),
+            fixed: None,
+            note: None,
+        });
+        let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+        asked.answer(200, &format!("{line}\n"));
+    });
+    let read = command(&dir, at, "close-finished").output().unwrap();
+    let text = String::from_utf8(read.stdout).unwrap();
+    assert!(
+        read.status.success() && text.contains("off  close-finished"),
+        "{text}"
+    );
+    assert!(text.contains(setting.says()));
+    for (choice, on) in [("on", true), ("off", false)] {
+        let out = command(&dir, at, &format!("close-finished {choice} --json"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let settings: Settings = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(settings.row(setting).unwrap().on, on);
+    }
+    let old = stand_in::serve(|asked| {
+        asked.answer(200, &feed_with_quality(None));
+    });
+    let out = command(&dir, old, "close-finished --json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
 }
 
 #[test]
@@ -164,10 +256,11 @@ fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
             if asked.what == format!("POST {}", wire::ACT) {
                 assert_eq!(
                     serde_json::from_slice::<HomeRequest>(&asked.body).unwrap(),
-                    HomeRequest::Set {
-                        to: Default::default(),
-                        quality: Some(Quality::Balanced),
-                        confirm: false,
+                    HomeRequest::ChangeDefault {
+                        revision: "reviewed".into(),
+                        edit: wire::DefaultEdit::Effort {
+                            quality: Quality::Balanced,
+                        },
                     }
                 );
                 asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
@@ -278,22 +371,66 @@ fn sessions_and_bad_arguments_are_refused_before_contacting_the_daemon() {
     assert!(String::from_utf8_lossy(&down.stderr).contains("vapor daemon start"));
 }
 
+// [settings.now] A service can accept a change even when the screen
+// cannot read its answer. Check the feed and the requested row first.
+#[test]
+fn an_incompatible_feed_or_missing_setting_refuses_a_change_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    for status in [426, 200] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let at = stand_in::serve(move |asked| {
+            seen.lock().unwrap().push(asked.what.clone());
+            if asked.what.starts_with("POST ") {
+                asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+            } else {
+                asked.answer(status, &feed_with_quality(None));
+            }
+        });
+        for args in [
+            "switch-logins off",
+            "close-finished on --json",
+            "model-quality balanced",
+        ] {
+            let out = command(&dir, at, args).output().unwrap();
+            assert_eq!(
+                std::mem::take(&mut *requests.lock().unwrap()),
+                [format!("GET {}?format={}", wire::FEED, wire::FORMAT)],
+                "{args} with HTTP {status}"
+            );
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("vapor daemon restart"));
+        }
+    }
+}
+
 #[test]
 fn a_lost_reply_never_repeats_a_change_or_reports_success() {
     let dir = tempfile::tempdir().unwrap();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let seen = requests.clone();
-    let at = stand_in::serve(move |asked| {
-        seen.lock().unwrap().push(asked.what.clone());
-        asked.answer(200, "{");
-    });
-    let out = command(&dir, at, "claim-resets off").output().unwrap();
-    assert!(!out.status.success() && out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("vapor settings"));
-    assert_eq!(
-        *requests.lock().unwrap(),
-        vec![format!("POST {}", wire::ACT)]
-    );
+    let feed = format!("GET {}?format={}", wire::FEED, wire::FORMAT);
+    for lost_readback in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let at = stand_in::serve(move |asked| {
+            let mut calls = seen.lock().unwrap();
+            calls.push(asked.what.clone());
+            match calls.len() {
+                1 => asked.answer(200, &feed_with_quality(None)),
+                2 if lost_readback => {
+                    asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap())
+                }
+                _ => asked.answer(200, "{"),
+            };
+        });
+        let out = command(&dir, at, "claim-resets off").output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("vapor settings"));
+        let mut expected = vec![feed.clone(), format!("POST {}", wire::ACT)];
+        if lost_readback {
+            expected.push(feed.clone());
+        }
+        assert_eq!(*requests.lock().unwrap(), expected);
+    }
 }
 
 // [shepherd.disk]
@@ -380,4 +517,122 @@ fn shepherd_sends_a_local_absolute_folder_and_accepts_only_a_watch_reply() {
         std::path::Path::new(directory),
         std::path::Path::new(&folder)
     );
+}
+
+// [prompt.default] [sessions.by-hand] [usage.actions] [screen.person-only]
+#[test]
+fn here_reports_subscription_offers_without_requesting_a_persons_feed_for_an_agent() {
+    use vapor_proto::home::Room;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join(".config/vapor/config.toml");
+    let text = "[defaults]\ncodex='sol'\nclaude='sonnet'\nagy='carbon'\n";
+    vapor_telemetry::fsutil::write_private_atomic(&config, text.as_bytes()).unwrap();
+    let mut home = vapor_home::sample::quiet();
+    let saved = vapor_providers::defaults::read(dir.path())
+        .unwrap()
+        .unwrap();
+    home.choices.models = saved.models.clone();
+    home.choices.personal = saved;
+    for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+        model.room = Room::Ready;
+    }
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let received = requests.clone();
+    let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+    let at = stand_in::serve(move |asked| {
+        received.lock().unwrap().push(asked.what.clone());
+        asked.answer(200, &format!("{line}\n"));
+    });
+    let inspect = |agent, profile| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+        cmd.env_clear()
+            .env("HOME", dir.path())
+            .env("DO_NOT_TRACK", "1")
+            .env("VAPOR_DAEMON_URL", format!("http://{at}"))
+            .env("VAPOR_AUTH_TOKEN", "fixture")
+            .current_dir(dir.path())
+            .args(["connections", "here", "--json"]);
+        if profile {
+            cmd.env("CODEX_HOME", dir.path().join("shell-profile"));
+        }
+        if agent {
+            cmd.env("VAPOR_SESSION_ID", "fixture-session");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let output = String::from_utf8(out.stdout).unwrap();
+        assert!(!output.contains("claude-a") && !output.contains("fixture"));
+        let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+        result["clients"].clone()
+    };
+    let unverified = inspect(true, false);
+    assert!(requests.lock().unwrap().is_empty());
+    let offered = inspect(false, false);
+    for (client, model) in [("codex", "sol"), ("claude", "sonnet"), ("agy", "carbon")] {
+        let offline = &unverified[client]["subscription"];
+        assert_eq!(offline["source"], "saved");
+        assert_eq!(offline["preferred_model"], model);
+        assert!(offline["available_model"].is_null());
+        assert_eq!(offline["reason"], "unverified");
+        let verified = &offered[client]["subscription"];
+        assert_eq!(verified["available_model"], model);
+        assert_eq!(verified["reason"], "ready");
+    }
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [format!("GET {}?format={}", wire::FEED, wire::FORMAT)]
+    );
+    std::fs::write(
+        &config,
+        "[defaults]\ncodex='private-value'\nclaude='opus'\n",
+    )
+    .unwrap();
+    let invalid = inspect(true, false);
+    assert!(!invalid.to_string().contains("private-value"));
+    assert_eq!(invalid["codex"]["subscription"]["reason"], "invalid");
+    assert_eq!(invalid["claude"]["subscription"]["preferred_model"], "opus");
+    assert_eq!(invalid["claude"]["subscription"]["reason"], "unverified");
+    // [sessions.by-hand] A separate login selected by the shell can bypass
+    // model defaults. Don't claim the feed proves its native start.
+    std::fs::write(&config, text).unwrap();
+    let profile = inspect(false, true);
+    assert_eq!(profile["codex"]["subscription"]["reason"], "unverified");
+    assert_eq!(profile["codex"]["subscription"]["preferred_model"], "sol");
+    assert!(profile["codex"]["subscription"]["available_model"].is_null());
+    assert_eq!(
+        profile["claude"]["subscription"]["available_model"],
+        "sonnet"
+    );
+}
+
+// [sessions.by-hand] [prompt.default]
+#[test]
+fn a_saved_model_cannot_launch_a_native_default_after_a_lost_feed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join(".config/vapor/config.toml");
+    let text = "[defaults]\ncodex='sol'\nclaude='sonnet'\nagy='carbon'\n";
+    vapor_telemetry::fsutil::write_private_atomic(&config, text.as_bytes()).unwrap();
+    let at = stand_in::serve(move |asked| {
+        asked.answer(200, "{");
+    });
+    for (client, model) in [("codex", "Sol"), ("claude", "Sonnet"), ("agy", "Carbon")] {
+        let out = Command::new(env!("CARGO_BIN_EXE_vapor"))
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("DO_NOT_TRACK", "1")
+            .env("VAPOR_DAEMON_URL", format!("http://{at}"))
+            .env("VAPOR_AUTH_TOKEN", "fixture")
+            .current_dir(dir.path())
+            .args([client, "--subscription", "--here", "example request"])
+            .output()
+            .unwrap();
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && why.contains(model), "{why}");
+        assert!(!why.contains("example request"));
+    }
+    assert_eq!(std::fs::read_to_string(config).unwrap(), text);
 }

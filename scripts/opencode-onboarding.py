@@ -81,6 +81,9 @@ def interact(command, env, home, width, steps, status, *, restore=False, read_af
                 os.write(main, b"\x1b[?1;2c")
             frame = (frame + block)[-131072:]
             visible = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", frame).lower()
+            if steps and steps[0][0] == b"fixture-result":
+                require(b"model unavailable" not in visible, "OpenCode started with an unavailable model")
+                require(b"start in this folder" not in visible, "The reviewed start asked again")
             if steps and steps[0][0] == b"ollama ps":
                 require(b"private fixture detail" not in visible, "Displayed a raw Ollama error")
                 require(b"ollama did not complete" not in visible, "Missing context recovery")
@@ -129,6 +132,42 @@ def interact(command, env, home, width, steps, status, *, restore=False, read_af
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=5)
+
+
+def replay_openrouter(unit, env, home):
+    # The fixture offers one model. Decline the pin and the first selection,
+    # open checkout twice, then submit one prompt. A partial tool call
+    # must recover without typing again and count both receipts. Then
+    # start a separate paid prompt from Home with retries disabled.
+    for width in (60, 120):
+        root = Path(home, f"paid-{width}")
+        project = Path(home, f"project-{width}")
+        project.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=project, env=env, check=True)
+        paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
+        args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
+                "command::opencode::broker::tests::standalone_openrouter"]
+        interact(args, paid, project, width, [
+            (b"vapor opencode --model", b""), (b"mistralai/mistral-5-flash", b""),
+            (b"edits, commands, and web access", b""), (b"24 model steps", b""),
+            (b"start in this folder", b"\r"),
+            (b"number or search", b"missing-model\r"), (b"no matches", b""),
+            (b"number or search", b"mistralai/mistral-5-flash\r"), (b"start in this folder", b"\r"),
+            (b"openrouter choice", b"c\r"), (b"openrouter choice", b"c\r"),
+            (b"openrouter choice", b"m\r"), (b"number or search", b"1\r"),
+            (b"charges can exceed", b""), (b"providers can also bill", b""),
+            (b"both attempts can cost money", b""), (b"start in this folder", b"y\r"),
+            (b"starting opencode with openrouter/", b""),
+            (b"build", b"show folder"), (b"folder", b"\r"),
+            (b"fixture-result", b"\x03\x03"),
+            (b"starting opencode with openrouter/mistralai/mistral-5-flash", b""),
+            (b"fixture-result", b"\x03\x03"),
+        ], 0)
+        receipt = json.loads((root / "allowance.json").read_bytes())
+        require(receipt["pending"] is None and receipt["spent"] == 20_000_000 and
+                receipt["limit"] == 1_000_000_000 and
+                receipt["last"]["model"] == "mistralai/mistral-5-flash",
+                "Wrong model or receipt")
 
 
 def replay(vapor, opencode, home, unit):
@@ -229,7 +268,8 @@ def replay(vapor, opencode, home, unit):
     state = json.loads(agent("status", "--json").stdout)
     require(state["installed"] and state["suggested"] == before["suggested"]
             and all(set(item) == {"id", "name"} for item in state["suggested"])
-            and len({item["id"] for item in state["suggested"]}) == len(state["suggested"]) == 11
+            and len({item["id"] for item in state["suggested"]}) == len(state["suggested"]) == 10
+            and all(item["id"] != "deepseek/deepseek-v4.1-flash-1214" for item in state["suggested"])
             and {"id": "meta/muse-glimmer-1.5", "name": "Muse Glimmer 1.5"} in state["suggested"],
             "Unexpected suggested models")
     both_sources(agent("status").stdout)
@@ -243,6 +283,7 @@ def replay(vapor, opencode, home, unit):
         require(b"vapor opencode --model ID" in agent(*flags, status=2).stderr,
                 "A retired option did not explain how to pin a model")
     check("--model", "example/model", status=1)
+    check("--model", "deepseek/deepseek-v4.1-flash-1214", status=2)
     check("budget", "1.999", status=2)
     check("credits", status=1)
     play([(b"weekly usd", b"oops\r"), (b"weekly usd", b"8.50\r"),
@@ -356,31 +397,7 @@ def replay(vapor, opencode, home, unit):
         play([(b"choose a source", b"o\r"), (b"weekly usd", (0.015, b"5\r", b"\nq\r"))],
              width=width, restore=True)
     if unit:
-        # The fixture offers one model. Decline the pin and the first selection,
-        # open checkout twice, then approve one request and inspect its receipt.
-        for width in (60, 120):
-            root = Path(home, f"paid-{width}")
-            paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
-            args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
-                    "command::opencode::broker::tests::standalone_openrouter"]
-            interact(args, paid, home, width, [
-                (b"vapor opencode --model", b""), (b"mistralai/mistral-5-flash", b""),
-                (b"read-only tools", b""), (b"2 steps", b""),
-                (b"start in this folder", b"\r"),
-                (b"choose a number", b"2\r"), (b"from the list", b""),
-                (b"choose a number", b"1\r"), (b"start in this folder", b"\r"),
-                (b"openrouter choice", b"c\r"), (b"openrouter choice", b"c\r"),
-                (b"openrouter choice", b"m\r"), (b"choose a number", b"1\r"),
-                (b"charges can exceed", b""), (b"providers can also bill", b""),
-                (b"start in this folder", b"y\r"),
-                (b"openrouter", b"show folder"), (b"folder", b"\r"),
-                (b"fixture-result", b"\x03\x03"),
-            ], 0)
-            receipt = json.loads((root / "allowance.json").read_bytes())
-            require(receipt["pending"] is None and receipt["spent"] == 3_000_000 and
-                    receipt["limit"] == 1_000_000_000 and
-                    receipt["last"]["model"] == "mistralai/mistral-5-flash",
-                    "Wrong model or receipt")
+        replay_openrouter(unit, env, home)
 
     # Bind the local path before starting the client. Never send a prompt to
     # a person's Ollama service or use their model catalog.
@@ -403,11 +420,14 @@ def replay(vapor, opencode, home, unit):
             require(not local.models and path.read_bytes() == snapshot,
                     "Local selection sent a prompt or changed a paid hold")
             local.paths.clear()
+            # Vapor names the provider during startup. Wait for OpenCode's
+            # Build agent and provider together before typing in the editor.
             for width in (60, 120):
                 play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
                       (b"start in this folder", b"\r")], width=width)
                 play([(b"choose a source", b"l\r"), (b"ollama \xc2\xb7 fixture/one", b""),
-                      (b"start in this folder", b"y\r"), (b"ollama", b"show folder"),
+                      (b"start in this folder", b"y\r"), (b"starting opencode with ollama/", b""),
+                      (b"build", b"show folder"),
                       (b"folder", b"\r"), (b"pwd", None)], "--no-auto-approve", width=width)
             require(local.models == ["fixture/one", "fixture/one"], "Local model did not stay pinned")
             require(local.paths.count("/api/show") >= 4, "Missing local metadata recheck")
@@ -435,7 +455,8 @@ def replay(vapor, opencode, home, unit):
                 local.finish = finish
                 local.models.clear()
                 play([(b"read-only tools", b""), (b"start in this folder", b"y\r"),
-                      (b"ollama", b"show folder"), (b"folder", b"\r"),
+                      (b"starting opencode with ollama/", b""),
+                      (b"build", b"show folder"), (b"folder", b"\r"),
                       (message, b"\x03\x03")], "--no-auto-continue", "--local", "fixture/one", width=120)
                 require(local.models == ["fixture/one"], "Unexpected continuation")
             require(path.read_bytes() == snapshot, "Local sessions changed an OpenRouter hold")

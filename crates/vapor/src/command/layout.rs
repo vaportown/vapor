@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn sample_changes_the_label_without_redirecting_a_tap() {
         let home = crate::embedded_text::session_sample().unwrap();
-        let checks = compare(&home, Style::Checks, (144, 40), false, false);
+        let checks = compare(&home, Style::Checks, (218, 60), false, false);
         assert!(checks.behavior_unchanged);
         assert!(
             checks
@@ -361,9 +361,9 @@ mod tests {
         let pr = compare(&home, Style::Pull, (60, 30), false, false);
         assert!(pr.behavior_unchanged);
         assert!(pr.changes.iter().any(|r| r.after == "#418"));
-        // In a narrower column, the project and login leave less room for the number.
-        for (width, number, id) in [(144, "#421", "s10"), (156, "#402", "s5")] {
-            let search = compare(&home, Style::Pull, (width, 40), true, false);
+        // The smaller grid has room for #421. At 218×60, #402 fits too.
+        for (size, number, id) in [((144, 40), "#421", "s10"), ((218, 60), "#402", "s5")] {
+            let search = compare(&home, Style::Pull, size, true, false);
             assert!(search.behavior_unchanged);
             assert!(
                 search
@@ -378,7 +378,7 @@ mod tests {
         let home = crate::embedded_text::session_sample().unwrap();
         let narrow = compare(&home, Style::Checks, (60, 30), false, true);
         assert_eq!((narrow.hidden, narrow.models_replaced), (1, 0));
-        let wide = compare(&home, Style::Checks, (144, 40), false, true);
+        let wide = compare(&home, Style::Checks, (218, 60), false, true);
         assert_eq!((wide.shown, wide.models_replaced), (1, 0));
         assert!(narrow.behavior_unchanged && wide.behavior_unchanged);
     }

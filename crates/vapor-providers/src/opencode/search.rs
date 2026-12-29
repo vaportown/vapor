@@ -514,7 +514,7 @@ mod tests {
         let low_traffic = fixture("niche/tiny-model", "0.0000001");
         let weak_bench = fixture("deepseek/deepseek-v4-pro-0813", "0.000001");
         let strong_popular = fixture("z-ai/glm-5.3", "0.00000045");
-        let curated = fixture("deepseek/deepseek-v4.1-flash-1214", "0.0000001");
+        let curated = fixture("z-ai/glm-5.3-flash", "0.0000001");
         let mut non_zdr_bench = fixture("qwen/qwen4-max", "0.000001");
         non_zdr_bench["is_open_weight"] = json!(false);
         non_zdr_bench["pricing"]["completion"] = json!("0.000004");
@@ -534,17 +534,17 @@ mod tests {
             zdr_fixture("z-ai/glm-5.3", "g/1", "0.00000045", "0.000002", true),
             zdr_fixture("z-ai/glm-5.3", "g/2", "0.00000045", "0.000002", true),
             zdr_fixture("z-ai/glm-5.3", "g/3", "0.00000045", "0.000002", true),
-            zdr_fixture("deepseek/deepseek-v4.1-flash-1214", "ds/1", "0.0000001", "0.0000003", true),
+            zdr_fixture("z-ai/glm-5.3-flash", "glm/1", "0.0000001", "0.0000003", true),
         ]}))
         .unwrap();
         let catalog = raw.apply_zdr(&zdr, true);
 
         let signals = SearchSignals {
             programming: parse_programming_ranks(&json!({"data":[
-                {"id": "deepseek/deepseek-v4.1-flash-1214"}
+                {"id": "z-ai/glm-5.3-flash"}
             ]})),
             benchmarks: Benchmarks::parse(&json!({"releases":[
-                {"slug": "deepseek-v4-1-flash-1214", "terminalBench": {"accuracy": 56.97}},
+                {"slug": "glm-5-3-flash", "terminalBench": {"accuracy": 56.97}},
                 {"slug": "deepseek-v4-pro-0813", "terminalBench": {"accuracy": 18.0}},
                 {"slug": "glm-5-3", "gameBench": [{"score": 70.5}]},
                 {"slug": "claude-opus-5-6", "terminalBench": {"accuracy": 70.3}},
@@ -554,10 +554,7 @@ mod tests {
 
         let result = SearchFilter::default().search(&catalog, &signals);
         let ids: Vec<_> = result.matches.iter().map(|m| m.offer.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            vec!["deepseek/deepseek-v4.1-flash-1214", "z-ai/glm-5.3"]
-        );
+        assert_eq!(ids, vec!["z-ai/glm-5.3-flash", "z-ai/glm-5.3"]);
         assert_eq!(result.hidden_by_defaults, 3);
         assert_eq!(result.matches[0].benchmark.unwrap().label(), "TB 57%");
         assert_eq!(result.matches[1].benchmark.unwrap().label(), "GB 71");
@@ -594,7 +591,7 @@ mod tests {
         assert_eq!(
             low_bench_ids,
             vec![
-                "deepseek/deepseek-v4.1-flash-1214",
+                "z-ai/glm-5.3-flash",
                 "anthropic/claude-opus-5.6",
                 "deepseek/deepseek-v4-pro-0813",
                 "z-ai/glm-5.3"

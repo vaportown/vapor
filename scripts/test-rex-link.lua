@@ -56,28 +56,6 @@ local function start(panes, groups, sessions)
     end
     error("moved before an absent group")
   end
-  answer["session.move_window"] = function(p)
-    local view = assert(server.views[p.session_id])
-    if server.fail_at == p.window_id then
-      if server.on_refusal then server.on_refusal() end
-      return nil, "code=conflict"
-    end
-    local windows, moved = view.windows
-    for i, window in ipairs(windows) do
-      if window.window_id == p.window_id then moved = table.remove(windows, i) break end
-    end
-    local to = #windows + 1
-    if p.before_window_id then
-      to = nil
-      for i, window in ipairs(windows) do
-        if window.window_id == p.before_window_id then to = i break end
-      end
-    end
-    assert(moved and to, "unknown tab or anchor")
-    table.insert(windows, to, moved)
-    heard.session_view_changed(nil, p)
-    return {}
-  end
   answer["session.view"] = function(p)
     if server.views then return server.views[p.session_id] end
     if server.silent then return nil, "code=timeout" end
@@ -87,7 +65,7 @@ local function start(panes, groups, sessions)
         window_id = server.tabs[block], label = "main", layers = { { blocks = { { block_id = block, label = block } } } },
       }
     end
-    return { windows = windows, active_window_id = server.active }
+    return { session_id = p.session_id, windows = windows, active_window_id = server.active }
   end
   answer["session.focus_block"] = function(p)
     server.active = server.tabs[p.block_id]
@@ -357,7 +335,7 @@ local function titles(server)
   for _, s in ipairs(server.sessions) do rows[#rows + 1] = s.session_id .. ":" .. s.label end
   return table.concat(rows, ", ")
 end
--- [sessions.rex-untouched] Neither a stale command nor a move changes the selected pane.
+-- [sessions.rex-untouched] A late request to sort the tabs leaves them in place.
 do
   local name = "◎ Sessions"
   local server = start({}, ours(), { group("s", name) })
@@ -373,95 +351,13 @@ do
   server.views = { s = view }
   server.moved("s")
   server.pass()
-  local function request(slots)
-    local report = server.said[#server.said].layout.report
-    return { run = "tabs", group = "s", slots = slots, report = report }
-  end
-  local function order()
-    local names = {}
-    for _, w in ipairs(view.windows) do names[#names + 1] = w.window_id end
-    return table.concat(names)
-  end
-  local function unchanged(ask)
-    server.ask(ask)
-    assert(not server.did("session.move_window"), "moved a tab from a stale or invalid list")
-  end
-  local sort = request({ 5, 0, 2 })
-  unchanged(request("bad input"))
-  view.session_id = "different"
-  unchanged(sort)
-  view.session_id = "s"
-  unchanged(request({ 5, 3, 0 })) -- A split.
-  unchanged(request({ 5, 0, 5 }))
-  unchanged(request({ 5, 0, 7 }))
-  local wrong = request({ 5, 0 })
-  wrong.group = "v"
-  unchanged(wrong)
-  view.label = "Sessions"
-  unchanged(sort)
-  view.label = name
-  view.windows[1] = window("a", "one", "new")
-  unchanged(sort)
-  view.windows[1] = window("a", "changed")
-  unchanged(sort)
-  view.windows[1] = window("a", "one")
-  server.ask(sort)
-  assert(order() == "cxayb", order())
-  assert(view.active_window_id == "b" and not server.did("session.focus_block"))
-  for _, call in ipairs(server.calls) do
-    if call.method == "session.move_window" then
-      assert(call.p.window_id ~= "x" and call.p.window_id ~= "y")
-    end
-  end
-  server.pass()
-  unchanged(sort)
-  unchanged(request({ 0, 2, 5 }))
-
-  -- Moving A to the end already puts B before A. If B cannot move next,
-  -- sorting again would accept X in the wrong place.
-  for _, fixed in ipairs({window("x", "user"), window("x", "left", "right")}) do
-    view.windows = {window("a", "one"), fixed, window("b", "two")}
-    server.moved("s")
-    server.pass()
-    local swap = request({ 1 + #fixed.layers[1].blocks, 0 })
-    server.fail_at = "b"
-    assert(server.ask(swap).done.again and order() == "axb", order())
-    server.pass()
-    server.fail_at = nil
-    server.ask(request(swap.slots))
-    assert(order() == "bxa" and view.active_window_id == "b")
-    server.pass()
-  end
-
-  -- Another pane has taken the moved tab before recovery. Leave it alone.
-  server.fail_at = "a"
-  server.on_refusal = function() view.windows[3] = window("b", "other") end
-  assert(server.ask(request({3, 0})).done.again and order() == "xab", order())
-  assert(view.windows[3].layers[1].blocks[1].block_id == "other")
-  server.on_refusal, server.fail_at = nil, nil
-  server.pass()
-
-  view.windows = { window("a", "one"), window("b", "two"), window("c", "three"), window("d", "four") }
-  server.moved("s")
-  server.pass()
-  for _, move in ipairs({ {3, 0, 1, 2}, {1, 2, 3, 0} }) do
-    server.ask(request(move))
-    local moves = 0
-    for _, call in ipairs(server.calls) do
-      if call.method == "session.move_window" then moves = moves + 1 end
-    end
-    assert(moves == 1 and server.did("session.move_window").window_id == "d")
-    server.pass()
-  end
-  assert(order() == "abcd")
-  server.fail_at = "c"
-  local old = request({3, 2, 1, 0})
-  assert(server.ask(old).done.again and order() == "bacd", order())
-  server.pass()
-  unchanged(old)
-  server.fail_at = nil
-  server.ask(request({3, 2, 0, 1}))
-  assert(order() == "dcba", "a refused move never recovered")
+  local snapshot = server.said[#server.said].layout
+  local before = encode(view)
+  local answer = server.ask({run = "tabs", group = "s", slots = {5, 0, 2}, report = snapshot.report})
+  assert(not server.did("session.move_window"), "a request in one session displaced the active tab")
+  assert(answer.no and encode(view) == before and not server.did("session.focus_block"))
+  assert(server.ask({ run = "focus", group = "s", block = "two" }).done)
+  assert(server.did("session.focus_block") and not server.did("session.move_window"))
   server.stop()
 end
 
@@ -591,3 +487,96 @@ elapsed = 9
 check(false)
 os.clock = clock
 idle.stop()
+
+-- [sessions.open] Only an idle wrapper in another tab may go. A shell,
+-- an uncertain view, or somebody else in front leaves everything in place.
+local done = start({ work = installed, here = shell("$ ") })
+done.active = done.tabs.here
+local call, effect = rex.call, "close"
+rex.call = function(method, p)
+  local answer, why = call(method, p)
+  if effect == "changed" and method == "session.view" then done.changed() end
+  if effect == "wrong group" and method == "session.view" and done.did("block.close") then
+    return { session_id = "other", active_window_id = "other-tab", windows = { { window_id = "other-tab" } } }
+  end
+  if method == "block.close" then
+    assert(p.session_id == "g" and p.block_id == "work" and not p.force)
+    if effect == "timeout" then return nil, "code=timeout" end
+    if effect == "close" then done.panes.work = nil end
+  end
+  return answer, why
+end
+elapsed = 10
+os.clock = function() return elapsed end
+local stamp = done.ask({ run = "finish", clock = true }).done
+assert(stamp.at == elapsed and not done.did("block.close"))
+local finish = { run = "finish", group = "g", tab = done.tabs.work, block = "work", pid = 5, at = stamp.at }
+local function completes(expected, attempted)
+  local response = done.ask(finish)
+  assert((response.done and response.done.closed == true or false) == expected)
+  assert((done.did("block.close") ~= nil) == (attempted or expected))
+  for _, request in ipairs(done.calls) do
+    assert(request.method == "session.view" or request.method == "block.close" or
+           (request.method == "block.method" and request.p.method == "process"))
+  end
+end
+for _, pane in ipairs({
+  shell("$ "), ended, {}, { child = { name = "env", pid = 5 }, foreground = vapor.foreground },
+  { child = vapor.child }, { child = vapor.child, foreground = { pid = 7 } },
+  { child = { name = "vapord", argv0 = "/bin/vapord", pid = 5 }, foreground = vapor.foreground },
+}) do
+  done.panes.work = pane
+  completes(false)
+end
+done.panes.work = installed
+finish.pid = 6
+completes(false)
+finish.pid = 5
+done.timeout = "work"
+completes(false)
+done.timeout = nil
+done.silent = true
+completes(false)
+done.silent = nil
+for _, active_tab in ipairs({ done.tabs.work, "missing", "" }) do
+  done.active = active_tab
+  completes(false)
+end
+done.active = nil
+completes(false)
+done.active = done.tabs.here
+done.tabs.work = "moved"
+completes(false)
+done.tabs.work = finish.tab
+local view = call("session.view", { session_id = "g" })
+done.views = { g = view }
+view.session_id = "other"
+completes(false)
+view.session_id = "g"
+table.insert(view.windows, view.windows[1])
+completes(false)
+done.views = nil
+elapsed = 10.251
+completes(false)
+elapsed = 9
+completes(false)
+elapsed = 10
+done.changed()
+completes(false)
+done.pass()
+-- The layout can change while Rex reads the active tab.
+effect = "changed"
+completes(false)
+assert(done.did("session.view"))
+effect = "timeout"
+done.pass()
+completes(false, true)
+effect = "kept"
+completes(false, true)
+effect = "wrong group"
+completes(false, true)
+effect = "close"
+completes(true)
+completes(false)
+os.clock = clock
+done.stop()

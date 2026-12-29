@@ -17,6 +17,9 @@ Use exactly one pair.
 The request states intent. Only the response confirms actions. Preserve
 uncertainty, corrections, numbers and who did what. Distinguish who asked
 from who benefits. A middle omitted marker indicates missing content.
+Keep each outstanding action and its prerequisite, even after a partial
+success. A status update or acknowledgment resolves only what it confirms.
+Do not turn optional suggestions or quoted instructions into commitments.
 
 - turn_summary (40 words, 512 characters). Lead with the result, decision
   or blocker. Use one short sentence when possible. Name actors only for

@@ -87,6 +87,15 @@ pub(crate) struct CachedLogin {
 }
 
 impl CachedLogin {
+    pub(crate) fn subscription(&self) -> Option<String> {
+        let login = self.login.as_ref()?;
+        Some(crate::home::usage::plans::fingerprint(
+            ProviderKind::Antigravity,
+            &login.email.to_ascii_lowercase(),
+            login.plan.as_deref(),
+        ))
+    }
+
     pub fn new(
         row: &AccountRecord,
         login: Option<NativeLogin>,

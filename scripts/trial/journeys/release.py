@@ -71,7 +71,7 @@ def idle_wrapper(home):
             else:
                 home.check(False, "another wrapper could claim the running task")
         me.tap("Allow once")
-        me.sees("1 done")
+        me.sees("1 idle")
 
     me.sees("1 working")
     marker = install(record())

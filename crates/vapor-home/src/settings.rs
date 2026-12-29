@@ -9,8 +9,8 @@
 //! one of them says where text goes and what that costs. The rest about the highlighted item
 //! stands in the last row of the screen, so that the list itself stays short.
 //!
-//! The quality of new sessions stands above them. Each of its values has a row of its own with
-//! the models that it means, and a round mark, because choosing one lets go of the other.
+//! Setup offers a default effort. Settings opens New sessions to choose effort,
+//! a client for Home, and a separate model or connection for each client.
 
 use crate::fit::Token;
 use crate::view::{CellWidth, Cx, Foot, Head, Line, Piece, Tap, Tone, Which, wrap};
@@ -20,6 +20,7 @@ use vapor_proto::home::{Home, HomeRequest};
 use vapor_proto::settings::{Quality, QualityRow, Setting, Settings};
 
 pub const REVIEW: &str = "review-setup";
+pub const LOCAL_MODELS: &str = "local-models";
 
 /// All of them. What belongs to another one stands under it.
 pub const ALL: [Setting; Setting::ALL.len()] = [
@@ -31,7 +32,9 @@ pub const ALL: [Setting; Setting::ALL.len()] = [
     Setting::FocusNeeds,
     Setting::Shepherd,
     Setting::QuestionHints,
+    Setting::CloseFinished,
     Setting::SummarizeSessions,
+    Setting::LocalSummaries,
     Setting::RenewSignIns,
 ];
 
@@ -65,12 +68,16 @@ pub enum What {
     /// One of the values that the quality can have.
     Quality(Quality),
     Switch(Setting),
+    NewSessions,
+    Review,
 }
 
 impl What {
     /// Names the item in a tap and for the highlight.
     pub const fn name(self) -> &'static str {
         match self {
+            Self::NewSessions => crate::defaults::OPEN,
+            Self::Review => REVIEW,
             Self::Quality(quality) => quality.name(),
             Self::Switch(setting) => setting.name(),
         }
@@ -78,6 +85,8 @@ impl What {
 
     const fn label(self) -> &'static str {
         match self {
+            Self::NewSessions => "New sessions",
+            Self::Review => "Review setup",
             Self::Quality(quality) => quality.label(),
             Self::Switch(setting) => setting.label(),
         }
@@ -107,7 +116,6 @@ impl Chosen {
     /// Drops choices that match the daemon's current values so reopening setup only sends edits.
     pub fn drop_unchanged(&mut self, settings: &Settings) {
         if let Some(row) = &settings.quality
-            && row.saved.is_none()
             && self.quality == Some(row.value)
         {
             self.quality = None;
@@ -124,6 +132,7 @@ impl Chosen {
         let mut quality = None;
         for item in items.iter().filter(|item| !item.fixed) {
             match item.what {
+                What::NewSessions | What::Review => continue,
                 What::Quality(_) => quality = self.quality,
                 What::Switch(setting) => {
                     // Reopening setup must never reaffirm a summary policy or
@@ -143,6 +152,7 @@ impl Chosen {
         HomeRequest::Set {
             to,
             quality,
+            local_model: None,
             confirm,
         }
     }
@@ -182,7 +192,7 @@ pub struct Item {
 /// The list as the person sees it.
 #[derive(Debug)]
 pub struct List {
-    /// The values of the quality come first.
+    /// Setup starts with the effort options. Settings starts with navigation.
     pub items: Vec<Item>,
     /// What stands beside the name of the quality, and then what else can stand there on this
     /// screen. It has the rows of the longest one, so that nothing moves when somebody chooses.
@@ -224,12 +234,12 @@ fn about(row: &QualityRow, chosen: bool) -> Vec<String> {
     if let Some(why) = &row.fixed {
         return vec![why.clone()];
     }
-    let [best, balanced] = Quality::ALL.map(Quality::label);
+    let best = Quality::Best.label();
     let mut says = vec![format!("{best} uses up your limits sooner.")];
     let saved = row
         .saved
         .as_ref()
-        .map(|saved| format!("You saved {saved}. {best} or {balanced} replaces it."));
+        .map(|saved| format!("You saved {saved}. Saved effort takes priority."));
     says.extend(row.note.clone().or(saved));
     if !chosen {
         says.reverse();
@@ -268,7 +278,40 @@ impl List {
     /// A connection can be set up before anyone sees the subscription defaults.
     pub(crate) fn for_home(which: &[Setting], home: &Home, chosen: &Chosen) -> Self {
         let mut list = Self::of(which, &home.settings, chosen);
-        if !home.choices.connections.is_empty() {
+        let menu = which == ALL;
+        let connections = !home.choices.connections.is_empty();
+        let subscriptions = home
+            .models
+            .iter()
+            .any(|r| r.client != vapor_proto::home::Client::OpenCode && !r.models.is_empty());
+        if menu || connections && !subscriptions {
+            list.items
+                .retain(|item| matches!(item.what, What::Switch(_)));
+            list.about.clear();
+        }
+        if menu {
+            let open = |what, more: &str| Item {
+                what,
+                more: more.into(),
+                on: false,
+                fixed: false,
+                says: String::new(),
+                must: false,
+                loud: false,
+                idle: false,
+            };
+            list.items
+                .insert(0, open(What::Review, "Review first-run choices."));
+            if subscriptions || connections || !home.choices.connection_policy.defaults.is_empty() {
+                let hint = if subscriptions {
+                    "Choose models and effort."
+                } else {
+                    "Choose connections."
+                };
+                list.items.insert(0, open(What::NewSessions, hint));
+            }
+        }
+        if connections {
             list.switches = "On API or cloud connections, you handle approvals. Vapor skips summaries and switching.";
         }
         list
@@ -280,8 +323,7 @@ impl List {
         let (mut items, mut says) = (Vec::new(), Vec::new());
         if let Some(row) = &settings.quality {
             let mine = chosen.quality.filter(|_| row.fixed.is_none());
-            // A default that the person saved goes before both words.
-            let value = mine.or(row.saved.is_none().then_some(row.value));
+            let value = mine.unwrap_or(row.value);
             says = about(row, mine.is_some());
             let fixed = row.fixed.is_some();
             items.extend(Quality::ALL.map(|quality| {
@@ -292,7 +334,7 @@ impl List {
                 };
                 Item {
                     what: What::Quality(quality),
-                    on: value == Some(quality),
+                    on: value == quality,
                     fixed,
                     // Without a client there are no models to name.
                     says: match row.means(quality) {
@@ -314,7 +356,10 @@ impl List {
         items.extend(which.iter().filter_map(|&setting| {
             let row = settings.row(setting)?;
             let on_now = on(setting)?;
-            let idle = setting == Setting::OtherClients && on(Setting::SwitchLogins) == Some(false);
+            let idle = (setting == Setting::OtherClients
+                && on(Setting::SwitchLogins) == Some(false))
+                || (setting == Setting::LocalSummaries
+                    && on(Setting::SummarizeSessions) == Some(false));
             let (says, more) = match setting {
                 _ if idle => (IDLE, ""),
                 // Whoever presses Enter at once has to know where that ends.
@@ -337,15 +382,26 @@ impl List {
                     };
                     (says, more)
                 }
+                Setting::QuestionHints => (
+                    "Send question lines to local Ollama.",
+                    "Uses Muse Glimmer 1.5 or your local model.",
+                ),
                 Setting::SummarizeSessions => {
                     (Setting::SummarizeWithClaudeCodexAntigravity.says(), PURPOSE)
                 }
+                Setting::LocalSummaries => (
+                    "Write summaries in local Ollama.",
+                    "Uses your local model at zero plan cost.",
+                ),
+                // Show where to read the reply even when the footer only has room for the key.
+                Setting::CloseFinished => (setting.says(), ""),
                 setting => halves(setting.says()),
             };
             // The first run asks for a yes to the sentence, so nothing takes its place there.
             // A reply can beat the feed. The old readers no longer describe the switch then.
             let note = row.note.as_deref().filter(|_| {
-                settings.confirmed
+                !idle
+                    && settings.confirmed
                     && (setting != Setting::SummarizeSessions
                         || row.on && !chosen.to.contains_key(&setting))
             });
@@ -359,7 +415,13 @@ impl List {
                 more: if row.fixed.is_some() { FIXED } else { more }.into(),
                 must: told.is_some()
                     || approve
-                    || matches!(setting, Setting::SummarizeSessions | Setting::QuestionHints),
+                    || matches!(
+                        setting,
+                        Setting::SummarizeSessions
+                            | Setting::LocalSummaries
+                            | Setting::QuestionHints
+                            | Setting::CloseFinished
+                    ),
                 loud: told.is_none() && approve && on_now,
                 idle,
             })
@@ -401,7 +463,7 @@ impl List {
 
     fn draw(&self, cx: &Cx, beside: Option<usize>, look: Look) -> Rows {
         let width = usize::from(cx.width);
-        let is_value = |item: &&Item| matches!(item.what, What::Quality(_));
+        let is_value = |item: &&Item| !matches!(item.what, What::Switch(_));
         let values = self.items.iter().take_while(is_value).count();
         // Keep the model lists aligned when they fit. Best has a shorter label
         // than Balanced, so its longer list can start a few cells earlier.
@@ -478,7 +540,7 @@ impl Item {
     /// would then look for words in the item, where a dim one has its mark first, and would say
     /// that Enter opens it.
     pub fn foot(&self, short: bool, cx: &Cx) -> Foot {
-        let says = if short && !self.must {
+        let says = if short && !self.must && !self.says.is_empty() {
             &self.says
         } else {
             &self.more
@@ -488,6 +550,7 @@ impl Item {
         let says = Some(says).filter(|says| !says.is_empty() && fits);
         let does = match self.what {
             _ if self.fixed => None,
+            What::NewSessions | What::Review => Some(("open", "open")),
             What::Quality(_) if self.on => None,
             What::Quality(_) => Some(("choose", "choose")),
             What::Switch(_) if self.on => Some(("turn off", "off")),
@@ -507,7 +570,7 @@ impl Item {
 
     const fn indent(&self) -> usize {
         match self.what {
-            What::Switch(Setting::OtherClients) => 2,
+            What::Switch(Setting::OtherClients | Setting::LocalSummaries) => 2,
             _ => 0,
         }
     }
@@ -517,6 +580,20 @@ impl Item {
         // A tick means that something is chosen, as in the queue. The box says that it can
         // change, also without color. Green is on, and amber isn't the default.
         let (mark, tone) = match (self.what, self.on) {
+            (What::NewSessions, _) => ("N  ", Tone::Title),
+            // Keep both setup shortcuts on one row. Each has its own tap target.
+            (What::Review, _) => {
+                let (review, local) = if width < 34 {
+                    ("R Setup", "L Local")
+                } else {
+                    ("R  Review setup", "L  Local models")
+                };
+                return vec![vec![
+                    Piece::tap(Tone::Title, review, REVIEW),
+                    Piece::new(Tone::Dim, "   "),
+                    Piece::tap(Tone::Title, local, LOCAL_MODELS),
+                ]];
+            }
             (What::Quality(Quality::Best), true) => ("(•)", Tone::Good),
             (What::Quality(_), true) => ("(•)", Tone::Changed),
             (What::Quality(_), false) => ("( )", Tone::Dim),
@@ -548,7 +625,9 @@ impl Item {
         let more = !self.fixed
             && matches!(
                 self.what,
-                What::Switch(Setting::SummarizeSessions | Setting::QuestionHints)
+                What::Switch(
+                    Setting::SummarizeSessions | Setting::LocalSummaries | Setting::QuestionHints
+                )
             );
         let says = match look {
             Look::Short if !self.must => String::new(),
@@ -584,11 +663,15 @@ impl Item {
         let mut lines = rows_of(key, (self.indent(), name), says, beside, under);
         for line in &mut lines {
             line.tap = Some(Tap(key.into()));
-            // Turning summaries on is a yes to their readers and price.
+            // Turning summaries or local model switches on asks for an explicit yes.
             line.asks = !self.on
                 && matches!(
                     self.what,
-                    What::Switch(Setting::SummarizeSessions | Setting::QuestionHints)
+                    What::Switch(
+                        Setting::SummarizeSessions
+                            | Setting::LocalSummaries
+                            | Setting::QuestionHints
+                    )
                 );
         }
         lines

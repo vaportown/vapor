@@ -91,19 +91,20 @@ pub fn lasts(login: &Login, family: Option<Family>, now: Secs) -> Option<Limit<'
                 .iter()
                 .any(|window| window.families.contains(&f))
     });
-    let (short, long): (Vec<_>, Vec<_>) = login
-        .windows
-        .iter()
-        .filter(|window| {
-            if use_own_pool {
-                family.is_some_and(|f| window.families.contains(&f))
-            } else {
-                window.families.is_empty() && (window.only.is_none() || window.only == family)
-            }
-        })
-        .partition(|window| window.is_five_hours());
-    let week = long.into_iter().min_by_key(|window| window.left);
-    let limits = week.into_iter().chain(short);
+    let windows = login.windows.iter().filter(|window| {
+        if use_own_pool {
+            family.is_some_and(|f| window.families.contains(&f))
+        } else {
+            window.families.is_empty() && (window.only.is_none() || window.only == family)
+        }
+    });
+    // When the model and the login have the same share left, both resets matter.
+    let least = windows
+        .clone()
+        .filter(|w| !w.is_five_hours())
+        .map(|w| w.left)
+        .min();
+    let limits = windows.filter(|w| w.is_five_hours() || Some(w.left) == least);
     let limits = limits.map(|window| limit(login, window, now));
     limits.min_by_key(|limit| match limit.lasts {
         // With two empty ones, work goes on after the later reset.
@@ -179,6 +180,61 @@ fn roughly(secs: Secs) -> String {
     }
 }
 
+/// A login can take work before the combined balance rises. Show the time of
+/// the rise from the same forecast that draws it. [usage.line]
+pub(crate) fn separate_refill(usage: &Usage, now: Secs) -> Option<(Secs, Secs, Secs)> {
+    let (pause, back) = match usage.outlook {
+        Outlook::Depleted {
+            at,
+            resets: Some(back),
+            to_claim: 0,
+        } => (at, back),
+        Outlook::Empty {
+            resets: Some(back),
+            to_claim: 0,
+        } => (now, back),
+        _ => return None,
+    };
+    let curve = usage.curve.as_ref()?;
+    let refill = crate::curve::refills(curve).find(|r| r.at > pause)?.at;
+    (back > now.max(pause) && back < refill).then_some((pause, back, refill))
+}
+
+fn times((pause, back, refill): (Secs, Secs, Secs), now: Secs, utc_offset: i32) -> String {
+    // Rounding to the hour can put the return after the refill, or on a
+    // different day. Keep the minutes when adjacent times are close.
+    let close = back - pause < 3_600;
+    let time = |at, minutes| {
+        if minutes {
+            format!("~{}", clock(at, now, utc_offset))
+        } else {
+            estimate(at, now, utc_offset)
+        }
+    };
+    let pause = if pause <= now {
+        "Sessions paused".to_owned()
+    } else {
+        format!("Pause {}", time(pause, close))
+    };
+    let opens = time(back, close || refill - back < 3_600);
+    let what = if opens.len() <= 8 {
+        "login back"
+    } else {
+        "back"
+    };
+    let refill = clock(refill, now, utc_offset);
+    format!("{pause}, {what} {opens}, refill {refill}")
+}
+
+fn estimate(at: Secs, now: Secs, utc_offset: i32) -> String {
+    let at = about(at, now, utc_offset);
+    if at.starts_with("in ") {
+        at
+    } else {
+        format!("~{at}")
+    }
+}
+
 /// The time work resumes can be the end of a reserve, an hour before the reset.
 pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<String> {
     if let Outlook::Stale { read } = usage.outlook
@@ -218,6 +274,9 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
             }
             _ => {}
         }
+    }
+    if let Some(dates) = separate_refill(usage, now) {
+        return Some(times(dates, now, utc_offset));
     }
     let reserve_ends = |back, empty: bool| {
         usage.logins.iter().any(|login| {
@@ -263,7 +322,7 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
     let when = |at| when(at, now, utc_offset);
     let then = |resets: Option<Secs>, to_claim: u32| match (to_claim, resets) {
         (0, None) => String::new(),
-        (0, Some(at)) => format!(", resets {}", when(at)),
+        (0, Some(at)) => format!(", back {}", when(at)),
         (1, _) => ", 1 reset to claim".into(),
         (n, _) => format!(", {n} resets to claim"),
     };
@@ -280,8 +339,8 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
             resets,
             to_claim,
         } => {
-            let at = about(at, now, utc_offset);
-            format!("Depleted {at}{}", then(resets, to_claim))
+            let at = estimate(at, now, utc_offset);
+            format!("Empty {at}{}", then(resets, to_claim))
         }
         Outlook::OnPace { resets } => format!("On pace, resets {}", when(resets)),
         Outlook::Spare {
@@ -326,6 +385,35 @@ mod tests {
         line(outlook, NOW, 0).unwrap()
     }
 
+    // [usage.line] Rounding an estimate to the next day must not put a
+    // later refill first. A manual reset keeps its action instead.
+    #[test]
+    fn a_login_returns_before_the_next_refill_even_near_midnight() {
+        use vapor_proto::home::Refill;
+        let mut usage = crate::sample::busy().usage;
+        let opens = NOW + 9 * HOUR - 15 * 60;
+        let outlook = |to_claim| Outlook::Depleted {
+            at: NOW + 8 * HOUR,
+            resets: Some(opens),
+            to_claim,
+        };
+        usage.outlook = outlook(0);
+        let curve = usage.curve.as_mut().unwrap();
+        curve.read = NOW;
+        curve.refills = vec![Refill {
+            at: opens + 300,
+            before: 0,
+            after: 900,
+        }];
+        let caption = |usage: &Usage| for_logins(usage, NOW, 0).unwrap();
+        assert_eq!(
+            caption(&usage),
+            "Pause ~11pm, login back ~11:45pm, refill 11:50pm"
+        );
+        usage.outlook = outlook(1);
+        assert_eq!(caption(&usage), "Empty ~11pm, 1 reset to claim");
+    }
+
     /// A login with only a week. This much is left of it now, and then after each hour, in
     /// tenths of a percent.
     fn login(week: &[u16], resets: Option<Secs>) -> Login {
@@ -334,6 +422,7 @@ mod tests {
         login.windows[0].left = (week[0] / 10) as u8;
         login.windows[0].resets = resets;
         login.week = Some(Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR,
             past: vec![week[0]],
@@ -421,6 +510,7 @@ mod tests {
 
         login.windows.push(window(FIVE_HOURS, 8, None));
         login.day = Some(Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR / 4,
             past: vec![120, 80],
@@ -444,6 +534,41 @@ mod tests {
         assert_eq!(lasts(&login, None, NOW), None, "it is paid by use");
     }
 
+    // [usage.login]
+    #[test]
+    fn a_model_waits_for_both_weeks_to_reset() {
+        let model = Some(Family::Fable);
+        let mut login = login(&[0], Some(NOW + HOUR));
+        login.client = vapor_proto::home::Client::Claude;
+        let mut own = login.windows[0].clone();
+        own.only = model;
+        login.windows.push(own);
+        let first = |login: &Login| lasts(login, model, NOW).unwrap().lasts;
+        for reset in [Some(NOW + 4 * HOUR), None] {
+            login.windows[1].resets = reset;
+            assert_eq!(first(&login), Lasts::Empty(reset));
+            login.windows.reverse();
+            assert_eq!(first(&login), Lasts::Empty(reset));
+            login.windows.reverse();
+        }
+    }
+
+    // [usage.login]
+    #[test]
+    fn equal_weekly_shares_keep_the_shared_run_out_in_either_order() {
+        let model = Some(Family::Fable);
+        let mut login = login(&[210, 90, 0], Some(NOW + DAY));
+        login.client = vapor_proto::home::Client::Claude;
+        let mut own = login.windows[0].clone();
+        own.only = model;
+        login.windows.push(own);
+        for _ in 0..2 {
+            login.windows.reverse();
+            let first = lasts(&login, model, NOW).unwrap();
+            assert_eq!(first.lasts, Lasts::Until(NOW + 105 * 60));
+        }
+    }
+
     #[test]
     fn independent_pool_windows_govern_only_their_own_families() {
         let gem_resets = NOW + 2 * HOUR;
@@ -460,6 +585,7 @@ mod tests {
             speed: Some(30),
             usual_speed: None,
             curve: Some(Curve {
+                refills: Vec::new(),
                 read: NOW,
                 step: HOUR,
                 past: vec![990, 960, 930, 900],
@@ -547,17 +673,14 @@ mod tests {
                 to_claim,
             })
         };
-        assert_eq!(out(198_000, monday, 0), "Depleted Sat 10pm, resets Mon 1pm");
-        assert_eq!(out(104_400, monday, 0), "Depleted Fri 8pm, resets Mon 1pm");
-        assert_eq!(out(1_800, monday, 0), "Depleted in 30m, resets Mon 1pm");
-        assert_eq!(out(7_200, NOW + 16_200, 0), "Depleted 5pm, resets 7:30pm");
-        assert_eq!(
-            out(198_000, monday, 1),
-            "Depleted Sat 10pm, 1 reset to claim"
-        );
+        assert_eq!(out(198_000, monday, 0), "Empty ~Sat 10pm, back Mon 1pm");
+        assert_eq!(out(104_400, monday, 0), "Empty ~Fri 8pm, back Mon 1pm");
+        assert_eq!(out(1_800, monday, 0), "Empty in 30m, back Mon 1pm");
+        assert_eq!(out(7_200, NOW + 16_200, 0), "Empty ~5pm, back 7:30pm");
+        assert_eq!(out(198_000, monday, 1), "Empty ~Sat 10pm, 1 reset to claim");
         assert_eq!(
             out(198_000, monday, 2),
-            "Depleted Sat 10pm, 2 resets to claim"
+            "Empty ~Sat 10pm, 2 resets to claim"
         );
         let pace = |resets| says(Outlook::OnPace { resets });
         assert_eq!(pace(NOW + 360_000), "On pace, resets Mon 7pm");
@@ -573,8 +696,8 @@ mod tests {
         assert_eq!(spare(82, true), "82% expires from Mon 1pm");
         assert_eq!(spare(98, false), "98% expires Mon 1pm");
         let empty = |resets, to_claim| says(Outlook::Empty { resets, to_claim });
-        assert_eq!(empty(Some(NOW + 2_640), 0), "Empty, resets in 44m");
-        assert_eq!(empty(Some(monday), 0), "Empty, resets Mon 1pm");
+        assert_eq!(empty(Some(NOW + 2_640), 0), "Empty, back in 44m");
+        assert_eq!(empty(Some(monday), 0), "Empty, back Mon 1pm");
         assert_eq!(empty(Some(monday), 1), "Empty, 1 reset to claim");
         assert_eq!(empty(None, 0), "Empty");
         let read = NOW - 7_260;
@@ -592,11 +715,8 @@ mod tests {
     #[test]
     fn a_phone_has_the_main_part_of_the_line() {
         let phone = |line: &str| within(line.into(), 27);
-        assert_eq!(
-            phone("Depleted Sat 10pm, resets Sun 5am"),
-            "Depleted Sat 10pm"
-        );
-        assert_eq!(phone("Empty, resets Mon 1pm"), "Empty, resets Mon 1pm");
+        assert_eq!(phone("Empty ~Sat 10pm, back Sun 5am"), "Empty ~Sat 10pm");
+        assert_eq!(phone("Empty, back Mon 1pm"), "Empty, back Mon 1pm");
         assert_eq!(
             phone("82% expires from Mon 1pm"),
             "82% expires from Mon 1pm"

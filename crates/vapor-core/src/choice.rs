@@ -41,7 +41,13 @@ pub fn effort(
     requested: Option<Effort>,
     offered: Option<&[Effort]>,
 ) -> Option<Effort> {
-    let want = requested.or_else(|| saved_level(choices, family));
+    let want = requested
+        .or_else(|| saved_level(choices, family))
+        .or_else(|| {
+            (choices.personal.ultra.contains(&family)
+                && offered.is_none_or(|levels| levels.contains(&Effort::Ultra)))
+            .then_some(Effort::Max)
+        });
     let client = family.client();
     match offered {
         Some(levels) => match want {
@@ -54,12 +60,23 @@ pub fn effort(
     }
 }
 
+/// [prompt.models] Keep old IDs readable for receipts and session history.
+/// Check the organization, model, and tag as words so other Flash models remain available.
+pub fn deepseek_flash(id: &str) -> bool {
+    let mut words = id.split(|c: char| !c.is_ascii_alphanumeric());
+    words.any(|word| word.eq_ignore_ascii_case("deepseek"))
+        && words.any(|word| word.eq_ignore_ascii_case("flash"))
+}
+
 /// The model that a client's name picks. OpenCode's cost money for each request, so one of them
 /// starts only when the person names the client.
 pub fn first_model(choices: &Choices, client: Client) -> Family {
-    let chosen = choices.models.iter().find(|f| f.client() == client);
+    let chosen = choices
+        .models
+        .iter()
+        .find(|&&f| f.client() == client && f != Family::DeepSeek);
     let first = chosen.or(strength::models(client).first());
-    first.copied().unwrap_or(Family::DeepSeek)
+    first.copied().unwrap_or(Family::Kimi)
 }
 
 /// The same model or mission at the same level, with the same switch, on the same login. The
@@ -287,6 +304,32 @@ mod tests {
         assert_eq!(fit(&[], High), None, "the model sets its own");
     }
 
+    // [prompt.default] Ultra is explicit, and needs a compatible numeric level.
+    #[test]
+    fn ultra_without_an_explicit_level_uses_the_highest_numeric_offer() {
+        let mut choices = Home::empty().choices;
+        choices.personal.ultra.push(Family::Sol);
+        choices.quality = vapor_proto::settings::Quality::Balanced;
+        let levels = [
+            Effort::Medium,
+            Effort::Xhigh,
+            Effort::Persistent,
+            Effort::Ultra,
+        ];
+        assert_eq!(
+            effort(&choices, Family::Sol, None, Some(&levels)),
+            Some(Effort::Xhigh)
+        );
+        assert_eq!(
+            effort(&choices, Family::Sol, Some(Effort::Medium), Some(&levels)),
+            Some(Effort::Medium)
+        );
+        assert_eq!(
+            effort(&choices, Family::Sol, None, Some(&levels[..2])),
+            Some(Effort::Medium)
+        );
+    }
+
     // [prompt.default]
     #[test]
     fn what_nobody_saved_follows_the_quality() {
@@ -316,8 +359,10 @@ mod tests {
     fn a_default_covers_the_client_the_model_and_the_effort() {
         let mut choices = Home::empty().choices;
         let first = Client::ALL.map(|client| first_model(&choices, client));
-        let models = [Family::Opus, Family::Astra, Family::Neon, Family::DeepSeek];
+        let models = [Family::Opus, Family::Astra, Family::Neon, Family::Kimi];
         assert_eq!(first, models);
+        choices.models.push(Family::DeepSeek);
+        assert_eq!(first_model(&choices, Client::OpenCode), Family::Kimi);
 
         make_default(&mut choices, &model(Family::Sol, Effort::Persistent));
         assert_eq!(choices.default, model(Family::Sol, Effort::Persistent));

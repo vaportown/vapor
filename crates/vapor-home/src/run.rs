@@ -82,6 +82,8 @@ pub struct Options {
     pub usage_history: Option<fn() -> Option<HarnessQuotaHistory>>,
     /// Fetch only when the person opens Search OpenRouter.
     pub openrouter: Option<crate::openrouter::Load>,
+    /// Fetch terms after the person chooses a paid model.
+    pub openrouter_launch: Option<crate::openrouter::launch::Prepare>,
     /// Somebody may speak where they can type. The microphone opens only at their key.
     pub voice: bool,
 }
@@ -102,6 +104,7 @@ impl Default for Options {
             feed: None,
             usage_history: None,
             openrouter: None,
+            openrouter_launch: None,
             voice: false,
         }
     }
@@ -135,6 +138,7 @@ impl Options {
             feed: None,
             usage_history: None,
             openrouter: None,
+            openrouter_launch: None,
             voice: true,
         }
     }
@@ -146,6 +150,8 @@ pub enum Event {
     /// What the person typed, and what the terminal answered.
     Bytes(Instant, Vec<u8>),
     Resized,
+    /// The desktop changed its accessibility setting while the window was open.
+    ReduceMotion(bool),
     /// The terminal is gone, or this signal asks the program to end.
     End(Option<i32>),
     /// From the daemon. The number says which opening of the feed it belongs to.
@@ -374,6 +380,7 @@ impl Edits {
         if old["field"]["text"] != new["field"]["text"]
             || old["pick"] != new["pick"]
             || old["pending"] != new["pending"]
+            || old["openrouter_queue"] != new["openrouter_queue"]
         {
             // The two processes have different start times. Count from the read,
             // even when the drawing thread was still waiting for the terminal.
@@ -458,7 +465,9 @@ fn drive_loop<'a>(
         paper: look.as_ref().and_then(|l| l.colors).map(|c| c.paper),
         pictures: options.pictures && look.is_some_and(|l| l.pictures),
     };
+    let mut motion = options.motion && !vapor_os::terminal::desktop_reduces_motion();
     let mut painter = Painter::new(own.theme(options));
+    painter.theme.motion = motion;
     let mut rex_needs = needs::RexNeeds::default();
     let (into, events) = channel();
     let mut prompt = match options.folder.clone() {
@@ -471,13 +480,14 @@ fn drive_loop<'a>(
     prompt.reader = Some(FolderReader::new(into.clone()));
     prompt.projects = crate::projects::Catalog::new(into.clone());
     prompt.openrouter.source = options.openrouter.map(|load| (load, into.clone()));
+    prompt.paid.source = options.openrouter_launch.map(|load| (load, into.clone()));
     // Each field has a voice of its own, because a voice gives every word only once.
     let voice = || {
         let into = into.clone();
         Voice::new(move || drop(into.send(Event::Learned)))
     };
     if options.voice {
-        prompt = prompt.with_voice(voice(), options.motion);
+        prompt = prompt.with_voice(voice(), motion);
     }
     let mut parts = screen::with_prompt(prompt);
     if let Some(src) = &options.projects {
@@ -487,7 +497,7 @@ fn drive_loop<'a>(
         ));
     }
     if options.voice {
-        let queue = Queue::default().with_voice(voice(), options.motion);
+        let queue = Queue::default().with_voice(voice(), motion);
         parts[Which::Queue as usize] = Box::new(queue);
     }
     if let Some(read) = options.usage_history {
@@ -501,7 +511,7 @@ fn drive_loop<'a>(
     }
     let mut screen = Screen::new(parts, saved, options.block.clone());
     if options.voice {
-        screen.reply_voice(voice(), options.motion);
+        screen.reply_voice(voice(), motion);
     }
     let layout_dir = options.saved.as_deref().and_then(|path| path.parent());
     if let Some(dir) = layout_dir {
@@ -586,6 +596,10 @@ fn drive_loop<'a>(
                     parser_due = parser
                         .waiting()
                         .then_some(ms + if waiting_for_paste { PASTE } else { ESC });
+                }
+                Event::ReduceMotion(reduced) => {
+                    motion = options.motion && !reduced;
+                    screen.set_motion(motion);
                 }
                 Event::Resized => {
                     rows = resize(host, &mut screen, &mut painter)?;
@@ -693,7 +707,9 @@ fn drive_loop<'a>(
                         if let Some(into) = &keeper
                             && matches!(
                                 request,
-                                HomeRequest::Start { .. } | HomeRequest::StartInProject { .. }
+                                HomeRequest::Start { .. }
+                                    | HomeRequest::StartInProject { .. }
+                                    | HomeRequest::StartOpenRouter { .. }
                             )
                         {
                             starting = Some(number);
@@ -751,8 +767,8 @@ fn drive_loop<'a>(
             }
         }
         painter.elsewhere = screen.elsewhere();
-        painter.theme.motion = options.motion && screen.connected();
-        let mut bytes = painter.draw(screen.prepare(), rows, ms);
+        painter.theme.motion = motion && screen.connected();
+        let mut bytes = screen.paint(&mut painter, rows, ms);
         if started {
             bytes += &painter.ripple(ms);
         } else if let Some((from, cells)) = flash {
@@ -763,6 +779,8 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
+        screen.shown(clock.ms());
+        feed.drawn(link, &mut screen);
         // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
         // A request can change even when no cells did.
         if let Some(queue) = screen.take_rex_needs()
@@ -771,8 +789,6 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
-        screen.shown(clock.ms());
-        feed.drawn(link, &screen);
     };
     let mut last = painter.close();
     if let Some(clear) = rex_needs.update(&[]) {
@@ -994,7 +1010,7 @@ impl Feed {
         true
     }
 
-    fn drawn(&mut self, link: &dyn Link, screen: &Screen) {
+    fn drawn(&mut self, link: &dyn Link, screen: &mut Screen) {
         // Changes deferred while the person types still count against the limit.
         if screen.wake_at().is_some() {
             return;
@@ -1005,6 +1021,7 @@ impl Feed {
         } else if self.seen == progress.drawn + BACKLOG {
             // Drain this opening before another one can fill the queue.
             drop(progress);
+            screen.missed_feed();
             self.open(link);
         }
     }
@@ -1172,7 +1189,17 @@ mod tests {
         let mut reader = feed.limit.reader();
         let mut screen = Screen::new(screen::parts(), None, None);
         screen.input(Input::Paste("typing".into()), 100);
-        for version in 1..=BACKLOG {
+        let mut home = sample::quiet();
+        let mut question = a_question().needs.remove(0);
+        question.text = "Which file?".into();
+        question.seen = "question-1".into();
+        question.session = None;
+        home.needs.push(question);
+        assert!(reader.admit());
+        first
+            .send(FromDaemon::Event(HomeEvent::All(Box::new(home))))
+            .unwrap();
+        for version in 2..=BACKLOG {
             assert!(reader.admit());
             first.send(change(version)).unwrap();
         }
@@ -1194,11 +1221,21 @@ mod tests {
         }
         assert!(replied);
         assert_eq!(feed.seen, BACKLOG);
-        feed.drawn(&link, &screen);
+        feed.drawn(&link, &mut screen);
         assert!(feeds.try_recv().is_err(), "changes still wait behind a key");
         screen.settle(1_000);
-        feed.drawn(&link, &screen);
+        let shows_question = |screen: &mut Screen| {
+            screen.frame().rows.iter().any(|row| row.spots.iter().any(|spot| {
+                matches!(&spot.what, crate::layout::What::Words(words, _) if words.as_str().contains("Which file?"))
+            }))
+        };
+        assert!(shows_question(&mut screen));
+        feed.drawn(&link, &mut screen);
         let new = feeds.try_recv().unwrap();
+        // [queue.changed] No new frame has arrived. The dropped updates could
+        // have withdrawn the question, so the screen must already redraw it.
+        assert!(screen.wake_at().is_some_and(|due| due <= 1_000));
+        assert!(!shows_question(&mut screen));
         assert!(!reader.admit(), "the previous feed is closed");
         assert!(!feed.accept(1));
         // A terminal that keeps up can read past the limit without another opening.
@@ -1210,7 +1247,7 @@ mod tests {
                 panic!("expected a feed event")
             };
             assert!(feed.accept(opened));
-            feed.drawn(&link, &screen);
+            feed.drawn(&link, &mut screen);
         }
         assert!(feeds.try_recv().is_err());
     }
@@ -1238,7 +1275,7 @@ mod tests {
             screen.settle(n * 1_000);
             screen.effects();
             screen.frame();
-            feed.drawn(&link, &screen);
+            feed.drawn(&link, &mut screen);
         }
     }
 
@@ -2395,7 +2432,7 @@ mod tests {
             events.extend(last.iter().copied().map(keys));
             play(events, 20_000).shown
         };
-        let said = "Claude Opus max Ultra is the default.";
+        let said = "Opus saved for Claude Code.";
         let shown = day(&[(12_000, "a")]);
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);
@@ -2553,6 +2590,9 @@ mod tests {
     fn a_tap_opens_the_session_that_stood_there_until_the_rows_moved() {
         let mut home = sample::busy();
         home.needs.truncate(1);
+        // Keep the target visible in either column of the inline grid.
+        let title = "Retry upload";
+        home.sessions[1].title = title.into();
         let play = |end, tap_at: Option<(u64, (usize, usize))>| {
             let home = HomeEvent::All(Box::new(home.clone()));
             let mut events = vec![
@@ -2568,12 +2608,12 @@ mod tests {
         let place = |shown: &str| {
             let mut lines = shown.lines().enumerate();
             lines.find_map(|(row, line)| {
-                let before = &line[..line.find("Rotate the signing")?];
+                let before = &line[..line.find(title)?];
                 Some((row + 1, before.chars().count() + 1))
             })
         };
         let there = place(&play(11_990, None).shown).unwrap();
-        assert_ne!(place(&play(13_000, None).shown), Some(there));
+        assert_ne!(place(&play(13_000, None).shown).unwrap(), there);
         let opens = |at| {
             let mut requests = play(13_500, Some((at, there))).requests.into_iter();
             requests.find_map(|request| match request {
@@ -2620,6 +2660,67 @@ mod tests {
         assert_eq!(writes(true, &moves, true), 10);
         assert_eq!(writes(false, &moves, false), 0);
         assert_eq!(writes(true, &Options::default(), false), 0);
+    }
+
+    // [screen.rows] [screen.fast]
+    #[test]
+    fn the_light_behind_a_landing_goes_when_the_person_leaves() {
+        // Writes between the moment they leave, if they do, and ten seconds later.
+        let writes = |leaves: bool| {
+            let until = |end| {
+                let mut home = sample::busy();
+                home.needs.clear();
+                home.missions.clear();
+                home.live.clear();
+                for session in &mut home.sessions {
+                    session.state = vapor_proto::home::SessionState::Done;
+                    session.turn_end = Some(vapor_proto::home::TurnEnd::Landing);
+                }
+                let home = HomeEvent::All(Box::new(home));
+                let colors = "\x1b]10;rgb:ed/ed/ed\x1b\\\x1b]11;rgb:0a/0a/0a\x1b\\";
+                let mut events = vec![
+                    (50, Event::bytes(colors)),
+                    (100, Event::Daemon(1, FromDaemon::Event(home))),
+                ];
+                if leaves {
+                    events.push((5_000, Event::bytes("\x1b[O")));
+                }
+                let moves = Options {
+                    motion: true,
+                    ..Options::default()
+                };
+                play_with(&moves, events, end).written.len()
+            };
+            until(15_000) - until(4_999)
+        };
+        assert!(writes(false) > 20);
+        assert_eq!(writes(true), 1, "one write restores what was lit");
+    }
+
+    // [screen.fast]
+    #[test]
+    fn a_live_desktop_change_stops_the_clock_without_overriding_the_terminal() {
+        let writes = |motion, end| {
+            let home = HomeEvent::All(Box::new(sample::busy()));
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (1_000, Event::ReduceMotion(true)),
+                (10_000, Event::ReduceMotion(false)),
+            ];
+            play_with(
+                &Options {
+                    motion,
+                    ..Options::default()
+                },
+                events,
+                end,
+            )
+            .written
+            .len()
+        };
+        assert_eq!(writes(true, 2_000), writes(true, 9_000));
+        assert!(writes(true, 11_000) < writes(true, 13_000));
+        assert_eq!(writes(false, 11_000), writes(false, 13_000));
     }
 
     // [screen.fast]

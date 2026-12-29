@@ -65,6 +65,7 @@ fn pinned(idle: bool, cols: u16) -> Screen {
     } else {
         SessionState::Working
     };
+    session.archive_revision = idle.then_some(7);
     let mut screen = opened(home, true, cols, 23);
     screen.frame();
     screen.read_session("s0".into());
@@ -84,6 +85,188 @@ fn control(screen: &mut Screen, letter: char, ms: u64) -> Vec<Effect> {
     );
     screen.frame();
     screen.effects()
+}
+
+// [sessions.open] [screen.widths] [screen.tap]
+#[test]
+fn archive_from_detail_closes_only_the_selected_session_without_opening_rex() {
+    for cols in [30, 40, 60, 80, 92, 120, 219, 240] {
+        let mut screen = opened(sample::busy(), true, cols, 26);
+        screen.frame();
+        screen.read_session("s5".into());
+        assert!(tap_words(screen.frame(), "Archive").is_none());
+        offer(&mut screen, offered("s5", true), 100);
+        let shown = text(&mut screen);
+        let tap = tap_words(screen.frame(), "Archive").unwrap_or_else(|| panic!("{cols}\n{shown}"));
+        assert!(
+            shown.contains("Back") && shown.contains("Rex"),
+            "{cols}\n{shown}"
+        );
+        screen.effects();
+        screen.input(tap, 1000);
+        let effects = screen.effects();
+        let [Effect::Ask(number, HomeRequest::ArchivePane { session, seen })] = &effects[..] else {
+            panic!("{cols}: {effects:?}\n{shown}");
+        };
+        assert_eq!((session.as_str(), *seen), ("s5", 5));
+        screen.daemon(FromDaemon::Reply(*number, HomeReply::Done), 1200);
+        assert_eq!(screen.reading_session(), None);
+    }
+}
+
+fn archive_key(screen: &mut Screen, ms: u64) -> Option<(u64, u64)> {
+    control(screen, 'a', ms).into_iter().find_map(|e| match e {
+        Effect::Ask(n, HomeRequest::ArchivePane { seen, .. }) => Some((n, seen)),
+        _ => None,
+    })
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn archive_from_detail_waits_for_a_visible_pane_and_for_confirmation() {
+    let mut home = sample::busy();
+    let mut screen = opened(home.clone(), true, 60, 26);
+    screen.frame();
+    screen.read_session("s5".into());
+    screen.frame();
+    offer(&mut screen, offered("s5", true), 100);
+    assert!(text(&mut screen).contains("Ctrl+A Archive"));
+    let old_tap = tap_words(screen.frame(), "Archive").unwrap();
+    let changed = home.sessions.iter_mut().find(|s| s.id == "s5").unwrap();
+    changed.archive_revision = Some(123);
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            sessions: vec![changed.clone()],
+            ..HomeChange::default()
+        }))),
+        1000,
+    );
+    screen.frame();
+    screen.effects();
+    screen.input(old_tap, 1001);
+    assert!(
+        !screen
+            .effects()
+            .iter()
+            .any(|e| matches!(e, Effect::Ask(_, HomeRequest::ArchivePane { .. })))
+    );
+    assert_eq!(archive_key(&mut screen, 1100), None);
+    let (number, seen) = archive_key(&mut screen, 1500).unwrap();
+    assert_eq!(seen, 123);
+    assert!(text(&mut screen).contains("Archiving"));
+    assert_eq!(archive_key(&mut screen, 2100), None);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Reconnecting".into(),
+            stuck: true,
+        },
+        2150,
+    );
+    screen.frame();
+    screen.daemon(
+        FromDaemon::Reply(
+            number,
+            HomeReply::Refused {
+                why: Refusal::Rex,
+                say: "Rex couldn’t verify the pane belongs to this session. Check Rex.".into(),
+            },
+        ),
+        2200,
+    );
+    screen.daemon(all(home.clone()), 2300);
+    assert_eq!(screen.reading_session(), Some("s5"));
+    assert!(text(&mut screen).contains("Check Rex"));
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    screen.settle(2301);
+    assert!(
+        !screen
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Ask(_, HomeRequest::ArchivePane { .. })))
+    );
+    offer(&mut screen, offered("s5", true), 2350);
+    let (retry, _) = archive_key(&mut screen, 2800).unwrap();
+    home.sessions.retain(|s| s.id != "s5");
+    screen.daemon(all(home), 3000);
+    screen.daemon(FromDaemon::Reply(retry, HomeReply::Done), 3100);
+    assert_eq!(screen.reading_session(), None);
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn archive_from_detail_protects_drafts_and_leaves_another_reader_alone() {
+    let mut screen = pinned(true, 40);
+    assert!(tap_words(screen.frame(), "Archive").is_some());
+    press(&mut screen, Code::Char('d'), 1000);
+    assert_eq!(archive_key(&mut screen, 1600), None);
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    // With text, Ctrl+A moved the cursor before the first character.
+    press(&mut screen, Code::Backspace, 1620);
+    assert!(screen.replies.editing());
+    press(&mut screen, Code::End, 1650);
+    press(&mut screen, Code::Backspace, 1700);
+    let (number, _) = archive_key(&mut screen, 2200).unwrap();
+    press(&mut screen, Code::Esc, 2300);
+    screen.read_session("s5".into());
+    screen.input(Input::Paste("Draft for the next session".into()), 2400);
+    screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 2500);
+    assert_eq!(screen.reading_session(), Some("s5"));
+    assert!(text(&mut screen).contains("Draft for the next session"));
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn archive_from_detail_preserves_text_typed_before_the_close_receipt() {
+    let mut screen = pinned(true, 120);
+    let (number, _) = archive_key(&mut screen, 1000).unwrap();
+    screen.input(Input::Paste("Keep these words".into()), 1200);
+    assert!(actions(press(&mut screen, Code::Enter, 1800)).is_empty());
+    screen.daemon(all(Home::empty()), 2200);
+    screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 2300);
+    assert!(text(&mut screen).contains("Keep these words"));
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn archive_from_detail_rejects_busy_or_disconnected_sessions() {
+    use vapor_proto::home::TurnEnd;
+    let mut screen = pinned(true, 80);
+    screen.settle(2200);
+    offer(&mut screen, offered("s0", false), 2250);
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    assert_eq!(archive_key(&mut screen, 2800), None);
+    let mut screen = pinned(true, 80);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Reconnecting".into(),
+            stuck: true,
+        },
+        1000,
+    );
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    assert_eq!(archive_key(&mut screen, 1600), None);
+    let mut home = sample::busy();
+    home.needs.clear();
+    for (step, (state, end, revision)) in [
+        (SessionState::Done, None, None),
+        (SessionState::Done, Some(TurnEnd::Input), Some(7)),
+        (SessionState::Done, Some(TurnEnd::Landing), Some(7)),
+        (SessionState::Working, None, Some(7)),
+        (SessionState::NeedsYou, None, Some(7)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
+        row.state = state;
+        row.turn_end = end;
+        row.archive_revision = revision;
+        let ms = 2000 + step as u64 * 1000;
+        screen.daemon(all(home.clone()), ms);
+        assert!(tap_words(screen.frame(), "Archive").is_none());
+        assert_eq!(archive_key(&mut screen, ms + 500), None);
+    }
 }
 
 fn receipt(screen: &mut Screen, number: u64, request_id: &str, phase: Phase, ms: u64) {
@@ -189,6 +372,12 @@ fn session_detail_changes_and_invalid_text_cannot_send_or_start_work() {
     for bad in ["@team", "/exit", "one\ntwo", &"界".repeat(170)] {
         let mut screen = pinned(true, 80);
         screen.input(Input::Paste(bad.into()), 1100);
+        // A draft reports only its session ID. Enter must produce no request.
+        screen.frame();
+        screen.settle(1300);
+        assert!(screen.effects().iter().all(|e| matches!(e,
+            Effect::Ask(_, HomeRequest::Look { drafts, detail: true, .. }) if drafts == &["s0"]
+        )));
         assert!(
             !press(&mut screen, Code::Enter, 2000)
                 .iter()
@@ -255,11 +444,25 @@ fn session_detail_scrolls_through_the_answer_and_keeps_the_composer_on_resize() 
         first.contains("Start here") && !first.contains("Final command"),
         "{first}"
     );
-    screen.input(Input::Wheel { by: 1000, col: 4 }, 1300);
+    screen.input(
+        Input::Wheel {
+            by: 1000,
+            col: 4,
+            row: 0,
+        },
+        1300,
+    );
     for (cols, rows) in [(30, 20), (40, 23), (60, 24), (80, 24), (120, 40), (240, 48)] {
         screen.resize(cols, rows);
         let col = Columns::of(cols).conversation().left + 4;
-        screen.input(Input::Wheel { by: 1000, col }, 1600);
+        screen.input(
+            Input::Wheel {
+                by: 1000,
+                col,
+                row: 0,
+            },
+            1600,
+        );
         let shown = text(&mut screen);
         assert!(
             shown.contains("Final command")
@@ -286,6 +489,8 @@ fn session_detail_voice_finishes_in_the_editor() {
     voice.say(r#"{"is":"listening"}"#);
     voice.say(r#"{"is":"draft","text":"Try"}"#);
     screen.learned(1100);
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    assert_eq!(archive_key(&mut screen, 1600), None);
     assert!(actions(press(&mut screen, Code::Enter, 1800)).is_empty());
     voice.say(r#"{"is":"words","text":"Try this."}"#);
     voice.say(r#"{"is":"over"}"#);
@@ -340,6 +545,141 @@ fn session_detail_takes_a_question_to_its_own_editor_without_answering() {
     );
     screen.read_session(id);
     assert!(text(&mut screen).contains("Follow up later"));
+}
+
+// [queue.changed] [sessions.open] Reading a notification must never turn
+// into composing a reply, even when the session starts taking input again.
+#[test]
+fn notification_context_keeps_the_session_draft_out_of_the_request_reader() {
+    for (idle, finished) in [(true, false), (false, false), (true, true)] {
+        let mut home = sample::busy();
+        let id = "s2";
+        let session = home.sessions.iter_mut().find(|s| s.id == id).unwrap();
+        session.client = Client::Codex;
+        session.state = SessionState::NeedsYou;
+        let need = home
+            .needs
+            .iter()
+            .find(|n| n.session.as_deref() == Some(id))
+            .unwrap();
+        let version = queue::version(need);
+        let mut screen = opened(home.clone(), true, 60, 22);
+        screen.frame();
+        screen.read_session(id.into());
+        screen.input(Input::Paste("Keep this draft".into()), 1_000);
+        press(&mut screen, Code::Esc, 2_000);
+        screen.read_from(id.into(), Some(version));
+        let reading = text(&mut screen);
+        screen.input(Input::Paste("unrelated paste".into()), 3_000);
+        press(&mut screen, Code::Char('x'), 3_100);
+
+        home.needs.clear();
+        home.version += 1;
+        let session = home.sessions.iter_mut().find(|s| s.id == id).unwrap();
+        session.state = if idle {
+            SessionState::Done
+        } else {
+            SessionState::Working
+        };
+        let pane = session.place.clone();
+        if finished {
+            session.place = Place::Nowhere;
+        }
+        screen.daemon(all(home.clone()), 5_000);
+        screen.settle(6_000);
+        for (n, action) in actions(screen.effects()) {
+            assert!(matches!(action, SessionInput::Read { .. }));
+            screen.daemon(
+                FromDaemon::Reply(
+                    n,
+                    HomeReply::Input {
+                        offer: Box::new(offered(id, idle)),
+                    },
+                ),
+                6_500,
+            );
+        }
+        let ended = text(&mut screen);
+        assert!(ended.contains("This request changed or ended."), "{ended}");
+        assert!(!ended.contains("Archive"), "{ended}");
+        assert!(actions(press(&mut screen, Code::Enter, 8_000)).is_empty());
+        assert!(actions(control(&mut screen, 's', 9_000)).is_empty());
+        assert!(
+            reading.contains("Review request") && !reading.contains("Keep this draft"),
+            "{reading}"
+        );
+        assert!(
+            !ended.contains("↵ Send") && !ended.contains("↵ Queue"),
+            "{ended}"
+        );
+        press(&mut screen, Code::Esc, 10_000);
+        if finished {
+            home.version += 1;
+            home.sessions.iter_mut().find(|s| s.id == id).unwrap().place = pane;
+            screen.daemon(all(home), 11_000);
+        }
+        screen.read_session(id.into());
+        let draft = text(&mut screen);
+        assert!(
+            draft.contains("Keep this draft") && !draft.contains("unrelated paste"),
+            "{draft}"
+        );
+    }
+}
+
+// [sessions.open] [queue.changed] An idle session can be archived from its
+// own detail. Its ended request cannot inherit that control or shortcut.
+#[test]
+fn notification_context_cannot_archive_the_idle_session() {
+    for cols in [40, 80, 120, 219] {
+        let mut screen = pinned(true, cols);
+        let tap = tap_words(screen.frame(), "Archive").unwrap();
+        press(&mut screen, Code::Esc, 1_000);
+        screen.read_from("s0".into(), Some(("expired".into(), "1".into())));
+        screen.settle(2_000);
+        assert!(tap_words(screen.frame(), "Archive").is_none());
+        screen.input(tap, 3_000);
+        let effects = screen.effects();
+        assert!(!effects.iter().any(|e| matches!(
+            e,
+            Effect::Ask(
+                _,
+                HomeRequest::ArchivePane { .. } | HomeRequest::Input { .. }
+            )
+        )));
+        assert_eq!(archive_key(&mut screen, 4_000), None);
+        assert_eq!(screen.reading_session(), Some("s0"));
+    }
+}
+
+// [sessions.open] Reading a new request doesn't cancel or repeat a delivery
+// that the person already submitted from the session.
+#[test]
+fn notification_context_keeps_checking_a_pending_reply() {
+    let mut screen = pinned(true, 60);
+    screen.input(Input::Paste("First draft".into()), 1_000);
+    let sent = actions(press(&mut screen, Code::Enter, 2_000));
+    let [(_, SessionInput::Send { input })] = &sent[..] else {
+        panic!("{sent:?}")
+    };
+    press(&mut screen, Code::Esc, 3_000);
+    screen.read_from("s0".into(), Some(("old request".into(), "1".into())));
+    screen.frame();
+    let checks = actions(screen.effects());
+    let [(n, SessionInput::Check { key, cancel: false })] = &checks[..] else {
+        panic!("{checks:?}")
+    };
+    assert_eq!(key.request_id, input.request_id);
+    receipt(&mut screen, *n, &key.request_id, Phase::Submitted, 4_000);
+    screen.settle(5_000);
+    assert!(actions(screen.effects()).is_empty());
+    press(&mut screen, Code::Esc, 6_000);
+    screen.read_session("s0".into());
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Submitted") && !shown.contains("First draft"),
+        "{shown}"
+    );
 }
 
 // [screen.guard] Closing a result does not approve the draft behind it.
@@ -616,6 +956,7 @@ fn a_lost_queue_receipt_has_a_bounded_wait_and_can_recover() {
 fn session_column_shows_the_first_answer_on_arrival() {
     let mut home = sample::busy();
     home.needs.clear();
+    home.sessions.truncate(2);
     home.recent.clear();
     home.sessions[0].summary.clear();
     let mut screen = opened(home, true, 120, 40);
@@ -715,12 +1056,366 @@ fn session_tap(screen: &mut Screen, id: &str) -> Input {
     }
 }
 
+fn finished_screen(cols: u16) -> Screen {
+    let mut home = sample::busy();
+    home.needs.clear();
+    home.sessions.truncate(1);
+    home.sessions[0].state = SessionState::Done;
+    home.sessions[0].place = Place::Nowhere;
+    home.sessions[0].summary = "Short preview".into();
+    home.recent.clear();
+    home.recently_closed = 0;
+    let mut screen = opened(home, true, cols, 39);
+    screen.input(Input::Paste("Keep this draft".into()), 500);
+    let tap = session_tap(&mut screen, "s0");
+    screen.input(tap, 1000);
+    let first = text(&mut screen);
+    assert!(
+        first.contains("FINAL ANSWER") && !first.contains("Reply to this session"),
+        "{cols}\n{first}"
+    );
+    let effects = screen.effects();
+    assert!(effects.iter().any(|e| matches!(e, Effect::Ask(_, HomeRequest::Look { sessions, detail: true, .. }) if sessions.first().is_some_and(|s| s == "s0"))));
+    assert!(actions(effects).is_empty());
+    let answer = Recent {
+        session: "s0".into(),
+        seq: 91,
+        more: false,
+        moments: vec![serde_json::from_value(serde_json::json!({
+            "kind":MomentKind::Said,"text":format!("First sentence\n{}Last sentence", "More detail\n".repeat(600)), "at":sample::NOW
+        })).unwrap()],
+    };
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            recent: vec![answer],
+            ..HomeChange::default()
+        }))),
+        1500,
+    );
+    screen.frame();
+    screen
+}
+
+// [sessions.open] [screen.widths]
+#[test]
+fn done_scrolls_through_the_whole_answer_without_a_composer() {
+    for cols in [40, 60, 80, 120, 240] {
+        let mut screen = finished_screen(cols);
+        let first = text(&mut screen);
+        assert!(
+            first.contains("First sentence") && !first.contains("Last sentence"),
+            "{cols}\n{first}"
+        );
+        assert!(
+            first.contains("Archive") && first.contains("Ctrl+R"),
+            "{cols}\n{first}"
+        );
+        for input in [
+            Input::Paste("No reply".into()),
+            Input::PasteStopped("Not sent".into()),
+            Input::PasteEnd,
+            Input::Key(Key::plain(Code::F2)),
+            Input::Key(Key::plain(Code::Char('a'))),
+            Input::Key(Key::plain(Code::Enter)),
+        ] {
+            screen.input(input, 2200);
+        }
+        assert!(!screen.is_busy());
+        assert!(!screen.effects().iter().any(|e| matches!(
+            e,
+            Effect::Ask(
+                _,
+                HomeRequest::Open { .. }
+                    | HomeRequest::ArchiveSession { .. }
+                    | HomeRequest::Input { .. }
+                    | HomeRequest::Start { .. }
+            )
+        )));
+        let col = Columns::of(cols).conversation().left + 3;
+        screen.input(
+            Input::Wheel {
+                by: 900,
+                col,
+                row: 0,
+            },
+            2300,
+        );
+        assert!(text(&mut screen).contains("Last sentence"));
+        press(&mut screen, Code::Home, 2500);
+        assert!(text(&mut screen).contains("First sentence"));
+        screen.resize(60, 15);
+        press(&mut screen, Code::End, 3000);
+        assert!(text(&mut screen).contains("Last sentence"));
+        assert!(
+            matches!(&control(&mut screen, 'r', 3500)[..], [Effect::Ask(_, HomeRequest::Open { session, .. })] if session == "s0")
+        );
+        assert!(control(&mut screen, 'r', 4500).is_empty());
+        press(&mut screen, Code::Esc, 5000);
+        assert_eq!(draft(&screen), "Keep this draft");
+    }
+}
+
+// [sessions.open] [screen.tap]
+#[test]
+fn archive_by_key_or_tap_names_the_displayed_revision_once() {
+    for cols in [40, 60, 80, 120] {
+        let mut screen = finished_screen(cols);
+        let updated = screen.home.sessions[0].updated;
+        let effects = if cols == 60 {
+            control(&mut screen, 'a', 2500)
+        } else {
+            let frame = screen.frame();
+            let at = frame
+                .rows
+                .iter()
+                .find_map(|r| {
+                    (r.margins.left..r.margins.left + r.margins.width)
+                        .find(|&col| {
+                            targets::hit(frame, col, r.y).is_some_and(|hit| hit.tap.0 == "archive")
+                        })
+                        .map(|col| Input::Tap { col, row: r.y })
+                })
+                .unwrap();
+            screen.effects();
+            screen.input(at, 2500);
+            screen.frame();
+            screen.effects()
+        };
+        let [
+            Effect::Ask(
+                number,
+                HomeRequest::ArchiveSession {
+                    session,
+                    updated: seen,
+                },
+            ),
+        ] = &effects[..]
+        else {
+            panic!("{cols}: {effects:?}");
+        };
+        assert_eq!((session.as_str(), *seen), ("s0", updated));
+        assert!(control(&mut screen, 'a', 3000).is_empty());
+        screen.daemon(FromDaemon::Reply(*number, HomeReply::Done), 3200);
+        assert_eq!(screen.reading_session(), None);
+        assert_eq!(draft(&screen), "Keep this draft");
+    }
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn changes_cannot_turn_the_answer_into_an_editor_or_act_on_a_new_revision() {
+    let mut screen = finished_screen(60);
+    let mut s = screen.home.sessions[0].clone();
+    s.updated += 1;
+    for state in [SessionState::Done, SessionState::Working] {
+        s.state = state;
+        if state == SessionState::Working {
+            s.place = Place::Elsewhere;
+        }
+        let ms = screen.ms + 1000;
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version: screen.home.version + 1,
+                sessions: vec![s.clone()],
+                ..HomeChange::default()
+            }))),
+            ms,
+        );
+        let shown = text(&mut screen);
+        assert!(
+            !shown.contains("First sentence")
+                && !shown.contains("Reply")
+                && !shown.contains("Archive"),
+            "{shown}"
+        );
+        assert!(actions(screen.effects()).is_empty());
+        for key in ['a', 'r', 's'] {
+            assert!(control(&mut screen, key, ms + 500).is_empty());
+        }
+        assert!(press(&mut screen, Code::Enter, ms + 600).is_empty());
+    }
+}
+
+// [sessions.open] [screen.fast] A second reader can archive as soon as this one edits.
+#[test]
+fn archive_from_detail_reports_draft_boundaries_without_waiting_for_a_hover() {
+    let mut screen = pinned(true, 60);
+    let drafts = |effects: Vec<Effect>| {
+        effects.into_iter().find_map(|e| match e {
+            Effect::Ask(
+                _,
+                HomeRequest::Look {
+                    drafts,
+                    detail: true,
+                    ..
+                },
+            ) => Some(drafts),
+            _ => None,
+        })
+    };
+    let mut type_key = |key, ms| drafts(press(&mut screen, key, ms));
+    assert_eq!(type_key(Code::Char('a'), 1000), Some(vec!["s0".into()]));
+    assert_eq!(type_key(Code::Char('b'), 1200), None);
+    assert_eq!(type_key(Code::Backspace, 1400), None);
+    assert_eq!(type_key(Code::Backspace, 1600), Some(Vec::new()));
+}
+
+// [sessions.open] A draft still protects its session after leaving detail.
+#[test]
+fn an_unsent_reply_reports_only_the_id_across_navigation() {
+    // Another reader may see Idle before this one has heard the turn ended.
+    let mut screen = pinned(false, 60);
+    screen.input(Input::Paste("Private draft".into()), 1000);
+    screen.frame();
+    screen.settle(1200);
+    assert!(screen.effects().iter().any(|effect| matches!(effect,
+        Effect::Ask(_, HomeRequest::Look { drafts, detail: true, .. })
+            if drafts == &["s0"]
+    )));
+    screen.input(Input::Key(Key::plain(Code::Esc)), 1300);
+    screen.frame();
+    screen.settle(2000);
+    assert!(screen.effects().iter().any(|effect| matches!(effect,
+        Effect::Ask(_, HomeRequest::Look { drafts, detail: false, .. })
+            if drafts == &["s0"]
+    )));
+}
+
+// [sessions.open]
+#[test]
+fn an_idle_prompt_that_finishes_drops_the_offer_and_keeps_its_draft_local() {
+    let mut screen = pinned(true, 60);
+    screen.input(Input::Paste("My draft".into()), 1000);
+    let mut s = screen.home.sessions[0].clone();
+    s.place = Place::Nowhere;
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            sessions: vec![s],
+            ..HomeChange::default()
+        }))),
+        2000,
+    );
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("FINAL ANSWER") && !shown.contains("My draft"),
+        "{shown}"
+    );
+    screen.settle(4000);
+    assert!(actions(screen.effects()).is_empty());
+    assert!(actions(press(&mut screen, Code::Enter, 5000)).is_empty());
+}
+
+// [sessions.open]
+#[test]
+fn returning_to_a_missing_answer_offers_reopening_without_reusing_a_preview() {
+    let mut screen = finished_screen(40);
+    press(&mut screen, Code::Esc, 2200);
+    screen.settle(3000);
+    screen.read_session("s0".into());
+    let shown = text(&mut screen);
+    assert!(
+        !shown.contains("First sentence") && !shown.contains("Short preview"),
+        "{shown}"
+    );
+    screen.effects();
+    let empty = Recent {
+        session: "s0".into(),
+        seq: 92,
+        more: false,
+        moments: Vec::new(),
+    };
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            recent: vec![empty],
+            ..HomeChange::default()
+        }))),
+        4000,
+    );
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Final answer unavailable") && shown.contains("Ctrl+R"),
+        "{shown}"
+    );
+    let effects = control(&mut screen, 'r', 5000);
+    let [Effect::Ask(number, HomeRequest::Open { .. })] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    screen.daemon(
+        FromDaemon::Reply(
+            *number,
+            HomeReply::Refused {
+                why: Refusal::Gone,
+                say: "No saved conversation.".into(),
+            },
+        ),
+        5300,
+    );
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("No saved conversation.") && shown.contains("Archive"),
+        "{shown}"
+    );
+    assert_eq!(draft(&screen), "Keep this draft");
+}
+
+// [sessions.live] [screen.widths]
+#[test]
+fn landing_shows_holds_and_merges_until_a_request_needs_input() {
+    use vapor_proto::home::TurnEnd;
+    for cols in [40, 60, 80, 120] {
+        let mut home = sample::busy();
+        home.sessions.truncate(1);
+        home.needs.clear();
+        home.live.clear();
+        home.recently_closed = 0;
+        let s = &mut home.sessions[0];
+        s.title = "Publish".into();
+        s.state = SessionState::Done;
+        s.turn_end = Some(TurnEnd::Landing);
+        s.summary = "demo/app#7 held · demo/app#8 merging".into();
+        let mut screen = opened(home, true, cols, 39);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Landing") && shown.contains("1 landing"),
+            "{cols}\n{shown}"
+        );
+        let tap = session_tap(&mut screen, "s0");
+        screen.input(tap, 1000);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("#7 held") && shown.contains("#8 merging"),
+            "{cols}\n{shown}"
+        );
+        let mut session = screen.home.sessions[0].clone();
+        session.turn_end = Some(TurnEnd::Input);
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version: screen.home.version + 1,
+                sessions: vec![session],
+                ..HomeChange::default()
+            }))),
+            2000,
+        );
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Waiting for your input")
+                && !shown.contains("#7 held")
+                && !shown.contains("Landing"),
+            "{cols}\n{shown}"
+        );
+    }
+}
+
 // [sessions.open] [screen.widths] [screen.tap]
 #[test]
 fn session_column_keeps_the_list_and_switches_drafts_by_id() {
     for width in [40, 60, 80, 91, 92, 120, 176, 240] {
         let mut home = sample::busy();
         home.needs.clear();
+        home.sessions.truncate(2);
         let mut screen = opened(home, true, width, 42);
         screen.input(Input::Paste("Start something else".into()), 500);
         let tap = session_tap(&mut screen, "s0");
@@ -745,10 +1440,23 @@ fn session_column_keeps_the_list_and_switches_drafts_by_id() {
                 .find(|r| r.key == "reply")
                 .unwrap();
             assert_eq!((reply.region, reply.margins), (Region::Side, side));
+            if width < 219 {
+                assert!(
+                    !screen
+                        .frame()
+                        .rows
+                        .iter()
+                        .any(|row| row.region == Region::Tiles)
+                );
+                press(&mut screen, Code::Esc, 1500);
+            }
             let tap = session_tap(&mut screen, "s1");
             screen.input(tap, 2000);
             assert_eq!(screen.reading_session(), Some("s1"));
             assert!(!text(&mut screen).contains("First draft"));
+            if width < 219 {
+                press(&mut screen, Code::Esc, 2500);
+            }
             let tap = session_tap(&mut screen, "s0");
             screen.input(tap, 3000);
             assert!(text(&mut screen).contains("First draft"));
@@ -885,5 +1593,171 @@ fn session_work_follows_its_owner_without_replacing_a_reply() {
     assert!(
         shown.contains("Offline") && !shown.contains("Check the log") && shown.contains("Draft"),
         "{shown}"
+    );
+}
+
+// [sessions.open] No summary grant is needed to read the selected reply.
+#[test]
+fn opencode_latest_follows_a_finished_session_and_an_interrupted_turn() {
+    for cols in [40, 60, 80, 120, 240] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        home.chapters.clear();
+        home.recent.clear();
+        let session = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
+        session.client = Client::OpenCode;
+        session.state = SessionState::Done;
+        session.summary.clear();
+        let mut screen = opened(home, true, cols, 32);
+        screen.frame();
+        screen.read_session("s0".into());
+        screen.frame();
+        assert!(actions(screen.effects()).is_empty());
+        let mut recent = Recent {
+            session: "s0".into(),
+            seq: 1,
+            more: false,
+            moments: Vec::new(),
+        };
+        for (ask, kind, reply) in [
+            ("Test the fix", MomentKind::Said, "Two tests passed."),
+            ("Repeat the run", MomentKind::Update, "Turn interrupted."),
+        ] {
+            for (kind, msg) in [(MomentKind::Asked, ask), (kind, reply)] {
+                recent.moments.push(
+                    serde_json::from_value(serde_json::json!({
+                        "kind":kind,"text":msg,"at":sample::NOW
+                    }))
+                    .unwrap(),
+                );
+            }
+            recent.seq += 1;
+            screen.daemon(
+                FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                    version: screen.home.version + 1,
+                    recent: vec![recent.clone()],
+                    ..HomeChange::default()
+                }))),
+                1000 * recent.seq,
+            );
+            let shown = text(&mut screen);
+            assert!(
+                shown.contains(ask)
+                    && shown.contains(reply)
+                    && !shown.contains("No answer to show yet"),
+                "{cols}\n{shown}"
+            );
+            if kind == MomentKind::Update {
+                assert!(
+                    shown.contains("PREVIOUS ANSWER") && shown.contains("Two tests passed."),
+                    "{cols}\n{shown}"
+                );
+            }
+            let ms = 1000 * recent.seq;
+            press(&mut screen, Code::Tab, ms + 100);
+            let history = text(&mut screen);
+            assert!(
+                history.contains("SUMMARY")
+                    && history.contains(reply)
+                    && history.contains("Test the fix"),
+                "{cols}\n{history}"
+            );
+            press(&mut screen, Code::Tab, ms + 200);
+            if kind == MomentKind::Update {
+                assert!(text(&mut screen).contains(reply));
+            }
+            press(&mut screen, Code::Tab, ms + 300);
+            let saved = screen.save(None).home.unwrap();
+            assert!(saved.recent.is_empty());
+            assert!(saved.session("s0").unwrap().summary.is_empty());
+        }
+    }
+}
+
+// [sessions.live] A visible row needs the latest turn even before it is opened.
+#[test]
+fn opencode_done_rows_request_a_preview_for_the_local_summary() {
+    for cols in [40, 60, 80] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        home.chapters.clear();
+        home.recent.clear();
+        home.sessions.truncate(1);
+        let session = &mut home.sessions[0];
+        session.client = Client::OpenCode;
+        session.state = SessionState::Done;
+        session.summary.clear();
+        let mut screen = opened(home, true, cols, 40);
+        screen.frame();
+        screen.settle(1_000);
+        assert!(
+            screen.effects().iter().any(|effect| matches!(
+                effect, Effect::Ask(_, HomeRequest::Look { sessions, detail: false, .. })
+                    if sessions == &["s0"]
+            )),
+            "{cols}\n{}",
+            text(&mut screen)
+        );
+        let preview = serde_json::from_value(serde_json::json!({
+            "session":"s0", "seq":1,
+            "moments":[{"kind":"said","at":sample::NOW,"text":"**Build passed.**\n\nDetails below."}]
+        })).unwrap();
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version: screen.home.version + 1,
+                recent: vec![preview],
+                ..HomeChange::default()
+            }))),
+            2_000,
+        );
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Build passed.") && !shown.contains("Details below."),
+            "{cols}\n{shown}"
+        );
+    }
+}
+
+// [sessions.live] Closed results arrive separately from the live sessions.
+#[test]
+fn opencode_closed_rows_request_a_preview_without_reopening() {
+    let mut home = sample::quiet();
+    home.recently_closed = 1;
+    let mut session = sample::busy().sessions.remove(0);
+    session.client = Client::OpenCode;
+    session.state = SessionState::Closed;
+    session.summary.clear();
+    let mut screen = opened(home, true, 60, 32);
+    screen.frame();
+    screen.move_to(Which::Sessions);
+    screen.stale = true;
+    screen.frame();
+    let request = press(&mut screen, Code::Enter, 1000)
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(n, HomeRequest::FindClosed { .. }) => Some(n),
+            _ => None,
+        })
+        .unwrap();
+    let found = HomeReply::Found {
+        sessions: vec![session],
+        chapters: Vec::new(),
+    };
+    screen.daemon(FromDaemon::Reply(request, found), 1500);
+    screen.frame();
+    screen.settle(2000);
+    let effects = screen.effects();
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect, Effect::Ask(_, HomeRequest::Look { sessions, detail: false, .. })
+                if sessions == &["s0"]
+        )),
+        "{}",
+        text(&mut screen)
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Ask(_, HomeRequest::Open { .. })))
     );
 }

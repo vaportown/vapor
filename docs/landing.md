@@ -9,6 +9,8 @@ vapor land --list
 
 Pass the pull request number or full GitHub URL to select a different request. Use `vapor land --no-merge --wait` outside a wrapped session to wait for the result in the foreground. Before a merge, a confirmed check failure, conflict, blocked merge, or cancellation gives a nonzero exit. If Vapor learns of a merge and a failed check together, it reports both and exits with status 0 because the pull request merged.
 
+GitHub can hold a fork workflow before the first check appears. If Vapor reports `action_required`, inspect the workflow on GitHub. The `--wait` command exits with status 1. Vapor keeps watching the commit and leaves workflow approval to GitHub.
+
 When you use `--wait` in a Vapor session, the command confirms receipt of the result. If the daemon restarts before confirmation, it sends any pending notification to that session’s inbox. Starting a new conversation clears pending notifications from the previous one. You can still cancel the watch from that session with `vapor land --cancel <url>`.
 
 Vapor stops watching an unmerged pull request after 24 hours, even while it waits for approval. It tells the watching sessions how to restart. Run `vapor land --no-merge <url>` to watch again. After review and approval, use `vapor land --merge <url> --head <reviewed-commit> --base <branch>`.
@@ -33,6 +35,8 @@ A session can check the destination before publishing and verify the live base a
 vapor land preference https://github.com/example/api main
 vapor land preference https://github.com/example/api/pull/7
 ```
+
+In a session, the reply explains the next step. `preference none` means you have no saved stopping point for that destination. If you already authorized pushing a branch and opening a draft, the agent can do both without asking again. A request to keep this change local takes priority. A saved preference grants no permission to merge, release, or deploy.
 
 When the saved preference stops before merge, Vapor refuses new merge requests from sessions and your own shell. Change or clear the preference before requesting a merge. Publishing and review depend on the agent following your instructions. Changing the preference leaves active watches and queued merges alone.
 
@@ -62,7 +66,7 @@ Vapor checks the ID of the GitHub event that enabled auto-merge. It withdraws it
 
 If GitHub doesn’t confirm the withdrawal, Vapor retries every 30 seconds until 120 attempts have failed. Time asleep doesn’t count. Then it warns the sessions still watching, or you if none remain. The pull request may still merge. To stop it, choose **Disable auto-merge** on GitHub or remove the pull request from the merge queue.
 
-To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`. To watch a single GitHub Actions workflow run or schedule recurring check-ins across login and client switches, use [session monitors](monitors.md).
+To [follow longer reviews](session-messaging-and-pr-shepherd.md), use `vapor prs track <url>`, `vapor prs list`, and `vapor prs sweep`. For one GitHub Actions run, use a [monitor](monitors.md) to wake this conversation or a [mission](missions.md#choose-what-wakes-the-mission) for a report after it closes.
 
 ## Check a mission worker’s branch
 

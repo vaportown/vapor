@@ -39,16 +39,20 @@ use vapor_home::voice::Voice;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
     Answer, Choice, Client, Effort, Family, Home, HomeEvent, HomeReply, HomeRequest, Instead,
-    LoginState, Need, NeedKind, Outlook, Reply, Rex, Room, SessionState, Target,
+    LoginState, MomentKind, Need, NeedKind, Outlook, Reply, Rex, Room, SessionState, Target,
 };
 use vapor_proto::views::{Edit, Subject, Submission, View};
 
-/// To the question in the queue, to its last answer, and the key that speaks.
-const SPEAK: &str = "down down right right right f2";
+/// From the first answer to Other, then the key that speaks.
+const SPEAK: &str = "right right right f2";
+
+/// Up wraps past Mission and the four connections to payments. The number
+/// of model rows above payments depends on the width.
+const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
-     [--state careful|queue|needs|twenty|long-request|spoken|download|offline|prompt]
+     [--frame N] [--state busy|view|proposal|widgets|activity|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
+     [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
@@ -67,6 +71,8 @@ struct Shot {
     color: bool,
     overlay: Option<String>,
     state: String,
+    /// Which request a queue capture starts on, counting from zero.
+    request: usize,
     text: Option<String>,
     /// Words on screen to tap, before the keys. `@claude-b` is the login with this ID.
     tap: String,
@@ -87,6 +93,7 @@ impl Default for Shot {
             color: false,
             overlay: None,
             state: "busy".into(),
+            request: 0,
             text: None,
             tap: String::new(),
             keys: String::new(),
@@ -145,6 +152,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("proposal", "proposal", "", "", ""),
         ("widgets", "widgets", "", "", ""),
         ("activity", "activity", "", "", ""),
+        ("landing", "landing", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("unlocked", "unlocked", "", "", ""),
@@ -161,13 +169,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("connections", "connections", "", "tab down", ""),
         ("choose-connection", "connections", "", "tab", ""),
         ("mixed", "mixed", "", "tab", ""),
-        (
-            "mixed-connection",
-            "mixed",
-            "",
-            "tab down down down down",
-            "",
-        ),
+        ("mixed-connection", "mixed", "", MIXED_CONNECTION, ""),
         ("bound", "bound", "", "tab", ""),
         ("blocked", "blocked", "", "tab", ""),
         ("managed", "managed", "", "tab", ""),
@@ -191,6 +193,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let large = [
         ("busy", "busy", "", "", ""),
         ("activity", "activity", "", "", ""),
+        ("landing", "landing", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
         ("unlocked", "unlocked", "", "", ""),
@@ -205,13 +208,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("connections", "connections", "", "tab down", ""),
         ("choose-connection", "connections", "", "tab", ""),
         ("mixed", "mixed", "", "tab", ""),
-        (
-            "mixed-connection",
-            "mixed",
-            "",
-            "tab down down down down",
-            "",
-        ),
+        ("mixed-connection", "mixed", "", MIXED_CONNECTION, ""),
         ("bound", "bound", "", "tab", ""),
         ("blocked", "blocked", "", "tab", ""),
         ("managed", "managed", "", "tab", ""),
@@ -254,10 +251,12 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let needs = [
         ("queue", "queue", "", "", ""),
         ("needs", "needs", "", "", ""),
-        ("needs-edit", "needs", "", "down", ""),
-        ("needs-question", "needs", "", "down down", ""),
-        ("needs-sign-in", "needs", "", "down down down", ""),
-        ("needs-twenty", "twenty", "", "down down down", ""),
+        ("needs-edit", "needs", "", "", ""),
+        ("needs-question", "needs", "", "", ""),
+        ("needs-dialog", "dialog", "", "", ""),
+        ("needs-dialog-read", "dialog", "Read message", "", ""),
+        ("needs-sign-in", "needs", "", "", ""),
+        ("needs-twenty", "twenty", "", "", ""),
         ("needs-long", "long-request", "", "", ""),
         ("needs-long-read", "long-request", "", "enter", ""),
         ("needs-spoken", "spoken", "", SPEAK, ""),
@@ -268,6 +267,8 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         (54, 24, false),
         (54, 40, false),
         (84, 40, false),
+        (219, 14, false),
+        (219, 32, false),
     ];
     // What Vapor does by itself, before the first session and later.
     let settings = [
@@ -331,13 +332,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let missions = [
         ("missions", "busy", "", "", ""),
         ("missions-all", "busy", "5 active", "", ""),
-        (
-            "missions-details",
-            "busy",
-            "5 active",
-            "home down right",
-            "",
-        ),
+        ("missions-details", "busy", "5 active", "home enter", ""),
         ("missions-rough", "rough", "5 active", "", ""),
         ("missions-uncounted", "uncounted", "5 active", "", ""),
     ];
@@ -355,7 +350,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     // The list of the sessions in all of its forms, in panes that people have.
     let list = [
         ("list", "busy", "", "", ""),
-        ("list-team", "team", "Fix the flaky", "", ""),
+        ("list-team", "team", "Fix upload", "", ""),
         ("list-answered", "answered", "", "", ""),
         ("list-one", "one", "", "", ""),
         ("list-many", "many", "", "", ""),
@@ -364,7 +359,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("list-old-daemon", "old-daemon", "", "", ""),
         ("list-projects", "projects", "", "", ""),
         ("list-closed", "busy", "closed in the last", "", ""),
-        ("list-chapters", "busy", "Draft the 2.4", "right", ""),
+        ("list-chapters", "busy", "Draft", "", ""),
         ("list-outside", "busy", "Outside Rex", "", ""),
     ];
     let real = [
@@ -460,6 +455,12 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
                 rows,
                 light,
                 state: state.into(),
+                request: match view {
+                    "needs-edit" => 1,
+                    "needs-question" | "needs-spoken" | "needs-download" => 2,
+                    "needs-sign-in" | "needs-twenty" => 3,
+                    _ => 0,
+                },
                 tap: tap.into(),
                 keys: keys.into(),
                 point: point.into(),
@@ -591,8 +592,11 @@ impl Shot {
             }
             "team" => (team(), ""),
             "activity" => (activity(), ""),
+            "landing" => (landing(), ""),
             "projects" => (projects(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
+            "eleven" => (sample::eleven(), ""),
+            "too-soon" => (sample::too_soon(), ""),
             "evening" => (sample::evening(), ""),
             "prompt" | "voice" | "voice-paused" | "voice-asks" | "voice-denied" => (people(), ""),
             "started" => (people(), "Fix the flaky upload test"),
@@ -605,6 +609,7 @@ impl Shot {
             "morning" => (sample::morning(41), ""),
             "rough" => (sample::rough(), ""),
             "needs" | "spoken" | "download" => (needs(), "Fix the flaky upload test"),
+            "dialog" => (dialog(), ""),
             "twenty" => (twenty(), ""),
             "long-request" => (long_request(), ""),
             "site" => (site(), "Fix the flaky upload test"),
@@ -685,7 +690,7 @@ impl Shot {
                 _ => WakeMode::Automatic,
             };
         }
-        if home.usage.curve.is_some() {
+        if home.usage.curve.is_some() || self.state == "too-soon" {
             use vapor_proto::home::{TokenRate, Trend};
             home.usage.rates = Some([
                 TokenRate {
@@ -751,6 +756,7 @@ impl Shot {
         let queue = Queue::default().with_voice(voice.clone(), true);
         parts[Which::Queue as usize] = Box::new(queue);
         let heard = heard(&self.state);
+        let request = home.needs.get(self.request).map(vapor_home::queue::key);
         let saved = Saved::new(Some(home.clone()), serde_json::Map::new(), None);
         let mut screen = Screen::new(parts, Some(saved), None);
         screen.clock(sample::NOW, 0);
@@ -771,6 +777,7 @@ impl Shot {
             screen.input(input, ms);
             screen.frame();
             ms += 1_000;
+            ms
         };
         let text = self.text.as_deref().unwrap_or(text);
         if !text.is_empty() {
@@ -805,6 +812,7 @@ impl Shot {
         let queue = [
             "queue",
             "needs",
+            "dialog",
             "twenty",
             "long-request",
             "spoken",
@@ -812,6 +820,18 @@ impl Shot {
         ];
         if queue.contains(&self.state.as_str()) {
             give(&mut screen, Input::Key(Key::plain(Code::Down)));
+            // The same request can be one or several Down presses away.
+            if self.request > 0 {
+                let target = request.ok_or("Missing sample request")?;
+                let reached = (0..usize::from(self.rows) * self.request).any(|_| {
+                    give(&mut screen, Input::Key(Key::plain(Code::Down)));
+                    let frame = screen.frame();
+                    frame.target().is_some_and(|i| frame.rows[i].key == target)
+                });
+                if !reached {
+                    return Err(format!("Down did not reach request {}", self.request).into());
+                }
+            }
         }
         // Follow the bottom tabs before looking for a row. Login codes also
         // occur in the prompt and in session rows.
@@ -830,6 +850,14 @@ impl Shot {
         if !self.tap.is_empty() {
             // The words may be below the end of a short pane. A high one has other words.
             let rows = self.rows.max(HIGH - 1);
+            // Expand compact Usage before looking for a login. Its letters
+            // also appear on the session cards above the chart.
+            screen.resize(self.cols, rows);
+            if tab == Some("Usage")
+                && let Ok((col, row)) = find(&mut screen, rows, "USAGE")
+            {
+                give(&mut screen, Input::Tap { col, row });
+            }
             // Wrapping can put a session below the last visible row.
             // Try a taller window before giving up on a capture.
             let mut locate = |rows| {
@@ -843,12 +871,13 @@ impl Shot {
             give(&mut screen, Input::Tap { col, row });
             screen.resize(self.cols, self.rows);
         }
+        let mut after_keys = 20_000;
         for name in self.keys.split_whitespace() {
-            give(&mut screen, Input::Key(key(name)?));
+            after_keys = after_keys.max(give(&mut screen, Input::Key(key(name)?)));
         }
         if !heard.is_empty() {
             heard.iter().for_each(|line| voice.say(line));
-            screen.learned(20_000);
+            screen.learned(after_keys);
         }
         if self.state == "started" {
             for effect in screen.effects() {
@@ -1054,15 +1083,44 @@ fn activity() -> Home {
     home
 }
 
+/// Two agents at work above four pull requests that are landing.
+fn landing() -> Home {
+    let mut home = activity();
+    home.live.truncate(2);
+    let pulls = [
+        (
+            "Choose a layout for the settings page",
+            "demo/site#8 checks passed",
+        ),
+        (
+            "Compare the two map libraries",
+            "demo/maps#17 2/3 checks passed",
+        ),
+        (
+            "Publish the release notes",
+            "demo/site#9 checks passed · demo/docs#103 merging",
+        ),
+        (
+            "Check the migration on a fresh database",
+            "demo/api#42 checks running after a failure",
+        ),
+    ];
+    for (s, (title, summary)) in home.sessions[3..].iter_mut().zip(pulls) {
+        s.title = title.into();
+        s.state = SessionState::Done;
+        s.turn_end = Some(vapor_proto::home::TurnEnd::Landing);
+        s.summary = summary.into();
+    }
+    home
+}
+
 /// Two agents at work and one finished while a command repeats.
 fn team() -> Home {
     use vapor_proto::home::{Moment, MomentKind::*};
     let mut home = sample::busy();
-    home.sessions
-        .iter_mut()
-        .find(|s| s.id == "s0")
-        .unwrap()
-        .summary = "The retry failed in three of 50 runs.".into();
+    let upload = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
+    upload.title = "Fix upload".into();
+    upload.summary = "The retry failed in three of 50 runs.".into();
     let recent = home.recent.iter_mut().find(|r| r.session == "s0").unwrap();
     let mut add = |kind, text: &str, open| {
         recent.moments.push(Moment {
@@ -1222,6 +1280,29 @@ fn needs() -> Home {
         let session = sessions.find(|session| need.session.as_ref() == Some(&session.id));
         need.client = session.map(|session| session.client);
     }
+    home
+}
+
+/// The client only reported a dialog. The latest update ends with a question.
+fn dialog() -> Home {
+    let mut home = needs();
+    let prompt = &mut home.needs[0];
+    prompt.kind = NeedKind::CheckSession;
+    prompt.text = vapor_proto::CLIENT_DIALOG.into();
+    prompt.reply = Reply::Pane;
+    prompt.care = false;
+    prompt.held = None;
+    let recent = home
+        .recent
+        .iter_mut()
+        .find(|r| Some(&r.session) == prompt.session.as_ref())
+        .unwrap();
+    let last = recent.moments.last_mut().unwrap();
+    last.kind = MomentKind::Update;
+    last.text = "The test run finished. Both hosts accepted the new key.\n\n\
+        The backup host uses the old key for its nightly upload. I can switch it after the next upload, \
+        or I can pause the job for a minute and switch it today.\n\n\
+        Should I wait for the next upload or pause the job?".into();
     home
 }
 

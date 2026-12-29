@@ -5,7 +5,7 @@
 //! The TUI and this reader connect to that one server. No server discovery,
 //! listening address override, shared password, plugin, or saved permission.
 
-use super::{START, login, peer};
+use super::{Activity, START, Target, login, peer};
 use crate::VaporClient;
 use base64::{
     Engine as _,
@@ -24,10 +24,31 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     net::TcpStream,
     process::Child,
-    sync::watch,
+    sync::{broadcast, watch},
     time::{sleep, timeout},
 };
 use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL};
+
+// Include the user, at most 24 model steps, the idle marker, and room for
+// another prompt to arrive while OpenCode commits the final message.
+const MESSAGES: &str = "message?order=desc&limit=32";
+
+const DEFAULT_RESPONSE_LIMIT: usize = 128 * 1024;
+
+fn session_request(conversation: &str, route: &str) -> (String, usize) {
+    if route.is_empty() {
+        return (
+            format!("/api/session/{conversation}"),
+            DEFAULT_RESPONSE_LIMIT,
+        );
+    }
+    let limit = if route == MESSAGES {
+        2 * 1024 * 1024
+    } else {
+        DEFAULT_RESPONSE_LIMIT
+    };
+    (format!("/api/session/{conversation}/{route}"), limit)
+}
 
 pub(super) struct Server {
     process: Child,
@@ -60,6 +81,30 @@ fn address(line: &[u8]) -> Option<SocketAddr> {
     let url = data["url"].as_str()?.trim_end_matches('/');
     let port = url.strip_prefix("http://127.0.0.1:")?.parse::<u16>().ok()?;
     (port > 0).then(|| (Ipv4Addr::LOCALHOST, port).into())
+}
+
+// OpenCode can publish its built-in models before it applies the provider
+// configuration. The TUI submits --prompt as soon as it sees any model.
+async fn wait_for_model(
+    provider: &str,
+    model: &str,
+    mut read: impl AsyncFnMut() -> Option<Value>,
+) -> Result<(), &'static str> {
+    timeout(Duration::from_secs(30), async {
+        let mut delay = Duration::from_millis(25);
+        loop {
+            if let Some(current) = read().await
+                && current["providerID"] == provider
+                && current["id"] == model
+            {
+                return;
+            }
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(500));
+        }
+    })
+    .await
+    .map_err(|_| "OpenCode couldn't load the selected model. Vapor sent no prompt. Start the session again.")
 }
 
 impl Server {
@@ -111,10 +156,22 @@ impl Server {
     pub(super) fn pid(&self) -> u32 {
         self.endpoint.pid
     }
-    pub(super) fn connect(&self, tui: &mut Command) {
+    pub(super) async fn connect(
+        &mut self,
+        tui: &mut Command,
+        target: &Target,
+    ) -> Result<(), &'static str> {
+        let provider = target.provider();
+        let model = target.model();
+        eprintln!("Starting OpenCode with {provider}/{model}…");
+        tokio::select! {
+            _ = self.process.wait() => return Err(START),
+            ready = wait_for_model(provider, model, || self.endpoint.exchange("/api/model/default", None, DEFAULT_RESPONSE_LIMIT)) => ready?,
+        }
         tui.arg("--server")
             .arg(format!("http://{}", self.endpoint.address))
             .env("OPENCODE_PASSWORD", &self.endpoint.password);
+        Ok(())
     }
     pub(super) fn endpoint(&self) -> Endpoint {
         self.endpoint.clone()
@@ -125,13 +182,56 @@ impl Server {
     }
 }
 
+// The default applies to fresh sessions. OpenCode keeps a model on each
+// saved conversation and can retain it after it leaves the catalog.
+fn resume_model(
+    row: &Value,
+    session: &str,
+    folder: &str,
+    provider: &str,
+    model: &str,
+) -> Option<bool> {
+    if row["id"] != session
+        || !row["parentID"].is_null()
+        || row["location"]["directory"] != folder
+        || row["model"]["providerID"] != provider
+    {
+        return None;
+    }
+    let matches = row["model"]["id"].as_str()? == model;
+    if !matches && row["time"]["busy"].as_u64().unwrap_or(0) > row["time"]["idle"].as_u64()? {
+        return None;
+    }
+    Some(matches)
+}
+
 impl Endpoint {
+    pub(super) async fn resume(&self, provider: &str, model: &str) -> Result<(), &'static str> {
+        const MISSING: &str = "Vapor couldn’t verify the saved OpenCode session and model. Reopen the session from its original folder.";
+        let folder = std::env::current_dir()
+            .and_then(|p| p.canonicalize())
+            .map_err(|_| MISSING)?;
+        let folder = folder.to_str().ok_or(MISSING)?;
+        let check = |row: &Value| resume_model(row, &self.conversation, folder, provider, model);
+        if check(&self.request("", None).await.ok_or(MISSING)?).ok_or(MISSING)? {
+            return Ok(());
+        }
+        let choice = json!({"model":{"providerID":provider,"id":model}});
+        // A lost receipt must not submit a prompt or repeat the change.
+        let _ = self.request("model", Some(choice)).await;
+        match self.request("", None).await.as_ref().and_then(check) {
+            Some(true) => Ok(()),
+            _ => Err(MISSING),
+        }
+    }
+
     async fn request(&self, path: &str, body: Option<Value>) -> Option<Value> {
-        timeout(Duration::from_secs(2), self.exchange(path, body))
+        let (path, limit) = session_request(&self.conversation, path);
+        timeout(Duration::from_secs(2), self.exchange(&path, body, limit))
             .await
             .ok()?
     }
-    async fn exchange(&self, path: &str, body: Option<Value>) -> Option<Value> {
+    async fn exchange(&self, path: &str, body: Option<Value>, limit: usize) -> Option<Value> {
         let socket = TcpStream::connect(self.address).await.ok()?;
         let local = socket.local_addr().ok()?;
         let pid = self.pid;
@@ -164,7 +264,7 @@ impl Endpoint {
         };
         let req = Request::builder()
             .method(if write { "POST" } else { "GET" })
-            .uri(format!("/api/session/{}/{path}", self.conversation))
+            .uri(path)
             .header(header::HOST, address.to_string())
             .header(header::AUTHORIZATION, format!("Basic {auth}"))
             .header(header::CONTENT_TYPE, "application/json")
@@ -182,7 +282,7 @@ impl Endpoint {
             if res.status() != 200 {
                 return None;
             }
-            let bytes = Limited::new(res.into_body(), 128 * 1024)
+            let bytes = Limited::new(res.into_body(), limit)
                 .collect()
                 .await
                 .ok()?
@@ -192,6 +292,39 @@ impl Endpoint {
         };
         tokio::pin!(response);
         tokio::select! {reply=&mut response=>reply,end=conn=>{end.ok()?;response.await}}
+    }
+
+    // [work.request] The broker can settle a charge even if the person
+    // interrupted the turn. Wait for OpenCode to confirm its own outcome.
+    // This reads only the private server and never starts another model step.
+    pub(super) async fn followups(
+        &self,
+        mut stops: broadcast::Receiver<(u64, String)>,
+        provider: &str,
+        on_answer: impl Fn(vapor_proto::work::Answer),
+    ) {
+        loop {
+            let (started_ms, model) = match stops.recv().await {
+                Ok(stop) => stop,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+            for pause in [40, 160, 600] {
+                sleep(Duration::from_millis(pause)).await;
+                let Some(messages) = self.request(MESSAGES, None).await else {
+                    continue;
+                };
+                let Some((request, response)) =
+                    super::answers::settled(&messages, started_ms, &model, provider)
+                else {
+                    continue;
+                };
+                if let Some(answer) = vapor_core::obligations::extract(request, &response) {
+                    on_answer(answer);
+                }
+                break;
+            }
+        }
     }
 }
 
@@ -356,11 +489,12 @@ enum Delivery {
     Returned,
 }
 
-fn poll_delay(active: bool, empty: usize) -> Option<Duration> {
+fn poll_delay(active: Activity, empty: usize) -> Option<Duration> {
     match (active, empty) {
+        (Activity::Starting | Activity::Retrying { .. } | Activity::Failed(_), _) => None,
         (_, 0..=3) => Some(Duration::from_millis(650)),
-        (true, _) => Some(Duration::from_secs(5)),
-        (false, _) => None,
+        (Activity::Working, _) => Some(Duration::from_secs(5)),
+        (Activity::Idle, _) => None,
     }
 }
 
@@ -417,13 +551,13 @@ impl Endpoint {
         delivery
     }
 
-    // A second true can be the start of a tool call. Short polling covers
+    // A second Working can be the start of a tool call. Short polling covers
     // the common case. A slow tool can keep a question pending for longer.
     pub(super) async fn watch(
         &self,
         client: VaporClient,
         session: String,
-        mut works: watch::Receiver<bool>,
+        mut works: watch::Receiver<Activity>,
     ) {
         let mut seen = std::collections::HashSet::new();
         let mut empty = 4;
@@ -481,11 +615,89 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [work.request]
+    #[test]
+    fn only_message_history_can_exceed_the_form_limit() {
+        let session = "ses_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(
+            session_request(session, ""),
+            (format!("/api/session/{session}"), 128 * 1024)
+        );
+        assert_eq!(
+            session_request(session, "model"),
+            (format!("/api/session/{session}/model"), 128 * 1024)
+        );
+        let (path, limit) = session_request(session, MESSAGES);
+        assert_eq!(path, format!("/api/session/{session}/{MESSAGES}"));
+        let page = format!(r#"{{"data":[{{"text":"{}"}}]}}"#, "x".repeat(128 * 1024));
+        assert!(page.len() <= limit);
+        assert_eq!(limit, 2 * 1024 * 1024);
+        for route in [
+            "form",
+            "permission",
+            "form/reply",
+            "message",
+            "message?limit=32",
+        ] {
+            let (_, limit) = session_request(session, route);
+            assert_eq!(limit, 128 * 1024);
+            assert!(page.len() > limit);
+        }
+    }
+
+    // [prompt.choice]
+    #[tokio::test(start_paused = true)]
+    async fn the_first_prompt_waits_for_the_selected_provider_and_model() {
+        let mut defaults = [
+            None,
+            Some(json!({"providerID":"opencode","id":"big-pickle"})),
+            Some(json!({"providerID":"ollama","id":"lab/model"})),
+            Some(json!({"providerID":"openrouter","id":"lab/other"})),
+            Some(json!({"providerID":"openrouter","id":"lab/model"})),
+        ]
+        .into_iter();
+        wait_for_model("openrouter", "lab/model", async || defaults.next().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(defaults.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_model_or_a_stalled_server_stops_the_launch() {
+        let malformed = async || Some(json!({"providerID":"ollama","id":1}));
+        assert!(wait_for_model("ollama", "1", malformed).await.is_err());
+        assert!(
+            wait_for_model("ollama", "local:1", std::future::pending)
+                .await
+                .is_err()
+        );
+    }
+
     #[test]
     fn late_questions_and_unsent_forms_are_polled_while_the_tool_is_running() {
-        assert_eq!(poll_delay(false, 4), None);
-        assert_eq!(poll_delay(true, 4), Some(Duration::from_secs(5)));
-        assert_eq!(poll_delay(true, 0), Some(Duration::from_millis(650)));
+        for state in [
+            Activity::Starting,
+            Activity::Idle,
+            Activity::Failed("Stopped"),
+        ] {
+            assert_eq!(poll_delay(state, 4), None);
+        }
+        assert_eq!(poll_delay(Activity::Failed("Stopped"), 0), None);
+        let retrying = Activity::Retrying {
+            reason: "Try again",
+            until: tokio::time::Instant::now() + Duration::from_secs(2),
+        };
+        assert_eq!(poll_delay(retrying, 0), None);
+        assert_eq!(poll_delay(retrying, 4), None);
+        assert_eq!(
+            poll_delay(Activity::Working, 4),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            poll_delay(Activity::Working, 0),
+            Some(Duration::from_millis(650))
+        );
     }
 
     #[test]
@@ -511,6 +723,33 @@ mod tests {
             "https://example.com",
         ] {
             assert!(address(json!({"url":bad}).to_string().as_bytes()).is_none());
+        }
+    }
+
+    // [sessions.reopen] An approved replacement may only change an idle
+    // conversation in this folder, on the same source.
+    #[test]
+    fn resume_checks_the_session_before_changing_its_model() {
+        let mut row = json!({"id":"ses_here","location":{"directory":"/work"},
+            "time":{"idle":42,"busy":21},
+            "model":{"providerID":"openrouter","id":"old/model"}});
+        let check = |row: &Value| resume_model(row, "ses_here", "/work", "openrouter", "new/model");
+        assert_eq!(check(&row), Some(false));
+        row["time"]["busy"] = json!(50);
+        assert_eq!(check(&row), None);
+        row["time"]["idle"] = json!(60);
+        row["model"]["id"] = json!("new/model");
+        assert_eq!(check(&row), Some(true));
+        for (key, value) in [
+            ("id", json!("ses_elsewhere")),
+            ("parentID", json!("ses_parent")),
+            ("location", json!({"directory":"/elsewhere"})),
+            ("model", json!({"providerID":"ollama","id":"new/model"})),
+            ("model", json!({})),
+        ] {
+            let mut changed = row.clone();
+            changed[key] = value;
+            assert_eq!(check(&changed), None);
         }
     }
 }

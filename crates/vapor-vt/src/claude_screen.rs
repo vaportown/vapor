@@ -110,7 +110,7 @@ pub(crate) struct FolderReading {
 /// `columns` wide. The client pads its text by a column on each side and wraps a paragraph
 /// only where its next word does not fit, so a row with room left for that word ended its
 /// paragraph.
-fn wraps_onto(row: &str, next: &str, columns: usize) -> bool {
+pub(crate) fn wraps_onto(row: &str, next: &str, columns: usize) -> bool {
     let word = next.split(' ').next().unwrap_or_default();
     text_width(row.trim()) + 1 + text_width(word) > columns.saturating_sub(2 * indent(row))
 }
@@ -593,6 +593,18 @@ impl crate::VtScreen {
             })
     }
 
+    /// Whether the editor is empty and writes to somebody else than the conversation: to the agent
+    /// whose transcript is open, or to the person's team. Nothing for the conversation may be typed
+    /// there, also when a limit has stopped the session.
+    #[must_use]
+    pub fn claude_writes_elsewhere(&self) -> bool {
+        let lines = self.visible_lines();
+        self.frame_complete()
+            && self.drawn_since_resize()
+            && own_words(self, &lines)
+                .is_some_and(|(row, at)| begin_like(&lines[row][at..], &ELSEWHERE))
+    }
+
     /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
     /// back into the editor after the next prompt, and a menu can hide it there. So only an empty
     /// editor without the client's words says that it is gone. `None` when the screen doesn't tell.
@@ -922,9 +934,38 @@ const FAILURE_HINTS: [&str; 4] = [
     "Resend your message to try again",
 ];
 
+/// What Claude Code draws in its empty editor while it holds messages for the running turn. The
+/// model gets them with the next tool result, or as the next prompt.
+const HELD_HINTS: [&str; 2] = [
+    "Press up to edit queued messages",
+    "Press up to edit queued messages, Enter to send them now",
+];
+
+/// Whether `prompt` is one of [`HELD_HINTS`]. A narrow terminal cuts it off at the edge. Without
+/// ink these can be the person's words, so only a running turn makes them the client's.
+fn held_hint(prompt: &str) -> bool {
+    const LEAST: &str = "Press up to edit queued";
+    editor_text(prompt).is_some_and(|text| {
+        HELD_HINTS.iter().any(|hint| match text.strip_suffix('…') {
+            Some(cut) => {
+                strip_prefix_norm(cut, LEAST).is_some() && strip_prefix_norm(hint, cut).is_some()
+            }
+            None => eq_norm_words(text, hint),
+        })
+    })
+}
+
+/// What stands behind Claude Code's mark. It sets a no-break space after the mark, and older
+/// clients drew a plain one.
+fn editor_text(prompt: &str) -> Option<&str> {
+    prompt
+        .strip_prefix('❯')
+        .and_then(|rest| rest.strip_prefix([' ', '\u{a0}']))
+        .map(str::trim_end)
+}
+
 /// One of Claude Code's own placeholders for an empty editor: the welcome example or a
-/// failure hint. Claude Code sets a no-break space after its mark; older clients drew a
-/// plain one.
+/// failure hint.
 ///
 /// This is for a client that draws without ink, such as one with `NO_COLOR`. [`rows`] leaves the
 /// client's words out by their dim ink, whatever they say. The client holds its insertion point on
@@ -932,11 +973,7 @@ const FAILURE_HINTS: [&str; 4] = [
 /// [`Composer::placeholder`] says where that is, and only a reader that knows the cursor
 /// counts the placeholder as an empty editor.
 fn placeholder(prompt: &str) -> bool {
-    let Some(text) = prompt
-        .strip_prefix('❯')
-        .and_then(|rest| rest.strip_prefix([' ', '\u{a0}']))
-        .map(str::trim_end)
-    else {
+    let Some(text) = editor_text(prompt) else {
         return false;
     };
     FAILURE_HINTS.iter().any(|hint| eq_norm_words(text, hint))
@@ -947,27 +984,59 @@ fn placeholder(prompt: &str) -> bool {
             })
 }
 
-/// The rows of the screen without the words that the client itself put into an empty editor: an
-/// example, or after a turn its suggestion for the next prompt. It draws them in dim ink on one
-/// row, which it cuts off at the edge, and keeps the cursor on the first letter. Typed or pasted
-/// text takes their place. Tab and the right arrow take them over, and then they have ordinary
-/// ink, as every draft has.
-pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
-    let mut lines = screen.visible_lines();
+/// How the hint begins in an editor that writes to somebody else than the conversation: to the agent
+/// whose transcript is open, also after it has finished, or to the person's team.
+const ELSEWHERE: [&str; 2] = ["Message @", "Message the team in "];
+
+/// How the client says that a message which the person takes back is about to come into the editor.
+const COMES_BACK: [&str; 1] = ["Taking your message back"];
+
+/// Whether the client's `words` begin like one of these. A narrow terminal cuts them off.
+fn begin_like(words: &str, hints: &[&str]) -> bool {
+    let words = words.trim_end();
+    hints.iter().any(|hint| {
+        words.starts_with(hint)
+            || (words.strip_suffix('…')).is_some_and(|start| hint.starts_with(start))
+    })
+}
+
+/// Where the client's own words begin in an empty editor: the row, and the byte in it. They are an
+/// example, after a turn its suggestion for the next prompt, or during one its hint about messages
+/// that it holds. It draws them in dim ink on one row, which it cuts off at the edge, and keeps the
+/// cursor on the first letter. The cursor that it draws itself shows that letter in reverse video
+/// and without dim ink. Typed or pasted text takes their place. Tab and the right arrow take them
+/// over, and then they have ordinary ink. Dictated words are dim until they are final, but the
+/// cursor stands behind them.
+fn own_words(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize, usize)> {
     let (row, col) = screen.cursor();
-    let Some((top, bottom, _)) = composer_bounds(&lines) else {
-        return lines;
-    };
-    let cells = &screen.grid()[row];
-    let mark: String = cells[..col].iter().collect();
-    if row == top + 1
+    let (top, bottom, _) = composer_bounds(lines)?;
+    let (at, first) = lines.get(row)?.char_indices().nth(col)?;
+    let mark = &lines[row][..at];
+    (row == top + 1
         && matches!(mark.trim(), "❯" | ">")
         && mark.ends_with(char::is_whitespace)
-        && cells[col] != ' '
-        && screen.dim_from(row, col)
-        && lines[row + 1..bottom].iter().all(|line| is_blank(line))
-    {
-        lines[row] = mark;
+        && first != ' '
+        && (screen.dim_from(row, col) || screen.dim_from(row, col + 1))
+        && lines[row + 1..bottom].iter().all(|line| is_blank(line)))
+    .then_some((row, at))
+}
+
+/// The rows of the screen without the client's [`own_words`], so that its editor reads as the empty
+/// one it is. Two kinds stay, because nobody may type there for the conversation: a message that
+/// comes back, and the hint of an editor that writes to somebody else. Once a limit has stopped the
+/// session, nothing is lost in that one either, and [`crate::VtScreen::claude_writes_elsewhere`]
+/// tells it apart.
+pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
+    let mut lines = screen.visible_lines();
+    if let Some((row, at)) = own_words(screen, &lines) {
+        let words = &lines[row][at..];
+        let limited = || {
+            composer_bounds(&lines)
+                .is_some_and(|(top, bottom, _)| live_notice(&lines, top, bottom).is_some())
+        };
+        if !begin_like(words, &COMES_BACK) && (!begin_like(words, &ELSEWHERE) || limited()) {
+            lines[row].truncate(at);
+        }
     }
     lines
 }
@@ -1048,13 +1117,6 @@ pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[Stri
     }
     let single_line = matches!(mark, '❯' | '>') && more.iter().all(|l| is_blank(l));
     let empty = single_line && draft.trim().is_empty();
-    // One cell a character: the first letter follows the mark and its space.
-    let placeholder = (single_line && placeholder(prompt)).then(|| {
-        (
-            top + 1,
-            lines[top + 1].chars().count() - prompt.chars().count() + 2,
-        )
-    });
     let working = status
         .iter()
         .any(|l| split_once_norm(l, "esc to interrupt").is_some())
@@ -1063,6 +1125,14 @@ pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[Stri
             .rev()
             .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
             .is_some_and(|l| is_progress_row(l));
+    // One cell a character: the first letter follows the mark and its space.
+    let ours = single_line && (placeholder(prompt) || (working && held_hint(prompt)));
+    let placeholder = ours.then(|| {
+        (
+            top + 1,
+            lines[top + 1].chars().count() - prompt.chars().count() + 2,
+        )
+    });
     // A paid continuation can leave the earlier refusal above the editor.
     let limit_notice = live_notice(lines, top, bottom).or_else(|| {
         (!working && inline_limit_notice(&lines[..top]).is_some())

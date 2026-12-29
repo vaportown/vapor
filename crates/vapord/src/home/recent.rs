@@ -7,6 +7,8 @@
 //! read for it. The words stay in memory and go to that screen, so never log or store one. The
 //! start of a first request is the only exception: it names a session that a person started.
 
+mod opencode;
+
 use super::live::{Changes, Facts, Lines, Pulls, Sights};
 use crate::http::Peer;
 use crate::state::DaemonState;
@@ -15,7 +17,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::{sync::watch, time::Instant};
-use vapor_proto::home::{Now, Recent, Secs, Session};
+use vapor_proto::home::{Family, Moment, Now, Recent, Secs, Session};
 use vapor_proto::{AccountId, AccountRecord, NATIVE_SESSION_FACET, ProviderKind};
 use vapor_providers::recent::Record;
 use vapor_store::locks::Mutex;
@@ -31,6 +33,7 @@ const MISSING: Duration = Duration::from_secs(2);
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct View {
     pub(super) detail: bool,
+    pub(super) drafts: Vec<String>,
     /// These have room for what the session did last.
     pub(super) tiles: Vec<String>,
     /// These have a row, and a live line in it.
@@ -109,6 +112,26 @@ pub(crate) async fn screen_pids(state: &DaemonState, waiting: &[u32], grace: Dur
 }
 
 impl Looks {
+    /// [sessions.open] An empty Rex prompt says nothing about a second editor.
+    pub(super) fn working_in(&self, session: &str) -> bool {
+        self.any_view(|view| {
+            view.selected().is_some_and(|id| id == session)
+                || view.drafts.iter().any(|id| id == session)
+        })
+    }
+
+    pub(super) fn has_draft(&self, session: &str) -> bool {
+        self.any_view(|view| view.drafts.iter().any(|id| id == session))
+    }
+
+    fn any_view(&self, matches: impl Fn(&View) -> bool) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|look| matches(&look.view.borrow()))
+    }
+
     pub(super) fn any(&self) -> bool {
         !self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
@@ -330,7 +353,7 @@ impl Eyes {
                 continue;
             };
             if recent.moments.is_empty() {
-                if self.published.remove(&id).is_none() {
+                if self.published.remove(&id).is_none() && entry.finished.is_none() {
                     continue;
                 }
             } else {
@@ -438,9 +461,14 @@ pub(super) fn conversation(
     id: &str,
 ) -> Option<Vec<vapor_proto::home::Moment>> {
     let place = Place::at(state, id)?;
-    let mut record = place.find(state)?.for_detail();
-    read_detail(&mut record).ok()?;
-    place.current(state, id).then(|| record.moments())
+    let moments = if place.opencode.is_some() {
+        opencode::read(&state.effective_home_dir(), &place, true)?
+    } else {
+        let mut record = place.find(state)?.for_detail();
+        read_detail(&mut record).ok()?;
+        record.moments()
+    };
+    place.current(state, id).then_some(moments)
 }
 
 /// At most the three bounded windows, even when the record is replaced mid-read.
@@ -464,6 +492,7 @@ fn clock() -> Secs {
 #[derive(Clone)]
 struct Place {
     client: ProviderKind,
+    opencode: Option<opencode::Source>,
     id: String,
     login: AccountId,
     folder: String,
@@ -473,6 +502,7 @@ impl Place {
     fn current(&self, state: &DaemonState, id: &str) -> bool {
         Self::at(state, id).is_some_and(|now| {
             self.client == now.client
+                && self.opencode == now.opencode
                 && self.id == now.id
                 && self.folder == now.folder
                 && self.shares(state, &now.login)
@@ -490,10 +520,32 @@ impl Place {
             if native["provider"] != task.provider.as_str() {
                 return None;
             }
+            let id = native["id"].as_str()?;
+            let login = task.conversation_account()?;
+            let opencode = if login.0 == super::models::OPENCODE {
+                if task.provider != ProviderKind::Claude
+                    || !vapor_providers::opencode::session_id(id)
+                {
+                    return None;
+                }
+                Some(
+                    match vapor_proto::dispatch::Started::of(task).map(|s| s.family) {
+                        Some(Family::Local) => opencode::Source::Local,
+                        Some(f) if f.client() == vapor_proto::home::Client::OpenCode => {
+                            opencode::Source::OpenRouter
+                        }
+                        None => opencode::Source::Unknown,
+                        _ => return None,
+                    },
+                )
+            } else {
+                None
+            };
             let place = Self {
                 client: task.provider,
-                id: native["id"].as_str()?.to_owned(),
-                login: task.conversation_account()?,
+                opencode,
+                id: id.to_owned(),
+                login,
                 folder: task.cwd.clone(),
             };
             task.account_id
@@ -559,12 +611,54 @@ pub(super) fn is_unused(state: &DaemonState, session: &str) -> bool {
     record.is_none_or(|record| !record.is_used())
 }
 
+/// Compare against a complete final answer read from the native conversation.
+/// If it has changed since the wrapper saw it, keep the pane and its draft.
+pub(super) fn matches_finish(
+    state: &DaemonState,
+    session: &str,
+    asked: [u8; 32],
+    digest: [u8; 32],
+) -> bool {
+    use sha2::{Digest, Sha256};
+    let read = || {
+        let mut record = Place::at(state, session)?.find(state)?.for_receipt();
+        read_detail(&mut record).ok()?;
+        if record.beside() > 0 || record.doing().is_some() {
+            return None;
+        }
+        let moments = record.moments();
+        if moments.iter().any(|m| m.open) {
+            return None;
+        }
+        let request = moments
+            .iter()
+            .rev()
+            .find(|m| m.kind == vapor_proto::home::MomentKind::Asked)?;
+        let last = moments.last()?;
+        (<[u8; 32]>::from(Sha256::digest(request.text.trim().as_bytes())) == asked
+            && matches_final(last, digest)
+            && vapor_core::completion::candidate(&request.text, &last.text, true).is_some())
+        .then_some(())
+    };
+    read().is_some()
+}
+
+fn matches_final(moment: &vapor_proto::home::Moment, digest: [u8; 32]) -> bool {
+    use sha2::{Digest, Sha256};
+    moment.kind == vapor_proto::home::MomentKind::Said
+        && !moment.open
+        && <[u8; 32]>::from(Sha256::digest(moment.text.trim().as_bytes())) == digest
+}
+
 /// What was read of one session.
 struct Seen {
+    /// A change to or from Done also changes what that look can see.
+    finished: Option<(Secs, [u8; 32])>,
     /// The look that requested the full answer, if this was the selected session.
     detail: Option<u64>,
     place: Option<Place>,
     record: Option<Record>,
+    open_words: Vec<Moment>,
     changes: Changes,
     pulls: Pulls,
     /// Whether the screen had room for its words at the last reading.
@@ -580,8 +674,10 @@ impl Seen {
         let now = Instant::now();
         Self {
             detail: None,
+            finished: None,
             place: None,
             record: None,
+            open_words: Vec::new(),
             changes: Changes::default(),
             pulls: Pulls::default(),
             tile: false,
@@ -623,17 +719,28 @@ impl Seen {
 
     fn find(&self, state: &DaemonState) -> Option<Record> {
         let record = self.place.as_ref()?.find(state)?;
-        Some(if self.detail.is_some() {
-            record.for_detail()
-        } else {
+        Some(if self.detail.is_none() {
             record
+        } else if self.finished.is_some() {
+            record.for_receipt()
+        } else {
+            record.for_detail()
         })
     }
 
     /// Reads what is new, and gives the words of a session that has a tile when they changed.
     fn read(&mut self, state: &DaemonState, session: &str, tile: bool) -> Option<Recent> {
         // What was read for the row is enough to begin with. The next reading goes further back.
-        let opened = !std::mem::replace(&mut self.tile, tile) && tile;
+        let finished = state
+            .with_tasks(|tasks| super::finish::receipt(tasks.by_id(session)?))
+            .flatten();
+        let changed = self.finished != finished;
+        if changed {
+            self.finished = finished;
+            self.record = None;
+            self.again = Instant::now();
+        }
+        let opened = (!std::mem::replace(&mut self.tile, tile) || changed) && tile;
         self.last = Instant::now();
         if self
             .place
@@ -641,22 +748,42 @@ impl Seen {
             .is_none_or(|old| !old.current(state, session))
         {
             self.record = None;
+            self.open_words.clear();
             self.again = self.last;
             self.place = Place::at(state, session);
+        }
+        if let Some(place) = self.place.as_ref().filter(|p| p.opencode.is_some()) {
+            if !tile {
+                self.open_words.clear();
+                return None;
+            }
+            let moments = opencode::read(&state.effective_home_dir(), place, self.detail.is_some())
+                .unwrap_or_default();
+            if !opened && self.open_words == moments {
+                return None;
+            }
+            self.open_words.clone_from(&moments);
+            return Some(Recent {
+                session: session.to_owned(),
+                seq: 0,
+                more: false,
+                moments,
+            });
         }
         if self.record.is_none() && self.last >= self.again {
             self.again = self.last + MISSING;
             self.record = self.find(state);
         }
+        if self.finished.is_some() && self.detail.is_some() && self.record.is_none() && opened {
+            return Some(Recent {
+                session: session.to_owned(),
+                seq: 0,
+                moments: vec![],
+                more: false,
+            });
+        }
         let record = self.record.as_mut()?;
-        record.follow_rollout(|| {
-            let next = self.place.as_ref()?.find(state)?;
-            Some(if self.detail.is_some() {
-                next.for_detail()
-            } else {
-                next
-            })
-        });
+        record.follow_rollout(|| self.place.as_ref()?.find(state));
         let read = if self.detail.is_some() && !opened {
             read_detail(record)
         } else {
@@ -670,6 +797,17 @@ impl Seen {
             }
             _ => return None,
         };
+        if let Some((_, digest)) = self.finished {
+            self.detail?;
+            // Never substitute a summary or a newer turn for this result.
+            let last = moments.into_iter().rev().find(|m| matches_final(m, digest));
+            return Some(Recent {
+                session: session.to_owned(),
+                seq: 0,
+                more: false,
+                moments: last.into_iter().collect(),
+            });
+        }
         Some(Recent {
             session: session.to_owned(),
             seq: 0,

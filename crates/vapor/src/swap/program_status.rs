@@ -3,6 +3,7 @@
 
 use crate::autopilot::Status;
 use std::collections::VecDeque;
+use vapor_proto::home::client_prompt_hint;
 use vapor_proto::{AttentionKind, SessionActivity};
 use vapor_vt::{BlockedKind, ProgramStatus, StatusReport};
 
@@ -33,6 +34,7 @@ struct ReportedRecord {
     id: Option<String>,
     status: Status,
     modal_dialog: bool,
+    named_question: bool,
 }
 
 impl ReportedRecord {
@@ -70,6 +72,8 @@ impl ReportedStatuses {
     pub(super) fn update(&mut self, report: StatusReport) {
         let status = Status::from_report(&report);
         let modal_dialog = is_modal_dialog_report(&report);
+        let named_question = report.kind == Some(BlockedKind::Question)
+            && matches!(&status.attention, Some((AttentionKind::Question, text)) if text != vapor_proto::CLIENT_QUESTION);
         let known = self.records.iter().position(|r| r.id == report.id);
         let before = known.map(|index| self.records[index].status.activity);
         if report.id.is_none() && before != Some(status.activity) {
@@ -88,6 +92,7 @@ impl ReportedStatuses {
             id: report.id,
             status,
             modal_dialog,
+            named_question,
         });
     }
 
@@ -118,6 +123,16 @@ impl ReportedStatuses {
         self.records
             .iter()
             .all(|record| record.status.activity == SessionActivity::Idle || record.modal_dialog)
+    }
+
+    /// Whether the client itself waits at a dialog that it doesn't name.
+    pub(super) fn unnamed_dialog(&self) -> bool {
+        self.records.iter().any(|record| record.modal_dialog)
+    }
+
+    /// Whether [`Self::current`] is such a dialog. A question with words comes before it.
+    pub(super) fn waits_at_unnamed_dialog(&self) -> bool {
+        self.first().is_some_and(|record| record.modal_dialog)
     }
 
     /// [`Self::allows_limit_dialog`] once the limit menu has outlasted the grace period:
@@ -193,25 +208,85 @@ impl ReportedStatuses {
     }
 
     pub(super) fn current(&self) -> Status {
-        // Present an actionable record before active work, then idle. At equal priority use
-        // a stable ID order so an identical replay cannot move attention between questions.
-        self.records
-            .iter()
-            .min_by_key(|record| {
-                let priority = match record.status.activity {
-                    SessionActivity::NeedsYou => 0,
-                    SessionActivity::Working => 1,
-                    SessionActivity::Idle => 2,
-                };
-                (priority, record.id.as_deref())
-            })
+        self.first()
             .map_or_else(Status::idle, |record| record.status.clone())
+    }
+
+    /// What the client asks the person, in its own words.
+    pub(super) fn question(&self) -> Option<&str> {
+        let (kind, words) = self.first()?.status.attention.as_ref()?;
+        let named = *kind == AttentionKind::Question && client_prompt_hint(words).is_none();
+        named.then_some(words)
+    }
+
+    /// The record that speaks for the session.
+    fn first(&self) -> Option<&ReportedRecord> {
+        // [queue.unsure] Prefer a question with text to the generic dialog.
+        // A background sign-in or permission has its own timing and cannot
+        // replace that dialog. Preserve the stable order among equal requests.
+        let dialog = self.unnamed_dialog();
+        self.records.iter().min_by_key(|record| {
+            let priority = match record.status.activity {
+                SessionActivity::NeedsYou => 0,
+                SessionActivity::Working => 1,
+                SessionActivity::Idle => 2,
+            };
+            (
+                priority,
+                !(dialog && record.named_question),
+                record.id.as_deref(),
+            )
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [queue.unsure] [queue.changed]
+    #[test]
+    fn notification_context_keeps_the_dialog_kind_until_a_question_has_words() {
+        let mut dialog = StatusReport::from_vapor(ProgramStatus::Blocked, "dialog open");
+        dialog.app = "claude-code".into();
+        let mut pane = ReportedStatuses::default();
+        pane.update(dialog.clone());
+        for (kind, text) in [
+            (Some(BlockedKind::Auth), "Sign in"),
+            (Some(BlockedKind::Permission), "Run a command"),
+            (Some(BlockedKind::Question), "dialog open"),
+            (None, "Another dialog"),
+        ] {
+            let mut other = StatusReport::from_vapor(ProgramStatus::Blocked, text);
+            other.id = Some("worker".into());
+            other.kind = kind;
+            pane.update(other);
+            assert_eq!(pane.current(), Status::from_report(&dialog));
+        }
+    }
+
+    // [queue.unsure] [queue.changed]
+    #[test]
+    fn notification_context_prefers_a_named_request_until_it_clears() {
+        let mut dialog = StatusReport::from_vapor(ProgramStatus::Blocked, "dialog open");
+        dialog.app = "claude-code".into();
+        let mut request = StatusReport::from_vapor(ProgramStatus::Blocked, "Which build?");
+        request.kind = Some(BlockedKind::Question);
+        request.id = Some("worker/1".into());
+        let mut pane = ReportedStatuses::default();
+        pane.update(dialog.clone());
+        pane.update(request.clone());
+        pane.update(dialog.clone());
+        assert_eq!(pane.current(), Status::from_report(&request));
+        assert!(pane.unnamed_dialog() && !pane.waits_at_unnamed_dialog());
+        assert!(!pane.allows_limit_dialog());
+        pane.clear(Some("worker"));
+        assert_eq!(pane.current(), Status::from_report(&dialog));
+        assert!(pane.waits_at_unnamed_dialog() && pane.allows_limit_dialog());
+        pane.clear(None);
+        assert_eq!(pane.current(), Status::idle());
+        assert!(!pane.waits_at_unnamed_dialog());
+    }
 
     #[test]
     fn replay_keeps_the_same_question_visible_until_its_owner_clears_it() {

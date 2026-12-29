@@ -12,7 +12,7 @@ from journeys.limits import WORK, moved
 RULES, WORK_RULES = "Never push to main.", "Rules of another job."
 
 
-def two(home):
+def two(home, ask=False):
     """A login with instructions, a skill, and a server, whose week ends first, and one with other instructions and a note."""
     ana = home.login("claude", week_resets=30)
     ben = home.login("claude", "ben@example.com", ".claude-ben", week_resets=100)
@@ -20,9 +20,14 @@ def two(home):
     for file, text in ((ana / "CLAUDE.md", RULES), (ana / "skills/review/SKILL.md", "Read it twice."), (ben / "CLAUDE.md", WORK_RULES), (ben / note, "Plan.")):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(text)
+    # The stand-in reports the same first login with and without CLAUDE_CONFIG_DIR.
     settings = home.root / ".claude.json"
-    settings.write_text(json.dumps({**json.loads(settings.read_text()), "mcpServers": {"notes": {"command": "notes"}}}))
+    first = {**json.loads(settings.read_text()), "mcpServers": {"notes": {"command": "notes"}}}
+    for folder in (home.root, ana):
+        (folder / ".claude.json").write_text(json.dumps(first))
     home.begin()
+    if ask:
+        home.act(do="set", to={"approve-permissions": False}, confirm=True)
     home.vapor("harness", "add", "--provider", "claude", "--config-dir", str(ben), "--email", "ben@example.com")
     home.plan(**WORK)
     return ana, ben, note
@@ -38,23 +43,27 @@ def reads(me, words):
 
 
 def keep_separate(me):
-    me.sees("ben 59%", within=100)  # The first reading changes this login's buttons, and Vapor ignores a tap on a button that has just changed.
+    # The first reading changes this login's buttons, and Vapor ignores a tap on a button that has just changed.
+    me.home.wait_for_logins(2)
+    me.misses("not read")
     me.tap(" ben ", row=-1)
     me.tap("Keep separate…")
-    reads(me, "No session moves here or away")
+    reads(me, "Shared guidance and automatic switches stop here")
     me.picture("separate")
     me.tap("Keep separate", row=-1)
 
 
-@journey("usage.same-files", "limit.switch", limit=200)
+@journey("usage.same-files", "field.project", "limit.switch", limit=200)
 def shared(home):
     """A session that moves finds the rules, skills, servers, and memory of the first login. Kept separate, the other login has its own back."""
-    ana, ben, note = two(home)
+    ana, ben, note = two(home, ask=True)
     me = home.screen()
-    me.sees("has its own instructions", "Use them", within=60)
+    me.sees("has its own instructions", within=60)
+    me.tap("Show actions")  # The question is long, so its answers wait for one more tap.
+    me.sees("Use them Keep Later")
     me.picture("asks")
     home.check((ben / "CLAUDE.md").read_text() == WORK_RULES, "the instructions changed before the person said so")
-    me.tap("Use them", row=-1)  # The item's text names the answer, too.
+    me.tap(" Use them ")  # The explanation quotes the label and the footer repeats it.
     until(lambda: (ben / "skills/review/SKILL.md").exists(), "the other login doesn't get the first one's skill")
     home.check((ben / "CLAUDE.md").read_text() == RULES, "the other login has other instructions")
     home.check((ben / "before-sharing/CLAUDE.md").read_text() == WORK_RULES, "its own instructions aren't kept")
@@ -66,12 +75,21 @@ def shared(home):
     new = moved(home, first, "claude")
     home.check("ben" in str(new["login"]), f"it went on with {new['login']}")
     words = new["args"]
-    home.check(f"--mcp-config={home.root / '.claude.json'}" in words, f"it has no servers: {words}")
+    servers = [word for word in words if word.startswith("--mcp-config=")]
+    expected = [f"--mcp-config={folder / '.claude.json'}" for folder in (home.root, ana)]
+    home.check(len(servers) == 1 and servers[0] in expected, "the other login didn't get the first login's servers")
     memory = json.loads(words[words.index("--settings") + 1]).get("autoMemoryDirectory", "")
     home.check(memory.startswith(f"{ana}/projects/"), f"its memory is in “{memory}”")
 
+    # The login stops getting shared preferences even while the session keeps its linked files.
+    home.vapor("guidance", "set", "report.checks", "0", "claude", "List skipped checks.")
+    preview = ("guidance", "--for", new["account"])
+    home.check("List skipped checks." in home.vapor(*preview), "the shared login missed a preference")
     keep_separate(me)
     reads(me, "its own instructions and tools once no session runs here")
+    home.check("Shared guidance is off" in home.vapor(*preview), "the separate login can read a preference")
+    home.check(json.loads(home.vapor(*preview, "--json")) == [], "a separate login received a topic")
+    home.check("List skipped checks." in home.vapor("guidance", "--for", first["account"]), "the other login lost the topic")
     home.check((ben / "CLAUDE.md").read_text() == RULES, "the instructions changed under a running session")
     home.tell(new["pid"], "steps", steps=[["end", 0]])
     until(lambda: (ben / "CLAUDE.md").read_text() == WORK_RULES, "the login doesn't get its own instructions back")
@@ -82,8 +100,13 @@ def shared(home):
 def separate(home):
     """No session moves to a login that is kept separate, although it has room. One starts there when the shell names its folder."""
     _, ben, _ = two(home)
+    until(lambda: (ben / "CLAUDE.md").is_symlink(), "the default setup didn't share instructions automatically")
+    home.check((ben / "before-sharing/CLAUDE.md").read_text() == WORK_RULES, "automatic setup lost the original file")
     me = home.screen()
     keep_separate(me)
+    reads(me, "Shared guidance is off")
+    me.key("esc")
+    me.misses("Shared guidance is off")
     home.start_session("Fix the upload", "opus")
     first = home.client("Fix the upload")
     home.check("ana" in str(first["login"]), f"it started with {first['login']}")

@@ -6,7 +6,7 @@ use crate::openrouter::{Catalog, Matches, Model};
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug)]
-struct Offers;
+pub(super) struct Offers;
 
 impl Catalog for Offers {
     fn search(&self, query: &str, all: bool) -> Matches {
@@ -37,7 +37,7 @@ fn choosing_openrouter_opens_search_before_sending_any_work() {
         let before = t.head();
         let answer = Arc::default();
         t.prompt.openrouter.pending = Arc::downgrade(&answer);
-        t.press("tab down down down right right right right");
+        t.press("tab down down down right right right");
         assert!(t.head().contains("Search OpenRouter"), "{}", t.drawn(54));
         t.press("enter");
         assert!(t.sent.is_empty(), "{:?}", t.sent);
@@ -119,7 +119,7 @@ fn openrouter_search_filters_the_catalog_and_keeps_the_draft_until_enter() {
         t.refuse("Try again.");
         assert_eq!(t.text(), TEXT);
         assert!(t.head().contains("lab/coder-pro"));
-        t.press("tab up enter");
+        t.press("tab up enter enter");
         assert!(
             matches!(t.sent.last(), Some(HomeRequest::Start { choice, .. })
             if choice.openrouter_model.is_none() && choice.target != Target::Model(Family::OpenRouter))

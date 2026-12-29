@@ -342,6 +342,10 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let mut state =
         DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
             .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+    let reader = state.clone();
+    if let Ok(Err(why)) = crate::blocking::run(move || crate::home::models::import(&reader)).await {
+        eprintln!("vapord: could not import new session defaults. {why}");
+    }
     state.find_claude_folder().await;
     if let Some(url) = custom_daemon_url {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
@@ -464,6 +468,9 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         () = restart.notified() => true,
     };
     eprintln!("vapord shutting down...");
+    // The next daemon has to ask the system again. This takes a moment, beside the rest.
+    let bridge = (restarting || crate::update::under_service())
+        .then(|| crate::blocking::run(vapor_os::keep_awake::IdleInhibitor::bridge));
     updates.abort();
     let _ = shutdown_tx.send(true);
     summaries.abort();
@@ -523,6 +530,9 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     #[cfg(unix)]
     if let Some(path) = socket_cleanup_path {
         let _ = std::fs::remove_file(path);
+    }
+    if let Some(bridge) = bridge {
+        let _ = bridge.await;
     }
 
     // Threads that still run may write. The system gives the lock back when the process ends.

@@ -52,7 +52,7 @@ pub(crate) fn agy_step_text(step: &Value) -> Option<&str> {
     Some(text.trim()).filter(|s| !s.is_empty())
 }
 
-fn agy_written(step: &Value) -> Option<&str> {
+pub(crate) fn agy_written(step: &Value) -> Option<&str> {
     step["content"].as_str().or_else(|| step["text"].as_str())
 }
 

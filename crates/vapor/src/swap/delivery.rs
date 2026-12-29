@@ -12,6 +12,30 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 impl FailureReader {
+    // [sessions.open] The client may keep its presence lock after closing
+    // both logs. A cached ID or an old open descriptor cannot decide alone.
+    pub(super) fn antigravity_finish(
+        &self,
+        files: Vec<std::path::PathBuf>,
+    ) -> Option<std::path::PathBuf> {
+        let preview = self.named_antigravity_file("transcript.jsonl")?;
+        let profile = self.agy_brain.as_ref()?.parent()?.canonicalize().ok()?;
+        let presence = profile.join("presence");
+        if files.iter().any(|file| file.parent() == Some(&presence)) {
+            let active = crate::trail::antigravity_presence(&profile, &files)?;
+            if self.native_id.as_ref() != Some(&active) {
+                return None;
+            }
+        } else if !files.contains(&preview)
+            && !files.contains(&preview.with_file_name("transcript_full.jsonl"))
+        {
+            return None;
+        }
+        self.antigravity_writer(files)
+            .ok()?
+            .filter(|path| path == &preview)
+    }
+
     // A negative writer scan normally lasts five seconds. A replacement
     // can open its first log, finish and close it within that interval.
     // Only accelerate discovery for an outstanding submission, and only
@@ -73,6 +97,58 @@ pub(super) struct TranscriptWatch {
 }
 
 impl TranscriptWatch {
+    // [sessions.open] Anchor both native files at the recorded verdict.
+    // Any later change reported by this watch cancels that verdict.
+    pub(super) fn begin_finish(
+        &mut self,
+        reader: &mut FailureReader,
+        output: Instant,
+        now: Instant,
+        pace: Pace,
+    ) -> bool {
+        *self = Self::default();
+        self.changed(reader, output, now, pace)
+    }
+
+    /// A closed writer or a stale launch ID is insufficient. Check which
+    /// conversation the live child owns and re-read that exact exchange.
+    pub(super) fn final_turn(
+        &self,
+        reader: &mut FailureReader,
+        output: Instant,
+    ) -> Option<super::TurnSnapshot> {
+        let revision = self.revision.as_ref()?;
+        let path = match reader.provider {
+            ProviderKind::Claude => {
+                let session = reader.claude_session()?;
+                if !session.idle || reader.native_id.as_ref() != Some(&session.id) {
+                    return None;
+                }
+                reader.named_claude_path()?
+            }
+            ProviderKind::Codex => reader.current_writer()?,
+            ProviderKind::Antigravity => {
+                reader.antigravity_finish(reader.antigravity_files().ok()?)?
+            }
+        };
+        if revision.path() != path
+            || !revision.unchanged()
+            || reader.conversation_for_completed_turn(output).as_deref() != Some(revision.path())
+        {
+            return None;
+        }
+        let CompletedTurnRead::Found(latest) = reader.read_completed_turn(output) else {
+            return None;
+        };
+        if reader.provider == ProviderKind::Antigravity {
+            let full = TranscriptRevision::read(&path.with_file_name("transcript_full.jsonl")).ok();
+            if full != self.full {
+                return None;
+            }
+        }
+        revision.unchanged().then(|| latest.into())
+    }
+
     pub(super) fn changed(
         &mut self,
         reader: &mut FailureReader,

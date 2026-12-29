@@ -216,6 +216,40 @@ fn once(
     cell.get_or_init(resolve).clone()
 }
 
+/// The updater and personal defaults share one file. Other settings and
+/// install receipts keep their own locations, even after a new folder appears.
+pub fn settings_dir() -> Option<PathBuf> {
+    let base = config_dir()?;
+    Some(choose_settings(
+        &base,
+        Platform::current(),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        |path| {
+            // An inaccessible file or broken link is not a request to read a different file.
+            !path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        },
+    ))
+}
+
+fn choose_settings(
+    base: &Path,
+    platform: Platform,
+    xdg: Option<OsString>,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if platform == Platform::Linux
+        && let Some(root) = xdg.map(PathBuf::from).filter(|p| p.is_absolute())
+        && root.join("vapor") != base
+        && !exists(&base.join("config.toml"))
+        && exists(&root.join("vapor/config.toml"))
+    {
+        return root.join("vapor");
+    }
+    base.to_owned()
+}
+
 /// Where Vapor keeps its configuration, or `None` when that cannot be known.
 pub fn config_dir() -> Option<PathBuf> {
     Folders::current().map(|f| f.config)
@@ -379,6 +413,27 @@ mod tests {
         assert_eq!(folders.data, Path::new("/home/user/.local/share/vapor"));
         // A relative XDG path is ignored, as the XDG rules say.
         assert_eq!(folders.state, Path::new("/home/user/.local/state/vapor"));
+    }
+
+    // [prompt.default] Saving a model also creates a connections lock.
+    // A second process must find the same settings after that folder appears.
+    #[test]
+    fn a_new_legacy_folder_never_hides_an_xdg_config_file() {
+        let legacy = Path::new("/home/user/.config/vapor");
+        let xdg = Path::new("/xdg/vapor");
+        let vars = || env(&[("HOME", "/home/user"), ("XDG_CONFIG_HOME", "/xdg")]);
+        let initial = Folders::resolve(Platform::Linux, vars(), nothing_exists).unwrap();
+        assert_eq!(initial.config, xdg);
+        let restart = Folders::resolve(Platform::Linux, vars(), |p| p == legacy).unwrap();
+        let current = |platform, both| {
+            choose_settings(&restart.config, platform, Some("/xdg".into()), |file| {
+                file == xdg.join("config.toml") || both && file == legacy.join("config.toml")
+            })
+        };
+        assert_eq!(current(Platform::Linux, false), initial.config);
+        assert_eq!(current(Platform::Linux, true), legacy);
+        assert_eq!(current(Platform::MacOs, false), legacy);
+        assert_eq!(restart.config, legacy);
     }
 
     #[test]

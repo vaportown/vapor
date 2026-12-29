@@ -52,6 +52,7 @@ fn session(id: &str, title: &str, order: u32, role: Role) -> Session {
         cut_off: false,
         turn_end: None,
         uses_current_settings: false,
+        archive_revision: None,
         ultra: false,
         repository: None,
         branch: None,
@@ -486,7 +487,7 @@ fn the_highlight_stays_on_its_mission_when_the_order_changes() {
     let first = &part.lines(&home, &cx)[0];
     assert!(first.marked && first.text().contains("Docs"));
     assert_eq!(
-        press(&mut part, &home, &[Code::Enter]),
+        press(&mut part, &home, &[Code::Enter, Code::Enter]),
         open_session("docs")
     );
     assert_eq!(press(&mut part, &home, &[Code::Up, Code::Up]), Did::Pass);
@@ -794,7 +795,7 @@ fn the_heading_counts_them_and_leads_to_the_archived_ones() {
     press(&mut part, &home, &[Code::Down]);
     assert_eq!(at(&part, &home, &cx), "gone");
     assert_eq!(
-        press(&mut part, &home, &[Code::Enter]),
+        press(&mut part, &home, &[Code::Enter, Code::Enter]),
         open_session("gone")
     );
     press(&mut part, &home, &[Code::Up, Code::Left]);
@@ -832,6 +833,82 @@ fn right_on_the_heading_goes_to_the_sessions_when_they_stand_beside_it() {
     assert_eq!(part.key(right, &home, &pane), Did::Pass);
     assert_eq!(part.key(right, &home, &cx(48)), Did::Done);
     assert!(part.open());
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn wrapped_choices_stay_in_view_below_a_long_brief() {
+    let home = home();
+    let pane = tall(36, 3);
+    let mut part = entered(&home, &pane);
+    press_in(&mut part, &home, &pane, &[Code::Right, Code::Down]);
+    let mut scroll = Scroll::default();
+    for word in ["Archive", "Open chat"] {
+        let stack = Stack {
+            parts: vec![(Which::Missions, part.lines(&home, &pane))],
+            open: true,
+            ..Stack::default()
+        };
+        let frame = stack.place(39, 8, &mut scroll);
+        let selected = &frame.rows[frame.target().unwrap()];
+        assert!(selected.spots.iter().any(|spot| {
+            matches!(&spot.what, What::Words(text, Tone::On) if text.as_str().trim() == word)
+        }));
+        press_in(&mut part, &home, &pane, &[Code::Up]);
+    }
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn wrapped_choices_stay_visible_when_the_detail_just_fits() {
+    let mut home = home();
+    home.missions[2].limit = Some(50);
+    home.missions[2].fuel.as_mut().unwrap().gap = Some(Gap::All);
+    let pane = tall(36, 3);
+    for rows in 8..=16 {
+        let mut scroll = Scroll::default();
+        let mut actions = entered(&home, &pane);
+        press_in(
+            &mut actions,
+            &home,
+            &pane,
+            &[Code::Down, Code::Right, Code::Down],
+        );
+        assert_eq!(actions.action, Action::Set(MissionAct::Archive));
+        for word in ["Archive", "Open chat"] {
+            let stack = Stack {
+                parts: vec![(Which::Missions, actions.lines(&home, &pane))],
+                open: true,
+                ..Stack::default()
+            };
+            let frame = stack.clone().place(39, rows, &mut scroll);
+            assert_eq!(frame, stack.place(39, rows, &mut scroll));
+            assert!(frame.rows.iter().flat_map(|row| &row.spots).any(|spot| {
+                matches!(&spot.what, What::Words(text, Tone::On) if text.as_str().trim() == word)
+            }), "{word} at 39x{rows}");
+            press_in(&mut actions, &home, &pane, &[Code::Up]);
+        }
+    }
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn wrapped_choices_in_a_mission_come_before_the_workers() {
+    let home = home();
+    let pane = tall(36, 3);
+    let mut part = entered(&home, &pane);
+    let mut key = |code| {
+        assert_eq!(press_in(&mut part, &home, &pane, &[code]), Did::Done);
+        (part.at.clone(), part.action)
+    };
+    let (mission, _) = key(Code::Right);
+    assert_eq!(
+        key(Code::Down),
+        (mission.clone(), Action::Set(MissionAct::Archive))
+    );
+    assert_eq!(key(Code::Up), (mission, Action::Open));
+    key(Code::Down);
+    assert!(matches!(key(Code::Down).0, Row::Worker(..)));
 }
 
 // [missions.list]
@@ -916,21 +993,21 @@ fn the_bottom_row_writes_out_what_the_highlighted_row_had_to_shorten() {
     let foot = |part: &Missions, width| foot(part, &home, width);
     assert_eq!(
         foot(&part, 120),
-        "Ship 0.8 · /src/vapor · next check in 20m · any model · 118 fuel in 7 days, 12,690 in all  ↵ open chat"
+        "Ship 0.8 · /src/vapor · next check in 20m · any model · 118 fuel in 7 days, 12,690 in all  ↵ details"
     );
     assert_eq!(
         foot(&part, 80),
-        "Ship 0.8 · /src/vapor · next check in 20m · 118 fuel in 7 days  ↵ open chat"
+        "Ship 0.8 · /src/vapor · next check in 20m · 118 fuel in 7 days  ↵ details"
     );
     assert_eq!(
         foot(&part, 60),
-        "Ship 0.8 · /src/vapor · next check in 20m  ↵ open chat"
+        "Ship 0.8 · /src/vapor · next check in 20m  ↵ details"
     );
-    assert_eq!(foot(&part, 48), "Ship 0.8 · /src/vapor  ↵ open chat");
+    assert_eq!(foot(&part, 48), "Ship 0.8 · /src/vapor  ↵ details");
     press(&mut part, &home, &[Code::Down]);
     assert_eq!(
         foot(&part, 120),
-        "Docs · /src/help · every 3 days · Opus, Sol · 46 fuel in 7 days, 46 in all  ↵ open chat"
+        "Docs · /src/help · every 3 days · Opus, Sol · 46 fuel in 7 days, 46 in all  ↵ details"
     );
     // It says what Enter does to the highlighted action.
     press(&mut part, &home, &[Code::Right, Code::Right, Code::Right]);
@@ -946,14 +1023,14 @@ fn the_bottom_row_leaves_out_a_title_that_the_highlighted_row_has_whole() {
         let foot = part.foot(home, &tall(width, 6));
         fit::line(foot.left, foot.right, width).text()
     };
-    let where_and_when = "/src/vapor · next check in 20m  ↵ open chat";
+    let where_and_when = "/src/vapor · next check in 20m  ↵ details";
     assert_eq!(two(&part, &home, 48), where_and_when);
     // This one is whole at 55 cells. Where it isn't, everything else gives way before a letter
     // of it does.
     let title = "Translate the help pages into nine languages";
     home.missions[3].title = title.into();
     assert_eq!(two(&part, &home, 55), where_and_when);
-    assert_eq!(foot(&part, &home, 57), format!("{title}  ↵ open chat"));
+    assert_eq!(foot(&part, &home, 57), format!("{title}  ↵ details"));
     assert_eq!(two(&part, &home, 48), format!("{title}  ↵"));
     assert_eq!(two(&part, &home, 33), "Translate the help pages into…  ↵");
     // An archived mission has one row.
@@ -1083,7 +1160,7 @@ fn a_brief_that_begins_with_the_title_doesnt_say_it_again() {
 }
 
 #[test]
-fn a_tap_in_the_preview_opens_the_chat_or_a_worker() {
+fn a_tap_in_the_preview_selects_the_mission_or_opens_a_worker() {
     let home = home();
     let mut part = Missions::default();
     let cx = beside(72, 60);
@@ -1092,7 +1169,7 @@ fn a_tap_in_the_preview_opens_the_chat_or_a_worker() {
     let taps = lines.filter_map(|line| line.tap);
     let taps: Vec<_> = head.tap.into_iter().chain(taps).collect();
     let opened: Vec<_> = taps.iter().map(|tap| part.tap(tap, &home, &cx)).collect();
-    assert_eq!(opened, [open_session("ship"), open_session("ship-w1")]);
+    assert_eq!(opened, [Did::Done, open_session("ship-w1")]);
     // The daemon tells what the worker does only while somebody can see it. The other one is
     // closed.
     assert_eq!(part.looks_at("ship", &home), ["ship-w1"]);
@@ -1300,6 +1377,8 @@ fn a_mission_that_goes_away_leaves_the_highlight_to_its_neighbour() {
         ("old", false)
     );
     // Nothing that was meant for the other one happens to this one.
+    assert_eq!(press(&mut part, &home, &[Code::Enter]), Did::Done);
+    assert_eq!(part.inspected(), Some("old"));
     assert_eq!(press(&mut part, &home, &[Code::Enter]), open_session("old"));
 
     // Where the archived ones show, it takes the highlight along.
@@ -1320,17 +1399,16 @@ fn a_mission_that_goes_away_leaves_the_highlight_to_its_neighbour() {
 }
 
 #[test]
-fn a_tap_opens_the_chat_and_a_tap_on_an_action_does_it() {
+fn a_tap_reveals_the_actions_and_only_open_chat_opens_the_pane() {
     let home = home();
     let cx = tall(38, 5);
     let mut part = entered(&home, &cx);
     let row = Tap("mission docs".into());
-    assert_eq!(part.tap(&row, &home, &cx), open_session("docs"));
+    assert_eq!(part.tap(&row, &home, &cx), Did::Done);
     assert_eq!(
         (at(&part, &home, &cx).as_str(), part.open()),
-        ("docs", false)
+        ("docs", true)
     );
-    part.key(Key::plain(Code::Right), &home, &cx);
     let lines = part.lines(&home, &cx);
     let pieces = lines.iter().flat_map(|line| &line.left);
     let tap = |word: &str| {
@@ -1340,6 +1418,10 @@ fn a_tap_opens_the_chat_and_a_tap_on_an_action_does_it() {
             _ => None,
         })
     };
+    assert_eq!(
+        part.tap(&tap("Open chat").unwrap(), &home, &cx),
+        open_session("docs")
+    );
     let did = part.tap(&tap("Check now").unwrap(), &home, &cx);
     assert_eq!(asks(did), ("docs".into(), MissionAct::CheckNow));
     // A tap on the words of the brief is a tap on the mission.
@@ -1383,6 +1465,7 @@ fn the_last_archived_mission_stays_within_reach_for_seven_days() {
         part.key(Key::plain(Code::Enter), &home, &cx);
         assert!(text(&part.lines(&home, &cx)).contains("▾ 1 archived\n ○ Last year"));
         press(&mut part, &home, &[Code::Down]);
+        assert_eq!(part.key(Key::plain(Code::Enter), &home, &cx), Did::Done);
         let did = part.key(Key::plain(Code::Enter), &home, &cx);
         assert_eq!(did, open_session("gone"));
         cx.now += 1;
@@ -1659,7 +1742,7 @@ fn the_view_action_preserves_open_chat_and_follows_the_mission() {
     let cx = tall(40, 5);
     let mut part = entered(&home, &cx);
     assert_eq!(
-        press(&mut part, &home, &[Code::Enter]),
+        press(&mut part, &home, &[Code::Enter, Code::Enter]),
         open_session("ship")
     );
     let mut keys = vec![Code::Right; 5];
@@ -1734,6 +1817,161 @@ fn mission_work_leaves_the_list_and_actions_alone() {
         let action = press_in(&mut part, &home, &cx, &[Code::Enter]);
         assert_eq!(asks(action), ("m".into(), MissionAct::Pause));
     }
+}
+
+// [missions.list] [missions.fuel] [screen.rows]
+#[test]
+fn mission_tiles_keep_their_names_and_metadata_when_the_grid_scrolls() {
+    let home = home();
+    let mut pane = Cx {
+        rows: 2,
+        tiles: true,
+        ..cx(48)
+    };
+    let mut part = entered(&home, &pane);
+    let grid = part.tiles(&home, &pane);
+    assert_eq!(grid.at.as_deref(), Some("ship"));
+    assert_eq!(grid.groups.len(), 1);
+    assert_eq!(grid.groups[0].items, ["ship", "docs", "old"]);
+    Part::go_to(&mut part, "docs", &home, &pane);
+    assert_eq!(part.tiles(&home, &pane).at.as_deref(), Some("docs"));
+    assert!(
+        part.tile("docs", &home, &pane)[0]
+            .text()
+            .contains("Thu 10a")
+    );
+    assert!(part.tile("missing", &home, &pane).is_empty());
+    for width in [26, 36, 40, 47, 56, 76] {
+        pane.width = width;
+        let rows = part.tile("ship", &home, &pane);
+        assert_eq!(rows.len(), 2);
+        let title = rows[0].text();
+        let details = rows[1].text();
+        assert!(
+            title.contains("Ship 0.8") && title.contains("working"),
+            "{title}"
+        );
+        if width >= 36 {
+            assert!(
+                rows[0]
+                    .right
+                    .contains(&Piece::new(tiles::project_color("vapor"), "vapor"))
+            );
+            assert!(details.contains("[100%]"), "{details}");
+        }
+        assert!(
+            details.contains("The parser") && details.contains("118f"),
+            "{details}"
+        );
+        for row in rows {
+            assert_eq!(row.key, "ship");
+            assert_eq!(row.tap, Some(Tap("mission ship".into())));
+            let cells: usize = row.left.iter().chain(&row.right).map(Piece::width).sum();
+            let gap = 2 * usize::from(!row.left.is_empty() && !row.right.is_empty());
+            assert!(usize::from(row.indent) + cells + gap <= usize::from(width));
+        }
+    }
+    let mut home = many(50);
+    let mut part = entered(&home, &pane);
+    Part::go_to(&mut part, "m49", &home, &pane);
+    assert_eq!(part.tiles(&home, &pane).at.as_deref(), Some("m49"));
+    press_in(&mut part, &home, &pane, &[Code::Enter]);
+    assert_eq!(part.inspected(), Some("m49"));
+    home.missions.pop();
+    part.changed(&home, &pane);
+    assert_eq!(part.inspected(), None);
+    assert_eq!(part.tiles(&home, &pane).at.as_deref(), Some("m48"));
+}
+
+// [missions.list] [screen.tap]
+#[test]
+fn the_grid_heading_opens_the_archive_even_after_the_last_mission_stops() {
+    let mut home = home();
+    let pane = Cx {
+        tiles: true,
+        ..cx(40)
+    };
+    for _ in 0..2 {
+        let mut part = entered(&home, &pane);
+        if part.chosen().is_some() {
+            assert_eq!(press_in(&mut part, &home, &pane, &[Code::Up]), Did::Done);
+        }
+        assert_eq!(part.tiles(&home, &pane).at, None);
+        assert_eq!(press_in(&mut part, &home, &pane, &[Code::Enter]), Did::Done);
+        let grid = part.tiles(&home, &pane);
+        assert_eq!(grid.at.as_deref(), Some("gone"));
+        assert_eq!(grid.groups.last().unwrap().items, ["gone"]);
+        assert!(
+            grid.groups
+                .last()
+                .unwrap()
+                .name
+                .as_ref()
+                .unwrap()
+                .text()
+                .contains("archived")
+        );
+        assert!(!part.open());
+        assert_eq!(press_in(&mut part, &home, &pane, &[Code::Enter]), Did::Done);
+        assert_eq!(part.inspected(), Some("gone"));
+        press_in(&mut part, &home, &pane, &[Code::Esc]);
+        part.tap(&Tap("archived".into()), &home, &pane);
+        assert!(
+            part.tiles(&home, &pane)
+                .groups
+                .iter()
+                .all(|g| g.items.iter().all(|id| id != "gone"))
+        );
+        home.missions.truncate(1);
+    }
+}
+
+// [missions.chat] [screen.tap]
+#[test]
+fn only_the_open_mission_has_actions_and_a_keyboard_target_in_the_preview() {
+    let home = home();
+    let pane = Cx {
+        tiles: true,
+        ..cx(30)
+    };
+    let mut part = entered(&home, &pane);
+    let preview = |part: &Missions| part.preview("ship", &home, &pane);
+    assert!(!text(&preview(&part)).contains("Open chat"));
+    let tap = part.tile("ship", &home, &pane)[1].tap.clone().unwrap();
+    assert_eq!(part.tap(&tap, &home, &pane), Did::Done);
+    assert_eq!(part.inspected(), Some("ship"));
+    assert_eq!(part.tile("ship", &home, &pane).len(), 2);
+    let phone = Cx { width: 24, ..pane };
+    let log = text(&part.preview("ship", &home, &phone));
+    assert!(log.contains("Manager\n   Started w1 for the"), "{log}");
+    let marked = |part: &Missions| {
+        let rows = preview(part);
+        let mut rows = rows.iter().filter(|r| r.marked);
+        let chosen = rows.next().unwrap().clone();
+        assert!(rows.next().is_none());
+        chosen
+    };
+    assert!(marked(&part).text().contains("Open chat"));
+    press_in(&mut part, &home, &pane, &[Code::Up]);
+    assert_eq!(part.inspected(), Some("ship"));
+    press_in(&mut part, &home, &pane, &[Code::Right, Code::Right]);
+    let check = marked(&part);
+    assert!(check.text().contains("Check now"));
+    assert_eq!(
+        asks(press_in(&mut part, &home, &pane, &[Code::Enter])),
+        ("ship".into(), MissionAct::CheckNow)
+    );
+    press_in(&mut part, &home, &pane, &[Code::Down]);
+    assert_eq!(marked(&part).tap, Some(Tap("open ship-w1".into())));
+    assert_eq!(press_in(&mut part, &home, &pane, &[Code::Right]), Did::Done);
+    press_in(&mut part, &home, &pane, &[Code::Down]);
+    assert_eq!(
+        press_in(&mut part, &home, &pane, &[Code::Enter]),
+        open_session("ship-w1")
+    );
+    press_in(&mut part, &home, &pane, &[Code::Esc]);
+    assert_eq!(part.inspected(), None);
+    assert_eq!(part.chosen(), Some("ship"));
 }
 
 // [missions.chat] [screen.tap] [screen.guard]

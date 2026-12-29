@@ -155,6 +155,7 @@ async fn multi_client_http_streams_coalesce_and_reconnect_with_fresh_snapshot() 
         let body = serde_json::to_vec(&HomeRequest::Set {
             to: BTreeMap::from([(Setting::OtherClients, round % 2 == 0)]),
             quality: None,
+            local_model: None,
             confirm: true,
         })
         .unwrap();
@@ -220,6 +221,7 @@ async fn multi_client_http_streams_coalesce_and_reconnect_with_fresh_snapshot() 
     // Late `x-vapor-look` referencing the closed `feed_b_id` must succeed at HTTP level
     // without disrupting the active feed.
     let look_body = serde_json::to_vec(&HomeRequest::Look {
+        drafts: Vec::new(),
         detail: false,
         sessions: vec!["sess-0".into()],
         rows: Vec::new(),

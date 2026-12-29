@@ -461,6 +461,63 @@ pub(crate) async fn close_ended(state: &DaemonState, pane: &Pane) {
     let _ = state.rex_link().ask(JUMP, "close", ask).await;
 }
 
+/// [sessions.open] A completed session can give up only its original pane.
+/// The clock and the request must reach the same connection and layout.
+/// Silence, an unconfirmed close, or a busy pipe leaves the decision open.
+pub(crate) async fn finish(
+    state: &DaemonState,
+    block: &str,
+    pid: u32,
+    current: impl Fn() -> bool,
+) -> bool {
+    const FRESH: Duration = Duration::from_millis(250);
+    let link = state.rex_link();
+    let Some(snapshot) = layout(state) else {
+        return false;
+    };
+    let mut matching = snapshot.panes.iter().filter(|pane| pane.block == block);
+    let Some(pane) = matching.next() else {
+        return false;
+    };
+    if matching.next().is_some()
+        || pid == 0
+        || block.is_empty()
+        || pane.group.is_empty()
+        || pane.tab.is_empty()
+    {
+        return false;
+    }
+    let send = |limit, ask| {
+        if !current() || status(state) != Rex::Connected {
+            return None;
+        }
+        let mut now = link.now();
+        let (group, _) = now.marks.session_panes.get(block)?;
+        if group != &pane.group || !Arc::ptr_eq(now.layout.as_ref()?, &snapshot) {
+            return None;
+        }
+        Link::send_to(&mut now, limit, "finish", ask).ok()
+    };
+    let start = time::Instant::now();
+    let Some(clock) = send(FRESH, json!({"clock": true})) else {
+        return false;
+    };
+    let Ok(stamp) = link.answer(clock).await else {
+        return false;
+    };
+    let Some(at) = stamp["at"].as_f64() else {
+        return false;
+    };
+    if at < 0.0 || start.elapsed() > FRESH {
+        return false;
+    }
+    let ask = json!({"at":at, "group":pane.group, "tab":pane.tab, "block":block, "pid":pid});
+    let Some(due) = send(Duration::from_secs(1), ask) else {
+        return false;
+    };
+    matches!(link.answer(due).await, Ok(done) if done["closed"] == true)
+}
+
 /// Take a single connected snapshot. An opening can precede its first layout.
 /// Forget old receipts for absent blocks, including ones closed while offline.
 pub(crate) fn session_panes(
@@ -496,70 +553,6 @@ pub(crate) fn session_panes(
         eprintln!("vapord: could not save Rex pane IDs: {error}");
     }
     Some((layout, owned))
-}
-
-/// [sessions.rex-untouched] Only move tabs in the Sessions group Vapor made.
-/// An older pane can have an opening in the session record alone.
-fn tab_order(state: &DaemonState) -> Option<Value> {
-    let layout = layout(state)?;
-    let (report, group, openings) = {
-        let now = state.rex_link().now();
-        let group = now.marks.sessions.id.as_ref()?;
-        if !Arc::ptr_eq(&layout, now.layout.as_ref()?)
-            || layout.name(group) != OurGroup::Sessions.label()
-        {
-            return None;
-        }
-        let mut openings = HashMap::new();
-        for pane in layout.panes.iter().filter(|p| &p.group == group) {
-            if now.shown.get(&pane.block)?.tab.is_none() {
-                continue;
-            }
-            let receipt = now.marks.session_panes.get(&pane.block);
-            if receipt.is_none_or(|(original, _)| original == group) {
-                openings.insert(pane.block.as_str(), receipt.is_some());
-            }
-        }
-        if openings.len() < 2 {
-            return None;
-        }
-        (now.report.clone(), group.clone(), openings)
-    };
-    let slots = crate::home::sessions::tab_order(state, &layout, &openings)?;
-    Some(json!({ "group": group, "report": report, "slots": slots }))
-}
-
-/// Return true to retry a busy connection or a refused move from a fresh snapshot.
-async fn order_tabs(state: &DaemonState) -> bool {
-    if status(state) != Rex::Connected {
-        return false;
-    }
-    let read = state.clone();
-    let Ok(Some(ask)) = crate::blocking::run(move || tab_order(&read)).await else {
-        return false;
-    };
-    match state.rex_link().ask(JUMP, "tabs", ask).await {
-        Ok(done) => done["again"] == true,
-        Err(_) => true,
-    }
-}
-
-/// Coalesce client updates and Rex layout reports. One retry covers a
-/// collision without polling a server that keeps declining the move.
-pub(crate) async fn keep_tabs(state: &DaemonState) {
-    let mut changes = state.home_signal().subscribe();
-    loop {
-        for _ in 0..2 {
-            time::sleep(Duration::from_millis(250)).await;
-            changes.borrow_and_update();
-            if !order_tabs(state).await {
-                break;
-            }
-        }
-        if changes.changed().await.is_err() {
-            return;
-        }
-    }
 }
 
 /// Writes a label. Rex leaves it alone while a program other than `pid` is in front.
@@ -734,7 +727,6 @@ struct Waiting {
 #[derive(Default)]
 struct Now {
     layout: Option<Arc<Layout>>,
-    report: String,
     shown: Arc<HashMap<String, Shown>>,
     /// The script's commands go in here. Dropping it ends the script.
     commands: Option<File>,
@@ -822,15 +814,15 @@ impl Link {
     }
 
     /// Gives the script a command. It never waits, because others wait for the lock.
-    fn send(&self, limit: Duration, run: &str, mut ask: Value) -> Result<Due, Miss> {
-        let now = &mut *self.now();
+    fn send(&self, limit: Duration, run: &str, ask: Value) -> Result<Due, Miss> {
+        Self::send_to(&mut self.now(), limit, run, ask)
+    }
+
+    fn send_to(now: &mut Now, limit: Duration, run: &str, mut ask: Value) -> Result<Due, Miss> {
         // Whoever asked last may have stopped waiting.
         now.check();
-        if run == "tabs" && ask["report"] != now.report {
-            return Err(Miss::Unsent);
-        }
         let optional =
-            matches!(run, "review" | "tabs") || (run == "close" && ask["ended_only"] == true);
+            matches!(run, "review" | "finish") || (run == "close" && ask["ended_only"] == true);
         if optional && !now.waiting.is_empty() {
             return Err(Miss::Unsent);
         }
@@ -839,10 +831,6 @@ impl Link {
         ask["id"] = now.asked.into();
         ask["run"] = run.into();
         let line = format!("{ask}\n");
-        // Optional tab placement must never split a write to the shared pipe.
-        if run == "tabs" && line.len() > 4096 {
-            return Err(Miss::Unsent);
-        }
         match commands.write(line.as_bytes()) {
             Ok(written) if written == line.len() => {}
             // The pipe is full, which on a Mac takes 8 KiB.
@@ -1064,7 +1052,6 @@ struct Up {
 #[serde(default)]
 struct Seen {
     groups: Vec<SeenGroup>,
-    report: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1291,9 +1278,7 @@ fn connect(state: DaemonState, find: &impl Fn() -> Option<DaemonState>) -> io::R
     }
     let mut rex = Command::new(program)
         .args(["--autostart=false", "do", "-", "--all", "--args"])
-        .arg(
-            json!({"pipe": pipe, "oldest": OLDEST, "groups": groups, "link": random()}).to_string(),
-        )
+        .arg(json!({"pipe": pipe, "oldest": OLDEST, "groups": groups}).to_string())
         // A daemon that was started from a Rex pane must not act as that pane.
         .env_remove("REX_BLOCK")
         .env_remove("REX_SESSION")
@@ -1396,7 +1381,6 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
             let mut now = link.now();
             now.waiting.remove(&0);
             now.layout = Some(layout);
-            now.report = seen.report;
             now.shown = Arc::new(shown);
         }
         let first = !std::mem::replace(&mut ended.was_up, true);

@@ -107,11 +107,11 @@ impl Command {
 /// The order in which letters find a name: the model that each client starts with, the other
 /// models, a mission, and then the rest. It never follows what the person chose before, so a
 /// letter never changes its meaning.
-const MODELS: [Family; 14] = [
+const MODELS: [Family; 13] = [
     Family::Opus,
     Family::Sol,
     Family::Neon,
-    Family::DeepSeek,
+    Family::Kimi,
     Family::Fable,
     Family::Sonnet,
     Family::Astra,
@@ -120,7 +120,6 @@ const MODELS: [Family; 14] = [
     Family::Helium,
     Family::AntigravityOpus,
     Family::AntigravitySonnet,
-    Family::Kimi,
     Family::Glm,
 ];
 const EFFORTS: [Effort; 7] = [
@@ -386,7 +385,6 @@ mod tests {
         for (letters, name) in [
             ("a", "Astra"),
             ("c", "Carbon"),
-            ("d", "DeepSeek"),
             ("f", "Fable"),
             ("h", "Helium"),
             ("k", "Kimi"),
@@ -410,6 +408,7 @@ mod tests {
         ] {
             assert_eq!(first(letters).as_deref(), Some(name), "{letters}");
         }
+        assert_eq!(first("deepseek"), None);
         assert_eq!(first("z"), None);
         assert_eq!(first(""), Some("Sol xhigh".into()), "the last choice");
         // Antigravity serves a Hydrogen too, but nobody can pick it.

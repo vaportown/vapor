@@ -91,7 +91,7 @@ fn preview_cancel_and_commit_use_the_same_fitted_labels() {
             "{page}"
         );
         if width == 60 {
-            assert!(page.contains("Opus high → 2/7"), "{page}");
+            assert!(page.contains("Opus → 2/7"), "{page}");
         }
         if width == 92 {
             assert_eq!(report.hidden, 1);
@@ -270,10 +270,10 @@ fn tab_preserves_search_and_clicking_a_choice_is_equivalent_to_the_keyboard() {
 fn keep_model_allows_a_count_only_in_free_space_and_can_be_changed_alone() {
     let mut screen = busy(60, 30);
     step(&mut screen, ctrl('o'), 1000);
-    assert!(draw(&mut screen).contains("Opus high → 2/7"));
+    assert!(draw(&mut screen).contains("Opus → 2/7"));
     let hit = tap(&screen, "model");
     step(&mut screen, hit, 1600);
-    assert!(!draw(&mut screen).contains("Opus high → 2/7"));
+    assert!(!draw(&mut screen).contains("Opus → 2/7"));
     step(&mut screen, key(Code::Enter), 2200);
     assert_eq!(screen.take_layout(), Some((Style::Checks, true)));
     assert!(draw(&mut screen).contains("Opus"));
@@ -290,7 +290,7 @@ fn keep_model_allows_a_count_only_in_free_space_and_can_be_changed_alone() {
 // [screen.tap] [screen.guard]
 #[test]
 fn a_trial_tap_in_both_views_names_the_same_session_without_opening_it() {
-    let mut s = busy(144, 40);
+    let mut s = busy(218, 60);
     let mut styled = s.frame().clone();
     let report = fit(&mut styled, &s.home, Style::Checks, false);
     let label = report.changes.iter().find(|r| r.session == "s2").unwrap();
@@ -327,9 +327,11 @@ fn a_trial_tap_in_both_views_names_the_same_session_without_opening_it() {
 fn samples_distinguish_a_model_hidden_by_the_layout_from_one_hidden_by_the_width() {
     for (cols, rows, original_model, with_count, kept_count) in [
         (60, 30, true, true, false),
-        (80, 30, true, true, true),
+        (74, 30, true, true, true),
+        (80, 30, false, false, false),
         (92, 30, false, false, false),
-        (144, 40, false, true, true),
+        (144, 40, false, false, false),
+        (218, 60, false, true, true),
     ] {
         let mut s = busy(cols, rows);
         let title = |s: &mut Screen| {
@@ -347,7 +349,7 @@ fn samples_distinguish_a_model_hidden_by_the_layout_from_one_hidden_by_the_width
         step(&mut s, key(Code::Tab), 2000);
         let after = title(&mut s);
         assert_eq!(after.contains("2/7"), with_count, "{cols} {after}");
-        assert_eq!(after.contains("Opus"), cols == 80, "{cols} {after}");
+        assert_eq!(after.contains("Opus"), cols == 74, "{cols} {after}");
         step(&mut s, key(Code::Tab), 2500);
         step(&mut s, key(Code::Char('m')), 3000);
         step(&mut s, key(Code::Tab), 3500);
@@ -386,7 +388,7 @@ fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
             };
             // The first delivery starts the word pacing timer without changing the review.
             s.daemon(update(2, 2), 2000);
-            assert!(draw(&mut s).contains("Opus high → 2/7"));
+            assert!(draw(&mut s).contains("Opus → 2/7"));
             s.daemon(update(3, if changed { 4 } else { 2 }), 2050);
             assert!(s.words_due.is_some());
             let apply = if click {
@@ -398,7 +400,7 @@ fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
             if changed {
                 assert!(s.reviewing(), "accepted an unseen value on click={click}");
                 assert!(s.take_layout().is_none());
-                assert!(drawn.contains("Opus high → 4/7"), "{drawn}");
+                assert!(drawn.contains("Opus → 4/7"), "{drawn}");
                 step(&mut s, apply.clone(), 2459);
                 assert!(s.reviewing());
                 step(&mut s, apply, 2460);

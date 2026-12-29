@@ -6,16 +6,17 @@
 //! open a lifecycle notice in Needs You when a mission finishes or ends as failed.
 
 use super::*;
+pub use vapor_proto::missions::LIFECYCLE;
 use vapor_proto::missions::{AutoStop, StopPolicy};
 
 /// The key of the timed question Vapor asks when an auto-stopping mission reaches a bound.
 pub(super) const STOP_LIMIT: &str = "auto-stop-limit";
-/// The key of the lifecycle notice (`Need::Review` or `Need::Error`) opened when a mission stops.
-pub const LIFECYCLE: &str = "lifecycle";
 /// Choice on a lifecycle notice that archives the mission immediately.
 pub const ARCHIVE: &str = "Archive";
 /// Choice on a lifecycle notice that dismisses the notice and leaves the mission paused.
 pub const KEEP_PAUSED: &str = "Keep paused";
+/// The manager reports on the brief. The chat can take another question.
+pub const COMPLETION_TITLE: &str = "Mission paused. The manager marked the brief complete.";
 /// Choice on a bound question that ends the mission as failed.
 pub const END_FAILED: &str = "End as failed";
 /// How long Vapor waits for an answer to a bound question before ending the mission as failed.
@@ -164,19 +165,19 @@ fn deadline_add(mission: &MissionRecord, until: Secs) -> u64 {
     }
 }
 
+fn session_busy(seen: Option<&SeenSession>) -> bool {
+    seen.is_some_and(|s| {
+        matches!(
+            s.doing,
+            Doing::Opening | Doing::Working | Doing::Asking | Doing::WaitingForUsage
+        )
+    })
+}
+
 fn worker_busy(worker: &Worker, seen: Option<&SeenSession>) -> bool {
     match worker.stage {
         Stage::Queued | Stage::Opening { .. } => true,
-        Stage::Open => {
-            worker.owes
-                || worker.tell.is_some()
-                || seen.is_some_and(|s| {
-                    matches!(
-                        s.doing,
-                        Doing::Opening | Doing::Working | Doing::Asking | Doing::WaitingForUsage
-                    )
-                })
-        }
+        Stage::Open => worker.owes || worker.tell.is_some() || session_busy(seen),
         Stage::Ended {
             why: Why::Again, ..
         } => true,
@@ -184,10 +185,74 @@ fn worker_busy(worker: &Worker, seen: Option<&SeenSession>) -> bool {
     }
 }
 
+impl Manager {
+    /// [missions.stop] Saved assignments that rule out a finished mission,
+    /// even before the daemon gets fresh session reports.
+    pub fn has_pending_work(&self) -> bool {
+        self.workers.iter().any(|w| worker_busy(w, None)) || self.supervision().is_some()
+    }
+
+    /// [missions.stop] Older daemons logged assignments without a separate ID.
+    /// Match the generated line to its worker, wait, or unfinished objective.
+    pub fn has_pending_assignment(&self, line: &str) -> bool {
+        let worker = line
+            .strip_prefix("Told ")
+            .and_then(|text| text.split_once(": "))
+            .or_else(|| line.split_once(" starts with "));
+        worker.is_some_and(|(name, _)| {
+            self.workers
+                .iter()
+                .any(|w| w.name == name && worker_busy(w, None))
+        }) || self.watches.rules.iter().any(|(key, watch)| {
+            watch.once && line == format!("Set wait {key}. {}", watch.rule.reason).trim()
+        }) || self.watches.objectives.iter().any(|(key, objective)| {
+            objective.open() && line == format!("Objective {key} is {}.", objective.state)
+        })
+    }
+}
+
 impl Work<'_> {
+    // A new question in an already stopped mission doesn't restart its workers.
+    pub(super) fn chat_holds_result(&self) -> bool {
+        self.step.done
+            && self.view.mission.auto_stop.is_some()
+            && session_busy(self.seen(self.view.mission.chat.as_ref()))
+    }
+
+    fn workers_busy(&self) -> bool {
+        self.step.manager.workers.iter().any(|w| {
+            let seen = w
+                .session
+                .as_deref()
+                .and_then(|id| self.view.seen.sessions.get(id));
+            worker_busy(w, seen)
+        })
+    }
+
+    fn unread_for_stop(&self) -> impl Iterator<Item = &Entry> {
+        self.view.unread.iter().filter(|entry| {
+            entry.seq > self.step.read_to && !self.step.manager.read_ahead.contains(&entry.seq)
+        })
+    }
+
     fn clear_stop_status(&mut self) {
         if is_stop_status(&self.step.status_line) {
             self.step.status_line.clear();
+        }
+    }
+
+    pub(super) fn retire_completion(&mut self) {
+        self.step.manager.done = 0;
+        if self.step.done {
+            self.step.done = false;
+            self.step.status_line.clear();
+        }
+        if self.step.status == Status::Paused && self.step.manager.stop.outcome.is_some() {
+            // A failed stop keeps its history and the right to extend a reached bound on resume.
+            if self.step.manager.stop.outcome == Some(StopOutcome::Finished) {
+                self.step.manager.stop.outcome = None;
+            }
+            self.step.clear_notices.push(LIFECYCLE.into());
         }
     }
 
@@ -210,9 +275,13 @@ impl Work<'_> {
             let checks = &mut self.step.manager.stop.checks;
             *checks = checks.saturating_add(1);
         }
-        if !self.step.done && self.step.manager.stop.outcome == Some(StopOutcome::Finished) {
-            self.step.manager.stop.outcome = None;
-            self.step.clear_notices.push(LIFECYCLE.into());
+        // Older daemons could save new work over a finished pause. On resume
+        // keep the outcome until the rule below extends any reached bounds.
+        if self.step.status == Status::Paused
+            && self.step.manager.stop.outcome == Some(StopOutcome::Finished)
+            && (!self.step.done || self.view.manager.has_pending_work() || self.workers_busy())
+        {
+            self.retire_completion();
         }
 
         let Some(policy) = self.view.mission.auto_stop else {
@@ -323,8 +392,8 @@ impl Work<'_> {
             if let Some(outcome) = self.step.manager.stop.outcome.take() {
                 self.step.clear_notices.push(LIFECYCLE.into());
                 self.clear_stop_status();
-                if outcome == StopOutcome::Finished && self.step.done {
-                    self.step.done = false;
+                if outcome == StopOutcome::Finished {
+                    self.retire_completion();
                 }
                 if policy
                     .max_checks
@@ -351,36 +420,66 @@ impl Work<'_> {
             }
         }
 
+        // [missions.stop] A late report can invalidate both a provisional
+        // answer and a finished pause, including in the step that logs it.
+        if self.step.done {
+            // A page can include a worker's latest result beyond a gap.
+            // Wait for every page before stopping. After a stop a backlog of
+            // notes alone changes nothing. Startup checks the full log.
+            let pending = self
+                .step
+                .manager
+                .pending_entries(self.step.read_to, self.view.mission.last_line);
+            if self.step.manager.stop.outcome.is_none()
+                && pending > self.unread_for_stop().count() as u64
+            {
+                self.retire_completion();
+                self.step.manager.look_at = Some(self.view.now);
+            } else if self.step.lines.iter().any(|line| {
+                line.author != Author::Manager
+                    && matches!(line.kind, EntryKind::Result | EntryKind::Problem)
+            }) || self.unread_for_stop().any(|entry| {
+                (entry.author == Author::Person && entry.kind == EntryKind::Message)
+                    || (entry.author != Author::Manager
+                        && matches!(entry.kind, EntryKind::Result | EntryKind::Problem)
+                        && !self.step.manager.watches.obsolete(entry))
+            }) {
+                self.retire_completion();
+            }
+        }
+
         if self.step.status != Status::Active || self.step.manager.turn.is_some() {
             return;
         }
 
-        // Auto-stop on completion: once the manager marks `done: true`, no workers are running or
-        // queued, and no unread worker result or problem awaits manager review, stop checking and
-        // notify the person with the final status line.
-        let workers_busy = self.step.manager.workers.iter().any(|w| {
-            let seen = w
-                .session
-                .as_deref()
-                .and_then(|id| self.view.seen.sessions.get(id));
-            worker_busy(w, seen)
-        });
-        let pending_news = self.step.lines.iter().any(|line| {
-            line.author != Author::Manager
-                && matches!(line.kind, EntryKind::Result | EntryKind::Problem)
-        }) || self.view.unread.iter().any(|entry| {
-            entry.seq > self.step.read_to
-                && !self.step.manager.read_ahead.contains(&entry.seq)
-                && self.wakes(entry)
-        });
-        if self.step.done && !workers_busy && !pending_news {
+        // Waiting on the chat neither extends a deadline nor buys another
+        // review. A fresh message or report can wake the manager as usual.
+        if self.chat_holds_result() {
+            if policy.until.is_some_and(|until| self.view.now >= until) {
+                self.retire_completion();
+            } else if self
+                .step
+                .manager
+                .look_at
+                .is_some_and(|at| at <= self.view.now)
+            {
+                self.step.manager.look_at = Some(self.view.now.saturating_add(DAY));
+            }
+        }
+
+        // Let the chat finish applying any new directions before publishing the result.
+        if self.step.done
+            && !self.chat_holds_result()
+            && !self.workers_busy()
+            && !self.unread_for_stop().any(|e| self.wakes(e))
+        {
             self.step.status = Status::Paused;
             self.step.manager.stop.outcome = Some(StopOutcome::Finished);
             if self.step.manager.stop.asked.take().is_some() {
                 self.step.withdraw.push(STOP_LIMIT.into());
             }
             let summary = if self.step.status_line.trim().is_empty() {
-                "The brief is met. Mission stopped automatically.".to_owned()
+                "Vapor stopped the scheduled checks.".to_owned()
             } else {
                 self.step.status_line.clone()
             };
@@ -392,7 +491,7 @@ impl Work<'_> {
             );
             self.step.notices.push(Notice {
                 key: LIFECYCLE.into(),
-                title: "Mission finished".into(),
+                title: COMPLETION_TITLE.into(),
                 body: summary,
                 failed: false,
                 choices: vec![ARCHIVE.into(), KEEP_PAUSED.into()],

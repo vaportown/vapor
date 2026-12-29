@@ -284,6 +284,48 @@ pub(super) fn change_default(
 ) -> Result<(), String> {
     let dir = config_dir(home)?;
     let _lock = lock_config(&dir.join(FILE))?;
+    write_default(home, &dir, client, selected, system)
+}
+
+/// [prompt.default] Recheck what the person saw while holding the same lock as
+/// terminal edits. A failed model save must leave the reviewed payer in place.
+pub fn review_default(
+    home: &Path,
+    client: ProviderKind,
+    previous: Option<&ConnectionDefault>,
+    selected: Option<&Selection>,
+    save: impl FnOnce(&Catalog) -> Result<(), String>,
+) -> Result<(), String> {
+    let dir = config_dir(home)?;
+    let _lock = lock_config(&dir.join(FILE))?;
+    let catalog = read(home)?;
+    if catalog.policy.defaults.get(&client) != previous {
+        return Err(LOST.into());
+    }
+    if previous.is_none() && selected.is_none() {
+        catalog.allow_logins()?;
+        return save(&catalog);
+    }
+    if !catalog.policy.can_remember(client) {
+        return Err(ADMIN_DEFAULT.into());
+    }
+    if let Some(choice) = selected
+        && (choice.source.provider() != client
+            || !catalog.connections.iter().any(|b| b.selection() == *choice))
+    {
+        return Err(LOST.into());
+    }
+    save(&catalog)?;
+    write_default(home, &dir, client, selected, managed)
+}
+
+fn write_default(
+    home: &Path,
+    dir: &Path,
+    client: ProviderKind,
+    selected: Option<&Selection>,
+    system: impl Fn() -> Result<Option<Config>, String>,
+) -> Result<(), String> {
     let machine = system()?;
     let mut config = match machine.as_ref() {
         Some(c) if c.version != 2 => {

@@ -19,7 +19,10 @@ use vapor_proto::monitors::{
 use crate::VaporClient;
 use crate::shared::label;
 
-const HELP: &str = "Watch a schedule or GitHub Actions run across harness switches and restarts.
+const HELP: &str = "Wake an open session on a timer or when a GitHub Actions run finishes.
+
+Closing or resetting the conversation ends its monitors. For work that must
+continue, such as checking a beta until approval, use vapor mission create.
 
   vapor monitor add --in <duration> [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] <prompt...>
   vapor monitor add --every <duration> [--max-checks <n>] [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] <prompt...>
@@ -32,9 +35,8 @@ const HELP: &str = "Watch a schedule or GitHub Actions run across harness switch
 Use owner/repo#42@2 or a run URL ending in /attempts/2 to follow only the
 second attempt. Without an attempt number, Vapor follows the latest attempt.
 
-Monitors live in vapord and stay attached to your Vapor session ID. When a
-login or harness switches at a usage limit, vapord keeps watching and delivers
-the `Vapor:` wake prompt to whichever harness runs the session next.
+The local service keeps watching across login switches and delivers the
+`Vapor:` prompt to the same session. A timer wakes the agent to do the check.
 
 Durations use positive numbers with s, m, h, or d (such as 30s, 10m, or 2h).
 Retry with --key to get the same active monitor. If the settings differ,
@@ -581,7 +583,10 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
                         )
                     }
                 };
-                println!("{}", label(&summary));
+                println!(
+                    "{} Closing or resetting that session ends the monitor.",
+                    label(&summary)
+                );
             }
             Ok(0)
         }

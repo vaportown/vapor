@@ -156,7 +156,7 @@ fn the_heading_uses_the_login_that_would_take_the_fallback() {
     assert!(t.head().contains(&login.code), "{}", t.head());
     t.press("tab");
     assert!(t.beside(60).contains("Uses Codex B."), "{}", t.beside(60));
-    t.press("enter");
+    t.press("enter enter");
     assert_eq!(starts(&t), [instead("Astra max", "Opus max")]);
 }
 
@@ -178,7 +178,7 @@ fn a_changed_switch_never_guesses_a_login_from_the_model_list() {
         assert!(!head.contains("coa") && !head.contains("cob"), "{head}");
         t.press("tab");
         assert!(!t.beside(60).contains("Uses Codex"), "{}", t.beside(60));
-        t.press("enter");
+        t.press("enter enter");
         assert_eq!(t.starts().len(), 1);
     }
 }
@@ -282,10 +282,22 @@ fn another_effort_is_for_the_default_and_for_what_stands_in_for_it() {
     t.press("ctrl+s");
     assert!(t.sent.is_empty());
     t.press("shift+tab ctrl+s");
-    let [HomeRequest::SetDefault { choice }] = t.sent.as_slice() else {
-        panic!("{:?}", t.sent);
-    };
-    assert_eq!(names::words(choice), "Opus max Ultra");
+    assert!(
+        matches!(
+            &t.sent[..],
+            [HomeRequest::ChangeDefault {
+                edit: DefaultEdit::Model {
+                    model: Some(Family::Opus),
+                    effort: Some(Effort::Max),
+                    ultra: true,
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{:?}",
+        t.sent
+    );
 }
 
 #[test]

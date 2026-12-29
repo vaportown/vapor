@@ -1985,6 +1985,68 @@ impl VaporClient {
         Ok(message)
     }
 
+    /// A late or uncertain decision expires. Never replay it across a registration.
+    pub(crate) async fn tell_finished(&self, session: &str, finish: &vapor_proto::work::Finish) {
+        let Some(endpoint) = self.session_access_endpoint() else {
+            return;
+        };
+        let Some(token) = self.reports.session_approval_token(session).await else {
+            return;
+        };
+        let Ok(body) = serde_json::to_vec(finish) else {
+            return;
+        };
+        let _ = http_request_async_with_auth(
+            endpoint,
+            "POST",
+            vapor_proto::work::COMPLETE,
+            Some(&body),
+            Some(&token),
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        )
+        .await;
+    }
+
+    /// Report review items only to the local daemon that enrolled this wrapper.
+    /// Never fall back to the person's token when a wrapper is reconnecting.
+    pub(crate) async fn tell_followups(
+        &self,
+        session: &str,
+        answer: &vapor_proto::work::Answer,
+    ) -> bool {
+        let Some(endpoint) = self.session_access_endpoint() else {
+            return true;
+        };
+        let Some(token) = self.reports.session_approval_token(session).await else {
+            return false;
+        };
+        let Ok(body) = serde_json::to_vec(answer) else {
+            return true;
+        };
+        let result = http_request_async_with_auth(
+            endpoint,
+            "POST",
+            vapor_proto::work::FOLLOWUPS,
+            Some(&body),
+            Some(&token),
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+        )
+        .await;
+        // A lost reply is safe to retry. A malformed item or an older
+        // daemon without the route should not hold later reports back.
+        match result {
+            Ok(reply) if matches!(reply.status, 401 | 403) => {
+                // A stale wrapper token can be replaced during enrollment.
+                // Refusal by the current host is final for this report.
+                self.reports.session_approval_token(session).await.as_ref() == Some(&token)
+            }
+            Ok(reply) => matches!(reply.status, 204 | 400..=499),
+            Err(_) => false,
+        }
+    }
+
     /// Says what the session's terminal shows of its work (`PUT /v1/sessions/{id}/sight`). An
     /// error means that it is worth another try.
     pub(crate) async fn tell_sight(

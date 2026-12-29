@@ -1287,6 +1287,8 @@ mod tests {
             account,
             native: true,
             identity: None,
+            subscription: None,
+            codex_plan: None,
             renewed: false,
             login: None,
             summary_windows: None,

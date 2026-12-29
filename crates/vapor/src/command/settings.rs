@@ -9,9 +9,15 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use std::time::Duration;
 use vapor_proto::home::{self as wire, HomeEvent, HomeReply, HomeRequest};
-use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
+use vapor_proto::settings::{LocalChoice, Quality, QualityRow, Row, Setting, Settings};
 
-const USAGE: &str = "Run `vapor settings` to list the settings or `vapor settings claim-resets` to read one.\nUse `vapor settings claim-resets off` to change it. Add `--json` for the whole list as JSON.\nFor new sessions, use `vapor settings model-quality best` or `vapor settings model-quality balanced`.";
+const USAGE: &str =
+    "Run `vapor settings` to list settings or `vapor settings claim-resets` to read one.
+Use `vapor settings claim-resets off` to change it. Add `--json` for the whole list.
+For default effort, use `vapor settings model-quality best` or
+`vapor settings model-quality balanced`. A saved effort wins for its model.
+Choose subscription models in Settings > New sessions or under [defaults]
+in ~/.config/vapor/config.toml. Connections use their own models.";
 const PERSON: &str =
     "Only you can change Vapor's settings from a terminal outside an agent session.";
 const START: &str = "Vapor can't reach the daemon. Run `vapor daemon start`.";
@@ -71,12 +77,11 @@ fn check(status: u16) -> Result<(), String> {
     }
 }
 
-/// A command can also run without a daemon. In that case leave the model to Codex.
-pub(super) async fn codex_start(
-    daemon: &VaporClient,
-) -> Option<(std::path::PathBuf, vapor_proto::dispatch::Started)> {
-    client::require_person_context("Model choice").ok()?;
-    let path = vapor_os::paths::local_client_home()?;
+/// A session can inspect saved model names, but never the person's feed.
+pub(super) async fn model_board(daemon: &VaporClient) -> Option<Box<wire::Home>> {
+    if client::in_a_session() {
+        return None;
+    }
     // Only use the managed service's local credential with that service.
     let token = match daemon.bearer_token() {
         Some(explicit) => explicit.to_owned(),
@@ -85,12 +90,10 @@ pub(super) async fn codex_start(
             client::local_actor_token(Some(PERSON)).ok()?
         }
     };
-    let home = tokio::time::timeout(Duration::from_secs(1), read(daemon, &token))
+    tokio::time::timeout(Duration::from_secs(1), read(daemon, &token))
         .await
         .ok()?
-        .ok()?;
-    let start = vapor_home::picker::client_start(&home, wire::Client::Codex)?;
-    Some((path, start))
+        .ok()
 }
 
 // [prompt.default] [sessions.by-hand]
@@ -179,6 +182,9 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
             for row in &settings.rows {
                 switch(row);
             }
+            if let Some(model) = &settings.local_model {
+                line("Local model", &label(model), "vapor local", None);
+            }
         }
         Action::Show(setting) | Action::Switch(setting, _) => {
             let row = settings.row(setting).ok_or(OLD)?;
@@ -202,6 +208,52 @@ fn show(settings: &Settings, action: Action) -> Result<(), String> {
     Ok(())
 }
 
+async fn fetch_home() -> Result<Box<wire::Home>, String> {
+    client::require_person_context("Settings").map_err(|_| PERSON)?;
+    let token = client::local_actor_token(Some(PERSON))?;
+    let daemon = VaporClient::local_from_env()?;
+    tokio::time::timeout(WAIT, read(&daemon, &token))
+        .await
+        .map_err(|_| LOST)?
+}
+
+pub(super) async fn fetch_settings() -> Result<Settings, String> {
+    Ok(fetch_home().await?.settings)
+}
+
+pub(super) async fn apply_home_set(
+    to: std::collections::BTreeMap<Setting, bool>,
+    local_model: Option<LocalChoice>,
+) -> Result<Settings, String> {
+    save(HomeRequest::Set {
+        to,
+        quality: None,
+        local_model,
+        confirm: false,
+    })
+    .await
+}
+
+async fn save(change: HomeRequest) -> Result<Settings, String> {
+    client::require_person_context("Settings").map_err(|_| PERSON)?;
+    let token = client::local_actor_token(Some(PERSON))?;
+    let daemon = VaporClient::local_from_env()?;
+    let body = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
+    let (status, reply) = daemon
+        .v2_send("POST", wire::ACT, Some(&body), Some(&token), WAIT)
+        .await?;
+    check(status)?;
+    match serde_json::from_slice(&reply) {
+        Ok(HomeReply::Done) => {}
+        Ok(HomeReply::Refused { say, .. }) => return Err(label(&say)),
+        _ => return Err(LOST.into()),
+    }
+    let home = tokio::time::timeout(WAIT, read(&daemon, &token))
+        .await
+        .map_err(|_| LOST)??;
+    Ok(home.settings)
+}
+
 pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
         println!("{USAGE}");
@@ -209,36 +261,36 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     }
     client::require_person_context("Settings").map_err(|_| PERSON)?;
     let (action, json) = parse(args)?;
-    let token = client::local_actor_token(Some(PERSON))?;
-    let daemon = VaporClient::local_from_env()?;
-    let change = match action {
-        Action::Switch(setting, on) => Some(([(setting, on)].into(), None)),
-        Action::Quality(Some(value)) => Some((Default::default(), Some(value))),
-        _ => None,
-    };
-    if let Some((to, quality)) = change {
-        let change = HomeRequest::Set {
-            to,
-            quality,
-            confirm: false,
-        };
-        let body = serde_json::to_vec(&change).map_err(|e| e.to_string())?;
-        let (status, reply) = daemon
-            .v2_send("POST", wire::ACT, Some(&body), Some(&token), WAIT)
-            .await?;
-        check(status)?;
-        match serde_json::from_slice(&reply) {
-            Ok(HomeReply::Done) => {}
-            Ok(HomeReply::Refused { say, .. }) => return Err(label(&say)),
-            _ => return Err(LOST.into()),
+    let settings = match action {
+        Action::Switch(setting, on) => {
+            // Only the feed checks the screen format. Verify the setting
+            // before an older service can apply a change we cannot read back.
+            fetch_settings().await?.row(setting).ok_or(OLD)?;
+            apply_home_set([(setting, on)].into(), None).await?
         }
+        Action::Quality(Some(quality)) => {
+            // An older service accepts Set but clears saved models. Read the
+            // current format first and send only the revision we saw. A service
+            // replaced between requests cannot mistake this edit for Set.
+            let home = fetch_home().await?;
+            let row = home.settings.quality.as_ref().ok_or(OLD)?;
+            if let Some(why) = &row.fixed {
+                return Err(label(why));
+            }
+            save(HomeRequest::ChangeDefault {
+                revision: home.choices.personal.revision,
+                edit: wire::DefaultEdit::Effort { quality },
+            })
+            .await?
+        }
+        _ => fetch_settings().await?,
+    };
+    if let Action::Show(setting) | Action::Switch(setting, _) = action
+        && settings.row(setting).is_none()
+    {
+        return Err(OLD.into());
     }
-    // Show what the daemon now uses, including any service override.
-    let home = tokio::time::timeout(WAIT, read(&daemon, &token))
-        .await
-        .map_err(|_| LOST)??;
-    let settings = home.settings;
-    // An earlier service can accept Set while ignoring the new field.
+    // Verify the value the service reports after the edit.
     if let Action::Quality(requested) = action {
         let row = settings.quality.as_ref().ok_or(OLD)?;
         if requested.is_some_and(|value| value != row.value) {

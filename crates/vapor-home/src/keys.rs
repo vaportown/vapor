@@ -28,10 +28,11 @@ pub enum Input {
         col: u16,
         row: u16,
     },
-    /// The wheel or a finger moved the rows in this column by one. Down is positive.
+    /// The wheel or a finger moved the rows under this cell by one. Down is positive.
     Wheel {
         by: i16,
         col: u16,
+        row: u16,
     },
     /// The person works in this terminal, or somewhere else.
     Focus(bool),
@@ -457,8 +458,8 @@ fn click(button: Option<u32>, col: Option<u32>, row: Option<u32>) -> Option<Inpu
     match (button, button & !0b1_1100) {
         (0, _) => Some(Input::Tap { col, row }),
         (_, 35) => Some(Input::Point { col, row }),
-        (_, 64) => Some(Input::Wheel { by: -1, col }),
-        (_, 65) => Some(Input::Wheel { by: 1, col }),
+        (_, 64) => Some(Input::Wheel { by: -1, col, row }),
+        (_, 65) => Some(Input::Wheel { by: 1, col, row }),
         _ => None,
     }
 }
@@ -588,15 +589,23 @@ mod tests {
     #[test]
     fn a_tap_is_a_plain_press_of_the_left_button() {
         assert_eq!(one(b"\x1b[<0;12;3M"), Input::Tap { col: 11, row: 2 });
-        let wheel = |by, col| Input::Wheel { by, col };
-        assert_eq!(one(b"\x1b[<64;1;1M"), wheel(-1, 0));
-        assert_eq!(one(b"\x1b[<65;9;1M"), wheel(1, 8));
+        let wheel = |by, col, row| Input::Wheel { by, col, row };
+        assert_eq!(one(b"\x1b[<64;1;1M"), wheel(-1, 0, 0));
+        assert_eq!(one(b"\x1b[<65;9;14M"), wheel(1, 8, 13));
         // The pointer moved, also with Shift held.
         for bytes in [b"\x1b[<35;12;3M", b"\x1b[<39;12;3M"] {
             assert_eq!(one(bytes), Input::Point { col: 11, row: 2 });
         }
         // Let go, the right button, with Shift, a drag, and outside the pane.
-        for bytes in ["<0;12;3m", "<2;1;1M", "<4;1;1M", "<32;1;1M", "<0;0;0M"] {
+        for bytes in [
+            "<0;12;3m",
+            "<2;1;1M",
+            "<4;1;1M",
+            "<32;1;1M",
+            "<0;0;0M",
+            "<65;1;0M",
+            "<65;1;999999M",
+        ] {
             assert_eq!(read(format!("\x1b[{bytes}").as_bytes()), [], "{bytes}");
         }
         assert_eq!(read(b"\x1b[M !!x"), [pressed(Code::Char('x'), 0)]);

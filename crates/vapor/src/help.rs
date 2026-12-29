@@ -73,8 +73,17 @@ USAGE:
       Read one setting with `vapor settings claim-resets`. To leave free resets
       for you to claim, run `vapor settings claim-resets off`.
       Switches apply to open sessions too. A client that already runs its own
-      reviewer keeps it until it exits. Model quality sets the default for new
-      sessions. --json prints the whole list.
+      reviewer keeps it until it exits. Default effort applies to new sessions
+      unless you saved an effort for that model. --json prints the whole list.
+      Choose subscription models in Settings > New sessions or under [defaults]
+      in ~/.config/vapor/config.toml. Connections use their own models.
+  vapor local [status [--json]]           Check Ollama, host memory, disk, and local models
+  vapor local setup [--model <tag>] [--yes]  Guided Ollama and open model setup
+  vapor local models [--json]             List curated and installed local Ollama models
+  vapor local pull <model>                Download an offline Ollama model
+  vapor local use <model> [--hints] [--summaries]  Save an installed local Ollama model
+  vapor local warm [<model>]              Load the local model into Ollama memory
+  vapor local off                         Turn off local model hints and summaries
   vapor opencode [--here] [--no-zdr] [--auto | --approvals <auto|review|off>] [--no-auto-approve] [--no-auto-continue]
         [--model <organization/model> | --local [model]]
       On macOS or Linux, choose local Ollama or OpenRouter.
@@ -108,8 +117,8 @@ USAGE:
       After review and permission, use --merge with the full pull request URL.
   vapor land preference <url>            Check the base, head, and saved stopping point
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
-  vapor monitor add|ls|show|done|rm       Watch a schedule or GitHub run across harness switches
-  vapor mission --help                    Keep a piece of work going until it is done
+  vapor monitor add|ls|show|done|rm       Wake an open session on a timer or GitHub run
+  vapor mission --help                    Keep work going after the session closes
   vapor guidance [--help]                 Read standing instructions for this project
   vapor work [--help]                     See what blocks a request and what can move ahead
   vapor field [--help]                    Read project decisions, replay checks, and reserve files

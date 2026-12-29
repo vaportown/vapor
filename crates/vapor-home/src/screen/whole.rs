@@ -10,7 +10,7 @@ use crate::layout::{Spot, What};
 use crate::motion;
 use crate::paint::{Canvas, Painter};
 use crate::sample;
-use crate::theme::{Colors, Rgb, Theme};
+use crate::theme::{Colors, Look, Rgb, Theme};
 use crate::view::Tap;
 use crate::voice::{State, Voice};
 use proptest::prelude::*;
@@ -144,7 +144,7 @@ enum Act {
     Key(Key),
     Tap(u16, u16),
     Point(u16, u16),
-    Wheel(i16, u16),
+    Wheel(i16, u16, u16),
     Paste(usize),
     Day(Day),
     Resize(u16, u16),
@@ -173,8 +173,9 @@ fn act() -> impl Strategy<Value = Act> {
         ]),
         3 => proptest::sample::select(vec!['a', ' ', '/', '@', '鍵', '1', '?']).prop_map(Code::Char),
     ];
-    let ctrl =
-        proptest::sample::select(vec!['a', 'c', 'e', 'f', 'g', 'k', 'n', 'p', 'u', 'w', 'y']);
+    let ctrl = proptest::sample::select(vec![
+        'a', 'c', 'e', 'f', 'g', 'k', 'l', 'n', 'p', 'u', 'w', 'y',
+    ]);
     let key = prop_oneof![
         8 => (code, any::<bool>(), 0_u8..8).prop_map(|(code, shift, alt)| Key {
             shift,
@@ -187,7 +188,7 @@ fn act() -> impl Strategy<Value = Act> {
         12 => key.prop_map(Act::Key),
         4 => cell().prop_map(|(col, row)| Act::Tap(col, row)),
         2 => cell().prop_map(|(col, row)| Act::Point(col, row)),
-        1 => (-9_i16..10, cell()).prop_map(|(by, (col, _))| Act::Wheel(by, col)),
+        1 => (-9_i16..10, cell()).prop_map(|(by, (col, row))| Act::Wheel(by, col, row)),
         1 => (0..WORDS.len()).prop_map(Act::Paste),
         2 => day().prop_map(Act::Day),
         2 => cell().prop_map(|(cols, rows)| Act::Resize(cols, rows)),
@@ -261,13 +262,13 @@ fn the_prompt_the_choice_and_the_answers_fit() {
 fn finger(frame: &Frame) -> Option<(u16, u16)> {
     let at = frame.target()?;
     let target = &frame.rows[at];
-    let rows = frame.rows.iter().enumerate();
-    let item = rows.filter(|(_, row)| (row.which, &row.key) == (target.which, &target.key));
+    let rows = frame.rows.iter().map(|row| (row.y, row));
+    let item = rows.filter(|(_, row)| row.item() == target.item());
     let mut spots = item.flat_map(|(y, row)| row.spots.iter().map(move |spot| (y, spot)));
     let button = spots.find(|(_, spot)| matches!(spot.what, What::Words(_, Tone::On)));
     let words = target.spots.iter().find(|spot| spot.tap.is_none());
-    let (y, spot) = button.or(words.map(|spot| (at, spot)))?;
-    let cell = (spot.x + spot.width / 2, y as u16);
+    let (y, spot) = button.or(words.map(|spot| (target.y, spot)))?;
+    let cell = (spot.x + spot.width / 2, y);
     target.cursor.is_none().then_some(cell)
 }
 
@@ -320,7 +321,9 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
         paths.extend([further(Code::Down), further(Code::Right)]);
         by_key.input(Input::Key(Key::plain(Code::Enter)), ms);
         let (asked, key) = (by_key.effects(), shown(&mut by_key));
-        if asked.is_empty() && key != before {
+        // Review setup opens a form. Compare tap and Enter at each row,
+        // without enumerating the power set of its independent switches.
+        if asked.is_empty() && key != before && which != Which::Setup {
             paths.push_back(further(Code::Enter));
         }
         let Some(at) = before.0.filter(|_| !asked.is_empty() || key != before) else {
@@ -381,6 +384,205 @@ fn a_terminal_shows_the_frame_when_a_day_without_sessions_follows() {
     walk(1, Just((here, day([1, 1, 0, 0]), acts, false)));
 }
 
+// [screen.rows] [screen.widths] [sessions.live]
+#[test]
+fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
+    use vapor_proto::home::{Live, Now, TurnEnd};
+    let theme = Theme {
+        motion: true,
+        colors: Some(Colors {
+            ink: Rgb([237; 3]),
+            paper: Rgb([10; 3]),
+        }),
+        ..Theme::default()
+    };
+    let widths = [40, 60, 80, 100, 160, 240].into_iter();
+    for (cols, chosen) in widths.flat_map(|cols| [(cols, false), (cols, true)]) {
+        let mut home = sample::busy();
+        home.sessions.truncate(6);
+        home.needs.clear();
+        home.missions.clear();
+        // The first one answers, the second one is done, and the others land.
+        home.live = vec![Now {
+            id: home.sessions[0].id.clone(),
+            live: vec![Live::Output {
+                at: sample::NOW,
+                count: 220,
+            }],
+        }];
+        for (i, session) in home.sessions.iter_mut().enumerate() {
+            session.title = format!("Task {i}");
+            session.state = match i {
+                0 => SessionState::Working,
+                _ => SessionState::Done,
+            };
+            session.turn_end = (i > 1).then_some(TurnEnd::Landing);
+            session.summary = "demo/site#8 checks passed".into();
+        }
+        let landing = home.sessions[2].id.clone();
+        let mut screen = opened(home, true, cols, 40);
+        if chosen {
+            screen.move_to(Which::Sessions);
+            screen.stale = true;
+            for i in 0.. {
+                let mut rows = screen.frame().rows.iter();
+                if rows.any(|row| row.marked && row.key == landing) {
+                    break;
+                }
+                assert!(i < 12, "{cols} columns");
+                screen.input(Input::Key(Key::plain(Code::Down)), 1_000 + i * 500);
+            }
+        }
+        let mut canvas = Canvas::new(screen.frame(), 40, &theme);
+        let cells = |canvas: &Canvas| -> Vec<_> {
+            let runs = canvas.grid.runs().into_iter();
+            runs.flat_map(|run| {
+                let mut letters: Vec<_> = run.text.chars().collect();
+                // Vapor's own sign takes two characters for one cell.
+                if letters.len() != usize::from(run.width) {
+                    letters = vec!['\u{fffd}'; run.width.into()];
+                }
+                // The sign of what works turns.
+                let turns = |c: &char| ('\u{2800}'..='\u{28ff}').contains(c);
+                letters
+                    .iter_mut()
+                    .filter(|c| turns(c))
+                    .for_each(|c| *c = '●');
+                let places = (run.x..).map(move |x| (run.y, x));
+                places.zip(letters).map(move |(at, c)| (at, c, run.look))
+            })
+            .collect()
+        };
+        let first = cells(&canvas);
+        let mut lit = std::collections::BTreeMap::new();
+        for step in 0..64 {
+            canvas.turn(step);
+            for (now, before) in cells(&canvas).into_iter().zip(&first) {
+                let ((at, c, look), (_, same, still)) = (now, *before);
+                let paper = still.paper;
+                assert_eq!((c, Look { paper, ..look }), (same, still));
+                if look.paper != paper {
+                    lit.insert(at, c);
+                }
+            }
+        }
+        // Sessions can stand next to each other.
+        let mut words = Vec::<String>::new();
+        let mut next = None;
+        for ((y, x), c) in lit {
+            if next != Some((y, x)) {
+                words.push(String::new());
+            }
+            words.last_mut().unwrap().push(c);
+            next = Some((y, x + 1));
+        }
+        // Updates can show the same sessions again.
+        let places = canvas.grid.text().matches("Landing · demo/").count();
+        assert!(places >= 4, "{cols} columns: {places}");
+        // The highlight stands out already.
+        let lit = places - usize::from(chosen);
+        assert_eq!(words.len(), lit, "{cols} columns: {words:?}");
+        let landing = |words: &String| words.starts_with("Landing · demo/");
+        assert!(words.iter().all(landing), "{cols} columns: {words:?}");
+    }
+}
+
+// [sessions.live] [screen.fast] [screen.widths] [screen.guard]
+#[test]
+fn the_selected_title_follows_live_output_across_list_and_tile_widths() {
+    use vapor_proto::home::{Live, Now};
+    for cols in [40, 60, 80, 92, 144, 240] {
+        let mut home = sample::busy();
+        home.sessions.truncate(1);
+        home.sessions[0].title = "zzzzzzzzzzzzzzzzzzzzzzzzzzzz".into();
+        home.needs.clear();
+        home.missions.clear();
+        home.live.clear();
+        let mut screen = opened(home.clone(), true, cols, 40);
+        let theme = Theme {
+            motion: true,
+            colors: Some(Colors {
+                ink: Rgb([245; 3]),
+                paper: Rgb([24; 3]),
+            }),
+            ..Theme::default()
+        };
+        let mut painter = Painter::new(theme);
+        screen.frame();
+        screen.move_to(Which::Sessions);
+        screen.stale = true;
+        screen.paint(&mut painter, 40, 0);
+        screen.shown(0);
+        let report = Now {
+            id: "s0".into(),
+            live: vec![Live::Output {
+                at: sample::NOW + 1,
+                count: 220,
+            }],
+        };
+        screen.clock(sample::NOW + 1, 0);
+        home.live = vec![report.clone()];
+        home.version += 1;
+        let event = HomeEvent::Change(Box::new(HomeChange {
+            version: home.version,
+            live: vec![report],
+            ..HomeChange::default()
+        }));
+        screen.daemon(FromDaemon::Event(event), 500);
+        screen.paint(&mut painter, 40, 500);
+        screen.shown(500);
+        let frame = screen.frame().clone();
+        let row = frame
+            .rows
+            .iter()
+            .find(|r| r.marked && r.key == "s0")
+            .unwrap();
+        let tap = (row.start + 2, row.y);
+        let mut light = String::new();
+        for ms in [700, 900, 1100, 1300] {
+            light.push_str(&painter.step(ms));
+        }
+        assert!(light.contains('z'), "{cols} columns: {light:?}, {row:?}");
+        assert_eq!(screen.frame(), &frame);
+        screen.input(Input::Focus(false), 1350);
+        screen.input(
+            Input::Point {
+                col: tap.0,
+                row: tap.1,
+            },
+            1350,
+        );
+        assert!(screen.elsewhere());
+        painter.elsewhere = screen.elsewhere();
+        screen.paint(&mut painter, 40, 1350);
+        assert!(!painter.step(2350).contains('z'));
+        screen.input(Input::Focus(true), 2400);
+        painter.elsewhere = screen.elsewhere();
+        screen.paint(&mut painter, 40, 2400);
+        assert!(!painter.step(2600).contains('z'));
+        screen.daemon(
+            FromDaemon::Offline {
+                words: "Offline".into(),
+                stuck: true,
+            },
+            2700,
+        );
+        screen.paint(&mut painter, 40, 2700);
+        screen.daemon(all(home), 2800);
+        screen.paint(&mut painter, 40, 2800);
+        screen.shown(2800);
+        assert!(!painter.step(3000).contains('z'));
+        let after = screen
+            .frame()
+            .rows
+            .iter()
+            .find(|r| r.marked && r.key == "s0")
+            .unwrap();
+        assert_eq!(tap, (after.start + 2, after.y));
+        assert_eq!(row.tap, after.tap);
+    }
+}
+
 // [sessions.open] [screen.fast] A snapshot can arrive while a wheel gesture holds
 // the list. At the two-column boundary, discard old activity between frames.
 #[test]
@@ -398,7 +600,7 @@ fn a_refresh_during_a_resize_into_the_session_column_keeps_the_frame_consistent(
     };
     let acts = vec![
         Act::Wait(400),
-        Act::Wheel(0, 0),
+        Act::Wheel(0, 0, 0),
         Act::Day(day.clone()),
         Act::Key(Key {
             ctrl: true,
@@ -409,6 +611,167 @@ fn a_refresh_during_a_resize_into_the_session_column_keeps_the_frame_consistent(
         Act::Wait(0),
     ];
     walk(1, Just((here, day, acts, false)));
+}
+
+// [screen.rows] A scroll before focusing the first answer must not move the
+// highlight between two draws, even while a resize leaves no columns.
+#[test]
+fn redrawing_a_scrolled_question_keeps_the_same_highlight() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let first = Day {
+        home: 0,
+        words: Vec::new(),
+        counts: [0; 4],
+    };
+    let acts = vec![
+        Act::Day(Day {
+            home: 0,
+            words: vec![(1, 2)],
+            counts: [2, 1, 0, 0],
+        }),
+        Act::Resize(0, 9),
+        Act::Wheel(2, 0, 0),
+        Act::Key(Key::plain(Code::Down)),
+    ];
+    walk(1, Just((here, first, acts, false)));
+}
+
+// [screen.widths] [screen.rows]
+#[test]
+fn setup_cannot_cover_the_selected_session_after_a_resize() {
+    let here = Here {
+        startup: Startup::Install,
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = Day {
+        home: 0,
+        words: Vec::new(),
+        counts: [0; 4],
+    };
+    for mut acts in [
+        vec![Act::Key(Key::plain(Code::Down)), Act::Resize(27, 12)],
+        vec![Act::Resize(27, 12), Act::Key(Key::plain(Code::Down))],
+    ] {
+        acts.extend([
+            Act::Resize(27, 24),
+            Act::Resize(51, 12),
+            Act::Resize(80, 24),
+            Act::Key(Key::plain(Code::Down)),
+        ]);
+        walk(1, Just((here.clone(), day.clone(), acts, false)));
+    }
+}
+
+// [screen.widths] [missions.list]
+#[test]
+fn resizing_a_scrolled_mission_keeps_the_chosen_action_in_view() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = Day {
+        home: 0,
+        words: Vec::new(),
+        counts: [0, 0, 2, 0],
+    };
+    let acts = vec![
+        Act::Wait(400),
+        Act::Day(Day {
+            home: 0,
+            words: vec![(5, 15)],
+            counts: [0, 3, 2, 0],
+        }),
+        Act::Tap(40, 18),
+        Act::Wheel(1, 0, 0),
+        Act::Resize(27, 12),
+    ];
+    walk(1, Just((here, day, acts, false)));
+}
+
+// [screen.rows] [missions.list]
+#[test]
+fn scrolling_a_full_width_mission_then_returning_to_its_actions() {
+    let here = Here {
+        startup: Startup::Manual,
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = Day {
+        home: 0,
+        words: vec![(4, 8), (0, 1)],
+        counts: [0, 0, 1, 0],
+    };
+    let acts = vec![
+        Act::Wait(400),
+        Act::Tap(0, 18),
+        Act::Key(Key {
+            alt: true,
+            ..Key::plain(Code::Down)
+        }),
+        Act::Wheel(1, 0, 0),
+        Act::Key(Key::plain(Code::Down)),
+    ];
+    walk(1, Just((here, day, acts, false)));
+}
+
+// [screen.rows] [screen.widths] [sessions.open]
+#[test]
+fn restoring_a_short_window_keeps_the_focused_session_heading_visible() {
+    let here = Here {
+        startup: Startup::Install,
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = Day {
+        home: 0,
+        words: vec![(4, 5), (6, 12), (1, 21)],
+        counts: [0, 4, 0, 0],
+    };
+    let acts = vec![
+        Act::Resize(92, 0),
+        Act::Key(Key::plain(Code::Right)),
+        Act::Resize(58, 45),
+    ];
+    walk(1, Just((here, day, acts, false)));
+}
+
+// [screen.fast]
+#[test]
+fn a_highlight_that_moves_to_a_folded_session_puts_every_tile_in_place_at_once() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = |home, counts| Day {
+        home,
+        words: Vec::new(),
+        counts,
+    };
+    let acts = vec![
+        Act::Resize(219, 50),
+        Act::Wait(400),
+        Act::Day(day(0, [12, 0, 0, 0])),
+        Act::Tap(116, 0),
+        Act::Day(day(3, [0; 4])),
+        Act::Wait(400),
+    ];
+    walk(1, Just((here, day(0, [0, 1, 0, 0]), acts, false)));
 }
 
 /// What setup finds, the first day, what happens then, and whether there are pictures.
@@ -449,7 +812,7 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
                 Act::Key(key) => screen.input(Input::Key(key), ms),
                 Act::Tap(col, row) => screen.input(Input::Tap { col, row }, ms),
                 Act::Point(col, row) => screen.input(Input::Point { col, row }, ms),
-                Act::Wheel(by, col) => screen.input(Input::Wheel { by, col }, ms),
+                Act::Wheel(by, col, row) => screen.input(Input::Wheel { by, col, row }, ms),
                 Act::Paste(which) => screen.input(Input::Paste(WORDS[which].into()), ms),
                 Act::Day(day) => {
                     version += 1;
@@ -478,9 +841,13 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
             let focus = screen.focus;
             // A frame that was kept is what a new one would be.
             let kept = screen.frame().clone();
-            // The wheel chose the place, or the list in setup is open from its top.
-            let freely =
-                screen.scroll.free || screen.tiles.scroll.free || screen.help.is_some();
+            // The mission reader owns the highlight while open. Scrolling can
+            // hide its action. A passive preview must never excuse a lost mark.
+            let freely = if screen.mission_detail() {
+                screen.side.scroll.free && kept.main().is_none()
+            } else {
+                screen.scroll.free || screen.tiles.scroll.free || screen.missions.scroll.free || screen.help.is_some()
+            };
             screen.stale = true;
             let frame = screen.frame();
             prop_assert_eq!(&kept, frame);
@@ -697,8 +1064,10 @@ fn a_fresh_screen_can_start_without_adding_a_login_and_follows_a_moved_choice() 
                 .iter()
                 .all(|e| !matches!(e, Effect::Ask(_, HomeRequest::Start { .. })))
         );
+        let chosen = press(&mut screen, Code::Enter, 3_100);
+        assert!(chosen.iter().all(|e| !matches!(e, Effect::Ask(..))));
         assert_eq!(draft(&screen), "Check the build");
-        let effects = press(&mut screen, Code::Enter, 3_100);
+        let effects = press(&mut screen, Code::Enter, 3_600);
         assert!(
             effects.iter().any(
                 |e| matches!(e, Effect::Ask(_, HomeRequest::Start{choice,..})
@@ -784,7 +1153,7 @@ fn a_terminal_of_24_rows_shows_the_whole_list() {
     for cols in [54, 80, 156] {
         let mut screen = opened(sample::defaults(), true, cols, 24);
         let shown = text(&mut screen);
-        for words in ["Model quality", "Money,", "cents a day.", "Keep these"] {
+        for words in ["Default effort", "Money,", "cents a day.", "Keep these"] {
             assert!(shown.contains(words), "{words} at {cols}\n{shown}");
         }
         keeps(&press(&mut screen, Code::Enter, 1_000));
@@ -851,7 +1220,7 @@ fn a_small_pane_shows_the_list_from_the_top_and_the_first_enter_shows_the_button
         for cols in [cols, cols + 7, cols] {
             screen.resize(cols, rows);
             let first = text(&mut screen);
-            assert!(first.contains("Model quality") && !first.contains("Keep these"));
+            assert!(first.contains("Default effort") && !first.contains("Keep these"));
             let foot = first.lines().last().unwrap();
             assert!(foot.contains("review") && !foot.contains("keep"), "{first}");
         }
@@ -1042,7 +1411,7 @@ fn point_at_session(screen: &mut Screen, id: &str, ms: u64) {
 // [prompt.start] [screen.rows]
 #[test]
 fn each_start_previews_its_session_as_soon_as_it_is_listed() {
-    for cols in [120, 220] {
+    for cols in [219, 315] {
         let mut home = sample::morning(0);
         let first = home.sessions.pop().unwrap();
         let mut screen = Screen::new(parts(), None, None);
@@ -1123,7 +1492,7 @@ fn a_late_start_leaves_the_preview_where_the_person_put_it() {
 
 // [screen.rows] [usage.login]
 #[test]
-fn an_open_mission_goes_up_into_empty_rows_before_a_login_loses_its_row() {
+fn a_mission_replaces_only_the_grids_when_usage_has_a_column() {
     for (cols, rows) in [(54, 36), (80, 34), (99, 60), (156, 60)] {
         let mut home = sample::busy();
         home.needs.clear();
@@ -1137,16 +1506,15 @@ fn an_open_mission_goes_up_into_empty_rows_before_a_login_loses_its_row() {
             let keys: HashSet<_> = rows.map(|row| row.key.clone()).collect();
             ids.iter().filter(|id| keys.contains(*id)).count()
         };
-        assert_eq!(logins(&mut screen), 2, "{cols}x{rows}");
-        for ms in (1_000..).step_by(1_000).take(9) {
-            if screen.focus != Which::Missions {
-                press(&mut screen, Code::Down, ms);
-            }
-        }
-        press(&mut screen, Code::Right, 20_000);
-        let shown = text(&mut screen);
-        assert!(shown.contains("Pause"), "{cols}x{rows}\n{shown}");
-        assert_eq!(logins(&mut screen), 2, "{cols}x{rows}\n{shown}");
+        let shown = if cols < 92 { 0 } else { 2 };
+        assert_eq!(logins(&mut screen), shown, "{cols}x{rows}");
+        columns::tap(&mut screen, "mission m0", 1_000);
+        let detail = text(&mut screen);
+        assert!(detail.contains("Pause"), "{cols}x{rows}\n{detail}");
+        assert_eq!(logins(&mut screen), shown, "{cols}x{rows}\n{detail}");
+        assert_eq!(detail.contains("USAGE"), cols >= 92, "{detail}");
+        press(&mut screen, Code::Esc, 2_000);
+        assert!(text(&mut screen).contains("USAGE"));
     }
 }
 
@@ -1158,13 +1526,17 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     home.missions.truncate(1);
     let mut screen = Screen::new(parts(), None, None);
     screen.clock(sample::NOW, 0);
-    // The sessions have columns of their own here, so the mission comes after the request.
     screen.resize(219, 60);
     screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
     screen.frame();
     let key = |code| Input::Key(Key::plain(code));
-    for ms in [1_000, 2_000] {
-        screen.input(key(Code::Down), ms);
+    // Cross the grid to the first mission.
+    for (ms, code) in [
+        (1_000, Code::Right),
+        (2_000, Code::End),
+        (3_000, Code::Down),
+    ] {
+        screen.input(key(code), ms);
         screen.frame();
     }
     let before = screen.frame().clone();
@@ -1184,9 +1556,13 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
     };
     assert!(!requests(&before).is_empty());
     assert_eq!(requests(after), requests(&before));
-    // No login gives its row away, so the mission may go up into the empty rows.
-    let moved = mission.y - after.rows[after.target().unwrap()].y;
-    assert!(moved <= 1, "it moved by {moved} rows");
+    assert_eq!(after.rows[after.target().unwrap()].region, Region::Side);
+    assert!(
+        after
+            .rows
+            .iter()
+            .any(|r| r.region == Region::Tiles && r.key == mission.key && r.y == mission.y)
+    );
     assert!(
         after
             .rows
@@ -1249,8 +1625,8 @@ fn the_arrows_reach_every_part_and_the_heavy_line_goes_along() {
     let sizes = [(36, 24), (54, 24), (54, 40), (54, 60), (104, 39), (315, 87)];
     for (cols, rows) in sizes {
         let mut screen = opened(sample::busy(), true, cols, rows);
-        let mut way = vec![lit(&mut screen)];
-        let mut walk = |screen: &mut Screen, code, from: u64| {
+        let walk = |screen: &mut Screen, code, from: u64| {
+            let mut way = vec![lit(screen)];
             for nth in 0..60 {
                 press(screen, code, from + 1_000 * nth);
                 let here = lit(screen);
@@ -1259,12 +1635,16 @@ fn the_arrows_reach_every_part_and_the_heavy_line_goes_along() {
                     way.push(here);
                 }
             }
-            std::mem::take(&mut way)
+            way
         };
         let mut down = walk(&mut screen, Code::Down, 1_000);
-        // The sessions stand at the right of all others there.
-        let mut order = vec![Which::Prompt, Which::Queue, Which::Missions, Which::Usage];
-        order.insert(if screen.has_tiles() { 4 } else { 2 }, Which::Sessions);
+        let mut order = vec![
+            Which::Prompt,
+            Which::Queue,
+            Which::Sessions,
+            Which::Missions,
+        ];
+        order.insert(if screen.has_tiles() { 2 } else { 4 }, Which::Usage);
         assert_eq!(down, order, "{cols}x{rows}");
         down.reverse();
         assert_eq!(walk(&mut screen, Code::Up, 100_000), down, "{cols}x{rows}");
@@ -1536,7 +1916,7 @@ fn a_slash_among_the_rows_searches_the_sessions() {
 // [screen.rows] [sessions.count]
 #[test]
 fn a_few_sessions_stay_in_view_in_every_low_pane() {
-    // A pane of 91 columns is the widest without a preview. At 92, the lists have the fewest cells beside one.
+    // At 92 columns the lists share the screen with the grid.
     let sizes = [(54, 24), (54, 38), (92, 38), (104, 39), (54, 40), (91, 45)];
     let asked = [(36, 24)].into_iter().chain(sizes);
     let quiet = [(80, 30)].into_iter().chain(sizes).map(|at| (at, false));
@@ -1547,11 +1927,13 @@ fn a_few_sessions_stay_in_view_in_every_low_pane() {
         }
         let ids: Vec<_> = home.sessions.iter().map(|s| s.id.clone()).collect();
         let mut screen = opened(home, true, cols, rows);
-        let main = filled(screen.frame()).filter(|row| row.region == Region::Main);
-        let keys: HashSet<_> = main.map(|row| row.key.clone()).collect();
+        let lists = filled(screen.frame()).filter(|row| row.region != Region::Side);
+        let keys: HashSet<_> = lists.map(|row| row.key.clone()).collect();
         let shown = ids.iter().filter(|id| keys.contains(*id)).count();
         let text = text(&mut screen);
-        assert!(shown >= 4, "{shown} at {cols}x{rows}\n{text}");
+        let minimum = if rows == 24 { 2 } else { 4 };
+        assert!(shown >= minimum, "{shown} at {cols}x{rows}\n{text}");
+        assert!(text.contains("MISSIONS"), "{text}");
         assert_eq!(text.contains("Allow once"), asked, "{cols}x{rows}\n{text}");
         let usage = if cols == 36 { "Usage" } else { "USAGE" };
         assert!(text.contains(usage), "{cols}x{rows}\n{text}");
@@ -1628,9 +2010,11 @@ fn narrow_preview_requests_words_before_the_first_chapter() {
         assert!(words.is_empty() && rows.contains(&id));
         press(&mut screen, Code::Down, 1_050);
         assert_eq!(screen.focus, Which::Sessions);
-        press(&mut screen, Code::Right, 1_100);
+        // Opening the reader dispatches the request in this turn.
+        screen.input(Input::Key(Key::plain(Code::Enter)), 1_500);
+        assert_eq!(screen.reading_session(), Some(id.as_str()));
         let (words, rows) = asks(&mut screen, 2_000);
-        assert_eq!(words, ["s1"]);
+        assert_eq!(words, [id.as_str()]);
         assert!(!rows.contains(&id));
         let mut answer = recent.moments.pop().unwrap();
         answer.kind = vapor_proto::home::MomentKind::Said;
@@ -1647,7 +2031,7 @@ fn narrow_preview_requests_words_before_the_first_chapter() {
         );
         let shown = text(&mut screen);
         assert!(shown.contains("Tests passed"), "{cols}\n{shown}");
-        press(&mut screen, Code::Left, 2_200);
+        press(&mut screen, Code::Esc, 2_500);
         let (words, rows) = asks(&mut screen, 3_000);
         assert!(words.is_empty() && rows.contains(&id));
         assert!(!text(&mut screen).contains("Tests passed"));
@@ -1834,6 +2218,7 @@ fn wake_shortcuts_wait_for_the_service_and_match_the_pictures() {
     screen.frame();
     assert_eq!(change(&mut screen, 2_300, true), None);
     screen.daemon(FromDaemon::Reply(n, HomeReply::Done), 2_400);
+    assert!(text(&mut screen).contains("Awake until you turn it off."));
     let theme = Theme {
         colors: Some(Colors {
             ink: Rgb([20; 3]),
@@ -2019,7 +2404,13 @@ fn the_last_row_ends_under_the_preview_and_without_one_under_the_prompt() {
         let ends = |home: Home| {
             let mut screen = opened(home, true, cols, rows);
             let text = text(&mut screen);
-            let (side, main) = (screen.columns.side.unwrap(), screen.columns.main);
+            let (side, main) = (
+                screen
+                    .columns
+                    .side
+                    .unwrap_or_else(|| screen.columns.foot(true)),
+                screen.columns.main,
+            );
             let end = text.lines().last().unwrap().chars().count();
             (
                 end,
@@ -2104,6 +2495,29 @@ fn each_of_twenty_requests_opens_with_its_answers_in_view() {
             assert!(has(Tone::Title), "{cols}x{rows}: the title of {n}");
             let answers = main.cursor.is_some() || has(Tone::On);
             assert!(answers, "{cols}x{rows}: the answers of {n}");
+            if main.cursor.is_none() {
+                // Down visits each wrapped row before the next request.
+                let choices: Vec<_> = frame.rows.iter().filter(|row| {
+                    row.region == Region::Main && row.key.starts_with(&own)
+                        && row.spots.iter().any(|s| s.tap.is_some()
+                            && matches!(&s.what, What::Words(t, _) if crate::layout::is_pill(t.as_str())))
+                }).map(|row| row.y).collect();
+                for (step, y) in choices.into_iter().enumerate().skip(1) {
+                    let effects = press(&mut screen, Code::Down, 1_000 * (n + 1) + step as u64);
+                    assert!(answered(&effects).is_empty());
+                    assert!(
+                        screen.frame().rows.iter().any(|row| {
+                            row.y == y
+                                && row.key.starts_with(&own)
+                                && row
+                                    .spots
+                                    .iter()
+                                    .any(|s| matches!(s.what, What::Words(_, Tone::On)))
+                        }),
+                        "{cols}x{rows}: request {n} row {y}"
+                    );
+                }
+            }
         }
         press(&mut screen, Code::Down, 30_000);
         assert_ne!(screen.focus, Which::Queue, "{cols}x{rows}");
@@ -2135,7 +2549,7 @@ fn the_heading_of_the_preview_stands_beside_that_of_the_prompt() {
     // The row and the form of its words, and the first row under it.
     let low = ((0, Form::Rule), 1);
     let tall = ((1, Form::Title), 3);
-    for (cols, rows, (heading, under)) in [(104, 39, low), (156, 82, tall), (219, 60, tall)] {
+    for (cols, rows, (heading, under)) in [(219, 30, low), (315, 82, tall), (219, 60, tall)] {
         let mut home = sample::busy();
         home.needs[0].text = "./step\n".repeat(200);
         let mut screen = on_a_day(home, cols, rows);
@@ -2154,7 +2568,14 @@ fn the_heading_of_the_preview_stands_beside_that_of_the_prompt() {
         let (head, first) = seen(&mut screen);
         assert_eq!((head, first.0), (Some(heading), under), "{cols}x{rows}");
         let col = screen.columns.side.unwrap().left;
-        screen.input(Input::Wheel { by: 40, col }, 1_000);
+        screen.input(
+            Input::Wheel {
+                by: 40,
+                col,
+                row: 0,
+            },
+            1_000,
+        );
         let (head, later) = seen(&mut screen);
         assert_eq!((head, later.0), (Some(heading), under), "it stays");
         assert_ne!(later.1, first.1, "what is under it scrolls");
@@ -2278,7 +2699,7 @@ fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
         let mut screen = on_a_day(home, cols, rows);
         let below = |screen: &mut Screen| {
             let rows = screen.frame().rows.iter().filter(|row| {
-                row.region == Region::Main && !matches!(row.which, Which::Prompt | Which::Queue)
+                row.region != Region::Side && !matches!(row.which, Which::Prompt | Which::Queue)
             });
             rows.map(|row| (row.y, row.key.clone())).collect::<Vec<_>>()
         };
@@ -2286,7 +2707,11 @@ fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
         let before = below(&mut screen);
         let sent = press(&mut screen, Code::Enter, 2_000);
         assert_eq!(answered(&sent).len(), 1, "{cols}x{rows}");
-        assert!(text(&mut screen).contains("✓ All clear"), "{cols}x{rows}");
+        let cleared = text(&mut screen)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(cleared.contains("✓ All clear"), "{cols}x{rows}\n{cleared}");
         assert_eq!(
             screen.focus,
             Which::Prompt,
@@ -2302,19 +2727,27 @@ fn what_stands_below_the_last_request_moves_up_once_after_the_answer() {
 // [sessions.count] [sessions.open] [screen.tap]
 #[test]
 fn a_status_change_moves_the_highlight_and_guards_the_old_position() {
-    for cols in [40, 60, 80, 240] {
+    for (cols, search) in [40, 60, 80, 92, 164, 240]
+        .into_iter()
+        .flat_map(|cols| [(cols, false), (cols, true)])
+    {
         let mut home = sample::busy();
         home.sessions.truncate(3);
         home.needs.clear();
         home.recently_closed = 0;
         let mut screen = on_a_day(home.clone(), cols, 40);
-        screen.input(
-            Input::Key(Key {
-                ctrl: true,
-                ..Key::plain(Code::Char('f'))
-            }),
-            1_000,
-        );
+        if search {
+            screen.input(
+                Input::Key(Key {
+                    ctrl: true,
+                    ..Key::plain(Code::Char('f'))
+                }),
+                1_000,
+            );
+        } else {
+            let key = if cols >= 92 { Code::Right } else { Code::Down };
+            press(&mut screen, key, 1_000);
+        }
         let position = |screen: &mut Screen, id: &str| {
             let frame = screen.frame();
             let row = frame
@@ -2384,7 +2817,13 @@ fn tapped(screen: &mut Screen, (col, row): (u16, u16), arrived: u64) -> (Vec<Str
     }
     let frame = screen.frame();
     let at = frame.target().map(|at| frame.rows[at].item());
-    (asked, format!("{at:?}"))
+    // Folding leaves the highlight alone. It may follow a request that moved.
+    let target = format!("{at:?}");
+    let folds = screen.folds;
+    if folds.contains(&true) {
+        return (asked, format!("{folds:?}"));
+    }
+    (asked, target)
 }
 
 // [screen.tap] [screen.guard]
@@ -2745,7 +3184,14 @@ fn the_models_to_choose_from_start_at_the_first_one() {
     };
     screen.input(Input::Key(find), 1_000);
     // The wheel leaves the list somewhere.
-    screen.input(Input::Wheel { by: 4, col: 4 }, 2_000);
+    screen.input(
+        Input::Wheel {
+            by: 4,
+            col: 4,
+            row: 0,
+        },
+        2_000,
+    );
     let text = |screen: &mut Screen| {
         let grid = Canvas::new(screen.frame(), 14, &Theme::default()).grid;
         grid.text()
@@ -2956,37 +3402,22 @@ fn a_mission_can_be_read_and_found_again_without_opening_the_chat() {
     let mut screen = on_a_day(sample::busy(), 36, 24);
     screen.frame();
     screen.input(Input::Tap { col: 16, row: 23 }, 1000);
-    let more = screen
-        .frame()
-        .rows
-        .iter()
-        .filter_map(|r| {
-            let spot = r.spots.iter().find(|s| {
-                matches!(&s.what, What::Words(text, _) if text.as_str().contains("More"))
-                    && s.tap.is_some()
-            })?;
-            Some((
-                r.key.clone(),
-                Input::Tap {
-                    col: spot.x + 2,
-                    row: r.y,
-                },
-            ))
-        })
-        .nth(1)
-        .expect("a second mission");
-    screen.input(more.1, 2000);
+    columns::tap(&mut screen, "mission m1", 2000);
     let shown = text(&mut screen);
     assert!(
-        shown.contains("Less ▴") && shown.contains("4 need you"),
+        shown.contains("‹ Back") && shown.contains("Open chat"),
         "{shown}"
     );
     screen.input(Input::Tap { col: 0, row: 22 }, 3000);
     assert!(text(&mut screen).contains("SESSIONS"));
     screen.input(Input::Tap { col: 16, row: 22 }, 4000);
-    let frame = screen.frame();
-    assert_eq!(frame.rows[frame.target().unwrap()].key, more.0);
-    assert!(text(&mut screen).contains("Less ▴"));
+    assert!(text(&mut screen).contains("‹ Back"));
+    assert_eq!(screen.inspected(), Some((Which::Missions, "m1".to_owned())));
+    press(&mut screen, Code::Esc, 5000);
+    assert_eq!(
+        screen.highlighted(),
+        Some((Which::Missions, "m1".to_owned()))
+    );
     assert!(!screen.effects().iter().any(|e| matches!(
         e,
         Effect::Ask(_, HomeRequest::Open { .. } | HomeRequest::Answer { .. })
@@ -3110,7 +3541,9 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
     }
 }
 
+mod columns;
 mod replies;
+mod updates;
 
 // [sessions.open] When the last tile disappears, focus stays on the reader
 // until Escape, including across a resize to a single column.
@@ -3147,52 +3580,36 @@ fn session_detail_keeps_the_highlight_when_the_last_tile_disappears() {
 // [screen.tap]
 #[test]
 fn clicking_empty_space_below_the_prompt_focuses_the_input() {
-    let find_blank_between =
-        |screen: &mut Screen, above: Which, below: Which| -> Option<(u16, u16)> {
-            let high = screen.high();
-            let frame = screen.frame();
-            let top = frame
-                .rows
-                .iter()
-                .filter(|r| {
-                    r.region == Region::Main
-                        && r.y < high
-                        && r.which == above
-                        && (!r.spots.is_empty() || r.tap.is_some() || r.form != Form::Row)
-                })
-                .map(|r| r.y)
-                .max()?;
-            let bottom = frame
-                .rows
-                .iter()
-                .filter(|r| {
-                    r.region == Region::Main
-                        && r.y < high
-                        && r.which == below
-                        && (!r.spots.is_empty() || r.tap.is_some() || r.form != Form::Row)
-                })
-                .map(|r| r.y)
-                .min()?;
-            (top + 2 < bottom).then(|| (4, (top + bottom) / 2))
+    let below_prompt = |screen: &mut Screen| {
+        let high = screen.high();
+        let frame = screen.frame();
+        let blank = |y| {
+            !frame.rows.iter().any(|r| {
+                r.y == y
+                    && r.margins.from == 0
+                    && (!r.spots.is_empty() || r.tap.is_some() || r.form != Form::Row)
+            })
         };
+        (2..high)
+            .find(|y| blank(y - 1) && blank(*y))
+            .map(|y| (4, y))
+    };
 
-    // Wide panes with sessions in tiles and empty queue (leaving empty space between the prompt
-    // and Missions/Usage anchored at the bottom), plus medium widths with no sessions or queue.
+    // The gap is below the cards in a single column and above Usage
+    // when the grids have a separate column.
     for (cols, rows) in [(60, 40), (80, 40), (120, 40), (240, 40)] {
         let mut home = sample::busy();
         home.needs.clear();
-        if cols < 219 {
-            home.sessions.clear();
-            home.recently_closed = 0;
-        }
+        home.sessions.clear();
+        home.recently_closed = 0;
         let mut screen = opened(home, true, cols, rows);
         screen.frame();
-        // Move focus down into Missions.
-        press(&mut screen, Code::Down, 1_000);
+        // Move focus away from the prompt.
+        let away = if cols >= 92 { Code::Right } else { Code::Down };
+        press(&mut screen, away, 1_000);
         assert_eq!(screen.focus, Which::Missions, "{cols}x{rows}");
 
-        // Clicking empty space below the prompt (between Prompt and Missions) focuses Prompt.
-        let (col, row) = find_blank_between(&mut screen, Which::Prompt, Which::Missions)
+        let (col, row) = below_prompt(&mut screen)
             .unwrap_or_else(|| panic!("expected empty space below prompt at {cols}x{rows}"));
         screen.input(Input::Tap { col, row }, 2_000);
         assert_eq!(screen.focus, Which::Prompt, "blank space at {cols}x{rows}");
@@ -3200,7 +3617,8 @@ fn clicking_empty_space_below_the_prompt_focuses_the_input() {
         assert_eq!(draft(&screen), "a");
 
         // Move focus to Missions again and click non-button space on the prompt CHOICE row.
-        press(&mut screen, Code::Down, 3_000);
+        screen.move_to(Which::Missions);
+        screen.frame();
         assert_eq!(screen.focus, Which::Missions);
         let choice_row = screen
             .frame()
@@ -3227,7 +3645,7 @@ fn clicking_empty_space_below_the_prompt_focuses_the_input() {
         // Clicking empty space below a draft with cursor at start moves cursor to the end.
         screen.input(Input::Paste("bc".into()), 4_200);
         press(&mut screen, Code::Home, 4_300);
-        let (col, row) = find_blank_between(&mut screen, Which::Prompt, Which::Missions).unwrap();
+        let (col, row) = below_prompt(&mut screen).unwrap();
         screen.input(Input::Tap { col, row }, 4_500);
         screen.input(Input::Key(Key::plain(Code::Char('z'))), 4_600);
         assert_eq!(
@@ -3295,9 +3713,15 @@ fn clicking_empty_space_below_the_prompt_focuses_the_input() {
 
         // On wide panes with a preview column, clicking empty space in Region::Side keeps focus.
         if cols >= 120 {
-            press(&mut screen, Code::Down, 6_000);
+            screen.move_to(Which::Missions);
+            screen.frame();
             assert_eq!(screen.focus, Which::Missions);
-            let side_col = screen.columns.side.unwrap().left + 2;
+            let side_col = screen
+                .columns
+                .side
+                .unwrap_or_else(|| screen.columns.tiles.unwrap().0)
+                .left
+                + 2;
             screen.input(
                 Input::Tap {
                     col: side_col,
@@ -3536,7 +3960,7 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
         .rows
         .iter()
         .filter(|r| {
-            r.region == Region::Main
+            r.region == Region::Tiles
                 && r.y < high
                 && r.which == Which::Missions
                 && (!r.spots.is_empty() || r.tap.is_some() || r.form != Form::Row)
@@ -3584,13 +4008,14 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
     let mut home = sample::busy();
     home.needs.clear();
     home.sessions.clear();
+    home.missions.clear();
     home.recently_closed = 0;
     let mut screen = opened(home.clone(), true, 80, 40);
     screen.frame();
     screen.shown(0);
     press(&mut screen, Code::Down, 1_000);
     screen.shown(1_000);
-    assert_eq!(screen.focus, Which::Missions);
+    assert_eq!(screen.focus, Which::Usage);
     let high = screen.high();
     let empty_y = screen
         .frame()
@@ -3844,10 +4269,10 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
     press(&mut wide, Code::Home, 1_300);
     wide.frame();
     assert!(text(&mut wide).contains("reply"));
-    // Leave Queue to Sessions tiles (move_to preserves Queue's state in tiles.back).
+    // Leave Queue to Sessions tiles (move_to preserves Queue's state in back).
     wide.move_to(Which::Sessions);
     assert_eq!(wide.focus, Which::Sessions);
-    assert_eq!(wide.tiles.back, Some(Which::Queue));
+    assert_eq!(wide.back, Some(Which::Queue));
     wide.frame();
     wide.shown(1_800);
     let high = wide.high();
@@ -3935,7 +4360,7 @@ fn f4_opens_settings_and_r_reviews_setup_from_the_keyboard() {
         press(&mut screen, Code::End, 3_000);
         let shown = text(&mut screen);
         assert!(
-            shown.contains("Muse Glimmer hints") && shown.contains("Keep these"),
+            shown.contains("Local question hints") && shown.contains("Keep these"),
             "{cols}\n{shown}"
         );
         assert!(press(&mut screen, Code::Esc, 4_000).is_empty());
@@ -4039,9 +4464,7 @@ fn a_short_picker_keeps_the_destination_the_cost_warning_and_the_way_back_in_vie
             let chosen = text(&mut screen);
             let client = if cols == 40 { "Cdx" } else { "Codex" };
             assert!(chosen.lines().next().unwrap().contains(client), "{chosen}");
-            for words in [
-                "payments", "Payments", "Pinned", "start", "keep", "Esc undo",
-            ] {
+            for words in ["payments", "Payments", "Pinned", "choose", "Esc undo"] {
                 assert!(chosen.contains(words), "{cols} missing {words}\n{chosen}");
             }
             press(&mut screen, Code::Esc, 4_000);
@@ -4160,9 +4583,7 @@ fn remembering_a_connection_stays_in_view_when_the_list_scrolls_and_waits_for_a_
             press(&mut screen, Code::Down, 1_500 + 500 * n);
         }
         let shown = text(&mut screen);
-        for words in [
-            "search", "Research", "Ctrl+S", "default", "start", "keep", "Esc",
-        ] {
+        for words in ["search", "Research", "Ctrl+S", "default", "choose", "Esc"] {
             assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
         }
         home.choices.connections.reverse();
@@ -4178,11 +4599,17 @@ fn remembering_a_connection_stays_in_view_when_the_list_scrolls_and_waits_for_a_
             !screen
                 .effects()
                 .iter()
-                .any(|e| matches!(e, Effect::Ask(_, HomeRequest::SetDefault { .. })))
+                .any(|e| matches!(e, Effect::Ask(_, HomeRequest::ChangeDefault { .. })))
         );
         screen.input(Input::Key(save), 4_500);
-        let actions = screen.effects();
-        assert!(actions.iter().any(|e| matches!(e, Effect::Ask(_, HomeRequest::SetDefault { choice }) if choice.connection_id() == Some("search") && choice.folder.as_deref() == Some("/src/api"))), "{cols} {actions:?}");
+        let confirmation = text(&mut screen);
+        assert!(
+            confirmation.contains("Research") && confirmation.contains("Cancel"),
+            "{cols} {confirmation}"
+        );
+        screen.shown(4_600);
+        let actions = press(&mut screen, Code::Enter, 5_100);
+        assert!(actions.iter().any(|e| matches!(e, Effect::Ask(_, HomeRequest::ChangeDefault{edit:vapor_proto::home::DefaultEdit::Connection{selection,folder,..},..}) if selection.id=="search" && folder.as_deref()==Some("/src/api"))), "{cols} {actions:?}");
         assert!(
             !actions
                 .iter()
@@ -4243,4 +4670,400 @@ fn a_short_team_picker_shows_defaults_before_anybody_chooses_a_client() {
         assert_eq!(draft(&screen), "Check the build");
         assert!(!text(&mut screen).contains("Pinned"));
     }
+}
+
+// [settings.first-run] [screen.widths] [screen.foot]
+#[test]
+fn local_models_opens_from_settings_selects_model_and_preserves_prompt_draft() {
+    use crate::first_run::{LocalModelInfo, LocalState, OllamaStatus};
+    use vapor_proto::settings::LocalChoice;
+
+    let gib = 1024 * 1024 * 1024_u64;
+    let state = LocalState {
+        status: OllamaStatus::Running,
+        ram_bytes: Some(36 * gib),
+        free_disk_bytes: Some(120 * gib),
+        installed: vec![LocalModelInfo {
+            id: "qwen3.5:9b".into(),
+            size_bytes: 6_550_825_550,
+            loaded: false,
+        }],
+        can_brew: true,
+        brew_installed: true,
+    };
+
+    for cols in [40, 54, 80, 120] {
+        let mut parts = parts();
+        parts[Which::Setup as usize] =
+            Box::new(FirstRun::showing_local(computer(true), state.clone()));
+        let mut screen = Screen::new(parts, None, None);
+        screen.clock(sample::NOW, 3_600);
+        screen.resize(cols, 28);
+        screen.daemon(all(sample::quiet()), 0);
+        screen.frame();
+        screen.shown(0);
+
+        screen.input(Input::Paste("Keep my draft".into()), 1_000);
+        screen.frame();
+        screen.shown(1_000);
+
+        assert!(press(&mut screen, Code::F4, 2_000).is_empty());
+        assert_eq!(screen.focus, Which::Usage);
+        let settings_text = text(&mut screen);
+        assert!(
+            settings_text.contains("Local models"),
+            "{cols}\n{settings_text}"
+        );
+
+        assert!(press(&mut screen, Code::Char('l'), 3_000).is_empty());
+        assert_eq!(screen.focus, Which::Setup);
+        assert!(screen.starting());
+        let shown = text(&mut screen);
+        assert!(shown.contains("LOCAL MODELS"), "{cols}\n{shown}");
+        assert!(shown.contains("qwen3.5:9b"), "{cols}\n{shown}");
+        assert!(shown.contains("muse-glimmer-1.5:30b"), "{cols}\n{shown}");
+
+        // Narrow 30-column resize renders without overflowing or losing the heading.
+        screen.resize(30, 28);
+        let narrow = text(&mut screen);
+        assert!(narrow.contains("LOCAL MODELS"), "30\n{narrow}");
+        assert!(narrow.contains("qwen3.5:9b"), "30\n{narrow}");
+        screen.resize(cols, 28);
+        screen.frame();
+        screen.shown(3_100);
+
+        // Pressing Enter on the first installed model emits LocalChoice::Use.
+        let effects = press(&mut screen, Code::Enter, 4_000);
+        let number = match effects.as_slice() {
+            [
+                Effect::Ask(
+                    number,
+                    HomeRequest::Set {
+                        to,
+                        quality: None,
+                        local_model: Some(LocalChoice::Use(model)),
+                        confirm: false,
+                    },
+                ),
+            ] if to.is_empty() && model == "qwen3.5:9b" => *number,
+            other => panic!("unexpected effects at {cols}: {other:?}"),
+        };
+        screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 4_100);
+        assert_eq!(screen.focus, Which::Setup);
+        assert!(screen.starting());
+        let after = text(&mut screen);
+        assert!(
+            after.contains("Active local model:") && after.contains("(idle)"),
+            "{cols}\n{after}"
+        );
+        assert!(after.contains("Warm up now"), "{cols}\n{after}");
+
+        // Esc closes Local models and returns to the prompt with the draft intact.
+        assert!(press(&mut screen, Code::Esc, 5_000).is_empty());
+        assert_eq!(screen.focus, Which::Prompt);
+        assert!(!screen.starting());
+        assert_eq!(draft(&screen), "Keep my draft");
+
+        // The Local models tap is independent of the neighboring Review setup action.
+        assert!(press(&mut screen, Code::F4, 6_000).is_empty());
+        screen.shown(6_000);
+        let local = tap_words(screen.frame(), "Local models").expect("Local models in Settings");
+        screen.input(local, 7_000);
+        assert_eq!(screen.focus, Which::Setup);
+        let shown = text(&mut screen);
+        assert!(shown.contains("LOCAL MODELS"), "{cols}\n{shown}");
+        assert_eq!(draft(&screen), "Keep my draft");
+    }
+}
+
+// [settings.first-run] [screen.widths]
+#[test]
+fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enabled() {
+    use crate::first_run::{Computer, LocalState, OllamaStatus, Program, PullProgress};
+    use std::sync::{Arc, Mutex, mpsc::channel};
+    use std::time::Duration;
+    use vapor_proto::settings::Setting;
+
+    #[derive(Debug)]
+    struct PullStub {
+        here: Here,
+        state: LocalState,
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Computer for PullStub {
+        fn look(&self, report: &mut dyn FnMut(Here) -> bool) {
+            let _ = report(self.here.clone());
+        }
+        fn add(&self, _clients: &[Client]) -> Result<(), String> {
+            Ok(())
+        }
+        fn sign_in(&self, _client: Client) -> Result<(), String> {
+            Ok(())
+        }
+        fn show_page(&self, _program: Program) -> Result<(), String> {
+            Ok(())
+        }
+        fn lacks_key(&self) -> bool {
+            false
+        }
+        fn add_key(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn probe_local(&self) -> LocalState {
+            self.state.clone()
+        }
+        fn pull_ollama(
+            &self,
+            _model: &str,
+            cancel: &std::sync::atomic::AtomicBool,
+            on_progress: &mut dyn FnMut(PullProgress) -> bool,
+        ) -> Result<(), String> {
+            if !on_progress(PullProgress {
+                status: "pulling layer".into(),
+                completed: 9_617_282_382,
+                total: 19_234_564_765,
+            }) {
+                return Err("Download cancelled.".into());
+            }
+            if let Some(rx) = self.gate.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            }
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("Download cancelled.".into());
+            }
+            if !on_progress(PullProgress {
+                status: "pulling layer".into(),
+                completed: 14_000_000_000,
+                total: 19_234_564_765,
+            }) {
+                return Err("Download cancelled.".into());
+            }
+            Ok(())
+        }
+    }
+
+    let gib = 1024 * 1024 * 1024_u64;
+    let (release_pull, pull_gate) = channel();
+    let stub = Arc::new(PullStub {
+        here: computer(true),
+        state: LocalState {
+            status: OllamaStatus::Running,
+            ram_bytes: Some(36 * gib),
+            free_disk_bytes: Some(120 * gib),
+            installed: Vec::new(),
+            can_brew: true,
+            brew_installed: true,
+        },
+        gate: Mutex::new(Some(pull_gate)),
+    });
+    let (wake_tx, wake_rx) = channel();
+    let part = FirstRun::new(stub, move || {
+        let _ = wake_tx.send(());
+    });
+    let patience = Duration::from_secs(10);
+    wake_rx.recv_timeout(patience).unwrap();
+    wake_rx.recv_timeout(patience).unwrap();
+
+    let mut parts = parts();
+    parts[Which::Setup as usize] = Box::new(part);
+    let mut screen = Screen::new(parts, None, None);
+    screen.clock(sample::NOW, 3_600);
+    screen.resize(80, 28);
+    screen.daemon(all(sample::quiet()), 0);
+    screen.frame();
+    screen.shown(0);
+
+    screen.input(Input::Paste("Draft stays safe".into()), 1_000);
+    screen.frame();
+    screen.shown(1_000);
+
+    assert!(press(&mut screen, Code::F4, 2_000).is_empty());
+    assert!(press(&mut screen, Code::Char('l'), 3_000).is_empty());
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(3_100);
+    screen.frame();
+    screen.shown(3_100);
+
+    // Start pulling the first curated model.
+    assert!(press(&mut screen, Code::Enter, 4_000).is_empty());
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(4_100);
+    screen.frame();
+    screen.shown(4_100);
+    assert!(screen.is_busy());
+    let during = text(&mut screen);
+    assert!(
+        during.contains("Downloading muse-glimmer-1.5:30b") && during.contains("Cancel pull"),
+        "{during}"
+    );
+
+    // Mid-pull Esc cancels cleanly without leaving Local models or dropping the prompt draft.
+    assert!(press(&mut screen, Code::Esc, 5_000).is_empty());
+    assert_eq!(screen.focus, Which::Setup);
+    assert_eq!(draft(&screen), "Draft stays safe");
+    release_pull.send(()).unwrap();
+    wake_rx.recv_timeout(patience).unwrap();
+    screen.learned(5_100);
+    screen.frame();
+    screen.shown(5_100);
+    assert!(!screen.is_busy());
+    assert!(text(&mut screen).contains("Download cancelled."));
+
+    // Next Esc returns to the prompt with the draft untouched.
+    assert!(press(&mut screen, Code::Esc, 6_000).is_empty());
+    assert_eq!(screen.focus, Which::Prompt);
+    assert!(!screen.starting());
+    assert_eq!(draft(&screen), "Draft stays safe");
+
+    // First-run Keep these auto-enters Local models when Local question hints is enabled
+    // without a saved local_model.
+    let mut defaults_screen = opened(sample::defaults(), true, 80, 32);
+    defaults_screen.frame();
+    defaults_screen.shown(0);
+    assert_eq!(defaults_screen.focus, Which::Setup);
+    press(&mut defaults_screen, Code::Up, 1_000);
+    press(&mut defaults_screen, Code::Up, 1_500);
+    press(&mut defaults_screen, Code::Char(' '), 2_000);
+    assert!(
+        text(&mut defaults_screen).contains("[✓] Local question hints"),
+        "{}",
+        text(&mut defaults_screen)
+    );
+    press(&mut defaults_screen, Code::End, 2_500);
+    let effects = press(&mut defaults_screen, Code::Enter, 3_500);
+    let number = match effects.as_slice() {
+        [
+            Effect::Ask(
+                number,
+                HomeRequest::Set {
+                    to, confirm: true, ..
+                },
+            ),
+        ] if to.get(&Setting::QuestionHints) == Some(&true) => *number,
+        other => panic!("unexpected defaults effects: {other:?}"),
+    };
+    defaults_screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 3_600);
+    assert_eq!(defaults_screen.focus, Which::Setup);
+    assert!(defaults_screen.starting());
+    assert!(
+        text(&mut defaults_screen).contains("LOCAL MODELS"),
+        "{}",
+        text(&mut defaults_screen)
+    );
+}
+
+// [settings.now] [prompt.default] [screen.tap] [screen.widths]
+#[test]
+fn new_sessions_changes_one_client_and_cancel_keeps_the_prompt() {
+    use vapor_proto::home::{Client, DefaultEdit, Family};
+
+    for (cols, rows) in [(40, 32), (54, 24), (60, 32), (80, 32), (92, 24), (120, 32)] {
+        let mut home = if rows == 24 {
+            sample::busy()
+        } else {
+            sample::quiet()
+        };
+        home.choices.personal.revision = "seen".into();
+        home.choices.connections = sample::connections().choices.connections;
+        let mut screen = opened(home, true, cols, rows);
+        screen.input(Input::Paste("keep this draft".into()), 1_000);
+        screen.frame();
+        screen.shown(1_000);
+        if rows == 24 {
+            assert!(screen.compact_usage());
+        }
+        assert!(press(&mut screen, Code::F4, 2_000).is_empty());
+        let shown = text(&mut screen);
+        assert!(shown.contains("New sessions"), "{cols}\n{shown}");
+        assert!(press(&mut screen, Code::Char('n'), 3_000).is_empty());
+        let shown = text(&mut screen);
+        for label in [
+            "Home starts with",
+            "Claude Code",
+            "Codex",
+            "Antigravity",
+            "Default effort",
+        ] {
+            assert!(shown.contains(label), "{cols} missing {label}\n{shown}");
+        }
+        let click = |screen: &mut Screen, words: &str, ms: u64| {
+            screen.frame();
+            screen.shown(ms - 500);
+            let Some(input) = tap_words(screen.frame(), words) else {
+                panic!("{cols} missing {words}\n{}", text(screen));
+            };
+            screen.input(input, ms);
+            screen.frame();
+            screen.effects()
+        };
+        assert!(click(&mut screen, "Codex", 4_000).is_empty());
+        let shown = text(&mut screen);
+        for label in [
+            "Subscription",
+            "Automatic",
+            "Sol",
+            "payments",
+            "Payments",
+            "code-eu",
+        ] {
+            assert!(shown.contains(label), "{cols} missing {label}\n{shown}");
+        }
+        assert!(click(&mut screen, "payments", 5_000).is_empty());
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Cancel") && shown.contains("Payments"),
+            "{cols}\n{shown}"
+        );
+        assert!(click(&mut screen, "Cancel", 6_000).is_empty());
+        assert_eq!(draft(&screen), "keep this draft");
+        let effects = click(&mut screen, "Sol", 7_000);
+        assert!(
+            matches!(&effects[..], [Effect::Ask(_, HomeRequest::ChangeDefault {
+            revision, edit:DefaultEdit::Model {client:Client::Codex,model:Some(Family::Sol),effort:None,ultra:false,previous:None},
+        })] if revision=="seen"),
+            "{cols}\n{effects:?}"
+        );
+        assert_eq!(draft(&screen), "keep this draft");
+    }
+}
+
+// [prompt.default] [screen.widths] [screen.guard]
+#[test]
+fn a_clipped_confirmation_waits_until_the_model_and_payer_are_visible() {
+    let mut home = sample::connections();
+    home.choices.connections[0].model = "large-model-name-".repeat(9);
+    home.choices.connections[0].payer = "Accounting operations and infrastructure budget".into();
+    let mut screen = opened(home, false, 40, 12);
+    screen.input(Input::Paste("keep this draft".into()), 1_000);
+    press(&mut screen, Code::Tab, 1_500);
+    press(&mut screen, Code::Down, 2_000);
+    screen.shown(2_100);
+    let save = Key {
+        ctrl: true,
+        ..Key::plain(Code::Char('s'))
+    };
+    screen.input(Input::Key(save), 3_000);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Enlarge") && !shown.contains("↵ save"),
+        "{shown}"
+    );
+    assert!(press(&mut screen, Code::Enter, 4_000).is_empty());
+    screen.resize(80, 30);
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Accounting") && shown.contains("Cancel"),
+        "{shown}"
+    );
+    screen.shown(4_500);
+    let effects = press(&mut screen, Code::Enter, 5_000);
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Ask(_, HomeRequest::ChangeDefault { .. })]
+        ),
+        "{effects:?}"
+    );
+    assert_eq!(draft(&screen), "keep this draft");
 }

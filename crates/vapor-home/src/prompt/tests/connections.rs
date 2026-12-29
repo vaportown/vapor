@@ -41,7 +41,7 @@ fn named_connections_need_a_choice_and_keep_the_draft_on_cancel_or_lost_reply() 
         assert!(t.prompt.pick.choice(&t.home).login.is_none());
         t.press("tab down down shift+tab");
         assert!(t.sent.is_empty());
-        t.press("enter");
+        t.press("enter enter");
         let expected = &t.home.choices.connections[1];
         let [
             HomeRequest::Start {
@@ -99,7 +99,7 @@ fn a_tap_follows_the_revision_and_a_replacement_cannot_take_the_draft() {
     assert_eq!(t.prompt.pick.choice(&t.home), saved);
     t.tap("search");
     t.prompt.tap(&tap, &t.home, &t.cx);
-    t.press("enter");
+    t.press("enter enter");
     assert!(matches!(&t.sent[..], [HomeRequest::Start {choice, ..}]
         if choice.target == Target::Connection(Client::Antigravity)
             && choice.connection_id() == Some("search")));
@@ -122,7 +122,7 @@ fn a_folder_binding_hides_other_payers_and_the_mission_option() {
     for other in ["reports", "payments", "Mission", "Opus"] {
         assert!(!drawn.contains(other), "{drawn}");
     }
-    t.press("up down enter");
+    t.press("up down enter enter");
     assert!(matches!(&t.sent[..], [HomeRequest::Start {choice, ..}]
         if choice.connection_id() == Some("tools") && choice.folder.as_deref() == Some("/src/api/tests")));
 }
@@ -135,7 +135,7 @@ fn a_single_metered_choice_never_becomes_the_next_default() {
     t.paste(TEXT);
     t.press("enter enter");
     assert!(t.sent.is_empty());
-    t.press("down enter");
+    t.press("down enter enter");
     assert_eq!(t.sent.len(), 1);
     t.reply(HomeReply::Started { id: "one".into() });
     assert!(t.prompt.pick.choice(&t.home).login.is_none());
@@ -164,7 +164,7 @@ fn a_long_list_keeps_the_full_name_and_payer_of_the_highlighted_row() {
     assert!(t.foot().contains("Team 50"));
     let preview = t.beside(30);
     assert!(preview.replace('\n', "").contains(&extra.id), "{preview}");
-    t.press("enter");
+    t.press("enter enter");
     assert!(matches!(&t.sent[..], [HomeRequest::Start {choice, ..}]
         if choice.login.as_ref() == Some(&extra.token())));
 }
@@ -204,7 +204,7 @@ fn a_mixed_picker_explains_both_choices_and_escape_restores_the_subscription() {
         );
         t.tap("payments");
         let chosen = t.drawn(cols);
-        for words in ["code-eu", "Payments", "label", "fallback", "start", "Esc"] {
+        for words in ["code-eu", "Payments", "label", "fallback", "choose", "Esc"] {
             assert!(chosen.contains(words), "{cols} missing {words}\n{chosen}");
         }
         let preview = t.beside(40);
@@ -327,7 +327,7 @@ fn a_subscription_limit_never_sends_a_draft_to_an_available_connection() {
         "{preview}"
     );
     t.tap("tools");
-    t.press("enter");
+    t.press("enter enter");
     assert!(
         matches!(&t.sent[..], [HomeRequest::Start { choice, .. }] if choice.connection_id()==Some("tools"))
     );
@@ -356,6 +356,19 @@ fn removing_the_last_connection_keeps_the_draft_when_a_subscription_appears() {
         "{shown}"
     );
     assert!(!shown.contains("pick a connection"), "{shown}");
+    // The saved connection has gone. Down must reach the first visible model.
+    t.press("down");
+    let picked = t.prompt.pick.choice(&t.home);
+    assert!(matches!(picked.target, Target::Model(_)), "{picked:?}");
+    t.press("enter");
+    assert_eq!(t.text(), TEXT);
+    assert!(t.sent.is_empty());
+    t.press("enter");
+    assert!(matches!(
+        &t.sent[..],
+        [HomeRequest::Start { choice, prompt, .. }]
+            if choice.target == picked.target && prompt == TEXT.trim_end()
+    ));
 }
 
 // [prompt.choice] [screen.widths] [screen.tap]
@@ -366,20 +379,17 @@ fn keeping_a_connection_returns_to_the_draft_and_escape_restores_it_next_time() 
         t.paste(TEXT);
         t.press("tab down");
         let foot = t.foot();
-        for words in ["keep", "Esc undo", "start", "Payments"] {
+        for words in ["Esc undo", "choose", "Payments"] {
             assert!(foot.contains(words), "{cols} missing {words}\n{foot}");
         }
-        if cols == 40 {
-            t.press("tab");
-        } else {
-            t.tap(if foot.contains("Tab keep") {
-                "Tab keep"
-            } else {
-                "⇥ keep"
-            });
+        match cols {
+            40 => drop(t.press("tab")),
+            60 => drop(t.press("enter")),
+            _ => t.tap("Enter choose"),
         }
         assert!(matches!(t.prompt.under, Under::Nothing));
         assert_eq!(t.text(), TEXT);
+        assert!(t.sent.is_empty());
         t.press("tab down");
         assert_eq!(t.prompt.pick.choice(&t.home).connection_id(), Some("tools"));
         t.press("esc");
@@ -469,10 +479,17 @@ fn saving_a_connection_remembers_the_reviewed_revision_and_never_sends_the_draft
             let did = t.prompt.tap(&tap, &t.home, &t.cx);
             t.note(did);
         }
+        assert!(t.sent.is_empty());
+        t.press("enter");
         assert_eq!(
             t.sent,
-            [HomeRequest::SetDefault {
-                choice: choice.clone()
+            [HomeRequest::ChangeDefault {
+                revision: t.home.choices.personal.revision.clone(),
+                edit: DefaultEdit::Connection {
+                    selection: t.home.choices.connections[0].clone(),
+                    previous: None,
+                    folder: choice.folder.clone()
+                }
             }]
         );
         assert_eq!(choice.folder.as_deref(), Some("/src/api"));
@@ -542,7 +559,7 @@ fn an_empty_policy_cannot_release_a_draft_to_a_new_subscription() {
     t.press("enter");
     assert_eq!(t.text(), TEXT);
     assert!(t.sent.is_empty());
-    t.press("down enter");
+    t.press("down enter enter");
     assert!(
         matches!(&t.sent[..], [HomeRequest::Start {choice, ..}] if matches!(choice.target, Target::Model(_)))
     );
@@ -628,4 +645,263 @@ fn a_changed_default_does_not_reorder_the_open_list_or_replace_a_selection() {
         Some("payments")
     );
     assert!(t.sent.is_empty());
+}
+
+// [prompt.choice] [prompt.default] [screen.widths] [screen.restart]
+#[test]
+fn a_paid_default_never_falls_through_to_a_login_or_sends_a_draft_on_save() {
+    for width in [40, 60, 80] {
+        let mut t = Try::empty();
+        t.cx.width = Margins::of(width).width;
+        t.home.choices.connections = crate::sample::connections().choices.connections;
+        t.home.choices.personal.home = Some(Client::Codex);
+        t.home.choices.default.target = Target::Model(Family::Astra);
+        set_connection_default(&mut t, 0, false);
+        let previous = t
+            .home
+            .choices
+            .connection_policy
+            .defaults
+            .values()
+            .next()
+            .cloned();
+        assert!(t.drawn(width).contains("payments"), "{}", t.drawn(width));
+        t.paste(TEXT);
+        t.press("enter enter");
+        assert!(t.sent.is_empty());
+        t.tap("Sol");
+        t.press("ctrl+s");
+        assert!(t.sent.is_empty());
+        let shown = t.drawn(width);
+        assert!(
+            shown.contains("payments") && shown.contains("Sol") && shown.contains("Cancel"),
+            "{shown}"
+        );
+        t.press("esc");
+        assert!(t.sent.is_empty());
+        t.press("ctrl+s enter");
+        assert_eq!(
+            t.sent,
+            [HomeRequest::ChangeDefault {
+                revision: t.home.choices.personal.revision.clone(),
+                edit: vapor_proto::home::DefaultEdit::Model {
+                    client: Client::Codex,
+                    model: Some(Family::Sol),
+                    effort: None,
+                    ultra: false,
+                    previous
+                }
+            }]
+        );
+        assert_eq!(t.text(), TEXT);
+    }
+}
+
+// [prompt.default] [screen.restart]
+#[test]
+fn a_changed_payer_while_confirming_never_saves_the_default_or_sends_the_prompt() {
+    let mut t = fresh(40);
+    t.paste(TEXT);
+    t.press("tab down ctrl+s");
+    assert!(t.sent.is_empty());
+    t.home.choices.connections[0].revision = "new".into();
+    t.prompt.changed(&t.home, &t.cx);
+    t.press("enter");
+    assert!(t.sent.is_empty());
+    t.restart(None);
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
+}
+
+// [prompt.default] [sessions.by-hand]
+#[test]
+fn subscription_starts_use_each_models_own_effort_and_never_auto_choose_fable() {
+    let mut home = sample();
+    home.choices.models = vec![Family::Sol];
+    home.choices.personal.models = home.choices.models.clone();
+    home.choices.personal.ultra = vec![Family::Sol];
+    let sol = picker::client_start(&home, Client::Codex).unwrap();
+    assert_eq!(sol.family, Family::Sol);
+    assert_eq!(sol.ultra, Some(true));
+    let row = home
+        .models
+        .iter_mut()
+        .find(|row| row.client == Client::Claude)
+        .unwrap();
+    row.models.retain(|m| m.family == Family::Fable);
+    assert!(picker::client_start(&home, Client::Claude).is_none());
+    home.choices.models.push(Family::Fable);
+    home.choices.personal.models.push(Family::Fable);
+    assert_eq!(
+        picker::client_start(&home, Client::Claude).unwrap().family,
+        Family::Fable
+    );
+}
+
+// [prompt.default] [prompt.choice]
+#[test]
+fn invalid_or_unavailable_preferences_explain_the_next_start() {
+    let mut t = Try::empty();
+    t.home.choices.personal.models = vec![Family::Sonnet];
+    for row in &mut t.home.models {
+        row.models.retain(|m| m.family != Family::Sonnet);
+    }
+    t.paste(TEXT);
+    assert!(
+        t.drawn(60).contains("Sonnet unavailable"),
+        "{}",
+        t.drawn(60)
+    );
+    t.press("enter");
+    assert!(
+        matches!(t.sent.as_slice(),[HomeRequest::Start{choice,..}] if choice.target == Target::Model(Family::Opus))
+    );
+    let mut t = Try::empty();
+    t.home
+        .choices
+        .personal
+        .problems
+        .insert(Client::Claude, "Check config.toml line 3.".into());
+    t.paste(TEXT);
+    let shown = t.drawn(60);
+    assert!(shown.contains("config.toml line 3"), "{shown}");
+    t.press("enter");
+    assert!(t.sent.is_empty());
+    t.tap("Sonnet");
+    t.press("enter enter");
+    assert!(
+        matches!(t.sent.as_slice(), [HomeRequest::Start{choice,..}] if choice.target == Target::Model(Family::Sonnet))
+    );
+}
+
+// [prompt.default] [sessions.by-hand]
+#[test]
+fn a_client_name_with_a_connection_default_needs_a_choice_but_subscription_is_explicit() {
+    let mut t = Try::empty();
+    t.home.choices.connections = crate::sample::connections().choices.connections;
+    set_connection_default(&mut t, 0, false);
+    t.paste(TEXT);
+    t.press("@codex space");
+    assert!(t.drawn(60).contains("payments"), "{}", t.drawn(60));
+    t.press("enter");
+    assert!(t.sent.is_empty());
+    assert_eq!(
+        picker::client_start(&t.home, Client::Codex).unwrap().family,
+        Family::Astra
+    );
+    t.tap("Astra 6.3");
+    t.press("enter enter");
+    assert!(
+        matches!(t.sent.as_slice(),[HomeRequest::Start{choice,..}] if choice.target==Target::Model(Family::Astra))
+    );
+}
+
+// [prompt.default] [settings.now]
+#[test]
+fn turning_off_saved_ultra_explicitly_keeps_the_level() {
+    let mut t = Try::empty();
+    t.home.choices.personal.models = vec![Family::Opus];
+    t.home.choices.personal.ultra = vec![Family::Opus];
+    t.home.choices.personal.efforts = vec![(Family::Opus, Effort::Max)];
+    t.press("tab");
+    t.tap("Ultra on");
+    t.press("ctrl+s");
+    assert!(
+        matches!(
+            t.sent.as_slice(),
+            [HomeRequest::ChangeDefault {
+                edit: DefaultEdit::Model {
+                    model: Some(Family::Opus),
+                    effort: Some(Effort::Max),
+                    ultra: false,
+                    ..
+                },
+                ..
+            }]
+        ),
+        "{:?}",
+        t.sent
+    );
+}
+
+// [prompt.default] [prompt.choice]
+#[test]
+fn local_takes_priority_and_a_substitute_never_bypasses_a_paid_default() {
+    let mut t = Try::empty();
+    t.home.choices.connections = crate::sample::connections().choices.connections;
+    t.home.choices.connections.truncate(1);
+    set_connection_default(&mut t, 0, false);
+    t.home.choices.personal.home = Some(Client::Codex);
+    t.home.choices.default.target = Target::Model(Family::Local);
+    assert!(!t.prompt.pick.unselected(&t.home));
+    assert!(defaults::notice(&t.prompt.pick, &t.home).is_none());
+    t.home.choices.default.target = Target::Model(Family::Astra);
+    t.home.choices.personal.home = Some(Client::Claude);
+    t.home.models.retain(|r| r.client != Client::Claude);
+    t.paste(TEXT);
+    let shown = t.drawn(60);
+    assert!(shown.contains("payments"), "{shown}");
+    t.press("enter enter");
+    assert!(t.sent.is_empty());
+}
+
+// [prompt.default] [prompt.choice]
+#[test]
+fn a_fallback_cannot_choose_a_login_for_a_paid_client() {
+    let mut t = Try::empty();
+    t.home.choices.connections = crate::sample::connections().choices.connections;
+    set_connection_default(&mut t, 0, false);
+    t.home.choices.instead = instead::astra();
+    t.paste(TEXT);
+    let shown = t.drawn(60);
+    assert!(shown.contains("payments"), "{shown}");
+    t.press("enter enter");
+    assert!(t.sent.is_empty());
+}
+
+// [prompt.default] [prompt.choice] [screen.guard]
+#[test]
+fn home_offers_the_requested_clients_connection_first_without_picking_it() {
+    for required in [None, Some("tools")] {
+        let mut t = fresh(40);
+        set_connection_default(&mut t, 0, false);
+        set_connection_default(&mut t, 2, false);
+        if let Some(id) = required {
+            t.home
+                .choices
+                .connection_projects
+                .insert("/src/api".into(), id.into());
+        }
+        t.home.choices.personal.home = Some(Client::Claude);
+        t.paste(TEXT);
+        t.press("tab enter");
+        assert!(t.prompt.pick.choice(&t.home).connection_id().is_none());
+        assert!(t.sent.is_empty());
+        t.press("down");
+        assert_eq!(
+            t.prompt.pick.choice(&t.home).connection_id(),
+            required.or(Some("reports"))
+        );
+        assert!(t.sent.is_empty());
+    }
+}
+
+// [prompt.choice] [prompt.default]
+#[test]
+fn choosing_a_login_is_an_explicit_one_session_choice_on_a_paid_default() {
+    let mut t = Try::empty();
+    t.home.choices.connections = crate::sample::connections().choices.connections;
+    set_connection_default(&mut t, 0, false);
+    t.home.choices.personal.home = Some(Client::Codex);
+    t.home.choices.default.target = Target::Model(Family::Astra);
+    t.paste(TEXT);
+    let tap = Tap(Hit::Login("codex-a".into()).tap());
+    assert_eq!(t.prompt.tap(&tap, &t.home, &t.cx), Did::Done);
+    assert!(!t.prompt.pick.unselected(&t.home));
+    t.press("enter");
+    assert!(
+        matches!(t.sent.as_slice(),[HomeRequest::Start{choice,..}] if choice.target==Target::Model(Family::Astra) && choice.login.as_deref()==Some("codex-a")),
+        "{:?}",
+        t.sent
+    );
 }

@@ -244,6 +244,27 @@ pub(super) struct TurnKeysRead {
     clear_resets: u64,
 }
 
+/// Claude Code's `/btw` panel. It stands in place of the editor and takes single keys, such as
+/// `c` to copy the answer, and no text.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum SideQuestion {
+    #[default]
+    None,
+    Open,
+    /// A key has closed it. Frames that the client drew before it got to that key still show it.
+    Closed,
+}
+
+/// Whether Claude Code closes its `/btw` panel on this key: Escape, Enter, Space, Ctrl-C, or
+/// Ctrl-D, some of which a newer terminal sends in a longer form. `f` closes it only once there is
+/// an answer, so the next frame has to tell.
+fn closes_side_question(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"\x1b" | b"\r" | b" " | b"\x03" | b"\x04" | b"\x1b[27u" | b"\x1b[99;5u" | b"\x1b[100;5u"
+    )
+}
+
 /// Reads the person's keys for the one thing the limit latch needs: whether an Enter
 /// submits a new turn.
 ///
@@ -268,6 +289,7 @@ pub(super) struct TurnKeys {
     /// read alone at an empty editor can qualify.
     pub(super) lone_letter: Option<u8>,
     pub(super) lone_enter: bool,
+    side_question: SideQuestion,
 }
 
 impl TurnKeys {
@@ -322,6 +344,13 @@ impl TurnKeys {
         let mut keys = terminal_inputs(input)
             .filter_map(|(kind, part)| (kind == TerminalInput::Keys).then_some(part));
         let mut out = TurnKeysRead::default();
+        if self.side_question == SideQuestion::Open {
+            // The client drops what comes in one read with the key that closes its panel.
+            if keys.next().is_some_and(closes_side_question) {
+                self.side_question = SideQuestion::Closed;
+            }
+            return out;
+        }
         // The mouse alone doesn't take back the key before it.
         if let Some(key) = keys.next() {
             let alone = keys.next().is_none() && !self.drafted && !self.in_paste;
@@ -469,6 +498,17 @@ impl InputRouter {
     /// Records whether the screen just read is a limit screen or a limit picker.
     pub(super) fn set_at_limit(&self, at_limit: bool) {
         self.at_limit.store(at_limit, Ordering::Relaxed);
+    }
+
+    /// Records whether the whole frame just read shows a side question of Claude Code.
+    pub(super) fn set_side_question(&self, open: bool) {
+        if let Ok(mut keys) = self.keys.lock() {
+            keys.side_question = match keys.side_question {
+                _ if !open => SideQuestion::None,
+                SideQuestion::None => SideQuestion::Open,
+                known => known,
+            };
+        }
     }
 
     /// A frame or automated send can retire only the draft it observed. A

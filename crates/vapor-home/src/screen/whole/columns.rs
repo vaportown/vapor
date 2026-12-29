@@ -1,0 +1,736 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+use super::*;
+
+fn crowded() -> Home {
+    let mut home = sample::many(35);
+    home.needs.truncate(3);
+    for n in 5..10 {
+        let mut mission = home.missions[0].clone();
+        mission.id = format!("extra-{n}");
+        mission.title = format!("Build {n}");
+        home.missions.push(mission);
+    }
+    home
+}
+
+fn visible(screen: &mut Screen, which: Which, prefix: &str) -> usize {
+    screen
+        .frame()
+        .rows
+        .iter()
+        .filter(|r| r.which == which && r.region != Region::Side)
+        .filter_map(|r| r.tap.as_ref()?.0.strip_prefix(prefix))
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+fn target(screen: &mut Screen, tap: &str) -> (u16, u16) {
+    screen
+        .frame()
+        .rows
+        .iter()
+        .find_map(|row| {
+            let spot = row
+                .spots
+                .iter()
+                .find(|s| s.tap.as_ref().is_some_and(|t| t.0 == tap));
+            let whole = row.tap.as_ref().is_some_and(|t| t.0 == tap);
+            spot.map(|s| s.x)
+                .or_else(|| whole.then_some(row.margins.left + 3))
+                .map(|x| (x, row.y))
+        })
+        .unwrap_or_else(|| panic!("Missing {tap}"))
+}
+
+// [screen.rows] [screen.widths] [sessions.open]
+#[test]
+fn two_columns_give_missions_and_sessions_their_own_space() {
+    let mut screen = opened(crowded(), true, 164, 48);
+    let sessions = visible(&mut screen, Which::Sessions, "open ");
+    let missions = visible(&mut screen, Which::Missions, "mission ");
+    assert!(sessions >= 24, "{}", text(&mut screen));
+    assert_eq!(missions, 10, "{}", text(&mut screen));
+    for cols in [92, 120, 164, 218] {
+        let mut screen = opened(crowded(), true, cols, 48);
+        let (col, row) = target(&mut screen, "open s1");
+        let (left, top) = target(&mut screen, "mission m0");
+        assert!(col > screen.columns.main.end() && left > screen.columns.main.end() && top > row);
+        let (first, across) = screen.columns.tiles.unwrap();
+        assert!((0..across).any(|i| left == first.column(i).left + 3));
+        screen.input(Input::Point { col, row }, 1000);
+        assert!(!screen.frame().rows.iter().any(|r| r.region == Region::Side));
+        assert_eq!(screen.reading_session(), None);
+        screen.input(Input::Tap { col, row }, 2000);
+        assert_eq!(screen.reading_session(), Some("s1"));
+        assert_eq!(visible(&mut screen, Which::Sessions, "open "), 0);
+        assert_eq!(visible(&mut screen, Which::Missions, "mission "), 0);
+        press(&mut screen, Code::Esc, 3000);
+        assert_eq!(target(&mut screen, "open s1"), (col, row));
+        assert_eq!(screen.highlighted(), Some((Which::Sessions, "s1".into())));
+    }
+}
+
+pub(super) fn tap(screen: &mut Screen, tap: &str, ms: u64) {
+    let (col, row) = target(screen, tap);
+    screen.input(Input::Tap { col, row }, ms);
+    screen.frame();
+}
+
+// [missions.list] [screen.tap] [screen.widths]
+#[test]
+fn a_mission_opens_here_before_its_chat_and_keeps_its_place() {
+    for cols in [40, 60, 80, 91, 92, 120, 164, 218, 219, 315] {
+        let mut screen = opened(sample::busy(), true, cols, 48);
+        screen.input(Input::Paste("Draft".into()), 500);
+        if cols == 40 {
+            tap(&mut screen, "missions", 1000);
+        }
+        let at = target(&mut screen, "mission m0");
+        tap(&mut screen, "mission m0", 2000);
+        let shown = text(&mut screen);
+        assert!(shown.contains("Open chat"), "{cols}\n{shown}");
+        assert!(!screen.effects().iter().any(|e| matches!(
+            e,
+            Effect::Ask(_, HomeRequest::Open { .. } | HomeRequest::Mission { .. })
+        )));
+        if cols >= 92 {
+            assert_eq!(screen.side.shown, Some((Which::Missions, "m0".into())));
+            assert_eq!(
+                visible(&mut screen, Which::Sessions, "open ") > 0,
+                cols >= 219
+            );
+            if cols >= 219 {
+                let (col, row) = target(&mut screen, "mission m1");
+                screen.input(Input::Point { col, row }, 2100);
+                screen.frame();
+                assert_eq!(screen.side.shown, Some((Which::Missions, "m0".into())));
+            } else {
+                assert_eq!(visible(&mut screen, Which::Missions, "mission "), 0);
+            }
+            tap(&mut screen, "details m0", 3000);
+        } else {
+            press(&mut screen, Code::Esc, 3000);
+        }
+        assert_eq!(target(&mut screen, "mission m0"), at);
+        assert_eq!(screen.highlighted(), Some((Which::Missions, "m0".into())));
+        assert_eq!(draft(&screen), "Draft");
+        assert!(!text(&mut screen).contains("Open chat"));
+        press(&mut screen, Code::Enter, 4000);
+        tap(&mut screen, "action open m0", 5000);
+        assert!(screen.effects().iter().any(|e| matches!(e,
+            Effect::Ask(_, HomeRequest::Open { session, .. }) if session == "m0")));
+    }
+}
+
+fn fold_button(screen: &mut Screen, which: Which, ms: u64) {
+    let tap = if screen.folded(which) {
+        sections::SHOW
+    } else {
+        sections::FOLD
+    };
+    let (col, row) = screen
+        .frame()
+        .rows
+        .iter()
+        .filter(|row| row.which == which)
+        .find_map(|row| {
+            row.spots
+                .iter()
+                .find(|spot| spot.tap.as_ref().is_some_and(|t| t.0 == tap))
+                .map(|spot| (spot.x, row.y))
+        })
+        .unwrap_or_else(|| panic!("Missing {tap} for {which:?}\n{}", text(screen)));
+    screen.input(Input::Tap { col, row }, ms);
+    screen.frame();
+}
+
+fn control(screen: &mut Screen, letter: char, ms: u64) {
+    screen.input(
+        Input::Key(Key {
+            ctrl: true,
+            ..Key::plain(Code::Char(letter))
+        }),
+        ms,
+    );
+    screen.frame();
+}
+
+// [screen.rows] [screen.tap] [screen.guard]
+#[test]
+fn folded_lists_keep_their_heading_and_do_not_act_on_hidden_rows() {
+    let mut screen = opened(sample::busy(), true, 80, 60);
+    let mut ms = 0;
+    for which in [Which::Usage, Which::Missions, Which::Sessions, Which::Queue] {
+        fold_button(&mut screen, which, ms + 1000);
+        assert!(screen.folded(which), "{which:?}");
+        let mut rows = screen
+            .frame()
+            .rows
+            .iter()
+            .filter(|row| row.which == which && !row.key.is_empty());
+        assert_eq!(rows.next().unwrap().key, HEAD);
+        assert!(rows.next().is_none());
+        ms += 2000;
+        fold_button(&mut screen, which, ms);
+        assert!(!screen.folded(which));
+        assert!(
+            screen
+                .frame()
+                .rows
+                .iter()
+                .any(|r| r.which == which && !r.key.is_empty() && r.key != HEAD)
+        );
+    }
+    press(&mut screen, Code::Down, ms + 1000);
+    assert_eq!(screen.focus, Which::Queue);
+    control(&mut screen, 'l', ms + 2000);
+    assert!(screen.folded(Which::Queue));
+    let effects = press(&mut screen, Code::Enter, ms + 3000);
+    assert!(!screen.folded(Which::Queue));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(press(&mut screen, Code::Enter, ms + 3001).is_empty());
+}
+
+// [screen.rows] [screen.widths] [sessions.open]
+#[test]
+fn folds_apply_only_in_the_stack_and_search_reveals_sessions() {
+    let mut screen = opened(sample::busy(), true, 80, 50);
+    fold_button(&mut screen, Which::Sessions, 1000);
+    assert!(screen.folded(Which::Sessions));
+    for cols in [164, 219, 40] {
+        screen.resize(cols, 50);
+        assert!(visible(&mut screen, Which::Sessions, "open ") > 0, "{cols}");
+        assert!(!screen.folded(Which::Sessions));
+    }
+    screen.resize(80, 50);
+    assert_eq!(visible(&mut screen, Which::Sessions, "open "), 0);
+    control(&mut screen, 'f', 2000);
+    assert_eq!(screen.focus, Which::Sessions);
+    assert!(!screen.folded(Which::Sessions));
+    assert!(screen.parts[Which::Sessions as usize].open());
+}
+
+// [screen.widths] [sessions.open] [screen.guard]
+#[test]
+fn grid_navigation_survives_a_resize_during_a_reply() {
+    for cols in [92, 164, 219] {
+        let mut screen = opened(crowded(), true, cols, 32);
+        assert!(text(&mut screen).contains("→ sessions"));
+        press(&mut screen, Code::Right, 1000);
+        assert_eq!(screen.focus, Which::Sessions);
+        press(&mut screen, Code::Left, 1500);
+        assert_eq!(screen.focus, Which::Prompt);
+        tap(&mut screen, &crate::picker::Hit::Sessions.tap(), 2000);
+        assert_eq!(screen.focus, Which::Sessions);
+        press(&mut screen, Code::PageDown, 2500);
+        let (_, id) = screen.highlighted().unwrap();
+        let before = target(&mut screen, &format!("open {id}"));
+        press(&mut screen, Code::Enter, 3000);
+        assert_eq!(screen.reading_session(), Some(id.as_str()));
+        press(&mut screen, Code::Esc, 3500);
+        assert_eq!(target(&mut screen, &format!("open {id}")), before);
+        press(&mut screen, Code::Enter, 4000);
+        screen.input(Input::Paste("Save for later".into()), 4500);
+        for width in [80, 219, 164, cols] {
+            screen.resize(width, 32);
+            assert!(
+                text(&mut screen).contains("Save for later"),
+                "{cols} to {width}"
+            );
+            assert_eq!(screen.reading_session(), Some(id.as_str()));
+        }
+        press(&mut screen, Code::Esc, 5000);
+        assert_eq!(screen.highlighted(), Some((Which::Sessions, id)));
+    }
+}
+
+// [screen.tap] [missions.list] [screen.guard]
+#[test]
+fn a_mission_that_disappears_cannot_open_its_neighbour() {
+    let mut home = sample::busy();
+    let mut screen = opened(home.clone(), true, 164, 48);
+    let (col, row) = target(&mut screen, "mission m0");
+    home.missions.retain(|m| m.id != "m0");
+    home.version += 1;
+    screen.daemon(all(home), 2100);
+    screen.prepare();
+    screen.shown(2110);
+    screen.input_at(Input::Tap { col, row }, 2200, 2000);
+    screen.frame();
+    assert!(screen.inspected().is_none());
+    assert!(screen.columns.tiles.is_some());
+    assert!(!screen.effects().iter().any(|e| matches!(
+        e,
+        Effect::Ask(_, HomeRequest::Open { .. } | HomeRequest::Mission { .. })
+    )));
+}
+
+// [missions.list] [screen.tap] [screen.guard]
+#[test]
+fn leaving_a_mission_disarms_its_chat_and_actions() {
+    for cols in [80, 164, 219] {
+        let mut home = sample::busy();
+        home.missions.truncate(1);
+        home.needs.clear();
+        let mut screen = opened(home, true, cols, 48);
+        tap(&mut screen, "mission m0", 1000);
+        press(&mut screen, Code::Right, 1500);
+        assert!(text(&mut screen).contains("Open chat"));
+        press(&mut screen, Code::Char('x'), 2000);
+        assert_eq!(screen.focus, Which::Prompt);
+        assert!(!text(&mut screen).contains("Open chat"), "{cols}");
+        tap(&mut screen, "mission m0", 3000);
+        assert!(text(&mut screen).contains("Open chat"));
+        if cols >= 92 {
+            control(&mut screen, 'f', 4000);
+            assert_eq!(screen.focus, Which::Sessions);
+            assert!(!text(&mut screen).contains("Open chat"));
+        }
+        assert_eq!(draft(&screen), "x");
+    }
+}
+
+// [sessions.open] [screen.rows] [screen.widths]
+#[test]
+fn back_from_a_tile_reveals_the_session_in_a_narrower_list() {
+    for click in [false, true] {
+        let mut screen = opened(sample::busy(), true, 80, 60);
+        fold_button(&mut screen, Which::Sessions, 1000);
+        screen.resize(164, 48);
+        screen.frame();
+        if click {
+            tap(&mut screen, "open s1", 3000);
+        } else {
+            press(&mut screen, Code::Right, 2000);
+            press(&mut screen, Code::Enter, 3000);
+        }
+        let id = screen.reading_session().unwrap().to_owned();
+        screen.resize(80, 60);
+        press(&mut screen, Code::Esc, 4000);
+        assert_eq!(screen.highlighted(), Some((Which::Sessions, id)));
+    }
+}
+
+// [missions.list] [screen.widths]
+#[test]
+fn page_keys_read_the_selected_mission_even_in_the_full_list() {
+    for cols in [80, 92, 164, 219] {
+        let mut home = sample::busy();
+        home.missions[0].waiting = (0..80).map(|i| format!("Worker {i}")).collect();
+        let mut screen = opened(home, true, cols, 48);
+        if cols >= 92 {
+            tap(&mut screen, "archived", 1000);
+        }
+        tap(&mut screen, "mission m0", 2000);
+        press(&mut screen, Code::PageDown, 3000);
+        assert_eq!(screen.inspected(), Some((Which::Missions, "m0".into())));
+        assert!(screen.side.scroll.offset > 0);
+        press(&mut screen, Code::PageUp, 4000);
+        assert_eq!(screen.side.scroll.offset, 0);
+
+        // The wheel can hide the chosen action. Enter must leave it alone
+        // until an arrow brings it back into view.
+        let col = screen.columns.conversation().left;
+        screen.input(
+            Input::Wheel {
+                by: 12,
+                col,
+                row: 4,
+            },
+            5000,
+        );
+        assert!(screen.frame().target().is_none(), "{cols}");
+        assert!(press(&mut screen, Code::Enter, 6000).is_empty(), "{cols}");
+        press(&mut screen, Code::Up, 7000);
+        let open = target(&mut screen, "action open m0").1;
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.target().unwrap()].y, open, "{cols}");
+    }
+}
+
+// [screen.widths] [screen.rows] [missions.list] [sessions.live]
+#[test]
+fn both_grids_keep_two_lines_and_scroll_separately() {
+    for width in [60, 80, 92, 164, 219, 260] {
+        let mut home = crowded();
+        for n in 10..60 {
+            let mut mission = home.missions[0].clone();
+            mission.id = format!("extra-{n}");
+            mission.title = format!("Build {n}");
+            home.missions.push(mission);
+        }
+        let mut screen = opened(home, true, width, 36);
+        let start = |screen: &mut Screen, which| {
+            let grid: Vec<_> = screen
+                .frame()
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.which == which
+                        && r.region == Region::Tiles
+                        && r.form == Form::Row
+                        && r.tap.is_some()
+                })
+                .collect();
+            assert!(grid.len() >= 2, "{width} {which:?}");
+            let pair = grid
+                .windows(2)
+                .find(|pair| pair[0].key == pair[1].key)
+                .unwrap_or_else(|| panic!("no complete card at {width} {which:?}"));
+            let first = pair[0];
+            assert_eq!(pair[1].y, first.y + 1);
+            assert!(!pair[1].spots.is_empty(), "{width} {which:?}");
+            if matches!(width, 80 | 164 | 219 | 260) {
+                assert!(
+                    grid.iter()
+                        .any(|r| r.y == first.y && r.margins.left > first.margins.left),
+                    "{width} {which:?}"
+                );
+            }
+            (first.key.clone(), first.margins.left, first.y)
+        };
+        let sessions = start(&mut screen, Which::Sessions);
+        let missions = start(&mut screen, Which::Missions);
+        assert_eq!(sessions.1, missions.1);
+        assert!(sessions.2 < missions.2);
+        assert_eq!(missions.1 > screen.columns.main.end(), width >= 92);
+        let wheel = |screen: &mut Screen, col: u16, row: u16, ms: u64| {
+            let mut inputs = Vec::new();
+            let bytes = format!("\x1b[<65;{};{}M", col + 1, row + 1);
+            crate::keys::Parser::default().feed(bytes.as_bytes(), &mut inputs);
+            for by in 0..4 {
+                screen.input(inputs[0].clone(), ms + by);
+                screen.frame();
+            }
+        };
+        wheel(&mut screen, missions.1, missions.2, 1000);
+        assert_eq!(sessions, start(&mut screen, Which::Sessions));
+        let scrolled = start(&mut screen, Which::Missions);
+        assert_ne!(missions.0, scrolled.0);
+        wheel(&mut screen, sessions.1, sessions.2, 2000);
+        assert_eq!(scrolled, start(&mut screen, Which::Missions));
+        assert_ne!(sessions.0, start(&mut screen, Which::Sessions).0);
+    }
+}
+
+// [usage.line] [screen.rows] [screen.tap]
+#[test]
+fn the_chart_and_daily_total_open_logins_and_escape_restores_both_grids() {
+    for (width, rows) in [(54, 24), (80, 32), (92, 24)] {
+        let mut home = sample::busy();
+        home.usage.rates = Some(
+            [vapor_proto::home::TokenRate {
+                tokens: 12_000,
+                trend: None,
+            }; 3],
+        );
+        let mut screen = opened(home, true, width, rows);
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("tok/day") && !shown.contains("Login "),
+            "{shown}"
+        );
+        // From 92 columns on, sessions and missions have columns of their own.
+        let whole = rows >= 28 || width >= 92;
+        assert_eq!(shown.contains("tok/hr"), whole, "{shown}");
+        let positions = |s: &mut Screen| [target(s, "open s1"), target(s, "mission m0")];
+        let before = positions(&mut screen);
+        tap(&mut screen, usage::COMPACT, 1000);
+        assert!(screen.parts[Which::Usage as usize].open(), "{width}");
+        assert!(text(&mut screen).contains("Login "), "{width}");
+        press(&mut screen, Code::Esc, 2000);
+        assert!(screen.compact_usage());
+        assert_eq!(positions(&mut screen), before);
+        press(&mut screen, Code::Enter, 3000);
+        assert!(screen.parts[Which::Usage as usize].open(), "{width}");
+    }
+}
+
+/// The rows of the closed Usage under its heading. The chart and the rates in them must leave
+/// these lists as they are without them.
+fn usage_rows(mut home: Home, (width, rows): (u16, u16), lists: &[Which]) -> usize {
+    home.usage.rates = Some(
+        [vapor_proto::home::TokenRate {
+            tokens: 12_000,
+            trend: None,
+        }; 3],
+    );
+    let keys = |screen: &mut Screen, which: Which| {
+        let rows = screen.frame().rows.iter();
+        let keys = rows.filter(|row| row.which == which && !row.key.is_empty());
+        keys.map(|row| row.key.clone()).collect::<Vec<_>>()
+    };
+    let mut screen = opened(home.clone(), true, width, rows);
+    assert!(screen.compact_usage());
+    // Without a curve and rates, it has one row.
+    (home.usage.curve, home.usage.rates) = (None, None);
+    let mut without = opened(home, true, width, rows);
+    for &which in lists {
+        let (shown, all) = (keys(&mut screen, which), keys(&mut without, which));
+        assert_eq!(shown, all, "{width}x{rows} {which:?}");
+    }
+    // They make no column scroll.
+    let pages = [&mut screen, &mut without].map(|screen| screen.frame().pages.is_some());
+    assert_eq!(pages[0], pages[1], "{width}x{rows}");
+    let usage = keys(&mut screen, Which::Usage);
+    usage.iter().filter(|key| *key == usage::COMPACT).count()
+}
+
+// [usage.line] [screen.rows]
+#[test]
+fn beside_the_session_columns_the_closed_chart_takes_only_rows_that_the_queue_leaves() {
+    for width in [92, 104, 156] {
+        let heights = (9..28).map(|rows| {
+            let size = (width, rows);
+            usage_rows(sample::busy(), size, &[Which::Queue])
+        });
+        let heights: Vec<_> = heights.collect();
+        assert!(heights.is_sorted(), "{width} {heights:?}");
+        let ends = (heights.first(), heights.last());
+        assert_eq!(ends, (Some(&0), Some(&3)), "{width} {heights:?}");
+        // With one or two rows to spare, it has those.
+        let has = |rows| heights.contains(&rows);
+        assert!(has(1) && has(2), "{width} {heights:?}");
+    }
+}
+
+// [usage.line] [screen.rows]
+#[test]
+fn in_one_column_the_curve_has_a_row_of_every_low_pane() {
+    let lists = [Which::Queue, Which::Sessions, Which::Missions];
+    for home in [sample::quiet(), sample::busy()] {
+        for width in [27, 31, 36, 44, 54, 80, 91] {
+            // A narrow pane with less rows shows one list at a time.
+            let low = if width <= 50 { 24 } else { 12 };
+            for rows in low..28 {
+                let size = (width, rows);
+                assert_eq!(usage_rows(home.clone(), size, &lists), 1, "{size:?}");
+                let mut screen = opened(home.clone(), true, width, rows);
+                let frame = screen.frame().rows.iter();
+                let row = frame.filter(|row| row.key == usage::COMPACT);
+                let spots = row.flat_map(|row| &row.spots);
+                let curves = spots.filter(|spot| matches!(spot.what, What::Curve(_)));
+                assert_eq!(curves.count(), 1, "{size:?}");
+            }
+        }
+    }
+}
+
+/// The panel as a person opens it, if it has a chart or more logins than the short list shows.
+fn with_logins(home: &Home, (width, rows): (u16, u16)) -> Option<Screen> {
+    let mut screen = opened(home.clone(), true, width, rows);
+    // The heading does the same as the row with the rest, but its first cells fold the panel.
+    let place = screen.frame().rows.iter().rev().find_map(|row| {
+        let opens = |tap: &Tap| [usage::COMPACT, "more"].contains(&tap.0.as_str());
+        let here = row.which == Which::Usage && row.tap.as_ref().is_some_and(opens);
+        here.then_some((row.margins.left + 8, row.y))
+    });
+    let (col, row) = place?;
+    screen.input(Input::Tap { col, row }, 1000);
+    screen.frame();
+    // On a phone they have a page of their own.
+    let opens = screen.parts[Which::Usage as usize].open() || screen.tab == Some(Which::Usage);
+    assert!(opens, "{width}x{rows}\n{}", text(&mut screen));
+    Some(screen)
+}
+
+// [usage.line] [usage.login]
+#[test]
+fn the_curve_makes_no_opened_list_of_logins_scroll() {
+    let sizes = [54, 73, 92, 100, 120, 177, 219]
+        .into_iter()
+        .flat_map(|width| {
+            let rows = [12, 14, 16, 18, 20, 22, 24, 26, 30, 36];
+            rows.map(|rows| (width, rows))
+        });
+    let mut all_in_view = 0;
+    for (size, home) in sizes.flat_map(|size| [(size, sample::quiet()), (size, sample::nine())]) {
+        let mut without = home.clone();
+        without.usage.curve = None;
+        let Some(mut without) = with_logins(&without, size) else {
+            continue;
+        };
+        if without.frame().pages.is_some() {
+            continue;
+        }
+        let mut screen = with_logins(&home, size).unwrap();
+        let shown = text(&mut screen);
+        assert!(screen.frame().pages.is_none(), "{size:?}\n{shown}");
+        for row in ["Add a login", "Settings"] {
+            assert!(shown.contains(row), "{size:?} {row}\n{shown}");
+        }
+        let logins = |screen: &mut Screen| visible(screen, Which::Usage, "login ");
+        assert_eq!(
+            logins(&mut screen),
+            logins(&mut without),
+            "{size:?}\n{shown}"
+        );
+        all_in_view += 1;
+    }
+    assert!(all_in_view > 50, "{all_in_view}");
+    // These have a row for everything, and only the first has none for the curve.
+    for (home, size, has_curve) in [
+        (sample::quiet(), (100, 16), false),
+        (sample::quiet(), (92, 24), true),
+        (sample::nine(), (73, 20), true),
+    ] {
+        let mut screen = with_logins(&home, size).unwrap();
+        let shown = text(&mut screen);
+        assert!(screen.frame().pages.is_none(), "{size:?}\n{shown}");
+        assert_eq!(has_a_curve(&mut screen), has_curve, "{size:?}\n{shown}");
+    }
+}
+
+fn has_a_curve(screen: &mut Screen) -> bool {
+    let rows = screen.frame().rows.iter();
+    let mut usage = rows.filter(|row| row.which == Which::Usage);
+    usage.any(|row| {
+        row.spots
+            .iter()
+            .any(|spot| matches!(spot.what, What::Curve(_)))
+    })
+}
+
+// [usage.line]
+#[test]
+fn an_opened_list_that_is_too_long_begins_with_the_curve() {
+    for size in [(54, 12), (80, 12), (100, 12)] {
+        let mut screen = with_logins(&sample::nine(), size).unwrap();
+        let shown = text(&mut screen);
+        let frame = screen.frame();
+        assert!(frame.pages.is_some(), "{size:?}\n{shown}");
+        assert!(has_a_curve(&mut screen), "{size:?}\n{shown}");
+    }
+}
+
+// [screen.rows] [prompt.choice]
+#[test]
+fn every_list_stays_in_view_under_the_board_of_models() {
+    for (home, size) in [
+        (sample::evening(), (120, 42)),
+        (sample::evening(), (120, 43)),
+        (sample::evening(), (177, 39)),
+        (sample::evening(), (219, 42)),
+        (sample::busy(), (177, 42)),
+    ] {
+        let mut screen = opened(home, true, size.0, size.1);
+        press(&mut screen, Code::Tab, 1000);
+        assert!(screen.board);
+        let shown = text(&mut screen);
+        assert!(screen.frame().pages.is_none(), "{size:?}\n{shown}");
+    }
+    // A low window has no empty rows between its parts. The chart gets that one, too.
+    let mut screen = opened(sample::busy(), true, 100, 26);
+    press(&mut screen, Code::Tab, 1000);
+    assert!(screen.board && screen.compact_usage());
+    let rows = screen.frame().rows.iter();
+    let chart = rows.filter(|row| row.which == Which::Usage && row.key == usage::COMPACT);
+    assert_eq!(chart.count(), 2, "{}", text(&mut screen));
+}
+
+// [screen.widths] [screen.guard]
+#[test]
+fn the_selected_grid_has_room_in_a_short_pane() {
+    for width in [51, 60, 80] {
+        let mut screen = opened(sample::busy(), true, width, 12);
+        for n in 1..=8 {
+            press(&mut screen, Code::Down, n * 1000);
+            if screen.focus == Which::Sessions {
+                break;
+            }
+        }
+        assert_eq!(screen.focus, Which::Sessions);
+        assert!(screen.frame().target().is_some(), "{}", text(&mut screen));
+        assert!(text(&mut screen).contains("4 need you"));
+        press(&mut screen, Code::End, 10000);
+        press(&mut screen, Code::Down, 11000);
+        assert_eq!(screen.focus, Which::Missions);
+        assert_eq!(screen.highlighted(), Some((Which::Missions, "m0".into())));
+    }
+}
+
+// [screen.rows] [screen.guard]
+#[test]
+fn a_long_request_leaves_the_closed_sessions_control_reachable() {
+    let home = Day {
+        home: 0,
+        words: vec![(4, 9), (1, 1), (0, 1), (0, 1)],
+        counts: [0, 3, 0, 0],
+    }
+    .home(2);
+    let mut screen = opened(home, false, 80, 24);
+    press(&mut screen, Code::Down, 1_000);
+    screen.input(
+        Input::Key(Key {
+            shift: true,
+            ..Key::plain(Code::Char('/'))
+        }),
+        2_000,
+    );
+    let shown = text(&mut screen);
+    assert_eq!(screen.focus, Which::Sessions, "{shown}");
+    assert!(screen.frame().target().is_some(), "{shown}");
+}
+
+// [missions.list] [screen.tap]
+#[test]
+fn tapping_the_archive_count_reveals_the_selected_card_immediately() {
+    for width in [80, 92, 219] {
+        for hit in ["archived", "count"] {
+            let mut screen = opened(crowded(), true, width, 27);
+            tap(&mut screen, hit, 1000);
+            assert_eq!(screen.highlighted(), Some((Which::Missions, "m5".into())));
+            target(&mut screen, "mission m5");
+        }
+    }
+}
+
+// [screen.widths] [missions.list]
+#[test]
+fn down_follows_the_mission_reader_width_before_reaching_workers() {
+    for cols in [40, 80, 92, 164, 219] {
+        let mut screen = opened(sample::busy(), true, cols, 48);
+        tap(&mut screen, "mission m0", 1000);
+        let open = target(&mut screen, "action open m0").1;
+        let archive = target(&mut screen, "action archive m0").1;
+        let wrapped = archive > open;
+        assert_eq!(wrapped, matches!(cols, 40 | 92), "{cols}");
+        press(&mut screen, Code::Down, 2000);
+        if wrapped {
+            let frame = screen.frame();
+            assert_eq!(frame.rows[frame.target().unwrap()].y, archive, "{cols}");
+            press(&mut screen, Code::Down, 3000);
+        }
+        let frame = screen.frame();
+        let worker = &frame.rows[frame.target().unwrap()];
+        assert_eq!(worker.tap, Some(Tap("open m0-w0".into())), "{cols}");
+    }
+}
+
+// [missions.list] [screen.widths]
+#[test]
+fn opening_the_same_mission_again_shows_its_actions_after_paging() {
+    let mut screen = opened(sample::busy(), true, 219, 16);
+    tap(&mut screen, "mission m0", 1000);
+    target(&mut screen, "action open m0");
+    press(&mut screen, Code::PageDown, 2000);
+    assert!(screen.side.scroll.offset > 0);
+    press(&mut screen, Code::Esc, 3000);
+    press(&mut screen, Code::Enter, 4000);
+    target(&mut screen, "action open m0");
+}
+
+// [usage.line] [screen.widths] [screen.tap]
+#[test]
+fn one_escape_returns_from_the_phone_chart_to_both_grids() {
+    let mut screen = opened(sample::busy(), true, 40, 30);
+    tap(&mut screen, usage::COMPACT, 1000);
+    assert!(text(&mut screen).contains("Login "));
+    press(&mut screen, Code::Esc, 2000);
+    assert_eq!(screen.focus, Which::Prompt);
+    assert!(screen.compact_usage());
+    target(&mut screen, "open s1");
+    target(&mut screen, "mission m0");
+}
