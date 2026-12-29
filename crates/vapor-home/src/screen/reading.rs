@@ -127,6 +127,11 @@ impl Reading {
         Some(reading)
     }
 
+    /// Whether both began on the same words.
+    pub(super) fn begins_as(&self, other: &Self) -> bool {
+        self.rows.get(&self.part.start.0) == other.rows.get(&other.part.start.0)
+    }
+
     /// Whether the row stands in the same column, or on the same tile, wherever that is.
     fn has(&self, row: &Row) -> bool {
         match &self.tile {
@@ -269,9 +274,14 @@ impl Reading {
         self.still.is_some()
     }
 
-    /// Only a column scrolls while somebody drags. A tile has no more than its own rows.
-    pub(super) const fn scrolls(&self) -> bool {
-        self.still.is_none() && self.tile.is_none()
+    /// How far a drag may scroll at once, so that a low pane skips no row. A tile has no more
+    /// than its own rows.
+    pub(super) fn scrolls(&self, frame: &Frame) -> usize {
+        if self.still.is_none() && self.tile.is_none() {
+            self.in_view(frame).count()
+        } else {
+            0
+        }
     }
 
     /// The rows around this one, as long as each of them goes on from the one above it.

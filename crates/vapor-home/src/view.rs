@@ -1070,8 +1070,9 @@ pub fn flow(text: &str, width: usize, hang: usize) -> Vec<(String, Join)> {
             }
             for (g, cells) in letters(gap).chain(letters(run)) {
                 if used + cells > width && used > hang {
+                    // Whoever copies the row gets it without the blank at its end.
+                    let blank = g.trim().is_empty() || words && row.ends_with(' ');
                     rows.push((std::mem::replace(&mut row, " ".repeat(hang)), join));
-                    let blank = g.trim().is_empty();
                     join = if blank { Join::Space } else { Join::Word };
                     used = hang;
                 }
@@ -1178,8 +1179,10 @@ mod tests {
         ) {
             let mut lines: Vec<String> = Vec::new();
             for (row, join) in flow(&text, width, hang) {
+                // A copy leaves out the blanks at the end of a row.
+                let row = row.trim_end_matches(' ');
                 match (join, lines.last_mut()) {
-                    (Join::Line, _) => lines.push(row),
+                    (Join::Line, _) => lines.push(row.to_owned()),
                     (join, line) => {
                         let line = line.expect("only a line can go on");
                         line.push_str(if join == Join::Space { " " } else { "" });
@@ -1193,8 +1196,8 @@ mod tests {
             prop_assert_eq!(lines.len(), given.len());
             for (back, line) in lines.iter().zip(given) {
                 prop_assert_eq!(words(back), words(line));
-                // An indent that is wider than a row can't stay whole.
-                if !line.trim().is_empty() && indent(line) <= width {
+                // An indent that fills a row can't stay whole.
+                if !line.trim().is_empty() && indent(line) < width {
                     prop_assert_eq!(indent(back), indent(line));
                 }
             }
