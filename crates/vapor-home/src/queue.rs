@@ -714,11 +714,16 @@ pub(crate) fn item(need: &Need) -> Tap {
     Tap(format!("item {}", need.id))
 }
 
-/// The heading above the items after the open one.
-fn next(count: usize, cx: &Cx) -> Line {
+/// The heading above the items after the open one. When its choices wrap, Up and Down reach
+/// their other rows before the next item.
+fn next(count: usize, wraps: bool, cx: &Cx) -> Line {
     let words = [String::from("Up next"), count.to_string()];
     let words = words.map(|word| Token::new(Tone::Name, word));
-    let keys = Token::new(Tone::Dim, "↑↓ switch · L later").or(1, "");
+    let keys = match wraps {
+        true => "↑↓ choose · L later",
+        false => "↑↓ switch · L later",
+    };
+    let keys = Token::new(Tone::Dim, keys).or(1, "");
     Line {
         form: Form::Rule,
         key: "next".into(),
@@ -971,6 +976,12 @@ impl Queue {
     fn can_choose(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
         self.reads(shown, cx)
             .is_none_or(|row| row == shown.text.len())
+    }
+
+    /// The choices take more than one row at this width.
+    fn wraps(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
+        let need = shown.need;
+        ChoiceRows::new(&pills(need, &shown.choices, None, self.ticks(need), cx)).wraps()
     }
 
     /// Enter sends what the person wrote or said, and the last row says so.
@@ -1365,7 +1376,8 @@ impl Part for Queue {
         if self.page.is_some() {
             return self.alone(need, home, cx);
         }
-        let mut open = self.full(&self.shown(need, home, cx), cx.focused, home, cx);
+        let shown = self.shown(need, home, cx);
+        let mut open = self.full(&shown, cx.focused, home, cx);
         let view = self.view(items.len(), at, open.len(), cx);
         let mut lines = Vec::new();
         for n in view.clone() {
@@ -1379,7 +1391,7 @@ impl Part for Queue {
             }
             lines.append(&mut open);
             if cx.tall && at + 1 < view.end {
-                lines.push(next(items.len() - at - 1, cx));
+                lines.push(next(items.len() - at - 1, self.wraps(&shown, cx), cx));
             }
         }
         lines
@@ -1481,6 +1493,7 @@ impl Part for Queue {
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
+            None if self.wraps(&shown, cx) => ("Choose an answer".into(), "←↑↓→ choose"),
             None => ("Choose an answer".into(), "←→ choose"),
         };
         let least = does.width().min(TITLE);

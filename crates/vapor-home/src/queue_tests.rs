@@ -299,6 +299,79 @@ fn wrapped_choices_wait_for_the_reader_and_leave_its_review_guard_intact() {
     assert_eq!(queue.page.unwrap().0, 0);
 }
 
+/// A long question from a mission manager. Beside a preview, its first rows stand above answers
+/// that take four rows.
+fn hosted() -> Need {
+    let reply = Reply::One {
+        answers: answers(&[
+            ("hosted", "Yes, test these changes on a hosted Mac"),
+            ("local", "No, finish the local run first"),
+            ("space", "I'll make room on this disk"),
+            ("other", "Other…"),
+        ]),
+    };
+    let text = format!(
+        "May these changes be tested on a hosted Mac before the local run passes?\n{}",
+        "The local run needs more room than this disk has.\n".repeat(16)
+    );
+    Need {
+        client: None,
+        session: None,
+        mission: Some("m0".into()),
+        ..need("hosted", "Photo editor and landing page", &text, reply)
+    }
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn wrapped_choices_beside_a_preview_name_the_arrows_that_move_between_them() {
+    let mut home = home([hosted(), store()]);
+    home.missions = sample::busy().missions;
+    home.missions[0].id = "m0".into();
+    let mut queue = entered(&home);
+    let pane = column(24);
+    let shown = drawn(queue.lines(&home, &pane));
+    assert!(shown.contains("more lines"), "{shown}");
+    let keys = "Up next · 1 |↑↓ choose · L later";
+    assert!(shown.contains(keys), "{shown}");
+    for (code, selected) in [
+        (Code::Down, "[No, finish the local run first]"),
+        (Code::Down, "[I'll make room on this disk]"),
+        (Code::Right, "[Other…]"),
+        (Code::Down, "[Open mission]"),
+        (Code::Up, "[I'll make room on this disk]"),
+        (Code::Up, "[No, finish the local run first]"),
+        (Code::Up, "[Yes, test these changes on a hosted Mac]"),
+        (Code::Left, "[Yes, test these changes on a hosted Mac]"),
+    ] {
+        assert_eq!(press_in(&mut queue, &home, &[code], &pane), Did::Done);
+        let rows = drawn(queue.lines(&home, &pane));
+        assert!(
+            rows.contains(selected),
+            "{code:?} expected {selected}\n{rows}"
+        );
+    }
+    // Down leaves the item after its last row. The answers of the next one share a row.
+    press_in(&mut queue, &home, &[Code::Down; 4], &pane);
+    let next = drawn(queue.lines(&home, &pane));
+    assert!(next.contains("[Redis]"), "{next}");
+}
+
+// [screen.foot] [screen.widths]
+#[test]
+fn the_foot_names_the_arrows_that_reach_an_answer() {
+    for (need, width, keys) in [
+        (branches(), 46, "←↑↓→ choose"),
+        (branches(), 110, "←→ choose"),
+        (store(), 46, "←→ choose"),
+    ] {
+        let home = home([Need { care: true, ..need }]);
+        let queue = entered(&home);
+        let foot = foot(&queue, &home, width);
+        assert!(foot.ends_with(keys), "{width}: {foot}");
+    }
+}
+
 /// The row with the highlight.
 fn here(queue: &Queue, home: &Home, cx: &Cx) -> String {
     let drawn = drawn(queue.lines(home, cx));

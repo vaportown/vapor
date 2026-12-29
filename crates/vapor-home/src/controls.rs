@@ -88,6 +88,11 @@ impl<'a> ChoiceRows<'a> {
         self.buttons[index].tap
     }
 
+    /// Up and Down move between these choices before they leave the group.
+    pub fn wraps(&self) -> bool {
+        self.buttons.first().map(|b| b.row) != self.buttons.last().map(|b| b.row)
+    }
+
     /// Start a detail at its title. Follow the first button back up only if
     /// it would stay below the fold. Otherwise a redraw would change the mark.
     pub fn row_to_show(
@@ -137,7 +142,7 @@ impl<'a> ChoiceRows<'a> {
             return match (cycle, down) {
                 (true, false) => Some(self.buttons.len() - 1),
                 (true, true) => Some(0),
-                (false, _) => (down && first.row != last.row).then_some(0),
+                (false, _) => (down && self.wraps()).then_some(0),
             };
         };
         let here = &self.buttons[on];
