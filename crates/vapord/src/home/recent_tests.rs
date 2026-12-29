@@ -1463,24 +1463,31 @@ async fn visible_work_shows_recent_output_once_and_stops_at_turn_end() {
 // [sessions.open] Pinning and leaving change the amount read even when
 // the file and selected session haven't changed.
 #[tokio::test(start_paused = true)]
-async fn session_detail_reads_the_whole_answer_only_while_pinned() {
+async fn session_detail_reads_the_whole_answer_and_update_only_while_pinned() {
     let bed = Bed::new().await;
     let message = format!("{}End of the answer", "line of text\n".repeat(640));
     bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
         &json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":message}]}}));
+    let update = format!("{}End of the update", "a completed step\n".repeat(640));
+    bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"text","text":update}]}}));
     let mut screen = Screen::open(&bed, None).await;
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    let preview = screen.words("a").last().unwrap().to_string();
-    assert!(preview.ends_with('…'));
+    let preview: Vec<_> = screen.words("a").into_iter().map(str::to_owned).collect();
+    assert_eq!(preview.len(), 3);
+    assert!(preview[1..].iter().all(|s| s.ends_with('…')));
     let mut detail = view(&["a"], &[]);
     detail.detail = true;
     bed.state.home_signal().looks.update(None, detail, None);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["One", message.as_str()]);
+    assert_eq!(
+        screen.words("a"),
+        ["One", message.as_str(), update.as_str()]
+    );
     bed.look(None, &["a"]);
     assert!(screen.next().await);
-    assert_eq!(screen.words("a"), ["One", preview.as_str()]);
+    assert_eq!(screen.words("a"), preview);
 }
 
 // [sessions.open]

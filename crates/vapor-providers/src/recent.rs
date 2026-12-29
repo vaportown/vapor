@@ -329,10 +329,19 @@ pub fn mission_request(text: &str) -> Cow<'_, str> {
     Cow::Borrowed(text)
 }
 
+// [sessions.chapters] A reader can follow the latest progress message
+// through to its end, including while the agent is waiting on a tool.
+fn read_in_full(kind: MomentKind) -> bool {
+    matches!(
+        kind,
+        MomentKind::Asked | MomentKind::Said | MomentKind::Update
+    )
+}
+
 impl Shelf {
     fn add(&mut self, call: &str, kind: MomentKind, text: &str) -> &mut Entry {
         self.changed = true;
-        let most = if self.detail && matches!(kind, MomentKind::Asked | MomentKind::Said) {
+        let most = if self.detail && read_in_full(kind) {
             LINE as usize
         } else {
             TEXT
@@ -462,7 +471,7 @@ impl Shelf {
         let mut room = WORDS;
         let mut places = MOMENTS;
         let mut kept = vec![false; self.entries.len()];
-        // The latest request and answer are already bounded by the transcript
+        // The latest request, update, and answer are bounded by the transcript
         // line reader. Leave the regular preview budget for the other moments.
         let full = self.detail;
         let mut save = |(i, entry): (usize, &Entry), exchange: bool| {
@@ -489,7 +498,7 @@ impl Shelf {
             MomentKind::Asked,
         ] {
             if let Some(found) = newest().find(|(_, entry)| entry.moment.kind == kind) {
-                save(found, matches!(kind, MomentKind::Asked | MomentKind::Said));
+                save(found, read_in_full(kind));
             }
         }
         newest()

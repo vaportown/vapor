@@ -101,6 +101,9 @@ impl Pending {
 struct Reader {
     id: String,
     from_feed: bool,
+    from_request: Option<(String, String)>,
+    /// Sequence of the preview that preceded this selection.
+    preview: Option<u64>,
     page: Page,
     offset: usize,
     height: usize,
@@ -122,6 +125,18 @@ enum Page {
 }
 
 impl Reader {
+    /// [queue.changed] A session can have several prompts at once.
+    fn request<'a>(&self, home: &'a Home) -> Option<&'a Need> {
+        let session = home.session(&self.id)?;
+        match &self.from_request {
+            Some(version) => home
+                .needs
+                .iter()
+                .find(|n| n.session.as_ref() == Some(&session.id) && queue::is(n, version)),
+            None => tiles::need(session, home),
+        }
+    }
+
     fn select(&mut self, page: Page) {
         self.page = page;
         self.offset = 0;
@@ -345,6 +360,10 @@ impl Screen {
     }
 
     pub(crate) fn read_session(&mut self, id: String) {
+        self.read_from(id, None);
+    }
+
+    pub(super) fn read_from(&mut self, id: String, from_request: Option<(String, String)>) {
         if self.is_busy() || self.paste_notice.is_some() || self.home.session(&id).is_none() {
             return;
         }
@@ -354,9 +373,17 @@ impl Screen {
         self.still_until = self.ms;
         self.move_to(Which::Sessions);
         self.replies.drafts.entry(id.clone()).or_default();
+        let selected = self.look.sent.as_ref().and_then(InView::selected);
+        let preview = self
+            .home
+            .recent(&id)
+            .filter(|_| selected != Some(id.as_str()))
+            .map(|r| r.seq);
         self.replies.reader = Some(Reader {
             id,
             from_feed: self.side.feed.showing(),
+            from_request,
+            preview,
             next: Some(0),
             ..Reader::default()
         });
@@ -376,7 +403,16 @@ impl Screen {
         {
             self.replies.drafts.remove(&reader.id);
         }
-        if reader.from_feed {
+        if reader.from_request.is_some() {
+            if let Some(id) = reader.request(&self.home).map(|need| need.id.clone()) {
+                self.focus_request(&id);
+            } else {
+                // The replacement can occupy the old button's cells in
+                // the main column while the reader covers the preview.
+                self.move_to(Which::Prompt);
+                self.unread = Some(Since::Pending);
+            }
+        } else if reader.from_feed {
             self.move_to(Which::Prompt);
         }
         self.keep_focus();
@@ -539,15 +575,13 @@ impl Screen {
                 }
             }
             Code::Char('g') if key.ctrl && !voice.is_open() => {
-                if let Some(tap) = self
-                    .home
-                    .session(&reader.id)
-                    .and_then(|s| tiles::need(s, &self.home))
-                    .map(queue::item)
-                {
+                if let Some(tap) = reader.request(&self.home).map(queue::item) {
+                    let back = reader.from_request.is_some();
                     self.leave_detail();
                     self.pressed = Some(arrived);
-                    self.done(Which::Sessions, Did::And(Then::Tap(Which::Queue, tap)));
+                    if !back {
+                        self.done(Which::Sessions, Did::And(Then::Tap(Which::Queue, tap)));
+                    }
                 }
             }
             Code::Char('s') if key.ctrl => self.submit_reply(true, arrived),

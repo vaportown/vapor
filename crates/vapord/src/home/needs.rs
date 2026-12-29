@@ -211,6 +211,16 @@ fn need(
         describe_interruptions(state, &mut need.text);
     }
     if let Some(session) = question(row) {
+        // [queue.unsure] Older wrappers sent this for any open dialog.
+        // A live question below supplies its own wording and answers.
+        if matches!(
+            need.text.as_str(),
+            "Waiting for your answer" | "Check the session for a request"
+        ) {
+            need.text = vapor_proto::CLIENT_DIALOG.into();
+        } else if need.text == "A question is waiting for you." {
+            need.text = vapor_proto::CLIENT_QUESTION.into();
+        }
         state.notifications().menus.questions.show(
             session,
             task.as_ref().and_then(|t| t.pid),

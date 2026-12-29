@@ -31,6 +31,48 @@ impl Cache {
             .extend(wrap(text, width, 0).into_iter().map(|s| (Tone::Text, s)));
     }
 
+    /// The request version is fixed for this reader. Changes elsewhere
+    /// on the screen mustn't rewrap a long message on every feed update.
+    fn read_message(
+        &mut self,
+        session: &Session,
+        home: &Home,
+        need: Option<&Need>,
+        preview: Option<u64>,
+        width: u16,
+    ) {
+        let recent = home.recent(&session.id);
+        let seq = recent.map_or(0, |r| r.seq);
+        let stamp = (u64::from(need.is_some()), seq, Page::Latest, width);
+        if self.stamp == Some(stamp) {
+            return;
+        }
+        self.stamp = Some(stamp);
+        self.rows.clear();
+        let width = usize::from(width).saturating_sub(1);
+        let Some(need) = need else {
+            self.words("Needs you", "This request changed or ended.", width);
+            return;
+        };
+        self.words("Needs you", &need.text, width);
+        if let Some(detail) = &need.detail {
+            self.words("", detail, width);
+        }
+        let turn = tiles::turn(session, recent);
+        let Some(last) = tiles::last_words(turn) else {
+            self.words("", "No message in this turn yet.", width);
+            return;
+        };
+        // A selected session receives the full record on the next feed change.
+        if preview == Some(seq) && queue::beyond_preview(&last.text) {
+            self.words("", "Waiting for the full message.", width);
+            return;
+        }
+        for (label, text) in queue::message(need, last) {
+            self.words(label, text, width);
+        }
+    }
+
     fn read(&mut self, page: Page, session: &Session, home: &Home, cx: &Cx) {
         let recent = home.recent(&session.id);
         // Routine updates elsewhere shouldn't rewrap a long answer.
@@ -208,6 +250,7 @@ impl Screen {
         };
         let reader = self.replies.reader.as_mut().unwrap();
         let session = self.home.session(&reader.id);
+        let question = reader.request(&self.home);
         let draft = &self.replies.drafts[&reader.id];
         cx.focused = draft.pending.is_none();
         let voice = &self.replies.voice;
@@ -254,7 +297,13 @@ impl Screen {
                 key: "model".into(),
                 ..model
             });
-            reader.cache.read(reader.page, s, &self.home, &cx);
+            if reader.page == Page::Latest && reader.from_request.is_some() {
+                reader
+                    .cache
+                    .read_message(s, &self.home, question, reader.preview, cx.width);
+            } else {
+                reader.cache.read(reader.page, s, &self.home, &cx);
+            }
         } else {
             header.push(Piece::new(Tone::Caution, " Session closed"));
             head.push(Line::new("session", header));
@@ -274,7 +323,6 @@ impl Screen {
             }
         }
         let timing = session.and_then(|s| reader.timing(s));
-        let question = session.and_then(|s| tiles::need(s, &self.home));
         let available = self.away.is_none() && !self.missed;
         let notice = if self.paste_notice.is_some() {
             "Paste interrupted"

@@ -1535,6 +1535,36 @@ fn totals_foreign_answers_and_the_previous_turn_do_not_light_up_a_session() {
     assert_eq!(bench.record.output(1_767_225_600), 0);
 }
 
+// [queue.unsure] [sessions.open]
+#[test]
+fn notification_context_reads_the_last_update_past_the_preview_and_word_budgets() {
+    let update = format!(
+        "{}Which release should I check?",
+        "A test passed.\n".repeat(4096)
+    );
+    let mut row = says(json!({"type":"text","text":update}));
+    row["message"]["stop_reason"] = "tool_use".into();
+    let log = lines(&[
+        asks("Run the tests"),
+        row,
+        calls("run", "Bash", json!({"command":"make test"})),
+    ]);
+    let mut bench = Bench::new(ProviderKind::Claude);
+    bench.record = bench.record.for_detail();
+    bench.add(b"{bad}\n");
+    let (head, tail) = log.split_at(log.len() / 2);
+    bench.add(head);
+    bench.read_far();
+    assert_eq!(bench.record.moments().len(), 1);
+    bench.add(tail);
+    bench.read_far();
+    let moments = bench.record.moments();
+    assert_eq!(moments[1].kind, MomentKind::Update);
+    assert_eq!(moments[1].text.len(), update.len());
+    assert_eq!(moments[1].text, update);
+    assert_eq!(moments[2].kind, MomentKind::Ran);
+}
+
 // [sessions.open] Keep the complete answer when reading a selected conversation.
 #[test]
 fn session_detail_keeps_the_end_of_a_long_reply() {
