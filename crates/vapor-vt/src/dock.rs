@@ -288,8 +288,9 @@ impl Dock {
                 At::Middle(_) | At::Long => out.push(0x18),
                 At::Text | At::Escape | At::Csi => {}
             }
+            self.end_link(out);
         }
-        self.end_link(out);
+        self.client.link = false;
         self.at = At::Text;
         self.rest = 0;
         self.client.saved = [false; 2];

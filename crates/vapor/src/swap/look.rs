@@ -135,7 +135,7 @@ impl Looks {
 #[derive(Clone, Copy)]
 pub(super) struct Occasion<'a> {
     pub(super) at: Instant,
-    /// The size of the person's terminal.
+    /// What the client has of the person's terminal.
     pub(super) size: TermSize,
     /// An answer waits for the whole menu.
     pub(super) answering: bool,

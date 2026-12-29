@@ -11,7 +11,9 @@
 //! Enter. `RawModeGuard` makes the host terminal a transparent byte pipe for the lifetime
 //! of the session and restores it on drop, panic, or a terminating signal.
 
+use crate::autopilot::TermModes;
 use std::io;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Rows and columns of a terminal window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +35,36 @@ pub(crate) fn on_end_signal(hook: impl Fn(i32) + Send + Sync + 'static) {
 
 type EndHook = Box<dyn Fn(i32) + Send + Sync>;
 static END_HOOK: std::sync::OnceLock<EndHook> = std::sync::OnceLock::new();
+
+/// The first and the last row that Vapor has taken from the client on the main screen, or zero.
+/// A panic or a signal reads it at any moment, so no lock guards it.
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
+/// Says which rows the terminal has to get back if this program ends at once.
+pub(crate) fn takes(rows: Option<(u16, u16)>) {
+    TAKEN.store(packed(rows), Ordering::SeqCst);
+}
+
+fn packed(rows: Option<(u16, u16)>) -> u32 {
+    rows.map_or(0, |(first, last)| u32::from(first) << 16 | u32::from(last))
+}
+
+/// What the terminal needs before the shell has it again, which is nothing after a client that
+/// has put everything back itself.
+fn reset_bytes(modes: &TermModes, taken: u32) -> Vec<u8> {
+    let [a, b, c, d] = taken.to_be_bytes();
+    let rows = (taken != 0).then(|| (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])));
+    let mut out = Vec::new();
+    if rows.is_some() {
+        // The client can have ended in the middle of a string, which would take the rest.
+        out.extend(b"\x1b\\");
+    }
+    if modes.needs_reset() {
+        out.extend(modes.reset_bytes());
+    }
+    out.extend(rows.map(vapor_vt::give_back).unwrap_or_default());
+    out
+}
 
 #[cfg(unix)]
 mod imp {
@@ -170,9 +202,13 @@ mod imp {
     }
 
     fn reset_output(modes: &mut Option<TermModes>) {
-        if let Some(modes) = modes.take().filter(TermModes::needs_reset) {
+        let Some(modes) = modes.take() else {
+            return;
+        };
+        let reset = super::reset_bytes(&modes, super::TAKEN.swap(0, Ordering::SeqCst));
+        if !reset.is_empty() {
             let mut out = io::stdout().lock();
-            let _ = out.write_all(&modes.reset_bytes());
+            let _ = out.write_all(&reset);
             let _ = out.flush();
         }
     }
@@ -405,10 +441,9 @@ mod imp {
     impl Drop for Output {
         fn drop(&mut self) {
             if let Some(modes) = self.modes.take() {
+                let taken = super::TAKEN.swap(0, super::Ordering::SeqCst);
                 let _ = self.stdout.finish();
-                if modes.needs_reset() {
-                    let _ = self.stdout.write_all(&modes.reset_bytes());
-                }
+                let _ = self.stdout.write_all(&super::reset_bytes(&modes, taken));
                 let _ = self.stdout.flush();
                 console::restore(STDOUT_FD);
             }
@@ -560,6 +595,23 @@ mod tests {
             let expected = (signal != libc::SIGHUP).then(|| signal.to_string());
             assert_eq!(written, expected, "{signal}");
             assert!(!noted.with_extension("said").exists(), "{signal}");
+        }
+    }
+
+    #[test]
+    fn the_shell_gets_back_the_rows_that_a_killed_session_had_taken() {
+        let alone = TermModes::default();
+        assert!(reset_bytes(&alone, packed(None)).is_empty());
+        for left in ["", "\x1b]0;half a title", "\x1b[?1049h\x1b[2Jother screen"] {
+            let mut screen = vapor_vt::VtScreen::new(10, 20, 0);
+            let mut modes = TermModes::default();
+            let sent = format!("client\x1b7\x1b[1;7r\x1b[8;1Hasks\x1b8{left}");
+            screen.feed(sent.as_bytes());
+            modes.feed(sent.as_bytes());
+            screen.feed(&reset_bytes(&modes, packed(Some((8, 10)))));
+            assert_eq!(screen.visible_lines().join(""), "client", "{left:?}");
+            screen.feed("\r\nshell".repeat(30).as_bytes());
+            assert!(screen.visible_lines().iter().all(|row| row == "shell"));
         }
     }
 

@@ -1,0 +1,482 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! Shows what the session asks through Vapor in the last rows of its terminal.
+//!
+//! Everything for the terminal goes through [`Docked`], which keeps those rows. The client has a
+//! terminal that ends above them. Without a question it has all of it, and the terminal gets
+//! every byte as the client sent it.
+
+use super::*;
+use crate::below::{Card, Rows};
+use vapor_vt::{Dock, rows_below_cursor};
+
+/// How long the client has to finish a frame before its terminal gets more or fewer rows.
+const PATIENCE: Duration = Duration::from_millis(300);
+/// A client that is silent for so long isn't about to end what it has left open.
+const SILENCE: Duration = Duration::from_millis(100);
+
+/// The person's terminal, for the client and for the rows below it.
+pub(super) struct Docked<W: Write> {
+    host: W,
+    dock: Dock,
+    rows: Rows,
+    /// The latest card, and the version of the one that the terminal has.
+    card: Card,
+    drawn: u64,
+    /// The whole terminal, and how many rows the card had when it was laid out there.
+    laid: Option<(TermSize, usize)>,
+    /// Since when that has been out of date.
+    late: Option<Instant>,
+    /// Since when the client has been silent, once [`Self::fit`] has seen that it is.
+    silent: Option<Instant>,
+    /// The rows that [`host_tty`] gives back if this program ends at once.
+    taken: Option<(u16, u16)>,
+    /// What the terminal gets next.
+    bytes: Vec<u8>,
+}
+
+/// What the client has of the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Fit {
+    pub(super) size: TermSize,
+    /// The terminal has moved the client's picture, so the client has to draw it again even if
+    /// its size is the same.
+    pub(super) moved: bool,
+}
+
+impl<W: Write> Docked<W> {
+    pub(super) fn new(host: W, rows: Rows) -> Self {
+        Self {
+            host,
+            dock: Dock::default(),
+            rows,
+            card: Card::default(),
+            drawn: 0,
+            laid: None,
+            late: None,
+            silent: None,
+            taken: None,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// The terminal has these modes from an earlier copy of this program.
+    pub(super) fn adopt(&mut self, modes: &[u8]) {
+        self.dock.pass(modes, &mut Vec::new());
+    }
+
+    /// Whether anything stands below the client.
+    pub(super) fn has_rows(&self) -> bool {
+        self.dock.rows() > 0
+    }
+
+    /// Follows the size of the terminal and of the card. `looks` says that the client draws for
+    /// another size at the moment, and the terminal keeps its picture.
+    pub(super) fn fit(
+        &mut self,
+        whole: TermSize,
+        screen: &VtScreen,
+        looks: bool,
+        now: Instant,
+    ) -> io::Result<Fit> {
+        self.rows.tick(now_secs());
+        self.rows.resize(whole.cols, whole.rows);
+        self.look();
+        let mut moved = false;
+        if self.laid == Some((whole, self.card.lines.len())) {
+            self.late = None;
+        } else {
+            let resized = self.laid.is_some_and(|(size, _)| size != whole);
+            let late = now.saturating_duration_since(*self.late.get_or_insert(now));
+            let rests = self.dock.free() && screen.frame_complete();
+            // A terminal of another size has forgotten where the client's part ends.
+            if self.dock.between() && (resized || rests || late >= PATIENCE) {
+                let had_rows = self.has_rows();
+                let below = if looks { 0 } else { rows_below_cursor(screen) };
+                self.lay_out(whole, below);
+                moved = resized && (had_rows || self.has_rows());
+            }
+        }
+        let silent = *self.silent.get_or_insert(now);
+        if now.saturating_duration_since(silent) >= SILENCE {
+            self.dock.insist(&mut self.bytes);
+        }
+        self.flush()?;
+        let rows = whole.rows.saturating_sub(self.dock.rows()).max(1);
+        let size = TermSize { rows, ..whole };
+        Ok(Fit { size, moved })
+    }
+
+    /// Takes the latest card.
+    fn look(&mut self) {
+        if let Some(card) = self.rows.card(self.card.version) {
+            self.card = card;
+        }
+    }
+
+    fn lay_out(&mut self, whole: TermSize, below: u16) {
+        let size = (whole.rows, whole.cols);
+        let Card { lines, keys, .. } = &self.card;
+        self.dock.keep(size, below, lines, *keys, &mut self.bytes);
+        self.laid = Some((whole, lines.len()));
+        self.drawn = self.card.version;
+        self.late = None;
+    }
+
+    /// The client gets the whole terminal, until the next [`Self::fit`].
+    pub(super) fn give_back(&mut self) -> io::Result<()> {
+        if let Some((whole, _)) = self.laid.take() {
+            let size = (whole.rows, whole.cols);
+            self.dock.keep(size, 0, &[], false, &mut self.bytes);
+        }
+        self.rows.shown(self.drawn, None);
+        self.flush()
+    }
+
+    /// The client has ended, perhaps in the middle of a sequence.
+    pub(super) fn end(&mut self) -> io::Result<()> {
+        self.dock.end(&mut self.bytes);
+        self.rows.resize(0, 0);
+        self.give_back()
+    }
+
+    fn send(&mut self) -> io::Result<()> {
+        if self.bytes.is_empty() {
+            return Ok(());
+        }
+        // This program can end at any moment, also between these two.
+        let taken = self.dock.left_behind();
+        if taken.is_some() && taken != self.taken {
+            host_tty::takes(taken);
+        }
+        self.host.write_all(&self.bytes)?;
+        if taken.is_none() && self.taken.is_some() {
+            host_tty::takes(None);
+        }
+        self.taken = taken;
+        self.bytes.clear();
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for Docked<W> {
+    fn write(&mut self, output: &[u8]) -> io::Result<usize> {
+        self.silent = None;
+        self.dock.pass(output, &mut self.bytes);
+        self.send()?;
+        Ok(output.len())
+    }
+
+    /// Also draws a card that has changed, because a change of login can keep the session from
+    /// its next [`Docked::fit`] for a while.
+    fn flush(&mut self) -> io::Result<()> {
+        self.look();
+        let laid = self.laid.filter(|(_, rows)| *rows == self.card.lines.len());
+        if laid.is_some() && self.drawn != self.card.version {
+            let Card { lines, keys, .. } = &self.card;
+            self.dock.draw(lines, *keys, &mut self.bytes);
+            self.drawn = self.card.version;
+        }
+        self.send()?;
+        self.host.flush()?;
+        if let Some((whole, _)) = laid
+            && !self.dock.waits()
+        {
+            let above = self.has_rows().then(|| whole.rows - self.dock.rows());
+            self.rows.shown(self.drawn, above);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::below::tests::{PAUSE, answered, question};
+    use vapor_proto::below::Asks;
+    use vapor_proto::home::Given;
+
+    const WHOLE: TermSize = TermSize { rows: 24, cols: 80 };
+    const FOLDERS: [&str; 2] = ["The old builds", "The archive"];
+
+    /// A client, and the person's terminal.
+    struct Pane {
+        docked: Docked<Vec<u8>>,
+        rows: Rows,
+        client: VtScreen,
+        terminal: VtScreen,
+        whole: TermSize,
+        now: Instant,
+    }
+
+    impl Pane {
+        fn new() -> Self {
+            let rows = Rows::default();
+            let screen = || VtScreen::new(WHOLE.rows.into(), WHOLE.cols.into(), 100);
+            Self {
+                docked: Docked::new(Vec::new(), rows.clone()),
+                rows,
+                client: screen(),
+                terminal: screen(),
+                whole: WHOLE,
+                now: Instant::now(),
+            }
+        }
+
+        /// The session has a question with these answers.
+        fn asks(&mut self, id: &str, answers: [&str; 2]) {
+            self.rows.set(Asks {
+                needs: vec![question(id, &answers)],
+                ..Asks::default()
+            });
+        }
+
+        /// What the terminal has got since the last time.
+        fn arrives(&mut self) -> String {
+            let bytes = std::mem::take(&mut self.docked.host);
+            self.terminal.feed(&bytes);
+            String::from_utf8(bytes).unwrap()
+        }
+
+        fn draw(&mut self, output: &str) -> String {
+            self.client.feed(output.as_bytes());
+            self.docked.write_all(output.as_bytes()).unwrap();
+            self.docked.flush().unwrap();
+            self.arrives()
+        }
+
+        /// The session's loop comes around after this many milliseconds.
+        fn turn(&mut self, later: u64) -> Fit {
+            self.now += Duration::from_millis(later);
+            let fit = self
+                .docked
+                .fit(self.whole, &self.client, false, self.now)
+                .unwrap();
+            let size = (usize::from(fit.size.rows), usize::from(fit.size.cols));
+            if size != (self.client.rows(), self.client.cols()) {
+                self.client.resize(size.0, size.1);
+            }
+            fit
+        }
+
+        fn key(&mut self, read: &[u8]) {
+            self.rows.wait(PAUSE);
+            assert_eq!(self.rows.sort(read, false), b"");
+        }
+
+        fn shows(&self) -> Vec<String> {
+            self.rows.told().borrow().shows.clone()
+        }
+
+        fn text(&self) -> String {
+            self.terminal.visible_lines().join("\n")
+        }
+    }
+
+    #[test]
+    fn without_a_question_the_terminal_gets_every_byte_as_the_client_sent_it() {
+        let mut pane = Pane::new();
+        for output in [
+            "\x1b[?1049h\x1b[2J\x1b[r\x1b[24;1H",
+            "\x1b7half a \x1b[3",
+            "1mframe\x1b8\x1b]8;;https://a.b\x07",
+            "\x1b[?25l\x1b[99;1Hlast row\x1bc",
+        ] {
+            assert_eq!(pane.draw(output), output);
+            for later in [0, 400] {
+                let fit = pane.turn(later);
+                assert_eq!((fit.size, fit.moved), (WHOLE, false));
+                assert_eq!(pane.arrives(), "");
+            }
+        }
+        pane.whole.rows = 30;
+        let fit = pane.turn(100);
+        assert_eq!((fit.size, fit.moved), (pane.whole, false));
+        pane.docked.end().unwrap();
+        assert_eq!(pane.arrives(), "");
+    }
+
+    #[test]
+    fn a_question_has_the_last_rows_until_it_is_answered() {
+        let mut pane = Pane::new();
+        let mut requests = pane.rows.requests().unwrap();
+        pane.draw("Building\r\n> ");
+        pane.asks("q", FOLDERS);
+        let fit = pane.turn(0);
+        pane.arrives();
+        assert!(fit.size.rows < WHOLE.rows - 2 && !fit.moved);
+        assert_eq!(pane.shows(), ["q"]);
+        let above = usize::from(fit.size.rows);
+        // The client fills its own part, and the question stays.
+        for _ in 0..40 {
+            pane.draw("line\r\n");
+        }
+        let rows = pane.terminal.visible_lines();
+        assert!(rows[..above - 1].iter().all(|row| row == "line"));
+        assert!(rows[above..].join("\n").contains("The archive"));
+
+        // Its keys show before the loop comes around again.
+        pane.key(b"\x11");
+        assert!(!pane.text().contains("back"));
+        assert_eq!(pane.draw("").matches("back").count(), 1);
+        assert!(pane.text().contains("back"));
+        pane.key(b"\x1b[C");
+        pane.draw("");
+        pane.key(b"\r");
+        let given = answered(requests.try_recv().ok());
+        assert_eq!(given, Some(Given::One("1".into())));
+
+        let fit = pane.turn(0);
+        pane.arrives();
+        assert_eq!((fit.size, fit.moved), (WHOLE, false));
+        assert!(pane.shows().is_empty());
+        assert!(!pane.text().contains("The archive"));
+        for _ in 0..40 {
+            pane.draw("more\r\n");
+        }
+        let rows = pane.terminal.visible_lines();
+        assert!(rows[..23].iter().all(|row| row == "more"), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_rows_wait_for_a_whole_frame_but_not_for_ever() {
+        for begun in ["\x1b[?2026hhalf", "\x1b7\x1b[3;3Hhalf"] {
+            let mut pane = Pane::new();
+            pane.draw(begun);
+            pane.asks("q", FOLDERS);
+            for later in [0, 200, 99] {
+                assert_eq!(pane.turn(later).size, WHOLE, "{begun:?}");
+                assert_eq!(pane.arrives(), "");
+            }
+            assert_ne!(pane.turn(1).size, WHOLE, "{begun:?}");
+        }
+        // Nothing can stand in the middle of a sequence.
+        let mut pane = Pane::new();
+        pane.draw("\x1b]0;half a ti");
+        pane.asks("q", FOLDERS);
+        for later in [0, 5000] {
+            assert_eq!(pane.turn(later).size, WHOLE);
+            assert_eq!(pane.arrives(), "");
+        }
+        assert!(pane.shows().is_empty());
+        pane.draw("tle\x07");
+        assert_ne!(pane.turn(0).size, WHOLE);
+        assert_eq!(pane.shows(), ["q"]);
+    }
+
+    #[test]
+    fn a_terminal_of_another_size_moves_the_clients_picture() {
+        let mut pane = Pane::new();
+        pane.asks("q", FOLDERS);
+        let taken = WHOLE.rows - pane.turn(0).size.rows;
+        pane.arrives();
+        for (rows, cols) in [(30, 80), (30, 70), (24, 80)] {
+            pane.whole = TermSize { rows, cols };
+            pane.terminal.resize(rows.into(), cols.into());
+            let fit = pane.turn(0);
+            pane.arrives();
+            let size = TermSize {
+                rows: rows - taken,
+                cols,
+            };
+            assert_eq!((fit.size, fit.moved), (size, true));
+            let shown = pane.terminal.visible_lines();
+            let last = shown[usize::from(size.rows)..].join("\n");
+            assert!(last.contains("The archive"), "{shown:#?}");
+            // The next turn has nothing to do.
+            assert!(!pane.turn(20).moved);
+            assert_eq!(pane.arrives(), "");
+        }
+    }
+
+    #[test]
+    fn an_answer_needs_a_question_that_the_terminal_has() {
+        // The other one has as many rows, or more of them.
+        let long = "A much longer answer that leaves no room for another one beside it";
+        for (answers, more) in [
+            (["The new builds", "The library"], false),
+            ([long, long], true),
+        ] {
+            let mut pane = Pane::new();
+            let mut requests = pane.rows.requests().unwrap();
+            pane.asks("q", FOLDERS);
+            pane.turn(0);
+            pane.key(b"\x11");
+            let size = pane.turn(0).size;
+            pane.draw("\x1b]0;half a ti");
+            // It takes the place of the first one, and the terminal can't get it yet.
+            pane.asks("r", answers);
+            pane.draw("t");
+            pane.turn(0);
+            pane.key(b"\x1b[C");
+            pane.key(b"\r");
+            assert!(requests.try_recv().is_err());
+            assert_eq!(pane.shows(), ["q"]);
+            pane.draw("le\x07");
+            assert_eq!(pane.turn(0).size != size, more);
+            assert_eq!(pane.shows(), ["r"]);
+            pane.key(b"\r");
+            let given = answered(requests.try_recv().ok());
+            assert_eq!(given, Some(Given::One("1".into())));
+        }
+    }
+
+    #[test]
+    fn the_shell_gets_the_whole_terminal() {
+        for last in [
+            "done\r\n",
+            "\x1b]0;half a title",
+            "\x1b[?25l\x1b[12",
+            "\x1b7\x1b[2J\x1b]8;;https://a.b\x07a link",
+        ] {
+            let mut pane = Pane::new();
+            pane.draw("client");
+            pane.asks("q", FOLDERS);
+            pane.turn(0);
+            pane.draw(last);
+            pane.docked.end().unwrap();
+            pane.arrives();
+            assert!(pane.shows().is_empty());
+            assert!(!pane.text().contains("The archive"), "{last:?}");
+            for _ in 0..40 {
+                pane.draw("\r\nshell");
+            }
+            let rows = pane.terminal.visible_lines();
+            assert!(rows.iter().all(|row| row == "shell"), "{last:?}: {rows:#?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_upgrade_brings_the_question_back() {
+        let mut pane = Pane::new();
+        pane.draw("client");
+        pane.asks("q", FOLDERS);
+        let size = pane.turn(0).size;
+        pane.arrives();
+        pane.docked.give_back().unwrap();
+        pane.arrives();
+        assert!(pane.shows().is_empty());
+        assert_eq!(pane.text().trim_end(), "client");
+        let fit = pane.turn(20);
+        pane.arrives();
+        assert_eq!((fit.size, fit.moved), (size, false));
+        assert!(pane.text().contains("The archive"));
+        assert_eq!(pane.shows(), ["q"]);
+    }
+
+    #[test]
+    fn a_later_copy_knows_which_screen_the_client_is_on() {
+        let mut pane = Pane::new();
+        let modes = "\x1b[?1049h\x1b[?2004h\x1b[?25l";
+        pane.client.feed(modes.as_bytes());
+        pane.terminal.feed(modes.as_bytes());
+        pane.docked.adopt(modes.as_bytes());
+        pane.asks("q", FOLDERS);
+        pane.turn(0);
+        assert_eq!(pane.arrives().matches("The archive").count(), 1);
+        // On the main screen, the rows have to be drawn again.
+        assert_eq!(pane.draw("\x1b[?1049l").matches("The archive").count(), 1);
+        assert_eq!(pane.shows(), ["q"]);
+    }
+}

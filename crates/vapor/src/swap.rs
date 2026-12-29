@@ -26,6 +26,7 @@ use limit::{CodexLimit, LimitHold, LimitLatch};
 mod limit_input;
 use limit_input::LimitTurns;
 mod delivery;
+mod dock;
 mod doubt;
 mod look;
 use delivery::{RolloutValidation, TranscriptWatch};
@@ -2418,6 +2419,8 @@ impl LivePty {
     ) -> Result<(bool, bool), String> {
         let mut frames = 128;
         let mut reported = false;
+        host.flush()
+            .map_err(|e| format!("failed to write host output: {e}"))?;
         for _ in 0..128 {
             match self.rx.try_recv() {
                 Ok(PtyEvent::Output(chunk)) => {
@@ -3293,6 +3296,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     size_source: Option<SizeSource>,
     /// Size every child PTY is created with and kept at; follows the host terminal.
     size: Cell<TermSize>,
+    /// How many rows of the host terminal show what the session asks, below every client.
+    rows_below: Cell<u16>,
     /// A refusal outranks room in the old window, even when the daemon missed the limit.
     limited: RefCell<BTreeMap<AccountId, availability::Refusal>>,
     /// The model and effort that each client last ran with in this session.
@@ -3392,6 +3397,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             continuation: None,
             size_source: None,
             size: Cell::new(size),
+            rows_below: Cell::default(),
             kept: RefCell::default(),
             home: Cell::default(),
             anew: Cell::default(),
@@ -3842,6 +3848,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self.run_active(host_out, host_in, handover, initial_lease, active)
     }
 
+    /// What a client gets of the host terminal as it is now.
+    fn client_size(&self) -> Option<TermSize> {
+        let whole = self.size_source.as_ref().and_then(|source| source())?;
+        let rows = whole.rows.saturating_sub(self.rows_below.get()).max(1);
+        Some(TermSize { rows, ..whole })
+    }
+
     /// Takes over the client an earlier copy of Vapor in this process handed over.
     fn adopt_handed(
         &self,
@@ -3872,7 +3885,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             vapor_os::pty_handover::adopt_with_orphans(handed.master_fd, handed.child_pid)
                 .map_err(|e| format!("could not take over the session's terminal: {e}"))?;
         self.legacy_orphans.replace(legacy_orphans);
-        if let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
+        if let Some(size) = self.client_size() {
             self.size.set(size);
         }
         let mut pty = LivePty::adopt(&handed.client, account, self.size.get(), master, child)?;
@@ -4165,12 +4178,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     fn run_active<W: Write>(
         self,
-        mut host_out: W,
+        host_out: W,
         host_in: Option<HostInputQueue>,
         handover: Option<handover::Handover>,
         initial_lease: vapor_proto::Lease,
         mut active: LivePty,
     ) -> Result<SessionOutcome, String> {
+        let below = self.approval_control.below.clone();
+        let mut host_out = dock::Docked::new(host_out, below.clone());
+        if let Some(modes) = handover.as_ref().and_then(|h| h.host.modes.as_ref()) {
+            host_out.adopt(modes);
+        }
         let mut legacy_orphans = self.legacy_orphans.take();
         self.keep_conversation_files();
 
@@ -4204,6 +4222,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .as_ref()
             .map(|input| Arc::clone(&input.progress))
             .unwrap_or_default();
+        progress.share(below.clone());
         let router = InputRouter::with_input(Arc::clone(&active.writer), progress);
         if let Some(queue) = host_in {
             let input = router.clone();
@@ -4454,22 +4473,32 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 approver.withdraw_offer();
             }
             self.stop_paid_turn(&mut active, &view, &router, &mut failures);
-            if last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
+            if host_out.has_rows() || last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
                 last_resize_check = Instant::now();
-                if let Some(size) = self.size_source.as_ref().and_then(|source| source())
-                    && size != self.size.get()
-                {
-                    self.size.set(size);
-                    // The host's own resize makes the client redraw; no nudge is owed.
-                    active.redraw_restore = None;
-                    approver.withdraw_offer();
-                    active.look_ends(last_resize_check);
-                    active.resize(size);
-                    if let Some(rep) = pending_pty.as_mut() {
-                        rep.resize(size);
+                if let Some(whole) = self.size_source.as_ref().and_then(|source| source()) {
+                    let looks = active.looks.on();
+                    let dock::Fit { size, moved } = host_out
+                        .fit(whole, &active.screen, looks, last_resize_check)
+                        .map_err(|e| format!("failed to write host output: {e}"))?;
+                    self.rows_below.set(whole.rows.saturating_sub(size.rows));
+                    if size != self.size.get() {
+                        self.size.set(size);
+                        // The host's own resize makes the client redraw; no nudge is owed.
+                        active.redraw_restore = None;
+                        approver.withdraw_offer();
+                        active.look_ends(last_resize_check);
+                        active.resize(size);
+                        if let Some(rep) = pending_pty.as_mut() {
+                            rep.resize(size);
+                        }
+                        // A new size invalidates even an identical-looking menu.
+                        view = ScreenView::read(&active);
+                    } else if moved {
+                        approver.withdraw_offer();
+                        active.look_ends(last_resize_check);
+                        active.force_redraw(size);
+                        view = ScreenView::read(&active);
                     }
-                    // A new size invalidates even an identical-looking menu.
-                    view = ScreenView::read(&active);
                 }
             }
             let clear_orphans_due = orphans_cleared.elapsed() >= ORPHANS_EVERY;
@@ -5916,6 +5945,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 // A new wrapper treats every earlier failure as history.
                 && !network.checking_route()
                 && followup.is_quiet()
+                && !below.busy()
             {
                 let retry_soon = handover_timing.check_every.min(Duration::from_secs(1));
                 handover_at = now + handover_timing.check_every;
@@ -6010,6 +6040,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             {
                                 if helpers_quiet() {
                                     handed.lease = lease;
+                                    let _ = host_out.give_back();
                                     // Returns only when the new release did not start.
                                     let _failed = handover::exec(&program, &handed);
                                     handover_at = now + handover_timing.check_every * 60;
@@ -7646,6 +7677,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // of the client's output arrived and the screen is whole.
         host_tty::wait_if_ending();
         active.look_over(&mut host_out);
+        let _ = host_out.end();
         if let Some(recorder) = recovery {
             recorder.finish(&mut host_out);
         }
@@ -9085,9 +9117,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             // resized while the replacement started. Take the host's size as it
                             // is now and have the client draw every row over it itself.
                             let previous_size = self.size.get();
-                            if let Some(size) =
-                                self.size_source.as_ref().and_then(|source| source())
-                            {
+                            if let Some(size) = self.client_size() {
                                 self.size.set(size);
                             }
                             // A synthetic resize invalidates the only visible echo
@@ -9721,7 +9751,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // A host can change size during lease selection. Start at the
         // current width so the first size poll can't invalidate a limit
         // the client drew once, before it began waiting for input.
-        if initial && let Some(size) = self.size_source.as_ref().and_then(|source| source()) {
+        if initial && let Some(size) = self.client_size() {
             self.size.set(size);
         }
         let token = self.session_token.as_ref().and_then(|token| token());

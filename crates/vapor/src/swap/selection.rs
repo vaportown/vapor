@@ -295,6 +295,8 @@ impl LivePty {
                             .show(host, &self.screen, self.looks.on(), overlay.notice_msg)
                             .map_err(|e| format!("failed to show switch notice: {e}"))?;
                     }
+                    host.flush()
+                        .map_err(|e| format!("failed to write host output: {e}"))?;
                 }
             }
         };
