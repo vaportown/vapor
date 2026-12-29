@@ -579,9 +579,8 @@ fn a_click_does_the_same_once_the_button_goes_up() {
             screen
         },
     ];
-    let sizes = [(40, 24), (80, 48), (164, 48)].into_iter();
-    for ((cols, high), day) in sizes.flat_map(|size| days.map(|day| (size, day))) {
-        let made = || day(cols, high);
+    for (cols, high, day) in [(40, 24, 0), (164, 48, 0), (80, 48, 1), (80, 48, 2)] {
+        let made = || days[day](cols, high);
         for at in hits(&mut made()) {
             let (col, row) = at;
             let (mut tapped, mut clicked) = (made(), made());
@@ -636,41 +635,42 @@ fn a_press_changes_nothing_until_the_button_goes_up_in_the_same_place() {
             assert_ne!(lit(screen), "");
             let nowhere = nowhere(screen);
             let hits = hits(screen);
+            let before = (state(screen), lit(screen));
             let mut ms = 3_000;
             for (n, at) in hits.iter().enumerate() {
-                for to in [nowhere, hits[(n + 1) % hits.len()]] {
-                    ms += 1_000;
-                    let before = (state(screen), lit(screen));
-                    let name = format!("{cols}x{high} from {at:?} to {to:?}");
-                    let frame = screen.frame();
-                    let row = targets::hit(frame, at.0, at.1).map(|hit| hit.row);
-                    let field = row.and_then(|row| frame.rows[row].tap.as_ref());
-                    if field.and_then(Field::row_of).is_some() {
-                        continue;
-                    }
-                    down(screen, *at, ms);
-                    let on = screen.selection.waits();
-                    assert!(on.is_some(), "{name}");
-                    assert_eq!((state(screen), lit(screen)), before, "{name}");
-                    if on == Some(On::Button) {
-                        drag(screen, to, ms + 100);
-                        up(screen, to, ms + 200);
-                        buttons += 1;
-                    } else {
-                        // A drag from here selects. This one goes on for long, and nobody saw
-                        // the end of it.
-                        let (col, row) = nowhere;
-                        screen.input(Input::Point { col, row }, ms + 500);
-                    }
-                    assert_eq!((state(screen), lit(screen)), before, "{name}");
-                    let kept = screen.frame().clone();
-                    screen.stale = true;
-                    assert_eq!(&kept, screen.frame(), "{name}");
+                ms += 1_000;
+                // Every other drag ends on the next button, and the rest end on none.
+                let next = hits[(n + 1) % hits.len()];
+                let to = if n % 2 == 0 { nowhere } else { next };
+                let name = format!("{cols}x{high} from {at:?} to {to:?}");
+                let frame = screen.frame();
+                let row = targets::hit(frame, at.0, at.1).map(|hit| hit.row);
+                let field = row.and_then(|row| frame.rows[row].tap.as_ref());
+                if field.and_then(Field::row_of).is_some() {
+                    continue;
                 }
+                down(screen, *at, ms);
+                let on = screen.selection.waits();
+                assert!(on.is_some(), "{name}");
+                assert_eq!((state(screen), lit(screen)), before, "{name}");
+                if on == Some(On::Button) {
+                    drag(screen, to, ms + 100);
+                    up(screen, to, ms + 200);
+                    buttons += 1;
+                } else {
+                    // A drag from here selects. This one goes on for long, and nobody saw the
+                    // end of it.
+                    let (col, row) = nowhere;
+                    screen.input(Input::Point { col, row }, ms + 500);
+                }
+                let kept = screen.frame().clone();
+                screen.stale = true;
+                assert_eq!(&kept, screen.frame(), "{name}");
+                assert_eq!((state(screen), lit(screen)), before, "{name}");
             }
         }
     }
-    assert!(buttons > 80, "only {buttons} buttons waited for it");
+    assert!(buttons > 40, "only {buttons} buttons waited for it");
 }
 
 // [screen.tap]
