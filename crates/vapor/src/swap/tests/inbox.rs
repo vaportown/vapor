@@ -794,6 +794,19 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
     let router = InputRouter::new(Arc::clone(&pty.writer));
     assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.typing()));
+
+    // The empty editor of an open agent leaves Enter to Vapor, too. A draft there doesn't.
+    for (words, free) in [
+        ("Look again.", false),
+        ("\x1b[2mMessage @reviewer…\x1b[22m", true),
+    ] {
+        let frame = vapor_vt::samples::CLAUDE_IDLE;
+        pty.draw(format!("{frame}\x1b[4;3H{words}\x1b[4;3H").as_bytes());
+        let view = ScreenView::read(&pty);
+        assert_eq!(menu.offer_reserve(&view, &pty, router.typing()), free);
+    }
+    router.forward(b"\r");
+    assert!(menu.reserve_enter(&ScreenView::read(&pty), &pty, router.typing()));
 }
 
 #[test]

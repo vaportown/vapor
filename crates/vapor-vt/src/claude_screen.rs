@@ -593,6 +593,18 @@ impl crate::VtScreen {
             })
     }
 
+    /// Whether the editor is empty and writes to somebody else than the conversation: to the agent
+    /// whose transcript is open, or to the person's team. Nothing for the conversation may be typed
+    /// there, also when a limit has stopped the session.
+    #[must_use]
+    pub fn claude_writes_elsewhere(&self) -> bool {
+        let lines = self.visible_lines();
+        self.frame_complete()
+            && self.drawn_since_resize()
+            && own_words(self, &lines)
+                .is_some_and(|(row, at)| begin_like(&lines[row][at..], &ELSEWHERE))
+    }
+
     /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
     /// back into the editor after the next prompt, and a menu can hide it there. So only an empty
     /// editor without the client's words says that it is gone. `None` when the screen doesn't tell.
@@ -972,41 +984,59 @@ fn placeholder(prompt: &str) -> bool {
             })
 }
 
-/// How the client's words begin in an editor that isn't free for the conversation. With an agent's
-/// transcript open, what is typed goes to that agent, also after it has finished. A message that
-/// the person takes back is about to come into the editor.
-const NOT_FREE: [&str; 2] = ["Message @", "Taking your message back"];
+/// How the hint begins in an editor that writes to somebody else than the conversation: to the agent
+/// whose transcript is open, also after it has finished, or to the person's team.
+const ELSEWHERE: [&str; 2] = ["Message @", "Message the team in "];
 
-/// The rows of the screen without the words that the client itself put into an empty editor: an
-/// example, after a turn its suggestion for the next prompt, or during one its hint about
-/// messages that it holds. It draws them in dim ink on one row, which it cuts off at the edge,
-/// and keeps the cursor on the first letter. The cursor that it draws itself shows that letter in
-/// reverse video and without dim ink. Typed or pasted text takes their place. Tab and the right
-/// arrow take them over, and then they have ordinary ink, as every draft has.
-///
-/// The words of [`NOT_FREE`] stay, so that nobody takes the editor for an empty one.
-pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
-    let mut lines = screen.visible_lines();
+/// How the client says that a message which the person takes back is about to come into the editor.
+const COMES_BACK: [&str; 1] = ["Taking your message back"];
+
+/// Whether the client's `words` begin like one of these. A narrow terminal cuts them off.
+fn begin_like(words: &str, hints: &[&str]) -> bool {
+    let words = words.trim_end();
+    hints.iter().any(|hint| {
+        words.starts_with(hint)
+            || (words.strip_suffix('…')).is_some_and(|start| hint.starts_with(start))
+    })
+}
+
+/// Where the client's own words begin in an empty editor: the row, and the byte in it. They are an
+/// example, after a turn its suggestion for the next prompt, or during one its hint about messages
+/// that it holds. It draws them in dim ink on one row, which it cuts off at the edge, and keeps the
+/// cursor on the first letter. The cursor that it draws itself shows that letter in reverse video
+/// and without dim ink. Typed or pasted text takes their place. Tab and the right arrow take them
+/// over, and then they have ordinary ink. Dictated words are dim until they are final, but the
+/// cursor stands behind them.
+fn own_words(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize, usize)> {
     let (row, col) = screen.cursor();
-    let Some((top, bottom, _)) = composer_bounds(&lines) else {
-        return lines;
-    };
-    let cells = &screen.grid()[row];
-    let mark: String = cells[..col].iter().collect();
-    if row == top + 1
+    let (top, bottom, _) = composer_bounds(lines)?;
+    let (at, first) = lines.get(row)?.char_indices().nth(col)?;
+    let mark = &lines[row][..at];
+    (row == top + 1
         && matches!(mark.trim(), "❯" | ">")
         && mark.ends_with(char::is_whitespace)
-        && cells[col] != ' '
+        && first != ' '
         && (screen.dim_from(row, col) || screen.dim_from(row, col + 1))
-        && lines[row + 1..bottom].iter().all(|line| is_blank(line))
-        && !NOT_FREE.iter().any(|words| {
-            let start = cells[col..].iter().take(words.len());
-            start
-                .map(|c| norm_char(*c))
-                .eq(words.chars().map(norm_char))
-        })
-    {
-        lines[row] = mark;
+        && lines[row + 1..bottom].iter().all(|line| is_blank(line)))
+    .then_some((row, at))
+}
+
+/// The rows of the screen without the client's [`own_words`], so that its editor reads as the empty
+/// one it is. Two kinds stay, because nobody may type there for the conversation: a message that
+/// comes back, and the hint of an editor that writes to somebody else. Once a limit has stopped the
+/// session, nothing is lost in that one either, and [`crate::VtScreen::claude_writes_elsewhere`]
+/// tells it apart.
+pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
+    let mut lines = screen.visible_lines();
+    if let Some((row, at)) = own_words(screen, &lines) {
+        let words = &lines[row][at..];
+        let limited = || {
+            composer_bounds(&lines)
+                .is_some_and(|(top, bottom, _)| live_notice(&lines, top, bottom).is_some())
+        };
+        if !begin_like(words, &COMES_BACK) && (!begin_like(words, &ELSEWHERE) || limited()) {
+            lines[row].truncate(at);
+        }
     }
     lines
 }

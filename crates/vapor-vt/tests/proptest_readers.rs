@@ -5,9 +5,10 @@
 
 use proptest::prelude::*;
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind, VtScreen, classify,
-    classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    claude_limited_model_lines, claude_side_question_open, menu_waits, read_account_copy_question,
+    AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind,
+    ScreenClassification, VtScreen, classify, classify_antigravity_lines,
+    classify_claude_code_lines, classify_codex_lines, claude_limited_model_lines,
+    claude_side_question_open, has_empty_working_composer, menu_waits, read_account_copy_question,
     read_account_copy_question_lines, read_approval_request, read_approval_request_lines,
     read_folder_question, read_folder_question_lines,
 };
@@ -65,6 +66,9 @@ const FRAGMENTS: &[&str] = &[
     "  esc to close",
     "❯ Press up to edit queued messages",
     "❯ Press up to edit queued mes…",
+    "❯ Message @reviewer…",
+    "❯ Message …",
+    "  Now using usage credits",
     "Do you trust the files in this folder?",
     " ❯ 1. Yes, proceed",
     "   2. No, exit",
@@ -555,6 +559,7 @@ proptest! {
     ) {
         let mut screen = VtScreen::new(rows, cols, 0);
         screen.feed(&bytes);
+        let _ = screen.claude_writes_elsewhere();
         for provider in PROVIDERS {
             let _ = menu_waits(provider, &screen.visible_lines(), cols);
             let _ = claude_side_question_open(&screen.visible_lines());
@@ -562,6 +567,37 @@ proptest! {
                 prop_assert!(request.selected < request.choice_count);
             }
         }
+    }
+
+    /// Whatever stands above it, an editor that writes to an open agent or to the person's team
+    /// never reads as the empty editor of the conversation.
+    #[test]
+    fn an_editor_for_an_agent_or_the_team_never_reads_as_the_conversations_own(
+        above in rows(40),
+        hint in prop::sample::select(vec![
+            "Message @reviewer…", "Message @re…", "Message …", "Message the team in builds…",
+        ]),
+        below in prop::sample::select(vec![
+            "  ? for shortcuts",
+            "  esc to interrupt",
+            "  ⚠ Usage limit reached · limit resets 10pm",
+            "  ◯ main",
+        ]),
+    ) {
+        let claude = ProviderKind::ClaudeCode;
+        let above = above.join("\r\n");
+        let mut screen = VtScreen::new(40, 72, 0);
+        screen.feed(
+            format!(
+                "{above}\x1b[34;1H\x1b[J{RULE}\r\n❯\u{a0}\x1b[2m{hint}\x1b[22m\r\n{RULE}\r\n{below}\x1b[35;3H"
+            )
+            .as_bytes(),
+        );
+        let lines = screen.visible_lines();
+        prop_assert!(screen.claude_writes_elsewhere(), "{:#?}", lines);
+        let empty = ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox);
+        prop_assert_ne!(classify(claude, &screen), empty, "{:#?}", lines);
+        prop_assert!(!has_empty_working_composer(claude, &screen), "{:#?}", lines);
     }
 
     /// Text above a live composer is conversation: whatever it says, the screen is not a

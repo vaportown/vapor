@@ -460,7 +460,13 @@ impl LivePty {
             && !view.recap_card
     }
 
-    /// The editor is empty, and nothing else on the screen takes the keys.
+    /// Whether words that the person hasn't sent stand in the editor. The client's own hint in the
+    /// editor of an open agent is none.
+    pub(super) fn holds_draft(&self, view: &ScreenView) -> bool {
+        !view.elsewhere && shows_draft(to_vt_provider(self.provider), &self.screen)
+    }
+
+    /// The conversation's editor is empty, and nothing else on the screen takes the keys.
     pub(super) fn editor_is_free(&self, view: &ScreenView) -> bool {
         let editor = match view.classification {
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
@@ -474,6 +480,7 @@ impl LivePty {
             _ => view.at_empty_prompt,
         };
         editor
+            && !view.elsewhere
             && self.output_current()
             && !view.model_change
             && view.dialog.is_none()

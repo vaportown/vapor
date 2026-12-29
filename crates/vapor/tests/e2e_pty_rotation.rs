@@ -14471,6 +14471,45 @@ cat handoffs/* >> received 2>/dev/null || :
         assert!(!given.contains(TAKEN_BACK), "{start}");
     }
 
+    // [limit.switch]
+    /// The person looks at the transcript of an agent when Claude Code 2.1.358 reaches its limit.
+    /// The empty editor writes to that agent then, and the session goes on elsewhere all the same.
+    /// The client says so below the editor, or, before 2.1.332, only in its record.
+    fn real_pty_claude_limit_moves_a_session_whose_agent_is_open() {
+        const NOTICE: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
+                              Continuing automatically at 2am · esc to cancel\r\n";
+        let history = claude_turn("Look for an empty input.", 1);
+        for (label, hint, notice) in [
+            (
+                "open-agent-notice",
+                "\x1b[7mM\x1b[27m\x1b[2message @general-purpose…\x1b[22m",
+                NOTICE,
+            ),
+            (
+                "open-agent-record",
+                "\x1b[2mMessage @general-purpose…\x1b[22m",
+                "",
+            ),
+        ] {
+            let task = "Look for empty input";
+            let screen = format!(
+                "\x1b[2J\x1b[H⏺ Found no empty input.\r\n\r\n{} {task} ─\r\n❯\u{a0}{hint}\r\n{}\r\n\
+                 {notice}  ⏵⏵ accept edits on (shift+tab to cycle) · ↓ to manage\r\n\r\n  ◯ main\r\n  \
+                 ⏺ general-purpose  {task}   14s · ↑ 52 tokens\x1b[4;3H",
+                "─".repeat(57),
+                "─".repeat(80),
+            );
+            let session = AtLimit {
+                screen: &screen,
+                recorded: notice.is_empty(),
+                ..AtLimit::after(&history)
+            };
+            let (given, limits) = session.run(label);
+            assert_eq!(given, CONTINUE_PROMPT, "{label}");
+            assert_eq!(limits, ["claude:a"], "{label}");
+        }
+    }
+
     /// Claude Code 2.1.357 goes on with paid credits and says so above its editor. A tool of
     /// that turn ends, and the next answer is paid for. Escape stops that answer, and no key may
     /// come before. Then the client reads one message, and the turn of that one goes on. `room`
@@ -18815,6 +18854,7 @@ exec perl -e '
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
+        real_pty_claude_limit_moves_a_session_whose_agent_is_open,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
         real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex,
