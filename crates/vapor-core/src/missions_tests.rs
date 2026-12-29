@@ -1896,6 +1896,255 @@ fn a_persons_turn_cannot_take_an_instruction_that_never_reached_the_worker() {
     assert_eq!(bed.worker("w1").say.as_deref(), Some(CARRY_ON));
 }
 
+fn with_claimed_instruction() -> Bed {
+    let mut bed = Bed::checked();
+    bed.hire();
+    bed.finishes(W1, "first", "Done.");
+    bed.wait(REST);
+    bed.act(Author::Chat, tell("w1", "Read the page.")).unwrap();
+    assert!(matches!(bed.todo()[..], [Do::Type { .. }]));
+    bed.manager.workers[0].tell.as_mut().unwrap().claimed = true;
+    bed
+}
+
+// Claims come from the wrapper on each read, not from the stored manager.
+fn save_during_claim(bed: &mut Bed, mut step: Step) {
+    step.manager = Manager::decode(&step.manager.json()).unwrap();
+    bed.store(step);
+    let pending = bed.manager.workers[0]
+        .tell
+        .as_mut()
+        .expect("lost delivery key");
+    assert_eq!(pending.key, "mission/m-1/1");
+    pending.claimed = true;
+}
+
+// [missions.recover] A receipt can arrive after the timeout but before the old pane closes.
+#[test]
+fn worker_timeout_rechecks_the_receipt_before_reopening() {
+    for delivered in [true, false] {
+        for follow_up in [None, Some("before"), Some("during")] {
+            let mut bed = with_claimed_instruction();
+            if follow_up == Some("before") {
+                let (step, _) = bed
+                    .view()
+                    .act(&Author::Chat, &tell("w1", "Check links."))
+                    .unwrap();
+                save_during_claim(&mut bed, step);
+            }
+            // The claim expired. No receipt was visible when the manager saved the close.
+            bed.manager.workers[0].tell.as_mut().unwrap().claimed = false;
+            bed.wait(TYPED);
+            assert_eq!(bed.todo(), [close(W1)]);
+            if follow_up == Some("during") {
+                bed.act(Author::Chat, tell("w1", "Check links.")).unwrap();
+            }
+            bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+            let pending = bed.manager.workers[0]
+                .tell
+                .as_mut()
+                .expect("lost delivery key");
+            assert_eq!(pending.key, "mission/m-1/1");
+            assert!(pending.at.is_some());
+            pending.delivered = delivered;
+            bed.does(W1, Doing::Closed(How::Person));
+            bed.look();
+            assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some(W1))]);
+            let expected = match (delivered, follow_up.is_some()) {
+                (true, true) => "Check links.",
+                (true, false) => CARRY_ON,
+                (false, true) => "Read the page.\nCheck links.",
+                (false, false) => "Read the page.",
+            };
+            assert_eq!(bed.worker("w1").say.as_deref(), Some(expected));
+        }
+    }
+}
+
+// [missions.recover]
+#[test]
+fn a_live_claim_keeps_a_second_instruction_separate_until_the_receipt() {
+    for delivered in [true, false] {
+        let mut bed = with_claimed_instruction();
+        for next in ["Check links.", "Write back."] {
+            let (step, _) = bed.view().act(&Author::Chat, &tell("w1", next)).unwrap();
+            save_during_claim(&mut bed, step);
+            assert!(bed.todo().is_empty());
+        }
+        let pending = bed.manager.workers[0].tell.as_mut().unwrap();
+        pending.claimed = false;
+        pending.delivered = delivered;
+        bed.look();
+        let expected = if delivered {
+            "Check links.\nWrite back."
+        } else {
+            "Read the page.\nCheck links.\nWrite back."
+        };
+        assert_eq!(
+            bed.todo(),
+            [Do::Type {
+                session: W1.into(),
+                key: "mission/m-1/2".into(),
+                text: expected.into(),
+            }]
+        );
+    }
+}
+
+// [missions.recover] [missions.start-once]
+#[test]
+fn a_live_claim_follow_up_survives_a_schedule_tick_while_the_folder_is_taken() {
+    for delivered in [true, false] {
+        let mut bed = with_claimed_instruction();
+        bed.manager.workers[0].scheduled = true;
+        let (step, _) = bed
+            .view()
+            .act(&Author::Chat, &tell("w1", "Check links."))
+            .unwrap();
+        save_during_claim(&mut bed, step);
+        let pending = bed.manager.workers[0].tell.as_mut().unwrap();
+        pending.claimed = false;
+        pending.delivered = delivered;
+        // A turn finishes while another worker holds the shared directory.
+        bed.seen.folder = Folder::Shared { taken: true };
+        bed.mission.every_secs = Some(HOUR);
+        bed.mission.run_at = Some(bed.now + REST);
+        bed.finishes(W1, "second", "Done.");
+        bed.wait(REST);
+        assert_eq!(bed.manager.hired, 1, "replaced a worker with pending words");
+        assert!(bed.todo().is_empty());
+        bed.seen.folder = Folder::Shared { taken: false };
+        bed.look();
+        let words = if delivered {
+            "Check links."
+        } else {
+            "Read the page.\nCheck links."
+        };
+        assert_eq!(
+            bed.todo(),
+            [Do::Type {
+                session: W1.into(),
+                key: "mission/m-1/2".into(),
+                text: words.into(),
+            }]
+        );
+    }
+}
+
+// [missions.recover]
+#[test]
+fn a_live_claim_result_from_the_archived_pane_cannot_finish_a_failed_reopen() {
+    for crash in [crashed(), Doing::Closed(How::Lost)] {
+        let mut bed = with_claimed_instruction();
+        let (step, _) = bed
+            .view()
+            .act(&Author::Chat, &tell("w1", "Check links."))
+            .unwrap();
+        save_during_claim(&mut bed, step);
+        bed.finishes(W1, "second", "Read the page.");
+        bed.mission.status = Status::Archived;
+        let step = bed.view().look().unwrap();
+        save_during_claim(&mut bed, step);
+        bed.does(W1, Doing::Closed(How::Person));
+        bed.mission.status = Status::Active;
+        if let Some(step) = bed.view().look() {
+            save_during_claim(&mut bed, step);
+        }
+        let pending = bed.manager.workers[0].tell.as_mut().unwrap();
+        pending.claimed = false;
+        pending.delivered = true;
+        bed.look();
+        assert!(bed.todo().contains(&open("m-1-w1-2", "w1", Some(W1))));
+        // The new pane died before it started its turn. The transcript
+        // ends with the old pane's answer, which cannot settle the new work.
+        bed.does(W1, crash);
+        bed.opened("m-1-w1-2", Pane::Asked(W1.into()));
+        assert!(bed.todo().contains(&open("m-1-w1-3", "w1", Some(W1))));
+        assert_eq!(bed.worker("w1").say.as_deref(), Some("Check links."));
+    }
+}
+
+// [missions.stop] [missions.recover]
+#[test]
+fn a_live_claim_can_settle_after_archiving_closes_the_pane() {
+    for delivered in [true, false] {
+        let mut bed = with_claimed_instruction();
+        bed.mission.status = Status::Archived;
+        let step = bed.view().look().unwrap();
+        save_during_claim(&mut bed, step);
+        assert_eq!(bed.todo(), [close(CHAT), close(W1)]);
+        bed.does(CHAT, Doing::Closed(How::Person));
+        bed.does(W1, Doing::Closed(How::Person));
+        if let Some(step) = bed.view().look() {
+            save_during_claim(&mut bed, step);
+        }
+        assert!(bed.busy);
+        let pending = bed.manager.workers[0].tell.as_mut().unwrap();
+        pending.claimed = false;
+        pending.delivered = delivered;
+        bed.look();
+        assert!(bed.todo().is_empty());
+        bed.set(Status::Active);
+        assert!(bed.todo().contains(&open("m-1-w1-2", "w1", Some(W1))));
+        let expected = if delivered {
+            CARRY_ON
+        } else {
+            "Read the page."
+        };
+        assert_eq!(bed.worker("w1").say.as_deref(), Some(expected));
+    }
+}
+
+// [missions.recover]
+#[test]
+fn a_live_claim_settles_before_another_instruction_or_a_reopen() {
+    for delivered in [true, false] {
+        for reopen in [true, false] {
+            let mut bed = with_claimed_instruction();
+            let (step, _) = bed
+                .view()
+                .act(&Author::Chat, &tell("w1", "Check links."))
+                .unwrap();
+            save_during_claim(&mut bed, step);
+            if reopen {
+                bed.mission.status = Status::Archived;
+                let step = bed.view().look().unwrap();
+                save_during_claim(&mut bed, step);
+                bed.does(W1, Doing::Closed(How::Person));
+                bed.mission.status = Status::Active;
+                if let Some(step) = bed.view().look() {
+                    save_during_claim(&mut bed, step);
+                }
+                // Only the worker has closed. The chat is still closing.
+                assert_eq!(bed.todo(), [close(CHAT)]);
+            }
+            let pending = bed.manager.workers[0].tell.as_mut().unwrap();
+            pending.claimed = false;
+            pending.delivered = delivered;
+            let words = if delivered {
+                "Check links."
+            } else {
+                "Read the page.\nCheck links."
+            };
+            if reopen {
+                bed.look();
+                assert_eq!(bed.todo(), [close(CHAT), open("m-1-w1-2", "w1", Some(W1))]);
+                assert_eq!(bed.worker("w1").say.as_deref(), Some(words));
+            } else {
+                bed.act(Author::Chat, tell("w1", "Write back.")).unwrap();
+                assert_eq!(
+                    bed.todo(),
+                    [Do::Type {
+                        session: W1.into(),
+                        key: "mission/m-1/2".into(),
+                        text: format!("{words}\nWrite back."),
+                    }]
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_result_can_reach_the_daemon_before_the_delivery_receipt() {
     let mut bed = Bed::checked();
