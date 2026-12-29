@@ -612,7 +612,7 @@ public final class VaporPopoverController: NSViewController {
             }
             let awake = wake.mode != .automatic
             add("Keep awake", on: awake, to: awake ? .automatic : .awake,
-                help: "Keep this Mac awake until you turn this off or the Vapor service restarts.")
+                help: "Keep this Mac awake until you turn this off.")
             if awake && wake.support == "display" {
                 let lit = wake.mode == .unlocked
                 add("Keep unlocked", on: lit, to: lit ? .awake : .unlocked,

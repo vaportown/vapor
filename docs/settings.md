@@ -127,6 +127,8 @@ To set up Ollama and a local model for hints, summaries, or OpenCode, press L in
 
 When you turn off **Also switch to another client**, Vapor keeps a copy of that choice in `settings.json`.
 
+**Keep awake** (F12) and **Keep unlocked** (Shift+F12) are in the Home footer and the Mac menu bar instead of this list. Vapor saves your choice as `wake` in `settings.json`, so an update or a restart leaves the switches as they were.
+
 Switch changes apply to the next decision, including in open sessions. A client already running its own reviewer can still act before Vapor sees a request. [Missions](missions.md) have their own instructions to keep going. Pause a mission to stop it.
 
 ## What can override a setting

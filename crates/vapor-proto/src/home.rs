@@ -1465,8 +1465,8 @@ pub struct ClientUse {
 
 // ---- The whole screen ----
 
-/// A manual request lasts until the local service exits. Automatic sleep
-/// prevention during work is independent of the person's choice.
+/// The person's choice lasts until they change it. The local service saves it and asks
+/// the system again after a restart. Automatic sleep prevention during work is separate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeMode {
