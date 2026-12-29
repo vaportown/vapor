@@ -10,10 +10,11 @@
 
 use unicode_width::UnicodeWidthStr as _;
 use vapor_vt::{
-    AccountCopyStage, ApprovalKind, ClaudeCodeState, ClientDialog, LimitMenu, LimitedModel,
-    ProviderKind, VtScreen, classify_claude_code, claude_limited_model, client_dialog_lines,
-    has_empty_working_composer, menu_waits, offers_paid_usage, read_account_copy_question,
-    read_approval_request, read_claude_limit_menu, read_folder_question, samples, shows_draft,
+    AccountCopyStage, ApprovalKind, ClaudeCodeState, ClaudePanel, ClientDialog, LimitMenu,
+    LimitedModel, ProviderKind, VtScreen, classify_claude_code, claude_limited_model, claude_panel,
+    client_dialog_lines, has_empty_working_composer, menu_waits, offers_paid_usage,
+    read_account_copy_question, read_approval_request, read_claude_limit_menu,
+    read_folder_question, samples, shows_draft,
 };
 
 const CLAUDE: ProviderKind = ProviderKind::ClaudeCode;
@@ -53,6 +54,8 @@ struct Reading {
     folder: bool,
     /// A question about copying the conversation, and the choice that the pointer is on.
     copy: Option<(AccountCopyStage, usize)>,
+    /// The title of a dialog, for a report that doesn't name it.
+    panel: Option<ClaudePanel>,
 }
 
 fn read(screen: &VtScreen) -> Reading {
@@ -75,6 +78,7 @@ fn read(screen: &VtScreen) -> Reading {
         }),
         folder: read_folder_question(CLAUDE, screen).is_some(),
         copy: read_account_copy_question(screen).map(|copy| (copy.stage, copy.selected)),
+        panel: claude_panel(&lines, screen.cols()),
     }
 }
 
@@ -93,7 +97,9 @@ fn expected(what: &str, fits: bool) -> Reading {
         request: None,
         folder: false,
         copy: None,
+        panel: None,
     };
+    let titled = |title: &str| Some(ClaudePanel::Titled(title.into()));
     let menu = Reading {
         waits: true,
         ..editor(ClaudeCodeState::Unknown)
@@ -104,10 +110,15 @@ fn expected(what: &str, fits: bool) -> Reading {
     };
     let copy = |stage, selected| Reading {
         copy: Some((stage, selected)),
+        panel: titled(match stage {
+            AccountCopyStage::OtherAccount => "This session belongs to another account",
+            AccountCopyStage::ConfirmCopy => "Copy this session to robin2@example.test?",
+        }),
         ..menu.clone()
     };
     let limit = |selected| Reading {
         limit: Some(LimitMenu { selected, wait: 1 }),
+        panel: titled("What do you want to do?"),
         paid: true,
         waits: true,
         ..editor(ClaudeCodeState::LimitDialog)
@@ -133,6 +144,7 @@ fn expected(what: &str, fits: bool) -> Reading {
         },
         "question" => Reading {
             dialog: Some(ClientDialog::Question),
+            panel: titled("Ask · First day"),
             ..menu
         },
         "plan" => menu,

@@ -15,8 +15,13 @@
 //!
 //!   c to copy · f to fork · esc to close
 //! ```
+//!
+//! The classic renderer draws no rule. The panel stands a blank row under what the person typed.
 
-use crate::rows::{above_title_rule, eq_norm_str, is_blank, is_frame_rule, is_hint_separator};
+use crate::rows::{
+    above_title_rule, at_left_edge, eq_norm_str, is_blank, is_frame_rule, is_hint_separator,
+    is_panel_rule,
+};
 
 /// Whether `lines`, the whole of a terminal, end in Claude Code's panel for a side question.
 ///
@@ -30,36 +35,48 @@ pub fn claude_side_question_open(lines: &[String]) -> bool {
     let Some(last) = lines.iter().rposition(|row| !is_blank(row)) else {
         return false;
     };
-    let mut words = lines[..=last]
-        .iter()
-        .rev()
-        .take_while(|row| !is_blank(row))
-        .flat_map(|row| row.split_whitespace().rev());
-    let closes = ["close", "to", "esc"]
-        .iter()
-        .all(|key| words.next().is_some_and(|word| eq_norm_str(word, key)))
-        && (words.next()).is_none_or(|word| word.chars().all(is_hint_separator));
-    if !closes {
+    if !esc_closes(lines) {
         return false;
     }
-    let rule = lines[..last].iter().rposition(|row| {
-        ['▔', '─', '╌']
-            .iter()
-            .any(|glyph| is_frame_rule(row.trim_end(), *glyph))
+    let above = &lines[..last];
+    let rule = above.iter().rposition(|row| {
+        is_panel_rule(row)
+            || ['─', '╌']
+                .iter()
+                .any(|glyph| is_frame_rule(row.trim_end(), *glyph))
     });
-    rule.is_some_and(|rule| {
-        let below = &lines[rule + 1..];
-        let first = usize::from(counts_earlier(&below[0]));
-        lines[rule].starts_with('▔')
-            && (below.get(first))
-                .and_then(|row| row.strip_prefix("  /btw"))
-                .is_some_and(|question| question.is_empty() || question.starts_with(' '))
+    if rule.is_some_and(|rule| is_panel_rule(&lines[rule]) && begins_aside(&lines[rule + 1..])) {
+        return true;
+    }
+    // Any other panel has a rule there, and the command can be in its list of all commands.
+    let edge = above.iter().rposition(|row| at_left_edge(row));
+    edge.filter(|edge| Some(*edge) != rule).is_some_and(|edge| {
+        (edge + 1..last).any(|row| is_blank(&lines[row]) && begins_aside(&lines[row + 1..]))
     })
 }
 
-/// Whether `row` is the panel's `(+12 earlier /btw)`.
-fn counts_earlier(row: &str) -> bool {
-    row.trim_end().ends_with(" earlier /btw)")
+/// Whether the last key that `lines` name closes what they show. Claude Code says so only about
+/// what the person opened.
+pub(crate) fn esc_closes(lines: &[String]) -> bool {
+    let mut words = lines
+        .iter()
+        .rev()
+        .skip_while(|row| is_blank(row))
+        .take_while(|row| !is_blank(row))
+        .flat_map(|row| row.split_whitespace().rev());
+    ["close", "to", "esc"]
+        .iter()
+        .all(|key| words.next().is_some_and(|word| eq_norm_str(word, key)))
+        && (words.next()).is_none_or(|word| word.chars().all(is_hint_separator))
+}
+
+/// Whether `below` begin with a side question. `(+12 earlier /btw)` can be over it.
+fn begins_aside(below: &[String]) -> bool {
+    let counts = |row: &String| row.trim_end().ends_with(" earlier /btw)");
+    let first = usize::from(below.first().is_some_and(counts));
+    (below.get(first))
+        .and_then(|row| row.strip_prefix("  /btw"))
+        .is_some_and(|question| question.is_empty() || question.starts_with(' '))
 }
 
 #[cfg(test)]
@@ -73,6 +90,7 @@ mod tests {
 
     const TALK: [&str; 4] = ["❯ Check the parser.", "", "⏺ It accepts an empty list.", ""];
     const RULE: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
+    const WAITS: &str = "Background update waiting while this panel is open";
 
     /// The panels as Claude Code 2.1.358 draws them, with other words.
     fn panels() -> Vec<Vec<&'static str>> {
@@ -155,10 +173,29 @@ mod tests {
 
     #[test]
     fn an_open_side_question_is_known_and_is_no_menu() {
-        for panel in panels() {
+        // The classic renderer draws no rule over the panel. It leaves the command above it, and a
+        // long one goes on in more rows.
+        let tops = [
+            &[RULE][..],
+            &["▔▔▔▔▔▔▔▔▔▔ ctrl+y to paste deleted text ▔"],
+            &[WAITS, RULE],
+            &["❯ /btw Which input failed?", ""],
+            &[
+                "❯ /btw Which of the many",
+                "  input files failed?",
+                WAITS,
+                "",
+            ],
+            &["❯ /btw Which?", "─────────────── Dinner plans ─", ""],
+            &["❯ /btw Which?", "─────────────── Dinner plans ─", WAITS, ""],
+        ];
+        for (panel, top) in panels()
+            .iter()
+            .flat_map(|panel| tops.map(|top| (panel, top)))
+        {
             let mut screen = rows(&TALK);
-            screen.push(RULE.into());
-            screen.extend(rows(&panel));
+            screen.extend(rows(top));
+            screen.extend(rows(panel));
             for blank in [0, 3] {
                 screen.extend(std::iter::repeat_n(String::new(), blank));
                 assert!(claude_side_question_open(&screen), "{screen:#?}");
@@ -176,9 +213,10 @@ mod tests {
         let panel = &panels()[1];
         let open = [&[RULE][..], panel].concat();
         let under = |more: &[&str]| rows(&[&open[..], more].concat());
+        let idle: Vec<_> = samples::CLAUDE_IDLE.lines().skip(1).collect();
         for screen in [
             // A conversation quotes a panel. The editor or another dialog has the keyboard.
-            under(&samples::CLAUDE_IDLE.lines().skip(1).collect::<Vec<_>>()),
+            under(&idle),
             under(&["", RULE, "  Settings", "", "  esc to close"]),
             under(&[
                 "",
@@ -189,6 +227,26 @@ mod tests {
             ]),
             under(&["", "  Esc to cancel · Tab to amend"]),
             under(&["", "  Showing detailed transcript · ctrl+o to toggle"]),
+            // The same quote without the rule, as the classic renderer draws the panel.
+            rows(&[&["⏺ It looks like this:", ""], &panel[..], &idle].concat()),
+            rows(&[&["❯ /btw What failed?"], &panel[..]].concat()),
+            // The command in a list of all commands.
+            rows(&[RULE, "  Help", "", "  /btw Ask aside", "", "  esc to close"]),
+            rows(&[
+                "──────────────────────────────",
+                "  Help",
+                "",
+                "  /btw Ask aside",
+                "",
+                "  esc to close",
+            ]),
+            rows(&[
+                "⏺ These have no rule:",
+                "  /agents",
+                "  /btw Ask aside",
+                "",
+                "  esc to close",
+            ]),
             // Parts of a panel.
             rows(&open[..open.len() - 1]),
             rows(&open[1..]),
