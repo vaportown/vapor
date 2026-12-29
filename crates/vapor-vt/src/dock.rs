@@ -641,6 +641,41 @@ fn numbers(begun: &[u8]) -> Option<[u16; 2]> {
     Some(numbers)
 }
 
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Whatever numbers a client sends, what scrolls is above the last rows.
+    // [terminal.safe]
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn proof_a_region_ends_above_the_last_rows() {
+        let bytes: [u8; 7] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let begun = &bytes[..len];
+        let last: u16 = kani::any();
+        let Some([first, end]) = numbers(begun) else {
+            kani::cover!(len == 7, "a control with other marks");
+            return;
+        };
+        let client = Client {
+            margins: (first, end),
+            ..Client::default()
+        };
+        let Some((top, bottom)) = client.region(last) else {
+            kani::cover!(first > end && end > 0, "a region that no terminal takes");
+            return;
+        };
+        assert!(1 <= top && top < bottom);
+        assert!(bottom <= last);
+        assert!(bottom == last || bottom == end);
+        kani::cover!(top == 2 && bottom == 5, "a region of the client's own");
+        kani::cover!(end > last, "a region cut at the last rows");
+        kani::cover!(first == 0 && end == u16::MAX, "a number too large to count");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
