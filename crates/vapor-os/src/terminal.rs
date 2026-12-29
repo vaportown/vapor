@@ -11,7 +11,7 @@ pub use device::{Deaf, Ear, Stop, Terminal, end_with};
 #[cfg(feature = "terminal")]
 mod motion;
 #[cfg(feature = "terminal")]
-pub use motion::{desktop_reduces_motion, pass_desktop_motion};
+pub use motion::{copy_to_desktop, desktop_reduces_motion, pass_desktop_pipes};
 
 /// How large the terminal is, in cells and in pixels. A terminal that doesn't say its size
 /// in pixels reports zero.

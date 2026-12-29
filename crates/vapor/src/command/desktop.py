@@ -79,6 +79,57 @@ class DesktopMotion:
             self.writer = None
 
 
+# The --here child reserves descriptor 62 for the write end of this pipe. VTE ignores the request
+# with which a program in it would set the clipboard. Each text ends with a NUL.
+class DesktopCopies:
+    def __init__(self, terminal):
+        self.terminal = terminal
+        self.reader = None
+        self.source = None
+        self.text = b""
+
+    def prepare(self):
+        try:
+            self.reader, writer = os.pipe2(os.O_CLOEXEC)
+        except OSError:
+            return ["VAPOR_DESKTOP_COPY_PIPE="], [], []
+        os.set_blocking(self.reader, False)
+        self.source = GLib.io_add_watch(
+            self.reader, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, self.ready
+        )
+        stat = os.fstat(writer)
+        return [f"VAPOR_DESKTOP_COPY_PIPE={stat.st_dev}:{stat.st_ino}"], [writer], [62]
+
+    def ready(self, *_):
+        if not self.read():
+            self.source = None
+        return self.source is not None
+
+    def read(self):
+        """Copy what has arrived. False once the screen has closed the pipe."""
+        while True:
+            try:
+                part = os.read(self.reader, 65536)
+            except BlockingIOError:
+                return True
+            except OSError:
+                part = b""
+            if not part:
+                return False
+            *whole, self.text = (self.text + part).split(b"\0")
+            if whole:
+                self.terminal.get_clipboard().set(whole[-1].decode(errors="replace"))
+
+    def close(self):
+        if self.reader is None:
+            return
+        if self.source is not None:
+            GLib.source_remove(self.source)
+            self.read()  # Somebody can copy and quit right away.
+        os.close(self.reader)
+        self.reader = self.source = None
+
+
 class Desktop(Gtk.Application):
     def __init__(self, command):
         super().__init__(application_id="town.vapor.Desktop")
@@ -88,6 +139,7 @@ class Desktop(Gtk.Application):
         self.failure = None
         self.pid = None
         self.motion = None
+        self.copies = None
 
     def do_activate(self):
         if self.window:
@@ -138,14 +190,16 @@ class Desktop(Gtk.Application):
         self.window.present()
         term.grab_focus()
         self.motion = DesktopMotion(term)
-        env, readers, targets = self.motion.prepare()
-        # VTE takes ownership of the readers, including on launch failure.
+        self.copies = DesktopCopies(term)
+        both = zip(self.motion.prepare(), self.copies.prepare())
+        env, pipes, targets = (motion + copies for motion, copies in both)
+        # VTE takes ownership of the pipes, including on launch failure.
         term.spawn_with_fds_async(
             Vte.PtyFlags.DEFAULT,
             os.getcwd(),
             self.command,
             env,
-            readers,
+            pipes,
             targets,
             GLib.SpawnFlags.DEFAULT,
             None,
@@ -159,6 +213,7 @@ class Desktop(Gtk.Application):
     def do_shutdown(self):
         if self.motion:
             self.motion.close()
+            self.copies.close()
         Gtk.Application.do_shutdown(self)
 
     def started(self, term, pid, error, *_):

@@ -755,7 +755,7 @@ fn drive_loop<'a>(
                     Effect::End(exit) => {
                         // Somebody can copy and quit before the next frame.
                         if let Some(text) = copied {
-                            let _ = host.write(clipboard(&text).as_bytes());
+                            let _ = copy(host, &text);
                         }
                         break 'ended Ended::Exit(exit);
                     }
@@ -795,7 +795,7 @@ fn drive_loop<'a>(
         feed.drawn(link, &mut screen);
         // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
         if let Some(text) = copied
-            && let Err(e) = host.write(clipboard(&text).as_bytes())
+            && let Err(e) = copy(host, &text)
         {
             break gone(e)?;
         }
@@ -837,9 +837,13 @@ fn drive_loop<'a>(
 }
 
 /// Asks the terminal to put this on the clipboard of the computer that it runs on, which is the
-/// person's own, also over SSH.
-fn clipboard(text: &str) -> String {
-    format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text))
+/// person's own, also over SSH. The Linux window does it itself.
+fn copy(host: &mut dyn Host, text: &str) -> io::Result<()> {
+    if terminal::copy_to_desktop(text) {
+        return Ok(());
+    }
+    let request = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text));
+    host.write(request.as_bytes())
 }
 
 /// A terminal that closed is a normal end. Any other failure is an error.

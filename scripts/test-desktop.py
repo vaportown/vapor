@@ -74,8 +74,30 @@ def journey(command, steps):
     )
 
 
+def ask_clipboard(found):
+    def heard(clipboard, result):
+        try:
+            found.append(clipboard.read_text_finish(result))
+        except GLib.Error:
+            found.append(None)
+
+    host["Gdk"].Display.get_default().get_clipboard().read_text_async(None, heard)
+
+
+def copied(words):
+    """Wait until a program that pastes would get exactly these words."""
+    found = []
+
+    def there(app, _):
+        ask_clipboard(found)
+        return found[-1:] == [words]
+
+    return there
+
+
 def check_host():
     # [screen.fast] A setting changes twice without adding any bytes to input.
+    # [screen.select] A copy reaches the clipboard, also right before the screen ends.
     os.environ.pop("VAPOR_REDUCE_MOTION", None)
     child = """
 import os, stat, tty
@@ -84,15 +106,20 @@ pipe = os.fstat(63)
 assert stat.S_ISFIFO(pipe.st_mode) and not os.get_blocking(63)
 assert os.environ["VAPOR_DESKTOP_MOTION_PIPE"] == f"{pipe.st_dev}:{pipe.st_ino}"
 assert os.environ["VAPOR_DESKTOP_REDUCE_MOTION"] in ("0", "1")
+copies = os.fstat(62)
+assert stat.S_ISFIFO(copies.st_mode) and os.get_blocking(62)
+assert os.environ["VAPOR_DESKTOP_COPY_PIPE"] == f"{copies.st_dev}:{copies.st_ino}"
 print('ready', flush=True)
 for code, name in [(15, 'review'), (6, 'search'), (113, 'done')]:
     if os.read(0, 1) != bytes([code]):
         raise SystemExit(3)
     if code == 15:
         assert os.read(63, 128).endswith(b"1")
+        os.write(62, b"first\\0" + 100000 * "ö".encode() + b"\\0rest")
     if code == 6:
         assert os.read(63, 128) == b"0"
     print(name, flush=True)
+os.write(62, b" of it\\0")
 """
 
     def reduce(app):
@@ -111,10 +138,17 @@ for code, name in [(15, 'review'), (6, 'search'), (113, 'done')]:
         [sys.executable, "-I", "-c", child],
         [
             ("ready", reduce),
-            ("review", restore_motion),
+            ("review", lambda app: None),
+            (copied(100000 * "ö"), restore_motion),
             ("search", lambda app: app.send(b"q")),
         ],
     )
+    found = []
+    ask_clipboard(found)
+    GLib.timeout_add_seconds(5, lambda: found.append("no answer"))
+    while not found:
+        GLib.MainContext.default().iteration(True)
+    assert found == ["rest of it"], found
 
 
 # [screen.widths] [screen.guard]
@@ -153,7 +187,9 @@ def check_screen(binary):
             (wide, reopen),
             # Wait past the screen's 400 ms guard before accepting a new row.
             ("Enter apply", lambda app: app.send(b"\r"), 600),
-            (applied, lambda app: app.send(b"\x03\x03")),
+            # [screen.select] Ctrl+A twice, and Ctrl+C.
+            (applied, lambda app: app.send(b"\x01\x01\x03")),
+            (copied("draft 123"), lambda app: app.send(b"\x03\x03")),
             ("again to quit", lambda app: app.send(b"\x03")),
         ],
     )
