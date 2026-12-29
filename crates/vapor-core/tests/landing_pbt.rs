@@ -91,6 +91,8 @@ fn arb_observation() -> impl Strategy<Value = Observation> {
                 checks,
                 required: required.into_iter().map(|i| NAMES[i].to_owned()).collect(),
             }),
+        // [land.commit] Merge confirmed while the check read is unavailable.
+        1 => (0..SHAS.len()).prop_map(|i| Observation::MergeConfirmed { head_sha: SHAS[i].to_owned() }),
         2 => Just(Observation::ForgeError),
         2 => (0..SHAS.len()).prop_map(|i| Observation::MergeFailed { sha: SHAS[i].to_owned() }),
         1 => Just(Observation::Cancelled),
@@ -278,6 +280,16 @@ proptest! {
             if before.phase.is_final() {
                 prop_assert_eq!(&state, &before);
                 prop_assert!(effects.is_empty());
+            }
+            if let Observation::MergeConfirmed { head_sha } = &seen
+                && !head_sha.is_empty()
+                && !before.phase.is_final()
+                && !before.recalling()
+                && before.phase != LandingPhase::Advisory
+            {
+                prop_assert_eq!(state.phase, LandingPhase::Advisory);
+                prop_assert_eq!(state.merged_head.as_ref(), Some(head_sha));
+                prop_assert!(!state.in_merge_queue && !state.required_ready);
             }
             // A forge error never fails a landing or moves its head.
             if matches!(seen, Observation::ForgeError) {
