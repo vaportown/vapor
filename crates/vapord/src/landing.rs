@@ -6628,6 +6628,39 @@ mod tests {
         }
     }
 
+    // [land.commit] A workflow that GitHub holds has no check. The other checks of the
+    // commit, or none at all, say nothing about it.
+    #[tokio::test]
+    async fn the_runs_of_a_fork_are_read_whatever_its_checks_say() {
+        let fork = serde_json::json!({"isCrossRepository":true});
+        let mut pr = WaitFakeForge::new().0.lock().unwrap().pr.clone();
+        let mut page = serde_json::json!([{"data":{"repository":{"object":{
+            "oid":pr.head_sha, "statusCheckRollup":null
+        }}}}]);
+        let mut pages = vec![page.to_string()];
+        for state in ["SUCCESS", "PENDING", "FAILURE"] {
+            page[0]["data"]["repository"]["object"]["statusCheckRollup"] = serde_json::json!({
+                "contexts":{"totalCount":1, "pageInfo":{"hasNextPage":false}, "nodes":[{
+                    "__typename":"StatusContext", "context":"lint", "state":state,
+                    "targetUrl":null, "isRequired":true
+                }]}
+            });
+            pages.push(page.to_string());
+        }
+        for page in &pages {
+            pr.action_required = None;
+            read_checks(&fork, &mut pr, page, async { Some(true) })
+                .await
+                .unwrap();
+            assert_eq!(pr.action_required, Some(true), "{page}");
+        }
+        // A pull request that merged waits for nothing.
+        pr.state = PrState::Merged;
+        read_checks(&fork, &mut pr, &pages[0], async { panic!("read the runs") })
+            .await
+            .unwrap();
+    }
+
     // [land.commit]
     #[tokio::test]
     async fn workflow_action_reaches_the_waiter_without_ending_the_watch() {
