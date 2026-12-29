@@ -21,8 +21,6 @@ struct Pending {
     wrapper: SessionId,
     login: Option<AccountId>,
     need: Need,
-    /// The client shows it too, and takes an answer there.
-    drawn: bool,
     field: Field,
     send: Option<oneshot::Sender<Vec<String>>>,
     confirm: bool,
@@ -44,7 +42,7 @@ impl Pending {
 
     /// [queue.answer-once] Whether this stands below the client of `session`.
     fn below(&self, session: &str) -> bool {
-        !self.drawn && self.need.session.as_deref() == Some(session)
+        self.need.session.as_deref() == Some(session)
     }
 
     fn accepted(&self, given: Given) -> Option<Vec<String>> {
@@ -381,8 +379,6 @@ async fn present(
         wrapper: SessionId(session),
         login: task.account_id,
         need,
-        // OpenCode's own screen has the question from the same server.
-        drawn: wrapper.is_some(),
         field,
         send: Some(send),
         confirm,

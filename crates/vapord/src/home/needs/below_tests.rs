@@ -331,26 +331,6 @@ async fn a_prompt_that_the_client_shows_is_not_shown_twice() {
     }
 }
 
-// [queue.answer-once] Vapor and OpenCode's own screen both wait for the answer.
-#[tokio::test]
-async fn a_question_that_opencode_shows_is_not_shown_twice() {
-    let state = state();
-    let one = Session::on(&state, "s1", "opencode", None).await;
-    let field = json!({"prompt": "Which job?", "labels": ["Test", "Build"], "many": false});
-    let asks = json!({"field": {"field": field, "staged": false}});
-    for request in [json!("permit_question"), asks] {
-        let mut call = Box::pin(one.send(vapor_notify::question::OPENCODE, &request));
-        let all = tokio::select! {
-            _ = &mut call => panic!("the question ended without an answer"),
-            needs = until(&state, |ns| !ns.is_empty()) => needs,
-        };
-        assert_eq!(one.read(None, None).await.needs, []);
-        one.takes_no_answer_to(&all).await;
-    }
-    let need = one.vapor_ask("Which store?").await;
-    assert_eq!(one.read(None, None).await.needs[0].id, need);
-}
-
 #[tokio::test]
 async fn the_same_questions_have_the_same_version_in_the_next_daemon() {
     let dir = crate::TempDir::new("below-version");

@@ -49,7 +49,7 @@ If the person requests another scheduler, use it and verify that its worker can 
 
 Prefer `vapor ask` for decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for permissions.
 
-The question stands under **Needs you** and in the last rows of your session’s pane, in every client. There, the person presses Ctrl+Q or clicks the question to answer it. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
+The question stands under **Needs you** and in the last rows of your session’s pane. There, the person presses Ctrl+Q or clicks the question to answer it. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
 
 Vapor can show client questions in **Needs you**. Claude Code and Antigravity can send questions through a launch hook. In OpenCode, allow the question tool once, then pick an answer or write your own. Codex can show a count while it works. Choose **Show question** to read it. **Expand question** asks Codex to redraw a clipped question in a larger view. **Close history search** and **Back to choices** return to the options. **Clear draft to cursor** removes text up to the cursor on the current line. Each step waits for a separate answer. If Vapor cannot verify a control, it shows the available text and waits. A possible question in a completed reply is a reading aid. It sends nothing.
 

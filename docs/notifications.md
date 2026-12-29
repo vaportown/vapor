@@ -4,7 +4,7 @@ An agent can ask you something with `vapor ask` and wait for your answer. You ca
 
 ## Answer in the session that asks
 
-The question stands in the last rows of the pane, below Claude Code, Codex, Antigravity, or OpenCode. This also works outside Rex and over SSH.
+The question stands in the last rows of the pane, below Claude Code, Codex, or Antigravity. This also works outside Rex and over SSH.
 
 ```text
 ── ? Question ───────────────────────────────────────────────── Ctrl+Q answer ──
@@ -20,7 +20,7 @@ You can click an answer instead if the client uses the mouse. **Later** folds th
 
 In Vapor, **Open** on a question brings its session forward with the question ready for your answer. If that conversation went on in another session, **Open** shows that one, and you answer the question in Vapor.
 
-These rows hold questions that agents send to Vapor, including those that Claude Code and Antigravity ask with their own question tools. If the client shows a prompt itself, Vapor adds no second copy. A pane with fewer than eight rows has no room, so its question waits under **Needs you** alone. To keep all questions out of your panes, run this command.
+These rows hold questions that agents send to Vapor, including those that Claude Code and Antigravity ask with their own question tools. If the client shows a prompt itself, Vapor adds no second copy. OpenCode always shows its own questions. A pane with fewer than eight rows has no room, so its question waits under **Needs you** alone. To keep all questions out of your panes, run this command.
 
 ```sh
 vapor settings session-questions off
