@@ -180,14 +180,13 @@ impl Paying {
     }
 
     /// The file holds these steps of the conversation, each from a later second in `year`.
-    fn records(&self, year: u32, steps: &[&str]) {
-        let from = |(at, step): (usize, &&'static str)| {
-            (format!("{year}-12-01T10:00:{at:02}.000Z"), *step)
-        };
+    fn records<'a>(&self, year: u32, steps: &[&'a str]) {
+        let from =
+            |(at, step): (usize, &&'a str)| (format!("{year}-12-01T10:00:{at:02}.000Z"), *step);
         self.write(steps.iter().enumerate().map(from));
     }
 
-    fn write(&self, steps: impl Iterator<Item = (String, &'static str)>) {
+    fn write<'a>(&self, steps: impl Iterator<Item = (String, &'a str)>) {
         let mut rows = String::new();
         for (at, (time, step)) in steps.enumerate() {
             let answer = |stop: &str, block| {
@@ -242,13 +241,7 @@ impl Paying {
 
     /// The same at Vapor's own pace, at `tenths` of a second after the session began. The file
     /// holds these steps by then, each with its own time.
-    fn escapes_at(
-        &mut self,
-        tenths: u64,
-        steps: &[(u64, &'static str)],
-        keys: &str,
-        frame: &str,
-    ) -> bool {
+    fn escapes_at(&mut self, tenths: u64, steps: &[(u64, &str)], keys: &str, frame: &str) -> bool {
         let passed = tenths - self.clock.1;
         self.clock.1 = tenths;
         (self.client.paid).earlier(Duration::from_millis(passed * 100));
