@@ -263,6 +263,19 @@ impl Theme {
         })
     }
 
+    /// What selected text stands on. Where the terminal's own text would be hard to read on
+    /// this shade, there is none, and [`Paper::selected`] swaps the colors instead.
+    pub fn selection(&self) -> Paper {
+        self.paper_of(|c| {
+            let shade = c.paper.toward(ACCENT, 0.32);
+            if c.ink.contrast(shade) >= READABLE {
+                shade
+            } else {
+                c.paper
+            }
+        })
+    }
+
     fn paper_of(&self, shade: impl Fn(Colors) -> Rgb) -> Paper {
         let own = self.shades();
         let fill = own
@@ -323,6 +336,17 @@ impl Paper {
     /// A cell without words, when it differs from the terminal's own.
     pub fn fill(&self) -> Option<Look> {
         self.fill.map(|_| self.plain())
+    }
+
+    /// How selected words of this tone look, or an empty cell between them.
+    pub fn selected(&self, tone: Option<Tone>) -> Look {
+        if self.fill.is_none() {
+            return Look {
+                swap: true,
+                ..Look::default()
+            };
+        }
+        tone.map_or(self.plain(), |tone| self.look(tone))
     }
 
     /// The colors for pictures, when there are any. Shapes take the colors of the text
@@ -666,6 +690,17 @@ mod tests {
                 prop_assert!(words.contrast(focus) >= 4.5, "{words:?} on {focus:?}");
                 prop_assert_eq!(on.mark().ink, pill.paper);
                 prop_assert_eq!(on.mark().paper, on.fill.map(Paint::Rgb));
+            }
+            // [screen.select] Selected text has a shade that it can be read on, or its colors
+            // swap places.
+            let marked = theme.selection();
+            for tone in [None, Some(Tone::Text), Some(Tone::Dim)] {
+                let look = marked.selected(tone);
+                prop_assert_eq!(look.swap, marked.fill.is_none());
+                if let Some(shade) = marked.fill {
+                    prop_assert!(shade != paper && ink.contrast(shade) >= READABLE);
+                    prop_assert_eq!(look.paper, Some(Paint::Rgb(shade)));
+                }
             }
         }
     }

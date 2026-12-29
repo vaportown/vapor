@@ -89,7 +89,8 @@ const PARTS: [(Which, &[Does]); 5] = [
             SPEAK,
             ("^S", "Ctrl+S", "save client default"),
             ("^G", "Ctrl+G", "write in your editor"),
-            ("^C", "Ctrl+C", "clear, then quit"),
+            ("^C", "Ctrl+C", "copy, clear, or quit"),
+            ("^K", "Ctrl+K", "cut, ^Y puts it back"),
         ],
     ),
     (

@@ -456,6 +456,7 @@ impl Screen {
             }
         }
         let timing = session.and_then(|s| reader.timing(s));
+        let says = self.selection.says(&draft.field);
         let notice = if self.paste_notice.is_some() {
             "Paste interrupted"
         } else if !available {
@@ -472,6 +473,8 @@ impl Screen {
             correction(draft.field.text().trim())
         } else if session.is_none() || session.is_some_and(|s| s.state == SessionState::Closed) {
             "Session closed. Draft kept."
+        } else if let Some(says) = &says {
+            says
         } else if session.is_some_and(|s| s.state == SessionState::NeedsYou) {
             "Reply after the request."
         } else if timing.is_none() {
@@ -533,6 +536,8 @@ impl Screen {
                         "new",
                     ));
                 }
+            } else if draft.field.selected().is_some() {
+                buttons.extend(Self::selection_buttons(narrow));
             } else if !archiving {
                 if voice.hears() {
                     buttons.push(Piece::tap(
@@ -578,6 +583,8 @@ impl Screen {
                 }
             } else if notice == SUBMITTED {
                 tone = Tone::Good;
+            } else if says.as_deref() == Some(notice) {
+                tone = Tone::Text;
             }
             label.push(Piece::new(tone, notice));
             let wide_note = buttons
