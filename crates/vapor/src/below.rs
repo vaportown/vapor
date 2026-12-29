@@ -1,0 +1,482 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! What this session asks through Vapor, below its client, for the threads that share it.
+//!
+//! The link to the daemon brings the questions and takes the answers back
+//! ([`crate::client`]). The session's loop draws them ([`crate::swap`]). The thread that reads
+//! the person's terminal hands over their keys first of all: an answer to a question is no
+//! typing in the client, so it never counts as a draft or holds up a switch.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use tokio::sync::{mpsc, watch};
+use vapor_home::keys::{Input, Parser};
+use vapor_home::queue::below::{Below, CHORD};
+use vapor_home::theme::Depth;
+use vapor_home::view::{Code, Key};
+use vapor_proto::below::Asks;
+use vapor_proto::home::{HomeReply, HomeRequest};
+use vapor_vt::{TerminalInput, terminal_inputs};
+
+/// The end of a paste that hasn't come after this much silence never comes.
+const PASTE: u64 = 10_000;
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+/// Escape, as newer terminals send it.
+const ESCAPE: &[u8] = b"\x1b[27u";
+
+/// The rows below one client. Every copy is the same rows.
+#[derive(Clone)]
+pub(crate) struct Rows(Arc<Shared>);
+
+struct Shared {
+    state: Mutex<State>,
+    /// One clock for all threads. In a test it goes on only when the test says so.
+    #[cfg(not(test))]
+    began: std::time::Instant,
+    #[cfg(test)]
+    clock: std::sync::atomic::AtomicU64,
+    told: watch::Sender<Told>,
+    requests: mpsc::UnboundedSender<HomeRequest>,
+    /// Until the link takes it.
+    asked: Mutex<Option<mpsc::UnboundedReceiver<HomeRequest>>>,
+}
+
+/// What the link has to know.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Told {
+    /// Rises when the daemon may have something new.
+    pub(crate) hint: u64,
+    /// The questions that stand in the terminal.
+    pub(crate) shows: Vec<String>,
+}
+
+/// What stands in the rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Card {
+    /// Zero for the empty one that a session starts with.
+    pub(crate) version: u64,
+    pub(crate) lines: Vec<String>,
+    /// The person's keys go here, and not to the client.
+    pub(crate) keys: bool,
+}
+
+struct State {
+    card: Below,
+    /// Rises with each change that can show in a row.
+    version: u64,
+    now: u64,
+    size: (u16, u16),
+    /// The rows of the client, while the terminal shows the card below them.
+    above: Option<u16>,
+    parser: Parser,
+    /// When the last piece of a paste to the client came. The rest of it belongs there too.
+    paste: Option<u64>,
+    /// When the card got something last.
+    fed: u64,
+    /// Who got the button that is down. A drag ends where it began.
+    button: Option<Side>,
+    /// Somebody came for this question in the middle of a paste to the client.
+    opening: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Client,
+    Card,
+}
+
+impl Default for Rows {
+    fn default() -> Self {
+        let offset = vapor_os::terminal::utc_offset(vapor_os::time::now_secs());
+        let (requests, asked) = mpsc::unbounded_channel();
+        Self(Arc::new(Shared {
+            state: Mutex::new(State {
+                card: Below::new(Depth::from_env(), offset.unwrap_or(0)),
+                version: 0,
+                now: 0,
+                size: (0, 0),
+                above: None,
+                parser: Parser::default(),
+                paste: None,
+                fed: 0,
+                button: None,
+                opening: None,
+            }),
+            #[cfg(not(test))]
+            began: std::time::Instant::now(),
+            #[cfg(test)]
+            clock: Default::default(),
+            told: watch::Sender::default(),
+            requests,
+            asked: Mutex::new(Some(asked)),
+        }))
+    }
+}
+
+impl Rows {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn ms(&self) -> u64 {
+        #[cfg(not(test))]
+        let ms = u64::try_from(self.0.began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        #[cfg(test)]
+        let ms = self.0.clock.load(std::sync::atomic::Ordering::Relaxed);
+        ms
+    }
+
+    /// Says which questions stand in the terminal, which has the latest card.
+    fn tell(&self, state: &State) {
+        let on_screen = state.above.is_some();
+        let shows = state.card.needs().filter(|_| on_screen);
+        let shows: Vec<_> = shows.map(|need| need.id.clone()).collect();
+        self.0.told.send_if_modified(|told| {
+            let new = told.shows != shows;
+            told.shows = shows;
+            new
+        });
+    }
+
+    // ---- For the loop, which draws ----
+
+    /// The size of the whole terminal. Without rows, nothing stands here, and every key goes to
+    /// the client.
+    pub(crate) fn resize(&self, cols: u16, rows: u16) {
+        let mut state = self.state();
+        if state.size != (cols, rows) {
+            state.size = (cols, rows);
+            state.card.resize(cols, rows);
+            state.version += 1;
+        }
+    }
+
+    /// The time of day, for what is left to answer.
+    pub(crate) fn tick(&self, now: u64) {
+        let mut state = self.state();
+        if state.now != now {
+            state.now = now;
+            let stood = state.card.height() > 0;
+            state.card.tick(now);
+            let ms = self.ms();
+            let mut changed = stood || state.card.height() > 0;
+            if state.parser.pasting() && ms > state.fed + PASTE {
+                let mut inputs = Vec::new();
+                state.parser.settle(&mut inputs);
+                changed |= state.enter(&mut inputs, ms, &self.0.requests);
+            }
+            state.version += u64::from(changed);
+        }
+    }
+
+    /// What has to stand below the client, unless that is still this version.
+    pub(crate) fn card(&self, has: u64) -> Option<Card> {
+        let state = self.state();
+        (has != state.version).then(|| Card {
+            version: state.version,
+            lines: state.card.print(),
+            keys: state.card.here(),
+        })
+    }
+
+    /// The terminal shows this version of the card below so many rows of the client, or none.
+    pub(crate) fn shown(&self, version: u64, above: Option<u16>) {
+        let ms = self.ms();
+        let mut state = self.state();
+        state.above = above;
+        // Nobody can have read what came since.
+        let latest = state.version == version;
+        if latest {
+            state.card.shown(ms);
+        }
+        if latest || above.is_none() {
+            self.tell(&state);
+        }
+    }
+
+    /// Whether somebody is at an answer, so that another program can't take over here.
+    pub(crate) fn busy(&self) -> bool {
+        let state = self.state();
+        state.card.busy() || state.parser.pasting()
+    }
+
+    // ---- For the link to the daemon ----
+
+    /// What the session asks, from the daemon.
+    pub(crate) fn set(&self, asks: Asks) {
+        let ms = self.ms();
+        let mut state = self.state();
+        state.card.set(asks.needs, ms);
+        if let Some(need) = asks.opened {
+            if state.pastes(ms) {
+                state.opening = Some(need);
+            } else {
+                state.card.take(Some(&need), ms);
+            }
+        }
+        state.version += 1;
+    }
+
+    pub(crate) fn reply(&self, to: &HomeRequest, reply: HomeReply) {
+        let mut state = self.state();
+        state.card.reply(to, reply);
+        state.version += 1;
+    }
+
+    /// The daemon may have something new for this session.
+    pub(crate) fn hint(&self) {
+        self.0.told.send_modify(|told| told.hint += 1);
+    }
+
+    pub(crate) fn told(&self) -> watch::Receiver<Told> {
+        self.0.told.subscribe()
+    }
+
+    /// The answers on their way to the daemon. Only one link takes them.
+    pub(crate) fn requests(&self) -> Option<mpsc::UnboundedReceiver<HomeRequest>> {
+        self.0
+            .asked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    // ---- For the thread that reads the terminal ----
+
+    /// Whether the next read has to come here whole, before the client gets any of it.
+    pub(crate) fn listens(&self) -> bool {
+        self.state().listens(self.ms())
+    }
+
+    /// The client gets all of this.
+    pub(crate) fn passes(&self, read: &[u8]) {
+        let ms = self.ms();
+        let mut state = self.state();
+        state.button = None;
+        for (_, part) in terminal_inputs(read) {
+            state.passes(part, ms);
+        }
+    }
+
+    /// Takes out what is for the card and returns the rest, for the client. `alone` says that
+    /// the rest of a sequence never came, so a lone Escape is that key.
+    pub(crate) fn sort(&self, read: &[u8], alone: bool) -> Vec<u8> {
+        let alone = alone || read == ESCAPE;
+        let ms = self.ms();
+        let mut state = self.state();
+        let (mut inputs, mut rest) = (Vec::new(), Vec::with_capacity(read.len()));
+        let mut changed = false;
+        for (kind, part) in terminal_inputs(read) {
+            let to_card = state.parser.pasting();
+            if !to_card && (state.pastes(ms) || kind == TerminalInput::Report) {
+                state.passes(part, ms);
+                rest.extend_from_slice(part);
+            } else if !to_card && kind == TerminalInput::Pointer {
+                state.point(part, &mut inputs, &mut rest);
+                changed |= state.enter(&mut inputs, ms, &self.0.requests);
+            } else {
+                // What one key does decides who gets the next.
+                for piece in pieces(part) {
+                    state.key(piece, alone, ms, &mut inputs, &mut rest);
+                    changed |= state.enter(&mut inputs, ms, &self.0.requests);
+                }
+            }
+        }
+        if !state.pastes(ms)
+            && let Some(need) = state.opening.take()
+        {
+            state.card.take(Some(&need), ms);
+            changed = true;
+        }
+        state.version += u64::from(changed);
+        rest
+    }
+}
+
+impl State {
+    fn listens(&self, ms: u64) -> bool {
+        self.card.listens(ms) || self.parser.pasting()
+    }
+
+    /// Whether a paste to the client goes on.
+    fn pastes(&mut self, ms: u64) -> bool {
+        self.paste.take_if(|at| ms > *at + PASTE);
+        self.paste.is_some()
+    }
+
+    /// The client gets this part. All that matters here is where a paste begins and ends.
+    fn passes(&mut self, part: &[u8], ms: u64) {
+        self.paste = match part {
+            PASTE_START => Some(ms),
+            PASTE_END => None,
+            _ => self.paste.map(|_| ms),
+        };
+    }
+
+    /// Gives one key, or letters in a row, to the card or to the client.
+    fn key(
+        &mut self,
+        piece: &[u8],
+        alone: bool,
+        ms: u64,
+        inputs: &mut Vec<Input>,
+        rest: &mut Vec<u8>,
+    ) {
+        let pasting = self.parser.pasting();
+        if pasting || self.card.here() && !self.pastes(ms) {
+            self.fed = ms;
+            self.parser.feed(piece, inputs);
+            // Pasted text can hold an Escape and go on. Only the key stops a paste.
+            let ends = if pasting {
+                alone && matches!(piece, b"\x1b" | ESCAPE)
+            } else {
+                alone || piece == b"\x1b"
+            };
+            if ends {
+                self.parser.settle(inputs);
+            }
+            return;
+        }
+        if self.parser.waiting() {
+            // Half a letter came before the question went away.
+            self.parser = Parser::default();
+        }
+        if !self.pastes(ms)
+            && let Some(key) = read_key(piece)
+        {
+            if key == CHORD && self.card.height() > 0 {
+                return inputs.push(Input::Key(key));
+            }
+            if self.card.drops(key, ms) {
+                return;
+            }
+        }
+        self.passes(piece, ms);
+        rest.extend_from_slice(piece);
+    }
+
+    /// Gives a report of the pointer to the side where it is, or where its button went down.
+    fn point(&mut self, part: &[u8], inputs: &mut Vec<Input>, rest: &mut Vec<u8>) {
+        // Supported clients ask for one form only, and get any other as it is.
+        let (Some(at), Some(above)) = (Pointer::read(part), self.above) else {
+            return rest.extend_from_slice(part);
+        };
+        let here = if at.row > above {
+            Side::Card
+        } else {
+            Side::Client
+        };
+        let wheel = at.button & 64 != 0;
+        let moves = at.button & 32 != 0;
+        // Where a button went down before the card came, there was only the client.
+        let side = if at.up {
+            self.button.take().unwrap_or(Side::Client)
+        } else if wheel || moves && at.button & 3 == 3 {
+            here
+        } else if moves {
+            self.button.unwrap_or(Side::Client)
+        } else {
+            *self.button.insert(here)
+        };
+        match side {
+            // The client has no rows below its last one.
+            Side::Client if at.row > above => {
+                rest.extend(Pointer { row: above, ..at }.write().bytes());
+            }
+            Side::Client => rest.extend_from_slice(part),
+            Side::Card => {
+                let row = at.row.saturating_sub(above);
+                let at = Pointer { row, ..at }.write();
+                Parser::default().feed(at.as_bytes(), inputs);
+            }
+        }
+    }
+
+    /// Carries out what somebody did in the card. Says whether anything can look different.
+    fn enter(
+        &mut self,
+        inputs: &mut Vec<Input>,
+        ms: u64,
+        requests: &mpsc::UnboundedSender<HomeRequest>,
+    ) -> bool {
+        let mut changed = false;
+        for input in inputs.drain(..) {
+            changed |= !matches!(input, Input::Point { .. });
+            if let Some(request) = self.card.input(input, ms) {
+                // The link lives as long as the session.
+                let _ = requests.send(request);
+            }
+        }
+        changed
+    }
+}
+
+/// One key each, or letters in a row. A control character is a key of its own.
+fn pieces(mut part: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let len = match part {
+            [] => return None,
+            [0x1b, ..] => part.len(),
+            [first, ..] if first.is_ascii_control() => 1,
+            _ => {
+                let end = part.iter().position(u8::is_ascii_control);
+                end.unwrap_or(part.len())
+            }
+        };
+        let (piece, next) = part.split_at(len);
+        part = next;
+        Some(piece)
+    })
+}
+
+/// The key that this is. The first letter stands for all letters in a row.
+fn read_key(piece: &[u8]) -> Option<Key> {
+    if piece == b"\x1b" {
+        return Some(Key::plain(Code::Esc));
+    }
+    let mut inputs = Vec::new();
+    Parser::default().feed(&piece[..piece.len().min(64)], &mut inputs);
+    inputs.into_iter().find_map(|input| match input {
+        Input::Key(key) => Some(key),
+        _ => None,
+    })
+}
+
+/// `CSI < button ; column ; row M`, or `m` when the button goes up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pointer {
+    button: u16,
+    col: u16,
+    row: u16,
+    up: bool,
+}
+
+impl Pointer {
+    fn read(part: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(part).ok()?.strip_prefix("\x1b[<")?;
+        let (fields, up) = match text.strip_suffix('m') {
+            Some(fields) => (fields, true),
+            None => (text.strip_suffix('M')?, false),
+        };
+        let numbers: Result<Vec<u16>, _> = fields.split(';').map(str::parse).collect();
+        let &[button, col, row] = numbers.ok()?.as_slice() else {
+            return None;
+        };
+        Some(Self {
+            button,
+            col,
+            row,
+            up,
+        })
+    }
+
+    fn write(self) -> String {
+        let last = if self.up { 'm' } else { 'M' };
+        format!("\x1b[<{};{};{}{last}", self.button, self.col, self.row)
+    }
+}
+
+#[cfg(test)]
+#[path = "below_tests.rs"]
+pub(crate) mod tests;

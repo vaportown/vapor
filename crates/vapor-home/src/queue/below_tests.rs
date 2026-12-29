@@ -452,6 +452,25 @@ fn a_draft_waits_while_the_client_has_the_keys() {
 }
 
 #[test]
+fn a_begun_answer_is_work_that_another_program_would_lose() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    assert!(!pane.below.busy());
+    pane.types(CTRL_Q);
+    assert!(pane.below.busy());
+    pane.types(CTRL_Q);
+    assert!(!pane.below.busy());
+    // Words, a tick, and an answer that the daemon hasn't confirmed.
+    for (need, begun) in [(store(), "a"), (folders(), " "), (store(), "\r")] {
+        let mut pane = Pane::new(104, 39, vec![need]);
+        pane.types(CTRL_Q);
+        pane.wait();
+        pane.types(begun);
+        pane.below.leave();
+        assert!(!pane.below.here() && pane.below.busy(), "{begun:?}");
+    }
+}
+
+#[test]
 fn a_click_is_a_whole_answer() {
     let mut pane = Pane::new(104, 39, vec![store()]);
     let text = pane.text();

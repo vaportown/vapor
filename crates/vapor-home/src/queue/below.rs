@@ -152,6 +152,12 @@ impl Below {
         self.here
     }
 
+    /// Whether somebody is at an answer. Another program in this terminal would lose it.
+    pub fn busy(&self) -> bool {
+        let ticked = self.queue.ticked.values().any(|picks| !picks.is_empty());
+        self.here || ticked || self.queue.has_draft() || !self.queue.sent.is_empty()
+    }
+
     /// Somebody turns to the first question, or another screen sends them to this one. The Enter
     /// that they pressed there may still be down, so it doesn't count here.
     pub fn take(&mut self, need: Option<&str>, ms: u64) {
