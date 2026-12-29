@@ -612,6 +612,11 @@ impl DaemonState {
                 let path = self
                     .database_path()
                     .ok_or_else(|| io::Error::other("missing database path"))?;
+                #[cfg(test)]
+                assert!(
+                    path != vapor_store::default_vapor_db_path(&default_home_dir()),
+                    "Use a temporary pool or DaemonState::new for an in-memory test"
+                );
                 VaporStore::open(&path, &self.inner.host_id.0).and_then(|db| {
                     db.import_legacy_tasks_json_once(legacy)?;
                     Ok(db)
@@ -6284,15 +6289,20 @@ mod tests {
         other.config_dir = Some(alias.to_string_lossy().into_owned());
         for path in [None, Some(home.path().join("pool.json"))] {
             let open = || {
-                DaemonState::load_for_host(
-                    Default::default(),
-                    path.clone(),
-                    None,
-                    HostId("local".into()),
-                )
-                .unwrap()
+                let host = HostId("local".into());
+                let policy = RoutingPolicy::default();
+                match path.clone() {
+                    None => DaemonState::new(policy, None, None).with_host_id(host),
+                    Some(path) => {
+                        DaemonState::load_for_host(policy, Some(path), None, host).unwrap()
+                    }
+                }
             };
             let state = open();
+            assert_eq!(
+                state.database_path(),
+                path.as_ref().map(|_| home.path().join("vapor.db"))
+            );
             let (a, b) = tokio::join!(
                 state.save_account(row.clone(), true),
                 state.save_account(other.clone(), true)
