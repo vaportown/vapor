@@ -101,6 +101,18 @@ esac
                 else:
                     assert len(calls) == 1 and calls[0].split()[0] == action and '-k' not in calls[0].split(), calls
             env['MANAGED_STATE'] = 'running'
+            # The service ends a while after `bootout` returns. A start right after these two has to find it gone.
+            sequence, reads = root / 'actions.sequence', root / 'actions.reads'
+            for verb, looks in (('stop', 4), ('uninstall', 3)):
+                sequence.write_text(f'running:{os.getpid()}\n' * (looks - 1) + 'unloaded:0\n')
+                reads.write_text('')
+                ended = subprocess.run([binary, 'daemon', verb], env=env, capture_output=True, text=True, timeout=12)
+                assert ended.returncode == 0, ended.stderr
+                assert reads.read_text() == 'observed\n' * looks, (verb, reads.read_text())
+                sequence.unlink()
+                reads.unlink()
+            assert not plist.exists()
+            plist.write_text('<plist><dict/></plist>')
         # A daemon from before 0.7.11 can't say whether it has jobs of its own.
         check(False, ('job', 'unknown'))
         routes['/v2/meta'] = (200, {'liveSessions': 2})
@@ -179,4 +191,5 @@ esac
     finally:
         server.shutdown()
         thread.join()
-print('Verified known and unknown activity, managed peer identity, service replacement, idempotent start and explicit recovery.')
+print('Verified known and unknown activity, managed peer identity, service replacement, idempotent start, a stop that waits, and '
+      'explicit recovery.')

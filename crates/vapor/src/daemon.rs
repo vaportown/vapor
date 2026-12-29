@@ -366,18 +366,22 @@ fn bootstrap_launch_agent(domain: &str, plist: &str) -> Result<(), String> {
 
 /// `launchctl bootout`, then waits for `launchd` to let go of the job. `vapord` finishes
 /// the requests it holds before it exits, and `launchd` gives it 20 seconds, so the job
-/// can outlast the command by that long. `bootstrap` fails until it is gone.
+/// can outlast the command by that long. Until it is gone, `bootstrap` fails, a start takes
+/// it for the running service, and it has the database open.
 #[cfg(target_os = "macos")]
-fn bootout_launch_agent(service: &str) {
-    let _ = run_launchctl(&["bootout", service]);
+fn bootout_launch_agent(service: &str) -> Result<(), String> {
+    let out = run_launchctl(&["bootout", service])?;
     for _ in 0..125 {
         match run_launchctl(&["print", service]) {
             Ok(print) if print.status.success() => {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            _ => return,
+            _ => return Ok(()),
         }
     }
+    let why = String::from_utf8_lossy(&out.stderr);
+    let failed = format!("`launchctl bootout {service}` did not end the service. {why}");
+    Err(failed.trim_end().to_string())
 }
 
 /// Brings an installed plist written by an earlier `vapor` up to date. `Ok(true)` when the
@@ -538,7 +542,7 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
         let domain = launchctl_domain()?;
         let service = launchctl_service_target()?;
         // Unload any previous instance before bootstrapping the updated plist.
-        bootout_launch_agent(&service);
+        bootout_launch_agent(&service)?;
 
         let plist_str = plist_path.to_string_lossy().into_owned();
         bootstrap_launch_agent(&domain, &plist_str)?;
@@ -670,7 +674,7 @@ fn start_launch_agent(action: restart::ServiceAction, announce: bool) -> Result<
             ));
         }
         if loaded {
-            bootout_launch_agent(&service);
+            bootout_launch_agent(&service)?;
         }
         bootstrap_launch_agent(&domain, &plist_path.to_string_lossy())?;
         if reconfigure {
@@ -701,11 +705,7 @@ pub fn stop_daemon() -> Result<(), String> {
             println!("`{LAUNCH_AGENT_LABEL}` is not loaded.");
             return Ok(());
         }
-        let out = run_launchctl(&["bootout", &service])?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("`launchctl bootout {service}` failed: {stderr}"));
-        }
+        bootout_launch_agent(&service)?;
         println!("Stopped `{LAUNCH_AGENT_LABEL}`.");
         Ok(())
     }
@@ -731,7 +731,7 @@ pub fn uninstall_daemon() -> Result<(), String> {
         let plist_path = default_plist_path(&home);
         let service = launchctl_service_target()?;
 
-        let _ = run_launchctl(&["bootout", &service]);
+        let _ = bootout_launch_agent(&service);
         if plist_path.exists() {
             fs::remove_file(&plist_path)
                 .map_err(|e| format!("failed to remove plist `{}`: {e}", plist_path.display()))?;
