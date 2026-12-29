@@ -113,6 +113,11 @@ fn cells(screen: &mut Screen, region: Region, words: &str) -> (Cell, Cell) {
 
 /// The letters on the shade of a selection, with a bar between two rows.
 fn lit(screen: &mut Screen) -> String {
+    letters_in(screen, |row| row.selected.clone()).join("|")
+}
+
+/// The letters in these cells of each row.
+fn letters_in(screen: &mut Screen, cells: impl Fn(&Row) -> Option<Range<u16>>) -> Vec<String> {
     let shown = text(screen);
     let part = |line: &str, cells: Range<u16>| {
         let (mut at, mut part) = (0, String::new());
@@ -124,9 +129,9 @@ fn lit(screen: &mut Screen) -> String {
     };
     let rows = screen.frame().rows.iter().filter_map(|row| {
         let line = shown.lines().nth(row.y.into()).unwrap_or_default();
-        Some(part(line, row.selected.clone()?))
+        Some(part(line, cells(row)?))
     });
-    rows.collect::<Vec<_>>().join("|")
+    rows.collect()
 }
 
 /// From one cell to another one, as a hand does it.

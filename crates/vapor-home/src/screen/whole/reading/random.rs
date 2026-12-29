@@ -91,6 +91,34 @@ fn letters_of(text: &str) -> String {
     text.to_lowercase().chars().filter(is_letter).collect()
 }
 
+/// The highlighted letters of each row without what stands at its right end, such as an age or a
+/// place in a list. That changes by itself.
+fn own(screen: &mut Screen) -> Vec<String> {
+    let rows = letters_in(screen, |row| {
+        let all = row.selected.clone()?;
+        let own = all.start..all.end.min(row.text.end);
+        Some(if own.is_empty() { all } else { own })
+    });
+    let rows = rows.iter().map(|row| letters_of(row));
+    rows.filter(|row| !row.is_empty()).collect()
+}
+
+/// Whether the rows follow each other in the text. Only what stood at the right end of one can
+/// come between two of them, and that is short.
+fn follow(rows: &[String], text: &str) -> bool {
+    let mut ends: Option<Vec<usize>> = None;
+    for row in rows {
+        let near = |at: usize| match &ends {
+            Some(ends) => ends.iter().any(|end| (*end..=end + 40).contains(&at)),
+            None => true,
+        };
+        let begins = text.char_indices().map(|(at, _)| at);
+        let begins = begins.filter(|at| text[*at..].starts_with(row) && near(*at));
+        ends = Some(begins.map(|at| at + row.len()).collect());
+    }
+    ends.is_none_or(|ends| !ends.is_empty())
+}
+
 struct World {
     screen: Screen,
     ms: u64,
@@ -136,7 +164,8 @@ impl World {
         words.collect()
     }
 
-    /// The highlight on a text to read has letters of what is `kept` and no others.
+    /// The highlight on a text to read has letters of what is `kept` and no others, except at the
+    /// right end of a row.
     fn check(&mut self) {
         let lit = letters_of(&lit(&mut self.screen));
         if !self.screen.selection.reads() {
@@ -144,7 +173,10 @@ impl World {
             return;
         }
         let kept = self.kept.as_ref().expect("a highlight that nobody made");
-        assert!(kept.contains(&lit), "{lit:?} isn't in {kept:?}");
+        if !kept.contains(&lit) {
+            let own = own(&mut self.screen);
+            assert!(follow(&own, kept), "{own:?} isn't in {kept:?}");
+        }
     }
 
     /// After a hand or a key, the whole highlight can be another one. Cmd+C says what it is.
