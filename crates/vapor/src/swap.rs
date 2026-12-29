@@ -1905,7 +1905,8 @@ impl LivePty {
         }
         let rows = self.screen.tail_text(SCREEN_SCROLLBACK + lines.len());
         let rows: Vec<_> = rows.lines().map(str::to_owned).collect();
-        vapor_vt::claude_reported_panel(&rows, cols)
+        // The rows of a draft can still be there, over the dialog that took its place.
+        vapor_vt::claude_reported_panel(&rows, cols).or(panel)
     }
 
     fn pending_question(&self, view: &ScreenView, answering: bool) -> Option<ScreenQuestion> {

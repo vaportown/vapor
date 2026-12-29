@@ -20,6 +20,7 @@
 
 use crate::rows::{
     above_title_rule, at_left_edge, eq_norm_str, is_blank, is_frame_rule, is_hint_separator,
+    is_panel_rule,
 };
 
 /// Whether `lines`, the whole of a terminal, end in Claude Code's panel for a side question.
@@ -39,11 +40,12 @@ pub fn claude_side_question_open(lines: &[String]) -> bool {
     }
     let above = &lines[..last];
     let rule = above.iter().rposition(|row| {
-        ['▔', '─', '╌']
-            .iter()
-            .any(|glyph| is_frame_rule(row.trim_end(), *glyph))
+        is_panel_rule(row)
+            || ['─', '╌']
+                .iter()
+                .any(|glyph| is_frame_rule(row.trim_end(), *glyph))
     });
-    if rule.is_some_and(|rule| lines[rule].starts_with('▔') && begins_aside(&lines[rule + 1..])) {
+    if rule.is_some_and(|rule| is_panel_rule(&lines[rule]) && begins_aside(&lines[rule + 1..])) {
         return true;
     }
     // Any other panel has a rule there, and the command can be in its list of all commands.
@@ -175,6 +177,7 @@ mod tests {
         // long one goes on in more rows.
         let tops = [
             &[RULE][..],
+            &["▔▔▔▔▔▔▔▔▔▔ ctrl+y to paste deleted text ▔"],
             &[WAITS, RULE],
             &["❯ /btw Which input failed?", ""],
             &[

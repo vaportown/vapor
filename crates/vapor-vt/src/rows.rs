@@ -478,6 +478,12 @@ pub(crate) fn is_frame_rule(line: &str, glyph: char) -> bool {
     line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
 }
 
+/// The rule over a panel of Claude Code's full-screen renderer. At its right end it can offer to
+/// paste back a draft that the person deleted.
+pub(crate) fn is_panel_rule(row: &str) -> bool {
+    row.starts_with("▔▔▔▔▔▔▔▔")
+}
+
 /// `lines` without the title rule that Claude Code's classic renderer leaves directly under a
 /// dialog, as the screen's last row. It is the top of the editor that the dialog replaces, so
 /// it says nothing about the dialog. When the dialog's own rules are off the screen, any row

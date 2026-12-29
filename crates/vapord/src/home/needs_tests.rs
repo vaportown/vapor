@@ -193,6 +193,8 @@ async fn session_summary_does_not_turn_a_dialog_into_a_question() {
         ("Check the session for a request", CLIENT_DIALOG),
         ("dialog open", CLIENT_DIALOG),
         (" Dialog Open ", CLIENT_DIALOG),
+        ("input needed", CLIENT_QUESTION),
+        ("permission prompt", CLIENT_CHOICES),
         (CLIENT_DIALOG, CLIENT_DIALOG),
         (CLIENT_QUESTION, CLIENT_QUESTION),
     ] {

@@ -296,6 +296,11 @@ fn a_wait_in_the_classic_renderer_is_told_by_its_title_too() {
             format!("❯ /model\n{WAITS}\n\n{}", tall("Select model", 18)),
             &close("Select model"),
         ),
+        // The rows of a long draft stay above the dialog that took its place.
+        (
+            format!("{rule}\n❯ Compare\n  both\n\n{}", tall("Select model", 19)),
+            "Select model",
+        ),
     ] {
         let mut session = Session::new();
         let frame = shown(&below) + &report("blocked", "dialog open");
@@ -402,6 +407,15 @@ fn a_question_on_the_screen_keeps_its_own_words() {
             asks(parser) + &report("blocked:kind=question", ""),
             Some(vapor_proto::CLIENT_QUESTION),
         ),
+        (
+            asks(folder) + &report("blocked:kind=question", folder),
+            Some(new),
+        ),
+        // Claude Code says no more about a question that is too long for its report.
+        (
+            asks(folder) + &report("blocked:kind=question", "input needed"),
+            Some(vapor_proto::CLIENT_QUESTION),
+        ),
     ] {
         let expected = expected.and_then(|words| waits(AttentionKind::Question, words));
         assert_eq!(session.shows(&frame), Vec::from_iter(expected), "{frame}");
@@ -443,6 +457,29 @@ fn a_question_that_lost_a_row_is_drawn_again() {
         let expected = waits(AttentionKind::Question, title);
         assert_eq!(told, Vec::from_iter(expected), "{frame}");
         assert_eq!(session.doubts(), again, "{frame}");
+    }
+}
+
+/// For some seconds after Ctrl+U the rule offers the person their text back.
+// [queue.unsure]
+#[test]
+fn a_panel_keeps_its_name_while_its_rule_has_words() {
+    let offers = format!("{} ctrl+y to paste deleted text ▔\n", PANEL.repeat(69));
+    let unnamed = &report("blocked", "dialog open");
+    for (frame, title) in [
+        (held(WAITS, PANEL, SETTINGS), close("Settings")),
+        (held("", PANEL, SETTINGS), close("Settings")),
+        (held(WAITS, PANEL, MODEL), close("Select model")),
+        (held("", PANEL, MODEL), "Select model".to_owned()),
+        (panel(WAITS), CLOSE_IT.to_owned()),
+    ] {
+        let rule = PANEL.repeat(100) + "\r\n";
+        let frame = frame.replace(&rule, &offers.replace('\n', "\r\n"));
+        assert!(frame.contains("ctrl+y"), "{frame}");
+        let mut session = Session::new();
+        let told = session.shows(&(frame.clone() + unnamed));
+        let expected = waits(AttentionKind::Question, &title);
+        assert_eq!(told, Vec::from_iter(expected), "{frame}");
     }
 }
 

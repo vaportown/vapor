@@ -26,6 +26,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant, SystemTime};
 
 use vapor_core::typed_input::{self, TypedTextRefused};
+use vapor_proto::home::client_prompt_hint;
 use vapor_proto::session_input;
 use vapor_proto::{
     AttentionKind, InboxMessage, InboxSettle, LiveActivity, PoolEvent, SessionActivity, SessionId,
@@ -1122,8 +1123,7 @@ impl Status {
                 };
                 // [queue.unsure] Claude Code can name the request in the title
                 // while the message only reports that a dialog opened.
-                let useful =
-                    |text: &&str| !text.is_empty() && !text.eq_ignore_ascii_case("dialog open");
+                let useful = |text: &&str| client_prompt_hint(text).is_none();
                 let title = report.title.as_deref().map(str::trim).filter(useful);
                 let message = report.message.as_deref().map(str::trim).filter(useful);
                 let words = match (title, message) {
@@ -4391,8 +4391,10 @@ mod tests {
     #[test]
     fn client_reports_map_to_statuses() {
         let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "");
-        for says_nothing in [None, Some("dialog open".to_string())] {
-            report.message = says_nothing;
+        // [queue.unsure] Claude Code says the last two about words that are too long for a report.
+        let general = ["", "dialog open", "input needed", "permission prompt"];
+        for says_nothing in [None].into_iter().chain(general.map(Some)) {
+            report.message = says_nothing.map(str::to_owned);
             report.kind = None;
             assert_eq!(
                 Status::from_report(&report),
@@ -4406,8 +4408,12 @@ mod tests {
                     "Open the session to read the question."
                 )
             );
+            report.kind = Some(BlockedKind::Permission);
+            assert_eq!(
+                Status::from_report(&report),
+                Status::needs_you(AttentionKind::Permission, "Waiting for your approval")
+            );
         }
-        report.kind = Some(BlockedKind::Permission);
         report.message = Some("Allow Bash: cargo test".to_string());
         assert_eq!(
             Status::from_report(&report),

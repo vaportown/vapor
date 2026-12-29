@@ -22,7 +22,8 @@
 
 use crate::claude_screen::{composer_bounds, wraps_onto};
 use crate::rows::{
-    above_title_rule, at_left_edge, indent, is_blank, is_frame_rule, starts_with_ci, text_width,
+    above_title_rule, at_left_edge, indent, is_blank, is_frame_rule, is_panel_rule, starts_with_ci,
+    text_width,
 };
 use crate::side_question::{claude_side_question_open, esc_closes};
 
@@ -56,10 +57,9 @@ pub fn claude_panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
         .iter()
         .rposition(|row| at_left_edge(row) && !is_frame_rule(row.trim_end(), '╌'))?;
     let (above, below) = (&lines[..rule], &lines[rule + 1..]);
-    let is = |glyph| is_frame_rule(lines[rule].trim_end(), glyph);
-    let over = if is('▔') {
+    let over = if is_panel_rule(&lines[rule]) {
         above.last()
-    } else if is('─') {
+    } else if is_frame_rule(lines[rule].trim_end(), '─') {
         // The editor has such a rule under its draft, and the person's status line can follow.
         // What the conversation quotes has the editor under it. The transcript has a rule above
         // its footer, the last row.
@@ -180,6 +180,8 @@ mod tests {
     const TALK: [&str; 4] = ["❯ Check the parser.", "", "⏺ It accepts an empty list.", ""];
     const WAITS: &str = "Background update waiting while this panel is open";
     const PANEL: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
+    /// The rule for some seconds after the person deleted a draft.
+    const OFFERS: &str = "▔▔▔▔▔▔▔▔ ctrl+y to paste deleted text ▔";
     const DIALOG: &str = "────────────────────────────────────────";
     /// The top of the editor in a session with a title.
     const NAME: &str = "───────────────────────── Dinner plans ─";
@@ -331,6 +333,8 @@ mod tests {
                 .last()
                 .is_some_and(|keys| keys.ends_with("esc to close"));
             let expected = if closes { opened(title) } else { titled(title) };
+            assert_eq!(claude_panel(&screen(&rows), cols), expected, "{rows:#?}");
+            rows[2] = OFFERS;
             assert_eq!(claude_panel(&screen(&rows), cols), expected, "{rows:#?}");
         }
     }

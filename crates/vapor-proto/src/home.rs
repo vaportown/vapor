@@ -965,7 +965,8 @@ pub enum LineKind {
 // ---- Needs you ----
 
 /// [queue.unsure] The generic status for a client prompt without its text.
-/// Older wrappers used the same words for menus and questions.
+/// Older wrappers used the same words for menus and questions. Claude Code says only
+/// "input needed" or "permission prompt" when the text is too long for its report.
 pub fn client_prompt_hint(message: &str) -> Option<&'static str> {
     use crate::{CLIENT_CHOICES, CLIENT_DIALOG, CLIENT_QUESTION};
     match message.trim() {
@@ -975,6 +976,8 @@ pub fn client_prompt_hint(message: &str) -> Option<&'static str> {
             Some(CLIENT_DIALOG)
         }
         text if text.eq_ignore_ascii_case("dialog open") => Some(CLIENT_DIALOG),
+        text if text.eq_ignore_ascii_case("input needed") => Some(CLIENT_QUESTION),
+        text if text.eq_ignore_ascii_case("permission prompt") => Some(CLIENT_CHOICES),
         _ => None,
     }
 }
