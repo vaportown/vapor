@@ -1035,6 +1035,21 @@ impl VaporStore {
             .and_then(|row| opt_ms(row, 0)))
     }
 
+    /// What the queue has for one session, in no order. Such a record leads to its session.
+    pub fn session_needs(&self, session: &str) -> Result<Vec<NotificationRow>, String> {
+        self.read(|conn| {
+            conn.query(
+                &format!(
+                    "SELECT {COLUMNS} FROM notifications WHERE session = ?1 AND {NEEDS_PERSON}"
+                ),
+                &[session.into()],
+            )?
+            .iter()
+            .map(decode)
+            .collect()
+        })
+    }
+
     /// Whether this session still has an unresolved request for the person.
     pub fn session_needs_you(&self, session: &str) -> Result<bool, String> {
         self.read(|conn| {
@@ -1633,6 +1648,11 @@ mod tests {
         assert!(db.session_needs_you("s1").unwrap());
         assert!(db.session_needs_you("s2").unwrap());
         assert!(!db.session_needs_you("s3").unwrap());
+        for session in ["s1", "s2", "s3"] {
+            let mut queue = db.needs_you().unwrap();
+            queue.retain(|row| row.content.refs.session.as_deref() == Some(session));
+            assert_eq!(db.session_needs(session).unwrap(), queue);
+        }
         // Acknowledged and snoozed records are open, and count.
         db.notification_step(w(t(1), None), "ntf_1", &Step::Acknowledge)
             .unwrap()

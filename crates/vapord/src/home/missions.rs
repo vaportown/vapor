@@ -1307,14 +1307,14 @@ async fn answer(
                     ));
                 }
                 let guard = state.clone();
-                let session = session.clone();
+                let asker = session.clone();
                 let notification = db(state, move |db, now| {
                     guard
-                        .admit_question(Some(&session), || {
+                        .admit_question(Some(&asker), || {
                             db.propose_mission_edit(
                                 &guard.host_id().0,
                                 &mission,
-                                &session,
+                                &asker,
                                 &edit,
                                 now,
                             )
@@ -1328,6 +1328,7 @@ async fn answer(
                 if let Ok(store) = state.vapor_store() {
                     crate::notifications_v2::wake_readers(state, &store);
                 }
+                state.approval_controls().wake_question(session);
                 return Ok(wire::Reply::Proposed {
                     mission: id,
                     notification,

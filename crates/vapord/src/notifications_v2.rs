@@ -11,6 +11,7 @@
 //! | `POST /v2/notifications` (open) | Yes | Yes, for its own session | No |
 //! | `answer`, `acknowledge`, `snooze` | Yes | No | No |
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
+//! | `POST /v2/question/below`, and its `act` | No | No | Yes, for its own session |
 //!
 //! A question and its answer can hold a password. A session needs no token to read its own,
 //! because the daemon forgets them when it restarts and 0.7.85 sends none: the program that
@@ -638,6 +639,8 @@ pub(crate) fn routes() -> Router<DaemonState> {
             Router::new()
                 .route("/permission-menu/timed", post(needs::report))
                 .route("/question/timed", post(needs::report_question))
+                .route("/question/below", post(needs::read_below))
+                .route("/question/below/act", post(needs::act_below))
                 .route("/question/ask", post(needs::ask_client))
                 .route("/question/opencode", post(needs::opencode_question))
                 .layer(axum::extract::DefaultBodyLimit::max(needs::MENU_BODY)),
@@ -1161,6 +1164,11 @@ async fn open(
                 _ => unavailable("Cannot verify the session's archive state."),
             })?.map_err(unavailable)?;
         wake_readers(state, db);
+        if opened.is_ok()
+            && let Some(task) = named_question
+        {
+            state.approval_controls().wake_question(task);
+        }
         opened.map_err(refusal)
     })
     .await

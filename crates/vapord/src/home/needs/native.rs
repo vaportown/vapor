@@ -21,6 +21,8 @@ struct Pending {
     wrapper: SessionId,
     login: Option<AccountId>,
     need: Need,
+    /// The client shows it too, and takes an answer there.
+    drawn: bool,
     field: Field,
     send: Option<oneshot::Sender<Vec<String>>>,
     confirm: bool,
@@ -38,6 +40,11 @@ impl Pending {
             && actions::ended(task).is_none()
             && (self.send.as_ref().is_some_and(|s| !s.is_closed())
                 || self.receipt.as_ref().is_some_and(|s| !s.is_closed()))
+    }
+
+    /// [queue.answer-once] Whether this stands below the client of `session`.
+    fn below(&self, session: &str) -> bool {
+        !self.drawn && self.need.session.as_deref() == Some(session)
     }
 
     fn accepted(&self, given: Given) -> Option<Vec<String>> {
@@ -97,6 +104,19 @@ impl Menus {
 }
 
 impl Calls {
+    /// The session that asks this.
+    pub(super) fn asker(&self, id: &str) -> Option<String> {
+        let calls = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        calls.get(id)?.need.session.clone()
+    }
+
+    /// Whether this can be answered below the client of `session`. One that is gone can, because
+    /// the answer says so.
+    pub(super) fn below(&self, id: &str, session: &str) -> bool {
+        let calls = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        calls.get(id).is_none_or(|call| call.below(session))
+    }
+
     pub(super) fn forget(&self, session: &str) {
         self.0
             .lock()
@@ -121,10 +141,14 @@ impl Calls {
         })
     }
 
-    pub(super) fn append(&self, state: &DaemonState, needs: &mut Vec<Need>) {
+    /// Adds these to the queue, or to what stands below the client of one session.
+    pub(super) fn append(&self, state: &DaemonState, below: Option<&str>, needs: &mut Vec<Need>) {
         self.with_current(state, |active| {
             let mut index = 0;
             for item in active.values() {
+                if below.is_some_and(|session| !item.below(session)) {
+                    continue;
+                }
                 if item.later {
                     needs.push(item.need.clone());
                 } else {
@@ -363,6 +387,8 @@ async fn present(
         wrapper: SessionId(session),
         login: task.account_id,
         need,
+        // OpenCode's own screen has the question from the same server.
+        drawn: wrapper.is_some(),
         field,
         send: Some(send),
         confirm,
@@ -403,6 +429,7 @@ async fn present(
     }
     let _wait = Waiting(state.clone(), id.clone(), false);
     touch(&state);
+    state.approval_controls().wake_question(&task.id);
     let mut close = state.event_log().closing();
     tokio::select! {
         result=tokio::time::timeout(Duration::from_secs(WAIT_SECS),rx)=>result.ok().and_then(Result::ok).map(|values|Json(Selection{id,values})).ok_or(StatusCode::GONE),
