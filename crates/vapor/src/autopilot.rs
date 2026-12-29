@@ -1349,15 +1349,27 @@ fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
-    /// Claude Code waits until the person closes the answer to `/btw`.
-    SideQuestion,
+    /// Claude Code waits at something that has no reader of its own.
+    Titled(String),
     Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
+    /// A title can have words of the project.
+    pub(crate) fn titled(title: &str) -> Self {
+        Self::Titled(vapor_core::secrets::redact_secrets(title))
+    }
+
+    /// Claude Code waits until the person closes this panel.
+    pub(crate) fn behind_panel(title: &str) -> Self {
+        Self::titled(&format!(
+            "Press Esc in this session to close its {title} panel. Its work waits until then."
+        ))
+    }
+
     pub(crate) fn kind(&self) -> AttentionKind {
         match self {
-            Self::Answer | Self::SideQuestion => AttentionKind::Question,
+            Self::Answer | Self::Titled(_) => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
@@ -1365,10 +1377,8 @@ impl ScreenQuestion {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Answer => vapor_proto::CLIENT_QUESTION,
+            Self::Titled(message) => message,
             Self::Permission(message) => message,
-            Self::SideQuestion => {
-                "Press Esc in this session to close its /btw panel. Its work waits until then."
-            }
         }
     }
 }

@@ -98,10 +98,10 @@ use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stag
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
     AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
-    CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
-    VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501, offers_paid_usage,
-    read_account_copy_question_lines, read_approval_request_lines, read_folder_question_lines,
-    shows_draft,
+    ClaudePanel, CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification,
+    StatusFrame, VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501,
+    offers_paid_usage, read_account_copy_question_lines, read_approval_request_lines,
+    read_folder_question_lines, shows_draft,
 };
 
 use crate::approvals::{
@@ -1909,21 +1909,24 @@ impl LivePty {
             Some(ScreenQuestion::Permission(
                 "Asking whether to copy this conversation from another account".into(),
             ))
-        } else if view.side_question
-            // The person can leave it open while nothing waits for it.
-            && (self.reported.as_ref()).is_some_and(ReportedStatuses::unnamed_dialog)
-        {
-            Some(ScreenQuestion::SideQuestion)
-        } else if view.menu
-            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
-            && (self.reported.as_ref())
-                .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
-        {
-            Some(ScreenQuestion::Permission(
-                vapor_proto::CLIENT_CHOICES.into(),
-            ))
         } else {
-            None
+            let reported = self.reported.as_ref();
+            let unnamed = reported.is_some_and(ReportedStatuses::unnamed_dialog);
+            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
+            let menu =
+                view.menu && reported.is_none_or(ReportedStatuses::allows_limit_dialog_beside_work);
+            match &view.panel {
+                // The person can leave it open while nothing waits for it.
+                Some(ClaudePanel::Opened(title)) if unnamed => {
+                    Some(ScreenQuestion::behind_panel(title))
+                }
+                Some(ClaudePanel::Opened(title) | ClaudePanel::Titled(title))
+                    if unnamed || menu =>
+                {
+                    Some(ScreenQuestion::titled(title))
+                }
+                _ => menu.then(|| ScreenQuestion::Permission(vapor_proto::CLIENT_CHOICES.into())),
+            }
         }
     }
 
@@ -10551,6 +10554,8 @@ struct ScreenView {
     account_copy: Option<AccountCopyQuestion>,
     /// The client waits at a menu or a form that no reader above can name.
     menu: bool,
+    /// Claude Code shows a panel or a dialog that no reader above can name.
+    panel: Option<ClaudePanel>,
     /// Claude Code's answer to `/btw` stands in place of its editor until the person closes it.
     side_question: bool,
     /// Claude Code's editor is empty and writes to an open agent or to the person's team. What
@@ -10578,6 +10583,7 @@ impl Default for ScreenView {
             remembered: false,
             account_copy: None,
             menu: false,
+            panel: None,
             side_question: false,
             elsewhere: false,
             at_empty_prompt: false,
@@ -10684,6 +10690,7 @@ impl ScreenView {
                 remembered: false,
                 account_copy: None,
                 menu: false,
+                panel: None,
                 side_question: false,
                 elsewhere: false,
                 at_empty_prompt: false,
@@ -10748,6 +10755,7 @@ impl ScreenView {
                 .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
                 .flatten(),
             menu: false,
+            panel: None,
             side_question: pty.provider == ProviderKind::Claude
                 && vapor_vt::claude_side_question_open(&lines),
             elsewhere: pty.provider == ProviderKind::Claude
@@ -10776,6 +10784,9 @@ impl ScreenView {
             || at_work(classification);
         Self {
             menu: !known && vapor_vt::menu_waits(provider, &lines, cols),
+            panel: (!known && pty.provider == ProviderKind::Claude)
+                .then(|| vapor_vt::claude_panel(&lines, cols))
+                .flatten(),
             ..view
         }
     }

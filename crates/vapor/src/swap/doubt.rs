@@ -89,7 +89,11 @@ impl LivePty {
         limit: impl FnOnce(&Self) -> Option<u64>,
         now: Instant,
     ) -> Option<Doubt> {
+        let reported = self.reported.as_ref();
+        // The client says no more about it than that it is open.
+        let titled = view.panel.is_some() && reported.is_some_and(ReportedStatuses::unnamed_dialog);
         let asks = view.shows_question()
+            || titled
             || is_limit_state(view.classification).is_some()
             || self.stop_screen.get().is_some();
         let works = at_work(view.classification);

@@ -13,7 +13,7 @@ mod allocations;
 use allocations::allocations;
 use vapor_vt::{
     ProviderKind, classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    claude_side_question_open, menu_waits, read_folder_question_lines, samples,
+    claude_panel, claude_side_question_open, menu_waits, read_folder_question_lines, samples,
 };
 
 #[test]
@@ -78,6 +78,7 @@ fn reading_a_screen_allocates_next_to_nothing() {
         let counted = allocations(|| {
             std::hint::black_box(menu_waits(client, &lines, 120));
             std::hint::black_box(claude_side_question_open(&lines));
+            std::hint::black_box(claude_panel(&lines, 120));
             std::hint::black_box(classify_claude_code_lines(&lines));
             std::hint::black_box(classify_codex_lines(&lines));
             std::hint::black_box(classify_antigravity_lines(&lines));
@@ -103,6 +104,7 @@ fn reading_a_screen_allocates_next_to_nothing() {
             .map(str::to_owned)
             .collect();
         let counted = allocations(|| {
+            std::hint::black_box(claude_panel(&lines, 120));
             std::hint::black_box(classify_claude_code_lines(&lines));
             std::hint::black_box(classify_codex_lines(&lines));
             std::hint::black_box(classify_antigravity_lines(&lines));
