@@ -196,6 +196,11 @@ fn a_prompt_from_elsewhere_keeps_its_choice() {
 #[test]
 fn the_limits_of_a_closed_session_win_over_a_folder_that_vapor_picks() {
     const REQUEST: &str = "Fix the upload";
+    let send = |t: &mut Try, text: &str| {
+        t.paste(text);
+        t.press("enter");
+        t.reply(HomeReply::Started { id: "new".into() });
+    };
     // What goes out before the request comes back, and what stands around it.
     for (sent, before, after) in [
         (&[][..], "In orchard.test, ", ""),
@@ -217,9 +222,7 @@ fn the_limits_of_a_closed_session_win_over_a_folder_that_vapor_picks() {
             t.give_back(REQUEST, "old");
             t.press("ctrl+a ctrl+a ctrl+x");
             for text in sent {
-                t.paste(text);
-                t.press("enter");
-                t.reply(HomeReply::Started { id: "new".into() });
+                send(&mut t, text);
             }
             if !before.is_empty() {
                 t.paste(before);
@@ -253,14 +256,25 @@ fn the_limits_of_a_closed_session_win_over_a_folder_that_vapor_picks() {
     let mut t = fresh();
     t.give_back(REQUEST, "old");
     t.press("ctrl+a ctrl+a ctrl+x");
-    t.paste("Look");
-    t.press("enter");
-    t.reply(HomeReply::Started { id: "new".into() });
+    send(&mut t, "Look");
     t.paste("In orchard.test, ");
     t.press("ctrl+y");
     assert_ne!(folder(&t), ORCHARD);
     t.press("ctrl+z");
     assert_eq!(folder(&t), ORCHARD);
+    // A mission hides the folder of the start before. The Enter that takes a model shows it again.
+    let mut t = fresh();
+    t.give_back(REQUEST, "old");
+    t.press("ctrl+a ctrl+a ctrl+x");
+    send(&mut t, "Look");
+    send(&mut t, "fix orchard.test");
+    t.press("@mission space ctrl+y space @sonnet enter");
+    let start = t.sent.last();
+    assert!(
+        matches!(start, Some(HomeRequest::Start { prompt, from, .. })
+            if prompt == REQUEST && from.as_deref() == Some("old")),
+        "{start:?}"
+    );
 }
 
 // [prompt.start]

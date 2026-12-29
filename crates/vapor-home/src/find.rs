@@ -3,7 +3,7 @@
 
 //! The chapters that a search reads, and lines that show which letters it found.
 
-use crate::view::{CellWidth, Piece, Tone};
+use crate::view::{CellWidth, Join, Piece, Tone};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -100,15 +100,15 @@ impl Marked {
         pieces
     }
 
-    /// The line in at most `most` rows. When its first match is further down, they end with the
-    /// row that has it.
-    pub fn rows(&self, tone: Tone, width: usize, most: usize) -> Vec<Vec<Piece>> {
+    /// The line in at most `most` rows, each with how it goes on from the one above. When its
+    /// first match is further down, they end with the row that has it.
+    pub fn rows(&self, tone: Tone, width: usize, most: usize) -> Vec<(Vec<Piece>, Join)> {
         if most == 0 || width == 0 || self.text.is_empty() {
             return Vec::new();
         }
         // A one-row match may need both ellipses on the same line.
         if most == 1 || width < 3 {
-            return vec![self.last(tone, 0, width)];
+            return vec![(self.last(tone, 0, width), Join::Line)];
         }
         // Each edge row can have one ellipsis.
         let rows = wrapped(&self.text, width - 1);
@@ -121,19 +121,24 @@ impl Marked {
             let before = missing(n == from && from > 0);
             let words = self.between(rows[n].clone(), tone);
             let after = missing(n + 1 == to && to < rows.len());
-            before.into_iter().chain(words).chain(after).collect()
+            let join = match n.checked_sub(1).filter(|_| n > from) {
+                Some(above) if rows[above].end == rows[n].start => Join::Word,
+                above => Join::nth(above.map_or(0, |_| 1)),
+            };
+            (before.into_iter().chain(words).chain(after).collect(), join)
         };
         (from..to).map(row).collect()
     }
 
     /// The first line shares its cells with the age and project. Under it the
-    /// entire width is free. Keep offsets in the original title for search.
+    /// entire width is free. Keep offsets in the original title for search. The second line
+    /// says whether it begins inside a word.
     pub(crate) fn title(
         &self,
         tone: Tone,
         first: usize,
         next: usize,
-    ) -> (Vec<Piece>, Option<Vec<Piece>>) {
+    ) -> (Vec<Piece>, Option<(Vec<Piece>, Join)>) {
         if next > 0 && first > 0 && self.text.width() > first {
             let mut end = prefix(&self.text, first);
             if !self.text[end..].starts_with(char::is_whitespace)
@@ -147,9 +152,11 @@ impl Marked {
                 end = space;
             }
             let from = self.text.len() - self.text[end..].trim_start().len();
-            let top = self.between(0..self.text[..end].trim_end().len(), tone);
+            let to = self.text[..end].trim_end().len();
+            let top = self.between(0..to, tone);
             if from < self.text.len() {
-                return (top, Some(self.last(tone, from, next)));
+                let join = if from == to { Join::Word } else { Join::Space };
+                return (top, Some((self.last(tone, from, next), join)));
             }
         }
         (self.last(tone, 0, first), None)
@@ -367,7 +374,7 @@ mod tests {
 
     fn rows(words: &str, width: usize) -> Vec<String> {
         let rows = marked(words).rows(Tone::Dim, width, 2);
-        rows.iter().map(|row| show(row)).collect()
+        rows.iter().map(|(row, _)| show(row)).collect()
     }
 
     #[test]
@@ -400,9 +407,18 @@ mod tests {
         let long: Vec<_> = long
             .rows(Tone::Dim, 13, 9)
             .iter()
-            .map(|r| show(r))
+            .map(|(row, join)| (show(row), *join))
             .collect();
-        assert_eq!(long, ["See src/uplo", "ad/queue.rs:", "1184 here"]);
+        // Whoever copies these rows gets the path in one piece.
+        let row = |text: &str, join| (text.to_owned(), join);
+        assert_eq!(
+            long,
+            [
+                row("See src/uplo", Join::Line),
+                row("ad/queue.rs:", Join::Word),
+                row("1184 here", Join::Word),
+            ]
+        );
     }
 
     // [sessions.search] [screen.widths]
@@ -415,7 +431,7 @@ mod tests {
             How::Start,
         );
         let (_, next) = line.title(Tone::Title, 16, 35);
-        let last = show(&next.unwrap());
+        let last = show(&next.unwrap().0);
         assert!(last.ends_with("[prod]uction"), "{last}");
     }
 
@@ -425,7 +441,8 @@ mod tests {
         fn titles_stay_inside_both_rows(text in r"[a-z 鍵é👩‍🚀]{1,90}", first in 0usize..50, next in 0usize..70) {
             let marked = Marked::default().searched(&text, Text::Title, &Query::new("a"), How::Start);
             let (top, more) = marked.title(Tone::Title, first, next);
-            for (line, width) in [(top,first),(more.unwrap_or_default(),next)] {
+            let more = more.map_or_else(Vec::new, |(more, _)| more);
+            for (line, width) in [(top,first),(more,next)] {
                 prop_assert!(line.iter().map(Piece::width).sum::<usize>() <= width, "{line:?} {width}");
             }
         }

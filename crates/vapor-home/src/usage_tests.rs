@@ -1770,10 +1770,11 @@ fn what_a_login_says_breaks_at_a_comma_where_that_takes_no_more_rows() {
     assert_eq!(rows[0].text(), "5 sessions · 3%/h over 3h");
     assert_eq!(rows[1].text(), "2%/h over 2 days");
     let says = "one two three four, five six seven, eight nine ten";
-    assert_eq!(
-        phrases(says, 26),
-        ["one two three four, five", "six seven, eight nine ten"]
-    );
+    let rows = [
+        ("one two three four, five".into(), Join::Line),
+        ("six seven, eight nine ten".into(), Join::Space),
+    ];
+    assert_eq!(phrases(says, 26), rows);
 }
 
 #[test]

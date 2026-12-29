@@ -7,7 +7,7 @@ use super::*;
 use crate::cursor::Field;
 use unicode_width::UnicodeWidthStr;
 
-type Cell = (u16, u16);
+pub(super) type Cell = (u16, u16);
 
 /// Each place where a person writes, with the text cursor in an empty field. A new one belongs
 /// in this list.
@@ -143,15 +143,15 @@ fn marked(screen: &mut Screen) -> String {
     rows.collect::<Vec<_>>().join("|")
 }
 
-fn down(screen: &mut Screen, (col, row): Cell, ms: u64) {
+pub(super) fn down(screen: &mut Screen, (col, row): Cell, ms: u64) {
     screen.input(Input::Press { col, row }, ms);
 }
 
-fn drag(screen: &mut Screen, (col, row): Cell, ms: u64) {
+pub(super) fn drag(screen: &mut Screen, (col, row): Cell, ms: u64) {
     screen.input(Input::Drag { col, row }, ms);
 }
 
-fn up(screen: &mut Screen, (col, row): Cell, ms: u64) {
+pub(super) fn up(screen: &mut Screen, (col, row): Cell, ms: u64) {
     screen.input(Input::Release { col, row }, ms);
 }
 
@@ -164,7 +164,7 @@ fn select(screen: &mut Screen, words: &str, ms: u64) {
 }
 
 /// What the screen put on the clipboard since the last time.
-fn copied(screen: &mut Screen) -> Vec<String> {
+pub(super) fn copied(screen: &mut Screen) -> Vec<String> {
     screen.frame();
     let copies = screen
         .effects()
@@ -176,7 +176,7 @@ fn copied(screen: &mut Screen) -> Vec<String> {
     copies.collect()
 }
 
-fn key(screen: &mut Screen, code: Code, ctrl: bool, ms: u64) {
+pub(super) fn key(screen: &mut Screen, code: Code, ctrl: bool, ms: u64) {
     screen.input(
         Input::Key(Key {
             ctrl,
@@ -391,7 +391,7 @@ fn a_press_that_moves_the_text_goes_on_from_its_letter() {
 
 // [screen.select]
 #[test]
-fn a_pointer_that_slips_selects_nothing_and_a_wheel_ends_the_press() {
+fn a_pointer_that_slips_selects_nothing_and_the_wheel_ends_no_drag() {
     for (name, mut screen) in fields() {
         let screen = &mut screen;
         screen.input(Input::Paste("fix the upload".into()), 10_000);
@@ -415,8 +415,36 @@ fn a_pointer_that_slips_selects_nothing_and_a_wheel_ends_the_press() {
         screen.input(Input::Wheel { by: 1, col, row }, 14_100);
         screen.input(Input::Wheel { by: -1, col, row }, 14_200);
         drag(screen, (at.0 + 4, at.1), 14_400);
+        assert_eq!(marked(screen), "xuplo", "{name}");
+        up(screen, (at.0 + 4, at.1), 14_500);
+        // A second click in the same place would mean another word by now.
+        let (at, _) = cells(screen, "fix");
+        for ms in [16_000, 16_200] {
+            down(screen, at, ms);
+            up(screen, at, ms + 50);
+            screen.input(Input::Wheel { by: 0, col, row }, ms + 100);
+        }
         assert_eq!(marked(screen), "", "{name}");
     }
+
+    // In a short window the queue scrolls under a pointer that rests, and the selection goes on
+    // to where that is.
+    let mut home = sample::busy();
+    home.needs.retain(|need| need.reply == Reply::Text);
+    let mut screen = opened(home, true, 80, 12);
+    let screen = &mut screen;
+    press(screen, Code::Down, 1_000);
+    screen.input(Input::Paste("one\ntwo\nthree\nfour".into()), 1_500);
+    let (at, _) = cells(screen, "one");
+    let (_, (col, row)) = cells(screen, "two");
+    down(screen, at, 2_000);
+    drag(screen, (col, row), 2_200);
+    assert_eq!(cells(screen, "three").0.1, row + 1);
+    screen.input(Input::Wheel { by: 1, col, row }, 2_300);
+    assert_eq!(cells(screen, "three").0.1, row);
+    up(screen, (col, row), 2_600);
+    key(screen, Code::Copy, false, 4_000);
+    assert_eq!(copied(screen), ["one\ntwo\nthr"]);
 }
 
 // [screen.select]
@@ -584,6 +612,7 @@ fn quick_taps_on_the_words_about_a_selection_count_as_one() {
     };
     let ids = ["selection/copy", "selection/cut", "selection/back"];
     let mut tried = std::collections::BTreeSet::new();
+    let mut widths = std::collections::BTreeSet::new();
     // Each field gets each button in a narrow pane and in a wide one.
     for (n, cols) in [24, 40, 60, 80, 120, 240].into_iter().enumerate() {
         for (field, (name, mut screen)) in fields().into_iter().enumerate() {
@@ -602,6 +631,7 @@ fn quick_taps_on_the_words_about_a_selection_count_as_one() {
                 continue;
             };
             tried.insert((name, id));
+            widths.insert((cols, id));
             let mut once = None;
             for ms in [12_000, 12_150, 12_300, 12_600] {
                 down(screen, at, ms);
@@ -618,6 +648,7 @@ fn quick_taps_on_the_words_about_a_selection_count_as_one() {
     }
     // The three replies have no button that puts a cut back.
     assert_eq!(tried.len(), 27, "{tried:?}");
+    assert_eq!(widths.len(), 18, "{widths:?}");
 }
 
 // [screen.select] [screen.tap]
@@ -783,7 +814,13 @@ fn nothing_reaches_the_draft_that_a_reader_hides() {
             for input in &act {
                 screen.input(input.clone(), ms);
             }
-            assert_eq!(copied(screen), NONE, "{ended} {cols} {act:?}");
+            // A drag copies words that stand there, and Esc ends their highlight.
+            for words in copied(screen) {
+                // The screen draws a heading in capitals.
+                let stands = before.to_lowercase().contains(&words.to_lowercase());
+                assert!(act.len() == 3 && stands, "{act:?} {words:?}");
+                press(screen, Code::Esc, ms + 500);
+            }
             assert_eq!(text(screen), before, "{ended} {cols} {act:?}");
         }
 
@@ -1014,4 +1051,4 @@ fn a_drag_goes_on_when_the_last_words_come() {
     assert_eq!(draft(screen), "one two three four and more");
 }
 
-const NONE: [&str; 0] = [];
+pub(super) const NONE: [&str; 0] = [];

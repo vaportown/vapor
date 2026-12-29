@@ -10,7 +10,7 @@ use crate::ends;
 use crate::fit::Token;
 use crate::picker::{Hit, around, shown, tail, thumb};
 use crate::run::Event;
-use crate::view::{CellWidth, Code, Cx, Foot, Key, LIST, Line, Piece, Tap, Tone, wrap};
+use crate::view::{CellWidth, Code, Cx, Foot, Key, LIST, Line, Piece, Tap, Tone};
 use std::sync::{Arc, OnceLock, Weak, mpsc::Sender};
 use vapor_proto::home::OpenRouterModel;
 
@@ -183,11 +183,7 @@ impl Search {
             return lines;
         }
         if let Some(Err(why)) = self.answer.get() {
-            lines.extend(
-                wrap(why, width, 0)
-                    .into_iter()
-                    .map(|text| Line::new(LIST, vec![Piece::new(Tone::Low, text)])),
-            );
+            lines.extend(Line::flow(LIST, Tone::Low, why, width));
             return lines;
         }
         let models = &self.found.models;

@@ -783,6 +783,49 @@ fn a_highlight_that_moves_to_a_folded_session_puts_every_tile_in_place_at_once()
     walk(1, Just((here, day(0, [0, 1, 0, 0]), acts, false)));
 }
 
+// [screen.select] [screen.fast]
+#[test]
+fn the_words_about_a_selection_go_with_its_text() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = |counts| Day {
+        home: 0,
+        words: Vec::new(),
+        counts,
+    };
+    let (quiet, busy) = (day([0; 4]), day([0, 0, 0, 5]));
+    for (first, then) in [
+        // Another day has other words in this place.
+        (&busy, vec![Act::Day(quiet.clone()), Act::Wait(400)]),
+        (
+            &quiet,
+            vec![Act::Day(busy.clone()), Act::Wait(262), Act::Wait(138)],
+        ),
+        // Another press leaves them until the button goes up.
+        (
+            &quiet,
+            vec![Act::Wait(500), Act::Press(0, 0), Act::Release(0, 0)],
+        ),
+        (
+            &quiet,
+            vec![
+                Act::Wait(500),
+                Act::Press(0, 0),
+                Act::Wait(500),
+                Act::Point(0, 5),
+            ],
+        ),
+    ] {
+        let mut acts = vec![Act::Press(0, 0), Act::Release(0, 2)];
+        acts.extend(then);
+        walk(1, Just((here.clone(), first.clone(), acts, false)));
+    }
+}
+
 /// What setup finds, the first day, what happens then, and whether there are pictures.
 type Way = (Here, Day, Vec<Act>, bool);
 
@@ -861,14 +904,22 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
                 screen.scroll.free || screen.tiles.scroll.free || screen.missions.scroll.free || screen.help.is_some()
             };
             screen.stale = true;
+            let reads = screen.selection.reads();
             let frame = screen.frame();
             prop_assert_eq!(&kept, frame);
             let shown = Canvas::new(frame, rows, &theme).grid.text();
-            // Only the field that somebody types in shows a selection, and all of it at once.
+            // One text at a time shows a selection: the field that somebody types in, and all of
+            // it at once, or a text to read, in its own column.
             let typed = frame.rows.iter().find(|row| row.cursor.is_some());
+            let mut column = None;
             for row in frame.rows.iter().filter(|row| row.selected.is_some()) {
-                prop_assert_eq!(typed.map(Row::item), Some(row.item()), "{:?}", so_far);
-                prop_assert!(typed.is_some_and(|typed| typed.selected.is_some()), "{:?}", so_far);
+                if reads {
+                    let here = (row.region, row.margins.from);
+                    prop_assert_eq!(*column.get_or_insert(here), here, "{:?}", so_far);
+                } else {
+                    prop_assert_eq!(typed.map(Row::item), Some(row.item()), "{:?}", so_far);
+                    prop_assert!(typed.is_some_and(|typed| typed.selected.is_some()), "{:?}", so_far);
+                }
                 prop_assert!(row.selected.iter().all(|part| part.end <= row.margins.end()));
             }
             if cols >= 20 && rows >= 8 && !freely {
@@ -3561,6 +3612,7 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
 }
 
 mod columns;
+mod reading;
 mod replies;
 mod selection;
 mod updates;

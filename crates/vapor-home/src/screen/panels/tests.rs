@@ -38,13 +38,17 @@ fn document(choices: bool) -> Document {
 }
 
 fn item(choices: bool) -> View {
+    view(document(choices))
+}
+
+fn view(document: Document) -> View {
     let mut v = View::default();
     v.submit(
         "writer",
         Submission {
             base: 0,
             publish: false,
-            document: document(choices),
+            document,
         },
         sample::NOW,
     )
@@ -64,6 +68,20 @@ fn screen(cols: u16, rows: u16, view: &View) -> Screen {
     s.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 1);
     s.learned(1);
     s.frame();
+    s
+}
+
+/// A view, open at these notes about one of its rows.
+pub(in crate::screen) fn notes(cols: u16, words: &str) -> Screen {
+    let mut document = document(false);
+    document
+        .rows
+        .iter_mut()
+        .for_each(|row| row.note = words.into());
+    let mut view = view(document);
+    let mut s = screen(cols, 40, &view);
+    open(&mut s, &mut view);
+    tap(&mut s, "row/search");
     s
 }
 
@@ -367,12 +385,15 @@ fn the_same_reader_handles_split_terminal_taps_and_kitty_bars() {
         panic!("{}", draw(&mut screen))
     };
     // The blank line below a narrow row belongs to the same finger target.
-    let bytes = format!("\x1b[<0;{};{}M", col + 1, row + 2);
+    let (x, y) = (col + 1, row + 2);
+    let bytes = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
     for b in bytes.bytes() {
         parser.feed(&[b], &mut keys);
     }
-    assert_eq!(keys.len(), 1);
-    send(&mut screen, keys.pop().unwrap());
+    assert_eq!(keys.len(), 2, "the button goes down and up");
+    for key in keys.drain(..) {
+        send(&mut screen, key);
+    }
     respond(&mut screen, &mut view);
     let rich = Theme {
         pictures: true,

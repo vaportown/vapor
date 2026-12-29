@@ -15,8 +15,8 @@ use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, LIST, Line, Part, Piece, Then, Tiles,
-    Tone, Which, cut, wrap,
+    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Join, Key, LIST, Line, Part, Piece, Then,
+    Tiles, Tone, Which, cut, flow,
 };
 use crate::{controls, first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
@@ -35,6 +35,7 @@ mod idle;
 mod letters;
 mod panels;
 mod preview;
+mod reading;
 mod sections;
 mod selection;
 mod tabs;
@@ -501,7 +502,7 @@ impl Screen {
         self.side.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
         self.keep_focus();
-        self.end_press();
+        self.resized();
         self.stale = true;
     }
 
@@ -539,7 +540,7 @@ impl Screen {
             self.side.feed.wake_at(),
             self.idle.wake_at(),
             self.update_until,
-            self.words_due,
+            self.words_due.map(|due| due.max(self.still_until)),
             self.look.due,
             self.letters.wake_at(),
             self.selection.wake_at(),
@@ -903,9 +904,19 @@ impl Screen {
         if std::mem::take(&mut self.ticked) && !self.stale {
             (self.by_daemon, self.stale) = (true, true);
         }
-        if !std::mem::take(&mut self.stale) {
-            return &self.frame;
+        if std::mem::take(&mut self.stale) {
+            let by_daemon = self.by_daemon;
+            if self.lay_out() {
+                self.by_daemon = by_daemon;
+                self.lay_out();
+            }
         }
+        &self.frame
+    }
+
+    /// Says whether what was selected of a text to read isn't there any more. Only the new rows
+    /// show that, and the words about it stand among them, so they need to be laid out once more.
+    fn lay_out(&mut self) -> bool {
         for part in &mut self.parts {
             if part.misheard() {
                 self.unread = Some(Since::Pending);
@@ -919,8 +930,7 @@ impl Screen {
         if self.replies.open() && self.panel.is_none() && self.columns.side.is_none() {
             let last = std::mem::replace(&mut self.frame, Frame::empty(self.cols));
             self.draw_detail();
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         if self.panel.is_some() {
             self.watch(InView {
@@ -929,13 +939,11 @@ impl Screen {
             });
             let frame = self.panel_frame();
             let last = std::mem::replace(&mut self.frame, frame);
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         if let Some(last) = self.prepare_help() {
             self.foot();
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         let open = self.open_part();
         if open != self.open {
@@ -1000,9 +1008,9 @@ impl Screen {
         // Keep the live fields of the compared rows current while reviewing them.
         self.want();
         self.render_layout(&last);
-        self.replaced(last);
+        let ended = self.replaced(last);
         if self.reviewing() {
-            return &self.frame;
+            return ended;
         }
         if let Some(tap) = self.parts[Which::Prompt as usize].flashes(&self.home) {
             let mut rows = self.frame.rows.iter();
@@ -1014,17 +1022,33 @@ impl Screen {
             let flash = spot.map(|(from, cells)| Effect::Flash(from, cells));
             self.effects.extend(flash);
         }
-        &self.frame
+        ended
     }
 
     /// The frame is laid out in the place of the last one. If the person saw that one, a tap can
-    /// be about it.
-    fn replaced(&mut self, last: Frame) {
+    /// be about it. Says whether what was selected is gone with it.
+    fn replaced(&mut self, last: Frame) -> bool {
+        let ended = self.reread();
         let targets = self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
-        if self.shown_at.take().is_some() {
+        // A quick click that waits for the button to go up is about the frame before its press.
+        let keeps = |shown| self.before.is_some() && self.selection.waits_since(shown, self.ms);
+        if self.shown_at.take().is_some_and(|shown| !keeps(shown)) {
             self.before = Some((last, targets));
         }
+        ended
+    }
+
+    /// The frame before this one, if the person hadn't seen this one yet at that time.
+    fn unseen(&self, arrived: u64) -> Option<&(Frame, Targets)> {
+        let unseen = self.shown_at.is_none_or(|at| arrived < at);
+        self.before.as_ref().filter(|_| unseen)
+    }
+
+    /// The frame that the person saw at that time, and what a tap there did.
+    fn seen(&self, arrived: u64) -> (&Frame, &Targets) {
+        let before = self.unseen(arrived).map(|(f, t)| (f, t));
+        before.unwrap_or((&self.frame, &self.targets))
     }
 
     /// Lays out what has changed. The person saw the rows as they were before a new second, so it
@@ -1147,8 +1171,9 @@ impl Screen {
         let mut words = Vec::new();
         let mut say = |key: &str, tone, text: &str| {
             let rows = few(text, width, most).into_iter();
-            words.extend(rows.map(|row| Line {
+            words.extend(rows.map(|(row, join)| Line {
                 tap: (key == END_PASTE).then(|| crate::view::Tap(END_PASTE.into())),
+                join,
                 ..Line::new(key, vec![Piece::new(tone, row)])
             }));
             if key == queue::FINISHED
@@ -2498,7 +2523,8 @@ impl Screen {
     }
 
     fn paste(&mut self, text: &str) {
-        if self.replies.paste(text) {
+        let stopped = self.paste_stopped();
+        if self.replies.paste(text, !stopped) {
             return;
         }
         self.still_until = self.ms + HOLD;
@@ -2510,7 +2536,6 @@ impl Screen {
         self.missions.scroll.follow();
         (self.side.pointed, self.pointer) = (None, None);
         self.hush();
-        let stopped = self.paste_stopped();
         let insert = |screen: &mut Self| {
             let cx = screen.cx(screen.focus);
             let field = &mut screen.parts[screen.focus as usize];
@@ -2535,9 +2560,8 @@ impl Screen {
         self.still_until = self.ms + HOLD;
         self.touched = true;
         // The rows may have moved since the frame that the person saw. The tap is about that one.
-        let unseen = self.shown_at.is_none_or(|at| arrived < at);
-        let before = self.before.as_ref().filter(|_| unseen);
-        let (frame, targets) = before.map_or((&self.frame, &self.targets), |(f, t)| (f, t));
+        let before = self.unseen(arrived);
+        let (frame, targets) = self.seen(arrived);
         let hit = targets::hit(frame, col, row);
         let empty = hit
             .is_none()
@@ -2548,9 +2572,6 @@ impl Screen {
                 .is_some_and(|hit| check(targets, hit.row, arrived))
         };
         let (settled, read) = (is(Targets::settled), is(Targets::has_read));
-        let foot = hit
-            .as_ref()
-            .is_some_and(|hit| frame.rows[hit.row].form == Form::Foot);
         let now = hit.as_ref().and_then(|hit| self.still_there(hit, before));
         if let Some(notice) = self.paste_notice.take() {
             let there = hit
@@ -2573,9 +2594,6 @@ impl Screen {
         let repeated = self.pressed_again(arrived);
         self.pressed = Some(arrived);
         self.quitting = false;
-        if foot && self.selection.taps_again(arrived) {
-            return;
-        }
         // Somebody aimed at what stood here before the words came.
         if self.unread.is_some_and(|since| !since.held(arrived)) {
             return;
@@ -3007,7 +3025,7 @@ impl Screen {
         }
         self.poll_detail();
         self.try_show_need();
-        if self.words_due.is_some_and(|due| ms >= due) {
+        if ms >= self.still_until && self.words_due.is_some_and(|due| ms >= due) {
             (self.by_daemon, self.stale) = (true, true);
         }
     }
@@ -3554,11 +3572,11 @@ fn heading(lines: &[Line]) -> usize {
 }
 
 /// The words in at most this many rows.
-fn few(words: &str, width: usize, most: usize) -> Vec<String> {
-    let mut rows = wrap(words, width, 0);
+fn few(words: &str, width: usize, most: usize) -> Vec<(String, Join)> {
+    let mut rows = flow(words, width, 0);
     if rows.len() > most {
         rows.truncate(most);
-        if let Some(last) = rows.last_mut() {
+        if let Some((last, _)) = rows.last_mut() {
             *last = cut(&format!("{last}…"), width);
         }
     }

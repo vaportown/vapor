@@ -27,11 +27,7 @@ fn draft(width: u16, tall: bool) -> Stack {
     )
     .rows(width, tall, true);
     let mut board = Vec::new();
-    let mut add = |tone, text: &str| {
-        for row in crate::view::wrap(text, usize::from(width), 0) {
-            board.push(Line::new("issue", vec![Piece::new(tone, row)]));
-        }
-    };
+    let mut add = |tone, text: &str| board.extend(Line::flow("issue", tone, text, width.into()));
     add(Tone::Dim, "Edit and post on GitHub. Esc cancels.\n\n");
     add(Tone::Text, &crate::bug::body());
     add(Tone::Dim, "Report security problems privately");
@@ -260,13 +256,9 @@ impl Screen {
                     )),
                 };
                 if let Some(words) = notice {
-                    let lines = super::wrap(&words, main.width.saturating_sub(2).into(), 0);
-                    keys.board.splice(
-                        0..0,
-                        lines
-                            .into_iter()
-                            .map(|text| Line::new("update", vec![Piece::new(Tone::Changed, text)])),
-                    );
+                    let width = main.width.saturating_sub(2).into();
+                    let lines = Line::flow("update", Tone::Changed, &words, width);
+                    keys.board.splice(0..0, lines);
                 }
                 keys.place_in(main, high, &mut help.keys)
             }

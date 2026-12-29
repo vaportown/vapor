@@ -243,6 +243,26 @@ pub enum Metadata {
     Word(usize),
 }
 
+/// How a row goes on from the one above it. A column breaks the lines of a text, and a copy has
+/// the lines without the breaks. Blanks at the start of a row that goes on only show that it does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Join {
+    /// A line begins here.
+    #[default]
+    Line,
+    /// The line goes on after a space that no row shows.
+    Space,
+    /// The line goes on in the middle of a word.
+    Word,
+}
+
+impl Join {
+    /// For the nth row of one line that breaks only at spaces.
+    pub(crate) const fn nth(n: usize) -> Self {
+        if n == 0 { Self::Line } else { Self::Space }
+    }
+}
+
 /// One row. The loop cuts `left` with an ellipsis before it touches `right`.
 ///
 /// A row that begins with a pill starts one cell early, and one that ends with a pill ends one
@@ -286,6 +306,17 @@ pub struct Line {
     pub form: Form,
     /// The heading belongs to the part with the highlight.
     pub lit: bool,
+    /// Text of more than one row says here where its lines begin.
+    pub join: Join,
+    /// Its number among the rows that scroll together, from the first one of them on. The screen
+    /// gives it out, and a row that stands still has none.
+    pub nth: Option<usize>,
+    /// So many pieces at the start of `left` are a label in a column of its own. The text of the
+    /// row begins after them.
+    pub label: usize,
+    /// The rows out of view that the line on this row goes on in, for whoever selects all of it.
+    /// The screen adds them.
+    pub beyond: Vec<Line>,
 }
 
 impl Line {
@@ -310,6 +341,26 @@ impl Line {
     pub fn right(mut self, right: Vec<Piece>) -> Self {
         self.right = right;
         self
+    }
+
+    #[must_use]
+    pub const fn joined(mut self, join: Join) -> Self {
+        self.join = join;
+        self
+    }
+
+    /// The first `pieces` of the row are a label in a column of its own.
+    #[must_use]
+    pub const fn labelled(mut self, pieces: usize) -> Self {
+        self.label = pieces;
+        self
+    }
+
+    /// The rows of a text in one tone. Whoever selects a command or a path in them copies it in
+    /// one piece.
+    pub fn flow(key: &str, tone: Tone, text: &str, width: usize) -> Vec<Self> {
+        let line = |(row, join)| Self::new(key, vec![Piece::new(tone, row)]).joined(join);
+        flow(text, width, 0).into_iter().map(line).collect()
     }
 
     #[must_use]
@@ -983,6 +1034,13 @@ pub fn cut(text: &str, width: usize) -> String {
 /// only when the word is longer than a row. A row that continues the one above starts with
 /// `hang` spaces, which shows that a command goes on.
 pub fn wrap(text: &str, width: usize, hang: usize) -> Vec<String> {
+    let rows = flow(text, width, hang).into_iter();
+    rows.map(|(row, _)| row).collect()
+}
+
+/// The rows of [`wrap`], each with how it goes on from the one above. Whoever selects some of them
+/// gets the lines of the text back.
+pub fn flow(text: &str, width: usize, hang: usize) -> Vec<(String, Join)> {
     let width = width.max(1);
     let hang = hang.min(width.saturating_sub(2));
     let mut rows = Vec::new();
@@ -990,6 +1048,7 @@ pub fn wrap(text: &str, width: usize, hang: usize) -> Vec<String> {
         let paragraph = paragraph.replace('\t', "    ");
         let mut rest = paragraph.as_str();
         let mut row = String::new();
+        let mut join = Join::Line;
         let mut used = 0;
         let mut words = false;
         let mut gap = "";
@@ -1004,13 +1063,16 @@ pub fn wrap(text: &str, width: usize, hang: usize) -> Vec<String> {
             }
             let cells = run.width();
             if words && cells <= width - hang && used + gap.width() + cells > width {
-                rows.push(std::mem::replace(&mut row, " ".repeat(hang)));
+                rows.push((std::mem::replace(&mut row, " ".repeat(hang)), join));
+                join = Join::Space;
                 used = hang;
                 gap = "";
             }
             for (g, cells) in letters(gap).chain(letters(run)) {
                 if used + cells > width && used > hang {
-                    rows.push(std::mem::replace(&mut row, " ".repeat(hang)));
+                    rows.push((std::mem::replace(&mut row, " ".repeat(hang)), join));
+                    let blank = g.trim().is_empty();
+                    join = if blank { Join::Space } else { Join::Word };
                     used = hang;
                 }
                 row.push_str(g);
@@ -1019,10 +1081,10 @@ pub fn wrap(text: &str, width: usize, hang: usize) -> Vec<String> {
             words = true;
             gap = "";
         }
-        rows.push(row);
+        rows.push((row, join));
     }
     if rows.is_empty() {
-        rows.push(String::new());
+        rows.push(Default::default());
     }
     rows
 }
@@ -1107,11 +1169,42 @@ mod tests {
             }
         }
 
+        /// Only the number of blanks between two words can change, and those at the end of a line.
+        #[test]
+        fn the_rows_of_a_text_give_its_lines_back(
+            text in r"[a-z./ \n鍵é👩‍🚀-]{0,120}",
+            width in 2usize..40,
+            hang in 0usize..4,
+        ) {
+            let mut lines: Vec<String> = Vec::new();
+            for (row, join) in flow(&text, width, hang) {
+                match (join, lines.last_mut()) {
+                    (Join::Line, _) => lines.push(row),
+                    (join, line) => {
+                        let line = line.expect("only a line can go on");
+                        line.push_str(if join == Join::Space { " " } else { "" });
+                        line.push_str(row.trim_start_matches(' '));
+                    }
+                }
+            }
+            let indent = |line: &str| line.len() - line.trim_start().len();
+            let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+            let given: Vec<_> = if text.is_empty() { vec![""] } else { text.lines().collect() };
+            prop_assert_eq!(lines.len(), given.len());
+            for (back, line) in lines.iter().zip(given) {
+                prop_assert_eq!(words(back), words(line));
+                // An indent that is wider than a row can't stay whole.
+                if !line.trim().is_empty() && indent(line) <= width {
+                    prop_assert_eq!(indent(back), indent(line));
+                }
+            }
+        }
+
         /// Plain letters take a shorter way. It must not change what belongs together, also beside
         /// marks, joiners, flags, parts of a syllable, and line ends.
         #[test]
         fn plain_letters_are_those_of_unicode(
-            text in r"([a-z ~\r\n\t\x00\x7f]|[\x{301}\x{200d}\x{fe0f}\x{600}\x{903}\x{e33}\x{94d}]|[鍵éक가가🇧🇷👩🚀☺]){0,24}",
+            text in r"([a-z0-9#* ~\r\n\t\x00\x7f]|[\x{20e3}\x{301}\x{200d}\x{fe0f}\x{600}\x{903}\x{e33}\x{94d}]|[鍵éक가가🇧🇷👩🚀☺]){0,24}",
         ) {
             let width = unicode_width::UnicodeWidthStr::width;
             let whole: Vec<_> = text.graphemes(true).map(|g| (g, width(g))).collect();
