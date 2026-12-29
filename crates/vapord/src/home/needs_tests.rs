@@ -1817,7 +1817,7 @@ async fn a_cancelled_question_withdrawal_wakes_the_screen() {
     {
         // Submit the job, but drop the HTTP handler before the job can run.
         let _block = state.report_lock();
-        let mut last = Box::pin(call(json!({"session_id":"q1","instance":INSTANCE,
+        let mut last = std::pin::pin!(call(json!({"session_id":"q1","instance":INSTANCE,
             "took":{"id":1,"pressed":false}})));
         assert!(
             last.as_mut()
