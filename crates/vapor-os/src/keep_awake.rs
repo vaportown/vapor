@@ -512,8 +512,8 @@ mod platform {
 
         #[test]
         fn a_program_that_ends_leaves_the_same_requests_for_a_while() {
-            // Another run of this test on the same Mac looks for its own.
-            let seconds = 30 + std::process::id() % 90;
+            // A real one takes 60 seconds, and another run of this test looks for its own.
+            let seconds = 61 + std::process::id() % 90;
             // Keep unlocked, and a wait for a reset. The third request is somebody else's.
             let script = "for flag in -di -s; do /usr/bin/caffeinate $flag -w $$ & done
                 /usr/bin/caffeinate -w $$ -m & exec /bin/cat";

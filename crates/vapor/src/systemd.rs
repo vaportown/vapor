@@ -223,13 +223,16 @@ pub fn stop() -> Result<(), String> {
 
 pub fn uninstall(unit_path: &Path) -> Result<(), String> {
     let _ = systemctl(&["disable", UNIT]);
-    // Without its file, an open screen can't start the service again.
-    if unit_path.exists() {
+    // Without its file, an open screen can't start the service again. It ends in any case.
+    let removed = if unit_path.exists() {
         std::fs::remove_file(unit_path)
-            .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))?;
-    }
+            .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))
+    } else {
+        Ok(())
+    };
     let _ = end();
     let _ = systemctl(&["daemon-reload"]);
+    removed?;
     println!("Uninstalled `{UNIT}` ({}).", unit_path.display());
     Ok(())
 }

@@ -67,7 +67,7 @@ case "$*" in
     if [ "$MANAGED_STATE" = stopped ]; then echo ActiveState=inactive; echo MainPID=0
     else echo ActiveState=active; echo "MainPID=$MANAGED_PID"; fi;;
   *bootout*|*' stop '*)
-    if [ -f "$SERVICE_FILE" ]; then echo "$*" >> "$RESTART_LOG"; else echo "$* without its file" >> "$RESTART_LOG"; fi
+    if [ -e "$SERVICE_FILE" ]; then echo "$*" >> "$RESTART_LOG"; else echo "$* without its file" >> "$RESTART_LOG"; fi
     if [ -f "$RESTART_LOG.canceled" ]; then rm "$RESTART_LOG.canceled"; exit 1; fi;;
   *restart*|*kickstart*|*start*|*bootstrap*) echo "$*" >> "$RESTART_LOG";;
   *) exit 1;;
@@ -82,12 +82,17 @@ esac
                MANAGED_PID=str(os.getpid()), RESTART_LOG=str(root / 'actions'))
     routes['/v1/health'] = (200, {'status': 'ok', 'version': '0.7.10'})
 
-    def end(verb, path=env['PATH']):
+    def end(verb, path=env['PATH'], stuck=False):
         """`stop` or `uninstall`, and how the service manager was asked to end the service."""
-        service_file.write_text('<plist><dict/></plist>' if mac else '[Service]\n')
+        if stuck:
+            service_file.mkdir()
+        else:
+            service_file.write_text('<plist><dict/></plist>' if mac else '[Service]\n')
         (root / 'actions').write_text('')
         proc = subprocess.run([binary, 'daemon', verb], env={**env, 'PATH': path}, capture_output=True, text=True, timeout=12)
-        assert service_file.exists() == (verb == 'stop'), proc.stderr
+        assert service_file.exists() == (stuck or verb == 'stop'), proc.stderr
+        if stuck:
+            service_file.rmdir()
         return proc, (root / 'actions').read_text().splitlines()
 
     def check(allow, words=(), force=False):
@@ -114,9 +119,11 @@ esac
                     assert len(calls) == 1 and calls[0].split()[0] == action and '-k' not in calls[0].split(), calls
             env['MANAGED_STATE'] = 'running'
         # The service ends a while after `bootout` returns, and an open screen can start it once more in that time. With
-        # systemd that cancels the stop. A start right after these two has to find nothing that still runs.
+        # systemd that cancels the stop. A start right after these two has to find nothing that still runs. The service
+        # ends also when its file can't be removed.
         ending = f'bootout gui/{os.getuid()}/town.vapor.vapord' if mac else '--user stop vapord.service'
-        for verb, asked in (('stop', ending), ('uninstall', f'{ending} without its file')):
+        commands = (('stop', False, ending), ('uninstall', False, f'{ending} without its file'), ('uninstall', True, ending))
+        for verb, stuck, asked in commands:
             for seen in ([7, 7, 7], [7, 7, 8, 8]) if mac else ([7], [7, 8]):
                 sequence, reads = root / 'actions.sequence', root / 'actions.reads'
                 if mac:
@@ -124,8 +131,8 @@ esac
                     reads.write_text('')
                 elif len(seen) == 2:
                     (root / 'actions.canceled').touch()
-                ended, calls = end(verb)
-                assert ended.returncode == 0, ended.stderr
+                ended, calls = end(verb, stuck=stuck)
+                assert (ended.returncode != 0) == ('failed to remove' in ended.stderr) == stuck, ended.stderr
                 assert calls == [asked] * len(set(seen)), (verb, seen, calls)
                 if mac:
                     looks = len(reads.read_text().splitlines())

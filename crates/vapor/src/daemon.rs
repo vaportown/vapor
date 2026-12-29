@@ -734,18 +734,20 @@ pub fn uninstall_daemon() -> Result<(), String> {
         let plist_path = default_plist_path(&home);
         let service = launchctl_service_target()?;
 
-        // Without its file, an open screen can't start the service again.
-        if plist_path.exists() {
+        // Without its file, an open screen can't start the service again. It ends in any case.
+        let removed = if plist_path.exists() {
             fs::remove_file(&plist_path)
-                .map_err(|e| format!("failed to remove plist `{}`: {e}", plist_path.display()))?;
-        }
+                .map_err(|e| format!("failed to remove plist `{}`: {e}", plist_path.display()))
+        } else {
+            Ok(())
+        };
         let ended = bootout_launch_agent(&service);
         // The screen writes these out, and nothing else would take them away.
-        vapor_home::voice::remove()
-            .map_err(|e| format!("couldn't remove the program that listens: {e}"))?;
-        vapor_home::guide::remove()
-            .map_err(|e| format!("couldn't remove the setup guide helper: {e}"))?;
-        ended?;
+        let voice = vapor_home::voice::remove()
+            .map_err(|e| format!("couldn't remove the program that listens: {e}"));
+        let guide = vapor_home::guide::remove()
+            .map_err(|e| format!("couldn't remove the setup guide helper: {e}"));
+        removed.and(ended).and(voice).and(guide)?;
         println!(
             "Uninstalled LaunchAgent `{LAUNCH_AGENT_LABEL}` ({}).",
             plist_path.display()
