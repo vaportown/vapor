@@ -209,7 +209,8 @@ def usage(home):
     begins = now + resets * 3600 - week
     with sqlite3.connect(home.root / ".local/share/vapor/vapor.db") as db:
         db.execute("delete from usage_readings")
-        times = range(begins + 60, now - 300, 1800)
+        # The used part rises between two readings, a quarter of an hour from the edge of the three hours that the rate counts.
+        times = range(begins + 960, now - 300, 1800)
         for name in names:
             db.executemany("insert into usage_readings values (?,?,?,?,?,?,?,?)",
                            [(name, at, min(at + 1740, now - 200), round(100 * used * (n + 1) / len(times)), begins + week, week, None, None) for n, at in enumerate(times)])
@@ -238,7 +239,7 @@ def usage(home):
         after = counted(me)
         home.say(f"after the {time_} update:", after)
         for client, seen in after.items():  # The two logins have the same readings.
-            home.check(all(seen) and all(abs(a - b) <= 1 for a, b in zip(seen, whole)), f"after the {time_} update {client} has {seen} and not {whole}")
+            home.check(all(seen) and seen[:3] == whole[:3] and abs(seen[3] - whole[3]) <= 1, f"after the {time_} update {client} has {seen} and not {whole}")
         until(lambda: screen.text().count("empty ~") == 2, lambda: f"the heading doesn't say when each client is empty: {screen.text()[-300:]}")
         screen.picture(f"closed-{time_}")
         screen.tap("USAGE")
@@ -251,5 +252,5 @@ def usage(home):
             me.go_back()
             back = counted(me)
             home.say("back in 0.8.20:", back)
-            home.check(all(one[:3] == (None, None, 0) for one in back.values()), f"0.8.20 still counts earlier readings, so the second update proves nothing: {back}")
+            home.check(len(back) == 2 and all(one[:3] == (None, None, 0) for one in back.values()), f"0.8.20 still counts earlier readings, so the second update proves nothing: {back}")
     me.all_well()
