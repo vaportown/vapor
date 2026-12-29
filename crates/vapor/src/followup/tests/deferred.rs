@@ -16,6 +16,21 @@ fn sibling() -> InboxMessage {
     }
 }
 
+/// The same question as the daemon hands it to a session of `client`.
+fn question(client: vapor_proto::ProviderKind) -> InboxMessage {
+    let sibling = sibling();
+    let mode = vapor_core::messaging::mode_in_session(
+        &sibling.id,
+        vapor_proto::MessageDeliveryMode::BtwSideChat,
+        Some(client),
+        true,
+    );
+    InboxMessage {
+        delivery_mode: mode,
+        ..sibling
+    }
+}
+
 fn merge() -> InboxMessage {
     InboxMessage::simple("landing/41/merged", MERGED)
 }
@@ -88,13 +103,19 @@ fn send(tx: &mpsc::Sender<FollowupReviewResult>, prompt: &str) {
 // [work.request]
 #[test]
 fn inbox_before_or_during_review_preserves_the_request_through_two_replies() {
-    for started in [false, true] {
+    // Claude Code takes a question from another session into its conversation, as it takes a line.
+    let asked = question(vapor_proto::ProviderKind::Claude);
+    for (started, sibling) in [
+        (false, sibling()),
+        (true, sibling()),
+        (false, asked.clone()),
+        (true, asked),
+    ] {
         let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
         af.capture_answers(true);
         af.turn_seen = true;
         let mut f = base_frame(Instant::now(), 12_000);
         let source = original();
-        let sibling = sibling();
         if started {
             let (_, old) = judge(&mut af, &mut f, &source);
             send(&old, "Stale prompt.");
@@ -125,6 +146,24 @@ fn inbox_before_or_during_review_preserves_the_request_through_two_replies() {
         assert_eq!(step(&mut af, &mut f, &latest), FollowupAction::Enter);
         assert_eq!(af.consecutive_sent(), 1);
     }
+}
+
+// Codex answers it in a side chat, so its conversation goes on from the answer under review.
+#[test]
+fn a_question_on_the_side_leaves_the_review_alone() {
+    let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
+    af.turn_seen = true;
+    let mut f = base_frame(Instant::now(), 12_000);
+    let source = original();
+    let (_, review) = judge(&mut af, &mut f, &source);
+    let aside = question(vapor_proto::ProviderKind::Codex);
+    assert!(!af.before_message(&aside, f, &mut || TurnRead::Ready(source.clone())));
+    af.message_settled(&aside.id, InboxSettle::SENT);
+    send(&review, "Close the draft.");
+    let FollowupAction::Paste { line, .. } = step(&mut af, &mut f, &source) else {
+        panic!("the review goes on");
+    };
+    assert_eq!(line, "Vapor follow-up: Close the draft.");
 }
 
 #[test]
