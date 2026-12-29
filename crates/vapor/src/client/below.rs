@@ -158,7 +158,8 @@ impl Daemon for Vapord<'_> {
         let response = response.await.map_err(|_| No::Yet)?;
         match response.status {
             200 => Ok(response.body),
-            401 | 408 | 429 | 500.. => Err(No::Yet),
+            // A daemon that has started again knows no wrapper before that wrapper has called it.
+            401 | 403 | 408 | 429 | 500.. => Err(No::Yet),
             _ => Err(No::Ever),
         }
     }
@@ -380,8 +381,8 @@ mod tests {
         for (status, reply) in [
             (200, Ok(b"yes".to_vec())),
             (401, Err(No::Yet)),
+            (403, Err(No::Yet)),
             (503, Err(No::Yet)),
-            (403, Err(No::Ever)),
             (404, Err(No::Ever)),
             (426, Err(No::Ever)),
         ] {

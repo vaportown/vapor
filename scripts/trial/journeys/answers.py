@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 """What needs the person: permission requests and questions, answered on Vapor's screen."""
+import time
+
 from home import Miss, comes, until
 from journeys import journey
 
@@ -244,3 +246,39 @@ def choices(home):
     me.misses("What should the settings page be called?", cols=54)
     said = until(lambda: [r["text"] for r in home.calls("program ended")], "the session got no answer")
     home.check(len(said) == 1 and "Preferences" in said[0] and "Settings" not in said[0], f"the session got {said}")
+
+
+ASKED = "What should the settings page be called?"
+OPTIONS = ["Settings", "Preferences", "Options"]
+
+
+def said(home, count=1):
+    """What `vapor ask` printed in the sessions, once `count` of them have heard an answer."""
+    got = until(lambda: len(home.calls("program ended")) >= count and home.calls("program ended"), "no session got an answer")
+    home.check(len(got) == count, f"{count} answers were given, and the sessions got {got}")
+    return [r["text"] for r in got]
+
+
+@journey("queue.first", "queue.answer-once", limit=200, classic=True)
+def below_its_client(home):
+    """Each client's session asks something. The person opens it from Vapor's screen, finds the question below the client, and answers there."""
+    for client in MODELS:
+        home.login(client)
+    home.begin()
+    home.plan(**{"Name the page": [["ask", ASKED, OPTIONS], ["say", "It has a name."]]})
+    me = home.screen()
+    home.wait_for_logins(3)
+    for count, (client, model) in enumerate(MODELS.items(), 1):
+        home.start_session("Name the page", model)
+        me.sees(ASKED, *OPTIONS, "Open")
+        me.tap("Open")
+        # They came to answer, so the question has the keys at once.
+        home.front(ASKED, *OPTIONS, "Esc back", picture=f"{client}-asks")
+        time.sleep(0.5)  # What was drawn a moment ago takes no answer.
+        home.app.key("right")
+        home.front("Esc back")
+        home.app.key("enter")
+        home.check("Preferences" in said(home, count)[-1], f"{client} got {said(home, count)[-1]}")
+        text = home.front("It has a name.", picture=f"{client}-answered")
+        home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands below {client}: {text[-300:]}")
+        me.misses(ASKED, cols=54)

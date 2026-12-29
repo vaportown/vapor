@@ -219,6 +219,17 @@ impl Grid {
         changed
     }
 
+    /// Draws a cursor into this cell, for rows where the terminal's own one stands elsewhere.
+    pub(crate) fn point(&mut self, at: (u16, u16)) {
+        let at = self.place(at);
+        if let Some(cell) = self.cells.get_mut(at) {
+            cell.look = Look {
+                swap: true,
+                ..Look::default()
+            };
+        }
+    }
+
     /// Adds the bytes for these cells, and for nothing else.
     pub fn only(&self, cells: &[(u16, u16)], out: &mut String) {
         let mut pen = Pen::default();

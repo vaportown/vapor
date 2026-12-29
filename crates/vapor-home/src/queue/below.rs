@@ -17,7 +17,7 @@ use crate::keys::Input;
 use crate::layout::{self, Frame, Margins, Scroll};
 use crate::paint::Canvas;
 use crate::targets::{self, HOLD, Hit, Targets};
-use crate::theme::{Depth, Look, Theme};
+use crate::theme::{Depth, Theme};
 use crate::view::{Code, Cx, Did, Head, Key, Line, Part, Piece, Then, Tone, Which};
 use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
 
@@ -249,11 +249,7 @@ impl Below {
         let end = Margins::of(self.cols).across().end;
         canvas.grid.extend(end, 0);
         if let Some(cursor) = canvas.cursor {
-            let look = Look {
-                swap: true,
-                ..Look::default()
-            };
-            canvas.grid.light(cursor, look);
+            canvas.grid.point(cursor);
         }
         (0..self.height).map(|y| canvas.grid.row(y)).collect()
     }
