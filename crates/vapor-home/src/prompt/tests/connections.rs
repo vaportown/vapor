@@ -67,6 +67,28 @@ fn named_connections_need_a_choice_and_keep_the_draft_on_cancel_or_lost_reply() 
     }
 }
 
+// [prompt.names] [prompt.choice]
+#[test]
+fn a_name_after_a_command_keeps_the_draft_before_a_connection_is_chosen() {
+    let mut t = fresh(120);
+    t.paste(TEXT);
+    t.press("home space left /model space sonet");
+    let draft = format!("/model sonet {TEXT}");
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    t.press("enter");
+    assert!(
+        t.line().starts_with("No model is called sonet."),
+        "{}",
+        t.line()
+    );
+    assert!(matches!(t.prompt.under, Under::Nothing));
+    // It is text from here on, and a connection has to be chosen as always.
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    t.press("enter");
+    assert!(matches!(t.prompt.under, Under::Models(_)));
+    assert_eq!((t.text(), t.sent.len()), (&*draft, 0));
+}
+
 // [prompt.choice] [screen.tap]
 #[test]
 fn a_tap_follows_the_revision_and_a_replacement_cannot_take_the_draft() {

@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::mem;
+use std::ops::Range;
 use vapor_core::choice;
 use vapor_proto::home::{
     Choice, Cost, DefaultEdit, Family, Home, HomeReply, HomeRequest, OpenRouterModel,
@@ -67,8 +68,11 @@ pub struct Prompt {
     said: Option<Said>,
     /// The choices before each letter that may still be the start of a sentence.
     taken: Vec<Pick>,
-    /// Where a name begins that Esc made ordinary text.
-    kept: Option<usize>,
+    /// Where names begin that Esc made ordinary text.
+    kept: Vec<usize>,
+    /// Nobody has the name after `/model` or `/effort` in this prompt. The person knows it, so
+    /// the next Enter sends it anyway, but only on this choice.
+    anyway: Option<(String, Choice)>,
     /// The person's own folder, which reads as `~`.
     me: Option<String>,
     /// Only a running terminal looks up paths on disk.
@@ -338,7 +342,8 @@ impl Default for Prompt {
             again: None,
             said: None,
             taken: Vec::new(),
-            kept: None,
+            kept: Vec::new(),
+            anyway: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
             reader: None,
             openrouter: Reader::default(),
@@ -548,6 +553,77 @@ impl Prompt {
         names::typing(&self.field).map_or("", |word| &self.field.text()[word])
     }
 
+    /// The name at the cursor is ordinary text.
+    fn keep_name(&mut self) {
+        self.kept
+            .extend(names::typing(&self.field).map(|word| word.start));
+    }
+
+    /// Takes a name out of the prompt. The cursor stays at its letter.
+    fn cut(&mut self, mut typed: Range<usize>) {
+        // The space that set it apart goes too, unless a folded paste holds it.
+        let after = &self.field.text()[typed.end..];
+        if after.starts_with(' ') && !self.field.folded(typed.end) {
+            typed.end += 1;
+        }
+        self.field.mend(typed, "");
+        self.history.edited();
+        self.track_request(false, None);
+    }
+
+    /// `/model` or `/effort` at the start with a name that was never taken, because the cursor
+    /// went on or nobody has that name. Esc and a second Enter make it text.
+    fn untaken(&self, home: &Home) -> Option<(Range<usize>, String)> {
+        let (at, command) = names::asked(&self.field)?;
+        let known = |(text, choice): &(String, Choice)| {
+            text == self.field.text() && choice::same(choice, &self.pick.wanted(home))
+        };
+        let goes = self.anyway.as_ref().is_some_and(known) || self.kept.contains(&at.start);
+        (!goes).then_some((at, command))
+    }
+
+    /// The next Enter sends the prompt as it is.
+    fn send_anyway(&mut self, home: &Home) {
+        self.anyway = Some((self.field.text().into(), self.pick.wanted(home)));
+    }
+
+    /// [prompt.names] Enter takes that name and sends nothing. If nobody has it, the draft waits
+    /// for another Enter.
+    fn take_asked(&mut self, at: Range<usize>, command: &str, home: &Home, cx: &Cx) -> Did {
+        self.under = Under::Nothing;
+        let letters = names::letters(command);
+        let seen = !self.field.folded(at.end - 1);
+        let mut names = names::matches(command, home).into_iter();
+        if let Some(name) = names.find(|name| seen && name.is(letters)) {
+            self.cut(at);
+            return self.only_choose(&name, home, cx);
+        }
+        self.send_anyway(home);
+        let kind = if command.starts_with("/model") {
+            "model"
+        } else {
+            "effort level"
+        };
+        // A pasted word can be a whole page, and a folded one shows as a label.
+        let none = if seen && letters.chars().count() <= 24 {
+            format!("No {kind} is called {letters}.")
+        } else {
+            format!("No {kind} has that name.")
+        };
+        let why = format!("{none} Press Enter again to send it anyway.");
+        self.say(Tone::Low, why, 0);
+        Did::Done
+    }
+
+    /// Takes a name, and says at once if the draft can't start with it.
+    fn only_choose(&mut self, name: &Word, home: &Home, cx: &Cx) -> Did {
+        let did = self.choose(name, home);
+        if matches!(self.under, Under::Nothing) && !self.blank() {
+            self.refused(home, cx);
+        }
+        did
+    }
+
     /// What fits the word that is being typed, and the highlighted one. Letters that only
     /// stand somewhere in a path highlight nothing, so that Enter sends them as they are.
     fn names(&self, home: &Home) -> (Vec<Word>, Option<usize>) {
@@ -625,15 +701,8 @@ impl Prompt {
             return;
         };
         self.under = Under::Nothing;
-        if let Some(mut typed) = names::typing(&self.field) {
-            // The space that set it apart goes too, unless a folded paste holds it.
-            let after = &self.field.text()[typed.end..];
-            if after.starts_with(' ') && !self.field.folded(typed.end) {
-                typed.end += 1;
-            }
-            self.field.replace(typed, "");
-            self.history.edited();
-            self.track_request(false, None);
+        if let Some(typed) = names::typing(&self.field) {
+            self.cut(typed);
         }
     }
 
@@ -878,13 +947,13 @@ impl Prompt {
         self.under = Under::Nothing;
         let text = self.field.text();
         let name = |at: &usize| text.get(*at..).is_some_and(|t| t.starts_with(['@', '/']));
-        self.kept = self.kept.filter(name);
+        self.kept.retain(name);
         self.offer(home);
     }
 
     /// Lists what fits the word at the cursor, unless it is ordinary text.
     fn offer(&mut self, home: &Home) {
-        let word = names::typing(&self.field).filter(|w| self.kept != Some(w.start));
+        let word = names::typing(&self.field).filter(|w| !self.kept.contains(&w.start));
         if word.is_none() || !ready(home) {
             return;
         }
@@ -1051,6 +1120,9 @@ impl Prompt {
         if self.review.is_some() {
             return Did::Done;
         }
+        if let Some((at, command)) = self.untaken(home) {
+            return self.take_asked(at, &command, home, cx);
+        }
         let choice = self.pick.choice(home);
         if !(self.blank() && self.started.is_some())
             && (self.pick.unselected(home) || picker::needs_connection(&choice, home))
@@ -1119,7 +1191,8 @@ impl Prompt {
         self.pick = start.after();
         self.keep_folder = false;
         self.under = Under::Nothing;
-        (self.said, self.started, self.kept) = (None, None, None);
+        (self.said, self.started) = (None, None);
+        self.kept.clear();
         self.files = None;
         self.bring_back(0);
         self.ask(Ask::Start(Box::new(start)))
@@ -1405,12 +1478,12 @@ impl Prompt {
                 let was_blank = tracking && self.blank();
                 let at = self.field.at();
                 if (at == 0 || at == self.field.text().len())
-                    && let Some(did) = self.recall(key)
+                    && let Some(did) = self.recall(key, home)
                 {
                     return did;
                 }
                 match self.field.key(key, cx) {
-                    Typed::Pass => return self.recall(key).unwrap_or(Did::Pass),
+                    Typed::Pass => return self.recall(key, home).unwrap_or(Did::Pass),
                     Typed::Changed => {
                         self.history.edited();
                         if tracking {
@@ -1441,7 +1514,9 @@ impl Prompt {
 
     /// Whether the choice can't start. Then the prompt says why.
     fn refused(&mut self, home: &Home, cx: &Cx) -> bool {
+        let open = matches!(self.under, Under::Models(_));
         let why = picker::refusal(&self.pick, home, cx);
+        let why = why.map(|why| ends::in_the_list(why, open));
         why.map(|why| self.say(Tone::Low, why, 0)).is_some()
     }
 
@@ -1458,7 +1533,7 @@ impl Prompt {
     /// Up on an empty prompt brings back the prompts that were sent, the newest first. Down
     /// leads to the newer ones and to the empty prompt again. With the cursor inside of a
     /// prompt, both move it there first.
-    fn recall(&mut self, key: Key) -> Option<Did> {
+    fn recall(&mut self, key: Key, home: &Home) -> Option<Did> {
         if key != Key::plain(key.code) {
             return None;
         }
@@ -1476,8 +1551,10 @@ impl Prompt {
         let was_blank = self.blank();
         self.field.recall(&found);
         self.track_request(was_blank, None);
-        // A name at its end was text when it was sent.
-        self.kept = names::typing(&self.field).map(|word| word.start);
+        // A name at its end was text when it was sent, and so was a command at its start.
+        self.kept.clear();
+        self.keep_name();
+        self.send_anyway(home);
         Some(Did::Done)
     }
 
@@ -1532,7 +1609,7 @@ impl Prompt {
                 return Some(Did::Done);
             }
             Code::Esc => {
-                self.kept = names::typing(&self.field).map(|word| word.start);
+                self.keep_name();
                 self.under = Under::Nothing;
                 return Some(Did::Done);
             }
@@ -1574,11 +1651,7 @@ impl Prompt {
             (Word::File(_) | Word::Command(_), _) => return None,
             // [prompt.names] Only an `@` name that is written out leaves Enter for the start.
             (_, Code::Enter) if plain && (moved || !whole || command) => {
-                let did = self.choose(&name, home);
-                if matches!(self.under, Under::Nothing) && !self.blank() {
-                    self.refused(home, cx);
-                }
-                return Some(did);
+                return Some(self.only_choose(&name, home, cx));
             }
             (_, Code::Enter) if plain => self.choose(&name, home),
             (_, Code::Tab) => self.choose(&name, home),
@@ -1617,15 +1690,13 @@ impl Prompt {
             Under::Folders(_, models) => self.under = Under::back_to(models),
             Under::Models(_) => {}
             // The word stays as text, as after Esc.
-            Under::Names { .. } => {
-                self.kept = names::typing(&self.field).map(|word| word.start);
-            }
+            Under::Names { .. } => self.keep_name(),
             _ if !self.field.is_empty() => {
                 let was_blank = self.blank();
                 self.field.take();
                 self.history.edited();
                 self.track_request(was_blank, None);
-                self.kept = None;
+                self.kept.clear();
                 self.bring_back(0);
             }
             Under::Nothing => return Did::Pass,
@@ -1771,7 +1842,9 @@ impl Part for Prompt {
             };
             let enter = ends::key(cx, "Enter", "↵");
             let choice = self.pick.choice(home);
-            let action = if self.pick.unselected(home) || picker::needs_connection(&choice, home) {
+            let action = if self.untaken(home).is_some() {
+                "choose"
+            } else if self.pick.unselected(home) || picker::needs_connection(&choice, home) {
                 "review"
             } else if choice.searches_openrouter() {
                 "search"
@@ -1812,9 +1885,16 @@ impl Part for Prompt {
         let blank = text[..goes.start].trim().is_empty() && text[goes.end..].trim().is_empty();
         let pick = self.shown(home);
         let choice = pick.choice(home);
+        let models = matches!(self.under, Under::Models(_));
+        let missing = pick.unselected(home) || picker::needs_connection(&choice, home);
+        let nowhere = matches!(&self.under, Under::Folders(folders, _)
+            if folders.finds_none(home, self.me.as_deref()));
         let enter = match &lit {
             Some(Word::Command(_)) => Enter::Run,
+            _ if nowhere => Enter::Nothing,
             _ if takes => Enter::Choose,
+            // [prompt.names] The start takes a name after `/model` or `/effort` first.
+            _ if !models && (self.untaken(home).is_some() || missing) => Enter::Choose,
             _ if !pick.unselected(home)
                 && choice.searches_openrouter()
                 && !picker::connections_only(&choice, home) =>
@@ -1854,7 +1934,7 @@ impl Part for Prompt {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
             Under::Nothing
                 if !cx.tall
-                    && !matches!(enter, Enter::Search)
+                    && enter == Enter::Start
                     && !pick.unselected(home)
                     && !picker::connections_only(&choice, home)
                     && !matches!(choice.target, Target::Connection(_)) =>
@@ -2401,7 +2481,8 @@ impl Part for Prompt {
             self.history.edited();
             self.pick = Pick::of(&choice);
             self.keep_folder = true;
-            (self.again, self.started, self.kept) = (None, None, None);
+            (self.again, self.started) = (None, None);
+            self.kept.clear();
             let notice = match choice.target {
                 Target::Model(family) if Cost::for_family(family) == Cost::PerRequest => {
                     "No saved conversation. Press Enter to review the cost in the pane."

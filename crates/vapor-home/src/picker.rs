@@ -1558,6 +1558,11 @@ impl Folders {
         path.clone().into_iter().chain(known.cloned()).collect()
     }
 
+    /// No folder has these letters, so Enter has nothing to take.
+    pub(crate) fn finds_none(&self, home: &Home, me: Option<&str>) -> bool {
+        self.matches(home, me).is_empty()
+    }
+
     pub(crate) fn chosen(&self, home: &Home, me: Option<&str>) -> Option<String> {
         // Enter arriving with Tab must not choose the unfinished path.
         if self.pending.is_some() {

@@ -305,9 +305,17 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
     pieces
 }
 
+/// A reason without its last sentence while the list of models is open. Tab closes the list then.
+pub(crate) fn in_the_list(why: String, open: bool) -> String {
+    match why.split_once(" Press Tab") {
+        Some((first, _)) if open => first.into(),
+        _ => why,
+    }
+}
+
 /// Why Enter would start nothing.
-fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<Token> {
-    let why = picker::refusal(pick, home, cx)?;
+fn refusal(pick: &Pick, home: &Home, cx: &Cx, open: bool) -> Option<Token> {
+    let why = in_the_list(picker::refusal(pick, home, cx)?, open);
     let choice = pick.choice(home);
     if picker::connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
         let short = if picker::blocked(home).is_some() {
@@ -474,7 +482,7 @@ pub(crate) fn low_foot(
     me: Option<&str>,
 ) -> Foot {
     let right = keys_of(cx, Enter::Start, false);
-    if let Some(why) = refusal(pick, home, cx) {
+    if let Some(why) = refusal(pick, home, cx, false) {
         return Foot {
             left: vec![why],
             right,
@@ -519,20 +527,23 @@ pub(crate) enum Enter {
     Run,
     /// It opens what was started last.
     Open,
+    /// The open list has nothing to take.
+    Nothing,
 }
 
 /// What Enter does, after the key that closes an open list.
 pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
+    let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
+    let undo = open.then(|| undo.or(5, "Esc").or(6, ""));
     let (does, hit) = match enter {
         Enter::Start => ("start", Hit::Start),
         Enter::Search => ("search", Hit::Start),
         Enter::Choose => ("choose", Hit::Start),
         Enter::Run => ("run", Hit::Start),
         Enter::Open => ("open", Hit::Open),
+        Enter::Nothing => return undo.into_iter().collect(),
     };
     let key = if cx.width < WORDS { "↵" } else { "Enter" };
-    let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
-    let undo = open.then(|| undo.or(5, "Esc").or(6, ""));
     let does = Token::new(Tone::Dim, format!("{key} {does}")).tap(hit.tap());
     let does = does.or(95, "");
     undo.into_iter().chain([does]).collect()
@@ -658,7 +669,7 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     // In a tall pane it stands beside the folder.
     let less = picker::less(pick, home).filter(|_| !cx.tall);
     let less = less.map(|why| in_short(&why, pick, home, cx));
-    let left = match refusal(pick, home, cx).or(less) {
+    let left = match refusal(pick, home, cx, open).or(less) {
         Some(why) => vec![why],
         None => pick
             .shown(home)

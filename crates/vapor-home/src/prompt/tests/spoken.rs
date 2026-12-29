@@ -461,6 +461,22 @@ fn a_list_keeps_enter_while_the_last_words_come() {
     assert_eq!((t.text(), t.sent.len()), ("Fix it.", 0));
 }
 
+// [prompt.voice] [prompt.names]
+#[test]
+fn a_mistyped_name_holds_the_spoken_words_too() {
+    let (mut t, voice) = listening("/model sonet ");
+    t.draft(&voice, "fix it");
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    t.press("enter");
+    t.words(&voice, "Fix it.");
+    t.hear(&voice, OVER);
+    assert_eq!((t.text(), t.sent.len()), ("/model sonet Fix it.", 0));
+    let said = t.line();
+    assert!(said.starts_with("No model is called sonet."), "{said}");
+    t.press("enter");
+    assert_eq!(t.prompts(), ["/model sonet Fix it."]);
+}
+
 #[test]
 fn whoever_types_has_the_prompt_back_at_once() {
     let (mut t, voice) = listening("");

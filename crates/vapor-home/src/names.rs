@@ -336,6 +336,22 @@ pub(crate) fn typing(field: &Field) -> Option<Range<usize>> {
     (!field.folded(start)).then_some(start..before.len())
 }
 
+/// `/model` or `/effort` at the start of the prompt with the name after it, wherever the cursor
+/// is. Gives their place, and the command as [`matches`] reads it.
+pub(crate) fn asked(field: &Field) -> Option<(Range<usize>, String)> {
+    let text = field.text();
+    let start = text.len() - text.trim_start().len();
+    let (command, after) = [MODEL, EFFORT].into_iter().find_map(|command| {
+        let after = text[start..].strip_prefix(command.trim_end())?;
+        let apart = after.starts_with(char::is_whitespace);
+        apart.then_some((command, after.trim_start()))
+    })?;
+    let name = after.split(char::is_whitespace).next()?;
+    let end = text.len() - after.len() + name.len();
+    let seen = !name.is_empty() && !field.folded(start);
+    seen.then(|| (start..end, format!("{command}{name}")))
+}
+
 /// Takes the names off the start and the end of text that came in one piece. A name in the
 /// middle stays, because pasted code and mail have such words too.
 pub(crate) fn split<'a>(
@@ -513,5 +529,30 @@ mod tests {
         assert_eq!(split("@sol @max", true, true), "Sol max | ");
         assert_eq!(split("@folder of names", true, true), " | @folder of names");
         assert_eq!(split("  indented", true, true), " |   indented");
+    }
+
+    #[test]
+    fn a_name_after_a_command_counts_only_at_the_start() {
+        for (text, found) in [
+            (
+                "/model sonet Fix it",
+                Some(("/model sonet", "/model sonet")),
+            ),
+            (" /effort \thigh", Some(("/effort \thigh", "/effort high"))),
+            ("/model\nopus", Some(("/model\nopus", "/model opus"))),
+            ("/model", None),
+            ("/model ", None),
+            ("/models are here", None),
+            ("/effortless work", None),
+            ("see /model opus", None),
+            ("@model opus", None),
+            ("", None),
+        ] {
+            let mut field = Field::default();
+            assert!(text.is_empty() || field.paste(text));
+            let seen = asked(&field).map(|(at, command)| (text[at].to_owned(), command));
+            let found = found.map(|(at, command)| (at.to_owned(), command.to_owned()));
+            assert_eq!(seen, found, "{text:?}");
+        }
     }
 }

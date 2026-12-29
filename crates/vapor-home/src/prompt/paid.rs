@@ -339,6 +339,7 @@ impl Prompt {
         if self.paid.source.is_none()
             || !matches!(self.under, Under::Nothing)
             || self.voice.is_open()
+            || self.untaken(home).is_some()
             || !cx.focused
             || self.blank() && !self.pick.explicit()
         {
