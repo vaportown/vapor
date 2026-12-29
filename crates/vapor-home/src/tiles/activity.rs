@@ -179,7 +179,8 @@ pub(crate) fn inline(
             ]));
         }
     }
-    if session.summary.is_empty() {
+    let local = needs_excerpt(session) && (active.answer.is_some() || active.update.is_some());
+    if session.summary.is_empty() && !local {
         // Keep the list still when a first summary arrives. Until then the
         // answer gets the first available line.
         rows.push(row(vec![Piece::new(

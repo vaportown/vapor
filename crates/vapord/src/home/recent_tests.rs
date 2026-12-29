@@ -1714,6 +1714,100 @@ fn open_part(db: &rusqlite::Connection, seq: i64, ordinal: i64, kind: &str, word
     .unwrap();
 }
 
+// [sessions.open] A bad older record must not hide a completed reply.
+#[tokio::test(start_paused = true)]
+async fn opencode_keeps_the_last_answer_after_a_failure_and_a_second_idle_event() {
+    use vapor_proto::home::MomentKind::{Asked, Said, Update};
+    let bed = Bed::new().await;
+    let mut task = opencode_task();
+    task.facets.remove(vapor_proto::dispatch::Started::FACET);
+    bed.put(task);
+    let db = open_history(&bed, "ollama");
+    open_line(&db, 1, "user", json!({"text":"Earlier question"}));
+    open_line(&db, 2, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 2, 0, "text", "Partial");
+    open_part(&db, 2, 1, "text", "Broken");
+    open_line(&db, 3, "idle", json!({"outcome":"succeeded"}));
+    db.execute_batch(
+        "UPDATE session_message SET time_created=-1 WHERE seq=1;
+        UPDATE session_part SET data=x'ff' WHERE ordinal=1;",
+    )
+    .unwrap();
+    open_line(&db, 4, "user", json!({"text":"Run the tests"}));
+    open_line(&db, 5, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 5, 0, "text", "First result");
+    open_line(&db, 6, "idle", json!({"outcome":"succeeded"}));
+    open_line(&db, 7, "user", json!({"text":"Try again"}));
+    open_line(&db, 8, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 8, 0, "text", "Unfinished");
+    open_line(&db, 9, "idle", json!({"outcome":"failed"}));
+    open_line(&db, 10, "idle", json!({"outcome":"succeeded"}));
+    open_line(&db, 11, "user", json!({"text":"Check the build"}));
+    open_line(&db, 12, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 12, 0, "text", "Build passed");
+    open_line(&db, 13, "idle", json!({"outcome":"succeeded"}));
+    let read = || conversation(&bed.state, "open").unwrap_or_default();
+    let words = read();
+    assert_eq!(
+        words.iter().map(|m| m.kind).collect::<Vec<_>>(),
+        [Asked, Said, Asked, Update, Asked, Said]
+    );
+    assert_eq!(words.last().unwrap().text, "Build passed");
+    db.execute("UPDATE session_v2 SET parent_id='parent'", [])
+        .unwrap();
+    assert!(read().is_empty());
+    db.execute("UPDATE session_v2 SET parent_id=NULL,revert='{}'", [])
+        .unwrap();
+    assert!(read().is_empty());
+}
+
+// [sessions.open] A damaged request still starts a new turn.
+#[tokio::test(start_paused = true)]
+async fn opencode_never_attaches_an_old_answer_to_an_unreadable_request() {
+    use vapor_proto::home::MomentKind::{Said, Update};
+    let bed = Bed::new().await;
+    bed.put(opencode_task());
+    let db = open_history(&bed, "ollama");
+    open_line(&db, 1, "user", json!({"text":"First request"}));
+    open_line(&db, 2, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 2, 0, "text", "Old answer");
+    open_line(&db, 3, "idle", json!({"outcome":"succeeded"}));
+    open_line(&db, 4, "user", json!({"text":"Next request"}));
+    let place = Place::at(&bed.state, "open").unwrap();
+    let read = |detail| opencode::read(&bed.state.effective_home_dir(), &place, detail).unwrap();
+    for damage in [
+        "data=x'ff'",
+        "data='{'",
+        "data='{}'",
+        r#"data='{"text":" "}'"#,
+        r#"data='{"text":"Next request"}',time_created=-1"#,
+    ] {
+        db.execute(
+            &format!("UPDATE session_message SET {damage} WHERE seq=4"),
+            [],
+        )
+        .unwrap();
+        for detail in [false, true] {
+            assert!(read(detail).is_empty(), "{damage}, detail={detail}");
+        }
+    }
+    open_line(&db, 5, "idle", json!({"outcome":"failed"}));
+    for detail in [false, true] {
+        let failed = read(detail);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].kind, Update);
+    }
+    open_line(&db, 6, "user", json!({"text":"Retry"}));
+    open_line(&db, 7, "assistant", json!({"finish":"stop"}));
+    open_part(&db, 7, 0, "text", "New answer");
+    open_line(&db, 8, "idle", json!({"outcome":"succeeded"}));
+    for detail in [false, true] {
+        let words = read(detail);
+        assert_eq!(words.iter().filter(|m| m.kind == Said).count(), 1);
+        assert_eq!(words.last().unwrap().text, "New answer");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn opencode_reads_the_selected_exchange_and_never_finishes_an_interrupted_answer() {
     use vapor_proto::home::MomentKind::{Asked, Said};
@@ -1750,12 +1844,7 @@ async fn opencode_reads_the_selected_exchange_and_never_finishes_an_interrupted_
     assert!(screen.next().await);
     assert_eq!(
         screen.words("open"),
-        [
-            "Run the test",
-            "Two tests passed.",
-            "Run again",
-            "OpenCode was interrupted before it finished."
-        ]
+        ["Run again", "OpenCode was interrupted before it finished."]
     );
     assert_eq!(
         screen
@@ -1829,7 +1918,7 @@ async fn opencode_uses_only_the_active_profile_and_exact_conversation() {
     open_line(&db, 3, "idle", json!({"outcome":"succeeded"}));
     db.execute_batch(r#"
         INSERT INTO session_part VALUES ('m2','different',2,'text','{"type":"text","text":"wrong chat"}');
-        INSERT INTO session_message VALUES ('bad','ses_12345678901234567890123456','user',4,4000,4000,'{');
+        INSERT INTO session_message VALUES ('bad','ses_12345678901234567890123456','user',0,0,0,'{');
     "#).unwrap();
     let path = bed
         .home
@@ -1851,6 +1940,12 @@ async fn opencode_uses_only_the_active_profile_and_exact_conversation() {
     assert_eq!(words.len(), 2);
     assert_eq!(words[0].text, "Check [redacted]");
     assert_eq!(words[1].text, "Answer [redacted]");
+    // A shell start has no board choice. Two matches must stay private.
+    let mut shell = row.clone();
+    shell.facets.remove(vapor_proto::dispatch::Started::FACET);
+    bed.put(shell);
+    assert!(read().is_empty());
+    bed.put(row.clone());
     let mut screen = Screen::open(&bed, None).await;
     bed.look(None, &["open"]);
     assert!(screen.next().await);
