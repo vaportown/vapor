@@ -335,6 +335,12 @@ impl WriterRecheck {
         })
     }
 
+    /// The same for work that can end at any moment. The pause between two looks stays short.
+    fn often(self) -> Self {
+        let misses = self.misses.min(5);
+        Self { misses, ..self }
+    }
+
     fn applies(self, now: Instant, generation: u64, screen: ScreenClassification) -> bool {
         self.generation == generation
             && (self.screen == screen
@@ -5365,13 +5371,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
                 // Claude Code can draw a refusal before it saves the request. The file ends with an
-                // older answer then, and a move from there would have to start again.
+                // older answer then, and a move from there would have to start again. The words can
+                // also outlast their limit, and an agent's view hides that the conversation works.
+                let goes_on = was_answered
+                    || (view.elsewhere && window.as_ref().is_some_and(|w| !w.broke_off()));
                 if active.provider == ProviderKind::Claude
                     && transcript_failure_id.is_none()
-                    && was_answered
-                    && misses < 4
+                    && goes_on
+                    && (misses < 4 || (view.elsewhere && failures.claude_busy()))
                 {
-                    writer_recheck = look_again();
+                    writer_recheck = look_again().map(WriterRecheck::often);
                     continue;
                 }
                 if codex_limit
@@ -11482,6 +11491,8 @@ struct ClaudeSession {
     /// another login change it.
     id: String,
     idle: bool,
+    /// A turn or an agent runs. Beside a command alone, the client says neither of the two.
+    busy: bool,
     /// Where it works. `/cd` and a worktree change it.
     folder: String,
 }
@@ -11509,6 +11520,7 @@ impl ClaudeSession {
         (record["pid"] == pid && vapor_providers::trail::uuid(id)).then(|| Self {
             id: id.to_owned(),
             idle: record["status"] == "idle",
+            busy: record["status"] == "busy",
             folder: record["cwd"].as_str().unwrap_or_default().to_owned(),
         })
     }
@@ -11902,6 +11914,7 @@ impl FailureReader {
             Some(ClaudeSession {
                 id: self.native_id.clone()?,
                 idle: false,
+                busy: false,
                 folder: self.cwd.clone(),
             })
         };
@@ -11916,6 +11929,10 @@ impl FailureReader {
             return launch();
         }
         ClaudeSession::of(root, pid, self.started_at)
+    }
+
+    fn claude_busy(&self) -> bool {
+        self.claude_session().is_some_and(|session| session.busy)
     }
 
     fn read_completed_turn(&mut self, last_output: Instant) -> CompletedTurnRead {
@@ -14063,6 +14080,24 @@ mod tests {
     }
 
     #[test]
+    fn looks_at_work_that_can_end_at_any_moment_stay_frequent() {
+        let limit = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
+        let quiet = Pace::default().output_quiet;
+        let (mut misses, mut often) = (0, 0);
+        for look in 0..20 {
+            let start = Instant::now();
+            let pause = |retry: WriterRecheck| retry.next.duration_since(start).as_secs();
+            let seldom = WriterRecheck::incomplete(misses, quiet, 1, limit);
+            let again = WriterRecheck::incomplete(often, quiet, 1, limit).often();
+            assert!(pause(again) <= 5, "{look}");
+            assert_eq!(pause(again), pause(seldom).min(5), "{look}");
+            assert!(again.applies(again.next, 1, limit));
+            (misses, often) = (seldom.misses, again.misses);
+        }
+        assert_eq!((misses, often), (20, 5));
+    }
+
+    #[test]
     fn parked_picker_does_not_hide_a_later_refusal_or_an_escape() {
         for end in [CodexState::UsageLimitRefusal, CodexState::EmptyInputBox] {
             let mut latch = LimitLatch::default();
@@ -16169,6 +16204,7 @@ mod tests {
         let said = ClaudeSession {
             id: current.into(),
             idle: true,
+            busy: false,
             folder: cwd.into(),
         };
         assert_eq!(reader.claude_session(), Some(said));
