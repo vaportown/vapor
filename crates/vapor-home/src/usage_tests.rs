@@ -686,7 +686,8 @@ fn nothing_that_a_login_says_gives_way_to_the_curve() {
             at: NOW - HOUR,
         });
     };
-    let cases: [(fn(&mut Home), &str, bool); 3] = [
+    type Case = (fn(&mut Home), &'static str, bool);
+    let cases: [Case; 3] = [
         (offers, "Free reset", false),
         (shares, "Uses your instructions", false),
         (|_| {}, "details", true),
@@ -759,11 +760,15 @@ fn a_new_setup_says_when_the_chart_and_the_rates_start() {
             assert!(!twice, "{width}: {shown}");
         }
     }
-    // The logins come before a sentence, and so does the empty row under them.
+    // The logins come before a sentence, and so does the empty row under them. It is there as
+    // soon as the panel has a row for everything.
+    let all = part.lines(&home, &tall(48, 30)).len();
     for room in 10..30 {
         let lines = part.lines(&home, &tall(48, room));
         let shown = text(&lines);
-        if shown.contains("readings") {
+        let says = shown.contains("readings");
+        assert_eq!(says, usize::from(room) >= all, "{room} {all}\n{shown}");
+        if says {
             assert!(is_blank(&lines[lines.len() - 2]), "{room}\n{shown}");
         }
     }
