@@ -77,6 +77,39 @@ fn upload_tile(rows: u16) -> Vec<Line> {
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
 }
 
+// [sessions.live]
+#[test]
+fn a_landing_rerun_replaces_the_old_check_in_the_tile_and_preview() {
+    let mut session = session(SessionState::Done);
+    session.title = "Upload".into();
+    session.turn_end = Some(TurnEnd::Landing);
+    session.summary = "demo/client#8 rerun passed".into();
+    let mut home = busy();
+    home.live = vec![Now {
+        id: session.id.clone(),
+        live: vec![Live::Pull {
+            number: 8,
+            state: PullState::Failed,
+            passed: 2,
+            checks: 3,
+        }],
+    }];
+    for width in [40, 80] {
+        let cx = cx(width, 20);
+        for rows in [
+            tile(&session, None, &home, &cx),
+            preview(&session, None, &[], &home, &cx),
+        ] {
+            let shown = text(&rows).join("\n");
+            assert!(
+                shown.contains("Landing · demo/client#8 rerun passed"),
+                "{shown}"
+            );
+            assert!(!shown.contains("checks failed"), "{shown}");
+        }
+    }
+}
+
 // [sessions.options]
 #[test]
 fn the_preview_explains_missing_settings_before_reopening() {
@@ -550,6 +583,13 @@ fn a_waiting_session_has_the_sign_and_the_name_of_its_request() {
             "permission",
         ),
         (NeedKind::Question, false, Tone::Text, "?", "question"),
+        (
+            NeedKind::CheckSession,
+            false,
+            Tone::Caution,
+            "▣",
+            "session prompt",
+        ),
         (NeedKind::SignIn, false, Tone::Text, "◇", "sign-in"),
     ] {
         let need = Need {

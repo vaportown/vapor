@@ -189,6 +189,24 @@ impl Manager {
     pub fn has_pending_work(&self) -> bool {
         self.workers.iter().any(|w| worker_busy(w, None)) || self.supervision().is_some()
     }
+
+    /// [missions.stop] Older daemons logged assignments without a separate ID.
+    /// Match the generated line to its worker, wait, or unfinished objective.
+    pub fn has_pending_assignment(&self, line: &str) -> bool {
+        let worker = line
+            .strip_prefix("Told ")
+            .and_then(|text| text.split_once(": "))
+            .or_else(|| line.split_once(" starts with "));
+        worker.is_some_and(|(name, _)| {
+            self.workers
+                .iter()
+                .any(|w| w.name == name && worker_busy(w, None))
+        }) || self.watches.rules.iter().any(|(key, watch)| {
+            watch.once && line == format!("Set wait {key}. {}", watch.rule.reason).trim()
+        }) || self.watches.objectives.iter().any(|(key, objective)| {
+            objective.open() && line == format!("Objective {key} is {}.", objective.state)
+        })
+    }
 }
 
 impl Work<'_> {

@@ -17,30 +17,36 @@ A login you add normally shares the files of another login of the same client. T
   Open claude:work under Usage in Vapor, and choose Share or Keep separate.
 ```
 
+For Claude Code and Codex, the source build groups logins that point to the same instruction file. Two independent copies can contain the same words. Editing one leaves the other alone. For Codex, check for a nonempty `AGENTS.override.md` before editing `AGENTS.md`. The grouping uses file identity and size. It can count a file of spaces as an override.
+
 | What you want | What to choose |
 | --- | --- |
 | Use the same client files and tools on both logins | **Use them** in Needs you or **Share…** under Usage |
-| Keep this login’s files and let sessions move between logins | **Keep** when asked |
-| Keep this login’s files and stop sessions moving to or from it | [**Keep separate…** under Usage](#keep-a-work-login-separate) |
+| Keep this login’s files, shared preferences, and automatic switches | **Keep** when asked |
+| Keep this login’s files and turn off shared preferences and automatic switches | [**Keep separate…** under Usage](#keep-a-work-login-separate) |
 | Share one preference across different clients | [Review the audience for guidance](#share-a-preference-across-clients) |
 
 ## Share a preference across clients
 
 Suppose you want every agent on this project to report which checks it skipped. You can share that sentence without linking client files or changing anyone else’s checkout.
 
-Use a CLI and daemon built from [source with guidance](https://github.com/vaportown/vapor/pull/896). Check your CLI first.
+Use a CLI and daemon built from the same [source](../README.md). Check your CLI for `--for LOGIN` first.
 
 ```sh
 vapor guidance --help
 ```
 
-If the command is unknown, keep using your client’s instructions. With a matching daemon, run the next command from your own terminal in the project folder.
+If the command is unknown, keep using your client’s instructions. Earlier builds with guidance can include separate logins. With a matching build, run these commands from your own terminal in the project folder. Replace `codex:work` with an ID from the list.
 
 ```sh
 vapor guidance
+vapor harness ls
+vapor guidance --for codex:work
 ```
 
-**Check the audience before saving.** Every login of each selected client on this computer can read matching instructions, including separate logins and ones you add later. Keep private account details and credentials out.
+**Who can read it?** Each selected client includes its current and future logins on this computer unless you keep them separate. A login that keeps its own files with **Keep** can read shared preferences. Keep private account details and credentials out.
+
+**Keep separate** appears under **Usage** for Claude Code and Codex when there are files or logins to share. Antigravity uses one settings folder. To leave out an entire client, omit it from the topic’s client list. For example, use `claude,codex` to leave out Antigravity.
 
 **Ask your agent** “Run `vapor guidance` and tell me which instructions you can read for this project. Leave my files and settings alone.”
 
@@ -55,7 +61,9 @@ Shared instructions grant no permission.
 Project · report.checks · revision 1 · claude,codex,antigravity · Report which checks ran and which you skipped.
 ```
 
-A session reads guidance for its client and starting project. Linked Git worktrees share one project. Add `--global` to an edit to cover every project on this computer. If a topic appears in both scopes, the agent sees both instructions.
+A session reads guidance for its login and starting project. Linked Git worktrees share one project. Add `--global` to an edit to cover every project on this computer. Your own `vapor guidance` lists both revisions when a topic appears in both scopes. A session and its preview get one instruction per topic.
+
+For example, suppose you share `report.checks` globally with all three clients, then set it for Codex in one project. Codex gets the project instruction there. Claude Code and Antigravity keep the global one. Revoking the project instruction brings the global one back for Codex.
 
 To edit the topic, repeat `set` with the listed revision, the full client list, and the new text. If someone changed it, read again before editing. To withdraw the example at revision 1, run this command.
 
@@ -63,7 +71,7 @@ To edit the topic, repeat `set` with the listed revision, the full client list, 
 vapor guidance revoke report.checks 1
 ```
 
-Revocation stops future reads by sessions. It cannot remove words from a conversation. A lookup shows what a client can read. It cannot confirm the agent followed the instruction.
+Revocation stops future reads of that revision. It cannot remove words from a conversation. Vapor asks the agent to read guidance at startup and after a switch. A custom Codex developer instruction or Claude Code system prompt file can prevent that reminder. A preview shows what a login can read. It cannot confirm the agent followed the instruction.
 
 Keep team rules in the repository. Keep instructions you need when running a client directly in its own files. Guidance leaves those files, tool settings, and permission prompts alone.
 
@@ -77,7 +85,7 @@ Before changing the files, Vapor waits until no session runs on that login. Then
 2. It moves the login's own files into the folder `before-sharing` beside them. It deletes nothing, and links that you made stay.
 3. It links to the files of the first login. A permission rule that you add on one login counts on all of them.
 
-To go back, open the login under **Usage** and choose **Keep separate…**. The login has its own files and links again, and no session moves there or away. What Claude Code learned while the logins shared stays with the first one. When you remove a login from Vapor, it gets its own files back, too, once no session runs there. If Vapor restarts before that, do it by hand: delete the links in the login's folder, move back what is in `before-sharing`, and delete that folder, `project-servers`, and `.vapor-sharing`. If you delete the folder of the first login, the others have their own files again.
+To go back, open the login under **Usage** and choose **Keep separate…**. Automatic switches stop immediately. Vapor restores the login’s files and links after its sessions end. What Claude Code learned while the logins shared stays with the first one. When you remove a login from Vapor, it gets its own files back, too, once no session runs there. If Vapor restarts before that, do it by hand: delete the links in the login's folder, move back what is in `before-sharing`, and delete that folder, `project-servers`, and `.vapor-sharing`. If you delete the folder of the first login, the others have their own files again.
 
 Claude Code deletes conversations after 30 days, or after the number of days in `cleanupPeriodDays`. A login that keeps them longer than the first one keeps its own `settings.json` and `hooks`. To share these too, write the higher number into the first login's `settings.json`.
 
@@ -85,7 +93,7 @@ To give linked logins a new rule or skill, add it to their shared folder. Check 
 
 ## Keep a work login separate
 
-Your employer may pay for one login and have its own rules for it. Open that login under **Usage** and choose **Keep separate…**. It gets its own files back, and no session moves there or away. [Guidance shared with the client](#share-a-preference-across-clients) remains readable on that login.
+Your employer may pay for one login and have its own rules for it. Open that login under **Usage** and choose **Keep separate…**. Vapor stops automatic switches and future [guidance](#share-a-preference-across-clients) reads for that login. It restores the login’s own files once its sessions end. Text in earlier conversations and files in the checkout stay where they are. **Share…** allows matching guidance again.
 
 At a limit, Vapor can claim a free reset for its sessions. Otherwise they wait for that login. Only that login reviews their requests and writes their summaries. If it has no room, the requests wait for you.
 

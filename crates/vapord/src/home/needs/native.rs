@@ -61,6 +61,19 @@ impl Pending {
         }
     }
 }
+impl Menus {
+    /// [queue.changed] The wrapper may still report idle while its client
+    /// holds a question open. Include requests awaiting a receipt.
+    pub(crate) fn native_sessions(&self, state: &DaemonState) -> Option<Vec<String>> {
+        self.native.with_current(state, |calls| {
+            calls
+                .values()
+                .filter_map(|call| call.need.session.clone())
+                .collect()
+        })
+    }
+}
+
 impl Calls {
     pub(super) fn forget(&self, session: &str) {
         self.0
@@ -331,6 +344,9 @@ async fn present(
     };
     let (send, rx) = oneshot::channel();
     {
+        // [missions.stop] Order the new question with Archive. Release
+        // the lock before the client waits for an answer.
+        let _report = state.report_lock();
         let mut active = state
             .notifications()
             .menus

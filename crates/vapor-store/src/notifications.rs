@@ -700,7 +700,20 @@ impl VaporStore {
         step: &Step,
         surface: Option<&str>,
     ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
-        self.write_tx(|conn| Self::notification_step_in(conn, w, id, step, surface))
+        self.notification_step_with_checks(w, id, step, surface, None)
+    }
+
+    /// [missions.turn] A later Field attempt can supersede a pass after
+    /// the daemon checked the files and before the person’s answer commits.
+    pub fn notification_step_with_checks(
+        &self,
+        w: Write<'_>,
+        id: &str,
+        step: &Step,
+        surface: Option<&str>,
+        fence: Option<&crate::verification::Fence>,
+    ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
+        self.write_tx(|conn| Self::notification_step_in(conn, w, id, step, surface, fence))
     }
 
     fn notification_step_in(
@@ -709,6 +722,7 @@ impl VaporStore {
         id: &str,
         step: &Step,
         surface: Option<&str>,
+        fence: Option<&crate::verification::Fence>,
     ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
         let digest = step.answer_digest(surface)?;
         if let Some(answer) = repeated(conn, &w, step.verb(), Some(id))? {
@@ -752,6 +766,12 @@ impl VaporStore {
                 Some(Step::Due)
             } else if row.stale_mission_result(conn)? {
                 Some(Step::Resolve(Reason::Cleared))
+            } else if row.content.need == Need::Review
+                && let Some(mission) = row.result_mission()
+                && !crate::missions::reviewable(conn, mission, fence)?
+            {
+                // A passing replay or a worker's answer can restore this result.
+                return Ok(Err(Refusal::Stale));
             } else {
                 None
             };

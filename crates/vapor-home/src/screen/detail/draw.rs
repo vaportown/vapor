@@ -5,7 +5,7 @@ use super::*;
 use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
 use crate::view::Tap;
-use vapor_proto::home::{Moment, MomentKind};
+use vapor_proto::home::{Moment, MomentKind, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
 /// Wrap once per width and update. Each keystroke visits only the visible rows.
@@ -37,6 +37,7 @@ impl Cache {
         let version = match page {
             Page::Latest
                 if matches!(session.state, SessionState::Working | SessionState::Done)
+                    && session.turn_end.is_none()
                     && recent
                         .is_some_and(|r| r.moments.iter().any(|m| m.kind == MomentKind::Said)) =>
             {
@@ -71,8 +72,12 @@ impl Cache {
                 let current = matches!(
                     session.state,
                     SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
-                );
-                if current {
+                ) || session.state == SessionState::Done
+                    && session.turn_end.is_some();
+                if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
+                {
+                    self.words("Pull requests", &session.summary, width);
+                } else if current && session.state != SessionState::Done {
                     if let Some(need) = tiles::need(session, home) {
                         self.words("Needs you", &need.text, width);
                         if let Some(detail) = &need.detail {
@@ -179,7 +184,8 @@ fn status(session: &Session) -> &'static str {
         SessionState::Working => "Working",
         SessionState::NeedsYou => "Needs you",
         SessionState::WaitingForUsage { .. } => "Waiting for usage",
-        SessionState::Done => "Done",
+        SessionState::Done if session.finished() => "Done",
+        SessionState::Done => session.turn_end.map_or("Idle", |end| end.label()),
         SessionState::Closed => "Closed",
     }
 }
@@ -199,6 +205,9 @@ impl Screen {
     }
 
     pub(in crate::screen) fn draw_detail(&mut self) {
+        if self.replies.finished() {
+            return self.draw_finished();
+        }
         let mut cx = self.reply_cx();
         let margin = self.columns.conversation();
         let region = if self.columns.side.is_some() {
@@ -495,14 +504,19 @@ impl Screen {
         for (y, line) in (bottom..self.rows).zip(input) {
             add(y, line);
         }
+        self.detail_visible(region, session.map(|s| s.id.clone()));
+    }
+
+    pub(super) fn detail_visible(&mut self, region: Region, session: Option<String>) {
         if region == Region::Main {
             self.watch(InView {
-                sessions: session.into_iter().map(|s| s.id.clone()).collect(),
+                drafts: self.replies.protected_sessions(),
+                sessions: session.iter().cloned().collect(),
                 rows: Vec::new(),
                 detail: session.is_some(),
             });
         } else {
-            self.side.shown = session.map(|s| (Which::Sessions, s.id.clone()));
+            self.side.shown = session.map(|id| (Which::Sessions, id));
             self.shade();
         }
     }

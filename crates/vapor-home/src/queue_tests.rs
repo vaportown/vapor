@@ -2903,6 +2903,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
         let sessions = vec!["s0".to_owned()];
         let rows = Vec::new();
         assert!(asked(&mut screen).contains(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false
@@ -4071,7 +4072,7 @@ fn a_dialog_and_a_result_are_not_two_questions() {
             );
         }
         let drawn = draw(&queue, &home, width);
-        assert!(drawn.contains("↗ w1 · Build"), "{drawn}");
+        assert!(drawn.contains("▣ w1 · Build"), "{drawn}");
         assert!(stops(&home.needs[0]));
         assert!(!stops(&home.needs[1]));
         let open = ask(HomeRequest::Open {

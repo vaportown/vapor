@@ -135,6 +135,7 @@ const SETTING_NAMES: &[&str] = &[
     "focus-needs",
     "shepherd",
     "question-hints",
+    "close-finished",
 ];
 
 pub(super) fn switches() -> &'static [&'static str] {
@@ -509,7 +510,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "guidance",
         description: "Read standing instructions for this project",
         subcommands: &["set", "revoke"],
-        flags: &["--global", "--json", "-h", "--help"],
+        flags: &["--for", "--global", "--json", "-h", "--help"],
     },
     FIELD,
     CommandSpec {

@@ -255,13 +255,6 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
         if !ended && seen.get(&task.id) == Some(&current) {
             return;
         }
-        if let Some(Some(previous)) = seen.get(&task.id)
-            && current
-                .as_ref()
-                .is_some_and(|c| c.need == previous.need && c.refs.harness == previous.refs.harness)
-        {
-            notes.menus.replaced(&task.id, previous.need);
-        }
     }
     let Ok(db) = state.vapor_store() else {
         notes.retry_session(&task.id);
@@ -385,24 +378,30 @@ fn take_step(
     }
     // [queue.changed] Order Archive with incoming reports until the store
     // checks the pause and commits the answer in the same transaction.
-    let reports = if matches!(step, Step::Answer { .. })
+    let (reports, fence) = if matches!(step, Step::Answer { .. })
         && row.life.resolution.is_none()
         && row.content.need == Need::Review
         && let Some(id) = row.result_mission()
     {
+        let Some(mut listed) = db.list_missions(Some(id), 0)?.pop() else {
+            return Ok(Err(Refusal::Stale));
+        };
+        // Check the worktree before serializing with live client reports.
+        let fence = state.mission_memory().refresh_checks(
+            state,
+            db,
+            &mut listed.mission,
+            DaemonState::now_secs(),
+        );
         let guard = state.report_lock();
-        if !db
-            .list_missions(Some(id), 0)?
-            .pop()
-            .is_some_and(|m| state.mission_finished(&m) == Ok(true))
-        {
+        if state.mission_finished(&listed) != Ok(true) {
             return Ok(Err(Refusal::Stale));
         }
-        Some(guard)
+        (Some(guard), fence)
     } else {
-        None
+        (None, None)
     };
-    let done = db.notification_step_receipt(w, &row.id, step, surface)?;
+    let done = db.notification_step_with_checks(w, &row.id, step, surface, fence.as_ref())?;
     drop(reports);
     wake_readers(state, db);
     if let Ok(Some(receipt)) = &done {
@@ -538,13 +537,19 @@ pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
 }
 
 fn recover_results(state: &DaemonState, db: &VaporStore) -> Result<(), String> {
+    use vapor_store::missions::StopHistory;
     db.reconcile_mission_results(
         &state.host_id().0,
         DaemonState::now_secs(),
-        |saved, reports| {
-            vapor_core::missions::Manager::decode(saved).is_ok_and(|manager| {
-                manager.has_pending_work()
-                    || reports.iter().any(|seq| !manager.read_ahead.contains(seq))
+        |saved, history| {
+            vapor_core::missions::Manager::decode(saved).is_ok_and(|manager| match history {
+                StopHistory::Finished(reports) => {
+                    manager.has_pending_work()
+                        || reports.iter().any(|seq| !manager.read_ahead.contains(seq))
+                }
+                StopHistory::Failed(decisions) => decisions
+                    .iter()
+                    .any(|line| manager.has_pending_assignment(line)),
             })
         },
     )?;

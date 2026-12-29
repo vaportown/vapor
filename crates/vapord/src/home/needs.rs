@@ -17,7 +17,7 @@ pub(crate) use questions::report as report_question;
 mod steps;
 
 pub(crate) use held::Place;
-pub(crate) use menus::{MAX_BODY as MENU_BODY, report};
+pub(crate) use menus::{MAX_BODY as MENU_BODY, report, wrapper as verified_wrapper};
 
 use super::{No, Reply, actions, sessions, touch};
 use crate::notifications_v2::{self as records, now};
@@ -65,23 +65,15 @@ impl std::fmt::Debug for Menus {
 }
 
 impl Menus {
-    pub(crate) fn status(&self, task: &TaskRecord) {
+    // [queue.changed] A form can arrive before its first status. Once a
+    // prompt changes, only a fresh report can supply the next controls.
+    pub(crate) fn status(&self, task: &TaskRecord, replaced: bool) {
         let kind = task.attention.as_ref().map(|a| a.kind);
-        if kind != Some(vapor_proto::AttentionKind::Question) {
+        if replaced || kind != Some(vapor_proto::AttentionKind::Question) {
             self.questions.retire(&task.id);
         }
-        if kind != Some(vapor_proto::AttentionKind::Permission) {
+        if replaced || kind != Some(vapor_proto::AttentionKind::Permission) {
             self.live.retire(&task.id);
-        }
-    }
-
-    // [queue.changed] Terminal status and form reports arrive separately.
-    // When a pause ends, only a fresh report can supply the next controls.
-    pub(crate) fn replaced(&self, session: &str, previous: Asks) {
-        match previous {
-            Asks::Question => self.questions.retire(session),
-            Asks::Permission => self.live.retire(session),
-            _ => {}
         }
     }
 
@@ -720,7 +712,7 @@ fn ended(state: &DaemonState, resolution: &Resolution, row: &NotificationRow) ->
         Reason::Cleared if content.origin.signal == "mission_edit" => {
             "The mission changed. This edit was canceled."
         }
-        Reason::Cleared if question(row).is_some() => "That prompt ended.",
+        Reason::Cleared if question(row).is_some() || prompt(row).is_some() => "That prompt ended.",
         Reason::Cleared if content.refs.session.is_some() => "Answered in the session.",
         Reason::Cleared => "Already done.",
         Reason::Expired => "The time to answer is over.",

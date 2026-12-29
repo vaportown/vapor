@@ -635,6 +635,7 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         HomeRequest::Input { .. }
         | HomeRequest::View { .. }
         | HomeRequest::FindClosed { .. }
+        | HomeRequest::ArchiveSession { .. }
         | HomeRequest::Look { .. }
         | HomeRequest::ShowNeed { .. }
         | HomeRequest::Show { .. }

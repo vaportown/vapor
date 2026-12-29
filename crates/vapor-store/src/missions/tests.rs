@@ -1446,6 +1446,61 @@ fn a_question_outlives_the_session_that_asked_it() {
     assert!(open_questions(&db).is_empty());
 }
 
+// [queue.changed] A worker can post a question and go idle before the next click.
+#[test]
+fn an_older_success_cannot_archive_a_workers_unanswered_question() {
+    let db = store();
+    let (mission, result) = stop_for_review(&db, false);
+    let mut worker = session(&mission.id, Role::Worker, "m-w1");
+    worker.state = TaskState::Idle;
+    db.upsert_task(&worker).unwrap();
+    let mut content = question("db").content(&mission.id);
+    content.refs = Refs {
+        session: Some(worker.id.clone()),
+        ..Refs::default()
+    };
+    db.open_notification(
+        by_vapor(HOST, NOW),
+        "ntf_worker",
+        "session/m-w1/ask/db",
+        content,
+    )
+    .unwrap()
+    .unwrap();
+    let ask = db.notification("ntf_worker").unwrap().unwrap();
+    let archive = Step::Answer {
+        given: Given {
+            action: "choose".into(),
+            value: Some("Archive".into()),
+            text: None,
+        },
+        seen: Some(result.life.updated),
+    };
+    let act = || {
+        db.notification_step(by_vapor(HOST, NOW + 10), &result.id, &archive)
+            .unwrap()
+    };
+    assert_eq!(act(), Err(vapor_notify::Refusal::Stale));
+    assert_eq!(
+        db.mission_record(&mission.id).unwrap().unwrap().status,
+        Status::Paused
+    );
+    assert!(
+        db.notification(&ask.id)
+            .unwrap()
+            .unwrap()
+            .life
+            .resolution
+            .is_none()
+    );
+    answer(&db, &ask, "choose", Some("SQLite"));
+    assert!(act().unwrap().is_some());
+    assert_eq!(
+        db.mission_record(&mission.id).unwrap().unwrap().status,
+        Status::Archived
+    );
+}
+
 #[test]
 fn auto_stop_policy_persists_validates_and_enforces_author_rules() {
     let db = store();
@@ -1801,9 +1856,9 @@ fn startup_retires_a_success_with_pending_assignments() {
     db.reconcile_mission_results(HOST, NOW, |_, _| false)
         .unwrap();
     assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
-    db.reconcile_mission_results(HOST, NOW + 1, |saved, reports| {
+    db.reconcile_mission_results(HOST, NOW + 1, |saved, history| {
         assert_eq!(saved, "{}");
-        assert!(reports.is_empty());
+        assert!(matches!(history, StopHistory::Finished([])));
         true
     })
     .unwrap();
@@ -1846,7 +1901,10 @@ fn startup_retires_success_for_a_late_report_beyond_the_first_page() {
             Ok(())
         })
         .unwrap();
-        let pending = |saved: &str, reports: &[u64]| {
+        let pending = |saved: &str, history: StopHistory<'_>| {
+            let StopHistory::Finished(reports) = history else {
+                panic!()
+            };
             assert_eq!(saved, serde_json::json!({"read_ahead":[read]}).to_string());
             assert!(reports.contains(&read));
             reports.iter().any(|seq| *seq != read)
@@ -1870,14 +1928,118 @@ fn startup_retires_success_for_a_late_report_beyond_the_first_page() {
     }
 }
 
+// [missions.stop] [queue.changed] A failed stop can leave an earlier objective blocked.
+#[test]
+fn startup_keeps_a_failure_after_a_title_change_or_a_completed_objective() {
+    for rename in [true, false] {
+        let db = store();
+        let (m, result) = stop_for_review(&db, true);
+        let mut saved = step(&m);
+        saved.status_line = m.status_line.clone();
+        saved.manager = serde_json::json!({
+            "watches": {"objectives":{
+                "lookup":{"state":"blocked","evidence":"Offline.","next":"Retry.","unchanged":0,"changed_at":NOW},
+                "cleanup":{"state":"done","evidence":"Removed.","next":"","unchanged":0,"changed_at":NOW}
+            }}
+        }).to_string();
+        if !rename {
+            saved.lines.push(line(
+                Author::Chat,
+                EntryKind::Decision,
+                "Objective cleanup is done.",
+            ));
+        }
+        assert!(db.step_mission(HOST, &saved, NOW).unwrap());
+        if rename {
+            db.edit_mission(
+                &m.id,
+                &Edit {
+                    title: Some("New title".into()),
+                    ..Edit::default()
+                },
+                Author::Person,
+                None,
+                NOW,
+            )
+            .unwrap();
+        }
+        db.reconcile_mission_results(HOST, NOW, |manager, history| {
+            assert_eq!(manager, saved.manager);
+            let StopHistory::Failed(decisions) = history else {
+                panic!()
+            };
+            assert_eq!(decisions.len(), 1);
+            decisions
+                .iter()
+                .any(|line| line == "Objective lookup is blocked.")
+        })
+        .unwrap();
+        assert_eq!(
+            db.needs_you().unwrap(),
+            std::slice::from_ref(&result),
+            "rename={rename}"
+        );
+        answer(&db, &result, "choose", Some("Archive"));
+        assert_eq!(
+            db.mission_record(&m.id).unwrap().unwrap().status,
+            Status::Archived
+        );
+    }
+}
+
+// [missions.stop] [work.request]
+#[test]
+fn startup_keeps_a_failure_for_a_review_with_open_work() {
+    let db = store();
+    let m = start(&db, "failed");
+    let work = db
+        .work_start(
+            &vapor_proto::work::Subject::Mission(m.id.clone()),
+            "repo",
+            "build",
+            "Build",
+            "Verify the build.",
+            NOW,
+            &m.folder,
+        )
+        .unwrap();
+    let (_, result) = stop_for_review(&db, true);
+    db.write_missions(|c| work_reviewed(c, &m.id, work.id, NOW))
+        .unwrap();
+    db.reconcile_mission_results(HOST, NOW, |_, _| false)
+        .unwrap();
+    assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+    db.write_missions(|c| work_message(c, &m.id, open_work_message(work.id + 1), NOW))
+        .unwrap();
+    db.reconcile_mission_results(HOST, NOW, |_, _| false)
+        .unwrap();
+    assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+    db.write_missions(|c| work_message(c, &m.id, open_work_message(work.id), NOW))
+        .unwrap();
+    db.reconcile_mission_results(HOST, NOW, |_, _| false)
+        .unwrap();
+    assert!(db.needs_you().unwrap().is_empty());
+    cannot_archive(&db, &m.id, &result);
+}
+
 // [missions.stop] [queue.changed] The failure and the next assignment can share a timestamp.
 #[test]
 fn startup_retires_a_failure_only_for_work_after_the_stop() {
-    for (author, kind, pending) in [
-        (Author::Chat, EntryKind::Brief, false),
-        (Author::Chat, EntryKind::Decision, true),
-        (Author::Person, EntryKind::Note, true),
-        (Author::Person, EntryKind::Decision, false),
+    for (author, kind, text) in [
+        (Author::Chat, EntryKind::Brief, "Ship a new build."),
+        (
+            Author::Chat,
+            EntryKind::Decision,
+            "w2 starts with Opus: Verify DNS.",
+        ),
+        (Author::Person, EntryKind::Decision, "Told w1: Verify DNS."),
+        (Author::Person, EntryKind::Note, "Set wait retry."),
+        (
+            Author::Chat,
+            EntryKind::Decision,
+            "Objective publish is open.",
+        ),
+        (Author::Person, EntryKind::Decision, "Changed the folder."),
     ] {
         let db = store();
         let m = start(&db, "failed");
@@ -1885,7 +2047,11 @@ fn startup_retires_a_failure_only_for_work_after_the_stop() {
             db.write_missions(|c| append(c, &m.id, &entry, NOW))
                 .unwrap()
         };
-        add(line(Author::Chat, EntryKind::Decision, "Start the build."));
+        add(line(
+            Author::Chat,
+            EntryKind::Decision,
+            "w1 starts with Opus: Build.",
+        ));
         let (_, result) = stop_for_review(&db, true);
         add(line(Author::Manager, EntryKind::Note, "Build pending."));
         add(line(Author::Worker, EntryKind::Result, "Build failed."));
@@ -1895,16 +2061,22 @@ fn startup_retires_a_failure_only_for_work_after_the_stop() {
         db.reconcile_mission_results(HOST, NOW, |_, _| true)
             .unwrap();
         assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
-        add(line(author, kind, "Build a new version."));
-        if kind == EntryKind::Decision && !pending {
+        add(line(author, kind, text));
+        if text == "Changed the folder." {
             // Older versions changed the scope without withdrawing the notice.
             db.write_missions(|c| {
                 c.exec_batch("UPDATE missions SET folder='/new',revision=revision+1,brief_revision=revision+1")
             })
             .unwrap();
         }
-        db.reconcile_mission_results(HOST, NOW + 1, |_, _| pending)
-            .unwrap();
+        db.reconcile_mission_results(HOST, NOW + 1, |_, history| {
+            let StopHistory::Failed(decisions) = history else {
+                panic!()
+            };
+            assert_eq!(decisions, [text]);
+            text != "Changed the folder."
+        })
+        .unwrap();
         assert!(db.needs_you().unwrap().is_empty());
         cannot_archive(&db, &m.id, &result);
         assert_eq!(

@@ -234,7 +234,7 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     assert_eq!(read(&state), []);
     prompts(&state, "s1", None);
     let late = answer(&state, need, "1".into(), Given::One(ALLOW.into())).await;
-    let gone = No::new(Refusal::Gone, "Answered in the session.");
+    let gone = No::new(Refusal::Gone, "That prompt ended.");
     assert_eq!(late, Err(gone));
 }
 
@@ -455,6 +455,62 @@ async fn an_item_goes_with_a_session_that_was_killed() {
     session(&state, "s1").await;
     prompts(&state, "s1", Some("git push needs approval"));
     assert_eq!(left(), ["Go on?", "git push needs approval"]);
+}
+
+// [queue.changed] A replacement can register before the daemon notices
+// that the original wrapper exited. The login and session ID are unchanged.
+async fn replace_wrapper_before_reaping(attach: bool) {
+    let state = state();
+    let mut exited = std::process::Command::new("true").spawn().unwrap();
+    exited.wait().unwrap();
+    let id = wrapped(&state, "s1", exited.id()).await;
+    let register = async |pid| {
+        if attach {
+            let req = vapor_proto::AttachTaskRequest {
+                pid,
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("s1".into()),
+                account_id: AccountId("codex:work".into()),
+                rex_block: None,
+                native_session_id: None,
+            };
+            assert_eq!(state.attach_task(&id, req).await.unwrap().unwrap().id, id);
+        } else {
+            assert_eq!(wrapped(&state, "s1", pid).await, id);
+        }
+    };
+    prompts(&state, "s1", Some("Run a command?"));
+    let old = read(&state).remove(0);
+    let declared = ask(&state, "Which store?", Some(&id), 1, CHOICE);
+    let before = read(&state);
+    register(exited.id()).await;
+    assert_eq!(read(&state), before, "a retry keeps the current prompt");
+
+    register(std::process::id()).await;
+    let left = read(&state);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].id, declared);
+    let task = state.get_task(&id).unwrap();
+    assert_eq!(task.pid, Some(std::process::id()));
+    assert_eq!(task.state, vapor_proto::TaskState::Working);
+    assert!(task.attention.is_none());
+    assert_eq!(
+        find(&state, old.id.clone()).await,
+        Err(No::new(Refusal::Gone, "That prompt ended."))
+    );
+    prompts(&state, "s1", Some("Run a command?"));
+    let fresh = read(&state).into_iter().find(|n| n.id != declared).unwrap();
+    assert_ne!(fresh.id, old.id);
+}
+
+#[tokio::test]
+async fn attaching_a_replacement_wrapper_retires_the_old_prompt() {
+    replace_wrapper_before_reaping(true).await;
+}
+
+#[tokio::test]
+async fn adopting_a_replacement_wrapper_retires_the_old_prompt() {
+    replace_wrapper_before_reaping(false).await;
 }
 
 // The client in a closed pane runs on for a minute, so that Rex can bring the pane back.
@@ -732,7 +788,7 @@ async fn a_resumed_worker_prevents_archiving_from_an_older_screen() {
     manager.workers.push(
         serde_json::from_value(json!({
             "name": "w1", "brief": "Build it.", "model": "sol",
-            "stage": "open", "session": worker, "ran": true
+            "stage": {"ended":{"why":"closed","closing":false}}, "session": worker, "ran": true
         }))
         .unwrap(),
     );
@@ -750,6 +806,32 @@ async fn a_resumed_worker_prevents_archiving_from_an_older_screen() {
             .find(|n| n.id == request)
     };
     let notice = screen().unwrap();
+    // [queue.changed] A native hook can block before the wrapper reports
+    // a change in activity. It lives only for this client connection.
+    let (_, agent) = state.tokens().issue("w1", "report").unwrap().unwrap();
+    let field = json!({"prompt":"Which target?","labels":["Desktop","Phone"],"many":false});
+    let mut call = Box::pin(post(
+        &state,
+        wrapper(),
+        &agent,
+        vapor_notify::question::ASK,
+        &field,
+    ));
+    tokio::select! {
+        _ = &mut call => panic!("the hook returned without an answer"),
+        _ = until(&state, |ns| ns.iter().any(|n| n.id.starts_with("native-"))) => {}
+    }
+    assert!(screen().is_none());
+    let act = answer(
+        &state,
+        request.clone(),
+        notice.seen.clone(),
+        Given::One("0".into()),
+    )
+    .await;
+    assert_eq!(act, Err(changed()));
+    drop(call);
+    assert_eq!(screen().unwrap().seen, notice.seen);
     prompts(&state, "w1", None);
     let act = answer(&state, request.clone(), notice.seen, Given::One("0".into())).await;
     assert_eq!(act, Err(changed()));
@@ -1096,13 +1178,29 @@ async fn the_local_person_can_turn_both_idle_requests_on_and_off() {
 
 // [queue.changed] [queue.answer-once]
 fn client_question(state: &DaemonState) {
+    client_prompt(
+        state,
+        "q1",
+        AttentionKind::Question,
+        "Waiting for your answer",
+        1,
+    );
+}
+
+fn client_prompt(
+    state: &DaemonState,
+    session: &str,
+    kind: AttentionKind,
+    message: &str,
+    since_secs: u64,
+) {
     state.emit_event(PoolEvent::SessionStatus {
-        session_id: SessionId("q1".into()),
+        session_id: SessionId(session.into()),
         activity: SessionActivity::NeedsYou,
         attention: Some(TaskAttention {
-            kind: AttentionKind::Question,
-            message: "Waiting for your answer".into(),
-            since_secs: 1,
+            kind,
+            message: message.into(),
+            since_secs,
         }),
         detail: None,
     });
@@ -1238,43 +1336,92 @@ async fn an_early_form_survives_only_the_same_login() {
     }
 }
 
-// [queue.changed] The store can miss the entire lifetime of a prompt.
-#[tokio::test]
-async fn a_prompt_during_a_failed_open_cannot_supply_the_next_prompts_choices() {
+enum AfterFailedWrite {
+    Reopen,
+    Replace,
+    Retry,
+}
+
+async fn interrupted_prompt(kind: AttentionKind, after: AfterFailedWrite) {
     let dir = crate::TempDir::new("queue-unwritten");
     let state = DaemonState::new(Default::default(), Some(dir.join("pool.json")), None)
         .with_home_dir(dir.to_path_buf());
-    session(&state, "q1").await;
-    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    let id = session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    let status = |message: &str, since_secs| client_prompt(&state, "s1", kind, message, since_secs);
+    let operation = if matches!(after, AfterFailedWrite::Retry) {
+        status("First prompt", 1);
+        "UPDATE"
+    } else {
+        "INSERT"
+    };
     let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
-    raw.execute_batch(
-        "CREATE TRIGGER fail_write BEFORE INSERT ON notifications
-         BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END",
-    )
+    raw.execute_batch(&format!(
+        "CREATE TRIGGER fail_write BEFORE {operation} ON notifications
+         BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END"
+    ))
     .unwrap();
-    client_question(&state);
+    status("Current prompt", 2);
+    assert!(records::session_retries(&state).contains(&id));
     assert!(read(&state).is_empty());
-    let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
-        "id":1,"original":"Which target?", "input":"text"
-    }});
+    let (path, report) = if kind == AttentionKind::Question {
+        (
+            vapor_notify::question::PATH,
+            json!({"session_id":"s1", "instance":INSTANCE, "form":{
+                "id":1,"original":"Private prompt", "input":"text"
+            }}),
+        )
+    } else {
+        (menu::PATH, json!(shows(Some((1, "Private prompt")), None)))
+    };
     let mut wake = state.home_signal().subscribe();
-    let mut poll = Box::pin(post(
-        &state,
-        wrapper(),
-        &token,
-        vapor_notify::question::PATH,
-        &report,
-    ));
+    let mut poll = Box::pin(post(&state, wrapper(), &token, path, &report));
     tokio::select! {
         _ = &mut poll => panic!("the poll ended before the next status"),
         changed = wake.changed() => changed.unwrap(),
     }
-    prompts(&state, "q1", None);
+    if matches!(after, AfterFailedWrite::Reopen) {
+        prompts(&state, "s1", None);
+    }
     raw.execute_batch("DROP TRIGGER fail_write").unwrap();
-    client_question(&state);
+    match after {
+        AfterFailedWrite::Reopen => status("Current prompt", 2),
+        AfterFailedWrite::Replace => status("Next prompt", 2),
+        AfterFailedWrite::Retry => {
+            records::refresh_session(&state, &id);
+            let prompt = read(&state).remove(0);
+            assert_ne!(prompt.reply, wire::Reply::Pane);
+            assert_eq!(prompt.text, "Private prompt");
+            // An updated start time alone does not change the prompt.
+            status("Current prompt", 3);
+            assert_eq!(read(&state), [prompt]);
+            return;
+        }
+    }
     let prompt = read(&state).remove(0);
     assert_eq!(prompt.reply, wire::Reply::Pane);
-    assert!(!prompt.text.contains("Which target?"));
+    assert!(!prompt.text.contains("Private prompt"));
+}
+
+// [queue.changed] The store can miss the entire lifetime of a prompt.
+#[tokio::test]
+async fn a_prompt_during_a_failed_open_cannot_supply_the_next_prompts_choices() {
+    interrupted_prompt(AttentionKind::Question, AfterFailedWrite::Reopen).await;
+    interrupted_prompt(AttentionKind::Question, AfterFailedWrite::Replace).await;
+}
+
+// [queue.changed] A permission can change without an intervening working status.
+#[tokio::test]
+async fn a_permission_during_a_failed_open_cannot_supply_the_next_prompts_choices() {
+    interrupted_prompt(AttentionKind::Permission, AfterFailedWrite::Replace).await;
+}
+
+// [queue.changed] A retry writes the current status after its controls have arrived.
+#[tokio::test]
+async fn a_retry_after_a_failed_update_preserves_the_new_prompts_choices() {
+    for kind in [AttentionKind::Question, AttentionKind::Permission] {
+        interrupted_prompt(kind, AfterFailedWrite::Retry).await;
+    }
 }
 
 // [queue.changed] A worker can close before its detected record is withdrawn.
@@ -1310,13 +1457,23 @@ async fn a_closed_worker_keeps_only_the_explicit_mission_question() {
 async fn a_dismissed_dialog_does_not_claim_an_answer() {
     let state = state();
     session(&state, "q1").await;
-    client_question(&state);
-    let old = read(&state).remove(0);
-    prompts(&state, "q1", None);
-    assert_eq!(
-        find(&state, old.id).await,
-        Err(No::new(Refusal::Gone, "That prompt ended."))
-    );
+    for permission in [
+        None,
+        Some("Run a command?"),
+        Some("Waiting for your answer"),
+    ] {
+        if let Some(words) = permission {
+            prompts(&state, "q1", Some(words));
+        } else {
+            client_question(&state);
+        }
+        let old = read(&state).remove(0);
+        prompts(&state, "q1", None);
+        assert_eq!(
+            find(&state, old.id).await,
+            Err(No::new(Refusal::Gone, "That prompt ended."))
+        );
+    }
 }
 
 // [queue.changed] The session can move on before its old status is cleared.
@@ -1436,12 +1593,20 @@ async fn only_the_current_client_question_can_receive_a_choice() {
         assert_eq!(status, StatusCode::OK);
         let received: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(received["answer"]["value"], json!({"choice":2}));
+        // [queue.answer-once] A new status can arrive before the receipt
+        // for the answer the wrapper already took.
+        client_prompt(&state, "q1", AttentionKind::Question, "Next prompt", 2);
+        let next = read(&state).remove(0);
+        assert_eq!(next.reply, wire::Reply::Pane);
+        assert_eq!(next.text, "Next prompt");
+        assert_ne!(next.seen, shown[0].seen);
         let receipt =
             json!({"session_id":"q1","instance":INSTANCE, "took":{"id":1,"pressed":true}});
         assert_eq!(
             post(&state, wrapper(), &token, path, &receipt).await.0,
             StatusCode::OK
         );
+        assert_eq!(read(&state), [next]);
     };
     tokio::join!(person, reply);
 }

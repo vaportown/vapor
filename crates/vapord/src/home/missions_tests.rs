@@ -633,7 +633,7 @@ async fn an_unconfirmed_result_is_not_done_on_the_screen_or_in_the_cli() {
     listed.mission.auto_stop = Some(Default::default());
     listed.mission.done = true;
     listed.mission.status_line = "All done.".into();
-    let (cli, _) = for_display(&listed, &[]);
+    let (cli, _) = for_display(&listed, &[], &[]);
     assert!(!cli.done);
     let row = on_the_screen(&listed, &[], &[], str::to_string);
     assert_ne!(row.state, MissionState::Done);
@@ -1711,6 +1711,23 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     let mut missing = needs.clone();
     crate::home::needs::with_missions(&mut missing, &[]);
     assert!(!missing.contains(notice));
+
+    // [queue.changed] A worker’s question can outlive its row in Sessions.
+    let question = Need {
+        id: "waiting".into(),
+        kind: NeedKind::Question,
+        session: Some(format!("{id}-w1")),
+        ..notice.clone()
+    };
+    let mut waiting = vec![notice.clone(), question.clone()];
+    let shown = read(&state, &[], &waiting);
+    assert_eq!(
+        shown.iter().find(|m| m.id == id).unwrap().state,
+        MissionState::Paused
+    );
+    crate::home::needs::with_missions(&mut waiting, &shown);
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].id, question.id);
 
     // Answering "Archive" (option 0) archives the mission atomically.
     crate::home::needs::answer(

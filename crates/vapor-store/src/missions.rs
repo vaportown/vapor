@@ -402,6 +402,35 @@ fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
     find(conn, id)?.ok_or_else(|| format!("There is no mission {id}."))
 }
 
+/// [queue.changed] The same check runs on a peer observation and under
+/// the writer lock before a success can clear any worker's question.
+pub(crate) fn reviewable(
+    conn: &SqliteConn,
+    id: &str,
+    fence: Option<&Fence>,
+) -> Result<bool, String> {
+    let mission = get(conn, id)?;
+    if !mission.done || mission.status != Status::Paused || mission.check_at.is_some() {
+        return Ok(false);
+    }
+    if let Some(checks) = &mission.checks
+        && !fence.is_some_and(|f| {
+            f.matches(&mission.folder, &checks.required) && f.validate(conn).is_ok()
+        })
+    {
+        return Ok(false);
+    }
+    // A worker can leave a question in the mailbox while its pane is idle.
+    // Mission chat is independent of worker assignments.
+    Ok(conn
+        .query_cached(
+            "SELECT 1 FROM notifications WHERE mission=?1 AND state<>'resolved'
+         AND need='question' AND session IS NOT NULL AND session IS NOT ?2 LIMIT 1",
+            &[id.into(), mission.chat.into()],
+        )?
+        .is_empty())
+}
+
 fn start_key(key: &str) -> String {
     format!("start/{key}")
 }
@@ -490,6 +519,12 @@ fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64,
     append_with_key(conn, id, new, new.key.clone(), now)
 }
 
+fn open_work_message(work: u64) -> String {
+    format!(
+        "Work {work} is open. Ask a worker to run vapor work show {work} and report the next step. The request grants no permission."
+    )
+}
+
 /// A message wakes the manager once. Its revision change also fences a
 /// manager step that read the mission before work changed hands.
 pub(crate) fn work_changed(
@@ -510,9 +545,7 @@ pub(crate) fn work_changed(
             return Err("Read the mission again. It moved, was archived, or is missing.".into());
         }
         withdraw_result(conn, host, id, now)?;
-        format!(
-            "Work {work} is open. Ask a worker to run vapor work show {work} and report the next step. The request grants no permission."
-        )
+        open_work_message(work)
     } else {
         format!("Work {work} left this mission's open list.")
     };
@@ -708,6 +741,14 @@ fn withdraw_result(conn: &SqliteConn, host: &str, id: &str, now: Secs) -> Result
     notifications::clear_in(conn, &by_vapor(host, now), &notice_key(id, LIFECYCLE))
 }
 
+/// What to compare with the manager's saved assignments during recovery.
+pub enum StopHistory<'a> {
+    /// Report numbers beyond the manager's read position.
+    Finished(&'a [u64]),
+    /// Decisions logged after the failure.
+    Failed(&'a [String]),
+}
+
 // [queue.changed] A failed stop can have unfinished work. Anchor the check
 // to the Problem saved with its notice, even for edits in the same second.
 fn work_after_failure(
@@ -715,26 +756,52 @@ fn work_after_failure(
     id: &str,
     body: Option<&str>,
     revisions_since_brief: u64,
-    pending: bool,
+    assigned: impl FnOnce(&[String]) -> bool,
 ) -> Result<bool, String> {
     let Some(body) = body else { return Ok(false) };
-    let later = conn.query_cached(
-        "SELECT count(*),max(kind='brief'),
-           max(request_id IS NULL AND ((author IN ('person','chat') AND kind='decision')
-             OR (author='person' AND kind='note'))),
-           max(author='vapor' AND kind='message')
-         FROM mission_log WHERE mission_id=?1 AND seq>(
-           SELECT max(seq) FROM mission_log WHERE mission_id=?1 AND author='vapor'
-           AND kind='problem' AND session_id IS NULL AND text=?2)",
+    let stops = conn.query_cached(
+        "SELECT seq,(SELECT max(seq) FROM mission_log WHERE mission_id=?1)
+         FROM mission_log WHERE mission_id=?1 AND author='vapor'
+           AND kind='problem' AND session_id IS NULL AND text=?2 ORDER BY seq DESC LIMIT 1",
         &[id.into(), body.into()],
     )?;
+    let Some(stop) = stops.first() else {
+        return Ok(false);
+    };
+    let seq = stop.get_u64(0);
     // Each line advances the revision at least once. More lines than
     // revisions since the last scope change put that change after the stop.
-    let change = &later[0];
-    let scope = change.get_u64(0) > revisions_since_brief || change.get_i64(1) != 0;
-    let assignment = change.get_i64(2) != 0 && pending;
-    let work = change.get_i64(3) != 0 && crate::work::mission_has_open_work(conn, id)?;
-    Ok(scope || assignment || work)
+    if stop.get_u64(1).saturating_sub(seq) > revisions_since_brief {
+        return Ok(true);
+    }
+    let mut decisions = Vec::new();
+    let mut messages = std::collections::BTreeSet::new();
+    for row in conn.query_cached(
+        "SELECT author,kind,text FROM mission_log WHERE mission_id=?1 AND seq>?2
+         AND request_id IS NULL AND (kind='brief' OR (author IN ('person','chat') AND kind='decision')
+           OR (author='person' AND kind='note') OR (author='vapor' AND kind='message'))",
+        &[id.into(), seq.into()],
+    )? {
+        if row.text(1) == "brief" {
+            return Ok(true);
+        } else if row.text(0) == "vapor" {
+            messages.insert(row.get_string(2));
+        } else {
+            decisions.push(row.get_string(2));
+        }
+    }
+    if !messages.is_empty() {
+        let owner = vapor_proto::work::Subject::Mission(id.into()).key();
+        for work in conn.query_cached(
+            "SELECT id FROM work_records WHERE owner=?1 AND open=1",
+            &[owner.into()],
+        )? {
+            if messages.contains(&open_work_message(work.get_u64(0))) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(!decisions.is_empty() && assigned(&decisions))
 }
 
 fn saved_plan(conn: &SqliteConn, id: &str) -> Result<(serde_json::Value, Plan), String> {
@@ -1176,7 +1243,7 @@ impl VaporStore {
         &self,
         host: &str,
         now: Secs,
-        pending: impl Fn(&str, &[u64]) -> bool,
+        pending: impl Fn(&str, StopHistory<'_>) -> bool,
     ) -> Result<(), String> {
         self.write_missions(|conn| {
             // A paused manager never turns the page. Check every report past
@@ -1196,7 +1263,7 @@ impl VaporStore {
                     .iter()
                     .map(|r| r.get_u64(0))
                     .collect();
-                if pending(manager_text(&row, 1), &reports)
+                if pending(manager_text(&row, 1), StopHistory::Finished(&reports))
                     || crate::work::mission_has_open_work(conn, id)?
                 {
                     conn.execute_cached(
@@ -1221,7 +1288,7 @@ impl VaporStore {
                             id,
                             result.content.body.as_deref(),
                             row.get_u64(2),
-                            pending(manager_text(&row, 1), &[]),
+                            |decisions| pending(manager_text(&row, 1), StopHistory::Failed(decisions)),
                         )?)
                 {
                     withdraw_result(conn, host, id, now)?;
@@ -1428,6 +1495,10 @@ impl VaporStore {
 
     pub fn mission_record(&self, id: &str) -> Result<Option<MissionRecord>, String> {
         self.read_missions(|conn| find(conn, id))
+    }
+
+    pub fn mission_reviewable(&self, id: &str, fence: Option<&Fence>) -> Result<bool, String> {
+        self.read_missions(|conn| reviewable(conn, id, fence))
     }
 
     /// The newest entries of a mission's log, in the order they were written.

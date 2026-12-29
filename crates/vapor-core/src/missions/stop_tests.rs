@@ -418,6 +418,17 @@ fn a_worker_that_resumes_after_a_stop_retires_the_result_before_any_report() {
         };
         assert_eq!(display("m-dns-chat"), MissionState::Done);
         assert_eq!(display("m-dns-w1"), MissionState::Paused);
+        let mut ended = bed.manager.clone();
+        // A closing pane can report activity until the wrapper exits. A
+        // reopened pane uses the same session ID after that exit.
+        for (closing, expected) in [(true, MissionState::Done), (false, MissionState::Paused)] {
+            ended.workers[0].stage = Stage::Ended {
+                why: Why::Closed,
+                closing,
+            };
+            let active = |id: &str| (id == "m-dns-w1").then_some(state);
+            assert_eq!(shown(&bed.mission, &ended, false, active), expected);
+        }
         bed.seen.sessions.get_mut("m-dns-w1").unwrap().doing = doing;
         bed.look();
         assert_eq!(bed.mission.status, Status::Paused);
@@ -585,9 +596,24 @@ fn new_assignments_retire_the_archive_action_but_preserve_a_failed_stop() {
             next: String::new(),
         };
         let (step, _) = bed.view().act(&Author::Chat, &done).unwrap();
+        // At startup only the generated log line and the saved work survive.
+        let saved = Manager::decode(&step.manager.json()).unwrap();
+        assert!(saved.has_pending_work());
+        assert!(!saved.has_pending_assignment("Changed the title."));
+        assert!(!saved.has_pending_assignment(&step.lines[0].text));
         bed.apply_step(Some(step));
         assert!(bed.notices[0].failed);
         let (step, _) = bed.view().act(&Author::Chat, &act).unwrap();
+        let saved = Manager::decode(&step.manager.json()).unwrap();
+        assert!(saved.has_pending_assignment(&step.lines[0].text), "{act:?}");
+        for other in [
+            "w8 starts with Opus: Check DNS.",
+            "Told w8: Check DNS.",
+            "Set wait other.",
+            "Objective other is open.",
+        ] {
+            assert!(!saved.has_pending_assignment(other));
+        }
         bed.apply_step(Some(step));
         assert!(bed.notices.is_empty(), "{act:?}");
         bed.manager = Manager::decode(&bed.manager.json()).unwrap();

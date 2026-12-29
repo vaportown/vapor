@@ -97,10 +97,37 @@ Use `vapor_test_support::write_executable` for test scripts and `vapor_store::sq
   See [the model checks](specs/README.md) for the faults each check must catch.
 - For ranking or lease math, run `bash proofs/check.sh` and `python3 -IB proofs/check-routing-coverage.py`.
   The coverage check needs `rustup component add llvm-tools-preview`.
-- For performance, compare release builds on the same target. [budgets.json](budgets.json) holds the limits.
+- For performance, compare release builds on the same target. [budgets.json](budgets.json) holds timing limits and the base package limits.
   Run `cargo test --release -p vapor-home -- --ignored --nocapture` to time terminal frames and search over 1,500 chapters.
   On both musl targets, `scripts/check-static-perf.sh` checks the 95th percentile for the first frame and for each key press.
   The search test checks each letter against its own 8 ms limit.
+
+## Package sizes
+
+Independent pull requests can change the same package without waiting for a turn on `budgets.json`.
+For additive limits, give each change its own file and compute the total where the check runs.
+Keep timing thresholds and the separate Trail limit in `budgets.json`.
+
+1. Investigate the increase. Fix unintended growth. For an intended increase, wait for all four archive jobs to finish on your pushed PR.
+   Leave the base limits and their note alone. When converting an older draft, remove its package limit changes and keep unrelated timing edits.
+2. Preview the increase, then record it. Set `pr` to your PR number. The script uses `gh` to find both CI runs.
+
+   ```sh
+   python3 -IB scripts/release-budget.py record "$pr" --dry-run
+   python3 -IB scripts/release-budget.py record "$pr"
+   python3 -IB scripts/release-budget.py show
+   git add "budgets/release/$pr.json"
+   ```
+
+   The reference build must match the PR's base tree. Use `--base-run ID` and `--run ID` to select runs.
+   After parallel merges, the combined tree may lack a build. If that tree is on `main`, reuse or start one `gh workflow run ci.yml --ref main`.
+   If the base moved, refresh the PR and compare matching trees. To replace your own measurement, move its file aside before recording again.
+3. Review both byte counts for each target. Include the reason, date, and limits printed by `record` in the PR.
+   Each positive difference counts once, including bytes that fit inside the base limit. The comparison uses standard builds for both sides.
+   Keep official build adjustments in the shared base. Avoid including another open PR's changes in your measurement.
+4. Run the archive checks on the combined build. Linker alignment can change the result.
+   At release, compare standard and official builds. Set the base from the integrated measurements and remove only the files it includes in the same commit.
+   Leave parallel additions in place. Review the new limits and run the release checks again.
 
 ## Write for the reader
 

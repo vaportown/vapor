@@ -1069,7 +1069,9 @@ pub fn finished_with_sessions(
 ) -> bool {
     finished(mission, manager)
         && !manager.workers.iter().any(|w| {
-            w.stage == Stage::Open
+            // A reopen keeps the worker's session ID. The manager adopts
+            // that pane on its next pass, unless it is closing the old one.
+            matches!(w.stage, Stage::Open | Stage::Ended { closing: false, .. })
                 && matches!(
                     w.session.as_deref().and_then(&session),
                     Some(

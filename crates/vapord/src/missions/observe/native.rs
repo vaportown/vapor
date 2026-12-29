@@ -65,21 +65,31 @@ pub(super) fn observe(
             Ok(result)
         }
         Kind::Mission if target != mission.id => {
-            let peer = db
+            let mut peer = db
                 .list_missions(Some(target), 0)
                 .map_err(|_| UNAVAILABLE)?
                 .pop()
                 .filter(|p| same(&p.mission.folder))
                 .ok_or(UNAVAILABLE)?;
-            let row = &peer.mission;
-            // A worker can delay auto-stop. Read the final outcome and the
-            // pause from the same snapshot, even after a daemon restart.
-            let done = if row.auto_stop.is_some() {
-                row.status == Status::Paused
+            // [missions.stop] A worker may have reopened, a question may
+            // be waiting, or a new replay may have displaced the saved pass.
+            let done = if peer.mission.auto_stop.is_some() {
+                peer.mission.status == Status::Paused
                     && state.mission_finished(&peer).map_err(|_| UNAVAILABLE)?
+                    && {
+                        let fence = state.mission_memory().refresh_checks(
+                            state,
+                            db,
+                            &mut peer.mission,
+                            now,
+                        );
+                        db.mission_reviewable(&peer.mission.id, fence.as_ref())
+                            .map_err(|_| UNAVAILABLE)?
+                    }
             } else {
-                row.done
+                peer.mission.done
             };
+            let row = &peer.mission;
             let value = match row.status {
                 Status::Active if done => "done",
                 Status::Paused if done && row.auto_stop.is_some() => "done",

@@ -263,6 +263,7 @@ proptest! {
                     client_live.retain(|id, _| rows.contains(id));
                     view_count += 1;
                     current_view = View {
+                        drafts: Vec::new(),
                         detail: false,
                         tiles: Vec::new(),
                         rows,
@@ -283,6 +284,7 @@ proptest! {
                     view_count += 1;
 
                     current_view = View {
+                        drafts: Vec::new(),
                         detail: false,
                         tiles: Vec::new(),
                         rows: final_rows,
@@ -475,6 +477,7 @@ proptest! {
                     let raw = format!("feed-{feed_id}.{seq}");
                     let header = HeaderValue::from_str(&raw).unwrap();
                     let req = View {
+                        drafts: Vec::new(),
                         detail: false,
                         tiles: Vec::new(),
                         rows: rows.clone(),
@@ -488,6 +491,7 @@ proptest! {
                     {
                         slot.last = Some(seq);
                         slot.view = View {
+                            drafts: Vec::new(),
                             detail: false,
                             tiles: Vec::new(),
                             rows,
@@ -498,6 +502,7 @@ proptest! {
                 LooksOp::UpdateLegacy { peer, rows_mask } => {
                     let rows = mask_to_ids(rows_mask);
                     let req = View {
+                        drafts: Vec::new(),
                         detail: false,
                         tiles: Vec::new(),
                         rows: rows.clone(),
@@ -509,6 +514,7 @@ proptest! {
                         && slot.last.is_none()
                     {
                         slot.view = View {
+                            drafts: Vec::new(),
                             detail: false,
                             tiles: Vec::new(),
                             rows,

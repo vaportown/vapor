@@ -468,6 +468,13 @@ pub fn record(moments: &[Moment], width: u16, most: usize, more: bool) -> Vec<Li
     on(Ground::Soft, 2, width, rows)
 }
 
+/// The summary covers all current watches, including a rerun after a failed check.
+pub(crate) fn has_landing_summary(session: &Session) -> bool {
+    session.state == SessionState::Done
+        && session.turn_end == Some(TurnEnd::Landing)
+        && !session.summary.is_empty()
+}
+
 /// What a session does: its request, why it waits, or its newest summary.
 pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     match session.state {
@@ -482,6 +489,9 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
             }
             None => "No usage left.".into(),
         },
+        SessionState::Done if has_landing_summary(session) => {
+            format!("Landing · {}", session.summary)
+        }
         SessionState::Done => session.turn_end.map_or_else(
             || summary(session, home).into_owned(),
             |end| end.label().into(),
@@ -580,6 +590,7 @@ pub(crate) fn sign_with(session: &Session, home: &Home, live: &[Live]) -> Piece 
             Some(need) => return queue::sign(need),
             None => (Tone::Caution, "!"),
         },
+        _ if session.finished() => (Tone::Good, "✓"),
         // As a closed one, it goes on where it was.
         _ if session.cut_off => (Tone::Low, "↺"),
         SessionState::Closed => (Tone::Dim, "↺"),
@@ -591,7 +602,7 @@ pub(crate) fn sign_with(session: &Session, home: &Home, live: &[Live]) -> Piece 
         SessionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
         SessionState::Done => match session.turn_end {
             Some(end) => handoff(end),
-            None if unseen(session, home) => (Tone::Good, "✓"),
+            None if unseen(session, home) => (Tone::Good, "○"),
             None => (Tone::Done, "○"),
         },
     };
@@ -603,10 +614,11 @@ pub(crate) fn handoff(end: TurnEnd) -> (Tone, &'static str) {
     match end {
         TurnEnd::Checking => (Tone::Flow, "◌"),
         TurnEnd::Input => (Tone::Caution, "↵"),
+        TurnEnd::Landing => (Tone::Flow, "↗"),
     }
 }
 
-/// Its work is finished, and nobody has looked at it so far.
+/// A turn awaits review.
 fn unseen(session: &Session, home: &Home) -> bool {
     let review =
         |need: &Need| need.kind == NeedKind::Review && need.session.as_ref() == Some(&session.id);
@@ -658,6 +670,12 @@ pub(crate) fn reported(session: &Session, live: &[Live]) -> (Secs, u64) {
 
 /// Let recent changes stand out without borrowing a status color.
 pub(crate) fn updated(session: &Session, live: &[Live], cx: &Cx) -> (Tone, String) {
+    if session.finished() {
+        return (Tone::Good, "Done".into());
+    }
+    if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing) {
+        return (Tone::Flow, "Landing".into());
+    }
     let at = reported(session, live).0;
     if session.state == SessionState::Closed {
         return (Tone::Dim, time(at, cx.now, cx.utc_offset));
@@ -1277,6 +1295,7 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
             || "needs you".into(),
             |need| queue::called(need).to_lowercase(),
         ),
+        _ if session.finished() => format!("done {}", time(session.updated, cx.now, cx.utc_offset)),
         _ if session.cut_off => "interrupted".into(),
         SessionState::Working => "working".into(),
         SessionState::WaitingForUsage { until } => match until.filter(|until| *until > cx.now) {
@@ -1285,8 +1304,8 @@ pub(crate) fn in_full(session: &Session, home: &Home, cx: &Cx) -> Vec<Token> {
         },
         SessionState::Done => match session.turn_end {
             Some(end) => end.label().to_lowercase(),
-            None if unseen(session, home) => "done, not looked at".into(),
-            None => "done".into(),
+            None if unseen(session, home) => "idle, not looked at".into(),
+            None => "idle".into(),
         },
         SessionState::Closed => {
             format!("closed {}", time(session.updated, cx.now, cx.utc_offset))

@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""The first start of Vapor, up to a session that is done."""
+"""The first start of Vapor, through the first reply."""
 from home import comes, until
 from journeys import journey
 
@@ -34,7 +34,7 @@ def nothing_installed(home):
     me.sees("Describe the work", "Opus")
     me.type("Name the page")
     me.key("enter")
-    me.sees("1 done")
+    me.sees("1 idle")
     me.picture("first-session")
     home.check("summary" not in [r["is"] for r in home.calls()], "it writes summaries although the person said no")
 
@@ -62,8 +62,10 @@ def three_clients(home):
     me.key("enter")
     me.sees("1 working")
     me.picture("working")
-    me.sees("1 done")
+    me.sees("1 idle")
     me.tap("Fix the flaky upload test")
+    me.sees("‹ Back", "Rex")
+    me.key("ctrl+r")
     home.front("Fix the flaky upload test", "Done.")
 
 

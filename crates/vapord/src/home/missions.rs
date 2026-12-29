@@ -135,6 +135,7 @@ fn session_state(sessions: &[Session]) -> impl Fn(&str) -> Option<SessionState> 
 fn for_display<'a>(
     listed: &'a Listed,
     sessions: &[Session],
+    needs: &[Need],
 ) -> (std::borrow::Cow<'a, MissionRecord>, Manager) {
     let mut mission = std::borrow::Cow::Borrowed(&listed.mission);
     let (manager, problem) = Manager::read(&listed.manager, 0);
@@ -142,7 +143,14 @@ fn for_display<'a>(
     if mission.done
         && mission.auto_stop.is_some()
         && mission.status != Status::Archived
-        && !finished_with_sessions(&mission, &manager, session_state(sessions))
+        && (!finished_with_sessions(&mission, &manager, session_state(sessions))
+            // [queue.changed] A worker's declared question can outlive its session.
+            || needs.iter().any(|need| {
+                need.kind == vapor_proto::home::NeedKind::Question
+                    && need.mission.as_ref() == Some(&mission.id)
+                    && need.session.is_some()
+                    && need.session != mission.chat
+            }))
         && mission
             .checks
             .as_ref()
@@ -189,7 +197,7 @@ fn on_the_screen(
     needs: &[Need],
     title: impl Fn(&str) -> String,
 ) -> Mission {
-    let (record, manager) = for_display(listed, sessions);
+    let (record, manager) = for_display(listed, sessions, needs);
     let mission = record.as_ref();
     let line = |entry: &Entry| LogLine {
         at: entry.at,
@@ -1565,7 +1573,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 } else {
                     reader.mission_memory().show_checks(&mut listed.mission);
                 }
-                let (mission, manager) = for_display(&listed, &sessions);
+                let (mission, manager) = for_display(&listed, &sessions, &needs);
                 let state = state_of(&mission, &manager, &sessions, &needs);
                 let doing = session_state(&sessions);
                 let workers = manager.workers.iter().map(|w| Worker {

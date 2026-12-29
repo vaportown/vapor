@@ -82,6 +82,8 @@ impl Wrapper {
 struct Asked {
     answer: Answer,
     at: Instant,
+    /// [queue.changed] The old client may confirm a choice after its prompt ended.
+    retired: bool,
     /// Taken when the daemon hands the answer to the wrapper.
     dispatch: Option<oneshot::Sender<()>>,
     done: oneshot::Sender<bool>,
@@ -173,7 +175,7 @@ impl Menus {
             && let Some(asked) = known.asked.take_if(|asked| asked.answer.id == took.id)
             && known.last_sent == Some(took.id)
         {
-            if took.pressed {
+            if took.pressed && !asked.retired {
                 known.pressed = Some(Instant::now());
                 changed = true;
             }
@@ -245,6 +247,7 @@ impl Menus {
             known.asked = Some(Asked {
                 answer: Answer::new(menu.id, allow, issued),
                 at: Instant::now(),
+                retired: false,
                 dispatch: Some(dispatch),
                 done,
             });
@@ -274,7 +277,8 @@ impl Menus {
     pub(super) fn retire(&self, session: &str) {
         let mut sessions = self.lock();
         if let Some(wrapper) = sessions.get_mut(session) {
-            if wrapper.asked.as_ref().is_some_and(|a| a.dispatch.is_none()) {
+            if let Some(asked) = wrapper.asked.as_mut().filter(|a| a.dispatch.is_none()) {
+                asked.retired = true;
                 wrapper.menu = None;
                 wrapper.pressed = None;
             } else {
@@ -372,7 +376,7 @@ pub(crate) async fn report(
 
 /// The session's record, when the process that asks is the wrapper that runs it. A program
 /// inside the session must not be able to show the person another command.
-pub(super) fn wrapper(
+pub(crate) fn wrapper(
     state: &DaemonState,
     session: &str,
     peer: Option<Peer>,
@@ -489,6 +493,23 @@ mod tests {
         assert_eq!(tokio::join!(person, wrapper).0, Delivery::Pressed);
         assert_eq!(menus.shown("t", Some(7)), Shown::Pressed);
         tokio::time::advance(SETTLE).await;
+        assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+    }
+
+    // [queue.changed] A receipt can arrive after the terminal changes prompts.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_receipt_does_not_hide_the_next_permission_prompt() {
+        let menus = Menus::default();
+        let (number, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
+        let seen = shown_id(&menus);
+        let person = menus.press("t", &seen, true);
+        let wrapper = async {
+            tokio::task::yield_now().await;
+            let sent = answer(menus.reply("t", number)).unwrap();
+            menus.retire("t");
+            menus.take("t", 7, says(None, Some((sent.id, true))));
+        };
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::Pressed);
         assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
     }
 

@@ -26,11 +26,18 @@ const HOLD: Duration = Duration::from_secs(20);
 #[derive(Default)]
 pub(super) struct Questions(Mutex<HashMap<String, Live>>);
 
+// [queue.changed] Consecutive questions can occupy the same queue row.
+enum Binding {
+    BeforeStatus,
+    Shown(String),
+    ReceiptOnly,
+}
+
 struct Live {
     pid: u32,
     instance: String,
     revision: u128,
-    request: Option<String>,
+    binding: Binding,
     form: Form,
     hint: Option<String>,
     last: Instant,
@@ -55,8 +62,12 @@ impl Questions {
     /// A dispatched answer can still get a receipt for the old request.
     pub(super) fn retire(&self, session: &str) {
         let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if table.get(session).is_some_and(|live| live.sent.is_none()) {
-            table.remove(session);
+        if let Some(live) = table.get_mut(session) {
+            if live.sent.is_some() {
+                live.binding = Binding::ReceiptOnly;
+            } else {
+                table.remove(session);
+            }
         }
     }
 
@@ -65,20 +76,26 @@ impl Questions {
         let Some(live) = guard.get_mut(session).filter(|l| Some(l.pid) == pid) else {
             return;
         };
+        let shown = match &live.binding {
+            Binding::ReceiptOnly => return,
+            Binding::Shown(id) if id != &need.id => return,
+            Binding::Shown(_) => true,
+            Binding::BeforeStatus => false,
+        };
         // [queue.changed] A poll can time out before its renewal reaches us.
         // Retain only the version so the screen can keep a private draft.
         if !(live.waiting.is_some() && live.last.elapsed() < HOLD
             || live.sent.as_ref().is_some_and(|sent| !sent.is_closed()))
         {
-            if live.request.as_ref() == Some(&need.id) {
+            if shown {
                 need.seen = live.seen();
             }
             return;
         }
         // [queue.changed] The first status can follow the form. A later
         // pause in the same process must never inherit these choices.
-        if live.request.get_or_insert_with(|| need.id.clone()) != &need.id {
-            return;
+        if !shown {
+            live.binding = Binding::Shown(need.id.clone());
         }
         need.seen = live.seen();
         if live.sent.is_some() {
@@ -146,7 +163,10 @@ impl Questions {
             if let Some(form) = &r.form {
                 if form.id < l.form.id
                     || (form.id == l.form.id
-                        && (l.form != *form || l.sent.is_some() || r.took.is_some()))
+                        && (l.form != *form
+                            || matches!(l.binding, Binding::ReceiptOnly)
+                            || l.sent.is_some()
+                            || r.took.is_some()))
                 {
                     return Err(StatusCode::CONFLICT);
                 }
@@ -178,7 +198,7 @@ impl Questions {
             Live {
                 pid,
                 instance: r.instance,
-                request: None,
+                binding: Binding::BeforeStatus,
                 form,
                 hint: None,
                 revision,
@@ -203,7 +223,7 @@ impl Questions {
             .get_mut(session)
             .filter(|l| {
                 Some(l.pid) == pid
-                    && l.request.as_deref() == Some(request)
+                    && matches!(&l.binding, Binding::Shown(id) if id == request)
                     && l.seen() == seen
                     && l.sent.is_none()
                     && l.last.elapsed() < HOLD

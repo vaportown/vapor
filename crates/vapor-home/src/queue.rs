@@ -475,7 +475,7 @@ pub(crate) fn sign(need: &Need) -> Piece {
         NeedKind::Permission if need.care => (Tone::NeedsYou, "!"),
         NeedKind::Permission => (Tone::Caution, "!"),
         NeedKind::Question => (Tone::Text, "?"),
-        NeedKind::CheckSession => (Tone::Caution, "↗"),
+        NeedKind::CheckSession => (Tone::Caution, "▣"),
         NeedKind::SignIn => (Tone::Text, "◇"),
         NeedKind::Usage => (Tone::Text, "%"),
         NeedKind::Review if need.mission.is_some() => (Tone::Text, "•"),

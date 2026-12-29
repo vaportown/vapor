@@ -1491,11 +1491,11 @@ fn row_about_files(id: &str, home: &Home, cx: &Cx) -> String {
 #[test]
 fn a_login_says_whose_instructions_and_tools_it_has() {
     let mut home = sharing(Files::Shared, Files::Separate);
-    for width in [40, 80, 120] {
+    for width in [40, 60, 80, 120] {
         let says = |id: &str| row_about_files(id, &home, &cx(width));
         assert_eq!(says("claude-a"), "its own instructions and tools");
         assert_eq!(says("claude-b"), "the instructions and tools of Claude A");
-        let alone = "its own instructions and tools. No session moves here or away.";
+        let alone = "its own instructions and tools. Shared guidance is off. No session moves here or away.";
         assert_eq!(says("claude-c"), alone);
     }
     // Vapor doesn't have the first login any more, and this one waits for a session.
@@ -1510,57 +1510,59 @@ fn a_login_says_whose_instructions_and_tools_it_has() {
 #[test]
 fn keeping_a_login_separate_and_sharing_it_ask_first() {
     let home = sharing(Files::Shared, Files::Separate);
-    let pane = cx(100);
-    let open = |id: &str| {
-        let mut part = Usage::default();
-        part.tap(&Tap(format!("login {id}")), &home, &pane);
-        part
-    };
-    let answer = |part: &mut Usage, pill: &str, question: &str, yes: &str| {
-        let at = pills(part, &home, &pane)
-            .iter()
-            .position(|p| p.trim_start_matches('>') == pill);
-        press(part, &home, &pane, &vec![Code::Right; at.unwrap()]);
-        press(part, &home, &pane, &[Code::Enter]);
-        let shown = part.lines(&home, &pane);
-        let asks = shown.iter().filter(|line| line.asks).map(Line::text);
-        let asks = asks.collect::<Vec<_>>().join(" ");
-        assert!(asks.starts_with(question), "{asks}");
-        assert_eq!(
-            pills(part, &home, &pane),
-            [format!(">{yes}"), "Not now".to_owned()]
-        );
-        self::asks(press(part, &home, &pane, &[Code::Enter]))
-    };
-    let ask = |id: &str, act| HomeRequest::Login { id: id.into(), act };
+    for width in [40, 60, 80, 100] {
+        let pane = cx(width);
+        let open = |id: &str| {
+            let mut part = Usage::default();
+            part.tap(&Tap(format!("login {id}")), &home, &pane);
+            part
+        };
+        let answer = |part: &mut Usage, pill: &str, question: &str, yes: &str| {
+            let at = pills(part, &home, &pane)
+                .iter()
+                .position(|p| p.trim_start_matches('>') == pill);
+            press(part, &home, &pane, &vec![Code::Right; at.unwrap()]);
+            press(part, &home, &pane, &[Code::Enter]);
+            let shown = part.lines(&home, &pane);
+            let asks = shown.iter().filter(|line| line.asks).map(Line::text);
+            let asks = asks.collect::<Vec<_>>().join(" ");
+            assert!(asks.starts_with(question), "{asks}");
+            assert_eq!(
+                pills(part, &home, &pane),
+                [format!(">{yes}"), "Not now".to_owned()]
+            );
+            self::asks(press(part, &home, &pane, &[Code::Enter]))
+        };
+        let ask = |id: &str, act| HomeRequest::Login { id: id.into(), act };
 
-    let mut part = open("claude-b");
-    let question = "Keep Claude B separate? No session moves here or away then, and it gets its \
+        let mut part = open("claude-b");
+        let question = "Keep Claude B separate? Shared guidance and automatic switches stop here. It gets its \
                     own instructions and tools back.";
-    let separate = answer(&mut part, "Keep separate…", question, "Keep separate");
-    assert_eq!(separate, ask("claude-b", LoginAct::KeepSeparate));
-    // Afterwards the page says what changed.
-    assert_eq!(
-        part.reply_to(&separate, HomeReply::Done, &home, &pane),
-        Did::Done
-    );
-    assert_eq!(part.step, Some(Step::Menu));
+        let separate = answer(&mut part, "Keep separate…", question, "Keep separate");
+        assert_eq!(separate, ask("claude-b", LoginAct::KeepSeparate));
+        // Afterwards the page says what changed.
+        assert_eq!(
+            part.reply_to(&separate, HomeReply::Done, &home, &pane),
+            Did::Done
+        );
+        assert_eq!(part.step, Some(Step::Menu));
 
-    let question = "Keep Claude A separate? No session moves here or away then, and Claude B \
+        let question = "Keep Claude A separate? Shared guidance and automatic switches stop here. Claude B \
                     gets its own instructions and tools back.";
-    answer(
-        &mut open("claude-a"),
-        "Keep separate…",
-        question,
-        "Keep separate",
-    );
+        answer(
+            &mut open("claude-a"),
+            "Keep separate…",
+            question,
+            "Keep separate",
+        );
 
-    let mut part = open("claude-c");
-    assert!(!pills(&part, &home, &pane).contains(&"Keep separate…".to_owned()));
-    let question = "Use the instructions and tools of Claude A? Vapor keeps what Claude C has of \
-                    its own in the folder before-sharing, and sessions can move here and away.";
-    let share = answer(&mut part, "Share…", question, "Share");
-    assert_eq!(share, ask("claude-c", LoginAct::Share));
+        let mut part = open("claude-c");
+        assert!(!pills(&part, &home, &pane).contains(&"Keep separate…".to_owned()));
+        let question = "Use the instructions and tools of Claude A? Vapor saves Claude C’s files in \
+                    before-sharing. Shared guidance and automatic switches resume.";
+        let share = answer(&mut part, "Share…", question, "Share");
+        assert_eq!(share, ask("claude-c", LoginAct::Share));
+    }
 }
 
 #[test]
@@ -1760,7 +1762,7 @@ fn the_settings_take_the_place_of_the_logins() {
     let (home, pane) = (busy(), cx(50));
     let mut part = settings(&home, &pane);
     let alone = Cx { room: None, ..pane };
-    // In a pane of 24 rows, each has one, and two sentences that nobody may miss.
+    // The shortest list keeps the approval, local model, session closing, and summary notices.
     assert_eq!(
         text(&part.lines(&home, &alone)),
         ">N   New sessions
@@ -1778,6 +1780,10 @@ fn the_settings_take_the_place_of_the_logins() {
  [✓] Run Vapor Shepherd
  [ ] Local question hints
      Send question lines to local Ollama.
+ [ ] Close finished sessions
+     After one idle minute in a background Rex
+     pane. Done shows the same reply from the
+     saved conversation.
  [✓] Summarize sessions
      Session text goes to Claude, Codex, or
      Antigravity, at most 20 cents a day.
@@ -1806,7 +1812,7 @@ fn the_settings_take_the_place_of_the_logins() {
         "Free ones only, never paid ones.  ↵ off"
     );
     // With more rows, the list has that sentence itself, and the last row goes on from there.
-    let more = Cx { rows: 31, ..alone };
+    let more = Cx { rows: 35, ..alone };
     assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
     let then = "Claimed at a limit, or before they expire.  ↵ off";
     assert_eq!(foot(&part, &more), then);
@@ -1963,7 +1969,7 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 13]), Did::Done);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 14]), Did::Done);
     assert_eq!(at(&part, &home), last);
     press(&mut part, &home, &pane, &[Code::Home]);
     assert_eq!(at(&part, &home), first);
@@ -2003,7 +2009,7 @@ fn the_settings_close_only_when_there_is_nothing_to_set() {
         &[Code::Left, Code::Right, Code::Enter],
     );
     let shown = listed(&part, &home);
-    assert_eq!(shown.len(), 13);
+    assert_eq!(shown.len(), Setting::ALL.len() + Quality::ALL.len());
     part.reply_to(&add, HomeReply::Done, &home, &pane);
     assert_eq!(listed(&part, &home), shown);
 
@@ -2034,7 +2040,7 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         (lines.len(), blank)
     };
     // One after the shortcuts, one under the words above the switches, and one between them.
-    let (all, close, short) = ((39, 12), (28, 1), (21, 1));
+    let (all, close, short) = ((44, 13), (32, 1), (25, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -2043,19 +2049,19 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(39), all),
-        (low(38), close),
-        (low(28), close),
-        (low(27), short),
+        (low(44), all),
+        (low(43), close),
+        (low(32), close),
+        (low(31), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 39), all),
-        (tall(48, 38), close),
+        (tall(48, 44), all),
+        (tall(48, 43), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");
     }
     // On a phone, each shortcut has space above it, too.
-    assert_eq!(rows(&alone(20, 37)).1, 14);
+    assert_eq!(rows(&alone(20, 37)).1, 15);
 }
 
 #[test]

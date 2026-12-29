@@ -113,10 +113,18 @@ impl DaemonState {
         listed: &vapor_store::missions::Listed,
     ) -> Result<bool, &'static str> {
         let manager = Manager::decode(&listed.manager)?;
+        let waiting = self
+            .notifications()
+            .menus
+            .native_sessions(self)
+            .ok_or("Vapor couldn't read the session list.")?;
         Ok(vapor_core::missions::finished_with_sessions(
             &listed.mission,
             &manager,
             |id| {
+                if waiting.iter().any(|session| session == id) {
+                    return Some(vapor_proto::home::SessionState::NeedsYou);
+                }
                 self.get_task(id)
                     .as_ref()
                     .map(crate::home::sessions::state_of)

@@ -198,6 +198,54 @@ fn open_sessions_keep_their_places_between_state_changes() {
     );
 }
 
+// [sessions.count] [sessions.open] [sessions.search]
+#[test]
+fn finished_answers_stay_in_the_main_list_and_out_of_closed_history() {
+    use vapor_proto::home::TurnEnd;
+    let mut home = busy();
+    home.sessions.retain(|s| {
+        matches!(
+            s.id.as_str(),
+            "s0" | "s1" | "s2" | "s3" | "s4" | "s12" | "s13" | "m0-chat"
+        )
+    });
+    for session in &mut home.sessions {
+        session.title = "Find this".into();
+        if matches!(session.id.as_str(), "s0" | "m0-chat") {
+            session.state = SessionState::Done;
+            session.place = Place::Nowhere;
+        }
+    }
+    for (session, end) in
+        home.sessions[2..5]
+            .iter_mut()
+            .zip([TurnEnd::Checking, TurnEnd::Landing, TurnEnd::Input])
+    {
+        session.state = SessionState::Done;
+        session.turn_end = Some(end);
+    }
+    let mut part = opened(&home);
+    assert_eq!(
+        head(&part, &home, 90),
+        "◎ Sessions · 1 needs you · 1 done · 1 idle · 1 landing · 1 working"
+    );
+    for width in [26, 30, 40] {
+        let title = head(&part, &home, width);
+        assert_eq!(title.matches('1').count(), 5, "{title}");
+        assert!(title.width() <= usize::from(width), "{width}: {title}");
+    }
+    let list = part.listed(&home);
+    let ids: Vec<_> = list.main.iter().map(|s| &*s.id).collect();
+    assert_eq!(ids, ["s1", "s0", "s4", "s3", "s2"]);
+    assert_eq!(list.outside.len(), 1);
+    assert_eq!(list.outside[0].id, "s12");
+    say(&mut part, &home, "find");
+    assert_eq!(part.results(&home), "5 open · 1 done · 1 closed");
+    part.show(Show::Closed, &home, &cx(75));
+    assert_eq!(part.results(&home), "1 closed");
+    assert_eq!(part.listed(&home).main[0].id, "s13");
+}
+
 // [screen.way-back]
 #[test]
 fn the_last_row_leads_to_the_closed_sessions_and_esc_leads_back() {
@@ -291,7 +339,7 @@ fn reopening_the_last_session_closes_the_closed_list() {
                 part.lines(&home, &cx)
             };
             let head = head(&part, &home, width);
-            assert!(head.contains("1 done"), "{head}");
+            assert!(head.contains("1 idle"), "{head}");
             assert!(!rows.iter().any(|row| row.key == "find"));
         }
     }
@@ -344,7 +392,7 @@ fn a_reopened_session_leaves_another_search_alone() {
 fn the_heading_counts_the_sessions_and_opens_the_whole_list() {
     let mut home = busy();
     let mut part = Sessions::default();
-    let counts = "◎ Sessions · 4 need you · 3 done · 5 working  / find";
+    let counts = "◎ Sessions · 4 need you · 3 idle · 5 working  / find";
     assert_eq!(head(&part, &home, 75), counts);
     assert_eq!(part.wants(&home, &cx(75)), None);
     // The daemon looks for closed sessions while the open ones are on screen.
@@ -375,6 +423,11 @@ fn the_counts_stay_when_there_is_no_room_for_the_words_beside_them() {
         for number in ["4", "3", "5"] {
             assert!(title.contains(number), "{title}");
         }
+        // [queue.unsure] A session can need the person without asking a question.
+        assert!(
+            title.contains("!4") || title.contains("4 need you"),
+            "{title}"
+        );
         assert!(title.width() <= usize::from(width), "{width}: {title}");
     }
 }
@@ -430,7 +483,7 @@ fn a_changed_launch_names_the_actual_model_effort_and_login() {
 
 // [sessions.count]
 #[test]
-fn finished_work_has_a_sign_of_its_own_until_someone_has_looked_at_it() {
+fn reviewing_a_turn_does_not_make_an_idle_session_done() {
     let mut home = busy();
     let id = home.sessions[5].id.clone();
     let part = Sessions {
@@ -450,15 +503,15 @@ fn finished_work_has_a_sign_of_its_own_until_someone_has_looked_at_it() {
         (row.text(), fit::line(left, right, 75).text())
     };
     let (row, foot) = says(&home);
-    assert!(row.starts_with("○ Draft the 2.4") && foot.starts_with("done · "));
+    assert!(row.starts_with("○ Draft the 2.4") && foot.starts_with("idle · "));
     home.needs.push(vapor_proto::home::Need {
         kind: vapor_proto::home::NeedKind::Review,
         session: Some(id.clone()),
         ..home.needs[0].clone()
     });
     let (row, foot) = says(&home);
-    assert!(row.starts_with("✓ Draft the 2.4"), "{row}");
-    assert!(foot.starts_with("done, not looked at · "), "{foot}");
+    assert!(row.starts_with("○ Draft the 2.4"), "{row}");
+    assert!(foot.starts_with("idle, not looked at · "), "{foot}");
 }
 
 // [screen.foot]
