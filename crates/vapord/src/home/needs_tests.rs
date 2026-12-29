@@ -185,21 +185,36 @@ fn labels(reply: &wire::Reply) -> Vec<&str> {
 async fn session_summary_does_not_turn_a_dialog_into_a_question() {
     let state = state();
     session(&state, "s1").await;
-    for message in [
-        "Waiting for your answer",
-        "A question is waiting for you.",
-        "Check the session for a request",
-        "dialog open",
-        " Dialog Open ",
+    use vapor_proto::{CLIENT_DIALOG, CLIENT_QUESTION};
+    for (message, hint) in [
+        ("Waiting for your answer", CLIENT_DIALOG),
+        ("A question is waiting for you.", CLIENT_QUESTION),
+        ("Check the session for a request", CLIENT_DIALOG),
+        ("dialog open", CLIENT_DIALOG),
+        (" Dialog Open ", CLIENT_DIALOG),
+        (CLIENT_DIALOG, CLIENT_DIALOG),
+        (CLIENT_QUESTION, CLIENT_QUESTION),
     ] {
-        prompts(&state, "s1", Some(message));
-        let home = crate::home::read(&state);
-        assert_eq!(home.needs[0].kind, NeedKind::CheckSession);
-        assert_eq!(home.sessions[0].summary, "");
-        prompts(&state, "s1", None);
-        let resumed = crate::home::read(&state);
-        assert!(resumed.needs.is_empty());
-        assert_eq!(resumed.sessions[0].summary, "");
+        for kind in [AttentionKind::Question, AttentionKind::Permission] {
+            client_prompt(&state, "s1", kind, message, 1);
+            let home = crate::home::read(&state);
+            let prompt = &home.needs[0];
+            assert_eq!(prompt.kind, NeedKind::CheckSession);
+            assert_eq!(prompt.reply, wire::Reply::Pane);
+            assert_eq!(
+                prompt.text,
+                if kind == AttentionKind::Question {
+                    hint
+                } else {
+                    CLIENT_DIALOG
+                }
+            );
+            assert_eq!(home.sessions[0].summary, "");
+            prompts(&state, "s1", None);
+            let resumed = crate::home::read(&state);
+            assert!(resumed.needs.is_empty());
+            assert_eq!(resumed.sessions[0].summary, "");
+        }
     }
 }
 
@@ -1606,6 +1621,8 @@ async fn only_the_current_client_question_can_receive_a_choice() {
     let initial = read(&state).remove(0);
     let path = "/v2/question/timed";
     assert_eq!(initial.kind, NeedKind::CheckSession);
+    assert_eq!(initial.reply, wire::Reply::Pane);
+    assert_eq!(initial.text, vapor_proto::CLIENT_DIALOG);
     let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
         "id":1,"original":"Which target?", "input":{"choices":["Desktop","Phone"]}
     }});

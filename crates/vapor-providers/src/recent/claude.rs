@@ -4,7 +4,7 @@
 //! Claude Code writes a row for each block of a message, and one for each result.
 
 use super::{Shelf, came_back, doing, edited, signed, stopped, unsuccessful, whole};
-use crate::claude::{extract_text_content, main_record, parse_claude_turn};
+use crate::claude::{extract_text_content, main_record, parse_claude_turn, recent_turn};
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
 
@@ -16,7 +16,12 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     if !main_record(row) {
         return;
     }
-    if let Some(turn) = parse_claude_turn(row) {
+    let parse = if shelf.reading == super::Reading::Receipt {
+        parse_claude_turn
+    } else {
+        recent_turn
+    };
+    if let Some(turn) = parse(row) {
         if turn.role == "assistant" && row["message"]["stop_reason"] == "tool_use" {
             shelf.words(MomentKind::Update, &turn.text);
         } else if turn.role == "assistant" {

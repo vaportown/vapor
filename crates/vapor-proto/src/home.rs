@@ -964,17 +964,23 @@ pub enum LineKind {
 
 // ---- Needs you ----
 
-/// [queue.unsure] Older wrappers use the same placeholder for menus and
-/// questions. Omit it from session summaries, including saved headlines.
+/// [queue.unsure] The generic status for a client prompt without its text.
+/// Older wrappers used the same words for menus and questions.
+pub fn client_prompt_hint(message: &str) -> Option<&'static str> {
+    use crate::{CLIENT_DIALOG, CLIENT_QUESTION};
+    match message.trim() {
+        "A question is waiting for you." | CLIENT_QUESTION => Some(CLIENT_QUESTION),
+        "" | "Waiting for your answer" | "Check the session for a request" | CLIENT_DIALOG => {
+            Some(CLIENT_DIALOG)
+        }
+        text if text.eq_ignore_ascii_case("dialog open") => Some(CLIENT_DIALOG),
+        _ => None,
+    }
+}
+
+/// [queue.unsure] Keep prompt hints out of session summaries, including saved headlines.
 pub fn session_message(message: &str) -> &str {
-    let text = message.trim();
-    if matches!(
-        text,
-        "Waiting for your answer"
-            | "A question is waiting for you."
-            | "Check the session for a request"
-    ) || text.eq_ignore_ascii_case("dialog open")
-    {
+    if client_prompt_hint(message).is_some() {
         ""
     } else {
         message

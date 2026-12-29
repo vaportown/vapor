@@ -281,23 +281,20 @@ fn need(
         describe_interruptions(state, &mut need.text);
     }
     // [queue.unsure] A dialog can be a menu, a question, or another prompt.
-    let form = question(row);
-    let permission = prompt(row);
-    let generic = content.body.is_none() || wire::session_message(&need.text).is_empty();
-    if form.is_some() || (permission.is_some() && generic) {
+    let hint = wire::client_prompt_hint(&need.text)
+        .or_else(|| content.body.is_none().then_some(vapor_proto::CLIENT_DIALOG));
+    if let Some(session) = question(row) {
         need.kind = NeedKind::CheckSession;
-        if generic {
-            need.text = "Open the session to review the prompt.".into();
+        if let Some(hint) = hint {
+            need.text = hint.into();
         }
-    }
-    if let Some(session) = form {
         state.notifications().menus.questions.show(
             session,
             task.as_ref().and_then(|t| t.pid),
             &mut need,
         );
     }
-    if let Some(session) = permission {
+    if let Some(session) = prompt(row) {
         let menus = &state.notifications().menus;
         match menus.shown(session, task.as_ref().and_then(|task| task.pid)) {
             Shown::Menu { menu, seen } => {
@@ -317,6 +314,10 @@ fn need(
                 (need.text, need.detail, need.seen) = (menu.text, menu.detail, seen);
             }
             Shown::Pressed => return None,
+            Shown::Nothing if hint.is_some() => {
+                need.kind = NeedKind::CheckSession;
+                need.text = vapor_proto::CLIENT_DIALOG.into();
+            }
             Shown::Nothing => {}
         }
     }

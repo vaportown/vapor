@@ -108,7 +108,7 @@ impl Tail {
             let mut answered = false;
             shelf.entries.iter().rev().any(|entry| {
                 requests += usize::from(entry.moment.kind == Asked);
-                if shelf.detail {
+                if shelf.reading != super::Reading::Preview {
                     // A tool-heavy exchange can push its question out of the first window.
                     if entry.moment.kind == Said {
                         answered = true;
