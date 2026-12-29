@@ -1688,7 +1688,7 @@ impl Part for Queue {
                 let ticked = self.ticks(need).iter().map(|n| words(need, *n));
                 (ticked.collect::<Vec<_>>().join(", "), "↵ send")
             }
-            Some(Choice::Later) if items.len() < 2 => {
+            Some(Choice::Later) if self.below && items.len() < 2 => {
                 ("One row until you answer".into(), "↵ later")
             }
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
