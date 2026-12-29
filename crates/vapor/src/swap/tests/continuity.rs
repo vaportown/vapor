@@ -626,7 +626,7 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
             PromptDelivery::Refused(TypedTextRefused::Control).blocked("fixture", false);
         assert!(matches!(
             pty.pending_question(&view, false),
-            Some(ScreenQuestion::Answer)
+            Some(ScreenQuestion::Answer(_))
         ));
         assert!(!view.at_empty_prompt && !view.at_empty_working_composer);
         assert!(!pty.ready_for_swap().unwrap());
@@ -657,7 +657,7 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
         assert!(poll(&mut pty, 0).is_none());
         assert!(matches!(poll(&mut pty, 3), Some(PoolEvent::SessionStatus {
             activity: SessionActivity::NeedsYou, attention: Some(why), ..
-        }) if why.kind == AttentionKind::Question && why.message == ScreenQuestion::Answer.message()));
+        }) if why.kind == AttentionKind::Question && why.message == vapor_proto::CLIENT_QUESTION));
         pty.draw(b"\x1b[?2026h\x1b[2J\x1b[H");
         assert!(poll(&mut pty, 4).is_none());
         pty.draw(b"\x1b[?2026l");
@@ -665,7 +665,7 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
         assert!(poll(&mut pty, 5).is_none());
         assert!(matches!(poll(&mut pty, 8), Some(PoolEvent::SessionStatus {
             activity: SessionActivity::NeedsYou, attention: Some(why), ..
-        }) if why.message != ScreenQuestion::Answer.message()));
+        }) if why.message != vapor_proto::CLIENT_QUESTION));
         assert!(pty.blocked_handoff.is_some());
         pty.blocked_handoff = None;
         assert!(matches!(

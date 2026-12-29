@@ -5,12 +5,12 @@
 
 use proptest::prelude::*;
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind,
+    AntigravityState, ClaudeCodeState, ClaudePanel, CodexState, LimitedModel, ProviderKind,
     ScreenClassification, VtScreen, classify, classify_antigravity_lines,
-    classify_claude_code_lines, classify_codex_lines, claude_limited_model_lines,
-    claude_side_question_open, has_empty_working_composer, menu_waits, read_account_copy_question,
-    read_account_copy_question_lines, read_approval_request, read_approval_request_lines,
-    read_folder_question, read_folder_question_lines,
+    classify_claude_code_lines, classify_codex_lines, claude_limited_model_lines, claude_panel,
+    claude_reported_panel, claude_side_question_open, has_empty_working_composer, menu_waits,
+    read_account_copy_question, read_account_copy_question_lines, read_approval_request,
+    read_approval_request_lines, read_folder_question, read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
@@ -61,9 +61,16 @@ const FRAGMENTS: &[&str] = &[
     "   2. Switch to usage credits (pay-as-you-go)",
     " Enter to confirm · Esc to cancel",
     "▔▔▔▔▔▔▔▔▔▔▔▔",
+    "❯ /btw Which input failed?",
     "  /btw Which input failed?",
     "  c to copy · f to fork · esc to close",
     "  esc to close",
+    "Background update waiting while this panel is open",
+    "3 background updates waiting while this pa…",
+    "  Settings  Status   Config   Usage   Stats",
+    "  Settings Error",
+    "  Auto mode can't check actions in",
+    "  this session",
     "❯ Press up to edit queued messages",
     "❯ Press up to edit queued mes…",
     "❯ Message @reviewer…",
@@ -524,9 +531,19 @@ proptest! {
             prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
         }
         // A side question has the keyboard, so there is no editor and no menu to answer.
+        let panel = claude_panel(&lines, cols);
         if claude_side_question_open(&lines) {
             prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
             prop_assert!(!menu_waits(ProviderKind::ClaudeCode, &lines, cols));
+            prop_assert_eq!(&panel, &Some(ClaudePanel::Opened("/btw".into())));
+        }
+        let reported = claude_reported_panel(&lines, cols);
+        for panel in [panel, reported] {
+            if let Some(ClaudePanel::Opened(title) | ClaudePanel::Titled(title)) = panel {
+                // What stays of a command is one word.
+                prop_assert!(!title.starts_with('/') || !title.contains(' '), "{:?}", title);
+                prop_assert!(title.starts_with(|ch: char| ch == '/' || ch.is_alphanumeric()));
+            }
         }
         for provider in PROVIDERS {
             let _ = read(provider, &lines);
@@ -563,6 +580,8 @@ proptest! {
         for provider in PROVIDERS {
             let _ = menu_waits(provider, &screen.visible_lines(), cols);
             let _ = claude_side_question_open(&screen.visible_lines());
+            let _ = claude_panel(&screen.visible_lines(), cols);
+            let _ = claude_reported_panel(&screen.visible_lines(), cols);
             if let Some(request) = read_approval_request(provider, &screen) {
                 prop_assert!(request.selected < request.choice_count);
             }
@@ -650,6 +669,9 @@ proptest! {
                 prop_assert_eq!(read_folder_question_lines(reader, &lines, 200), None);
                 prop_assert_eq!(read_approval_request_lines(reader, &lines, 200), None);
             }
+            if provider == ProviderKind::ClaudeCode {
+                prop_assert_eq!(claude_panel(&lines, 200), None, "{:?}: {:#?}", live, lines);
+            }
 
             // The same rows drawn on a terminal, where long ones wrap.
             let mut screen = VtScreen::new(lines.len() + 8, 100, 0);
@@ -663,6 +685,7 @@ proptest! {
             prop_assert_eq!(read_approval_request(provider, &screen), None);
             prop_assert_eq!(read_account_copy_question(&screen), None);
             if provider == ProviderKind::ClaudeCode {
+                prop_assert_eq!(claude_panel(&shown, 100), None, "{:?} drawn: {:#?}", live, lines);
                 prop_assert_eq!(vapor_vt::read_resume_question(&screen), None);
                 prop_assert_eq!(vapor_vt::read_imports_question(&screen), None);
                 prop_assert_eq!(vapor_vt::read_added_folder(&screen), None);

@@ -14,7 +14,7 @@ use std::path::Path;
 use vapor_core::strength;
 use vapor_notify::{Need, Reason};
 use vapor_proto::dispatch::Started;
-use vapor_proto::home::{HomeReply, ModelRow, Personal, Refusal};
+use vapor_proto::home::{HomeReply, ModelRow, Personal, Refusal, WakeMode};
 use vapor_proto::settings::{
     LocalChoice, Quality, QualityRow, Row, Saved, Setting, Settings, SummaryReaders, Word,
 };
@@ -410,6 +410,12 @@ pub(crate) fn legacy_quality(state: &DaemonState) -> Option<Quality> {
     current.saved().ok().and_then(Saved::quality)
 }
 
+/// Keep awake and Keep unlocked, as the person left them.
+pub(crate) fn wake(state: &DaemonState) -> WakeMode {
+    let current = Current::new(state);
+    current.saved().map_or(WakeMode::Automatic, Saved::wake)
+}
+
 pub(crate) fn for_models(state: &DaemonState, rows: &[ModelRow], personal: &Personal) -> Settings {
     list(&Current::new(state), rows, personal)
 }
@@ -499,6 +505,32 @@ fn save(path: &Path, data: &impl serde::Serialize) -> Result<(), No> {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
         failed(format!("Vapor couldn't save {file}. {error}"))
     })
+}
+
+/// Reads the choice only once it can write, so the file ends with the last of two quick changes.
+pub(crate) async fn save_wake(
+    state: &DaemonState,
+    chosen: impl FnOnce(&DaemonState) -> WakeMode + Send + 'static,
+) -> Result<(), No> {
+    #[cfg(test)]
+    assert_ne!(state.effective_home_dir(), crate::state::default_home_dir());
+    let _writer = state.usage_notes().settings.writer.lock().await;
+    let state = state.clone();
+    crate::blocking::run(move || {
+        let current = Current::new(&state);
+        let before = current.saved().map_err(failed)?;
+        let mode = chosen(&state);
+        let after = Saved {
+            wake: (mode != WakeMode::Automatic).then_some(Word::Known(mode)),
+            ..before.clone()
+        };
+        if after == *before {
+            return Ok(());
+        }
+        save(&state.effective_home_dir().join(Saved::FILE), &after)
+    })
+    .await
+    .map_err(|_| failed("Vapor couldn't save the settings. Try again."))?
 }
 
 #[derive(Default)]
@@ -1319,6 +1351,68 @@ mod tests {
         assert_eq!(restored.quality.unwrap().value, Quality::Best);
         assert_eq!(restored.rows, kept.rows);
         assert!(restored.confirmed);
+    }
+
+    // [screen.foot]
+    #[tokio::test]
+    async fn the_wake_choice_survives_a_restart_beside_the_other_settings() {
+        use WakeMode::{Automatic, Awake, Unlocked};
+        let dir = crate::TempDir::new("settings-wake");
+        let path = dir.join(Saved::FILE);
+        let state = daemon(&dir);
+        assert_eq!(wake(&state), Automatic);
+        save_wake(&state, |_| Automatic).await.unwrap();
+        assert!(!path.exists(), "nobody chose anything");
+
+        fs::write(&path, r#"{"later":42,"claim-resets":false}"#).unwrap();
+        for mode in [Awake, Unlocked, Automatic, Unlocked] {
+            save_wake(&state, move |_| mode).await.unwrap();
+            let next = daemon(&dir);
+            assert_eq!(wake(&next), mode);
+            assert!(!is_on(&next, ClaimResets));
+            let saved: Saved = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved.rest["later"], 42);
+        }
+        set(&state, [(ClaimResets, true)].into(), false)
+            .await
+            .unwrap();
+        assert_eq!(wake(&daemon(&dir)), Unlocked, "another setting changed");
+    }
+
+    // [screen.foot]
+    #[tokio::test]
+    async fn the_last_of_two_quick_wake_changes_is_saved() {
+        let dir = crate::TempDir::new("settings-wake-order");
+        let state = daemon(&dir);
+        let chosen = std::sync::Arc::new(Mutex::new(WakeMode::Awake));
+        let now = chosen.clone();
+        let writer = state.usage_notes().settings.writer.lock().await;
+        let saving = save_wake(&state, move |_| *now.lock().unwrap());
+        tokio::pin!(saving);
+        tokio::select! {
+            biased;
+            _ = &mut saving => panic!("another change is being saved"),
+            () = std::future::ready(()) => {}
+        }
+        *chosen.lock().unwrap() = WakeMode::Unlocked;
+        drop(writer);
+        saving.await.unwrap();
+        assert_eq!(wake(&daemon(&dir)), WakeMode::Unlocked);
+    }
+
+    // [screen.foot]
+    #[tokio::test]
+    async fn a_wake_choice_never_replaces_a_file_that_cannot_be_read() {
+        let dir = crate::TempDir::new("settings-wake-broken");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        let broken = r#"{"wake":"awake""#;
+        fs::write(&path, broken).unwrap();
+        assert_eq!(wake(&state), WakeMode::Automatic);
+        let No(why, say) = save_wake(&state, |_| WakeMode::Unlocked).await.unwrap_err();
+        assert_eq!(why, Refusal::Failed);
+        assert!(say.contains("settings.json"), "{say}");
+        assert_eq!(fs::read_to_string(path).unwrap(), broken);
     }
 
     // [settings.on]

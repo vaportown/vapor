@@ -2218,6 +2218,7 @@ fn wake_shortcuts_wait_for_the_service_and_match_the_pictures() {
     screen.frame();
     assert_eq!(change(&mut screen, 2_300, true), None);
     screen.daemon(FromDaemon::Reply(n, HomeReply::Done), 2_400);
+    assert!(text(&mut screen).contains("Awake until you turn it off."));
     let theme = Theme {
         colors: Some(Colors {
             ink: Rgb([20; 3]),

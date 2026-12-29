@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=15` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=16` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 15;
+pub const FORMAT: u32 = 16;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -965,7 +965,8 @@ pub enum LineKind {
 // ---- Needs you ----
 
 /// [queue.unsure] The generic status for a client prompt without its text.
-/// Older wrappers used the same words for menus and questions.
+/// Older wrappers used the same words for menus and questions. Claude Code says only
+/// "input needed" or "permission prompt" when the text is too long for its report.
 pub fn client_prompt_hint(message: &str) -> Option<&'static str> {
     use crate::{CLIENT_CHOICES, CLIENT_DIALOG, CLIENT_QUESTION};
     match message.trim() {
@@ -975,6 +976,8 @@ pub fn client_prompt_hint(message: &str) -> Option<&'static str> {
             Some(CLIENT_DIALOG)
         }
         text if text.eq_ignore_ascii_case("dialog open") => Some(CLIENT_DIALOG),
+        text if text.eq_ignore_ascii_case("input needed") => Some(CLIENT_QUESTION),
+        text if text.eq_ignore_ascii_case("permission prompt") => Some(CLIENT_CHOICES),
         _ => None,
     }
 }
@@ -1477,8 +1480,8 @@ pub struct ClientUse {
 
 // ---- The whole screen ----
 
-/// A manual request lasts until the local service exits. Automatic sleep
-/// prevention during work is independent of the person's choice.
+/// The person's choice lasts until they change it. The local service saves it and asks
+/// the system again after a restart. Automatic sleep prevention during work is separate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeMode {
@@ -2098,7 +2101,7 @@ pub enum HomeRequest {
     },
 }
 
-/// Why nothing happened. `HomeReply::Refused` carries the words to show.
+/// Why nothing happened, or not all of it. `HomeReply::Refused` carries the words to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
@@ -2114,6 +2117,8 @@ pub enum Refusal {
     RemoteControl,
     /// Sessions still use this login. Asking again with `anyway` removes it.
     InUse,
+    /// It works, but Vapor can't save it for the next start.
+    Unsaved,
     Failed,
 }
 

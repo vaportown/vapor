@@ -2,20 +2,61 @@
 // SPDX-License-Identifier: MIT
 
 //! Keep the computer awake during work, and on the charger while a reset is near.
-//! The system drops the request when the daemon ends.
+//! The system drops the request when the daemon ends. For the time until the next daemon asks,
+//! one that starts again leaves another: see [`IdleInhibitor::bridge`].
 
 use crate::home::sessions::{reset_times, state_of};
 use crate::home::{self, No, Reply};
 use crate::state::DaemonState;
+use std::io;
 use std::time::Duration;
 use vapor_os::keep_awake::{IdleInhibitor, Power};
 use vapor_proto::home::{HomeReply, Refusal, Secs, SessionState, Wake, WakeMode, WakeSupport};
-use vapor_store::locks::Mutex;
+use vapor_store::locks::{Mutex, MutexGuard};
 
-/// All screens share this request. Closing a popover or losing a feed
-/// cannot drop it. A service restart always returns to automatic behavior.
+/// All screens share this choice. Closing a popover or losing a feed cannot drop it, and
+/// `settings.json` keeps it for the next daemon.
 #[derive(Debug, Default)]
-pub(crate) struct Manual(Mutex<Option<(WakeMode, IdleInhibitor)>>);
+pub(crate) struct Manual(Mutex<Choice<IdleInhibitor>>);
+
+/// What the person chose, and the system's request for it.
+#[derive(Debug)]
+struct Choice<G> {
+    mode: WakeMode,
+    /// None while the mode is automatic, and while the system refuses it.
+    guard: Option<G>,
+    /// The log says once that the system refuses.
+    refused: bool,
+}
+
+impl<G> Default for Choice<G> {
+    fn default() -> Self {
+        Self {
+            mode: WakeMode::Automatic,
+            guard: None,
+            refused: false,
+        }
+    }
+}
+
+impl<G> Choice<G> {
+    /// A switch is on only while the system honors it.
+    fn shown(&self) -> WakeMode {
+        match self.guard {
+            Some(_) => self.mode,
+            None => WakeMode::Automatic,
+        }
+    }
+
+    /// A choice without a request, as after a start.
+    fn missing(&self) -> Option<WakeMode> {
+        (self.shown() != self.mode).then_some(self.mode)
+    }
+}
+
+fn lock<G>(manual: &Mutex<Choice<G>>) -> MutexGuard<'_, Choice<G>> {
+    manual.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn support() -> WakeSupport {
     if IdleInhibitor::DISPLAY {
@@ -27,35 +68,42 @@ fn support() -> WakeSupport {
     }
 }
 
-fn status<G>(held: Option<&(WakeMode, G)>, support: WakeSupport) -> Wake {
-    Wake {
-        mode: held.map_or(WakeMode::Automatic, |(mode, _)| *mode),
-        support,
+/// The file can come from another computer, such as a Mac that also keeps its display on.
+fn fits(saved: WakeMode, support: WakeSupport) -> WakeMode {
+    match (saved, support) {
+        (_, WakeSupport::Unavailable) => WakeMode::Automatic,
+        (WakeMode::Unlocked, WakeSupport::System) => WakeMode::Awake,
+        _ => saved,
     }
 }
 
 impl Manual {
     pub(crate) fn read(&self) -> Wake {
-        status(
-            self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
-            support(),
-        )
+        Wake {
+            mode: lock(&self.0).shown(),
+            support: support(),
+        }
     }
+}
 
-    fn lost(&self) -> bool {
-        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        held.take_if(|(_, guard)| !guard.is_held()).is_some()
+fn ask(mode: WakeMode) -> io::Result<IdleInhibitor> {
+    match mode {
+        WakeMode::Unlocked => IdleInhibitor::with_display(),
+        _ => IdleInhibitor::acquire(),
     }
 }
 
 fn change<G>(
-    held: &mut Option<(WakeMode, G)>,
+    choice: &mut Choice<G>,
     from: WakeMode,
     to: WakeMode,
     support: WakeSupport,
-    acquire: impl FnOnce(WakeMode) -> std::io::Result<G>,
-) -> Reply {
-    let current = status(held.as_ref(), support);
+    ask: impl FnOnce(WakeMode) -> io::Result<G>,
+) -> Result<(), No> {
+    let current = Wake {
+        mode: choice.shown(),
+        support,
+    };
     if current.mode != from || !current.allows(to) {
         return Err(No::new(
             Refusal::Changed,
@@ -63,37 +111,81 @@ fn change<G>(
         ));
     }
     // Keep the previous request until the replacement succeeds.
-    *held = match to {
+    let guard = match to {
         WakeMode::Automatic => None,
-        _ => Some((
-            to,
-            acquire(to).map_err(|_| {
-                No::new(
-                    Refusal::Failed,
-                    "The system refused the sleep request. Check power settings and try again.",
-                )
-            })?,
-        )),
+        _ => Some(ask(to).map_err(|_| {
+            No::new(
+                Refusal::Failed,
+                "The system refused the sleep request. Check power settings and try again.",
+            )
+        })?),
     };
-    Ok(HomeReply::Done)
+    *choice = Choice {
+        mode: to,
+        guard,
+        refused: false,
+    };
+    Ok(())
+}
+
+/// Asks the system for a choice that has no request: after a start, or when the system ended
+/// it. Returns whether a switch may look different.
+fn renew<G>(
+    manual: &Mutex<Choice<G>>,
+    ask: impl FnOnce(WakeMode) -> io::Result<G>,
+    is_held: impl FnOnce(&mut G) -> bool,
+) -> bool {
+    let mut choice = lock(manual);
+    let lost = choice.guard.take_if(|guard| !is_held(guard)).is_some();
+    let Some(mode) = choice.missing() else {
+        return false;
+    };
+    // The system can take seconds to refuse. Every feed reads the switches in that time.
+    drop(choice);
+    let asked = ask(mode);
+    let granted = asked.is_ok();
+    let mut choice = lock(manual);
+    // The person may have changed the switch by now. Their request holds, and this one ends.
+    if choice.missing() == Some(mode) {
+        // Once is enough. The next look tries again.
+        if let Err(error) = &asked
+            && !choice.refused
+        {
+            eprintln!("vapord: the system refused Keep awake: {error}");
+        }
+        choice.refused = asked.is_err();
+        choice.guard = asked.ok();
+    }
+    lost || granted
 }
 
 pub(crate) async fn set(state: &DaemonState, from: WakeMode, to: WakeMode) -> Reply {
     let state = state.clone();
-    crate::blocking::run(move || {
-        let manual = &state.home_signal().manual;
-        let mut held = manual.0.lock().unwrap_or_else(|e| e.into_inner());
-        let reply = change(&mut held, from, to, support(), |mode| match mode {
-            WakeMode::Unlocked => IdleInhibitor::with_display(),
-            _ => IdleInhibitor::acquire(),
-        })?;
-        drop(held);
-        // Update every feed even if the requesting screen has disconnected.
+    // Update every feed and the file even if the requesting screen has disconnected.
+    crate::spawn_background(async move {
+        let asking = state.clone();
+        crate::blocking::run(move || {
+            let mut choice = lock(&asking.home_signal().manual.0);
+            change(&mut choice, from, to, support(), ask)
+        })
+        .await
+        .map_err(|_| failed())??;
         home::touch(&state);
-        Ok(reply)
+        // The switch has its effect even when the file can't be saved.
+        crate::settings::save_wake(&state, |state| lock(&state.home_signal().manual.0).mode)
+            .await
+            .map_err(|No(_, say)| {
+                let say = format!("Vapor may forget this when it restarts. {say}");
+                No::new(Refusal::Unsaved, say)
+            })?;
+        Ok(HomeReply::Done)
     })
     .await
-    .map_err(|_| No::new(Refusal::Failed, "Could not change Keep awake. Try again."))?
+    .map_err(|_| failed())?
+}
+
+fn failed() -> No {
+    No::new(Refusal::Failed, "Could not change Keep awake. Try again.")
 }
 
 /// Whoever starts some work has just touched the computer, so there is no hurry to notice it.
@@ -106,6 +198,9 @@ const QUIET: u8 = 4;
 
 pub(crate) fn start(state: &DaemonState) {
     let state = state.clone();
+    IdleInhibitor::end_leftovers();
+    // The first look asks the system for it.
+    lock(&state.home_signal().manual.0).mode = fits(crate::settings::wake(&state), support());
     crate::spawn_background(async move {
         let mut ticker = tokio::time::interval(LOOK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -115,14 +210,17 @@ pub(crate) fn start(state: &DaemonState) {
             // Both reading the meters and asking the system can take a moment.
             let reader = state.clone();
             let looked = crate::blocking::run(move || {
-                if reader.home_signal().manual.lost() {
+                let manual = &reader.home_signal().manual.0;
+                let chosen = |mode| ask(mode)?.confirmed();
+                if renew(manual, chosen, IdleInhibitor::is_held) {
                     home::touch(&reader);
                 }
                 let wanted = request(&reader, DaemonState::now_secs());
                 if wanted.is_some_and(|power| !power.available()) {
                     return Awake::default();
                 }
-                awake.look(wanted, IdleInhibitor::acquire_on, IdleInhibitor::is_held);
+                let acquire = |power| IdleInhibitor::acquire_on(power)?.confirmed();
+                awake.look(wanted, acquire, IdleInhibitor::is_held);
                 awake
             });
             awake = match looked.await {
@@ -172,7 +270,7 @@ impl<G> Awake<G> {
     fn look(
         &mut self,
         wanted: Option<Power>,
-        acquire: impl FnOnce(Power) -> std::io::Result<G>,
+        acquire: impl FnOnce(Power) -> io::Result<G>,
         is_held: impl FnOnce(&mut G) -> bool,
     ) {
         self.quiet = if wanted.is_some() {
@@ -211,23 +309,26 @@ impl<G> Awake<G> {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::io;
+    use std::rc::Rc;
 
     // [screen.foot]
     #[test]
     fn a_manual_request_changes_only_from_the_mode_that_was_shown() {
         use WakeMode::{Automatic, Awake, Unlocked};
         use WakeSupport::{Display, System};
-        let mut held = None;
+        let mut choice = Choice::default();
         let mut set = |from, to, support, fail| {
-            let result = change(&mut held, from, to, support, |mode| {
+            let result = change(&mut choice, from, to, support, |mode| {
                 if fail {
                     Err(io::ErrorKind::PermissionDenied.into())
                 } else {
                     Ok(mode)
                 }
             });
-            (result.is_ok(), held)
+            (
+                result.is_ok(),
+                choice.guard.map(|guard| (choice.mode, guard)),
+            )
         };
         assert_eq!(set(Automatic, Unlocked, Display, false), (false, None));
         assert_eq!(set(Automatic, Awake, Display, true), (false, None));
@@ -241,6 +342,86 @@ mod tests {
         assert_eq!(set(Unlocked, Awake, Display, false), (true, awake));
         assert_eq!(set(Awake, Unlocked, Display, false), (true, both));
         assert_eq!(set(Unlocked, Automatic, Display, true), (true, None));
+    }
+
+    fn saved<G>(mode: WakeMode) -> Mutex<Choice<G>> {
+        Mutex::new(Choice {
+            mode,
+            ..Choice::default()
+        })
+    }
+
+    // [screen.foot]
+    #[test]
+    fn a_saved_choice_is_requested_again_until_the_system_agrees() {
+        use WakeMode::{Automatic, Awake, Unlocked};
+        for mode in [Awake, Unlocked] {
+            let manual = saved(mode);
+            let asked = Cell::new(0);
+            let looked = |agrees, alive| {
+                let changed = renew(
+                    &manual,
+                    |wanted| {
+                        assert_eq!(wanted, mode);
+                        asked.set(asked.get() + 1);
+                        if agrees {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other("no"))
+                        }
+                    },
+                    |()| alive,
+                );
+                (changed, lock(&manual).shown(), asked.get())
+            };
+            assert_eq!(looked(false, true), (false, Automatic, 1), "refused");
+            assert_eq!(looked(true, true), (true, mode, 2));
+            assert_eq!(looked(true, true), (false, mode, 2), "one is enough");
+            assert_eq!(looked(true, false), (true, mode, 3), "the system ended it");
+            assert_eq!(looked(false, false), (true, Automatic, 4), "a switch tells");
+            assert_eq!(looked(true, true), (true, mode, 5));
+        }
+        let off = saved::<()>(Automatic);
+        assert!(!renew(&off, |_| panic!("nobody chose it"), |()| true));
+    }
+
+    // [screen.foot] The lock is free while the system answers.
+    #[test]
+    fn a_choice_made_while_the_system_answers_wins() {
+        use WakeMode::{Automatic, Awake, Unlocked};
+        for steps in [&[Awake][..], &[Awake, Unlocked], &[Awake, Automatic]] {
+            let manual = saved(Unlocked);
+            let late = Rc::new(());
+            let ask = |_| {
+                let mut from = Automatic;
+                for &to in steps {
+                    let grant = |_| Ok(Rc::new(()));
+                    let display = WakeSupport::Display;
+                    change(&mut lock(&manual), from, to, display, grant).unwrap();
+                    from = to;
+                }
+                Ok(late.clone())
+            };
+            renew(&manual, ask, |_| true);
+            assert_eq!(lock(&manual).shown(), *steps.last().unwrap());
+            assert_eq!(Rc::strong_count(&late), 1, "the late request ended");
+        }
+    }
+
+    // [screen.foot]
+    #[test]
+    fn a_choice_from_another_computer_keeps_what_this_one_can_do() {
+        use WakeMode::{Automatic, Awake, Unlocked};
+        use WakeSupport::{Display, System, Unavailable};
+        for (support, unlocked, awake) in [
+            (Display, Unlocked, Awake),
+            (System, Awake, Awake),
+            (Unavailable, Automatic, Automatic),
+        ] {
+            assert_eq!(fits(Unlocked, support), unlocked);
+            assert_eq!(fits(Awake, support), awake);
+            assert_eq!(fits(Automatic, support), Automatic);
+        }
     }
 
     #[test]
