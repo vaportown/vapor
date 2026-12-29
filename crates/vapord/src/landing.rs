@@ -52,7 +52,7 @@ use vapor_store::VaporStore;
 use vapor_store::landings::{
     INBOX_STALE, INBOX_SUPERSEDED, InboxClaim, InboxPlan, InboxRow, LandingJoin, LandingLeave,
     LandingNotice, LandingRecipient, LandingReview, LandingRow, LandingSave, LandingWaitMessage,
-    NewLanding,
+    NewLanding, QueueWarning,
 };
 use vapor_store::locks::Mutex as StdMutex;
 
@@ -102,6 +102,9 @@ const UNDELIVERED: &str = "no live session to message";
 
 /// A forge read or write that has not finished.
 pub type ForgeFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
+
+/// A pull request can be read even when GitHub cannot return its checks.
+pub type HeadAndChecks = (PrView, Result<CommitChecks, String>);
 
 /// Why a merge was not known to be queued.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +157,7 @@ pub trait Forge: Send + Sync {
         url: &'a str,
         repo: &'a str,
         pr: u64,
-    ) -> ForgeFuture<'a, (PrView, CommitChecks)>;
+    ) -> ForgeFuture<'a, HeadAndChecks>;
     fn queue_merge_for_url<'a>(
         &'a self,
         _url: &'a str,
@@ -1130,26 +1133,31 @@ impl Forge for GhForge {
         url: &'a str,
         repo: &'a str,
         pr: u64,
-    ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
+    ) -> ForgeFuture<'a, HeadAndChecks> {
         Box::pin(async move {
             let host = ghe_host_for_url(url)?;
             let host = host.as_deref();
             let value = Self::view_on_host(host, repo, pr, PR_FIELDS).await?;
             let mut view = parse_view(&value, pr)?;
-            let id = text(&value, "id", "a pull request")?;
-            let out = graphql_on_host(host, &checks_args(repo, id, &view.head_sha)?).await?;
-            let reply = parse_commit_checks(&out, &view.head_sha)?;
-            // A separate status can pass before a fork workflow starts.
-            if view.state == PrState::Open
-                && value["isCrossRepository"] == true
-                && !reply
-                    .checks
-                    .iter()
-                    .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
-            {
-                view.action_required = actions_need_attention(host, repo, pr, &view.head_sha).await;
+            let checks = async {
+                let id = text(&value, "id", "a pull request")?;
+                let out = graphql_on_host(host, &checks_args(repo, id, &view.head_sha)?).await?;
+                let reply = parse_commit_checks(&out, &view.head_sha)?;
+                // A separate status can pass before a fork workflow starts.
+                if view.state == PrState::Open
+                    && value["isCrossRepository"] == true
+                    && !reply
+                        .checks
+                        .iter()
+                        .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
+                {
+                    view.action_required =
+                        actions_need_attention(host, repo, pr, &view.head_sha).await;
+                }
+                Ok(reply)
             }
-            Ok((view, reply))
+            .await;
+            Ok((view, checks))
         })
     }
 
@@ -1764,6 +1772,15 @@ pub(crate) fn base_detail(detail: &str) -> &str {
     detail
         .strip_suffix(UNDELIVERED)
         .map_or(detail, |prefix| prefix.strip_suffix("; ").unwrap_or(prefix))
+}
+
+// A warning may be durable before its first display is saved. Even a
+// watch without a merge receipt must verify that entry after a restart.
+fn needs_recall(row: &LandingRow, state: &LandingState) -> bool {
+    row.merge_sha.is_some()
+        || row.queue_warning.is_some()
+        || state.in_merge_queue
+        || state.recalling()
 }
 
 /// A stored landing as the routes list it.
@@ -2480,41 +2497,80 @@ pub(crate) fn plan_inbox(
     Ok(plan)
 }
 
-/// Read the pull request and its checks, returning [`Observation::ForgeError`]
-/// if any part of the read fails.
-///
-/// GitHub returns the checks with their commit ID. Before allowing a merge,
-/// read the head again for fresh reviews, labels, draft state, and branch changes.
-async fn observe(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> Observation {
+/// A poll can read queue membership twice, independently of its checks.
+/// Remember an exit even when the next read sees a fresh entry.
+#[derive(Default)]
+struct QueueObservation {
+    exited: bool,
+    queued: bool,
+}
+
+impl QueueObservation {
+    fn read(&mut self, view: &PrView) {
+        self.queued = view.in_merge_queue && view.state != PrState::Merged;
+        self.exited |= !self.queued;
+    }
+}
+
+/// Only a full poll with matching checks may authorize a merge. Keep
+/// confirmed queue and merge outcomes if the remaining reads fail.
+async fn observe(
+    forge: &dyn Forge,
+    url: &str,
+    repo: &str,
+    pr: u64,
+) -> (Observation, QueueObservation) {
+    let mut queue = QueueObservation::default();
+    let failed = |reason: &str| {
+        eprintln!(
+            "vapord: landing {repo}#{pr}: could not read the forge: {}",
+            brief(reason)
+        );
+    };
+    let (mut view, checks) = match forge.head_and_checks(url, repo, pr).await {
+        Ok(answer) => answer,
+        Err(reason) => {
+            failed(&reason);
+            return (Observation::ForgeError, queue);
+        }
+    };
+    queue.read(&view);
     let read = async {
-        let (mut view, reply) = forge.head_and_checks(url, repo, pr).await?;
-        if view.action_required != Some(true)
+        let reply = checks?;
+        if view.state != PrState::Merged
+            && view.action_required != Some(true)
             && !reply
                 .checks
                 .iter()
                 .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
         {
             let again = forge.reviewed_pr_for_url(url, repo, pr).await?;
-            if again.head_sha != view.head_sha || again.base_ref != view.base_ref {
-                return Err("the head or base changed while checks were read".to_owned());
-            }
+            queue.read(&again);
+            let changed = again.head_sha != view.head_sha || again.base_ref != view.base_ref;
             view = PrView {
                 action_required: view.action_required,
                 ..again
             };
+            if changed {
+                return Err("the head or base changed while checks were read".to_owned());
+            }
         }
-        Ok(reply.into_poll(view))
+        Ok(reply)
     };
-    match read.await {
-        Ok(seen) => seen,
+    let seen = match read.await {
+        Ok(reply) => reply.into_poll(view),
         Err(reason) => {
-            eprintln!(
-                "vapord: landing {repo}#{pr}: could not read the forge: {}",
-                brief(&reason)
-            );
-            Observation::ForgeError
+            failed(&reason);
+            if view.state == PrState::Merged && !view.head_sha.is_empty() {
+                Observation::MergeConfirmed {
+                    head_sha: view.head_sha,
+                }
+            } else {
+                Observation::ForgeError
+            }
         }
-    }
+    };
+    (seen, queue)
 }
 
 /// Which landings a list holds: all of this host's, or those one session registered.
@@ -2943,7 +2999,7 @@ impl DaemonState {
             .unwrap_or_else(|_| LandingState::new(&row.repo, row.pr, &row.url, row.merge, now));
         state.merge = row.merge;
         state.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
-        state.merge_queued = row.merge_sha.is_some() || state.in_merge_queue;
+        state.merge_queued = needs_recall(&row, &state);
         let effects = step(&mut state, Observation::Cancelled, now);
         if effects.contains(&Effect::RecallMerge) {
             // The recall is a call to the forge. The step is dropped here and
@@ -3659,40 +3715,15 @@ impl DaemonState {
                 None
             }
         };
-        if matches!(check, Ok(RecallCheck::Retry(_))) {
-            self.save_queue_exit(&db, row, now).await?;
+        if matches!(check, Ok(RecallCheck::Retry(_)))
+            && let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json)
+        {
+            self.save_queue_exit(&db, row, &mut state, now).await?;
         }
         match check {
             Ok(RecallCheck::Finished(answer)) => return Ok(Some(answer)),
             Ok(RecallCheck::Queued { .. }) => {
-                let mut state = serde_json::from_str::<LandingState>(&row.state_json)
-                    .unwrap_or_else(|_| {
-                        LandingState::new(&row.repo, row.pr, &row.url, row.merge, row.created)
-                    });
-                if !warning.is_some_and(|w| w.published) {
-                    let warning = match warning {
-                        Some(pending) => pending.id.clone(),
-                        None => db.landing_begin_queue_warning(&row.id)?,
-                    };
-                    self.warn_recall(
-                        &db,
-                        &row.id,
-                        &format!("landing-queue/{}", row.id),
-                        Some(&warning),
-                        MERGE_QUEUE_WARNING,
-                    )?;
-                    db.landing_queue_published(&row.id, &warning)?;
-                }
-                if state.detail != MERGE_QUEUE_WARNING {
-                    state.phase = LandingPhase::Merging;
-                    state.detail = MERGE_QUEUE_WARNING.into();
-                    state.in_merge_queue = true;
-                    state.merge = row.merge;
-                    self.publish_landing(row, &state).await;
-                    self.save_landing(&db, row, &state, now, 0, &[])?;
-                    self.landing_notes().bump_changed();
-                }
-                db.landing_retry(&row.id, now.saturating_add(RETRY_SECS))?;
+                self.wait_for_queue_exit(&db, row, warning, now).await?;
                 return Ok(None);
             }
             Ok(RecallCheck::Retry(error)) | Err(error) => {
@@ -3708,24 +3739,61 @@ impl DaemonState {
         Ok(Some(Observation::Recall(MergeRecall::Failed)))
     }
 
+    async fn wait_for_queue_exit(
+        &self,
+        db: &VaporStore,
+        row: &LandingRow,
+        warning: Option<&QueueWarning>,
+        now: u64,
+    ) -> Result<(), String> {
+        let mut state =
+            serde_json::from_str::<LandingState>(&row.state_json).unwrap_or_else(|_| {
+                LandingState::new(&row.repo, row.pr, &row.url, row.merge, row.created)
+            });
+        if !warning.is_some_and(|w| w.published) {
+            let warning = match warning {
+                Some(pending) => pending.id.clone(),
+                None => db.landing_begin_queue_warning(&row.id)?,
+            };
+            self.warn_recall(
+                db,
+                &row.id,
+                &format!("landing-queue/{}", row.id),
+                Some(&warning),
+                MERGE_QUEUE_WARNING,
+            )?;
+            db.landing_queue_published(&row.id, &warning)?;
+        }
+        if state.detail != MERGE_QUEUE_WARNING {
+            state.phase = LandingPhase::Merging;
+            state.detail = MERGE_QUEUE_WARNING.into();
+            state.in_merge_queue = true;
+            state.merge = row.merge;
+            self.publish_landing(row, &state).await;
+            self.save_landing(db, row, &state, now, 0, &[])?;
+            self.landing_notes().bump_changed();
+        }
+        db.landing_retry(&row.id, now.saturating_add(RETRY_SECS))?;
+        Ok(())
+    }
+
     // A retry, cancellation, or changed review can preempt the normal poll
     // update. Publish the known exit without losing the receipt or retry count.
     async fn save_queue_exit(
         &self,
         db: &VaporStore,
         row: &LandingRow,
+        state: &mut LandingState,
         now: u64,
     ) -> Result<(), String> {
-        if let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json)
-            && state.in_merge_queue
-        {
+        if state.in_merge_queue {
             state.merge = row.merge;
             state.in_merge_queue = false;
             if base_detail(&state.detail) == MERGE_QUEUE_WARNING {
                 state.detail.clear();
             }
-            self.publish_landing(row, &state).await;
-            self.save_landing(db, row, &state, now, 0, &[])?;
+            self.publish_landing(row, state).await;
+            self.save_landing(db, row, state, now, 0, &[])?;
             self.landing_notes().bump_changed();
         }
         Ok(())
@@ -3987,13 +4055,16 @@ impl DaemonState {
         // A saved SHA with merge off survives restart. An expiring watch
         // also has to withdraw its request before it stops polling.
         let expiring = now.saturating_sub(due.created) > vapor_core::landing::MAX_AGE_SECS;
+        let mut confirmed = None;
         if (!due.merge || expiring) && due.merge_sha.is_some() && due.cancel_requested.is_none() {
-            if self.recall(forge, &due, now).await?.is_none() {
+            let Some(outcome) = self.recall(forge, &due, now).await? else {
                 return Ok(());
-            }
-            // Forget the receipt and leave the merging phase together, so
-            // even a crash before the next read allows a fresh merge request.
-            if let Ok(mut state) = serde_json::from_str::<LandingState>(&due.state_json) {
+            };
+            if let Observation::RecallMerged { head_sha } = outcome {
+                confirmed = Some(head_sha);
+            } else if let Ok(mut state) = serde_json::from_str::<LandingState>(&due.state_json) {
+                // Forget the receipt and leave the merging phase together, so
+                // even a crash before the next read allows a fresh merge request.
                 state.merge = due.merge;
                 state.merge_queued = false;
                 state.in_merge_queue = false;
@@ -4015,35 +4086,51 @@ impl DaemonState {
             }
         }
         // A stored cancel skips the checks. Recall does its own fresh read.
-        let mut seen = if due.cancel_requested.is_some() {
-            Observation::Cancelled
+        let (seen, queue) = if due.cancel_requested.is_some() {
+            (Observation::Cancelled, QueueObservation::default())
         } else {
             observe(forge, &due.url, &due.repo, due.pr).await
+        };
+        // Prefer a complete observation of the merged head. A failed or
+        // inconsistent check read cannot erase a merge seen during recall.
+        let seen = match confirmed {
+            Some(head_sha)
+                if !matches!(&seen, Observation::Poll { pr, .. }
+                if pr.state == PrState::Merged && pr.head_sha == head_sha) =>
+            {
+                Observation::MergeConfirmed { head_sha }
+            }
+            _ => seen,
+        };
+        let merged_head = match &seen {
+            Observation::MergeConfirmed { head_sha } => Some(head_sha),
+            Observation::Poll { pr, .. } if pr.state == PrState::Merged => Some(&pr.head_sha),
+            _ => None,
         };
         // Read the row again: a registration during the read may have added a
         // session or asked to only watch, and the store decides both.
         let Some(mut row) = db.landing(id)? else {
             return Ok(());
         };
-        if due.review != row.review && row.cancel_requested.is_none() {
+        if due.review != row.review && row.cancel_requested.is_none() && merged_head.is_none() {
             // A registration during this read scheduled another poll. Never
             // use a stale observation to revoke or exercise its new approval.
             return Ok(());
         }
         // Queue membership and ownership of auto-merge are independent.
-        if let Observation::Poll { pr, .. } = &seen
-            && (!pr.in_merge_queue || pr.state == PrState::Merged)
-        {
+        if merged_head.is_some() || queue.exited {
             self.clear_queue_warning(db, &row)?;
-            if row.cancel_requested.is_some() {
-                // Without a receipt the saved queue bit is what makes
-                // cancellation verify the outcome, even after a restart.
-                if row.merge_sha.is_some() {
-                    self.save_queue_exit(db, &row, now).await?;
-                }
-                // Recall can observe another entry during this same tick.
-                row = db.landing(id)?.ok_or("The watch ended.")?;
-            }
+            row.queue_warning = None;
+        }
+        if row.cancel_requested.is_some()
+            && merged_head.is_none()
+            && queue.queued
+            && phase_of(&row) != LandingPhase::Advisory
+        {
+            // Even the first queue entry may arrive during cancellation.
+            return self
+                .wait_for_queue_exit(db, &row, row.queue_warning.as_ref(), now)
+                .await;
         }
         // [land.commit] A new head or destination needs a fresh request.
         // Persist the withdrawal before notifying or attempting a recall.
@@ -4067,28 +4154,24 @@ impl DaemonState {
             notes.bump_changed();
             if row.merge_sha.is_some() {
                 // A due watch with merging disabled goes through recall first.
-                if !pr.in_merge_queue {
-                    self.save_queue_exit(db, &row, now).await?;
+                if !pr.in_merge_queue
+                    && let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json)
+                {
+                    self.save_queue_exit(db, &row, &mut state, now).await?;
                 }
                 return Ok(());
             }
         }
         // Invalidate ownership before any subsequent effect or publication.
         // An unavailable poll gives no evidence either way.
-        if let Observation::Poll { pr, .. } = &seen
-            && row.merge_sha.is_some()
-            && (!(pr.auto_merge || pr.in_merge_queue) || pr.state == PrState::Merged)
+        if row.merge_sha.is_some()
             && row.cancel_requested.is_none()
+            && (merged_head.is_some()
+                || matches!(&seen, Observation::Poll { pr, .. } if !(pr.auto_merge || pr.in_merge_queue)))
         {
             db.landing_merge_sha(id, None)?;
             row.merge_sha = None;
             row.merge_event = None;
-        }
-        // A cancel stored during the read wins over what the read found. The
-        // store keeps it until the landing is over: if this step cannot be
-        // stored, or the daemon stops, the step that repeats it cancels too.
-        if row.cancel_requested.is_some() {
-            seen = Observation::Cancelled;
         }
         let at = now.saturating_add(started.elapsed().as_secs());
         let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json) else {
@@ -4118,12 +4201,48 @@ impl DaemonState {
         };
         state.merge = row.merge;
         state.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
-        state.merge_queued = row.merge_sha.is_some() || state.in_merge_queue;
+        if row.cancel_requested.is_none()
+            && matches!(seen, Observation::ForgeError)
+            && (queue.queued || queue.exited)
+        {
+            state.in_merge_queue = queue.queued;
+            if !queue.queued && base_detail(&state.detail) == MERGE_QUEUE_WARNING {
+                state.detail.clear();
+            }
+        }
+        state.merge_queued = needs_recall(&row, &state);
         // A rerun refreshes the check text. The delivery note belongs to the
         // earlier message on this commit, even if the next poll sends nothing.
         let missed_failure =
             state.phase == LandingPhase::Failed && state.detail.ends_with(UNDELIVERED);
-        let effects = step(&mut state, seen, at);
+        // Cancellation preempts checks, but a confirmed merge is final.
+        let effects = if row.cancel_requested.is_none() {
+            step(&mut state, seen, at)
+        } else if !state.merge_queued && merged_head.is_some() {
+            let mut effects = step(&mut state, seen, at);
+            // Cancel any remaining advisory watch.
+            effects.extend(step(&mut state, Observation::Cancelled, at));
+            effects
+        } else {
+            let mut effects = step(&mut state, Observation::Cancelled, at);
+            if state.recalling() {
+                if let Some(head_sha) = merged_head {
+                    effects = step(
+                        &mut state,
+                        Observation::RecallMerged {
+                            head_sha: head_sha.clone(),
+                        },
+                        at,
+                    );
+                } else if state.in_merge_queue && queue.exited {
+                    // Save the pending verification before the next forge
+                    // read. A restart must not revive the old instruction.
+                    self.save_queue_exit(db, &row, &mut state, at).await?;
+                    row = db.landing(id)?.ok_or("The watch ended.")?;
+                }
+            }
+            effects
+        };
         let Some(pending_notifies) = self.carry_out(forge, &row, &mut state, effects, at).await?
         else {
             return Ok(());
@@ -6173,7 +6292,7 @@ mod tests {
             _: &'a str,
             _: &'a str,
             _: u64,
-        ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
+        ) -> ForgeFuture<'a, HeadAndChecks> {
             let f = self.0.lock().unwrap();
             let view = f.pr.clone();
             let reply = CommitChecks {
@@ -6184,7 +6303,7 @@ mod tests {
                 checks: f.checks.clone(),
                 required: f.required.clone(),
             };
-            Box::pin(async move { Ok((view, reply)) })
+            Box::pin(async move { Ok((view, Ok(reply))) })
         }
         fn run_head<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, String> {
             let sha = self.0.lock().unwrap().run_head.clone();
