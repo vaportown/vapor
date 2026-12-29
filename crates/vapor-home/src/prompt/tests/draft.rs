@@ -11,7 +11,6 @@ use crate::paint::Canvas;
 use crate::screen::{Effect, Screen, with_prompt};
 use crate::theme::Theme;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use vapor_proto::home::HomeEvent;
 
 /// A list of models or folders, or the OpenRouter search, stands under the prompt.
@@ -510,9 +509,9 @@ fn the_list_of_connections_says_that_enter_chooses() {
 #[test]
 fn what_somebody_types_in_the_search_stays_in_view_in_the_lowest_panes() {
     for cols in [40, 60, 80] {
-        let (wake, events) = std::sync::mpsc::channel();
+        let answer = Arc::new(OnceLock::new());
         let mut prompt = Prompt::default();
-        prompt.openrouter.source = Some((|| Ok(Box::new(Offers)), wake));
+        prompt.openrouter.pending = Arc::downgrade(&answer);
         let mut screen = Screen::new(with_prompt(prompt), None, None);
         screen.clock(NOW, 0);
         screen.resize(cols, 24);
@@ -537,7 +536,8 @@ fn what_somebody_types_in_the_search_stays_in_view_in_the_lowest_panes() {
         screen.input(Input::Paste("coder".into()), 3_000);
         for loaded in [false, true] {
             if loaded {
-                events.recv_timeout(Duration::from_secs(3)).unwrap();
+                let offers: Box<dyn crate::openrouter::Catalog> = Box::new(Offers);
+                answer.set(Ok(offers)).unwrap();
                 screen.learned(4_000);
             }
             for rows in (1..=24).rev() {
