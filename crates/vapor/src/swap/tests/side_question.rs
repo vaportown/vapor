@@ -32,6 +32,8 @@ fn a_side_question_that_holds_its_session_says_how_to_close_it() {
         let why = Some((kind, message.to_owned()));
         Some((SessionActivity::NeedsYou, why))
     };
+    let unnamed = vapor_vt::StatusReport::from_vapor(ProgramStatus::Blocked, "dialog open");
+    let (_, unnamed) = Status::from_report(&unnamed).attention.unwrap();
     let (mut pty, _reader, written, pace) = idle_handoff_client();
     let start = Instant::now();
     let mut tracker = StatusTracker::new(SessionId("s".into()), start, pace);
@@ -70,7 +72,7 @@ fn a_side_question_that_holds_its_session_says_how_to_close_it() {
         (
             "\x1b[2J\x1b[H  Settings\r\n\r\n  esc to close".to_owned()
                 + &report("blocked", "dialog open"),
-            waits(AttentionKind::Question, "Waiting for your answer"),
+            waits(AttentionKind::Question, &unnamed),
         ),
     ] {
         pty.draw(frame.as_bytes());

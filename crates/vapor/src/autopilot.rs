@@ -1355,10 +1355,10 @@ impl ScreenQuestion {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Answer => "A question is waiting for you.",
+            Self::Permission(message) => message,
             Self::SideQuestion => {
                 "Press Esc in this session to close its /btw panel. Its work waits until then."
             }
-            Self::Permission(message) => message,
         }
     }
 }
@@ -2290,6 +2290,24 @@ impl Inbox {
         })
     }
 
+    pub(crate) fn next_is_btw(&self) -> bool {
+        self.waiting.front().is_some_and(|message| {
+            message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
+        })
+    }
+
+    /// A focused side tab can acknowledge a submitted question without
+    /// ever making its composer available for another message.
+    pub(crate) fn confirm_btw(&mut self, received: impl FnOnce(&str) -> bool) {
+        if let Some(sent) = self.typing.take_if(|t| {
+            matches!(t.step, InboxStep::Started { .. })
+                && t.message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
+                && received(&t.message.text)
+        }) {
+            self.settle(sent.message.id, InboxSettle::SENT);
+        }
+    }
+
     /// Puts every waiting message the way `client` takes it. The daemon has done so already, but
     /// the session can go on with another client before the message is typed.
     pub(crate) fn suit(&mut self, client: vapor_proto::ProviderKind) {
@@ -2309,24 +2327,6 @@ impl Inbox {
                     vapor_core::messaging::format_wrapper_prompt(INBOX_PREFIX, line, mode);
                 message.delivery_mode = mode;
             }
-        }
-    }
-
-    pub(crate) fn next_is_btw(&self) -> bool {
-        self.waiting.front().is_some_and(|message| {
-            message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
-        })
-    }
-
-    /// A focused side tab can acknowledge a submitted question without
-    /// ever making its composer available for another message.
-    pub(crate) fn confirm_btw(&mut self, received: impl FnOnce(&str) -> bool) {
-        if let Some(sent) = self.typing.take_if(|t| {
-            matches!(t.step, InboxStep::Started { .. })
-                && t.message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
-                && received(&t.message.text)
-        }) {
-            self.settle(sent.message.id, InboxSettle::SENT);
         }
     }
 

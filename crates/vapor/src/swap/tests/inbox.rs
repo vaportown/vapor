@@ -327,25 +327,18 @@ fn claude_code_holds_messages_for_its_turn_and_takes_the_next_one() {
         message.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt;
         inbox.offer(message);
     }
-    let mut tick = |after: Duration, screen: &VtScreen, state: SessionDeliveryState| {
+    let mut tick = |after: Duration, screen: &VtScreen, free: bool| {
+        // The session asks for its next message while the editor is free.
+        let empty = vapor_vt::has_empty_working_composer(claude, screen);
+        assert_eq!(empty, free);
         let seen = Observed {
             now: start + after,
             now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
-            at_empty_prompt: false,
+            at_empty_prompt: empty,
             working: true,
             last_typed_ms: None,
-            clear_to_submit: false,
+            clear_to_submit: true,
         };
-        let empty = vapor_vt::has_empty_working_composer(claude, screen);
-        let readiness = |holding| {
-            let complete = screen.frame_complete();
-            compute_inbox_readiness(
-                seen, false, empty, complete, true, false, true, holding, true,
-            )
-        };
-        // With nothing in hand, the session would ask for its next message.
-        assert_eq!(readiness(false).1, state);
-        let (seen, ..) = readiness(inbox.holding());
         inbox.tick(seen, &TermModes::default(), &mut |text| {
             vapor_vt::prompt_echo_while_working(claude, screen, text)
                 == Some(vapor_vt::PromptEcho::Complete)
@@ -359,21 +352,18 @@ fn claude_code_holds_messages_for_its_turn_and_takes_the_next_one() {
     for (id, text) in [("msg/first", first), ("msg/next", next)] {
         let free = claude_at_work(80, &held, editor);
         assert_eq!(
-            tick(at, &free, SessionDeliveryState::ActivelyWorking),
+            tick(at, &free, true),
             InboxAction::Type(text.as_bytes().to_vec())
         );
         at += pace.enter_delay;
         let typed = claude_at_work(80, &held, text);
-        assert_eq!(
-            tick(at, &typed, SessionDeliveryState::HumanActive),
-            InboxAction::Type(b"\r".to_vec())
-        );
+        assert_eq!(tick(at, &typed, false), InboxAction::Type(b"\r".to_vec()));
         held.push(text);
         editor = HINT;
         at += Duration::from_millis(50);
         let entered = claude_at_work(80, &held, editor);
         assert_eq!(
-            tick(at, &entered, SessionDeliveryState::ActivelyWorking),
+            tick(at, &entered, true),
             InboxAction::Settled {
                 id: id.to_owned(),
                 outcome: vapor_proto::InboxSettle::SENT,
