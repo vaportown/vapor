@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
     Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, MomentKind, Need, NeedKind, Recent,
-    Refusal, Reply, Secs, Session, SessionState,
+    Refusal, Reply, Secs, Session, SessionSection, SessionState,
 };
 
 /// The daemon's name for an answer in the person's own words.
@@ -579,6 +579,17 @@ fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
 
 /// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
 fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
+    // [missions.chat] Keep the age of the report when its chat had a later turn.
+    if need.kind == NeedKind::MissionResult
+        && !need.failed
+        && let Some(id) = need.mission.as_deref()
+        && let Some(mission) = home.missions.iter().find(|m| m.id == id)
+        && let Some(chat) = mission.chat.as_deref().and_then(|id| home.session(id))
+        && chat.updated > need.since
+        && chat.section() == SessionSection::Idle
+    {
+        return [Token::new(Tone::Dim, "Chat idle").or(1, ""), Token::none()];
+    }
     let account = |client| tiles::account(client, login(need, home), cx);
     let nobody = || [Token::none(), Token::none()];
     need.client.map_or_else(nobody, account)

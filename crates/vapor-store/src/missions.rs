@@ -407,7 +407,7 @@ fn get(conn: &SqliteConn, id: &str) -> Result<MissionRecord, String> {
 }
 
 /// [queue.changed] The same check runs on a peer observation and under
-/// the writer lock before a success can clear any worker's question.
+/// the writer lock before a success can clear any session's question.
 pub(crate) fn reviewable(
     conn: &SqliteConn,
     id: &str,
@@ -424,13 +424,12 @@ pub(crate) fn reviewable(
     {
         return Ok(false);
     }
-    // A worker can leave a question in the mailbox while its pane is idle.
-    // Mission chat is independent of worker assignments.
+    // [missions.chat] A question from the chat or a worker can outlive its pane.
     Ok(conn
         .query_cached(
             "SELECT 1 FROM notifications WHERE mission=?1 AND state<>'resolved'
-         AND need='question' AND session IS NOT NULL AND session IS NOT ?2 LIMIT 1",
-            &[id.into(), mission.chat.into()],
+         AND need='question' AND session IS NOT NULL LIMIT 1",
+            &[id.into()],
         )?
         .is_empty())
 }
