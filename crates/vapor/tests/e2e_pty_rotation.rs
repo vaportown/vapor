@@ -6528,6 +6528,81 @@ perl -0777 -MIO::Select -e '
         )));
     }
 
+    // [queue.unsure] Claude Code asks about status reports and for the terminal's attributes in
+    // one write. If the terminal's answer comes first, the client never reports a status.
+    fn real_pty_answers_about_status_reports_before_the_terminal_does() {
+        struct FastTerminal {
+            screen: SharedBuf,
+            answers: mpsc::Sender<Vec<u8>>,
+            heard: PathBuf,
+        }
+
+        impl Write for FastTerminal {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                let n = self.screen.write(bytes)?;
+                if self.screen.as_string().ends_with("\x1b[c") {
+                    self.answers.send(b"\x1b[?62;22c".to_vec()).unwrap();
+                    // Until the client has an answer, whoever gave it.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !self.heard.exists() {
+                        assert!(std::time::Instant::now() < deadline, "no answer");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = unique_temp_dir("status-question");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let heard = dir.join("heard");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 {WATCHDOG}\n\
+                 stty raw -echo min 1 time 0\n\
+                 cat '{idle}'\n\
+                 printf '\\033[>0q\\033[?u\\033]7501;?\\007\\033[c'\n\
+                 first=$(dd bs=1 count=2 2>/dev/null)\n\
+                 : > '{}'\n\
+                 [ \"$first\" = \"$(printf '\\033]')\" ] || exit 5\n",
+                heard.display()
+            ),
+        );
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let cwd = dir.to_string_lossy();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.as_ref());
+        config.session_id = SessionId("e2e-status-question".into());
+        config.pace = fast_pace();
+        config.answer_status_query = true;
+        let program = script.to_string_lossy().into_owned();
+        let (answers, input) = mpsc::channel();
+        let terminal = FastTerminal {
+            screen: SharedBuf::default(),
+            answers,
+            heard,
+        };
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = program.clone();
+                spec
+            })
+            .run_with_writer(terminal, Some(input))
+            .expect("session should run");
+        assert_eq!(outcome.exit_code, 0, "the terminal's answer came first");
+    }
+
     fn real_pty_reports_the_clients_window_title_without_its_animated_glyph() {
         let dir = unique_temp_dir("window-title");
         let cfg = dir.join("cfg");
@@ -18820,6 +18895,7 @@ exec perl -e '
         real_pty_hands_a_claude_session_to_codex_when_no_claude_harness_has_room,
         real_pty_ends_a_walk_when_the_pool_offers_a_tried_harness_again,
         real_pty_reports_and_withdraws_a_question_during_a_running_turn,
+        real_pty_answers_about_status_reports_before_the_terminal_does,
         real_pty_reports_the_clients_window_title_without_its_animated_glyph,
         real_pty_presses_an_approved_request_while_the_client_redraws_nothing,
         real_pty_named_command_never_starts_another_provider,
