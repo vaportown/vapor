@@ -187,6 +187,11 @@ pub(crate) fn is_blank(line: &str) -> bool {
     line.trim().is_empty()
 }
 
+/// Whether a row has something in its first column.
+pub(crate) fn at_left_edge(line: &str) -> bool {
+    line.starts_with(|ch: char| !ch.is_whitespace())
+}
+
 /// Normalizes purely typographic character variants that CLIs drift between across releases:
 /// ASCII case, no-break space (`\u{a0}` -> `' '`), curly apostrophes (`’`, `‘`, `ʼ` -> `'`),
 /// and curly double quotes (`“`, `”` -> `"`). Codex draws the Control key as `⌃` on a Mac and as
@@ -471,6 +476,12 @@ pub(crate) fn is_title_rule(row: &str, rule: &str) -> bool {
 /// The client repeats one character from the first column across the dialog.
 pub(crate) fn is_frame_rule(line: &str, glyph: char) -> bool {
     line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
+}
+
+/// The rule over a panel of Claude Code's full-screen renderer. At its right end it can offer to
+/// paste back a draft that the person deleted.
+pub(crate) fn is_panel_rule(row: &str) -> bool {
+    row.starts_with("▔▔▔▔▔▔▔▔")
 }
 
 /// `lines` without the title rule that Claude Code's classic renderer leaves directly under a

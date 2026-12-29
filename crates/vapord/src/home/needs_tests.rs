@@ -193,6 +193,8 @@ async fn session_summary_does_not_turn_a_dialog_into_a_question() {
         ("Check the session for a request", CLIENT_DIALOG),
         ("dialog open", CLIENT_DIALOG),
         (" Dialog Open ", CLIENT_DIALOG),
+        ("input needed", CLIENT_QUESTION),
+        ("permission prompt", CLIENT_CHOICES),
         (CLIENT_DIALOG, CLIENT_DIALOG),
         (CLIENT_QUESTION, CLIENT_QUESTION),
     ] {
@@ -1376,22 +1378,67 @@ async fn sessions_cannot_change_the_computers_idle_behavior() {
 
 // [screen.foot] [screen.person-only]
 #[tokio::test]
-async fn the_local_person_can_turn_both_idle_requests_on_and_off() {
+async fn both_idle_requests_follow_the_local_person_through_a_restart() {
+    use std::time::Duration;
+    use vapor_os::keep_awake::IdleInhibitor;
     use vapor_proto::home::WakeMode::{Automatic, Awake, Unlocked};
-    let state = state();
-    if !vapor_os::keep_awake::IdleInhibitor::DISPLAY {
+    if !IdleInhibitor::DISPLAY {
         return;
     }
-    for (from, to) in [(Automatic, Awake), (Awake, Unlocked), (Unlocked, Automatic)] {
+    let limit = Duration::from_secs(10);
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join(vapor_proto::settings::Saved::FILE);
+    let service = || {
+        let state = state().with_home_dir(home.path().into());
+        crate::awake::start(&state);
+        state
+    };
+    let ask = async |state: &DaemonState, from, to| {
         let request = HomeRequest::SetWake { from, to };
-        let (status, reply) = post(&state, OUTSIDE, "person", ACT, &request).await;
+        let (status, reply) = post(state, OUTSIDE, "person", ACT, &request).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            serde_json::from_slice::<HomeReply>(&reply).unwrap(),
-            HomeReply::Done
-        );
+        serde_json::from_slice::<HomeReply>(&reply).unwrap()
+    };
+    // An update can replace the program in the same process. The Mac then keeps its request.
+    let mut left = IdleInhibitor::acquire().unwrap();
+    let mut state = service();
+    let ended = async {
+        while left.is_held() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(limit, ended)
+        .await
+        .expect("no switch could turn it off");
+    for (from, to) in [(Automatic, Awake), (Awake, Unlocked), (Unlocked, Automatic)] {
+        assert_eq!(ask(&state, from, to).await, HomeReply::Done);
         assert_eq!(crate::home::read(&state).wake.mode, to);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(saved.contains("wake"), to != Automatic, "{saved}");
+        // An update starts another service. The switch comes back without a key press.
+        state = service();
+        let mut changes = state.home_signal().subscribe();
+        let restored = async {
+            while crate::home::read(&state).wake.mode != to {
+                changes.changed().await.unwrap();
+            }
+        };
+        tokio::time::timeout(limit, restored)
+            .await
+            .unwrap_or_else(|_| panic!("{to:?} is gone after the restart"));
     }
+    // The switch still works when Vapor can't save it, and the person learns why.
+    std::fs::write(&file, "{").unwrap();
+    let HomeReply::Refused { why, say } = ask(&state, Automatic, Awake).await else {
+        panic!("the file can't be read")
+    };
+    assert_eq!(why, Refusal::Unsaved);
+    assert!(
+        say.starts_with("Vapor may forget this when it restarts."),
+        "{say}"
+    );
+    assert_eq!(crate::home::read(&state).wake.mode, Awake);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{");
 }
 
 // [queue.changed] [queue.answer-once]
