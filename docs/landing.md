@@ -11,7 +11,7 @@ Pass the pull request number or full GitHub URL to select a different request. U
 
 GitHub can hold a fork workflow before the first check appears. If Vapor reports `action_required`, inspect the workflow on GitHub. The `--wait` command exits with status 1. Vapor keeps watching the commit and leaves workflow approval to GitHub.
 
-A check that ends with `action_required`, such as one for a missing sign-off, counts as failed. Fix the commits and push to the same branch.
+A check that ends with `action_required` counts as failed. Open it to see what it needs. If it asks for a change, such as a missing sign-off, fix the commits and push to the same branch. If it waits for approval, as Google Cloud Build can for a pull request from a fork, leave that to a maintainer.
 
 When you use `--wait` in a Vapor session, the command confirms receipt of the result. If the daemon restarts before confirmation, it sends any pending notification to that session’s inbox. Starting a new conversation clears pending notifications from the previous one. You can still cancel the watch from that session with `vapor land --cancel <url>`.
 

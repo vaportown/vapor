@@ -3526,8 +3526,8 @@ mod tests {
             // separate passing check clear this hold.
             s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
             pr.action_required = None;
-            // A single logless failure skips the Actions read and needs
-            // confirmation. Its disappearance does not clear the workflow.
+            // A single logless failure needs confirmation. Its disappearance
+            // does not clear the workflow.
             let transient = status("external", Bucket::Fail);
             assert!(go(&mut s, poll(pr.clone(), &[transient], &[]), later).is_empty());
             assert!(go(&mut s, poll(pr, &passed, &["build"]), later + 1).is_empty());
@@ -3579,37 +3579,65 @@ mod tests {
     // commit, and a maintainer can set it to pass before anyone approves the workflow.
     #[test]
     fn checks_have_not_passed_on_retry_while_a_workflow_is_held() {
+        let failed = [status("DCO", Bucket::Fail)];
+        let passed = [status("DCO", Bucket::Pass)];
+        // The hold can come before the failed check or with it.
+        for held_first in [true, false] {
+            let mut s = new();
+            let mut fork = open(A);
+            fork.action_required = Some(true);
+            if held_first {
+                let told = go(&mut s, poll(fork.clone(), &[], &[]), 1_000);
+                let key = format!("workflow_action/{A}");
+                assert_eq!(told, [notify(&key, NotifyKind::WorkflowAction)]);
+            }
+            assert!(go(&mut s, poll(fork.clone(), &failed, &[]), 1_020).is_empty());
+            assert_eq!(
+                go(&mut s, poll(fork.clone(), &failed, &[]), 1_040),
+                [notify(&format!("failed/{A}"), NotifyKind::Failed)]
+            );
+            // A failed read of the workflow runs cannot clear the hold.
+            for (now, held) in [(1_050, None), (1_070, Some(true)), (1_090, None)] {
+                fork.action_required = held;
+                assert!(go(&mut s, poll(fork.clone(), &passed, &[]), now).is_empty());
+                assert_eq!(s.detail, RERUN_INCOMPLETE);
+            }
+            fork.action_required = Some(false);
+            let told = go(&mut s, poll(fork, &passed, &[]), 1_110);
+            assert!(
+                matches!(
+                    &told[..],
+                    [Effect::Notify {
+                        kind: NotifyKind::Rerun,
+                        ..
+                    }]
+                ),
+                "{told:?}"
+            );
+            assert_eq!(s.detail, RERUN_PASSED);
+        }
+    }
+
+    // [land.commit] A check can fail once and pass on the next poll. If the workflow
+    // runs can't be read then, the hold from the first poll keeps the merge back.
+    #[test]
+    fn a_failure_that_passes_does_not_release_a_held_workflow() {
         let mut s = new();
+        s.merge = true;
         let mut fork = open(A);
         fork.action_required = Some(true);
+        let failed = [status("DCO", Bucket::Fail)];
+        assert!(go(&mut s, poll(fork.clone(), &failed, &["DCO"]), 1_000).is_empty());
+        fork.action_required = None;
+        let passed = [status("DCO", Bucket::Pass)];
         assert_eq!(
-            go(&mut s, poll(fork.clone(), &[], &[]), 1_000),
+            go(&mut s, poll(fork, &passed, &["DCO"]), 1_020),
             [notify(
                 &format!("workflow_action/{A}"),
                 NotifyKind::WorkflowAction
             )]
         );
-        // A failed check leaves the workflow runs unread.
-        fork.action_required = None;
-        let failed = [status("DCO", Bucket::Fail)];
-        assert!(go(&mut s, poll(fork.clone(), &failed, &[]), 1_020).is_empty());
-        assert_eq!(
-            go(&mut s, poll(fork.clone(), &failed, &[]), 1_040),
-            [notify(&format!("failed/{A}"), NotifyKind::Failed)]
-        );
-        let passed = [status("DCO", Bucket::Pass)];
-        // A failed read of the workflow runs cannot clear the hold.
-        for (now, held) in [(1_050, Some(true)), (1_070, None)] {
-            fork.action_required = held;
-            assert!(go(&mut s, poll(fork.clone(), &passed, &[]), now).is_empty());
-            assert_eq!(s.detail, RERUN_INCOMPLETE);
-        }
-        fork.action_required = Some(false);
-        let [Effect::Notify { kind, .. }] = &go(&mut s, poll(fork, &passed, &[]), 1_090)[..] else {
-            panic!("expected one notice after the approval");
-        };
-        assert_eq!(*kind, NotifyKind::Rerun);
-        assert_eq!(s.detail, RERUN_PASSED);
+        assert_eq!(s.phase, Checking);
     }
 
     #[test]

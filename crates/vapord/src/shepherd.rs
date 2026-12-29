@@ -1144,6 +1144,15 @@ mod tests {
             // Report the check first. The next commit gets its own read of the runs.
             assert_eq!(read_runs, failed.is_none(), "{status} {conclusion}");
         }
+        // A commit status has a state and says nothing about being completed.
+        for (state, failed) in [("FAILURE", true), ("ERROR", true), ("PENDING", false)] {
+            let view = serde_json::json!({
+                "state":"OPEN", "headRefOid":"a".repeat(40),
+                "statusCheckRollup":[{"context":"lint","state":state}]
+            });
+            let check = parse_pr_observation(&view).unwrap().failed_check;
+            assert_eq!(check.as_deref(), failed.then_some("lint"), "{state}");
+        }
     }
 
     #[tokio::test]

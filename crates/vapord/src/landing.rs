@@ -312,6 +312,23 @@ pub(crate) async fn actions_need_attention(
     workflow_action(&serde_json::from_str(&out.stdout).ok()?, repo, pr, sha)
 }
 
+/// Reads the checks of a commit. A workflow that GitHub holds has no check, so the
+/// workflow `runs` of an open pull request from a fork are read too.
+async fn read_checks(
+    value: &Value,
+    view: &mut PrView,
+    out: &str,
+    runs: impl Future<Output = Option<bool>>,
+) -> Result<CommitChecks, String> {
+    let reply = parse_commit_checks(out, &view.head_sha)?;
+    // A separate status can pass before a fork workflow starts. A failed
+    // check can pass later on this commit, while GitHub holds a workflow.
+    if view.state == PrState::Open && value["isCrossRepository"] == true {
+        view.action_required = runs.await;
+    }
+    Ok(reply)
+}
+
 fn workflow_action(page: &Value, repo: &str, pr: u64, sha: &str) -> Option<bool> {
     struct Workflow {
         id: u64,
@@ -548,8 +565,8 @@ fn check_context(node: &Value) -> Result<(Check, Option<CheckRun<'_>>), String> 
         "SUCCESS" => Bucket::Pass,
         "NEUTRAL" | "SKIPPED" => Bucket::Skipping,
         "CANCELLED" => Bucket::Cancel,
-        // Apps and scripts ask for a change with ACTION_REQUIRED. GitHub creates no
-        // check for a workflow it holds.
+        // Apps and scripts end a check with ACTION_REQUIRED to ask for a change or an
+        // approval. GitHub creates no check for a workflow it holds.
         "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "STALE" | "ACTION_REQUIRED" => {
             Bucket::Fail
         }
@@ -1144,17 +1161,10 @@ impl Forge for GhForge {
             let mut view = parse_view(&value, pr)?;
             let checks = async {
                 let id = text(&value, "id", "a pull request")?;
-                let out = graphql_on_host(host, &checks_args(repo, id, &view.head_sha)?).await?;
-                let reply = parse_commit_checks(&out, &view.head_sha)?;
-                // A separate status can pass before a fork workflow starts.
-                if view.state == PrState::Open
-                    && value["isCrossRepository"] == true
-                    && !reply.checks.iter().any(|c| c.bucket.failed())
-                {
-                    view.action_required =
-                        actions_need_attention(host, repo, pr, &view.head_sha).await;
-                }
-                Ok(reply)
+                let sha = view.head_sha.clone();
+                let out = graphql_on_host(host, &checks_args(repo, id, &sha)?).await?;
+                let runs = actions_need_attention(host, repo, pr, &sha);
+                read_checks(&value, &mut view, &out, runs).await
             }
             .await;
             Ok((view, checks))
@@ -2024,6 +2034,9 @@ fn timeout_message(row: &LandingRow, waiting: bool) -> String {
 /// The words that end a failure the landing watches on: the session is told to
 /// push a fix.
 const WATCHES: &str = "Fix it and push. Vapor watches the new commit.";
+/// The same for a failure without a log. Some apps end a check while they wait for
+/// approval, as Google Cloud Build does for a pull request from a fork.
+const WATCHES_UNSAVED: &str = "If the check waits for approval, leave that to a maintainer. Otherwise, fix it and push. Vapor watches the new commit.";
 /// The words that end a line of a landing that ended when 24 hours passed.
 const STOPPED: &str = "Vapor stopped watching after 24 hours. Run `vapor land --no-merge` again.";
 const LOG_IN: &str = "The end of its log is in ";
@@ -2044,6 +2057,15 @@ enum Log<'a> {
 impl<'a> Log<'a> {
     fn of(log: Option<&'a Path>) -> Self {
         log.map_or(Self::Unsaved, |path| Self::Saved(typable(path)))
+    }
+
+    /// The words that end a line about a failure with this log, while the landing
+    /// watches for a fix.
+    fn watches(self) -> &'static str {
+        match self {
+            Self::Unsaved => WATCHES_UNSAVED,
+            Self::Saved(_) => WATCHES,
+        }
     }
 
     /// The sentences that can name the log in a line, the fullest first.
@@ -2088,10 +2110,17 @@ pub(crate) enum FailedOn {
     TimedOut,
 }
 
-fn failure_line(on: FailedOn, label: &str, check: &str, sha: &str, log: &str) -> String {
+fn failure_line(
+    on: FailedOn,
+    label: &str,
+    check: &str,
+    sha: &str,
+    log: &str,
+    watches: &str,
+) -> String {
     match on {
         FailedOn::Watched => format!(
-            "The check {check} failed on pull request {label} at commit {sha}. {log} {WATCHES}"
+            "The check {check} failed on pull request {label} at commit {sha}. {log} {watches}"
         ),
         FailedOn::Merged => format!(
             "Pull request {label} merged, and the check {check} failed on its merged commit {sha}. {log}"
@@ -2139,9 +2168,10 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
         .as_ref()
         .map_or_else(|| "check".to_owned(), |c| sanitize_check_name(&c.name));
     let labels = pr_labels(&state.repo, pr);
-    let phrases = Log::of(log).phrases(&state.repo, pr);
+    let log = Log::of(log);
+    let (phrases, watches) = (log.phrases(&state.repo, pr), log.watches());
     fit(&labels, &phrases, |label, log| match kind {
-        NotifyKind::Failed => failure_line(FailedOn::Watched, label, &check, sha, log),
+        NotifyKind::Failed => failure_line(FailedOn::Watched, label, &check, sha, log, watches),
         NotifyKind::Rerun => {
             let result = match base_detail(&state.detail) {
                 RERUN_CONFLICT => {
@@ -2218,10 +2248,11 @@ pub(crate) fn failure_again(stored: &str, state: &LandingState, on: FailedOn) ->
     let rest = stored.strip_prefix("The check ")?;
     let (check, rest) = rest.split_once(" failed on pull request ")?;
     let rest = rest.split_once(" at commit ")?.1;
-    let phrase = rest
-        .strip_prefix(sha)?
-        .strip_prefix(". ")?
-        .strip_suffix(WATCHES)?
+    let rest = rest.strip_prefix(sha)?.strip_prefix(". ")?;
+    // Vapor 0.8.21 and earlier end a line the same way with and without a log.
+    let phrase = [WATCHES, WATCHES_UNSAVED]
+        .iter()
+        .find_map(|watches| rest.strip_suffix(watches))?
         .strip_suffix(' ')?;
     if sanitize_check_name(check) != check {
         return None;
@@ -2230,7 +2261,7 @@ pub(crate) fn failure_again(stored: &str, state: &LandingState, on: FailedOn) ->
     Some(fit(
         &pr_labels(&state.repo, state.pr),
         &log.phrases(&state.repo, state.pr),
-        |label, log| failure_line(on, label, check, sha, log),
+        |label, phrase| failure_line(on, label, check, sha, phrase, log.watches()),
     ))
 }
 
@@ -3295,7 +3326,8 @@ impl DaemonState {
             {
                 summary.push_str(&format!("\nCheck URL: {link}"));
             }
-            if let Some(log_path) = self.saved_landing_log_path(&row.id, &state) {
+            let saved = self.saved_landing_log_path(&row.id, &state);
+            if let Some(log_path) = &saved {
                 let clean_path: String = log_path
                     .to_string_lossy()
                     .chars()
@@ -3328,9 +3360,17 @@ impl DaemonState {
                 RERUN_INCOMPLETE => summary.push_str(
                     "\nThe latest results are incomplete. Vapor waits for a new commit.",
                 ),
-                _ => summary.push_str(&format!(
-                    "\nFix the failure, push to the same branch, and run `{rerun}` again."
-                )),
+                _ => {
+                    // The saved log says nothing about another check that failed later.
+                    let fix = if saved.is_some() && *current == check_name {
+                        "Fix"
+                    } else {
+                        "If the check waits for approval, leave that to a maintainer. Otherwise, fix"
+                    };
+                    summary.push_str(&format!(
+                        "\n{fix} the failure, push to the same branch, and run `{rerun}` again."
+                    ));
+                }
             }
             return Ok((Some((1, summary)), record));
         }
@@ -5472,7 +5512,12 @@ mod tests {
         assert!(file_check_name(&"x".repeat(200)).len() == FILE_CHECK_NAME);
         assert_eq!(file_check_name("\u{1b}"), "check");
         let bare = message(NotifyKind::Failed, &state, None);
-        assert!(bare.contains("No log was saved. Run `gh pr checks 84 -R vaportown/vapor`"));
+        assert!(
+            bare.ends_with(
+                " No log was saved. Run `gh pr checks 84 -R vaportown/vapor` to find it. If the check waits for approval, leave that to a maintainer. Otherwise, fix it and push. Vapor watches the new commit."
+            ),
+            "{bare}"
+        );
         // A head commit that is not a commit id never reaches a message.
         state.head_sha = "$(reboot)".into();
         for kind in [
@@ -6012,11 +6057,16 @@ mod tests {
             Some(stored.as_str())
         );
         let unsaved = message(NotifyKind::Failed, &state, None);
-        assert!(
-            failure_again(&unsaved, &state, FailedOn::Merged)
-                .unwrap()
-                .ends_with("commit 358e171. No log was saved. Run `gh pr checks 84 -R vaportown/vapor` to find it.")
-        );
+        // Vapor 0.8.21 and earlier end this line like one with a log.
+        let older = unsaved.replace(WATCHES_UNSAVED, WATCHES);
+        assert_ne!(older, unsaved);
+        for stored in [&unsaved, &older] {
+            assert!(
+                failure_again(stored, &state, FailedOn::Merged)
+                    .unwrap()
+                    .ends_with("commit 358e171. No log was saved. Run `gh pr checks 84 -R vaportown/vapor` to find it.")
+            );
+        }
         let folder = message(NotifyKind::Failed, &state, Some(Path::new("/a@b/x.log")));
         assert!(
             failure_again(&folder, &state, FailedOn::Merged)
@@ -6530,22 +6580,28 @@ mod tests {
             ("Approval", "https://github.com/o/r/runs/7", script),
         ] {
             let h = WaitHarness::new().await;
-            let sha = h.forge.0.lock().unwrap().pr.head_sha.clone();
+            let mut pr = h.forge.0.lock().unwrap().pr.clone();
             let page = serde_json::json!([{"data":{"repository":{"object":{
-                "oid":sha, "statusCheckRollup":{"contexts":{
+                "oid":pr.head_sha, "statusCheckRollup":{"contexts":{
                     "totalCount":1, "pageInfo":{"hasNextPage":false}, "nodes":[{
                         "__typename":"CheckRun", "name":name, "status":"COMPLETED",
                         "conclusion":"ACTION_REQUIRED", "startedAt":"2026-12-29T09:00:00Z",
                         "detailsUrl":link, "isRequired":false, "checkSuite":{"workflowRun":run}
                     }]
                 }}
-            }}}}]);
-            let checks = parse_commit_checks(&page.to_string(), &sha).unwrap().checks;
-            h.forge.update(|f| {
-                // A failed check on a fork leaves its workflow runs unread.
-                f.pr.action_required = None;
-                f.checks = checks;
-            });
+            }}}}])
+            .to_string();
+            // GitHub holds workflows of forks only.
+            let own = serde_json::json!({"isCrossRepository":false});
+            read_checks(&own, &mut pr, &page, async { panic!("read the runs") })
+                .await
+                .unwrap();
+            // It holds a workflow of the same commit here. The failed check comes first.
+            let fork = serde_json::json!({"isCrossRepository":true});
+            let reply = read_checks(&fork, &mut pr, &page, async { Some(true) }).await;
+            assert_eq!(pr.action_required, Some(true), "{name}");
+            h.forge
+                .update(|f| (f.pr, f.checks) = (pr, reply.unwrap().checks));
             let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
             let (_, first) = h
                 .http("POST", "/v1/landings/wait", Some(WAIT_TOKEN), Some(request))
@@ -6565,6 +6621,8 @@ mod tests {
             let failed = format!("The check {name} failed on pull request o/r#7 at commit ");
             assert!(summary.starts_with(&failed), "{summary}");
             assert!(summary.contains(link), "{summary}");
+            let next = "\nIf the check waits for approval, leave that to a maintainer. Otherwise, fix the failure, push to the same branch, and run `vapor land ";
+            assert!(summary.contains(next), "{summary}");
             assert!(!summary.contains(WORKFLOW_ACTION), "{summary}");
             assert_eq!(db.landing(id).unwrap().unwrap().phase, "failed");
         }
@@ -7596,6 +7654,7 @@ mod tests {
             "{summary}"
         );
         assert!(summary.contains("Saved log tail: "), "{summary}");
+        assert!(summary.contains("\nFix the failure, push"), "{summary}");
         assert!(
             summary.contains("run `vapor land --no-merge --wait https://github.com/vaportown/vapor/pull/84` again."),
             "{summary}"
@@ -8777,5 +8836,9 @@ mod tests {
         );
         assert!(summary.contains("Saved log tail: "), "{summary}");
         assert!(!summary.contains("job/9002"), "{summary}");
+        assert!(
+            summary.contains("\nIf the check waits for approval, leave that to a maintainer."),
+            "{summary}"
+        );
     }
 }
