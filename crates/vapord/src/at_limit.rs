@@ -20,6 +20,11 @@ use vapor_providers::codex_rpc::automatic_claim_blocked;
 use crate::auto_claim::unattended_allowed;
 use crate::state::DaemonState;
 
+#[cfg(test)]
+thread_local! {
+    static JOURNAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The sessions between two turns, each with its login.
 pub(crate) type Resting = BTreeMap<SessionId, Option<AccountId>>;
 
@@ -134,7 +139,16 @@ impl DaemonState {
         if claimed_at.is_some() {
             return Some(FreeReset { ends, claimed_at });
         }
-        let journal = || self.state_dir().join("codex-resets.json");
+        // The Codex journal is read in full for each login that can use a reset.
+        let by_vapor = offer.is_some_and(|(_, by_vapor)| by_vapor);
+        if !by_vapor || !may_claim || !unattended_allowed(row) {
+            return None;
+        }
+        let journal = || {
+            #[cfg(test)]
+            JOURNAL_READS.set(JOURNAL_READS.get() + 1);
+            self.state_dir().join("codex-resets.json")
+        };
         let open = match row.provider {
             ProviderKind::Claude => self.may_press(&row.id, now),
             ProviderKind::Codex => {
@@ -143,9 +157,7 @@ impl DaemonState {
             }
             ProviderKind::Antigravity => false,
         };
-        let by_vapor = offer.is_some_and(|(_, by_vapor)| by_vapor);
-        let free = by_vapor && may_claim && unattended_allowed(row) && open;
-        free.then_some(FreeReset { ends, claimed_at })
+        open.then_some(FreeReset { ends, claimed_at })
     }
 }
 
@@ -166,8 +178,14 @@ fn at_work(leases: &[Lease], resting: &Resting) -> BTreeMap<AccountId, u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::home::usage::Banked;
     use crate::missions::bench::task;
-    use vapor_proto::{LeaseToken, ModelTier};
+    use vapor_proto::{AccountReadiness, LeaseToken, ModelTier};
+
+    fn local_pool(home: &std::path::Path) -> DaemonState {
+        DaemonState::new(Default::default(), Some(home.join("pool.json")), None)
+            .with_home_dir(home.to_owned())
+    }
 
     fn asks(state: &DaemonState, session: u32) -> AcquireLeaseRequest {
         AcquireLeaseRequest {
@@ -323,10 +341,83 @@ mod tests {
         assert!(lease.await.unwrap().is_some());
     }
 
+    // [limit.claim] A local snapshot needs no claim history for logins without an offer.
+    #[tokio::test]
+    async fn a_snapshot_skips_the_journal_for_logins_without_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = local_pool(dir.path());
+        let path = dir.path().join("codex-resets.json");
+        std::fs::write(&path, r#"{"entries":[]}"#).unwrap();
+        for i in 0..12 {
+            put(&state, &format!("codex:{i}"), 90, 60).await;
+        }
+        JOURNAL_READS.set(0);
+        let rows = state.local_snapshot().await.accounts;
+        assert_eq!(rows.len(), 12);
+        assert!(rows.iter().all(|row| Notes::of(row).reset.is_none()));
+        assert_eq!(JOURNAL_READS.get(), 0);
+    }
+
+    // [limit.claim] Keep a claim in progress visible even after its offer disappears.
+    #[tokio::test]
+    async fn only_an_available_automatic_reset_needs_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = local_pool(dir.path());
+        put(&state, "codex:a", 90, 60).await;
+        let id = AccountId("codex:a".into());
+        let row = state.account(&id).await.unwrap();
+        let bank = |end, by_vapor| {
+            state.usage_notes().bank(
+                &id,
+                Banked {
+                    ends: vec![Some(end)],
+                    by_vapor,
+                },
+            );
+        };
+        JOURNAL_READS.set(0);
+        {
+            let _claim = state.claiming(&id);
+            let reset = state.free_reset(&row, false, 10).unwrap();
+            assert!(reset.claimed_at.is_some());
+            assert_eq!(reset.ends, None);
+        }
+        bank(10, true);
+        assert_eq!(state.free_reset(&row, true, 10), None);
+        bank(30, false);
+        assert_eq!(state.free_reset(&row, true, 10), None);
+        bank(30, true);
+        assert_eq!(state.free_reset(&row, false, 10), None);
+        let mut held = row.clone();
+        held.readiness = AccountReadiness::Held {
+            reason: "test".into(),
+        };
+        assert_eq!(state.free_reset(&held, true, 10), None);
+        state.wait_to_claim(&id, 11).await;
+        assert_eq!(state.free_reset(&row, true, 10), None);
+        assert_eq!(JOURNAL_READS.get(), 0);
+
+        let path = dir.path().join("codex-resets.json");
+        let available = Some(FreeReset {
+            ends: Some(30),
+            claimed_at: None,
+        });
+        assert_eq!(state.free_reset(&row, true, 11), available);
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(state.free_reset(&row, true, 11), None);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "{").unwrap();
+        assert_eq!(state.free_reset(&row, true, 11), None);
+        std::fs::write(&path, r#"{"entries":[]}"#).unwrap();
+        assert_eq!(state.free_reset(&row, true, 11), available);
+        assert_eq!(JOURNAL_READS.get(), 4);
+    }
+
     // [limit.switch] An idle session takes nothing from a login that has room for one more.
     #[tokio::test]
     async fn a_login_counts_the_sessions_that_work_there() {
-        let state = DaemonState::new(Default::default(), None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let state = local_pool(dir.path());
         let now = DaemonState::now_secs();
         let login: AccountRecord = serde_json::from_value(serde_json::json!({
             "id": "codex:a", "provider": "codex", "label": "a", "readiness": "ready",
