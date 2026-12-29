@@ -463,6 +463,14 @@ impl TurnTail {
         self.provider == ProviderKind::Claude && claude::broke_off(&self.records)
     }
 
+    /// Whether Claude's last turn has neither the answer that ends it, nor a failure or a stop. The
+    /// screen doesn't always show that a turn runs.
+    pub fn unfinished(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && !self.broke_off()
+            && claude_completed_turn(&self.records).is_none()
+    }
+
     /// When Claude's newest answer began, by its own clock, and the model that gives it.
     /// Nothing while a tool works for it.
     pub fn answer_without_tool(&self) -> Option<(u64, String)> {

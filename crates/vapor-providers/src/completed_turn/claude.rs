@@ -893,6 +893,51 @@ pub(super) mod tests {
         }
     }
 
+    /// A turn can run while the screen hides it, and so can the agents that outlast it.
+    #[test]
+    fn a_turn_is_unfinished_until_its_last_answer_a_failure_or_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        let says = |stop: Value| part("m", stop, json!({"type": "text", "text": "I look."}));
+        let step = [call("b", "Bash", json!({})), result("b", "ok", json!("ok"))];
+        let stopped = request(&format!("{STOPPED}]"));
+        let notes = [
+            queue("enqueue", "Later."),
+            queue("remove", "Later."),
+            system("turn_duration", ""),
+        ];
+        let ended = [says(json!("end_turn"))];
+        for (unfinished, after) in [
+            (true, vec![]),
+            (true, vec![says(Value::Null)]),
+            (true, step[..1].to_vec()),
+            // The next answer comes in, or it waits for its agents.
+            (true, step.to_vec()),
+            (false, ended.to_vec()),
+            (false, [&step[..], &ended, &notes].concat()),
+            (false, [&step[..], &[refusal()], &notes[2..]].concat()),
+            (false, [&step[..], &[server_error()]].concat()),
+            (false, [&step[..], &[stopped.clone()]].concat()),
+            (false, vec![says(Value::Null), stopped]),
+            // The client goes on by itself, or with what the person sent.
+            (true, [&ended[..], &[request(NOTICE)]].concat()),
+            (true, vec![refusal(), request("Go on.")]),
+        ] {
+            for agent_runs in [false, true] {
+                let started = json!({"agentId": "one", "status": "async_launched"});
+                let agent = [
+                    call("a", "Agent", json!({})),
+                    result("a", "started", started),
+                ];
+                let before = &agent[..if agent_runs { 2 } else { 0 }];
+                let rows = text(&[&[request("Build it.")], before, &after].concat());
+                std::fs::write(&path, &rows).unwrap();
+                let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
+                assert_eq!(tail.unfinished(), unfinished, "{rows}");
+            }
+        }
+    }
+
     #[test]
     fn what_the_person_adds_while_the_agent_works_belongs_to_the_same_request() {
         let added = |kind: &str, text: &str| {
