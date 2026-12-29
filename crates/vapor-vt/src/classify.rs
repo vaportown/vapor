@@ -186,6 +186,8 @@ pub fn offers_paid_usage_lines(lines: &[String]) -> bool {
     }
     // Claude's reset timer says "esc to cancel". Only rows below its live
     // editor can be choices, even if the conversation contains a numbered list.
+    // The agents that it lists there are none, whatever their tasks say.
+    let lines = &claude_screen::without_agents(lines);
     let lines = match claude_screen::composer_with_status(lines) {
         Some((editor, status)) if editor.limit_notice.is_some() => status,
         _ => crate::rows::above_title_rule(lines),
@@ -2031,13 +2033,11 @@ mod tests {
                 }
             }
         }
-        // No agent is open, somebody's words stand in the editor, or they could be somebody's.
+        // Somebody's words stand in the editor, or they could be somebody's.
         let hint_and_more = format!("{} now", hint("Message @reviewer…"));
         for editor in [
-            "",
             "Look again.",
             "Message @reviewer, please.",
-            &hint("run the tests again"),
             &hint("Taking your message back…"),
             &hint_and_more,
             &format!("{}\r\n  Look again.", hint("Message @reviewer…")),
@@ -2046,8 +2046,9 @@ mod tests {
             let screen = in_the_list(DONE, editor, LIMIT, '⏺');
             assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
             assert_eq!(screen.claude_limit_notice(), None, "{editor:?}");
+            assert!(shows_draft(claude, &screen), "{editor:?}");
             assert!(!screen.claude_writes_elsewhere(), "{editor:?}");
-            assert!(!screen.claude_lists_agents(), "{editor:?}");
+            assert!(screen.claude_lists_agents(), "{editor:?}");
         }
         // The cursor tells who has the keys. In the editor, it is the open agent.
         let open = in_the_list(DONE, &hint("Message @reviewer…"), LIMIT, '⏺');
@@ -2064,6 +2065,130 @@ mod tests {
             screen.feed(moved.as_bytes());
             assert_eq!(screen.claude_writes_elsewhere(), elsewhere, "{moved:?}");
             assert!(!screen.claude_lists_agents(), "{moved:?}");
+        }
+    }
+
+    /// The conversation itself, with the cursor in the list of agents under its editor. `↓` leads
+    /// there, and the way back from an agent's transcript ends there. `pays` stands at the right
+    /// end of the row above the editor.
+    fn beside_the_conversation(last: &str, pays: &str, editor: &str, under: &str) -> VtScreen {
+        let rule = "─".repeat(80);
+        feed_screen(
+            22,
+            80,
+            &format!(
+                "❯ Look for an empty input.\r\n\r\n{last}\r\n{pays:>78}\r\n{rule}\r\n\
+                 ❯\u{a0}{editor}\r\n{rule}\r\n{under}"
+            ),
+        )
+    }
+
+    /// The rows of that list, each with the cursor on its pointer.
+    const LISTS: [&str; 6] = [
+        "  ↑/↓ to select\r\n\r\n❯ ⏺ main\r\n  ◯ reviewer  Look for empty input   24s\x1b[1A\r",
+        "  ↑/↓ to select\r\n\r\n❯ ● main\r\n  ◯ reviewer  Look for empty input   24s\x1b[1A\r",
+        "  enter to view · x to stop\r\n\r\n  ⏺ main\r\n❯ ◯ reviewer  Look for empty input\r",
+        "  enter to view · x to stop\r\n\r\n  ⏺ main             ↑ 7 more\r\n  ◯ tester  Run\r\n\
+         ❯ ◯ reviewer  Look for empty input\r",
+        // A narrow or a low window cuts the list off.
+        "  enter to v…\r\n\r\n  ⏺ main\r\n❯ ◯ revie…\r",
+        "  ↑/↓ to…\r\n\r\n❯ ⏺ main\r",
+    ];
+
+    /// The keys go to that list, so nothing may be typed there, and the client hides whether its
+    /// turn runs. It is no menu that hides a limit: nothing is lost when the session moves.
+    #[test]
+    fn the_list_of_agents_can_have_the_keys_beside_the_conversation() {
+        const LIMIT: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
+                             Continuing automatically at 2am · esc to cancel\r\n";
+        const PAYS: &str = "Now using usage credits";
+        const DONE: &str = "⏺ Found no empty input.";
+        const WORKS: &str = "✶ Looking… (11s · ↓ 19 tokens)";
+        let claude = ProviderKind::ClaudeCode;
+        let (refusal, credits) = (
+            Some(ClaudeLimitNotice::Refusal),
+            Some(ClaudeLimitNotice::UsageCredits),
+        );
+        let words = |words: &str| format!("\x1b[2m{words}\x1b[22m");
+        let empty = [
+            String::new(),
+            words("run the tests again"),
+            words("Press up to edit queued messages"),
+        ];
+        let somebodys = [
+            "Look again.".to_string(),
+            "Look again.\r\n  And then rest.".into(),
+            "\r\n  And then rest.".into(),
+            words("Taking your message back…"),
+        ];
+        for list in LISTS {
+            for (editor, drafted) in (empty.iter().map(|words| (words, false)))
+                .chain(somebodys.iter().map(|words| (words, true)))
+            {
+                for (last, pays, notice, state, says) in [
+                    (DONE, "", "", ClaudeCodeState::Unknown, None),
+                    (WORKS, "", "", ClaudeCodeState::Unknown, None),
+                    (DONE, "", LIMIT, ClaudeCodeState::ClientResetWait, refusal),
+                    // The notice of an old limit stands there while the client goes on.
+                    (WORKS, "", LIMIT, ClaudeCodeState::Working, None),
+                    (DONE, PAYS, "", ClaudeCodeState::Unknown, credits),
+                    (WORKS, PAYS, "", ClaudeCodeState::Working, credits),
+                ] {
+                    let what = format!("{last} {pays} {notice:?} {editor:?} {list:?}");
+                    let mut screen =
+                        beside_the_conversation(last, pays, editor, &format!("{notice}{list}"));
+                    let works = state == ClaudeCodeState::Working;
+                    let (state, says) = match says {
+                        _ if works || !drafted => (state, says),
+                        // A move would lose the draft.
+                        Some(ClaudeLimitNotice::Refusal) => (ClaudeCodeState::Unknown, None),
+                        _ => (ClaudeCodeState::Unknown, says),
+                    };
+                    assert_eq!(classify_claude_code(&screen), state, "{what}");
+                    assert_eq!(screen.claude_limit_notice(), says, "{what}");
+                    let noticed = !(pays.is_empty() && notice.is_empty());
+                    let shown = drafted && noticed && !works;
+                    assert_eq!(shows_draft(claude, &screen), shown, "{what}");
+                    assert_eq!(screen.claude_writes_elsewhere(), !drafted, "{what}");
+                    assert!(screen.claude_lists_agents(), "{what}");
+                    assert!(!screen.claude_shows_agent(), "{what}");
+                    assert!(!has_empty_working_composer(claude, &screen), "{what}");
+                    let rows = crate::client_rows(claude, &screen);
+                    assert!(!crate::menu_waits(claude, &rows, 80), "{what}");
+                    let mut resized = screen.clone();
+                    resized.resize(22, 79);
+                    screen.feed(b"\x1b[?2026h");
+                    for unsure in [resized, screen] {
+                        assert_eq!(classify_claude_code(&unsure), ClaudeCodeState::Unknown);
+                        assert_eq!(unsure.claude_limit_notice(), None, "{what}");
+                        assert!(!unsure.claude_writes_elsewhere(), "{what}");
+                        assert!(!unsure.claude_lists_agents(), "{what}");
+                    }
+                }
+            }
+            // With the cursor anywhere else, a pointer under the editor belongs to a menu.
+            for moved in ["\x1b[6;3H", "\x1b[1C", "\x1b[2A", "\x1b[1;1H"] {
+                let under = format!("{LIMIT}{list}{moved}");
+                let screen = beside_the_conversation(DONE, "", "", &under);
+                assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
+                assert_eq!(screen.claude_limit_notice(), None, "{moved:?} {list:?}");
+                assert!(!screen.claude_writes_elsewhere(), "{moved:?} {list:?}");
+                assert!(!screen.claude_lists_agents(), "{moved:?} {list:?}");
+            }
+        }
+        // Neither is this the list, nor a menu that the client shows under its editor.
+        for under in [
+            "❯ ⏺ reviewer  Look for empty input\r",
+            "  ⏺ main\r\n❯ reviewer  Look for empty input\r",
+            "  ⏺ maintenance\r\n❯ ◯ reviewer  Look for empty input\r",
+            "❯ 1. main\r\n  2. reviewer\x1b[1A\r",
+            "  main\r\n❯ ● Use credits\r",
+        ] {
+            let under = format!("{LIMIT}{under}");
+            let screen = beside_the_conversation(DONE, "", "", &under);
+            assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
+            assert!(!screen.claude_writes_elsewhere(), "{under:?}");
+            assert!(!screen.claude_lists_agents(), "{under:?}");
         }
     }
 
@@ -2383,6 +2508,59 @@ mod tests {
                 ClaudeCodeState::ClientResetWait
             );
             assert!(!offers_paid_usage_lines(&rows), "{said:?}");
+        }
+    }
+
+    /// Claude Code lists the agents of a session under its editor, each with its task. A task says
+    /// anything, and no key chooses it there.
+    #[test]
+    fn what_an_agent_works_on_is_no_paid_choice() {
+        const LIMIT: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
+                             Continuing automatically at 2am · esc to cancel\r\n";
+        const SAID: &str = "● Next steps:\r\n  1. Upgrade the parser\r\n  2. Fix the billing page";
+        const MODES: &str = "  ⏵⏵ accept edits on (shift+tab to cycle)\r\n\r\n";
+        let task = "Fix the billing page and buy nothing   24s · ↑ 18 tokens";
+        for (keys, list) in [
+            (MODES, format!("  ⏺ main\r\n  ◯ reviewer  {task}\x1b[8;3H")),
+            (MODES, format!("  ◯ main\r\n  ● upgrade  {task}\x1b[8;3H")),
+            (
+                "  ↑/↓ to select\r\n\r\n",
+                format!("❯ ● main\r\n  ◯ reviewer  {task}\x1b[1A\r"),
+            ),
+            (
+                "  enter to view · x to stop\r\n\r\n",
+                format!("  ⏺ main\r\n  ◯ tester  Run\r\n❯ ◯ reviewer  {task}\r"),
+            ),
+            (
+                "  ↑/↓ to select\r\n\r\n",
+                format!("  ◯ main\r\n❯ ⏺ reviewer  {task}\r"),
+            ),
+        ] {
+            let under = format!("{LIMIT}{keys}{list}");
+            let mut screen = beside_the_conversation(SAID, "", "", &under);
+            assert_eq!(
+                classify_claude_code(&screen),
+                ClaudeCodeState::ClientResetWait,
+                "{list:?}"
+            );
+            // The runner reads this again only after the text has changed.
+            for moved in ["", "\x1b[1;1H", "\x1b[8;3H", "\x1b[8;1H", "\x1b[17;9H"] {
+                let mut screen = screen.clone();
+                screen.feed(moved.as_bytes());
+                assert!(!offers_paid_usage(&screen), "{list:?} {moved:?}");
+            }
+            // A menu under the list still counts.
+            for choice in [
+                "  ❯ 1. Switch to usage credits",
+                "Pay for more?\r\n  ● Use credits",
+            ] {
+                let mut menu = screen.clone();
+                menu.feed(format!("\x1b7\x1b[18;1H{choice}\x1b8").as_bytes());
+                assert!(offers_paid_usage(&menu), "{list:?} {choice:?}");
+            }
+            // So does one in place of the list.
+            screen.feed("\x1b[14;1H\x1b[J  ● Use credits\r\n  ○ Wait\x1b[8;3H".as_bytes());
+            assert!(offers_paid_usage(&screen), "{list:?}");
         }
     }
 

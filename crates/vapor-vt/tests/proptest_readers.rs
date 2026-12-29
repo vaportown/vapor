@@ -587,7 +587,11 @@ proptest! {
         listed in any::<bool>(),
     ) {
         let claude = ProviderKind::ClaudeCode;
-        let cursor = if listed { "\r\n❯ ⏺ reviewer  Look for empty input\r" } else { "\x1b[35;3H" };
+        let cursor = if listed {
+            "\r\n  ◯ main\r\n❯ ⏺ reviewer  Look for empty input\r"
+        } else {
+            "\x1b[35;3H"
+        };
         let above = above.join("\r\n");
         let mut screen = VtScreen::new(40, 72, 0);
         screen.feed(
