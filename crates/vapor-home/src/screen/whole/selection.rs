@@ -415,16 +415,11 @@ fn a_pointer_that_slips_selects_nothing_and_the_wheel_ends_no_drag() {
         assert_eq!(marked(screen), "", "{name}");
     }
 
-    // The queue scrolls under a pointer that rests, and the selection goes on to where it is.
+    // In a short window the queue scrolls under a pointer that rests, and the selection goes on
+    // to where that is.
     let mut home = sample::busy();
-    let mut asked = home.needs.into_iter();
-    let question = asked.find(|need| need.reply == Reply::Text).unwrap();
-    let copy = |n| Need {
-        id: format!("n{n}"),
-        ..question.clone()
-    };
-    home.needs = (0..20).map(copy).collect();
-    let mut screen = opened(home, true, 80, 24);
+    home.needs.retain(|need| need.reply == Reply::Text);
+    let mut screen = opened(home, true, 80, 12);
     let screen = &mut screen;
     press(screen, Code::Down, 1_000);
     screen.input(Input::Paste("one\ntwo\nthree\nfour".into()), 1_500);
