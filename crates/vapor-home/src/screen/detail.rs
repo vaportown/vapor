@@ -102,6 +102,9 @@ impl Pending {
 struct Reader {
     id: String,
     from_feed: bool,
+    from_request: Option<(String, String)>,
+    /// Sequence of the preview that preceded this selection.
+    preview: Option<u64>,
     finished: Option<finished::Finished>,
     page: Page,
     offset: usize,
@@ -124,6 +127,22 @@ enum Page {
 }
 
 impl Reader {
+    fn read_only(&self) -> bool {
+        self.from_request.is_some() || self.finished.is_some()
+    }
+
+    /// [queue.changed] A session can have several prompts at once.
+    fn request<'a>(&self, home: &'a Home) -> Option<&'a Need> {
+        let session = home.session(&self.id)?;
+        match &self.from_request {
+            Some(version) => home
+                .needs
+                .iter()
+                .find(|n| n.session.as_ref() == Some(&session.id) && queue::is(n, version)),
+            None => tiles::need(session, home),
+        }
+    }
+
     fn select(&mut self, page: Page) {
         self.page = page;
         self.offset = 0;
@@ -137,7 +156,7 @@ impl Reader {
     }
 
     fn timing(&self, session: &Session) -> Option<Timing> {
-        if self.finished.is_some() || session.finished() {
+        if self.read_only() || session.finished() {
             return None;
         }
         let offer = self.offer.as_ref()?;
@@ -158,6 +177,10 @@ impl Reader {
 }
 
 impl Replies {
+    fn read_only(&self) -> bool {
+        self.reader.as_ref().is_some_and(Reader::read_only)
+    }
+
     pub(super) fn open(&self) -> bool {
         self.reader.is_some()
     }
@@ -176,7 +199,7 @@ impl Replies {
     pub(super) fn editing(&self) -> bool {
         self.reader
             .as_ref()
-            .is_some_and(|r| !self.drafts[&r.id].field.is_empty())
+            .is_some_and(|r| !r.read_only() && !self.drafts[&r.id].field.is_empty())
     }
 
     pub(super) fn wake_at(&self) -> Option<u64> {
@@ -184,9 +207,9 @@ impl Replies {
     }
 
     /// The open reply. On its way to the session, it can only be read, and a session that ended
-    /// takes none.
+    /// or a request takes none.
     pub(super) fn field(&mut self) -> Option<&mut Field> {
-        let reader = self.reader.as_ref().filter(|r| r.finished.is_none())?;
+        let reader = self.reader.as_ref().filter(|r| !r.read_only())?;
         let draft = self.drafts.get_mut(&reader.id)?;
         draft.pending.is_none().then_some(&mut draft.field)
     }
@@ -223,7 +246,7 @@ impl Replies {
         let Some(reader) = &self.reader else {
             return false;
         };
-        if reader.finished.is_some() {
+        if reader.read_only() {
             return true;
         }
         let draft = self.drafts.get_mut(&reader.id).unwrap();
@@ -372,6 +395,10 @@ impl Screen {
     }
 
     pub(crate) fn read_session(&mut self, id: String) {
+        self.read_from(id, None);
+    }
+
+    pub(super) fn read_from(&mut self, id: String, from_request: Option<(String, String)>) {
         if self.is_busy() || self.paste_notice.is_some() || self.home.session(&id).is_none() {
             return;
         }
@@ -388,9 +415,17 @@ impl Screen {
             self.home.recent.retain(|r| r.session != id);
         }
         self.replies.drafts.entry(id.clone()).or_default();
+        let selected = self.look.sent.as_ref().and_then(InView::selected);
+        let preview = self
+            .home
+            .recent(&id)
+            .filter(|_| selected != Some(id.as_str()))
+            .map(|r| r.seq);
         self.replies.reader = Some(Reader {
             id,
             from_feed: self.side.feed.showing(),
+            from_request,
+            preview,
             next: Some(0),
             ..Reader::default()
         });
@@ -407,12 +442,23 @@ impl Screen {
         };
         // A reply can finish while another session is open. Retire its
         // confirmation only when leaving the session that owns it.
-        if self.replies.drafts[&reader.id].field.is_empty()
-            && self.replies.drafts[&reader.id].pending.is_none()
+        let draft = &self.replies.drafts[&reader.id];
+        if draft.field.is_empty()
+            && draft.pending.is_none()
+            && (reader.from_request.is_none() || draft.note.is_empty())
         {
             self.replies.drafts.remove(&reader.id);
         }
-        if reader.from_feed {
+        if reader.from_request.is_some() {
+            if let Some(id) = reader.request(&self.home).map(|need| need.id.clone()) {
+                self.focus_request(&id);
+            } else {
+                // The replacement can occupy the old button's cells in
+                // the main column while the reader covers the preview.
+                self.move_to(Which::Prompt);
+                self.unread = Some(Since::Pending);
+            }
+        } else if reader.from_feed {
             self.move_to(Which::Prompt);
         }
         self.keep_focus();
@@ -445,6 +491,10 @@ impl Screen {
         if let Some(pending) = &draft.pending {
             let key = pending.key.clone();
             self.input_request(SessionInput::Check { key, cancel: false });
+        } else if reader.from_request.is_some() {
+            // [queue.changed] Keep checking a prior delivery, but never
+            // ask for a new reply target while reading a request.
+            reader.next = None;
         } else if self.home.session(&reader.id).is_some_and(can_receive) {
             let session = reader.id.clone();
             self.input_request(SessionInput::Read { session });
@@ -466,7 +516,8 @@ impl Screen {
         let session = self.home.session(&reader.id)?;
         let seen = session.archive_revision?;
         let draft = &self.replies.drafts[&reader.id];
-        (session.section() == SessionSection::Idle
+        (!reader.read_only()
+            && session.section() == SessionSection::Idle
             && session.turn_end.is_none()
             && matches!(session.place, Place::Rex { .. })
             && session.mission.is_none()
@@ -645,7 +696,8 @@ impl Screen {
             voice.stop(&mut draft.field);
             return;
         }
-        if !archiving && draft.pending.is_none() && voice.key(key, &mut draft.field) {
+        let reading = reader.from_request.is_some();
+        if !reading && !archiving && draft.pending.is_none() && voice.key(key, &mut draft.field) {
             return;
         }
         let page = reader.height.saturating_sub(1).max(1) as isize;
@@ -666,17 +718,29 @@ impl Screen {
                 }
             }
             Code::Char('g') if key.ctrl && !voice.is_open() => {
-                if let Some(tap) = self
-                    .home
-                    .session(&reader.id)
-                    .and_then(|s| tiles::need(s, &self.home))
-                    .map(queue::item)
-                {
+                if let Some(tap) = reader.request(&self.home).map(queue::item) {
                     self.leave_detail();
                     self.pressed = Some(arrived);
-                    self.done(Which::Sessions, Did::And(Then::Tap(Which::Queue, tap)));
+                    if !reading {
+                        self.done(Which::Sessions, Did::And(Then::Tap(Which::Queue, tap)));
+                    }
                 }
             }
+            Code::Tab => reader.select(match (reader.page, key.shift) {
+                (Page::Latest, false) | (Page::Activity, true) => Page::History,
+                (Page::History, false) | (Page::Latest, true) => Page::Activity,
+                _ => Page::Latest,
+            }),
+            Code::PageUp => reader.scroll(-page),
+            Code::PageDown => reader.scroll(page),
+            Code::Up | Code::Down
+                if reading || draft.field.is_empty() || draft.pending.is_some() =>
+            {
+                reader.scroll(if key.code == Code::Up { -1 } else { 1 })
+            }
+            Code::Home if reading => reader.scroll(isize::MIN),
+            Code::End if reading => reader.scroll(isize::MAX),
+            _ if reading => {}
             Code::Char('s') if key.ctrl => self.submit_reply(true, arrived),
             // Before that, the field cuts what is selected.
             Code::Char('x') if key.ctrl && draft.pending.is_some() => self.check_reply(true),
@@ -696,16 +760,6 @@ impl Screen {
             }
             Code::Char('l') if key.ctrl => self.check_reply(false),
             Code::Enter if plain => self.submit_reply(false, arrived),
-            Code::Tab => reader.select(match (reader.page, key.shift) {
-                (Page::Latest, false) | (Page::Activity, true) => Page::History,
-                (Page::History, false) | (Page::Latest, true) => Page::Activity,
-                _ => Page::Latest,
-            }),
-            Code::PageUp => reader.scroll(-page),
-            Code::PageDown => reader.scroll(page),
-            Code::Up | Code::Down if draft.field.is_empty() || draft.pending.is_some() => {
-                reader.scroll(if key.code == Code::Up { -1 } else { 1 })
-            }
             _ => {
                 if draft.pending.is_none() && draft.field.key(key, &cx) == Typed::Changed {
                     draft.note.clear();
@@ -717,7 +771,7 @@ impl Screen {
     pub(super) fn detail_input(&mut self, input: &Input, arrived: u64) -> bool {
         match *input {
             Input::Paste(_) | Input::PasteEnd | Input::PasteStopped(_)
-                if self.replies.finished() =>
+                if self.replies.read_only() =>
             {
                 return true;
             }
@@ -761,7 +815,7 @@ impl Screen {
                     return false;
                 }
                 let Some(hit) = targets::hit(&self.frame, col, row) else {
-                    if self.replies.finished() {
+                    if self.replies.read_only() {
                         return true;
                     }
                     let margin = self.columns.conversation();
@@ -830,7 +884,8 @@ impl Screen {
                         return true;
                     }
                     _ => {
-                        if !self.replies.voice.is_open()
+                        if !reader.read_only()
+                            && !self.replies.voice.is_open()
                             && self.replies.drafts[&reader.id].pending.is_none()
                         {
                             self.replies

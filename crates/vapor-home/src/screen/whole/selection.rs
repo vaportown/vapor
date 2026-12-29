@@ -626,6 +626,36 @@ fn command_keys_on_a_list_leave_the_draft_alone() {
     }
 }
 
+// [screen.select] [queue.changed]
+#[test]
+fn no_key_reaches_the_draft_that_the_reader_of_a_request_hides() {
+    let home = sample::busy();
+    let asks = |need: &&Need| need.session.as_deref() == Some("s2");
+    let version = queue::version(home.needs.iter().find(asks).unwrap());
+    let mut screen = opened(home, true, 60, 22);
+    let screen = &mut screen;
+    screen.frame();
+    screen.read_session("s2".into());
+    screen.input(Input::Paste("Keep this draft".into()), 1_000);
+    press(screen, Code::Esc, 2_000);
+    screen.read_from("s2".into(), Some(version));
+    let before = text(screen);
+    assert!(!before.contains("Keep this draft"), "{before}");
+    let ctrl = |letter| (Code::Char(letter), true);
+    let command = [Code::All, Code::Copy, Code::Cut, Code::Undo, Code::Erase];
+    let keys = "aaxkuwyz".chars().map(ctrl);
+    let keys = keys.chain(command.map(|code| (code, false)));
+    for (ms, (code, held)) in (3..).map(|n| n * 1_000).zip(keys) {
+        key(screen, code, held, ms);
+        assert_eq!(copied(screen), NONE, "{code:?}");
+        assert_eq!(text(screen), before, "{code:?}");
+    }
+    press(screen, Code::Esc, 30_000);
+    screen.read_session("s2".into());
+    let draft = text(screen);
+    assert!(draft.contains("Keep this draft"), "{draft}");
+}
+
 // [screen.select] [prompt.choice]
 #[test]
 fn a_selection_leaves_what_enter_starts_and_where_in_view() {

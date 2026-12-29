@@ -20,12 +20,11 @@ use crate::view::{
 };
 use crate::voice::{State, Voice};
 use serde_json::Value;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
-    Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, Need, NeedKind, Refusal, Reply,
-    Secs, Session, SessionState,
+    Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, MomentKind, Need, NeedKind, Recent,
+    Refusal, Reply, Secs, Session, SessionState,
 };
 
 /// The daemon's name for an answer in the person's own words.
@@ -34,8 +33,6 @@ const OTHER: &str = "other";
 const SHORT: usize = 6;
 /// So many of them, and a row that says how many follow.
 const START: usize = 2;
-/// Rows of what the agent said last, in the preview of a request that came without a reason.
-const WHY: usize = 6;
 /// The sign before a title and the space after it. What belongs to the item stands under the
 /// title.
 const INDENT: u16 = 2;
@@ -156,6 +153,7 @@ enum Choice {
     Send,
     Later,
     Open,
+    Read,
 }
 
 impl Choice {
@@ -214,7 +212,7 @@ fn has(need: &Need, name: &str) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
-fn is(need: &Need, version: &(String, String)) -> bool {
+pub(crate) fn is(need: &Need, version: &(String, String)) -> bool {
     (&need.id, &need.seen) == (&version.0, &version.1)
 }
 
@@ -285,6 +283,16 @@ fn choices(need: &Need, long: Option<usize>, home: &Home, cx: &Cx) -> Vec<Choice
     if long.is_none() && matches!(need.reply, Reply::Several { .. }) {
         choices.push(Choice::Send);
     }
+    if matches!(need.kind, NeedKind::Question | NeedKind::Permission)
+        && let Some(session) = need.session.as_deref().and_then(|id| home.session(id))
+        && crate::sessions::readable(session)
+        && (need.reply == Reply::Pane || {
+            let turn = tiles::turn(session, home.recent(&session.id));
+            tiles::last_words(turn).is_some_and(|m| beyond_preview(&m.text))
+        })
+    {
+        choices.push(Choice::Read);
+    }
     let opens = opens && !choices.contains(&Choice::Open);
     choices.push(Choice::Later);
     choices.extend(opens.then_some(Choice::Open));
@@ -336,6 +344,7 @@ fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
         Choice::Later => "Later",
         Choice::Open if need.session.is_none() => "Open mission",
         Choice::Open => "Open",
+        Choice::Read => "Read message",
     };
     word.into()
 }
@@ -654,22 +663,19 @@ fn headroom(need: &Need, width: u16, now: Secs) -> usize {
 
 /// An item in the preview: everything that stands between its heading and its answers, what
 /// happened before it, and whether the answers fit under all of it.
-fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Moment]>, bool) {
+fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], bool) {
     let width = usize::from(cx.width);
     let mut lines = Vec::new();
     // The queue and the heading cut a long title, so here is the place to read it.
     if need.from.width() > headroom(need, cx.width + INDENT, cx.now) {
-        let names = tiles::start(&need.from, width, 3).into_iter();
-        lines.extend(names.map(|name| Line {
-            stick: Stick::Top,
-            ..row(need, Piece::new(Tone::Title, name))
-        }));
+        let names = wrap(&need.from, width, 0).into_iter();
+        lines.extend(names.map(|name| row(need, Piece::new(Tone::Title, name))));
     }
     let mut past: &[Moment] = &[];
     let session = need.session.as_ref().and_then(|id| home.session(id));
     if let Some(session) = session {
         lines.extend(tiles::facts(session, home, cx, width));
-        past = tiles::past(session, home.recent(&session.id));
+        past = tiles::turn(session, home.recent(&session.id));
     }
     if !lines.is_empty() {
         lines.push(Line::blank());
@@ -697,19 +703,85 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
     });
     let request: Vec<_> = request.collect();
     let used = lines.len() + why.len() + request.len() + answers;
-    let free = usize::from(cx.rows).checked_sub(used);
-    let mut before = Cow::Borrowed(past);
-    // What the agent said last can arrive after its request, so it only takes what is left.
-    if let Some(free @ 2..) = free.filter(|_| why.is_empty()) {
-        (why, before) = tiles::last_words(past, width, WHY.min(free - 1));
-        if !why.is_empty() {
-            why.push(Line::blank());
-        }
-    }
     lines.extend(why);
     lines.extend(request);
     lines.push(Line::blank());
-    (lines, before, free.is_some())
+    (lines, past, used <= usize::from(cx.rows))
+}
+
+pub(crate) fn beyond_preview(text: &str) -> bool {
+    text.len() > Recent::PREVIEW && text.chars().nth(Recent::PREVIEW).is_some()
+}
+
+/// [queue.unsure] A client can report a dialog or a question without its text.
+fn missing_prompt(need: &Need) -> bool {
+    need.kind == NeedKind::Question
+        && need.session.is_some()
+        && need.reply == Reply::Pane
+        && need.detail.is_none()
+        && matches!(
+            need.text.as_str(),
+            vapor_proto::CLIENT_DIALOG | vapor_proto::CLIENT_QUESTION
+        )
+}
+
+/// [queue.unsure] Only a dialog without a prompt can use a hint from the
+/// transcript. Keep code fences and indentation until the check is done.
+pub(crate) fn message<'a>(need: &Need, moment: &'a Moment) -> Vec<(&'static str, &'a str)> {
+    let text = moment.text.trim_end();
+    let mut parts = Vec::new();
+    if text.is_empty()
+        || text.trim_start() == need.text.trim()
+        || need.detail.as_deref() == Some(text)
+    {
+        return parts;
+    }
+    let body = if missing_prompt(need)
+        && let Some(ask) = vapor_core::question::possible(text)
+    {
+        parts.push(("Possible question", ask));
+        // An identical quotation later in the message belongs to the quote.
+        match text.rsplit_once('\n') {
+            Some((before, last)) if std::ptr::eq(last.trim(), ask) => before.trim_end(),
+            None => "",
+            _ => text,
+        }
+    } else {
+        text
+    };
+    if !body.is_empty() {
+        let label = if moment.kind == MomentKind::Update {
+            "Latest update"
+        } else {
+            "Latest message"
+        };
+        parts.push((label, body));
+    }
+    parts
+}
+
+/// Context can arrive after the request. It scrolls below the answers
+/// and doesn't count toward the rows a person must see before answering.
+fn context(need: &Need, moment: &Moment, width: usize, read: bool) -> Vec<Line> {
+    let parts = if beyond_preview(&moment.text) {
+        let how = if read {
+            "Choose Read message for the full text."
+        } else {
+            "Open the session for the full text."
+        };
+        vec![("Latest message", how)]
+    } else {
+        message(need, moment)
+    };
+    let mut lines = Vec::new();
+    for (label, text) in parts {
+        lines.push(Line::blank());
+        for (tone, words) in [(Tone::Name, label), (Tone::Text, text)] {
+            let rows = wrap(words, width, 0).into_iter();
+            lines.extend(rows.map(|row| tiles::row(vec![Piece::new(tone, row)])));
+        }
+    }
+    lines
 }
 
 pub(crate) fn item(need: &Need) -> Tap {
@@ -901,9 +973,9 @@ impl Queue {
         // Another width can offer other choices, and then the same place is another answer.
         let mut places = shown.choices.iter();
         let on = self.on.and_then(|on| places.position(|c| c.is(on)));
-        // A mission can leave the feed while Open mission has the highlight.
+        // A mission or session can leave the feed while its button has the highlight.
         // Never let Enter answer the question in its place.
-        shown.on = if self.on == Some(Choice::Open) {
+        shown.on = if matches!(self.on, Some(Choice::Open | Choice::Read)) {
             on
         } else {
             on.or(first)
@@ -1102,6 +1174,14 @@ impl Queue {
             Choice::Write => return self.write(shown, false, home, cx),
             Choice::Send => return self.write(shown, true, home, cx),
             Choice::Later => return Did::And(self.put_off(need, home, cx)),
+            Choice::Read => {
+                if let Some(id) = &need.session {
+                    return Did::And(Then::ReadMessage {
+                        session: id.clone(),
+                        request: version(need),
+                    });
+                }
+            }
             Choice::Open => {
                 if let Some(session) = &need.session {
                     return ask(HomeRequest::Open {
@@ -1520,6 +1600,7 @@ impl Part for Queue {
                 (ticked.collect::<Vec<_>>().join(", "), "↵ send")
             }
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
+            Some(Choice::Read) => ("Latest message".into(), "↵ read"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
@@ -1580,7 +1661,7 @@ impl Part for Queue {
             return Vec::new();
         };
         let cx = beside(cx.width, cx.rows, cx);
-        let (mut lines, before, fits) = whole(need, home, &cx);
+        let (mut lines, past, fits) = whole(need, home, &cx);
         // The answers come after the last word of the request, and both are in view together.
         // Otherwise the person reads it in the queue, page by page.
         let mut choices = choices(need, (!fits).then_some(0), home, &cx);
@@ -1593,10 +1674,19 @@ impl Part for Queue {
             line.indent = INDENT;
         }
         lines.extend(answers);
+        if let Some(last) = tiles::last_words(past) {
+            lines.extend(context(
+                need,
+                last,
+                cx.width.into(),
+                choices.contains(&Choice::Read),
+            ));
+        }
         let left = usize::from(cx.rows).saturating_sub(lines.len() + 1);
         let recent = need.session.as_ref().and_then(|id| home.recent(id));
         let more = recent.is_some_and(|recent| recent.more);
-        let record = tiles::record(&before, cx.width + INDENT, left, more);
+        // The latest step stays reachable below a long message when scrolling.
+        let record = tiles::record(&tiles::steps(past), cx.width + INDENT, left.max(4), more);
         if !record.is_empty() {
             lines.push(Line::blank());
             lines.extend(record);

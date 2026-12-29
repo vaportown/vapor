@@ -1919,7 +1919,9 @@ impl LivePty {
             && (self.reported.as_ref())
                 .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
         {
-            Some(ScreenQuestion::Permission("Waiting for your answer".into()))
+            Some(ScreenQuestion::Permission(
+                "Open the session to review the choices.".into(),
+            ))
         } else {
             None
         }
@@ -26166,7 +26168,7 @@ exit 1
                 rep.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
             }
             let expected_msg = if native_status {
-                "Waiting for your answer"
+                vapor_proto::CLIENT_DIALOG
             } else {
                 is_limit_state(ScreenView::read(&active).classification).expect("limit reason")
             };
