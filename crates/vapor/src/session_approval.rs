@@ -48,6 +48,8 @@ pub struct SessionApproval {
     pub(crate) questions: crate::client::question::Link,
     /// The person's answers to permission menus, from outside the terminal.
     pub(crate) answers: crate::approvals::answers::Answers,
+    /// What the session asks through Vapor, in rows below its client.
+    pub(crate) below: crate::below::Rows,
     // Hook support belongs to one connection. The person's setting is separate.
     generation: Arc<AtomicU64>,
     hook: watch::Sender<(u64, ReviewRoute)>,
@@ -76,6 +78,7 @@ impl SessionApproval {
             audit: None,
             questions: Default::default(),
             answers: Default::default(),
+            below: Default::default(),
             hook: watch::Sender::new((0, route)),
             generation,
             instance: None,

@@ -77,6 +77,7 @@ pub const DAEMON_URL_ENV: &str = "VAPOR_DAEMON_URL";
 /// Environment variable with the token of a `vapord` that was started with `--auth-token`.
 pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
 
+mod below;
 mod input;
 mod permission_menu;
 pub(crate) mod question;

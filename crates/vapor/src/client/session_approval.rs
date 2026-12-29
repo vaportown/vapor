@@ -91,6 +91,16 @@ impl VaporClient {
                 gate.questions.clone(),
             ),
         );
+        super::spawn_session_task(
+            &runtime,
+            super::below::watch(
+                self.clone(),
+                endpoint.clone(),
+                session.clone(),
+                instance.clone(),
+                gate.below.clone(),
+            ),
+        );
         let sub = Subscription {
             sequence: 0,
             session,
@@ -213,6 +223,7 @@ async fn watch(
                         let _ = ready.try_send(gate.current());
                     }
                     inbox.host_hint();
+                    gate.below.hint();
                 }
             }
             None => {
