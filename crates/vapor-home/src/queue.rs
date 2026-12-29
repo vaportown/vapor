@@ -714,15 +714,10 @@ pub(crate) fn item(need: &Need) -> Tap {
     Tap(format!("item {}", need.id))
 }
 
-/// The heading above the items after the open one. When its choices wrap, Up and Down reach
-/// their other rows before the next item.
-fn next(count: usize, wraps: bool, cx: &Cx) -> Line {
+/// The heading above the items after the open one, and the keys of the open one.
+fn next(count: usize, keys: &str, cx: &Cx) -> Line {
     let words = [String::from("Up next"), count.to_string()];
     let words = words.map(|word| Token::new(Tone::Name, word));
-    let keys = match wraps {
-        true => "↑↓ choose · L later",
-        false => "↑↓ switch · L later",
-    };
     let keys = Token::new(Tone::Dim, keys).or(1, "");
     Line {
         form: Form::Rule,
@@ -960,7 +955,7 @@ impl Queue {
         let index = self.current(&items);
         let need = items.get(index)?;
         let shown = self.shown(need, home, cx);
-        let writes = cx.focused && self.writing && shown.choice() == Some(Choice::Write);
+        let writes = cx.focused && self.edits(&shown);
         let visible = self.can_choose(&shown, cx)
             && shown.choices.contains(&Choice::Write)
             && (writes
@@ -978,10 +973,16 @@ impl Queue {
             .is_none_or(|row| row == shown.text.len())
     }
 
-    /// The choices take more than one row at this width.
+    /// The highlight is on the open field, and the arrows move in its words.
+    fn edits(&self, shown: &Shown<'_>) -> bool {
+        self.writing && shown.choice() == Some(Choice::Write)
+    }
+
+    /// Up and Down have other rows of choices to reach before they leave the item.
     fn wraps(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
         let need = shown.need;
-        ChoiceRows::new(&pills(need, &shown.choices, None, self.ticks(need), cx)).wraps()
+        let lines = pills(need, &shown.choices, None, self.ticks(need), cx);
+        !self.edits(shown) && ChoiceRows::new(&lines).wraps()
     }
 
     /// Enter sends what the person wrote or said, and the last row says so.
@@ -1141,7 +1142,7 @@ impl Queue {
     fn answers(&self, shown: &Shown<'_>, name: &str, here: bool, cx: &Cx) -> Vec<Line> {
         let need = shown.need;
         let text = need.reply == Reply::Text;
-        let writes = here && self.writing && shown.choice() == Some(Choice::Write);
+        let writes = here && self.edits(shown);
         let empty = Field::default();
         let field = self.written.get(&version(need)).unwrap_or(&empty);
         let hears = self.hears(need);
@@ -1391,7 +1392,13 @@ impl Part for Queue {
             }
             lines.append(&mut open);
             if cx.tall && at + 1 < view.end {
-                lines.push(next(items.len() - at - 1, self.wraps(&shown, cx), cx));
+                let keys = match shown.on {
+                    _ if !self.wraps(&shown, cx) => "↑↓ switch · L later",
+                    // Before the first choice, Up goes to the item above.
+                    None => "↓ choose · L later",
+                    Some(_) => "↑↓ choose · L later",
+                };
+                lines.push(next(items.len() - at - 1, keys, cx));
             }
         }
         lines
@@ -1493,7 +1500,7 @@ impl Part for Queue {
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
-            None if self.wraps(&shown, cx) => ("Choose an answer".into(), "←↑↓→ choose"),
+            None if self.wraps(&shown, cx) => ("Choose an answer".into(), "←↓→ choose"),
             None => ("Choose an answer".into(), "←→ choose"),
         };
         let least = does.width().min(TITLE);
@@ -1709,7 +1716,7 @@ impl Part for Queue {
         let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
         let before = shown.on.map_or(0, |on| on.saturating_sub(1));
         // Show all can hide a draft. Keep it for the reader without taking its arrows.
-        let editing = self.writing && shown.choice() == Some(Choice::Write);
+        let editing = self.edits(&shown);
         if chooses && !sends && !editing && !key.shift && matches!(key.code, Code::Up | Code::Down)
         {
             let lines = pills(need, &shown.choices, shown.on, self.ticks(need), cx);
