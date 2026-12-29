@@ -56,7 +56,8 @@ impl Daemon {
     }
 
     fn until(&self, what: &str, ready: impl Fn() -> bool) {
-        let done = (0..500).any(|_| {
+        // The daemon looks again after 20 seconds.
+        let done = (0..1_500).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(20));
             ready()
         });

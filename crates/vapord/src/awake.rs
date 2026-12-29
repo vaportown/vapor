@@ -174,9 +174,9 @@ pub(crate) async fn set(state: &DaemonState, from: WakeMode, to: WakeMode) -> Re
         // The switch has its effect even when the file can't be saved.
         crate::settings::save_wake(&state, |state| lock(&state.home_signal().manual.0).mode)
             .await
-            .map_err(|No(why, say)| {
+            .map_err(|No(_, say)| {
                 let say = format!("Vapor may forget this when it restarts. {say}");
-                No::new(why, say)
+                No::new(Refusal::Unsaved, say)
             })?;
         Ok(HomeReply::Done)
     })

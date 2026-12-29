@@ -809,33 +809,37 @@ final class VaporAppTests: XCTestCase {
 
     // [screen.foot] A switch can work while Vapor can't save it. The feed often follows the reply.
     @MainActor
-    func testAWakeWarningStaysUntilTheSwitchChangesAgain() throws {
+    func testAWakeWarningStaysOnlyBesideTheSwitchThatIsNotSaved() throws {
         _ = NSApplication.shared
-        let say = "Vapor may forget this when it restarts."
-        let server = try MockLoopbackServer { request, fd in
-            sendText(fd, request.hasPrefix("POST /v1/home/act")
-                ? "HTTP/1.0 200 OK\r\n\r\n{\"result\":\"refused\",\"why\":\"failed\",\"say\":\"\(say)\"}"
-                : "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.8.5\"}")
-        }
-        defer { server.stop() }
-        let owner = VaporPopoverController(daemonClient: DaemonClient(
-            endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test-local-token" }))
-        func show(_ mode: WakeMode) {
-            owner.wake = WakeState(mode: mode, support: "display")
-        }
-        func warned() -> Bool { owner.buildContextMenu().item(withTitle: say) != nil }
+        for (why, stays) in [("unsaved", true), ("failed", false), ("changed", false)] {
+            let say = "This is the reason."
+            let server = try MockLoopbackServer { request, fd in
+                sendText(fd, request.hasPrefix("POST /v1/home/act")
+                    ? "HTTP/1.0 200 OK\r\n\r\n{\"result\":\"refused\",\"why\":\"\(why)\",\"say\":\"\(say)\"}"
+                    : "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.8.5\"}")
+            }
+            defer { server.stop() }
+            let owner = VaporPopoverController(daemonClient: DaemonClient(
+                endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test-local-token" }))
+            func show(_ mode: WakeMode) {
+                owner.wake = WakeState(mode: mode, support: "display")
+            }
+            func warned() -> Bool { owner.buildContextMenu().item(withTitle: say) != nil }
 
-        show(.automatic)
-        let keep = try XCTUnwrap(owner.buildContextMenu().item(withTitle: "Keep awake"))
-        XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(keep.action), to: keep.target, from: keep))
-        let deadline = Date().addingTimeInterval(10)
-        while !warned(), Date() < deadline {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            show(.automatic)
+            let keep = try XCTUnwrap(owner.buildContextMenu().item(withTitle: "Keep awake"))
+            XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(keep.action), to: keep.target, from: keep))
+            let deadline = Date().addingTimeInterval(10)
+            while !warned(), Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertTrue(warned(), why)
+            // A switch that didn't change here can still change elsewhere.
+            show(.awake)
+            XCTAssertEqual(warned(), stays, why)
+            show(.unlocked)
+            XCTAssertFalse(warned(), why)
         }
-        show(.awake)
-        XCTAssertTrue(warned(), "the change that the warning is about")
-        show(.unlocked)
-        XCTAssertFalse(warned())
     }
 
     // [queue.first] The socket can split a question or its UTF-8 characters at any byte.

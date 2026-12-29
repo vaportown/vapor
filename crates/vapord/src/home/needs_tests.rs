@@ -1427,9 +1427,10 @@ async fn both_idle_requests_follow_the_local_person_through_a_restart() {
     }
     // The switch still works when Vapor can't save it, and the person learns why.
     std::fs::write(&file, "{").unwrap();
-    let HomeReply::Refused { say, .. } = ask(&state, Automatic, Awake).await else {
+    let HomeReply::Refused { why, say } = ask(&state, Automatic, Awake).await else {
         panic!("the file can't be read")
     };
+    assert_eq!(why, Refusal::Unsaved);
     assert!(
         say.starts_with("Vapor may forget this when it restarts."),
         "{say}"

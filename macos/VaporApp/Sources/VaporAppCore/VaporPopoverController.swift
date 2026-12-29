@@ -115,9 +115,9 @@ public final class VaporPopoverController: NSViewController {
     private var currentBadge = BadgeState()
     var wake: WakeState? {
         // The feed can show a change after the reply that came with a warning about it.
-        didSet { if oldValue != wake, wake?.mode != wakeError?.asked { wakeError = nil } }
+        didSet { if oldValue != wake, wake?.mode != wakeError?.unsaved { wakeError = nil } }
     }
-    private var wakeError: (asked: WakeMode, say: String)?
+    private var wakeError: (unsaved: WakeMode?, say: String)?
     private var changingWake = false
 
     public init(
@@ -676,10 +676,10 @@ public final class VaporPopoverController: NSViewController {
                 switch result {
                 case .success(.done):
                     self.wakeError = nil
-                case .success(.refused(_, let say)):
-                    self.wakeError = (to, say)
+                case .success(.refused(let why, let say)):
+                    self.wakeError = (unsaved: why == "unsaved" ? to : nil, say: say)
                 default:
-                    self.wakeError = (to, "Check the switches and try again.")
+                    self.wakeError = (unsaved: nil, say: "Check the switches and try again.")
                 }
             }
         }

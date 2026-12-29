@@ -364,23 +364,29 @@ fn bootstrap_launch_agent(domain: &str, plist: &str) -> Result<(), String> {
     ))
 }
 
-/// `launchctl bootout`, then waits for `launchd` to let go of the job. `vapord` finishes
-/// the requests it holds before it exits, and `launchd` gives it 20 seconds, so the job
-/// can outlast the command by that long. Until it is gone, `bootstrap` fails, a start takes
-/// it for the running service, and it has the database open.
+/// `launchctl bootout`, then waits for `launchd` to let go of the job. Returns whether there
+/// was one. `vapord` finishes the requests it holds before it exits, and `launchd` gives it 20
+/// seconds, so the job can outlast the command by that long. Until it is gone, `bootstrap`
+/// fails, a start takes it for the running service, and it has the database open. An open
+/// screen starts a missing service once, so another process of that name has to end too.
 #[cfg(target_os = "macos")]
-fn bootout_launch_agent(service: &str) -> Result<(), String> {
-    let out = run_launchctl(&["bootout", service])?;
+fn bootout_launch_agent(service: &str) -> Result<bool, String> {
+    let (mut ending, mut why) = (None, String::new());
     for _ in 0..125 {
-        match run_launchctl(&["print", service]) {
-            Ok(print) if print.status.success() => {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            _ => return Ok(()),
+        let print = run_launchctl(&["print", service])?;
+        if !print.status.success() {
+            return Ok(ending.is_some());
+        }
+        let job = parse_launchctl_print_output(&String::from_utf8_lossy(&print.stdout));
+        if ending == Some(job.pid) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        } else {
+            let out = run_launchctl(&["bootout", service])?;
+            why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            ending = Some(job.pid);
         }
     }
-    let why = String::from_utf8_lossy(&out.stderr);
-    let failed = format!("`launchctl bootout {service}` did not end the service. {why}");
+    let failed = format!("Vapor's service didn't end within 25 seconds. Try again. {why}");
     Err(failed.trim_end().to_string())
 }
 
@@ -699,14 +705,11 @@ pub fn stop_daemon() -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let service = launchctl_service_target()?;
-        let print_out = run_launchctl(&["print", &service])?;
-        if !print_out.status.success() {
+        if bootout_launch_agent(&launchctl_service_target()?)? {
+            println!("Stopped `{LAUNCH_AGENT_LABEL}`.");
+        } else {
             println!("`{LAUNCH_AGENT_LABEL}` is not loaded.");
-            return Ok(());
         }
-        bootout_launch_agent(&service)?;
-        println!("Stopped `{LAUNCH_AGENT_LABEL}`.");
         Ok(())
     }
 }
@@ -731,20 +734,23 @@ pub fn uninstall_daemon() -> Result<(), String> {
         let plist_path = default_plist_path(&home);
         let service = launchctl_service_target()?;
 
-        let _ = bootout_launch_agent(&service);
+        // Without its file, an open screen can't start the service again.
         if plist_path.exists() {
             fs::remove_file(&plist_path)
                 .map_err(|e| format!("failed to remove plist `{}`: {e}", plist_path.display()))?;
         }
-        println!(
-            "Uninstalled LaunchAgent `{LAUNCH_AGENT_LABEL}` ({}).",
-            plist_path.display()
-        );
+        let ended = bootout_launch_agent(&service);
         // The screen writes these out, and nothing else would take them away.
         vapor_home::voice::remove()
             .map_err(|e| format!("couldn't remove the program that listens: {e}"))?;
         vapor_home::guide::remove()
-            .map_err(|e| format!("couldn't remove the setup guide helper: {e}"))
+            .map_err(|e| format!("couldn't remove the setup guide helper: {e}"))?;
+        ended?;
+        println!(
+            "Uninstalled LaunchAgent `{LAUNCH_AGENT_LABEL}` ({}).",
+            plist_path.display()
+        );
+        Ok(())
     }
 }
 

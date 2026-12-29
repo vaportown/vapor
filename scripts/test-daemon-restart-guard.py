@@ -66,15 +66,29 @@ case "$*" in
   *show*) echo LoadState=loaded
     if [ "$MANAGED_STATE" = stopped ]; then echo ActiveState=inactive; echo MainPID=0
     else echo ActiveState=active; echo "MainPID=$MANAGED_PID"; fi;;
-  *restart*|*kickstart*|*start*|*bootstrap*|*bootout*) echo "$*" >> "$RESTART_LOG";;
+  *bootout*|*' stop '*)
+    if [ -f "$SERVICE_FILE" ]; then echo "$*" >> "$RESTART_LOG"; else echo "$* without its file" >> "$RESTART_LOG"; fi
+    if [ -f "$RESTART_LOG.canceled" ]; then rm "$RESTART_LOG.canceled"; exit 1; fi;;
+  *restart*|*kickstart*|*start*|*bootstrap*) echo "$*" >> "$RESTART_LOG";;
   *) exit 1;;
 esac
 """)
         stub.chmod(0o700)
-    env = dict(PATH=str(root) + os.pathsep + '/usr/bin:/bin', HOME=temp,
+    mac = sys.platform == 'darwin'
+    service_file = root / ('Library/LaunchAgents/town.vapor.vapord.plist' if mac else '.config/systemd/user/vapord.service')
+    service_file.parent.mkdir(parents=True)
+    env = dict(PATH=str(root) + os.pathsep + '/usr/bin:/bin', HOME=temp, SERVICE_FILE=str(service_file),
                VAPOR_DAEMON_URL=f'http://127.0.0.1:{server.server_port}',
                MANAGED_PID=str(os.getpid()), RESTART_LOG=str(root / 'actions'))
     routes['/v1/health'] = (200, {'status': 'ok', 'version': '0.7.10'})
+
+    def end(verb, path=env['PATH']):
+        """`stop` or `uninstall`, and how the service manager was asked to end the service."""
+        service_file.write_text('<plist><dict/></plist>' if mac else '[Service]\n')
+        (root / 'actions').write_text('')
+        proc = subprocess.run([binary, 'daemon', verb], env={**env, 'PATH': path}, capture_output=True, text=True, timeout=12)
+        assert service_file.exists() == (verb == 'stop'), proc.stderr
+        return proc, (root / 'actions').read_text().splitlines()
 
     def check(allow, words=(), force=False):
         (root / 'actions').unlink(missing_ok=True)
@@ -85,10 +99,8 @@ esac
         assert all(word in proc.stderr.lower() for word in words), proc.stderr
 
     try:
-        if sys.platform == 'darwin':
-            plist = root / 'Library/LaunchAgents/town.vapor.vapord.plist'
-            plist.parent.mkdir(parents=True)
-            plist.write_text('<plist><dict/></plist>')
+        if mac:
+            service_file.write_text('<plist><dict/></plist>')
             for state, action in [('running', None), ('stopped', 'kickstart'), ('unloaded', 'bootstrap')]:
                 env['MANAGED_STATE'] = state
                 log = root / 'actions'
@@ -101,18 +113,30 @@ esac
                 else:
                     assert len(calls) == 1 and calls[0].split()[0] == action and '-k' not in calls[0].split(), calls
             env['MANAGED_STATE'] = 'running'
-            # The service ends a while after `bootout` returns. A start right after these two has to find it gone.
-            sequence, reads = root / 'actions.sequence', root / 'actions.reads'
-            for verb, looks in (('stop', 4), ('uninstall', 3)):
-                sequence.write_text(f'running:{os.getpid()}\n' * (looks - 1) + 'unloaded:0\n')
-                reads.write_text('')
-                ended = subprocess.run([binary, 'daemon', verb], env=env, capture_output=True, text=True, timeout=12)
+        # The service ends a while after `bootout` returns, and an open screen can start it once more in that time. With
+        # systemd that cancels the stop. A start right after these two has to find nothing that still runs.
+        ending = f'bootout gui/{os.getuid()}/town.vapor.vapord' if mac else '--user stop vapord.service'
+        for verb, asked in (('stop', ending), ('uninstall', f'{ending} without its file')):
+            for seen in ([7, 7, 7], [7, 7, 8, 8]) if mac else ([7], [7, 8]):
+                sequence, reads = root / 'actions.sequence', root / 'actions.reads'
+                if mac:
+                    sequence.write_text(''.join(f'running:{pid}\n' for pid in seen) + 'unloaded:0\n')
+                    reads.write_text('')
+                elif len(seen) == 2:
+                    (root / 'actions.canceled').touch()
+                ended, calls = end(verb)
                 assert ended.returncode == 0, ended.stderr
-                assert reads.read_text() == 'observed\n' * looks, (verb, reads.read_text())
-                sequence.unlink()
-                reads.unlink()
-            assert not plist.exists()
-            plist.write_text('<plist><dict/></plist>')
+                assert calls == [asked] * len(set(seen)), (verb, seen, calls)
+                if mac:
+                    looks = len(reads.read_text().splitlines())
+                    assert looks == len(seen) + 1, (verb, seen, looks)
+                    sequence.unlink()
+                    reads.unlink()
+        if mac:
+            # Without `launchctl` it can only remove the file, and it says so.
+            failed, _ = end('uninstall', '/usr/bin')
+            assert failed.returncode != 0 and 'launchctl' in failed.stderr, failed.stderr
+            service_file.write_text('<plist><dict/></plist>')
         # A daemon from before 0.7.11 can't say whether it has jobs of its own.
         check(False, ('job', 'unknown'))
         routes['/v2/meta'] = (200, {'liveSessions': 2})

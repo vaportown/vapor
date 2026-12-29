@@ -63,10 +63,13 @@ impl IdleInhibitor {
 
     /// Asks once more for what this program holds, for a minute and without this program. A
     /// computer that nobody touched for an hour could fall asleep before the next program asks.
-    /// Call it while the requests are held. It returns once the system had the time to agree.
+    /// Call it while the requests are held. It returns once the system had the time to agree, or
+    /// after three seconds: the next program matters more than this.
     pub fn bridge() {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        platform::bridge(std::process::id(), 60);
+        within(std::time::Duration::from_secs(3), || {
+            platform::bridge(std::process::id(), 60)
+        });
     }
 
     /// Returns only after the broker on Linux or Windows has accepted this request. A Mac says
@@ -95,6 +98,19 @@ impl IdleInhibitor {
     }
 }
 
+/// Does this work on a thread of its own, and goes on without it when it takes longer.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn within(limit: std::time::Duration, work: impl FnOnce() + Send + 'static) {
+    let (works, ended) = std::sync::mpsc::channel::<()>();
+    let work = move || {
+        work();
+        drop(works);
+    };
+    if std::thread::Builder::new().spawn(work).is_ok() {
+        let _ = ended.recv_timeout(limit);
+    }
+}
+
 /// Starts `command` so that it goes on without this program, and gives it the time to ask.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn detach(command: &std::process::Command) {
@@ -106,11 +122,30 @@ fn detach(command: &std::process::Command) {
         .arg(command.get_program())
         .args(command.get_args());
     let shell = crate::process::own_group(&mut shell);
-    // The next daemon matters more than this.
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let late = || std::time::Instant::now() >= until;
-    if crate::command_output::status(shell, late).is_ok() {
+    if crate::command_output::status(shell, || false).is_ok() {
         std::thread::sleep(MOMENT);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::within;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn a_restart_waits_for_the_request_but_not_for_long() {
+        let long = Duration::from_secs(30);
+        for (limit, delay, waits) in [(long, 20, true), (Duration::ZERO, 30_000, false)] {
+            let (stay, stop) = channel::<()>();
+            let (asked, answer) = channel();
+            within(limit, move || {
+                let _ = stop.recv_timeout(Duration::from_millis(delay));
+                let _ = asked.send(());
+            });
+            assert_eq!(answer.try_recv().is_ok(), waits);
+            drop(stay);
+        }
     }
 }
 
@@ -477,6 +512,8 @@ mod platform {
 
         #[test]
         fn a_program_that_ends_leaves_the_same_requests_for_a_while() {
+            // Another run of this test on the same Mac looks for its own.
+            let seconds = 30 + std::process::id() % 90;
             // Keep unlocked, and a wait for a reset. The third request is somebody else's.
             let script = "for flag in -di -s; do /usr/bin/caffeinate $flag -w $$ & done
                 /usr/bin/caffeinate -w $$ -m & exec /bin/cat";
@@ -491,22 +528,29 @@ mod platform {
                 requests_of(pid).len() == 2
             });
             assert!(both);
-            bridge(pid, 20);
+            bridge(pid, seconds);
             drop(program.stdin.take());
             assert!(program.wait().unwrap().success());
 
-            // launchd has it now. It ends by itself.
-            let left = |group: &[&str]| {
-                let same = "/usr/bin/caffeinate (-di -s|-s -di) -t 20";
-                let found = Command::new("/usr/bin/pgrep")
-                    .args(["-q", "-P", "1", "-f", "-x"])
+            // launchd has it now. It would end by itself.
+            let same = format!("/usr/bin/caffeinate (-di -s|-s -di) -t {seconds}");
+            let left = |program: &str, group: &[&str]| {
+                let found = Command::new(program)
+                    .args(["-P", "1", "-f", "-x"])
                     .args(group)
-                    .arg(same)
+                    .arg(&same)
+                    .stdout(Stdio::null())
                     .status();
                 found.unwrap().success()
             };
-            assert!(left(&[]));
-            assert!(!left(&["-g", "0"]), "launchd ends the group of a daemon");
+            let waits = (0..3_000).any(|_| {
+                std::thread::sleep(Duration::from_millis(5));
+                left("/usr/bin/pgrep", &[])
+            });
+            assert!(waits);
+            let grouped = left("/usr/bin/pgrep", &["-g", "0"]);
+            assert!(left("/usr/bin/pkill", &[]));
+            assert!(!grouped, "launchd ends the group of a daemon");
         }
     }
 }
