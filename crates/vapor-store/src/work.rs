@@ -64,6 +64,8 @@ struct Landing {
     merge_commit: Option<String>,
     failed_check: Option<serde::de::IgnoredAny>,
     #[serde(default)]
+    merge_checks_pending: bool,
+    #[serde(default)]
     required_ready: bool,
 }
 
@@ -125,7 +127,7 @@ fn check_landing(
     };
     // A force merge can preserve a failed job. A merge receipt alone
     // cannot clear that failure, even for an advisory job.
-    if !ready || state.failed_check.is_some() {
+    if !ready || state.merge_checks_pending || state.failed_check.is_some() {
         return Err("The landing has no passing result for this commit.".into());
     }
     if merged {

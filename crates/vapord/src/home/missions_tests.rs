@@ -1610,7 +1610,7 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
 
     // Mission chat cannot turn auto-stop off or loosen its bounds, but can tighten max_checks
     // without losing the existing `until` deadline.
-    let (_, chat_token) = session(&state, "m-chat", Some((&id, Role::Chat))).await;
+    let (chat, chat_token) = session(&state, "m-chat", Some((&id, Role::Chat))).await;
     let loosen = Request::Edit {
         mission: Some(id.clone()),
         edit: Edit {
@@ -1699,7 +1699,10 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     assert!(!notice.failed);
     assert_eq!(
         notice.text,
-        format!("Mission finished\n{records}TOKEN=[redacted] DNS propagation verified.")
+        format!(
+            "{}\n{records}TOKEN=[redacted] DNS propagation verified.",
+            vapor_core::missions::stop::COMPLETION_TITLE
+        )
     );
     let shown = read(&state, &[], &needs);
     let row = shown.iter().find(|m| m.id == id).unwrap();
@@ -1707,27 +1710,60 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     assert_eq!(row.status, start_of(&records, WORDS));
     assert_eq!(row.next_check, None);
     assert!(!row.failed);
+
+    // [missions.chat] [queue.changed] A follow-up can be in flight while
+    // the saved report is open. The list and the command must agree.
+    let activity = |activity| {
+        state.emit_event(PoolEvent::SessionStatus {
+            session_id: SessionId("m-chat".into()),
+            activity,
+            attention: None,
+            detail: None,
+        })
+    };
+    activity(vapor_proto::SessionActivity::Working);
+    let busy = super::look(&state, Some(id.clone()), 0)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(busy.state, MissionState::Paused);
+    assert!(!busy.mission.done);
+    assert_eq!(busy.mission.status_line, "The chat is working.");
+    assert_eq!(busy.mission.check_at, None);
+    assert!(!crate::home::read(&state).needs.contains(notice));
+    assert!(db.mission_record(&id).unwrap().unwrap().done);
+    activity(vapor_proto::SessionActivity::Idle);
+    let idle = super::look(&state, Some(id.clone()), 0)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(idle.state, MissionState::Done);
+    assert!(idle.mission.done);
     assert!(crate::home::read(&state).needs.contains(notice));
     let mut missing = needs.clone();
     crate::home::needs::with_missions(&mut missing, &[]);
     assert!(!missing.contains(notice));
 
-    // [queue.changed] A worker’s question can outlive its row in Sessions.
-    let question = Need {
-        id: "waiting".into(),
-        kind: NeedKind::Question,
-        session: Some(format!("{id}-w1")),
-        ..notice.clone()
-    };
-    let mut waiting = vec![notice.clone(), question.clone()];
-    let shown = read(&state, &[], &waiting);
-    assert_eq!(
-        shown.iter().find(|m| m.id == id).unwrap().state,
-        MissionState::Paused
-    );
-    crate::home::needs::with_missions(&mut waiting, &shown);
-    assert_eq!(waiting.len(), 1);
-    assert_eq!(waiting[0].id, question.id);
+    // [queue.changed] A question can outlive its row in Sessions.
+    for session in [format!("{id}-w1"), chat] {
+        let question = Need {
+            id: "waiting".into(),
+            kind: NeedKind::Question,
+            session: Some(session),
+            ..notice.clone()
+        };
+        let mut waiting = vec![notice.clone(), question.clone()];
+        let shown = read(&state, &[], &waiting);
+        assert_eq!(
+            shown.iter().find(|m| m.id == id).unwrap().state,
+            MissionState::Paused
+        );
+        crate::home::needs::with_missions(&mut waiting, &shown);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].id, question.id);
+    }
 
     // Answering "Archive" (option 0) archives the mission atomically.
     crate::home::needs::answer(

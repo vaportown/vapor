@@ -242,6 +242,8 @@ pub enum Observation {
         checks: Vec<Check>,
         required: Vec<String>,
     },
+    /// A withdrawal confirmed the merge, but the checks could not be read.
+    MergeConfirmed { head_sha: String },
     /// The forge could not be read. Never a check failure.
     ForgeError,
     /// The forge refused the [`Effect::QueueMerge`] for `sha`.
@@ -671,6 +673,9 @@ pub struct LandingState {
     pub checks_passed: u32,
     #[serde(default)]
     pub checks_total: u32,
+    /// A merge was confirmed without a check read for the merged head.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    merge_checks_pending: bool,
     #[serde(default)]
     pub detail: String,
     /// The check the last failure message names.
@@ -749,6 +754,7 @@ impl LandingState {
             workflow_held: false,
             checks_passed: 0,
             checks_total: 0,
+            merge_checks_pending: false,
             detail: String::new(),
             failed_check: None,
             rerun_failure_name: None,
@@ -834,6 +840,20 @@ impl LandingState {
         }
     }
 
+    // A check from before the merge cannot attest to a failure or pass
+    // on the merged commit. Keep the fact that the result is outstanding.
+    fn await_merge_checks(&mut self) {
+        self.merge_checks_pending = true;
+        self.checks_total = 0;
+        self.checks_passed = 0;
+        self.required_ready = false;
+        self.failed_check = None;
+        self.rerun_failure_name = None;
+        self.downstream_failure = None;
+        self.rerun_pending = false;
+        self.rerun_notice = None;
+    }
+
     /// Ends a cancelled landing once its merge was recalled, or was not. A pull
     /// request that merged first is merged, and says so as any merge does.
     fn recalled(
@@ -851,9 +871,8 @@ impl LandingState {
                 let sha = head.unwrap_or_default();
                 if sha != self.head_sha {
                     self.new_head(sha, now);
-                    self.checks_total = 0;
-                    self.checks_passed = 0;
                 }
+                self.await_merge_checks();
                 if !self.head_sha.is_empty() {
                     self.merged_head = Some(self.head_sha.clone());
                 }
@@ -972,6 +991,17 @@ impl LandingState {
         now: u64,
         out: &mut Vec<Effect>,
     ) {
+        // [land.commit] An advisory result belongs to the confirmed head.
+        // A conflicting read cannot replace it or finish its checks.
+        if self.phase == LandingPhase::Advisory
+            && self
+                .merged_head
+                .as_ref()
+                .is_some_and(|head| *head != pr.head_sha)
+        {
+            self.expire(now, out);
+            return;
+        }
         // [land.commit] A retarget can change every required check without
         // changing the commit. Preserve the evidence on a legacy watch until
         // the first observation establishes its base.
@@ -994,7 +1024,14 @@ impl LandingState {
 
         match pr.state {
             PrState::Merged => {
-                if self.merged_head.is_none() && self.merged_at.is_none() {
+                // A merge can be known before checks return. Accept the
+                // first valid receipt for the original merged head only.
+                if self.merge_commit.is_none()
+                    && match &self.merged_head {
+                        Some(head) => *head == self.head_sha,
+                        None => self.merged_at.is_none(),
+                    }
+                {
                     self.merge_commit = pr.merge_commit.filter(|sha| valid_sha(sha));
                 }
                 return self.merged(checks, now, out);
@@ -1241,9 +1278,9 @@ impl LandingState {
         same
     }
 
-    fn merged(&mut self, checks: &[Check], now: u64, out: &mut Vec<Effect>) {
+    fn record_merge(&mut self, now: u64, out: &mut Vec<Effect>) -> u64 {
         self.rerun_failure_name = None;
-        let since = match self.merged_at {
+        match self.merged_at {
             Some(at) => at,
             None => {
                 self.merged_at = Some(now);
@@ -1251,7 +1288,12 @@ impl LandingState {
                 self.notify(MERGED_KEY.to_owned(), NotifyKind::Merged, out);
                 now
             }
-        };
+        }
+    }
+
+    fn merged(&mut self, checks: &[Check], now: u64, out: &mut Vec<Effect>) {
+        let since = self.record_merge(now, out);
+        self.merge_checks_pending = false;
         if let Some(check) = worst(checks) {
             // A failure the session already heard about is not reported again, unless the
             // earlier failure on this head cleared before merge and a check failed later.
@@ -1363,7 +1405,23 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
             state.errors = 0;
             state.poll(pr, &checks, required, now, &mut out);
         }
-        Observation::Poll { .. } | Observation::ForgeError => {
+        // [land.commit] A missing check read cannot undo a confirmed merge.
+        // Keep the advisory watch until the checks arrive or it expires.
+        Observation::MergeConfirmed { head_sha } if !head_sha.is_empty() => {
+            if state.phase == LandingPhase::Advisory {
+                state.expire(now, &mut out);
+            } else {
+                if state.head_sha != head_sha {
+                    state.new_head(head_sha, now);
+                }
+                state.await_merge_checks();
+                state.record_merge(now, &mut out);
+                state.in_merge_queue = false;
+                state.detail.clear();
+                state.phase = LandingPhase::Advisory;
+            }
+        }
+        Observation::Poll { .. } | Observation::MergeConfirmed { .. } | Observation::ForgeError => {
             state.errors = state.errors.saturating_add(1);
             state.expire(now, &mut out);
         }
@@ -1635,6 +1693,7 @@ pub fn verify_step(
                                 || matches!(
                                     seen,
                                     Observation::Recall(MergeRecall::Merged)
+                                        | Observation::MergeConfirmed { .. }
                                         | Observation::RecallMerged { .. }
                                 ))
                     }
@@ -1734,7 +1793,9 @@ pub fn verify_step(
     if after.merged_head != before.merged_head {
         let observed = match seen {
             Observation::Poll { pr, .. } if pr.state == PrState::Merged => &pr.head_sha,
-            Observation::RecallMerged { head_sha } => head_sha,
+            Observation::RecallMerged { head_sha } | Observation::MergeConfirmed { head_sha } => {
+                head_sha
+            }
             _ => return Err("the merged head changed without a merge observation".into()),
         };
         if before.merged_head.is_some() || after.merged_head.as_ref() != Some(observed) {
@@ -1834,6 +1895,143 @@ mod tests {
         Effect::Notify {
             key: key.into(),
             kind,
+        }
+    }
+
+    // [land.commit] Keep a verified merge while its check results are unavailable.
+    #[test]
+    fn a_confirmed_merge_waits_for_checks_and_keeps_the_first_head() {
+        let mut state = new();
+        go(
+            &mut state,
+            poll(open(A), &[check("build", Bucket::Pending)], &[]),
+            1_000,
+        );
+        state.in_merge_queue = true;
+        let confirmed = |sha: &str| {
+            serde_json::from_value::<Observation>(
+                serde_json::json!({"merge_confirmed": {"head_sha": sha}}),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            go(&mut state, confirmed(B), 1_010),
+            [notify("merged", NotifyKind::Merged)]
+        );
+        assert_eq!(state.phase, Advisory);
+        assert_eq!(state.merged_head.as_deref(), Some(B));
+        assert_eq!((state.checks_passed, state.checks_total), (0, 0));
+        assert!(!state.in_merge_queue && !state.required_ready);
+        let mut state =
+            serde_json::from_str::<LandingState>(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(go(&mut state, confirmed(A), 1_020).is_empty());
+        assert_eq!(state.merged_head.as_deref(), Some(B));
+        assert_eq!(state.head_sha, B);
+        assert_eq!(
+            go(&mut state, Observation::ForgeError, 1_010 + ADVISORY_SECS),
+            [Effect::Stop]
+        );
+        assert_eq!(state.phase, Merged);
+        let mut invalid = new();
+        assert!(go(&mut invalid, confirmed(""), 1_000).is_empty());
+        assert_eq!(invalid.phase, Checking);
+        assert!(invalid.merged_head.is_none());
+    }
+
+    // [land.commit] A later poll can supply the missing merge commit
+    // only for the head recorded with the first merge.
+    #[test]
+    fn a_confirmed_merge_accepts_only_a_matching_receipt_once() {
+        let mut state = new();
+        let head = "b".repeat(40);
+        let commit = "c".repeat(40);
+        let other = "d".repeat(40);
+        go(
+            &mut state,
+            Observation::MergeConfirmed {
+                head_sha: head.clone(),
+            },
+            1_010,
+        );
+        let update = |sha: &str, receipt: &str| {
+            let mut pr = open(sha);
+            pr.state = PrState::Merged;
+            pr.merge_commit = Some(receipt.to_owned());
+            poll(pr, &[check("docs", Bucket::Pending)], &[])
+        };
+        for (at, pr, receipt) in [(1_020, A, other.as_str()), (1_030, head.as_str(), "bad")] {
+            go(&mut state, update(pr, receipt), at);
+            assert!(state.merge_commit.is_none());
+        }
+        go(&mut state, update(&head, &commit), 1_040);
+        assert_eq!(state.merge_commit.as_ref(), Some(&commit));
+        go(&mut state, update(&head, &other), 1_050);
+        assert_eq!(state.merge_commit.as_ref(), Some(&commit));
+        assert_eq!(state.merged_head.as_ref(), Some(&head));
+    }
+
+    // [land.commit] A different commit cannot supply a passing or failing
+    // result for the already confirmed merge.
+    #[test]
+    fn advisory_ignores_results_for_another_merged_head() {
+        for bucket in [Bucket::Pass, Bucket::Fail, Bucket::Pending] {
+            let mut state = new();
+            go(
+                &mut state,
+                Observation::MergeConfirmed { head_sha: A.into() },
+                1_010,
+            );
+            let mut other = open(B);
+            other.state = PrState::Merged;
+            let wrong = poll(other, &[check("docs", bucket)], &[]);
+            assert!(go(&mut state, wrong.clone(), 1_020).is_empty());
+            assert_eq!(state.phase, Advisory);
+            assert_eq!(state.head_sha, A);
+            assert!(state.failed_check.is_none());
+            assert_eq!(go(&mut state, wrong, 1_010 + ADVISORY_SECS), [Effect::Stop]);
+            assert_eq!(state.phase, Merged);
+        }
+    }
+
+    // [land.commit] Neither a cancellation nor an incomplete merge read
+    // proves that a previously failed check failed on the merged commit.
+    #[test]
+    fn a_merge_without_checks_does_not_repeat_a_failure_from_before_the_merge() {
+        for cancel in [true, false] {
+            let mut state = new();
+            go(
+                &mut state,
+                poll(open(A), &[check("build", Bucket::Fail)], &[]),
+                1_001,
+            );
+            go(
+                &mut state,
+                poll(
+                    open(A),
+                    &[check("build", Bucket::Pass), check("docs", Bucket::Pending)],
+                    &[],
+                ),
+                1_002,
+            );
+            assert!(state.failed_check.is_some());
+            if cancel {
+                state.merge_queued = true;
+                go(&mut state, Observation::Cancelled, 1_003);
+                go(
+                    &mut state,
+                    Observation::RecallMerged { head_sha: A.into() },
+                    1_004,
+                );
+            } else {
+                go(
+                    &mut state,
+                    Observation::MergeConfirmed { head_sha: A.into() },
+                    1_004,
+                );
+            }
+            assert!(!state.merged_with_failure());
+            assert!(state.failed_check.is_none());
+            assert_eq!((state.checks_passed, state.checks_total), (0, 0));
         }
     }
 

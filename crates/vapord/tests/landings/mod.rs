@@ -30,7 +30,7 @@ use vapor_proto::{
     PoolEvent, ProviderKind, SessionId,
 };
 use vapor_store::landings::{InboxRow, LandingSave, NewLanding};
-use vapord::landing::{Forge, ForgeFuture, LandError, MergeFailure, MergeFuture};
+use vapord::landing::{Forge, ForgeFuture, HeadAndChecks, LandError, MergeFailure, MergeFuture};
 use vapord::state::DaemonState;
 
 const REPO: &str = "vaportown/vapor";
@@ -186,7 +186,7 @@ impl Forge for FakeForge {
         _: &'a str,
         repo: &'a str,
         _: u64,
-    ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
+    ) -> ForgeFuture<'a, HeadAndChecks> {
         let (view, checks, required, gate) = {
             let mut answers = self.0.lock().unwrap();
             answers.reads += 1;
@@ -204,11 +204,13 @@ impl Forge for FakeForge {
                 release.notified().await;
             }
             let view = view?;
-            let reply = CommitChecks {
-                sha: view.head_sha.clone(),
-                checks: checks?,
-                required: required?,
-            };
+            let reply = checks.and_then(|checks| {
+                Ok(CommitChecks {
+                    sha: view.head_sha.clone(),
+                    checks,
+                    required: required?,
+                })
+            });
             Ok((view, reply))
         })
     }
@@ -419,6 +421,17 @@ impl World {
         assert_eq!(status, 200, "{body}");
         let reply: Value = serde_json::from_str(&body).unwrap();
         reply["landing"]["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn review(&self, wrapper: &str, head: &str, base: &str) {
+        let request = json!({
+            "repo": REPO, "pr": PR, "url": "", "session_id": wrapper,
+            "merge": true, "upgrade_merge": true, "expected_head_sha": head, "expected_base": base
+        });
+        let (status, reply) = self
+            .call("POST", "/v1/landings/reviewed", Some(request))
+            .await;
+        assert_eq!(status, 200, "{reply}");
     }
 
     /// Moves the clock a minute on, past every poll interval, and ticks.
@@ -1607,6 +1620,8 @@ async fn cancellation_waits_for_github_to_drop_or_merge_a_queued_request() {
         let mut world = World::new("merge-queue").await;
         let record = world.session("w1").await;
         let id = world.land("w1").await;
+        world.session("w2").await;
+        assert_eq!(world.land("w2").await, id);
         world.forge.head(SHA_A, Bucket::Pass);
         world.tick().await;
         let mut queued = view(SHA_A);
@@ -1637,6 +1652,14 @@ async fn cancellation_waits_for_github_to_drop_or_merge_a_queued_request() {
         );
         assert!(pending["merge_recall"].is_null());
         assert_eq!(world.forge.recalls().len(), usize::from(merged));
+        let (claimed, text) = world.claim("w2").await.unwrap();
+        assert!(text.contains("Take it out of the queue"));
+        let warning = world
+            .inbox(&record)
+            .into_iter()
+            .find(|r| r.source == "landing-queue")
+            .unwrap();
+        assert_eq!(warning.state, "queued");
         world.forge.set(|a| {
             let pr = a.pr.as_mut().unwrap();
             pr.in_merge_queue = false;
@@ -1654,7 +1677,681 @@ async fn cancellation_waits_for_github_to_drop_or_merge_a_queued_request() {
                 LandingPhase::Abandoned
             }
         );
+        // A wrapper holding the previous claim can acknowledge what it received.
+        assert!(world.claim("w2").await.is_none());
+        if merged {
+            // A lost claim must not put the warning back ahead of the result.
+            let later = world.now + vapor_store::landings::INBOX_CLAIM_SECS;
+            let (_, text) = db.inbox_claim("w2", later).unwrap().unwrap();
+            assert!(text.contains("merged"), "{text}");
+        } else {
+            world.settle("w2", &claimed, "sent").await;
+        }
+        let next = world.claim("w1").await.map(|(key, _)| key);
+        assert_eq!(next, merged.then(|| format!("landing/{id}/merged")));
+        assert!(
+            world
+                .inbox(&record)
+                .iter()
+                .any(|r| r.id == warning.id && r.outcome.as_deref() == Some("stale"))
+        );
     }
+}
+
+// [land.commit] A later queue entry on the same watch needs its own warning.
+#[tokio::test]
+async fn a_queue_warning_can_return_for_a_new_entry_on_the_same_watch() {
+    let (mut world, record, id) = pending_queue_warning().await;
+    let first = world.inbox(&record)[0].id.clone();
+    world.forge.set(|a| a.pr = Ok(view(SHA_A)));
+    world.tick().await;
+    assert_eq!(world.claim("w1").await, None);
+    world.review("w1", SHA_A, "main").await;
+    world.tick().await;
+    assert_eq!(world.register("w1", false).await, id);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = true);
+    world.tick().await;
+    let (second, _) = world.claim("w1").await.expect("second queue entry");
+    assert!(second.starts_with("landing-queue/"));
+    assert_ne!(first, second);
+}
+
+async fn pending_queue_warning() -> (World, String, String) {
+    queue_warning_on(World::new("queue-watch").await).await
+}
+
+async fn queue_warning_on(mut world: World) -> (World, String, String) {
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    assert_eq!(world.register("w1", false).await, id);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = true);
+    world.tick().await;
+    assert_eq!(world.inbox(&record)[0].source, "landing-queue");
+    (world, record, id)
+}
+
+// [land.commit] A stop can separate clearing the warning from saving the landing.
+#[tokio::test]
+async fn a_queue_warning_can_return_after_an_interrupted_exit() {
+    for began_again in [false, true] {
+        let (world, record, id) = queue_warning_on(World::on_disk("queue-exit").await).await;
+        let old = world.inbox(&record)[0].id.clone();
+        let now = world.now;
+        let pending = {
+            let db = world.state.vapor_store().unwrap();
+            let warning = db.landing(&id).unwrap().unwrap().queue_warning.unwrap();
+            db.landing_clear_queue_warning(&id, &warning.id).unwrap();
+            // A late outcome for the first entry cannot consume the next one.
+            let next = began_again.then(|| db.landing_begin_queue_warning(&id).unwrap());
+            db.landing_queue_published(&id, &warning.id).unwrap();
+            db.landing_clear_queue_warning(&id, &warning.id).unwrap();
+            next
+        };
+        let mut world = world.restart().await;
+        world.now = now;
+        world.tick().await;
+        let (current, _) = world.claim("w1").await.expect("a fresh queue warning");
+        assert_ne!(current, old);
+        assert!(current.starts_with("landing-queue/"));
+        if let Some(warning) = pending {
+            assert_eq!(current, format!("landing-queue/{id}/{warning}"));
+        }
+    }
+}
+
+// [land.commit] A disable attempt can see an exit, then a second entry.
+#[tokio::test]
+async fn a_queue_warning_returns_if_the_request_reenters_during_a_disable() {
+    let (mut world, _, _) = pending_queue_warning().await;
+    let (old, _) = world.claim("w1").await.unwrap();
+    world.settle("w1", &old, "sent").await;
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().in_merge_queue = false;
+        let mut queued = view(SHA_A);
+        queued.in_merge_queue = true;
+        a.after_recall = Some(Ok(queued));
+    });
+    world.tick().await;
+    assert_eq!(world.forge.recalls().len(), 1);
+    let (new, _) = world.claim("w1").await.expect("new queue entry");
+    assert!(new.starts_with("landing-queue/"));
+    assert_ne!(new, old);
+}
+
+// [land.commit] A retry concerns auto-merge. The queue exit is known.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_leaves_the_display_while_auto_merge_needs_a_retry() {
+    for after_disable in [false, true] {
+        let (mut world, record, id) = pending_queue_warning().await;
+        let prior = world.phase(&record).1;
+        assert!(prior.contains("Take it out of the queue"));
+        world.forge.set(|a| {
+            a.pr.as_mut().unwrap().in_merge_queue = false;
+            if after_disable {
+                a.after_recall = Some(Err("offline".into()));
+            } else {
+                a.event.clear();
+            }
+        });
+        world.tick().await;
+        let db = world.state.vapor_store().unwrap();
+        let row = db.landing(&id).unwrap().unwrap();
+        assert_eq!(row.recall_failures, 1);
+        assert_eq!(row.next_poll, Some(world.now + 30));
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        assert_eq!(world.forge.recalls().len(), usize::from(after_disable));
+        assert_eq!(world.claim("w1").await, None);
+        assert_ne!(world.phase(&record).1, prior);
+        let (_, list) = world.call("GET", "/v1/landings", None).await;
+        assert!(!list.contains(&prior), "{list}");
+        assert!(
+            !serde_json::from_str::<LandingState>(&row.state_json)
+                .unwrap()
+                .in_merge_queue
+        );
+    }
+}
+
+// [land.commit] An approval and a change back to watching don't mean a second entry.
+#[tokio::test]
+async fn one_queue_warning_covers_an_uninterrupted_entry() {
+    let (mut world, record, id) = pending_queue_warning().await;
+    let warning = world.inbox(&record)[0].id.clone();
+    world.review("w1", SHA_A, "main").await;
+    world.tick().await;
+    world.register("w1", false).await;
+    world.tick().await;
+    assert_eq!(world.claim("w1").await.unwrap().0, warning);
+    world.settle("w1", &warning, "sent").await;
+    assert_eq!(world.claim("w1").await, None, "{id}");
+}
+
+// [land.commit] A new approval can resume ordinary polls during a withdrawal.
+#[tokio::test]
+async fn a_queue_warning_expires_even_when_auto_merge_stays_enabled() {
+    let (mut world, _, id) = pending_queue_warning().await;
+    world.review("w1", SHA_A, "main").await;
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = false);
+    world.tick().await;
+    let row = world
+        .state
+        .vapor_store()
+        .unwrap()
+        .landing(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.merge_event.as_deref(), Some("ours"));
+    assert!(auto_merge(&world));
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] Withdrawal schedules recall before applying the new head.
+// The queue information from that poll remains valid if recall goes offline.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_tracks_a_queue_exit_on_the_same_poll_as_a_new_head() {
+    for queued in [false, true] {
+        let (mut world, record, id) = pending_queue_warning().await;
+        let prior = world.phase(&record).1;
+        assert!(prior.contains("Take it out of the queue"));
+        world.review("w1", SHA_A, "main").await;
+        world.forge.head(SHA_B, Bucket::Pending);
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().in_merge_queue = queued);
+        world.tick().await;
+        let db = world.state.vapor_store().unwrap();
+        let row = db.landing(&id).unwrap().unwrap();
+        assert!(!row.merge);
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        assert_eq!(row.merge_sha.as_deref(), Some(SHA_A));
+        assert_eq!(row.next_poll, Some(world.now));
+        assert_eq!(row.queue_warning.is_some(), queued);
+        assert_eq!(world.phase(&record).1 == prior, queued);
+        world.forge.set(|a| a.pr = Err("offline".into()));
+        world.tick().await;
+        let row = db.landing(&id).unwrap().unwrap();
+        assert_eq!(row.recall_failures, 1);
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        let saved = serde_json::from_str::<LandingState>(&row.state_json).unwrap();
+        assert_eq!(saved.in_merge_queue, queued);
+        assert_eq!(world.phase(&record).1 == prior, queued);
+        let (_, list) = world.call("GET", "/v1/landings", None).await;
+        assert_eq!(list.contains(&prior), queued, "{list}");
+        let (key, _) = world.claim("w1").await.unwrap();
+        if queued {
+            assert!(key.starts_with("landing-queue/"));
+        } else {
+            assert!(key.starts_with("landing-recall/") && key.contains("/review-"));
+        }
+    }
+}
+
+enum Reading {
+    Checks,
+    QueuedChecks,
+    QueueExit,
+    QueueEntry,
+}
+
+async fn cancel_during_read(
+    world: &mut World,
+    id: &str,
+    read: Reading,
+    after: impl FnOnce(&mut Answers),
+) {
+    let (began, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    world.forge.set(|a| {
+        let gate = Some((began.clone(), release.clone()));
+        a.pr.as_mut().unwrap().in_merge_queue =
+            matches!(read, Reading::QueueEntry | Reading::QueuedChecks);
+        match read {
+            Reading::Checks | Reading::QueuedChecks => a.gate = gate,
+            Reading::QueueExit | Reading::QueueEntry => a.lookup_gate = gate,
+        }
+    });
+    world.now += 60;
+    let (state, now) = (world.state.clone(), world.now);
+    let tick = tokio::spawn(async move { state.landing_tick(now).await });
+    began.notified().await;
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+    world.forge.set(|a| {
+        a.gate = None;
+        after(a);
+    });
+    release.notify_one();
+    tick.await.unwrap().unwrap();
+}
+
+async fn external_queue_on(mut world: World) -> (World, String, String) {
+    let record = world.session("w1").await;
+    let id = world.register("w1", false).await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = true);
+    world.tick().await;
+    let db = world.state.vapor_store().unwrap();
+    let before = db.landing(&id).unwrap().unwrap();
+    assert!(before.merge_sha.is_none());
+    assert!(
+        serde_json::from_str::<LandingState>(&before.state_json)
+            .unwrap()
+            .in_merge_queue
+    );
+    (world, record, id)
+}
+
+// [land.commit] A watcher can see a queue entry without owning a merge.
+// Cancellation must verify the outcome even without a saved receipt.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_without_a_receipt_keeps_the_final_read_on_cancel() {
+    for (merged, offline) in [(false, false), (true, false), (true, true)] {
+        let (mut world, record, id) = external_queue_on(World::new("watch-queue").await).await;
+        let db = world.state.vapor_store().unwrap();
+        if merged {
+            world
+                .forge
+                .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+        }
+        let read = if merged {
+            Reading::Checks
+        } else {
+            Reading::QueueExit
+        };
+        cancel_during_read(&mut world, &id, read, |a| {
+            if offline {
+                a.pr = Err("offline".into());
+            } else {
+                a.pr.as_mut().unwrap().in_merge_queue = !merged;
+            }
+        })
+        .await;
+        assert!(world.forge.merges().is_empty());
+        assert!(world.forge.recalls().is_empty());
+        let row = db.landing(&id).unwrap().unwrap();
+        if merged {
+            assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+            assert_eq!(
+                world.claim("w1").await.unwrap().0,
+                format!("landing/{id}/merged")
+            );
+        } else {
+            assert!(row.next_poll.is_some() && row.cancel_requested.is_some());
+            assert!(
+                world
+                    .claim("w1")
+                    .await
+                    .unwrap()
+                    .0
+                    .starts_with("landing-queue/")
+            );
+        }
+    }
+}
+
+// [land.commit] A confirmed merge ends a watch, even if the reader
+// cancels while the reply is in flight and no queue entry was observed.
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_merge_reaches_a_watcher_when_cancel_arrives_during_the_read() {
+    let mut world = World::new("cancel-merged").await;
+    let record = world.session("w1").await;
+    let id = world.register("w1", false).await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+    cancel_during_read(&mut world, &id, Reading::Checks, |a| {
+        a.pr = Err("offline".into())
+    })
+    .await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+    assert_eq!(
+        world.claim("w1").await.unwrap().0,
+        format!("landing/{id}/merged")
+    );
+    assert!(world.forge.merges().is_empty() && world.forge.recalls().is_empty());
+}
+
+// [land.commit] The first reply showing queue membership arrives during
+// cancellation. No other observation or receipt is needed to see this entry.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_uses_the_first_positive_reply_during_cancellation() {
+    for (read, checks_offline) in [
+        (Reading::QueueEntry, false),
+        (Reading::QueuedChecks, false),
+        (Reading::QueuedChecks, true),
+    ] {
+        let mut world = World::new("cancel-first-entry").await;
+        world.session("w1").await;
+        let id = world.register("w1", false).await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        if checks_offline {
+            world.forge.set(|a| a.checks = Err("checks offline".into()));
+        }
+        cancel_during_read(&mut world, &id, read, |a| a.pr = Err("offline".into())).await;
+        let row = world
+            .state
+            .vapor_store()
+            .unwrap()
+            .landing(&id)
+            .unwrap()
+            .unwrap();
+        assert!(row.cancel_requested.is_some() && row.next_poll.is_some());
+        assert!(row.merge_sha.is_none() && row.merge_event.is_none());
+        assert!(
+            world
+                .claim("w1")
+                .await
+                .unwrap()
+                .0
+                .starts_with("landing-queue/")
+        );
+        assert!(world.forge.merges().is_empty() && world.forge.recalls().is_empty());
+    }
+}
+
+// [land.commit] A refresh can confirm a merge at a different head.
+// Checks from the prior head cannot certify the new one.
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_merge_on_a_new_head_does_not_inherit_previous_checks() {
+    let mut world = World::new("cancel-moved").await;
+    world.session("w1").await;
+    let id = world.register("w1", false).await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    cancel_during_read(&mut world, &id, Reading::Checks, |a| {
+        let mut other = view(SHA_B);
+        other.state = PrState::Merged;
+        a.pr_again = Some(other);
+    })
+    .await;
+    let row = world
+        .state
+        .vapor_store()
+        .unwrap()
+        .landing(&id)
+        .unwrap()
+        .unwrap();
+    let state: LandingState = serde_json::from_str(&row.state_json).unwrap();
+    assert_eq!(state.phase, LandingPhase::Merged);
+    assert_eq!(state.merged_head.as_deref(), Some(SHA_B));
+    assert_eq!(state.checks_passed, 0);
+    assert_eq!(
+        world.claim("w1").await.unwrap().0,
+        format!("landing/{id}/merged")
+    );
+    assert!(world.forge.merges().is_empty());
+}
+
+// [land.commit] Stop after the first publication, before saving the
+// updated landing. The warning ID is enough reason to check again.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_rechecks_an_interrupted_first_publication() {
+    let mut world = World::on_disk("queue-published").await;
+    let record = world.session("w1").await;
+    let id = world.register("w1", false).await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    let before = world
+        .state
+        .vapor_store()
+        .unwrap()
+        .landing(&id)
+        .unwrap()
+        .unwrap();
+    cancel_during_read(&mut world, &id, Reading::QueueEntry, |_| {}).await;
+    world
+        .state
+        .vapor_store()
+        .unwrap()
+        .landing_save(
+            &LandingSave {
+                id: &id,
+                phase: &before.phase,
+                head_sha: before.head_sha.as_deref(),
+                merge_sha: None,
+                state_json: &before.state_json,
+                next_poll: Some(world.now),
+            },
+            world.now,
+        )
+        .unwrap();
+    let now = world.now;
+    let mut world = world.restart().await;
+    world.now = now;
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+    world.forge.set(|a| {
+        let pr = a.pr.as_mut().unwrap();
+        pr.in_merge_queue = false;
+        pr.state = PrState::Merged;
+    });
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+    assert_eq!(
+        world.claim("w1").await.unwrap().0,
+        format!("landing/{id}/merged")
+    );
+    assert!(world.forge.recalls().is_empty());
+}
+
+// [land.commit] A recall can confirm a merge before the next check read.
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_merge_during_recall_survives_a_cancel_and_offline_checks() {
+    let (mut world, record, id) = pending_queue_warning().await;
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+    cancel_during_read(&mut world, &id, Reading::QueueExit, |a| {
+        a.pr = Err("offline".into())
+    })
+    .await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+    assert_eq!(
+        world.claim("w1").await.unwrap().0,
+        format!("landing/{id}/merged")
+    );
+    assert!(world.forge.recalls().is_empty());
+}
+
+// [land.commit] A failed check read cannot undo a merge seen during
+// withdrawal. Keep watching advisory checks across a restart.
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_merge_during_recall_survives_missing_checks_and_restart() {
+    let (mut world, record, id) = queue_warning_on(World::on_disk("queue-checks").await).await;
+    world.forge.set(|a| {
+        let pr = a.pr.as_mut().unwrap();
+        pr.state = PrState::Merged;
+        pr.in_merge_queue = false;
+        a.checks = Err("offline".into());
+    });
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Advisory);
+    let (key, _) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/merged"));
+    world.settle("w1", &key, "sent").await;
+    let now = world.now;
+    let mut world = world.restart().await;
+    world.now = now + 120;
+    world.forge.set(|a| {
+        a.checks = Ok(vec![check("Docs", Bucket::Fail)]);
+        a.pr.as_mut().unwrap().merge_commit = Some(SHA_B.into());
+    });
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+    let row = world
+        .state
+        .vapor_store()
+        .unwrap()
+        .landing(&id)
+        .unwrap()
+        .unwrap();
+    let state: LandingState = serde_json::from_str(&row.state_json).unwrap();
+    assert_eq!(state.merge_commit.as_deref(), Some(SHA_B));
+    let (key, _) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/advisory_failed"));
+    world.settle("w1", &key, "sent").await;
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] The exit is known even if a later read fails. Preserve
+// the final check across restart without telling the reader to leave again.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_stays_gone_while_a_cancel_without_a_receipt_retries_after_restart() {
+    let (mut world, record, id) = external_queue_on(World::on_disk("queue-retry").await).await;
+    cancel_during_read(&mut world, &id, Reading::QueueExit, |a| {
+        a.pr = Err("offline".into())
+    })
+    .await;
+    let now = world.now;
+    for restart in [false, true] {
+        if restart {
+            world = world.restart().await;
+            world.now = now;
+        }
+        let (_, list) = world.call("GET", "/v1/landings", None).await;
+        assert!(!list.contains("Take it out of the queue"), "{list}");
+        let (status, body) = world
+            .call("DELETE", &format!("/v1/landings/{id}"), None)
+            .await;
+        assert_eq!(status, 202, "{body}");
+        assert!(!body.contains("Take it out of the queue"), "{body}");
+        assert_eq!(world.claim("w1").await, None);
+    }
+    let mut merged = view(SHA_A);
+    merged.state = PrState::Merged;
+    world.forge.set(|a| a.pr = Ok(merged));
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+    assert_eq!(
+        world.claim("w1").await.unwrap().0,
+        format!("landing/{id}/merged")
+    );
+    assert!(world.forge.merges().is_empty() && world.forge.recalls().is_empty());
+}
+
+// [land.commit] Cancellation can preempt an in-flight poll. Recall reads
+// the forge again and may find a new entry or fail to get an answer.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_tracks_a_queue_exit_while_the_reader_cancels() {
+    for reentered in [false, true] {
+        let (mut world, record, id) = pending_queue_warning().await;
+        let old = world.inbox(&record)[0].id.clone();
+        let prior = world.phase(&record).1;
+        world.review("w1", SHA_A, "main").await;
+        cancel_during_read(&mut world, &id, Reading::QueueExit, |a| {
+            if reentered {
+                a.pr.as_mut().unwrap().in_merge_queue = true;
+            } else {
+                a.pr = Err("offline".into());
+            }
+        })
+        .await;
+        let row = world
+            .state
+            .vapor_store()
+            .unwrap()
+            .landing(&id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        assert_eq!(row.queue_warning.is_some(), reentered);
+        assert_eq!(world.phase(&record).1 == prior, reentered);
+        let next = world.claim("w1").await;
+        if reentered {
+            let (new, _) = next.expect("fresh queue entry");
+            assert!(new.starts_with("landing-queue/"));
+            assert_ne!(new, old);
+        } else {
+            assert_eq!(next, None);
+        }
+    }
+}
+
+// [land.commit] A queue exit does not authorize cancelling somebody else's request.
+#[tokio::test]
+async fn a_queue_warning_expires_when_a_different_merge_request_takes_over() {
+    let (mut world, _, _) = pending_queue_warning().await;
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().in_merge_queue = false;
+        a.event = "replacement".into();
+    });
+    world.tick().await;
+    assert!(auto_merge(&world));
+    assert!(world.forge.recalls().is_empty());
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] A watch may have lost its receipt before a later confirmed merge.
+#[tokio::test]
+async fn a_merge_retires_the_queue_warning_with_or_without_a_receipt() {
+    for receipt in [false, true] {
+        let (mut world, _, id) = pending_queue_warning().await;
+        world.review("w1", SHA_A, "main").await;
+        if !receipt {
+            world
+                .state
+                .vapor_store()
+                .unwrap()
+                .landing_merge_sha(&id, None)
+                .unwrap();
+        }
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+        world.tick().await;
+        assert_eq!(
+            world.claim("w1").await.unwrap().0,
+            format!("landing/{id}/merged")
+        );
+    }
+}
+
+// [land.commit] The person gets the warning when the session has gone away.
+#[tokio::test]
+async fn a_queue_warning_waits_for_confirmation_after_a_restart() {
+    let mut world = World::on_disk("queue-warning").await;
+    world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.tick().await;
+    let path = format!("/v1/landings/{id}");
+    assert_eq!(world.call("DELETE", &path, None).await.0, 202);
+    world.end_session("w1");
+    world.state.persist_tasks().await.unwrap();
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().in_merge_queue = true);
+    world.tick().await;
+    let now = world.now;
+    let mut world = world.restart().await;
+    world.now = now;
+    let db = world.state.vapor_store().unwrap();
+    let key = format!("landing-queue/{id}");
+    let warning = db.unresolved_notification(&key).unwrap().unwrap();
+    world.forge.set(|a| a.pr = Err("offline".into()));
+    world.tick().await;
+    assert_eq!(
+        db.unresolved_notification(&key).unwrap().unwrap().id,
+        warning.id
+    );
+    let mut merged = view(SHA_A);
+    merged.state = PrState::Merged;
+    world.forge.set(|a| a.pr = Ok(merged));
+    world.tick().await;
+    assert_eq!(db.landing(&id).unwrap().unwrap().phase, "merged");
+    assert!(db.unresolved_notification(&key).unwrap().is_none());
 }
 
 // The caller has already made one failed attempt. Stop just before the last.
@@ -2789,6 +3486,150 @@ async fn a_failure_on_a_commit_that_was_replaced_is_never_typed() {
     );
 }
 
+// [land.commit] A busy wrapper can miss both a push and the merge that follows it.
+#[tokio::test]
+async fn a_review_warning_gives_way_to_the_merge_after_restart() {
+    let mut world = World::on_disk("review-merged").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_B, Bucket::Pending);
+    world.tick().await;
+    let warning = format!("landing-recall/{id}/review-1");
+    assert_eq!(world.inbox(&record)[0].id, warning);
+    assert!(world.forge.merges().is_empty());
+    let now = world.now;
+    let mut world = world.restart().await;
+    world.now = now;
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+    world.tick().await;
+    assert_eq!(world.phase(&record).0, LandingPhase::Advisory);
+    let (key, text) = world.claim("w1").await.unwrap();
+    assert_eq!(key, format!("landing/{id}/merged"), "{text}");
+    assert_eq!(world.inbox(&record)[0].outcome.as_deref(), Some("stale"));
+    world.settle("w1", &key, "sent").await;
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] A tick queues the merge line before saving the observed state.
+#[tokio::test]
+async fn a_review_warning_cannot_overtake_a_merge_while_the_tick_is_being_saved() {
+    use vapor_store::landings::InboxPut;
+    let mut world = World::new("review-publishing").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world.forge.head(SHA_B, Bucket::Pending);
+    world.tick().await;
+    let merged = format!("landing/{id}/merged");
+    let db = world.state.vapor_store().unwrap();
+    assert!(
+        db.inbox_put(
+            &InboxPut {
+                id: &merged,
+                session: &record,
+                wrapper_session: "w1",
+                text: "Pull request merged.",
+                source: "landing",
+            },
+            world.now
+        )
+        .unwrap()
+    );
+    assert_eq!(world.inbox(&record).len(), 2);
+    assert_eq!(world.claim("w1").await, None);
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+    world.tick().await;
+    assert_eq!(world.claim("w1").await.unwrap().0, merged);
+    world.settle("w1", &merged, "sent").await;
+    assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] Reauthorizing an open pull request makes the previous warning stale.
+#[tokio::test]
+async fn a_review_warning_expires_on_fresh_approval_before_another_poll() {
+    let mut world = World::new("review-renewed").await;
+    let record = world.session("w1").await;
+    let id = world.land("w1").await;
+    world
+        .forge
+        .set(|a| a.pr.as_mut().unwrap().base_ref = "release".into());
+    world.tick().await;
+    assert_eq!(
+        world.inbox(&record)[0].id,
+        format!("landing-recall/{id}/review-1")
+    );
+    world.review("w1", SHA_A, "release").await;
+    assert_eq!(world.claim("w1").await, None);
+    assert_eq!(world.inbox(&record)[0].outcome.as_deref(), Some("stale"));
+    assert!(world.forge.merges().is_empty());
+}
+
+// [land.commit] Both a new review and a different watcher leaving can
+// change the stored row while this wrapper is busy.
+#[tokio::test]
+async fn only_the_latest_review_warning_reaches_the_remaining_watcher() {
+    use vapor_store::landings::LandingLeave;
+    let mut world = World::new("review-readers").await;
+    let first = world.session("w1").await;
+    let second = world.session("w2").await;
+    let id = world.land("w1").await;
+    assert_eq!(world.land("w2").await, id);
+    world.forge.head(SHA_B, Bucket::Pending);
+    world.tick().await;
+    world.review("w1", SHA_B, "main").await;
+    world.forge.head(SHA_A, Bucket::Pending);
+    world.tick().await;
+    let pending = world.inbox(&second);
+    assert_eq!(pending.len(), 2);
+    let db = world.state.vapor_store().unwrap();
+    assert_eq!(
+        db.landing_leave(&id, &first, world.now).unwrap(),
+        LandingLeave::Left
+    );
+    assert_eq!(world.claim("w1").await, None);
+    let (key, text) = world.claim("w2").await.unwrap();
+    assert_eq!(key, pending[1].id);
+    assert_eq!(text, pending[1].text);
+    assert!(text.contains("vaportown/vapor#84"), "{text}");
+    world.settle("w2", &key, "sent").await;
+    assert_eq!(world.claim("w2").await, None);
+    assert!(world.forge.merges().is_empty());
+}
+
+// [land.commit] Both paths leave an open watch without permission to merge.
+// A prior notification must not revive when this happens before the next claim.
+#[tokio::test]
+async fn a_review_warning_cannot_return_after_rejoining_or_stepping_back_to_watch() {
+    use vapor_store::landings::LandingLeave;
+    for rejoin in [false, true] {
+        let mut world = World::new("review-watch").await;
+        let record = world.session("w1").await;
+        let id = world.land("w1").await;
+        if rejoin {
+            world.session("w2").await;
+            world.land("w2").await;
+        }
+        world.forge.head(SHA_B, Bucket::Pending);
+        world.tick().await;
+        assert_eq!(world.inbox(&record).len(), 1);
+        let db = world.state.vapor_store().unwrap();
+        if rejoin {
+            assert_eq!(
+                db.landing_leave(&id, &record, world.now).unwrap(),
+                LandingLeave::Left
+            );
+        } else {
+            world.review("w1", SHA_B, "main").await;
+        }
+        assert_eq!(world.register("w1", false).await, id);
+        assert!(!db.landing(&id).unwrap().unwrap().merge);
+        assert_eq!(world.claim("w1").await, None, "rejoin={rejoin}");
+    }
+}
+
 #[tokio::test]
 async fn only_the_newest_line_of_a_landing_is_typed() {
     let mut world = World::new("newest").await;
@@ -2917,6 +3758,67 @@ async fn a_failure_on_the_merged_commit_is_typed_with_the_merge_in_one_line() {
         ]
     );
     assert_eq!(world.claim("w1").await, None);
+}
+
+// [land.commit] Only a later check on the confirmed commit can
+// establish a failure. A missing result cannot satisfy a work request.
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_merge_does_not_reuse_a_stale_failure_as_a_check_result() {
+    for outcome in [Bucket::Fail, Bucket::Pass] {
+        let mut world = World::new("merge-unknown-checks").await;
+        world.session("w1").await;
+        let id = world.land("w1").await;
+        world.forge.head(SHA_A, Bucket::Fail);
+        world.tick().await;
+        world.forge.set(|a| {
+            a.checks = Ok(vec![
+                check("Required", Bucket::Pass),
+                check("Docs", Bucket::Pending),
+            ])
+        });
+        world.tick().await;
+        world.forge.set(|a| {
+            a.pr.as_mut().unwrap().state = PrState::Merged;
+            a.checks = Err("offline".into());
+        });
+        world.tick().await;
+        let (key, text) = world.claim("w1").await.unwrap();
+        assert_eq!(text, "Pull request vaportown/vapor#84 merged.");
+        world.settle("w1", &key, "sent").await;
+        let db = world.state.vapor_store().unwrap();
+        let url = db.landing(&id).unwrap().unwrap().url;
+        assert!(db.work_landing_goal(&url, SHA_A, false).is_err());
+        world.forge.set(|a| {
+            a.pr.as_mut().unwrap().merge_commit = Some(SHA_B.into());
+            a.checks = Ok(vec![check("Required", outcome)]);
+        });
+        world.now += 120;
+        world.tick().await;
+        let next = world.claim("w1").await;
+        if outcome == Bucket::Fail {
+            assert_eq!(next.unwrap().0, format!("landing/{id}/advisory_failed"));
+            assert!(db.work_landing_goal(&url, SHA_A, true).is_err());
+        } else {
+            assert!(next.is_none());
+            db.work_landing_goal(&url, SHA_A, true).unwrap();
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_merge_without_checks_cannot_count_as_a_pass_for_work() {
+    let mut world = World::new("merge-missing-checks").await;
+    world.session("w1").await;
+    let id = world.register("w1", false).await;
+    world.forge.head(SHA_A, Bucket::Pass);
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().state = PrState::Merged;
+        a.checks = Err("offline".into());
+    });
+    world.tick().await;
+    let db = world.state.vapor_store().unwrap();
+    let url = db.landing(&id).unwrap().unwrap().url;
+    assert!(db.work_landing_goal(&url, SHA_A, false).is_err());
 }
 
 #[tokio::test]

@@ -606,18 +606,11 @@ impl DaemonState {
                 let mut deliverable = Vec::with_capacity(waiting.len());
                 let mut refused = Vec::new();
                 for row in waiting {
-                    // A mission that may be at its limit gives no more work, and neither
-                    // does a check that failed.
+                    // Keep worker updates together until the mission can take more work.
                     if row.source == "work" && !assignments.contains(&row.id) {
                         continue;
                     }
-                    let held = uncounted
-                        && [
-                            "mission",
-                            vapor_core::landing::MESSAGE_SOURCE,
-                            vapor_core::monitors::MESSAGE_SOURCE,
-                        ]
-                        .contains(&row.source.as_str());
+                    let held = uncounted && (row.source == "mission" || row.is_worker_wake());
                     let mode = effective_mode(&row.id, row.delivery_mode);
                     if held || can_deliver(mode, readiness, supports_btw) == DeliveryDecision::Defer
                     {

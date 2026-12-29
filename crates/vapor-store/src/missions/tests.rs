@@ -792,6 +792,251 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
     assert_eq!(claim(), None);
 }
 
+fn waiting_instruction(db: &VaporStore) -> (String, String) {
+    let mut pending = step(&start(db, "tell"));
+    let key = format!("mission/{}/1", pending.id);
+    pending.manager = serde_json::json!({
+        "workers": [{
+            "name": "w1", "session": "worker", "stage": "open", "ran": true, "owes": true,
+            "tell": {"key": key, "at": NOW, "text": "Check the download."}
+        }]
+    })
+    .to_string();
+    assert!(db.step_mission(HOST, &pending, NOW).unwrap());
+    let put = crate::landings::InboxPut {
+        id: &key,
+        session: "worker",
+        wrapper_session: "wrapper",
+        text: "Check the download.",
+        source: "mission",
+    };
+    assert!(db.inbox_put(&put, NOW).unwrap());
+    (pending.id, key)
+}
+
+// The manager saw no receipt, so it closed the old pane before reopening.
+fn timeout_step(db: &VaporStore, id: &str, key: &str, now: Secs) -> MissionStep {
+    let mut reopen = step(&db.mission_record(id).unwrap().unwrap());
+    assert_eq!(
+        db.mission_delivery("worker", key, now).unwrap(),
+        Delivery::Unconfirmed
+    );
+    reopen.manager = serde_json::json!({
+        "workers": [{
+            "name": "w1", "session": "worker", "ran": true,
+            "stage": {"ended": {"why": "again", "closing": true}},
+            "tell": {"key": key, "at": NOW, "text": "Check the download."}
+        }]
+    })
+    .to_string();
+    reopen
+}
+
+// [missions.recover] A paused worker can receive old text just before cleanup.
+#[test]
+fn worker_timeout_retains_a_fresh_claim_or_receipt_on_an_old_instruction() {
+    for confirmed in [false, true] {
+        let db = store();
+        let (_, key) = waiting_instruction(&db);
+        let now = NOW + crate::landings::INBOX_KEEP_SECS;
+        assert_eq!(db.inbox_claim("wrapper", now).unwrap().unwrap().0, key);
+        let expected = if confirmed {
+            assert!(db.inbox_settle("wrapper", &key, "sent", now).unwrap());
+            Delivery::Delivered
+        } else {
+            Delivery::Claimed
+        };
+        let prune = |id: &str, at| {
+            let put = crate::landings::InboxPut {
+                id,
+                session: "other",
+                wrapper_session: "other-wrapper",
+                text: "News.",
+                source: "msg",
+            };
+            assert!(db.inbox_put(&put, at).unwrap());
+            db.mission_delivery("worker", &key, at).unwrap()
+        };
+        assert_eq!(prune("msg/1", now + 1), expected);
+        assert_eq!(
+            prune("msg/2", now + crate::landings::INBOX_KEEP_SECS + 1),
+            Delivery::Unconfirmed
+        );
+    }
+}
+
+// [missions.stop] [missions.recover]
+#[test]
+fn worker_timeout_receipt_outlasts_a_pause_and_inbox_cleanup() {
+    let db = store();
+    let (id, key) = waiting_instruction(&db);
+    assert_eq!(db.inbox_claim("wrapper", NOW).unwrap().unwrap().0, key);
+    db.set_mission(HOST, &id, MissionAct::Pause, NOW + 1)
+        .unwrap();
+    let sent = NOW + 2;
+    assert!(db.inbox_settle("wrapper", &key, "sent", sent).unwrap());
+
+    // Nobody reads the manager until an unrelated message prunes the receipt.
+    let now = sent + crate::landings::INBOX_KEEP_SECS + 1;
+    let other = crate::landings::InboxPut {
+        id: "msg/news",
+        session: "other",
+        wrapper_session: "other-wrapper",
+        text: "News.",
+        source: "msg",
+    };
+    assert!(db.inbox_put(&other, now).unwrap());
+    assert_eq!(
+        db.mission_delivery("worker", &key, now).unwrap(),
+        Delivery::Unconfirmed
+    );
+    let saved = db.managed_mission(&id).unwrap().unwrap();
+    assert_eq!(saved.mission.status, Status::Paused);
+    let manager: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+    let tell = &manager["workers"][0]["tell"];
+    assert_eq!(tell["key"], key);
+    assert_eq!(tell["delivered"], true);
+
+    db.set_mission(HOST, &id, MissionAct::Resume, now).unwrap();
+    let replay = crate::landings::InboxPut {
+        id: &key,
+        session: "worker",
+        wrapper_session: "wrapper",
+        text: "Check the download.",
+        source: "mission",
+    };
+    assert!(!db.inbox_put(&replay, now).unwrap());
+    assert_eq!(db.inbox_claim("wrapper", now).unwrap(), None);
+}
+
+// [missions.turn] A receipt for a replaced key or a previous session is stale.
+#[test]
+fn worker_timeout_receipt_leaves_a_different_assignment_alone() {
+    for replaced in [true, false] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+        let mut next = step(&db.mission_record(&id).unwrap().unwrap());
+        let session = if replaced { "worker" } else { "another" };
+        let next_key = if replaced {
+            format!("mission/{id}/2")
+        } else {
+            key.clone()
+        };
+        next.manager = serde_json::json!({
+            "workers": [{
+                "name": "w1", "session": session, "stage": "open", "owes": true,
+                "tell": {"key": next_key, "at": NOW, "text": "Read the log."}
+            }]
+        })
+        .to_string();
+        assert!(db.step_mission(HOST, &next, NOW).unwrap());
+        let before = db.managed_mission(&id).unwrap();
+        assert!(db.inbox_settle("wrapper", &key, "sent", NOW).unwrap());
+        assert_eq!(db.managed_mission(&id).unwrap(), before);
+    }
+}
+
+// [missions.turn] The inbox and the manager must commit the receipt together.
+#[test]
+fn worker_timeout_receipt_can_retry_after_an_interrupted_manager_write() {
+    let db = store();
+    let (id, key) = waiting_instruction(&db);
+    assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+    let before = db.managed_mission(&id).unwrap();
+    db.write_missions(|conn| {
+        conn.exec_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF manager ON missions
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+    })
+    .unwrap();
+    assert!(db.inbox_settle("wrapper", &key, "sent", NOW).is_err());
+    assert_eq!(db.managed_mission(&id).unwrap(), before);
+    assert_eq!(
+        db.mission_delivery("worker", &key, NOW).unwrap(),
+        Delivery::Claimed
+    );
+    db.write_missions(|conn| conn.exec_batch("DROP TRIGGER interrupt"))
+        .unwrap();
+    assert!(db.inbox_settle("wrapper", &key, "sent", NOW).unwrap());
+    assert_eq!(
+        db.mission_delivery("worker", &key, NOW).unwrap(),
+        Delivery::Delivered
+    );
+}
+
+// [missions.recover] [missions.turn]
+#[test]
+fn worker_timeout_cannot_repeat_an_instruction_claimed_before_the_save() {
+    for (age, confirmed) in [(120, false), (120, true), (210, true)] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        let now = NOW + age;
+        let reopen = timeout_step(&db, &id, &key, now);
+        let (claimed, _) = db.inbox_claim("wrapper", now).unwrap().unwrap();
+        assert_eq!(claimed, key);
+        if confirmed {
+            assert!(db.inbox_settle("wrapper", &key, "sent", now).unwrap());
+        }
+        assert!(!db.step_mission(HOST, &reopen, now).unwrap());
+        if !confirmed {
+            assert!(db.inbox_settle("wrapper", &key, "sent", now).unwrap());
+        }
+        assert_eq!(
+            db.mission_delivery("worker", &key, now).unwrap(),
+            Delivery::Delivered
+        );
+        assert_eq!(db.inbox_claim("wrapper", now).unwrap(), None);
+    }
+}
+
+// [missions.recover] A slow wrapper can confirm after its claim expired.
+#[test]
+fn worker_timeout_cannot_repeat_an_instruction_confirmed_after_expiry() {
+    for closing in [false, true] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+        let now = NOW + crate::landings::INBOX_CLAIM_SECS;
+        let mut reopen = timeout_step(&db, &id, &key, now);
+        if closing {
+            // The receipt races the next save, after the first close request.
+            assert!(db.step_mission(HOST, &reopen, now).unwrap());
+            reopen = step(&db.mission_record(&id).unwrap().unwrap());
+        }
+        assert!(db.inbox_settle("wrapper", &key, "sent", now).unwrap());
+        assert!(!db.step_mission(HOST, &reopen, now).unwrap());
+    }
+}
+
+// [missions.recover] An unrelated message cannot hold up an undelivered instruction.
+#[test]
+fn worker_timeout_keeps_the_fallback_before_a_claim_or_after_failure() {
+    for failed in [false, true] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        if failed {
+            assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+            assert!(db.inbox_settle("wrapper", &key, "failed", NOW).unwrap());
+        }
+        let now = NOW + 120;
+        let reopen = timeout_step(&db, &id, &key, now);
+        let other = crate::landings::InboxPut {
+            id: "msg/1",
+            session: "worker",
+            wrapper_session: "other",
+            text: "News.",
+            source: "msg",
+        };
+        assert!(db.inbox_put(&other, now).unwrap());
+        assert!(db.inbox_claim("other", now).unwrap().is_some());
+        assert!(db.inbox_settle("other", other.id, "sent", now).unwrap());
+        assert!(db.step_mission(HOST, &reopen, now).unwrap());
+        assert_eq!(db.inbox_claim("wrapper", now).unwrap(), None);
+    }
+}
+
 // [missions.stop] [missions.limit] A check that failed starts a turn, as an instruction does.
 #[test]
 fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
@@ -836,6 +1081,23 @@ fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     let set = |act| db.set_mission(HOST, &id, act, NOW).unwrap();
     set(MissionAct::Pause);
     fails("worker", 1);
+    let review = crate::landings::InboxPut {
+        id: "landing-recall/l-1/review-1/to/worker",
+        session: "worker",
+        wrapper_session: "worker",
+        text: "Review the new commit.",
+        source: "landing-recall",
+    };
+    let urgent = crate::landings::InboxPut {
+        id: "landing-recall/l-1/100",
+        text: "Could not confirm cancellation.",
+        ..review
+    };
+    assert!(db.inbox_put(&review, NOW).unwrap());
+    assert!(db.inbox_put(&urgent, NOW).unwrap());
+    let (key, _) = db.inbox_claim("worker", NOW).unwrap().unwrap();
+    assert_eq!(key, urgent.id);
+    assert!(db.inbox_settle("worker", &key, "sent", NOW).unwrap());
     assert!(!arrives("worker"));
     // The person can go on in the chat, and in a session that the mission is done with.
     for other in ["chat", "ended", "other"] {
@@ -844,6 +1106,9 @@ fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     }
     set(MissionAct::Resume);
     assert!(arrives("worker"));
+    let (key, _) = db.inbox_claim("worker", NOW).unwrap().unwrap();
+    assert_eq!(key, review.id);
+    assert!(db.inbox_settle("worker", &key, "sent", NOW).unwrap());
 
     save(serde_json::json!({"limit": 500, "until": NOW + 60}), false);
     fails("worker", 2);
@@ -1446,38 +1711,49 @@ fn a_question_outlives_the_session_that_asked_it() {
     assert!(open_questions(&db).is_empty());
 }
 
-fn worker_question_after_success(
+fn session_question_after_success(
     db: &VaporStore,
+    role: Role,
     expires: Option<Secs>,
 ) -> (MissionRecord, NotificationRow, NotificationRow) {
     let (mission, result) = stop_for_review(db, false);
-    let mut worker = session(&mission.id, Role::Worker, "m-w1");
-    worker.state = TaskState::Idle;
-    db.upsert_task(&worker).unwrap();
+    let mut task = session(&mission.id, role, "m-session");
+    task.state = TaskState::Idle;
+    db.upsert_task(&task).unwrap();
     let mut question = question("db");
     question.expires = expires;
     let mut content = question.content(&mission.id);
     content.refs = Refs {
-        session: Some(worker.id.clone()),
+        session: Some(task.id.clone()),
         ..Refs::default()
     };
     db.open_notification(
         by_vapor(HOST, NOW),
-        "ntf_worker",
-        "session/m-w1/ask/db",
+        "ntf_session",
+        "session/m-session/ask/db",
         content,
     )
     .unwrap()
     .unwrap();
-    let ask = db.notification("ntf_worker").unwrap().unwrap();
+    let ask = db.notification("ntf_session").unwrap().unwrap();
     (mission, result, ask)
 }
 
-// [queue.changed] A worker can post a question and go idle before the next click.
+// [queue.changed] A session can post a question and go idle before the next click.
 #[test]
 fn an_older_success_cannot_archive_a_workers_unanswered_question() {
+    archive_after_answer(Role::Worker);
+}
+
+// [missions.chat] [queue.changed]
+#[test]
+fn an_older_success_cannot_archive_the_chats_unanswered_question() {
+    archive_after_answer(Role::Chat);
+}
+
+fn archive_after_answer(role: Role) {
     let db = store();
-    let (mission, result, ask) = worker_question_after_success(&db, None);
+    let (mission, result, ask) = session_question_after_success(&db, role, None);
     let archive = Step::Answer {
         given: Given {
             action: "choose".into(),
@@ -1515,7 +1791,7 @@ fn an_older_success_cannot_archive_a_workers_unanswered_question() {
 #[test]
 fn an_expired_worker_question_retires_success_before_the_next_look() {
     let db = store();
-    let (mission, result, ask) = worker_question_after_success(&db, Some(NOW + 8));
+    let (mission, result, ask) = session_question_after_success(&db, Role::Worker, Some(NOW + 8));
     let expire = || db.notification_step(by_vapor(HOST, NOW + 8), &ask.id, &Step::Due);
     db.write_missions(|c| {
         c.exec_batch(
@@ -2435,6 +2711,36 @@ fn a_late_report_retires_the_result_but_a_replayed_entry_does_not() {
             assert!(db.needs_you().unwrap().is_empty());
             cannot_archive(&db, &m.id, &old);
         }
+    }
+}
+
+// [queue.changed] [missions.stop]
+#[test]
+fn a_personal_follow_up_retires_success_once_even_after_a_restart() {
+    for upgrade in [false, true] {
+        let db = store();
+        let (mission, result) = stop_for_review(&db, false);
+        let mut message = line(Author::Person, EntryKind::Message, "Check the other site.");
+        message.key = Some("other-site".into());
+        let id = &mission.id;
+        if upgrade {
+            let mut old = message.clone();
+            old.key =
+                Some(serde_json::to_string(&("log", &message.session, "other-site")).unwrap());
+            db.write_missions(|c| append(c, id, &old, NOW)).unwrap();
+            db.reconcile_mission_results(HOST, NOW, |_, history| {
+                matches!(history, StopHistory::Finished(changes) if !changes.is_empty())
+            }).unwrap();
+        } else {
+            db.add_to_mission(id, &message, NOW).unwrap();
+        }
+        let paused = db.mission_record(id).unwrap().unwrap();
+        assert!(!paused.done && paused.status_line.is_empty());
+        assert_eq!(paused.status, Status::Paused);
+        assert!(db.needs_you().unwrap().is_empty());
+        cannot_archive(&db, id, &result);
+        db.add_to_mission(id, &message, NOW + 1).unwrap();
+        assert_eq!(db.mission_record(id).unwrap().unwrap(), paused);
     }
 }
 

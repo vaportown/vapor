@@ -1619,6 +1619,13 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
         source: "landing",
         ..put
     };
+    let review = vapor_store::landings::InboxPut {
+        id: "landing-recall/l-1/review-1",
+        text: "Review the new commit.",
+        source: "landing-recall",
+        ..put
+    };
+    assert!(db.inbox_put(&review, bed.now()).unwrap());
     assert!(db.inbox_put(&merged, bed.now()).unwrap());
     let claims = || {
         let idle = vapor_proto::SessionDeliveryState::IdlePrompt;
@@ -1632,10 +1639,21 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
             message.text
         })
     };
+    let warning = || {
+        db.inbox(&session)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == review.id)
+            .unwrap()
+    };
     assert_eq!(claims(), None);
+    // The review and the merge must reach the planner together, even if the
+    // watch is gone by the time the count arrives.
+    assert_eq!(warning().state, "queued");
     bed.uses(&id, 499);
     assert_eq!(claims().as_deref(), Some(text));
     assert_eq!(claims().as_deref(), Some(merged.text));
+    assert_eq!(warning().outcome.as_deref(), Some("stale"));
 
     // The person can let the mission go on without a count.
     let news = |n: u32| {
