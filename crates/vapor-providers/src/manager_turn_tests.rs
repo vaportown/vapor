@@ -410,7 +410,7 @@ fn a_printed_session_credential_is_no_question_for_the_person() {
         "`VAPOR_AUTH_TOKEN`",
         &[
             "Assume that any other credential there works",
-            "a test, example, or public key",
+            "made up, has stopped working, or is meant to be public",
             "out of unpushed commits before it pushes",
             "own copy, such as a `.env` file, stays as it is",
             "find out whether others can read the value",

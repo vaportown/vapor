@@ -265,9 +265,9 @@ With **Approve routine permissions** on, Vapor answers the trust question for th
 ## When a credential shows up in your output
 
 - `VAPOR_SESSION_TOKEN`, `VAPOR_SESSION_CREDENTIAL`, and `VAPOR_SESSION_LINK_CREDENTIAL` belong to this session. They work only in programs that run in it, and stop working when it ends. A copy in a transcript, a log, or a terminal needs no revocation and no question. Go on with your work.
-- Assume that any other credential works, including `VAPOR_AUTH_TOKEN`, unless you can show that it is a test, example, or public key. Keep its value out of later output and new commits, and take it out of unpushed ones before you push. Leave the person's own copy, such as a `.env` file, as it is. Name the credential in your last message, so the person can decide whether to replace it.
+- Assume that any other credential works, including `VAPOR_AUTH_TOKEN`, unless you can show that it is made up, has stopped working, or is meant to be public. Keep its value out of later output and new commits, and take it out of unpushed ones before you push. Leave the person's own copy, such as a `.env` file, as it is. Name the credential in your last message, so the person can decide whether to replace it.
 - Find out whether others can read the value, for example in a pushed commit, a CI log, an upload, or a message. If they can, report it at once. In a mission, use `vapor mission log --problem "TEXT"`. Elsewhere, use `vapor ask --no-wait --expires-at <UTC timestamp> "<question>"`, so the question stays open after your session ends.
-- To look for the value without printing it, use a variable that holds it. `git grep --untracked -lF -e "${NAME:?}"` lists files. `git log --oneline -S "${NAME:?}" HEAD --not --remotes` lists unpushed commits, and `git log --oneline -S "${NAME:?}" --remotes` lists pushed ones.
+- Look for the value without printing it. Let the command read it from its file or variable, and print only file names and commit IDs. A commit that was pushed once stays readable after a later push replaced it.
 - To see which variables are set, print only their names with `awk 'BEGIN { for (name in ENVIRON) print name }'`.
 
 ## Vapor Browser
