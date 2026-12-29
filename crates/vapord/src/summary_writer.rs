@@ -300,6 +300,31 @@ async fn source(job: &Job<'_>, metadata_only: bool) -> Result<Selected, &'static
     Ok(ready)
 }
 
+// A classification qualifies the prose in the approved digest only. It
+// cannot authorize a follow-up or mark any Work request complete.
+fn turn_label(outcome: vapor_proto::chapters::DigestOutcome, text: &str) -> String {
+    use vapor_proto::chapters::{DigestOutcome, TURN_SUMMARY_CHARS};
+    let label = match outcome {
+        DigestOutcome::Asked => "Possible question",
+        DigestOutcome::Partial => "Work remains",
+        DigestOutcome::Stuck => "Blocked",
+        DigestOutcome::Failed => "Failed",
+        DigestOutcome::Done | DigestOutcome::Answered => "",
+    };
+    // Redact before shortening. Cutting a secret can hide its shape from the filter.
+    let mut line = if label.is_empty() {
+        cleaned(text)
+    } else {
+        cleaned(&format!("{label} · {text}"))
+    };
+    if let Some((end, _)) = line.char_indices().nth(TURN_SUMMARY_CHARS) {
+        line.truncate(end);
+        line.pop();
+        line.push('…');
+    }
+    line
+}
+
 /// `text` without secrets and personal details. The filter for secrets runs first, because
 /// the other one cuts a long text.
 fn cleaned(text: &str) -> String {
@@ -443,6 +468,7 @@ pub(crate) async fn qualified_helper(
             .any(|a| a.id == route.account_id && a.active_sessions == 0)
     });
     let mut blocked = None;
+    let mut skips = Vec::new();
     for mut route in free.into_iter().chain(shared) {
         if family == ModelFamily::Sonnet {
             if !choice.accepts(&route.model) || !route.summary_efforts().any(|e| e == choice.effort)
@@ -467,7 +493,8 @@ pub(crate) async fn qualified_helper(
             blocked = Some(why);
             continue;
         }
-        if fallback && !fallback::preflight(account, &route, max_microfuel).await {
+        if fallback && let Err(skip) = fallback::preflight(account, &route, max_microfuel).await {
+            skips.push(skip);
             continue;
         }
         let req = AcquireLeaseRequest {
@@ -500,7 +527,7 @@ pub(crate) async fn qualified_helper(
         }
         let _ = state.release_lease(lease.token).await;
     }
-    Err(blocked.unwrap_or(waiting))
+    Err(fallback::why_blocked(blocked.unwrap_or(waiting), &skips))
 }
 
 pub(crate) struct Headroom {
@@ -1139,7 +1166,7 @@ impl Job<'_> {
         if let Some(summary) = attempt.turn_only {
             // Preserve the last verified revision just as for local excerpts.
             source(self, true).await?;
-            let summary = cleaned(&summary);
+            let summary = turn_label(summary.outcome, &summary.text);
             return self.publish_local(record, generation, prev, summary).await;
         }
         let digest = attempt.digest.ok_or("unqualified")?;
@@ -1147,13 +1174,7 @@ impl Job<'_> {
         source(self, true).await?;
         self.verify_context(&record, generation, prev).await?;
         let text = DigestText {
-            // The approved digest already found exact question spans. Reuse
-            // its classification without a second call or storing the quotes.
-            short_turn: if digest.asks.is_empty() {
-                cleaned(&digest.turn_summary)
-            } else {
-                cleaned(&format!("Possible question · {}", digest.turn_summary))
-            },
+            short_turn: turn_label(digest.outcome, &digest.turn_summary),
             chapter: ChapterText {
                 title: cleaned(&digest.chapter_title),
                 summary: cleaned(&digest.chapter_summary),
@@ -1418,6 +1439,7 @@ fn summary_failure(reason: &str) -> Option<SummaryResult> {
     match reason {
         "model" => Some(SummaryResult::Model),
         "capacity" => Some(SummaryResult::Capacity),
+        "credits" => Some(SummaryResult::Credits),
         "login" => Some(SummaryResult::Login),
         "price" => Some(SummaryResult::Price),
         "meter" => Some(SummaryResult::Meter),
@@ -1479,6 +1501,51 @@ pub(crate) async fn generate(
         Err(reason) => Err(reason),
     }
 }
+
+// [sessions.chapters] A label shares the history limit with the turn.
+#[test]
+fn a_label_fits_even_when_the_summary_uses_every_character() {
+    use vapor_proto::chapters::DigestOutcome::*;
+    let full = "界".repeat(512);
+    for (outcome, prefix) in [
+        (Partial, "Work remains · "),
+        (Asked, "Possible question · "),
+        (Stuck, "Blocked · "),
+        (Failed, "Failed · "),
+    ] {
+        let room = 512 - prefix.chars().count();
+        let exact = "界".repeat(room);
+        assert_eq!(turn_label(outcome, &exact), format!("{prefix}{exact}"));
+        let line = turn_label(outcome, &full);
+        assert_eq!(line.chars().count(), 512);
+        assert_eq!(line, format!("{prefix}{}…", "界".repeat(room - 1)));
+    }
+    for outcome in [Done, Answered] {
+        assert_eq!(turn_label(outcome, &full), full);
+    }
+}
+
+// [sessions.chapters] Keep progress and dependencies visible even if the
+// helper led with a successful part of the turn.
+#[test]
+fn summaries_distinguish_a_partial_success_and_a_wait_from_completion() {
+    use vapor_proto::chapters::DigestOutcome::*;
+    let text = "The build passed.";
+    assert_eq!(
+        turn_label(Partial, text),
+        "Work remains · The build passed."
+    );
+    assert_eq!(turn_label(Stuck, text), "Blocked · The build passed.");
+    assert_eq!(turn_label(Failed, text), "Failed · The build passed.");
+    assert_eq!(
+        turn_label(Asked, text),
+        "Possible question · The build passed."
+    );
+    for outcome in [Done, Answered] {
+        assert_eq!(turn_label(outcome, text), text);
+    }
+}
+
 #[test]
 fn a_codex_rendering_placeholder_never_leads_the_pending_turn() {
     let placeholder = "Unable to render here.";

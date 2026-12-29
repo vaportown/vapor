@@ -64,6 +64,12 @@ jobs:
             fi
           fi
 
+      - name: Check independent package limits
+        if: github.event_name == 'pull_request'
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: python3 -IB scripts/release-budget.py check "$PR"
+
       - name: Install the static build tools
         if: endsWith(matrix.target, '-musl')
         run: |
@@ -81,6 +87,19 @@ jobs:
           echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
           sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
           echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
+
+      - name: Shorten crates.io source paths in release binaries
+        shell: bash
+        run: |
+          # Keep the crate, version, and file in diagnostics for both release builds.
+          cargo fetch --locked --target "$TARGET"
+          sep=$'\x1f'
+          flags=${CARGO_ENCODED_RUSTFLAGS:-${RUSTFLAGS// /$sep}}
+          for src in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/index.crates.io-*; do
+            [[ -d "$src" ]] || continue
+            flags+="${flags:+$sep}--remap-path-prefix=$src=/cargo"
+          done
+          printf 'CARGO_ENCODED_RUSTFLAGS=%s\n' "$flags" >> "$GITHUB_ENV"
 
       # Installed versions require a separate vapor-plugin-host file during upgrades.
       - name: Build the release programs

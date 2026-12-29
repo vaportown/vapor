@@ -28,6 +28,7 @@ use vapor_proto::home::{
 
 mod activity;
 mod detail;
+mod feed;
 mod grids;
 mod help;
 mod idle;
@@ -152,9 +153,10 @@ enum LiveNeeds {
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
 
-/// The column beside the list. It shows more about one item.
+/// The column beside the list. A pointed or selected item takes the place of the feed.
 #[derive(Debug, Default)]
 struct Side {
+    feed: feed::Feed,
     /// The item that the pointer came to last, of those that have more. A key forgets it.
     pointed: Option<Item>,
     shown: Option<Item>,
@@ -193,6 +195,7 @@ struct Look {
 /// The sessions in view, each one in one of the lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct InView {
+    drafts: Vec<String>,
     detail: bool,
     /// Those whose last words are in view, too, in a tile or in the preview.
     sessions: Vec<String>,
@@ -208,7 +211,7 @@ impl InView {
     }
 
     const fn is_empty(&self) -> bool {
-        self.sessions.is_empty() && self.rows.is_empty()
+        self.sessions.is_empty() && self.rows.is_empty() && self.drafts.is_empty()
     }
 }
 
@@ -508,6 +511,7 @@ impl Screen {
         let daemon = held.or(away).map(|at| at.max(self.still_until));
         let all = [
             daemon,
+            self.side.feed.wake_at(),
             self.idle.wake_at(),
             self.update_until,
             self.words_due,
@@ -882,6 +886,7 @@ impl Screen {
         if self.words_due.take().is_some() {
             self.words_at = self.ms;
         }
+        self.side.feed.hide();
         self.measure();
         if self.replies.open() && self.panel.is_none() && self.columns.side.is_none() {
             let last = std::mem::replace(&mut self.frame, Frame::empty(self.cols));
@@ -890,7 +895,10 @@ impl Screen {
             return &self.frame;
         }
         if self.panel.is_some() {
-            self.watch(InView::default());
+            self.watch(InView {
+                drafts: self.replies.protected_sessions(),
+                ..InView::default()
+            });
             let frame = self.panel_frame();
             let last = std::mem::replace(&mut self.frame, frame);
             self.replaced(last);
@@ -1155,6 +1163,11 @@ impl Screen {
         let parts = match only {
             None if self.first_run() => all(self),
             None if let Some(page) = self.tab => self.tab_parts(page),
+            // A focused inline grid can hide the queue and usage to keep its
+            // selection visible. The cached row counts cannot express that.
+            None if self.in_grid(self.focus) && !self.has_tiles() => {
+                self.share(rows, &head, &board)
+            }
             None => match self.closed.filter(|_| self.open.is_some()) {
                 Some(rooms) => {
                     self.rooms = rooms;
@@ -1234,6 +1247,10 @@ impl Screen {
                     right: crate::settings::enter("review choices", "review", &self.cx(which)),
                 }
             }
+            None if self.clipped_default(which) => Foot {
+                left: vec![Token::new(Tone::Dim, "Esc cancel").tap(crate::defaults::CANCEL)],
+                right: vec![Token::new(Tone::Caution, "Enlarge to review")],
+            },
             None if which == Which::Usage && self.compact_usage() && !self.folded(which) => Foot {
                 left: vec![Token::new(Tone::Dim, "Usage")],
                 right: vec![Token::new(Tone::Dim, "Enter show usage")],
@@ -1534,9 +1551,7 @@ impl Screen {
         Some((self.focus, key.to_owned()))
     }
 
-    /// Adds the column that shows more about one item: about the one under the pointer, or else
-    /// about the one with the highlight. While there is no more to say about these, it stays
-    /// as it was. At the start it shows the first request, or what changed last.
+    /// A request, a pointed item, or the highlight takes priority over session updates.
     fn beside(&mut self) {
         let Some(margins) = self
             .columns
@@ -1554,6 +1569,14 @@ impl Screen {
             .take_if(|id| self.home.session(id).is_some())
         {
             self.side.kept = Some((Which::Sessions, id));
+            self.side.feed.keep(self.ms);
+        }
+        let preview = [self.inspected(), self.side.pointed.clone()]
+            .into_iter()
+            .flatten()
+            .find_map(|item| self.more(item));
+        if preview.is_none() && self.draw_feed(margins) {
+            return;
         }
         let first = self.home.needs.first();
         let newest = self
@@ -1562,14 +1585,13 @@ impl Screen {
             .iter()
             .max_by_key(|session| session.updated);
         let items = [
-            self.inspected(),
-            self.side.pointed.clone(),
             self.highlighted(),
             self.side.kept.clone(),
             first.map(request),
             newest.map(|session| (Which::Sessions, session.id.clone())),
         ];
-        let found = items.into_iter().flatten().find_map(|item| self.more(item));
+        let found =
+            preview.or_else(|| items.into_iter().flatten().find_map(|item| self.more(item)));
         let (item, lines) = found.unzip();
         let detail = self.mission_detail();
         if item != self.side.shown || detail != self.side.detail {
@@ -1624,7 +1646,10 @@ impl Screen {
     fn item_at(&self, (col, row): (u16, u16)) -> Option<Item> {
         let row = &self.frame.rows[self.frame.at(col, row)?];
         let of_a_list = row.form == Form::Row && row.which != Which::Prompt;
-        if !of_a_list || row.region == Region::Side || row.key.is_empty() {
+        if !of_a_list
+            || (row.region == Region::Side && !self.side.feed.showing())
+            || row.key.is_empty()
+        {
             return None;
         }
         let taps = |other: &Row| other.tap.is_some() || other.spots.iter().any(|s| s.tap.is_some());
@@ -1726,6 +1751,7 @@ impl Screen {
             .filter(|p| p.top < end && p.top + p.rows > start)
             .partition(|p| p.is_tall());
         let mut sessions: Vec<_> = tall.iter().map(|p| p.key.clone()).collect();
+        sessions.extend(self.side.feed.visible().cloned());
         if !self.replies.open()
             && let Some((which, key)) = &self.side.shown
         {
@@ -1741,14 +1767,15 @@ impl Screen {
         let inline = !self.in_grid(Which::Sessions);
         let part = &self.parts[Which::Sessions as usize];
         rows.retain(|id| {
-            if self.home.session(id).is_none() {
-                return false;
-            }
-            if inline && part.expanded(id) {
+            let live = self.home.session(id);
+            let session = live.or_else(|| part.closed_session(id));
+            if (inline && live.is_some() && part.expanded(id))
+                || session.is_some_and(crate::tiles::needs_excerpt)
+            {
                 sessions.push(id.clone());
                 return false;
             }
-            !sessions.contains(id)
+            live.is_some() && !sessions.contains(id)
         });
         sessions.sort_unstable();
         sessions.dedup();
@@ -1762,6 +1789,7 @@ impl Screen {
             }
         }
         self.watch(InView {
+            drafts: self.replies.protected_sessions(),
             sessions,
             rows,
             detail: detail.is_some_and(|id| self.home.session(id).is_some()),
@@ -1779,11 +1807,14 @@ impl Screen {
         } else if self.look.wanted != wanted || self.look.due.is_none() {
             self.look.due = Some(self.ms + if self.look.sent.is_some() { LOOK } else { 0 });
         }
-        // [screen.fast] Do not debounce an explicit selection behind a hover.
-        let opening = wanted.detail
-            && wanted.selected() != self.look.sent.as_ref().and_then(InView::selected);
+        // [screen.fast] [sessions.open] A second reader can ask to archive during
+        // the hover delay. Report a selection or a draft starting or clearing at once.
+        let immediate = wanted.detail
+            && self.look.sent.as_ref().is_none_or(|sent| {
+                wanted.selected() != sent.selected() || wanted.drafts != sent.drafts
+            });
         self.look.wanted = wanted;
-        if opening {
+        if immediate {
             self.look.due = Some(self.ms);
         }
     }
@@ -1805,6 +1836,7 @@ impl Screen {
         self.look.sent = Some(look.clone());
         self.look.reset = false;
         let InView {
+            drafts,
             sessions,
             rows,
             detail,
@@ -1821,6 +1853,7 @@ impl Screen {
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let look = HomeRequest::Look {
+            drafts,
             sessions,
             rows,
             detail,
@@ -1884,7 +1917,7 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
-        if self.panel_input(&input, arrived) {
+        if (self.panel.is_some() || !self.replies.finished()) && self.panel_input(&input, arrived) {
             return;
         }
         self.after_letters(&input, arrived);
@@ -1941,15 +1974,19 @@ impl Screen {
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col, row } => {
                 self.still_until = ms + HOLD;
-                let scroll = if self.mission_detail() && !self.has_tiles()
-                    || self.columns.region(col) == Region::Side
+                let region = self.columns.region(col);
+                if region == Region::Side && self.side.feed.showing() {
+                    self.side.feed.scroll(by.into());
+                    return;
+                }
+                let scroll = if self.mission_detail() && !self.has_tiles() || region == Region::Side
                 {
                     &mut self.side.scroll
-                } else if (self.columns.region(col) == Region::Tiles || !self.has_tiles())
+                } else if (region == Region::Tiles || !self.has_tiles())
                     && self.missions.area.contains(&row)
                 {
                     &mut self.missions.scroll
-                } else if self.columns.region(col) == Region::Tiles
+                } else if region == Region::Tiles
                     || self.tiles.area.contains(&row) && !self.has_tiles()
                 {
                     &mut self.tiles.scroll
@@ -1964,6 +2001,9 @@ impl Screen {
             // It changes the pace. The pointer may have left too, and no terminal says so.
             Input::Focus(here) => {
                 self.stale |= !here && self.pointer.take().is_some();
+                if !here {
+                    self.release_hover();
+                }
                 if !here && self.close_voice() {
                     let words = "Voice stopped when you left this pane. Press F2 to go on.";
                     self.say(words.into(), None);
@@ -1996,9 +2036,14 @@ impl Screen {
     /// The pointer came to this cell. A light shade and the preview follow it. The highlight and
     /// the text cursor stay where they are, because Enter can approve a command.
     fn point(&mut self, col: u16, row: u16) {
+        let was_over_feed = self.over_feed();
         let before = self.pointer.replace((col, row));
         let before = before.and_then(|at| self.item_at(at));
         let after = self.item_at((col, row));
+        self.stale |= self.side.feed.showing() && was_over_feed != self.over_feed();
+        if after.is_none() {
+            self.release_hover();
+        }
         // What the preview shows has the shade anyway.
         let apart = |item: &Option<Item>| item.is_some() && *item != self.side.shown;
         self.stale |= after != before && (apart(&before) || apart(&after));
@@ -2055,6 +2100,12 @@ impl Screen {
         let plain = key == Key::plain(key.code);
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
+        if let Some((Which::Sessions, id)) = &self.side.shown
+            && self.home.session(id).is_some()
+            && (pointed.is_some() || self.focus == Which::Sessions)
+        {
+            self.side.feed.keep(self.ms);
+        }
         self.pointer = None;
         // These parts also press the button on Shift+Enter. In a field it types a newline.
         let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
@@ -2179,6 +2230,10 @@ impl Screen {
                 if plain && (self.columns.side.is_some() || self.mission_detail()) =>
             {
                 self.side.pointed = pointed;
+                if self.side.feed.showing() {
+                    self.side.feed.turn(key.code == Code::PageDown);
+                    return;
+                }
                 let page = self.high().saturating_sub(4).max(1).cast_signed();
                 let by = if key.code == Code::PageUp {
                     -page
@@ -2220,6 +2275,26 @@ impl Screen {
         }
     }
 
+    /// The prompt's fixed rows can lose the end of a long payer label.
+    /// In Settings, a scroll can instead hide the beginning of the offer.
+    fn clipped_default(&self, which: Which) -> bool {
+        let mut review = self
+            .frame
+            .rows
+            .iter()
+            .filter(|row| row.which == which && row.key.starts_with(crate::defaults::REVIEW));
+        review.next().is_some_and(|first| {
+            first.cut.missing
+                || !review.any(|row| {
+                    row.spots.iter().any(|spot| {
+                        spot.tap
+                            .as_ref()
+                            .is_some_and(|tap| tap.0 == crate::defaults::ACCEPT)
+                    })
+                })
+        })
+    }
+
     fn connection_steady(&self, arrived: u64) -> bool {
         self.frame.target().is_none_or(|at| {
             let row = &self.frame.rows[at];
@@ -2232,7 +2307,8 @@ impl Screen {
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
-        if self.unread.is_some_and(|since| !since.held(arrived)) {
+        if self.clipped_default(self.focus) || self.unread.is_some_and(|since| !since.held(arrived))
+        {
             return false;
         }
         if self.focus == Which::Prompt {
@@ -2425,6 +2501,9 @@ impl Screen {
             }
             return;
         };
+        if hit.tap.0 == crate::defaults::ACCEPT && self.clipped_default(hit.which) {
+            return;
+        }
         // Starting and saving follow the same rule as their keys. A double tap
         // on "choose" must not send the draft when "start" takes its place.
         if hit.which == Which::Prompt
@@ -2516,6 +2595,10 @@ impl Screen {
         let Some(tap) = read.then_some(hit.tap).or(whole) else {
             return;
         };
+        if region == Region::Side && tap.0 == feed::LATEST && self.side.feed.showing() {
+            self.side.feed.scroll(isize::MIN);
+            return;
+        }
         // A tap keeps the rows under the finger, except when the heading
         // selects a mission in the archive, possibly below the visible cards.
         let archive = region == Region::Tiles && hit.which == Which::Missions && row.key == HEAD;
@@ -2537,6 +2620,8 @@ impl Screen {
         if region != Region::Side {
             // A finger doesn't point before it taps.
             self.side.pointed = None;
+            // Only a card in Updates should return the reader to the feed.
+            self.side.feed.hide();
         }
         self.hush();
         if count && let Some(open) = self.open.filter(|which| *which != Which::Queue) {
@@ -2781,6 +2866,9 @@ impl Screen {
     /// Takes in what waited, once the screen has been still for a moment.
     pub fn settle(&mut self, ms: u64) {
         self.ms = ms;
+        if self.side.feed.wake(ms) {
+            (self.by_daemon, self.stale) = (true, true);
+        }
         if self.update_until.is_some_and(|end| ms >= end) {
             self.update_until = None;
             self.stale = true;
@@ -2935,6 +3023,17 @@ impl Screen {
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(mut change) => {
+                // [sessions.open] Drop the preview from the live turn before
+                // applying the final answer, which may arrive in the same event.
+                for session in change.sessions.iter().filter(|s| s.finished()) {
+                    if self
+                        .home
+                        .session(&session.id)
+                        .is_none_or(|s| !s.finished() || s.updated != session.updated)
+                    {
+                        self.home.recent.retain(|r| r.session != session.id);
+                    }
+                }
                 keep_previews(
                     &mut change.recent,
                     self.look.sent.as_ref().and_then(InView::selected),
@@ -2958,6 +3057,7 @@ impl Screen {
                 }
             }
         }
+        self.pin_finished();
         if self.home.update != previous {
             self.update_until =
                 (self.home.update != Update::Quiet).then_some(self.ms.saturating_add(10_000));
@@ -2984,8 +3084,15 @@ impl Screen {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
+        if self.finished_reply(number, &reply) {
+            return;
+        }
         if let HomeRequest::View { edit, .. } = &request {
             self.view_reply(number, reply, edit.is_some());
+            return;
+        }
+        if let HomeRequest::ArchivePane { session, seen } = request {
+            self.archive_reply(&session, seen, reply);
             return;
         }
         if let HomeRequest::Input { action } = request {

@@ -208,7 +208,7 @@ fn wrapped_choices_need_a_fresh_selection_after_the_question_changes() {
     let pane = cx(46);
     assert_eq!(
         press_in(&mut queue, &home, &[Code::Enter], &pane),
-        say(CHOOSE)
+        say(CHOOSE_ROWS)
     );
     assert_eq!(press_in(&mut queue, &home, &[Code::Down], &pane), Did::Done);
     assert_eq!(queue.on, Some(Choice::Answer(0)));
@@ -218,7 +218,7 @@ fn wrapped_choices_need_a_fresh_selection_after_the_question_changes() {
     queue.changed(&home, &pane);
     assert_eq!(
         press_in(&mut queue, &home, &[Code::Enter], &pane),
-        say(CHOOSE)
+        say(CHOOSE_ROWS)
     );
 }
 
@@ -297,6 +297,154 @@ fn wrapped_choices_wait_for_the_reader_and_leave_its_review_guard_intact() {
         say("Read these rows first.")
     );
     assert_eq!(queue.page.unwrap().0, 0);
+}
+
+/// A long question from a mission manager, and a short request after it. Beside a preview, its
+/// first rows stand above choices that take four rows. Open mission has the last one to itself.
+fn sheets(care: bool) -> Home {
+    let reply = Reply::One {
+        answers: answers(&[
+            ("shrink", "Yes, shrink the photos to fit one sheet"),
+            ("second", "No, print the photos on page two"),
+            ("text", "Print the recipe text alone"),
+            ("other", "Other…"),
+        ]),
+    };
+    let text = format!(
+        "Should a recipe that runs past one sheet keep its photos in print?\n{}",
+        "The longest recipe fills a sheet before its photos.\n".repeat(16)
+    );
+    let request = Need {
+        care,
+        client: None,
+        session: None,
+        mission: Some("m0".into()),
+        ..need("sheets", "Print the recipe book", &text, reply)
+    };
+    let mut home = home([request, store()]);
+    home.missions = sample::busy().missions;
+    home.missions[0].id = "m0".into();
+    home
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn wrapped_choices_beside_a_preview_follow_all_four_arrows() {
+    let home = sheets(false);
+    let mut queue = entered(&home);
+    let pane = column(24);
+    let shown = drawn(queue.lines(&home, &pane));
+    assert!(shown.contains("more lines"), "{shown}");
+    for (code, selected) in [
+        (Code::Down, "[No, print the photos on page two]"),
+        (Code::Down, "[Print the recipe text alone]"),
+        (Code::Right, "[Other…]"),
+        (Code::Down, "[Open mission]"),
+        (Code::Up, "[Print the recipe text alone]"),
+        (Code::Up, "[No, print the photos on page two]"),
+        (Code::Up, "[Yes, shrink the photos to fit one sheet]"),
+        (Code::Left, "[Yes, shrink the photos to fit one sheet]"),
+    ] {
+        assert_eq!(press_in(&mut queue, &home, &[code], &pane), Did::Done);
+        let rows = drawn(queue.lines(&home, &pane));
+        assert!(
+            rows.contains(selected),
+            "{code:?} expected {selected}\n{rows}"
+        );
+    }
+    // Down leaves the item after its last row. The answers of the next one share a row.
+    press_in(&mut queue, &home, &[Code::Down; 4], &pane);
+    let next = drawn(queue.lines(&home, &pane));
+    assert!(next.contains("[Redis]"), "{next}");
+    assert!(!next.contains("Up next"), "{next}");
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn the_heading_above_the_next_items_names_exactly_the_arrows_that_choose() {
+    let home = sheets(true);
+    let pane = column(24);
+    let way = [
+        (None, "↓ choose"),
+        (Some(Code::Down), "↓ choose"),
+        (Some(Code::Down), "↑↓ choose"),
+        (Some(Code::Right), "↑↓ choose"),
+        (Some(Code::Right), "↑↓ choose"),
+        // Enter opens the field under Other…, and Up closes it.
+        (Some(Code::Enter), "↑↓ switch"),
+        (Some(Code::Up), "↑↓ choose"),
+        (Some(Code::Down), "↑ choose"),
+    ];
+    let codes: Vec<_> = way.iter().filter_map(|(code, _)| *code).collect();
+    for (n, (_, keys)) in way.iter().enumerate() {
+        let codes = &codes[..n];
+        let there = || {
+            let mut queue = entered(&home);
+            press_in(&mut queue, &home, codes, &pane);
+            queue
+        };
+        let shown = drawn(there().lines(&home, &pane));
+        let heading = format!("|{keys} · L later");
+        assert!(shown.contains(&heading), "{codes:?} {heading}\n{shown}");
+        for (arrow, code) in [('↑', Code::Up), ('↓', Code::Down)] {
+            let mut queue = there();
+            let before = queue.on;
+            press_in(&mut queue, &home, &[code], &pane);
+            let chosen = queue.is_at(&home.needs[0]) && queue.on != before;
+            let named = keys.contains("choose") && keys.contains(arrow);
+            assert_eq!(chosen, named, "{arrow} after {codes:?}\n{shown}");
+        }
+    }
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn the_arrows_switch_items_while_a_spoken_answer_waits_for_its_last_words() {
+    let home = home([branches(), store()]);
+    let pane = column(24);
+    let silent = drawn(entered(&home).lines(&home, &pane));
+    assert!(silent.contains("|↓ choose · L later"), "{silent}");
+    // The answer still waits when the person looks at the next item and comes back.
+    for codes in [&[Code::Enter][..], &[Code::Enter, Code::Down, Code::Up]] {
+        let (mut queue, voice) = speaking_to(&home, 2);
+        press_in(&mut queue, &home, codes, &pane);
+        assert_eq!(voice.now().state, State::Finishing, "{codes:?}");
+        assert!(queue.is_at(&home.needs[0]));
+        let shown = drawn(queue.lines(&home, &pane));
+        assert!(shown.contains("|↑↓ switch · L later"), "{codes:?}\n{shown}");
+        press_in(&mut queue, &home, &[Code::Down], &pane);
+        assert!(queue.is_at(&home.needs[1]), "{codes:?}");
+    }
+}
+
+// [screen.widths] [queue.person-answers]
+#[test]
+fn the_foot_and_enter_name_exactly_the_arrows_that_choose_a_first_answer() {
+    for (need, width, keys) in [
+        (branches(), 46, "←↓→ choose"),
+        (branches(), 110, "←→ choose"),
+        (store(), 46, "←→ choose"),
+    ] {
+        let home = home([Need { care: true, ..need }]);
+        let foot = foot(&entered(&home), &home, width);
+        assert!(foot.ends_with(keys), "{width}: {foot}");
+        let enter = press_in(&mut entered(&home), &home, &[Code::Enter], &cx(width));
+        let Did::And(Then::Say(said)) = enter else {
+            panic!("{width}: {enter:?}");
+        };
+        for (arrow, code) in [
+            ('←', Code::Left),
+            ('↑', Code::Up),
+            ('↓', Code::Down),
+            ('→', Code::Right),
+        ] {
+            let mut queue = entered(&home);
+            press_in(&mut queue, &home, &[code], &cx(width));
+            let chosen = queue.on == Some(Choice::Answer(0));
+            assert_eq!(chosen, foot.contains(arrow), "{width}: {arrow} in {foot}");
+            assert_eq!(chosen, said.contains(arrow), "{width}: {arrow} in {said}");
+        }
+    }
 }
 
 /// The row with the highlight.
@@ -2749,6 +2897,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
         let sessions = vec!["s0".to_owned()];
         let rows = Vec::new();
         assert!(asked(&mut screen).contains(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false

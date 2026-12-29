@@ -959,7 +959,14 @@ impl Desk {
                     let copy = if !keep && folder.1 == Folder::Own {
                         let state = folder_of(&self.state);
                         let _copying = lock(&self.copying);
-                        match git::copy(&state, at, &mission.id, &worker.name) {
+                        // Serialize the estimate and the checkout. The next worker
+                        // measures the volume after this one has written its files.
+                        let check = |destination: &Path, commit: &str| {
+                            crate::home::disk::check_worktree(&self.state, destination, || {
+                                git::checkout_bytes(at, commit)
+                            })
+                        };
+                        match git::copy_with_check(&state, at, &mission.id, &worker.name, check) {
                             Ok(copy) => Some(copy),
                             Err(why) => return news(key, Pane::Stuck(why)),
                         }

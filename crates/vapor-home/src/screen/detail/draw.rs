@@ -5,7 +5,7 @@ use super::*;
 use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
 use crate::view::Tap;
-use vapor_proto::home::{Moment, MomentKind};
+use vapor_proto::home::{Moment, MomentKind, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
 /// Wrap once per width and update. Each keystroke visits only the visible rows.
@@ -37,6 +37,7 @@ impl Cache {
         let version = match page {
             Page::Latest
                 if matches!(session.state, SessionState::Working | SessionState::Done)
+                    && session.turn_end.is_none()
                     && recent
                         .is_some_and(|r| r.moments.iter().any(|m| m.kind == MomentKind::Said)) =>
             {
@@ -59,7 +60,7 @@ impl Cache {
         self.stamp = Some(stamp);
         self.rows.clear();
         let width = usize::from(cx.width).saturating_sub(1);
-        let moments = tiles::past(session, recent);
+        let moments = tiles::conversation(session, recent);
         let said = moments.iter().rposition(|m| m.kind == MomentKind::Said);
         let asked = moments.iter().rposition(|m| m.kind == MomentKind::Asked);
         let moment = |this: &mut Self, title: &str, m: &Moment| {
@@ -71,8 +72,12 @@ impl Cache {
                 let current = matches!(
                     session.state,
                     SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
-                );
-                if current {
+                ) || session.state == SessionState::Done
+                    && session.turn_end.is_some();
+                if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
+                {
+                    self.words("Pull requests", &session.summary, width);
+                } else if current && session.state != SessionState::Done {
                     if let Some(need) = tiles::need(session, home) {
                         self.words("Needs you", &need.text, width);
                         if let Some(detail) = &need.detail {
@@ -125,7 +130,7 @@ impl Cache {
                     self.words("", branch, width);
                 }
                 if session.state != SessionState::NeedsYou {
-                    self.words("Summary", &session.summary, width);
+                    self.words("Summary", &tiles::summary(session, home), width);
                 }
                 for chapter in home
                     .chapters
@@ -179,7 +184,8 @@ fn status(session: &Session) -> &'static str {
         SessionState::Working => "Working",
         SessionState::NeedsYou => "Needs you",
         SessionState::WaitingForUsage { .. } => "Waiting for usage",
-        SessionState::Done => "Done",
+        SessionState::Done if session.finished() => "Done",
+        SessionState::Done => session.turn_end.map_or("Idle", |end| end.label()),
         SessionState::Closed => "Closed",
     }
 }
@@ -199,6 +205,9 @@ impl Screen {
     }
 
     pub(in crate::screen) fn draw_detail(&mut self) {
+        if self.replies.finished() {
+            return self.draw_finished();
+        }
         let mut cx = self.reply_cx();
         let margin = self.columns.conversation();
         let region = if self.columns.side.is_some() {
@@ -206,6 +215,8 @@ impl Screen {
         } else {
             Region::Main
         };
+        let archive = self.archive_revision();
+        let archiving = self.archiving();
         let reader = self.replies.reader.as_mut().unwrap();
         let session = self.home.session(&reader.id);
         let draft = &self.replies.drafts[&reader.id];
@@ -232,7 +243,8 @@ impl Screen {
         let mut head = vec![];
         if let Some(s) = session {
             header.push(Piece::new(Tone::Title, format!("  {}", s.title)));
-            if matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed {
+            if !archiving && matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed
+            {
                 rex.push(Piece::tap(
                     Tone::Text,
                     if narrow {
@@ -248,12 +260,20 @@ impl Screen {
             if matches!(s.state, SessionState::WaitingForUsage { .. }) {
                 label = label.or(2, "Waiting");
             }
-            let state = vec![Token::of(tiles::sign(s, &self.home)), label];
+            let mut state = vec![Token::of(tiles::sign(s, &self.home)), label];
+            let key = if let Some(seen) = archive {
+                state.push(
+                    Token::new(Tone::Text, "Ctrl+A Archive ")
+                        .or(2, "Archive ")
+                        .gap("  ")
+                        .tap("archive"),
+                );
+                format!("archive/{seen}")
+            } else {
+                "model".into()
+            };
             let model = fit::line(tiles::identity(s, &self.home, &cx), state, cx.width);
-            head.push(Line {
-                key: "model".into(),
-                ..model
-            });
+            head.push(Line { key, ..model });
             reader.cache.read(reader.page, s, &self.home, &cx);
         } else {
             header.push(Piece::new(Tone::Caution, " Session closed"));
@@ -280,6 +300,8 @@ impl Screen {
             "Paste interrupted"
         } else if !available {
             "Offline. Draft kept."
+        } else if archiving {
+            "Archiving…"
         } else if let Some(p) = &draft.pending {
             p.status()
         } else if !draft.note.is_empty() {
@@ -351,7 +373,7 @@ impl Screen {
                         "new",
                     ));
                 }
-            } else {
+            } else if !archiving {
                 if voice.hears() {
                     buttons.push(Piece::tap(
                         Tone::Text,
@@ -413,7 +435,13 @@ impl Screen {
                 .sum::<usize>()
                 + 2
                 > usize::from(cx.width);
-            if wide_note && !buttons.is_empty() && self.rows >= 10 {
+            if wide_note && notice == draft.note && notice != SUBMITTED && self.rows >= 10 {
+                let lines = few(notice, usize::from(cx.width), 4);
+                input.splice(0..0, lines.into_iter().map(|s| words(Tone::Caution, s)));
+                if !buttons.is_empty() {
+                    input.push(Line::new("buttons", Vec::new()).right(buttons));
+                }
+            } else if wide_note && !buttons.is_empty() && self.rows >= 10 {
                 input.insert(0, Line::new("delivery", label));
                 input.push(Line::new("buttons", Vec::new()).right(buttons));
             } else {
@@ -495,14 +523,19 @@ impl Screen {
         for (y, line) in (bottom..self.rows).zip(input) {
             add(y, line);
         }
+        self.detail_visible(region, session.map(|s| s.id.clone()));
+    }
+
+    pub(super) fn detail_visible(&mut self, region: Region, session: Option<String>) {
         if region == Region::Main {
             self.watch(InView {
-                sessions: session.into_iter().map(|s| s.id.clone()).collect(),
+                drafts: self.replies.protected_sessions(),
+                sessions: session.iter().cloned().collect(),
                 rows: Vec::new(),
                 detail: session.is_some(),
             });
         } else {
-            self.side.shown = session.map(|s| (Which::Sessions, s.id.clone()));
+            self.side.shown = session.map(|id| (Which::Sessions, id));
             self.shade();
         }
     }

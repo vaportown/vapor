@@ -66,11 +66,12 @@ fn all(state: &Path) -> PathBuf {
 }
 
 /// Makes the worktree of a worker, or finds the one it has.
-pub(super) fn copy(
+pub(super) fn copy_with_check(
     state: &Path,
     folder: &Path,
     mission: &str,
     worker: &str,
+    check: impl FnOnce(&Path, &str) -> Result<(), String>,
 ) -> Result<Copy, String> {
     let top = PathBuf::from(quick(folder, &["rev-parse", "--show-toplevel"])?);
     let inside = quick(folder, &["rev-parse", "--show-prefix"])?;
@@ -78,27 +79,57 @@ pub(super) fn copy(
     let short = mission.strip_prefix("m-").unwrap_or(mission);
     let at = copies(state, mission).join(format!("{name}-{short}-{worker}"));
     let branch = branch(mission, worker);
-    if !at.join(".git").exists() {
+    let new = !at.join(".git").exists();
+    if new {
         let parent = at.parent().ok_or("The worktree has no place.")?;
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let place = at.to_string_lossy();
         // A worker that comes back after its worktree went away has a branch already.
         let known = quick(
             folder,
             &["branch", "--list", "--format=%(refname)", &branch],
         )?;
+        let start = if known.is_empty() { "HEAD" } else { &known };
+        let commit = quick(folder, &["rev-parse", "--verify", start])?;
+        check(&at, &commit)?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let add = if known.is_empty() {
-            vec!["worktree", "add", "-b", &branch, &place, "HEAD"]
+            vec!["worktree", "add", "-b", &branch, &place, &commit]
         } else {
+            if quick(folder, &["rev-parse", "--verify", start])? != commit {
+                return Err("The worker branch changed. Vapor will retry the checkout.".into());
+            }
             vec!["worktree", "add", &place, &branch]
         };
         git(folder, &add, CHECKOUT)?;
     }
     Ok(Copy {
         folder: at.join(inside),
-        from: quick(folder, &["rev-parse", "--short", "HEAD"])?,
+        from: quick(
+            if new { &at } else { folder },
+            &["rev-parse", "--short", "HEAD"],
+        )?,
         branch,
     })
+}
+
+/// Count the whole tree even if the mission starts in a subdirectory. Git
+/// reports a dash for a submodule. The checkout doesn't populate submodules.
+pub(super) fn checkout_bytes(folder: &Path, commit: &str) -> Option<u64> {
+    let list = |how| quick(folder, &["ls-tree", "-r", "--full-tree", how, commit]).ok();
+    // Git before 2.36 has no `--format`, and a file that a partial clone hasn't
+    // fetched ends it. The long listing marks that file as BAD and goes on.
+    let sizes = list("--format=%(objectsize)").or_else(|| list("--long"))?;
+    sum_sizes(&sizes)
+}
+
+/// Each line is a size. In a long listing, the size comes last before the tab
+/// and the path. The reserve has to cover a file that Git hasn't fetched.
+fn sum_sizes(sizes: &str) -> Option<u64> {
+    sizes
+        .lines()
+        .filter_map(|line| line.split('\t').next()?.rsplit(' ').next())
+        .filter(|size| !matches!(*size, "-" | "BAD"))
+        .try_fold(0u64, |sum, size| sum.checked_add(size.parse::<u64>().ok()?))
 }
 
 /// A worktree that is there.
@@ -456,12 +487,20 @@ fn git_output(at: &Path, args: &[&str], limit: Duration) -> Result<std::process:
     command.arg("-C").arg(at).args(args);
     // Looking at a repository must not get in the way of whoever works in it.
     command.env("GIT_OPTIONAL_LOCKS", "0");
+    // Keep the deadline and reject a partial result, while allowing trees with
+    // about a million files. A long listing takes over 100 bytes for each.
+    let budget = if args.first() == Some(&"ls-tree") {
+        command.env("GIT_NO_LAZY_FETCH", "1");
+        128 * MOST
+    } else {
+        MOST
+    };
     command.env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
     for own in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
         command.env_remove(own);
     }
     let until = Instant::now() + limit;
-    let out = capture(&mut command, MOST, || Instant::now() >= until);
+    let out = capture(&mut command, budget, || Instant::now() >= until);
     let out = out.map_err(|e| format!("git {}: {e}", args[0]))?;
     if out.status.success() {
         return Ok(out);
@@ -500,6 +539,103 @@ mod tests {
     fn commit(at: &Path, message: &str) {
         run(at, &["add", "-A"]);
         run(at, &["commit", "-qm", message]);
+    }
+
+    fn copy(state: &Path, folder: &Path, mission: &str, worker: &str) -> Result<Copy, String> {
+        copy_with_check(state, folder, mission, worker, |_, _| Ok(()))
+    }
+
+    // [shepherd.disk]
+    #[test]
+    #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+    fn low_space_waits_before_making_a_branch_or_directory() {
+        let (_dir, app, state) = bench();
+        let start = |allow| {
+            copy_with_check(&state, &app, "m-1", "w1", |destination, _| {
+                assert!(destination.starts_with(state.join("worktrees")));
+                allow
+            })
+        };
+        let short = || Err("short of space".to_owned());
+        assert_eq!(start(short()), Err("short of space".to_owned()));
+        assert!(!state.join("worktrees").exists());
+        assert!(run(&app, &["branch", "--list", "vapor/m-1/w1"]).is_empty());
+        let started = start(Ok(())).unwrap();
+        assert_eq!(start(short()).unwrap(), started);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+    fn measure_the_checked_out_commit_including_sibling_folders() {
+        let (_dir, app, state) = bench();
+        std::fs::write(app.join("asset"), [0; 1024]).unwrap();
+        commit(&app, "Add an asset");
+        let web = app.join("web");
+        let check = |_: &Path, commit: &str| {
+            assert_eq!(checkout_bytes(&web, commit), Some(1028));
+            Ok(())
+        };
+        let first = copy_with_check(&state, &web, "m-1", "w1", check).unwrap();
+        run(
+            &app,
+            &[
+                "worktree",
+                "remove",
+                first.folder.parent().unwrap().to_str().unwrap(),
+            ],
+        );
+        std::fs::remove_file(app.join("asset")).unwrap();
+        commit(&app, "Drop asset from main");
+        let again = copy_with_check(&state, &web, "m-1", "w1", check).unwrap();
+        assert_eq!(first.from, again.from);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+    fn a_partial_clone_counts_the_files_it_has() {
+        let (dir, app, _) = bench();
+        std::fs::write(app.join("asset"), [0; 1024]).unwrap();
+        commit(&app, "Add an asset");
+        run(&app, &["config", "uploadpack.allowFilter", "true"]);
+        let from = format!("file://{}", app.display());
+        let filter = ["--filter=blob:none", "--sparse"];
+        run(
+            dir.path(),
+            &["clone", "-q", filter[0], filter[1], &from, "part"],
+        );
+        // The sparse checkout leaves out `web/a.txt`, so Git hasn't fetched it.
+        // An older Git fetches the file to measure it.
+        let bytes = checkout_bytes(&dir.path().join("part"), "HEAD");
+        assert!(matches!(bytes, Some(1024 | 1028)), "{bytes:?}");
+    }
+
+    #[test]
+    fn a_long_listing_has_the_same_sizes() {
+        let blob = "100644 blob 5626abf0f72e58d7a153368ba57db4c673c0e171";
+        let commit = "160000 commit 5626abf0f72e58d7a153368ba57db4c673c0e171";
+        let long = format!(
+            "{blob}    1024\tweb/7 8\n{commit}       -\tsub\n{blob}     BAD\tdocs/9\n{blob} 12345678\t\"odd\\tna\\nme 5\""
+        );
+        assert_eq!(sum_sizes(&long), Some(1024 + 12_345_678));
+        assert_eq!(sum_sizes(&format!("{blob}    ?\t1")), None);
+    }
+
+    #[test]
+    fn malformed_or_overflowing_sizes_are_unknown() {
+        assert_eq!(sum_sizes("0\n-\n4\n"), Some(4));
+        assert_eq!(sum_sizes("127\n?"), None);
+        assert_eq!(sum_sizes("18446744073709551615\n1"), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn every_file_contributes_once(sizes in proptest::collection::vec(proptest::option::of(proptest::prelude::any::<u64>()), 0..64)) {
+            let text = sizes.iter().map(|v| v.map_or_else(|| "-".into(), |v| v.to_string())).collect::<Vec<_>>().join("\n");
+            let total: u128 = sizes.into_iter().flatten().map(u128::from).sum();
+            proptest::prop_assert_eq!(sum_sizes(&text), u64::try_from(total).ok());
+        }
     }
 
     #[test]

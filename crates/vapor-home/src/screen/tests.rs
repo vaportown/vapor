@@ -1928,11 +1928,13 @@ fn in_view(stage: &mut Stage, ms: u64) -> Option<InView> {
             Effect::Ask(
                 _,
                 HomeRequest::Look {
+                    drafts,
                     sessions,
                     rows,
                     detail,
                 },
             ) => InView {
+                drafts,
                 sessions,
                 rows,
                 detail,
@@ -2007,6 +2009,7 @@ fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
     let look = |sessions: &[&str], rows: &[&str]| {
         let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
         Some(InView {
+            drafts: Vec::new(),
             detail: false,
             sessions: own(sessions),
             rows: own(rows),
@@ -2162,6 +2165,51 @@ fn act() -> impl Strategy<Value = Act> {
         2 => (0_usize..6, 0_usize..5).prop_map(|(part, items)| Act::Show(part, items)),
         3 => (0_u64..600).prop_map(Act::Wait),
     ]
+}
+
+// [screen.rows]
+#[test]
+fn a_short_inline_grid_keeps_the_selected_tile_on_redraw() {
+    for height in [12, 13] {
+        for resize_first in [true, false] {
+            let mut stage = Stage::new();
+            stage.act(Act::Open(USAGE, true), 1_000);
+            stage.screen.frame();
+            if resize_first {
+                stage.screen.resize(51, height);
+                stage.screen.frame();
+            }
+            stage.press(Code::Up, 1_000);
+            stage.screen.frame();
+            stage.press(Code::Down, 1_000);
+            stage.screen.frame();
+            if !resize_first {
+                stage.screen.resize(51, height);
+            }
+            let first = stage.screen.frame().clone();
+            assert_eq!(stage.screen.focus, Which::Sessions);
+            assert_eq!(
+                first.main().map(|i| first.rows[i].which),
+                Some(Which::Sessions)
+            );
+            assert_eq!(
+                first.rows.iter().any(|row| row.which == Which::Usage),
+                height == 13
+            );
+            stage.screen.stale = true;
+            assert_eq!(&first, stage.screen.frame());
+            stage.press(Code::Esc, 1_000);
+            assert_eq!(stage.screen.focus, Which::Prompt);
+            assert!(
+                stage
+                    .screen
+                    .frame()
+                    .rows
+                    .iter()
+                    .any(|row| row.which == Which::Usage)
+            );
+        }
+    }
 }
 
 proptest! {

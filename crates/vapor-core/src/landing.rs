@@ -19,8 +19,8 @@
 //!    [`MAX_AGE_SECS`], is `abandoned`.
 //! 5. Any failed or cancelled check on the head commit, required or not, makes the
 //!    landing `failed` until the head commit or base branch changes.
-//! 6. No check at all [`NO_CHECKS_SECS`] after the head commit was first seen
-//!    abandons the landing and says so once.
+//! 6. A workflow that needs action keeps the watch open. Otherwise the landing
+//!    allows [`NO_CHECKS_SECS`] for checks to appear on a new or unblocked head.
 //! 7. The merge is queued once every member of the required set passed, and never
 //!    for a draft, a blocking review, a pull request labelled [`HOLD_LABEL`],
 //!    or a landing registered to watch only.
@@ -73,6 +73,8 @@ const ADVISORY_FAILED_KEY: &str = "advisory_failed";
 const NO_CHECKS_KEY: &str = "no_checks";
 /// The detail of a landing whose pull request has merge conflicts.
 pub const CONFLICTING: &str = "has merge conflicts";
+/// GitHub may report this on a workflow before a check exists.
+pub const WORKFLOW_ACTION: &str = "GitHub Actions reports action_required";
 /// The detail of a landing that ended because [`MAX_AGE_SECS`] passed.
 const TIMED_OUT: &str = "timed out after 24 hours";
 
@@ -83,6 +85,7 @@ pub enum Bucket {
     Pass,
     Fail,
     Pending,
+    ActionRequired,
     Skipping,
     Cancel,
 }
@@ -95,6 +98,7 @@ impl Bucket {
         match word {
             "pass" => Self::Pass,
             "fail" => Self::Fail,
+            "action_required" => Self::ActionRequired,
             "skipping" => Self::Skipping,
             "cancel" => Self::Cancel,
             _ => Self::Pending,
@@ -199,6 +203,10 @@ pub struct PrView {
     /// The pull request has merge conflicts with its base branch (`CONFLICTING` or `DIRTY`).
     #[serde(default)]
     pub conflicting: bool,
+    /// An Actions run needs attention before GitHub publishes its checks.
+    #[serde(default)]
+    /// A missing read cannot clear a hold on the same commit and base.
+    pub action_required: Option<bool>,
     /// A review decision that prevents a new merge request.
     #[serde(default)]
     pub review: Option<ReviewBlock>,
@@ -264,6 +272,8 @@ pub enum NotifyKind {
     MergeFailed,
     /// The pull request has merge conflicts with its base branch.
     Conflicting,
+    /// The workflow needs attention and may resume on the same commit.
+    WorkflowAction,
 }
 
 impl NotifyKind {
@@ -278,6 +288,7 @@ impl NotifyKind {
             Self::NoChecks => NO_CHECKS_KEY,
             Self::MergeFailed => "merge_failed",
             Self::Conflicting => "conflicting",
+            Self::WorkflowAction => "workflow_action",
         }
     }
 }
@@ -346,6 +357,9 @@ pub enum Line<'a> {
     Conflicting {
         sha: &'a str,
     },
+    WorkflowAction {
+        sha: &'a str,
+    },
     Merged,
     AdvisoryFailed,
     NoChecks,
@@ -372,6 +386,9 @@ impl<'a> Line<'a> {
             Some(("rerun", rest)) => rest.split_once('/').map(|(sha, _)| Self::Rerun { sha }),
             Some((kind, sha)) if kind == merge_failed => Some(Self::MergeFailed { sha }),
             Some((kind, sha)) if kind == conflicting => Some(Self::Conflicting { sha }),
+            Some((kind, sha)) if kind == NotifyKind::WorkflowAction.as_str() => {
+                Some(Self::WorkflowAction { sha })
+            }
             Some(_) => None,
             None => match key {
                 MERGED_KEY => Some(Self::Merged),
@@ -490,6 +507,14 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                         }
                         Some(Line::MergeFailed { sha }) => {
                             on_head(sha) && (state.phase == LandingPhase::Checking || timed_out)
+                        }
+                        Some(Line::WorkflowAction { sha }) => {
+                            on_head(sha)
+                                && matches!(
+                                    state.phase,
+                                    LandingPhase::Checking | LandingPhase::Merging
+                                )
+                                && state.detail.starts_with(WORKFLOW_ACTION)
                         }
                         Some(Line::Conflicting { sha }) => {
                             on_head(sha)
@@ -636,7 +661,10 @@ pub struct LandingState {
     pub merged_head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_commit: Option<String>,
-    /// When `head_sha` was first seen.
+    /// The latest workflow result on this commit and base.
+    #[serde(default)]
+    workflow_held: bool,
+    /// When the head appeared or a held workflow resumed.
     #[serde(default)]
     pub sha_since: u64,
     #[serde(default)]
@@ -718,6 +746,7 @@ impl LandingState {
             merged_head: None,
             merge_commit: None,
             sha_since: now,
+            workflow_held: false,
             checks_passed: 0,
             checks_total: 0,
             detail: String::new(),
@@ -784,6 +813,7 @@ impl LandingState {
                             Line::Failed { sha: s }
                                 | Line::MergeFailed { sha: s }
                                 | Line::Conflicting { sha: s }
+                                | Line::WorkflowAction { sha: s }
                         ) if s == sha
                     )
                 }))
@@ -914,6 +944,7 @@ impl LandingState {
         }
         self.head_sha = sha;
         self.sha_since = now;
+        self.workflow_held = false;
         self.required_seen.clear();
         self.required_ready = false;
         self.stable = None;
@@ -978,6 +1009,12 @@ impl LandingState {
         if self.expire(now, out) || self.phase == LandingPhase::Advisory {
             return;
         }
+        let held = pr.action_required.unwrap_or(self.workflow_held)
+            || checks.iter().any(|c| c.bucket == Bucket::ActionRequired);
+        if self.workflow_held && !held {
+            self.sha_since = now;
+        }
+        self.workflow_held = held;
         let failure = worst(checks);
         if self.phase == LandingPhase::Failed {
             // Keep the original notification and log for this head and base.
@@ -1022,6 +1059,17 @@ impl LandingState {
             return;
         }
 
+        // A held workflow may have no checks for longer than the startup
+        // grace period. Keep the watch's original deadline and merge grant.
+        if self.workflow_held {
+            self.stable = None;
+            self.required_ready = false;
+            self.detail = WORKFLOW_ACTION.to_owned();
+            let key = self.head_notice(NotifyKind::WorkflowAction);
+            self.notify(key, NotifyKind::WorkflowAction, out);
+            return;
+        }
+
         if checks.is_empty()
             && self.phase == LandingPhase::Checking
             && now.saturating_sub(self.sha_since) >= NO_CHECKS_SECS
@@ -1042,14 +1090,14 @@ impl LandingState {
             .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL));
         let wait = if let Some(reason) = pr.review {
             reason.detail()
+        } else if hold {
+            "held by the hold label"
+        } else if pr.draft {
+            "draft"
         } else if !ready {
             ""
         } else if !self.merge {
             "checks passed"
-        } else if pr.draft {
-            "draft"
-        } else if hold {
-            "held by the hold label"
         } else if self.merge_blocked {
             "the merge could not be queued"
         } else {
@@ -1097,7 +1145,10 @@ impl LandingState {
         if !passed
             && (failure.is_none()
                 || !unique
-                || matches!(current.bucket, Bucket::Pending | Bucket::Skipping))
+                || matches!(
+                    current.bucket,
+                    Bucket::Pending | Bucket::ActionRequired | Bucket::Skipping
+                ))
         {
             return;
         }
@@ -1138,7 +1189,10 @@ impl LandingState {
     /// A poll with no failures can be partial, even when both counts match.
     /// A rerun can change the job URL but keeps its workflow and check name.
     fn rerun_detail(&self, checks: &[Check], conflicting: bool) -> &'static str {
-        if checks.iter().any(|c| c.bucket == Bucket::Pending) {
+        if checks
+            .iter()
+            .any(|c| matches!(c.bucket, Bucket::Pending | Bucket::ActionRequired))
+        {
             return RERUN_PENDING;
         }
         let passed = |failed: &Check| {
@@ -1223,7 +1277,9 @@ impl LandingState {
         // No check is failing on the merged commit, so any earlier failure on this head
         // passed on rerun and must not be reported as a failure on the merged commit.
         self.failed_check = None;
-        let running = checks.iter().any(|c| c.bucket == Bucket::Pending);
+        let running = checks
+            .iter()
+            .any(|c| matches!(c.bucket, Bucket::Pending | Bucket::ActionRequired));
         if running && now.saturating_sub(since) < ADVISORY_SECS {
             self.phase = LandingPhase::Advisory;
             self.detail.clear();
@@ -1330,7 +1386,7 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
 /// Seconds until the next poll, or `None` when the landing is over.
 ///
 /// A head commit is polled every 20 s for its first 5 minutes, every 30 s until
-/// 20 minutes, and every 60 s after; a merged pull request every 120 s. Forge
+/// 20 minutes, and every 60 s after. Merged PRs and held workflows poll every 120 s. Forge
 /// errors in a row double a 30 s wait up to 10 minutes.
 #[must_use]
 pub fn next_poll_secs(state: &LandingState, now: u64) -> Option<u64> {
@@ -1340,7 +1396,7 @@ pub fn next_poll_secs(state: &LandingState, now: u64) -> Option<u64> {
     if state.errors > 0 {
         return Some((30u64 << (state.errors - 1).min(5)).min(600));
     }
-    if state.phase == LandingPhase::Advisory {
+    if state.phase == LandingPhase::Advisory || state.detail.starts_with(WORKFLOW_ACTION) {
         return Some(120);
     }
     Some(match now.saturating_sub(state.sha_since) {
@@ -1485,6 +1541,13 @@ pub fn verify_step(
         _ => None,
     };
     let failing = poll.is_some_and(|(_, checks)| checks.iter().any(|c| c.bucket.failed()));
+    let held = poll.is_some_and(|(pr, checks)| {
+        let known = before.head_sha == pr.head_sha
+            && before.base_ref == pr.base_ref
+            && before.workflow_held;
+        pr.action_required.unwrap_or(known)
+            || checks.iter().any(|c| c.bucket == Bucket::ActionRequired)
+    });
     let mut merges = 0;
     let mut stops = 0;
     let mut recalls = 0;
@@ -1496,7 +1559,9 @@ pub fn verify_step(
                 let Some((pr, _)) = poll else {
                     return Err("a merge was queued without a poll".into());
                 };
-                let held = pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL));
+                if held {
+                    return Err("a merge was queued while a workflow needed attention".into());
+                }
                 if failing {
                     return Err("a merge was queued with a failed check on the head".into());
                 }
@@ -1511,7 +1576,7 @@ pub fn verify_step(
                 }
                 if pr.state != PrState::Open
                     || pr.draft
-                    || held
+                    || pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL))
                     || pr.auto_merge
                     || pr.in_merge_queue
                     || pr.conflicting
@@ -1578,6 +1643,13 @@ pub fn verify_step(
                             && poll.is_some_and(|(_, checks)| checks.is_empty())
                     }
                     NotifyKind::MergeFailed => matches!(seen, Observation::MergeFailed { .. }),
+                    NotifyKind::WorkflowAction => {
+                        matches!(after.phase, Checking | Merging)
+                            && after.detail == WORKFLOW_ACTION
+                            && !after.required_ready
+                            && held
+                            && poll.is_some_and(|(pr, _)| pr.state == PrState::Open)
+                    }
                     NotifyKind::Conflicting => {
                         after.phase == Checking
                             && poll
@@ -1729,6 +1801,7 @@ mod tests {
             auto_merge: false,
             in_merge_queue: false,
             conflicting: false,
+            action_required: Some(false),
             review: None,
         }
     }
@@ -2519,6 +2592,13 @@ mod tests {
             assert!(go(&mut s, poll(open(A), &passing, &["build"]), at).is_empty());
         }
         assert_eq!((s.phase, s.detail.as_str()), (Checking, "checks passed"));
+        // [sessions.live] A watch alone must keep a release hold visible.
+        let held = PrView {
+            labels: vec!["hold".into()],
+            ..open(A)
+        };
+        assert!(go(&mut s, poll(held, &passing, &["build"]), 1_060).is_empty());
+        assert_eq!(s.detail, "held by the hold label");
         // The daemon turns merging on: the next poll queues it.
         s.merge = true;
         assert_eq!(
@@ -3229,6 +3309,75 @@ mod tests {
         go(&mut s, Observation::Cancelled, 1_030);
         assert!(!s.timed_out() && s.phase == Abandoned);
         assert_eq!(judge_lines(&[&fail_a], LandingNow::Stored(&s)), [Stale]);
+    }
+
+    #[test]
+    // [land.commit] GitHub can hold a fork workflow before it creates any checks.
+    fn workflow_action_keeps_the_watch_and_respects_the_merge_request() {
+        use LineFate::{Stale, Type};
+        let key = format!("workflow_action/{A}");
+        for merge in [false, true] {
+            let mut s = new();
+            s.merge = merge;
+            let mut pr = open(A);
+            pr.action_required = Some(true);
+            let passed = [check("build", Bucket::Pass)];
+            assert_eq!(
+                go(&mut s, poll(pr.clone(), &[], &[]), 1_000),
+                [notify(&key, NotifyKind::WorkflowAction)]
+            );
+            let later = 1_000 + NO_CHECKS_SECS + 60;
+            assert!(go(&mut s, poll(pr.clone(), &[], &[]), later).is_empty());
+            assert_eq!(next_poll_secs(&s, later), Some(120));
+            assert_eq!(s.checks_total, 0);
+            // A restart and an unavailable workflow lookup cannot make a
+            // separate passing check clear this hold.
+            s = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            pr.action_required = None;
+            // A single logless failure skips the Actions read and needs
+            // confirmation. Its disappearance does not clear the workflow.
+            let transient = status("external", Bucket::Fail);
+            assert!(go(&mut s, poll(pr.clone(), &[transient], &[]), later).is_empty());
+            assert!(go(&mut s, poll(pr, &passed, &["build"]), later + 1).is_empty());
+            assert_eq!(s.phase, Checking);
+            assert!(!s.required_ready);
+            assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Type]);
+            // Approval can precede the first check by a poll.
+            assert!(go(&mut s, poll(open(A), &[], &[]), later + 2).is_empty());
+            assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Stale]);
+            let actions = go(&mut s, poll(open(A), &passed, &["build"]), later + 3);
+            assert_eq!(actions, if merge { vec![queue(A)] } else { vec![] });
+            assert!(s.required_ready);
+        }
+    }
+
+    #[test]
+    fn a_held_workflow_expires_and_cannot_move_with_a_new_base() {
+        let mut s = new();
+        let action = check("build", Bucket::ActionRequired);
+        let key = format!("workflow_action/{A}");
+        assert_eq!(
+            go(&mut s, poll(open(A), &[action], &[]), 1_000),
+            [notify(&key, NotifyKind::WorkflowAction)]
+        );
+        let mut expired = s.clone();
+        go(&mut expired, Observation::ForgeError, 1_001 + MAX_AGE_SECS);
+        assert!(expired.timed_out());
+        assert_eq!(
+            judge_lines(&[&key], LandingNow::Stored(&expired)),
+            [LineFate::Stale]
+        );
+        let other = PrView {
+            base_ref: "other".into(),
+            action_required: None,
+            ..open(A)
+        };
+        go(&mut s, poll(other, &[], &[]), 1_010);
+        assert!(!s.workflow_held);
+        assert_eq!(
+            judge_lines(&[&key], LandingNow::Stored(&s)),
+            [LineFate::Stale]
+        );
     }
 
     #[test]

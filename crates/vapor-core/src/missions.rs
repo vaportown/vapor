@@ -133,8 +133,8 @@ pub struct Manager {
     pub started_through: u64,
     /// Entries a successful turn read beyond a gap in the log.
     pub read_ahead: BTreeSet<u64>,
-    /// Results of retired scheduled workers. Show them at the next review
-    /// without starting a review when the worker leaves the record.
+    /// Results of retired scheduled workers. Retirement must not turn a routine
+    /// result into a request for review.
     pub scheduled_results: Vec<u64>,
     /// The manager's status while the screen explains the hourly wait.
     pub before_hourly_wait: Option<String>,
@@ -258,7 +258,7 @@ pub struct Worker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weaker: Option<String>,
     pub brief: String,
-    /// The schedule started it. Its result needs no turn of the manager.
+    /// The schedule started it. Only auto-stop needs a review of a routine result.
     #[serde(default)]
     pub scheduled: bool,
     pub stage: Stage,
@@ -882,7 +882,7 @@ pub fn model_for(allowed: &[Family], default: Option<Family>) -> Family {
 /// Both the manager's instructions and the check on its answer use this rule.
 pub fn may_hire(allowed: &[Family], usual: Family, model: Family) -> bool {
     if model.client() == Client::OpenCode {
-        return allowed.contains(&model);
+        return model != Family::DeepSeek && allowed.contains(&model);
     }
     if !allowed.is_empty() && !allowed.contains(&model) {
         return false;
@@ -919,6 +919,10 @@ pub fn available_worker(
     rows: &[ModelRow],
     allowed: &[Family],
 ) -> Started {
+    // Reject a retired request at launch instead of assigning its work to another login.
+    if wanted.family == Family::DeepSeek {
+        return wanted.clone();
+    }
     let candidates = rows.iter().flat_map(|row| &row.models).filter_map(|model| {
         let family = model.family;
         if model.room != vapor_proto::home::Room::Ready
@@ -1581,7 +1585,7 @@ impl<'a> Work<'a> {
             m.look_at = mission.check_at.or(m.look_at);
         }
         // [missions.start-once] The first due worker already has its assignment.
-        // Leave the manager asleep unless a problem or a message wakes it.
+        // Leave the manager asleep until an entry requests a review.
         if m.look_at.is_none() && mission.run_at.is_some() && mission.effort.is_some() {
             m.look_at = Some(now + 7 * DAY);
         }
@@ -2084,6 +2088,16 @@ impl<'a> Work<'a> {
             }
             return;
         }
+        let model = model_for(&mission.models, Some(self.view.seen.usual));
+        if model == Family::DeepSeek {
+            self.line(
+                Author::Vapor,
+                EntryKind::Problem,
+                "DeepSeek Flash is unavailable. Choose another model for this schedule.".into(),
+                None,
+            );
+            return;
+        }
         for i in 0..self.step.manager.workers.len() {
             let worker = &self.step.manager.workers[i];
             if !worker.scheduled || worker.ended() {
@@ -2096,7 +2110,6 @@ impl<'a> Work<'a> {
             }
             self.end(i, Why::MadeRoom);
         }
-        let model = model_for(&mission.models, Some(self.view.seen.usual));
         let name = self.hire(model, mission.effort, &mission.brief, true);
         let effort = mission
             .effort
@@ -2238,19 +2251,24 @@ impl<'a> Work<'a> {
             EntryKind::Answer | EntryKind::Message | EntryKind::Problem => {
                 e.author != Author::Manager
             }
-            // Wait until the worker has finished its turn. The schedule's workers need nobody.
+            // [missions.stop] A scheduled result can meet the brief. Wait for the
+            // worker to finish before asking the manager to decide.
             EntryKind::Result => {
-                if self.step.manager.scheduled_results.contains(&e.seq) {
+                if self
+                    .seen(e.session.as_ref())
+                    .is_some_and(|s| s.doing == Doing::Working)
+                {
                     return false;
                 }
-                let workers = &self.step.manager.workers;
-                let its = workers
-                    .iter()
-                    .find(|w| e.session.is_some() && w.session == e.session);
-                let works = self
-                    .seen(e.session.as_ref())
-                    .is_some_and(|s| s.doing == Doing::Working);
-                !works && !its.is_some_and(|w| w.scheduled)
+                if self.view.mission.auto_stop.is_some() {
+                    return true;
+                }
+                let manager = &self.step.manager;
+                !manager.scheduled_results.contains(&e.seq)
+                    && !manager
+                        .workers
+                        .iter()
+                        .any(|w| w.scheduled && e.session.is_some() && w.session == e.session)
             }
             EntryKind::Decision => e.author == Author::Person && !permission(e),
             EntryKind::Note | EntryKind::Question => false,

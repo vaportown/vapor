@@ -16,6 +16,56 @@ use vapor_store::landings::{LandingSave, NewLanding};
 
 const URL: &str = "https://github.com/o/r/pull/7";
 
+// [sessions.live] A held workflow can have zero checks or an earlier merge request.
+#[test]
+fn workflow_action_takes_precedence_over_check_and_merge_progress() {
+    for (phase, queued) in [
+        (LandingPhase::Checking, false),
+        (LandingPhase::Merging, false),
+        (LandingPhase::Merging, true),
+    ] {
+        let mut watch = vapor_store::landings::SessionLanding {
+            session: "one".into(),
+            repo: "o/r".into(),
+            pr: 7,
+            phase,
+            queued,
+            cancelling: false,
+            state_json: json!({"detail": vapor_core::landing::WORKFLOW_ACTION}).to_string(),
+        };
+        assert_eq!(
+            landing_line(&watch).as_deref(),
+            Some("CI needs action on o/r#7")
+        );
+        watch.cancelling = true;
+        assert_eq!(landing_line(&watch).as_deref(), Some("o/r#7 cancelling"));
+    }
+}
+
+// [sessions.live] A failed watch can stay open during a successful rerun.
+#[test]
+fn a_rerun_reports_its_latest_checks_without_copying_forge_text() {
+    use vapor_core::landing::{RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING};
+    for (detail, expected) in [
+        (RERUN_CONFLICT, "checks passed, merge conflicts"),
+        (RERUN_INCOMPLETE, "rerun incomplete"),
+        (RERUN_PASSED, "rerun passed"),
+        (RERUN_PENDING, "rerunning checks"),
+        ("an untrusted job name", "checks failed"),
+    ] {
+        let watch = vapor_store::landings::SessionLanding {
+            session: "one".into(),
+            repo: "o/r".into(),
+            pr: 7,
+            phase: LandingPhase::Failed,
+            queued: false,
+            cancelling: false,
+            state_json: json!({"detail": detail}).to_string(),
+        };
+        assert_eq!(landing_line(&watch), Some(format!("o/r#7 {expected}")));
+    }
+}
+
 /// A forge with one pull request and its checks.
 struct OnePull(Mutex<(PrView, Vec<Bucket>)>);
 
@@ -132,6 +182,7 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
         auto_merge: false,
         in_merge_queue: false,
         conflicting: false,
+        action_required: Some(false),
         review: None,
     };
     let forge = Arc::new(OnePull(Mutex::new((pull, Vec::new()))));

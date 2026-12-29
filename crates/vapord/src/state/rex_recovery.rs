@@ -322,6 +322,7 @@ fn reopen(
     task.state = TaskState::Launching;
     task.headline = crate::tasks::REOPENING.into();
     task.facets.remove(actions::ENDED);
+    task.facets.remove(crate::home::finish::FACET);
     // Manual resume looks for an owner under this same lock. A fast claim
     // may precede the first native ID report or the sweep that records it.
     crate::tasks::note_conversation(task, task.provider, account, Some(conversation));

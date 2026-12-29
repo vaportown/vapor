@@ -24,7 +24,7 @@ OpenCode starts in auto mode by default, honoring Vapor's approval, continuation
   --auto       Launch OpenCode in auto-approval mode
   --approvals MODE  Override approvals for this session (auto, review, or off)
   --no-auto-approve Ask for each tool request in OpenCode
-  --no-auto-continue Stop automatic continuation on output limits
+  --no-auto-continue Disable retries and stop at the output limit
   login        Connect OpenRouter in your browser
   credits      Add OpenRouter credits in a private payment window
   budget USD   Set a weekly allowance on this computer, or use off

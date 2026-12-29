@@ -16,7 +16,9 @@ use axum::{
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-use vapor_proto::chapters::{ChapterQuery, FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};
+use vapor_proto::chapters::{
+    ChapterQuery, FAILED_TURN, INTERRUPTED_TURN, NOTICE_TURN, OVERSIZED_TURN, SummaryObservation,
+};
 use vapor_providers::mission_routing::SummaryCheck;
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
@@ -566,6 +568,7 @@ pub(crate) fn outcome(meta: &serde_json::Value) -> Option<Outcome> {
         ("oversized", "Completed") => Some(Outcome::Local(OVERSIZED_TURN)),
         ("terminal", "Interrupted") => Some(Outcome::Local(INTERRUPTED_TURN)),
         ("terminal", "Failed") => Some(Outcome::Local(FAILED_TURN)),
+        ("terminal", "Notice") => Some(Outcome::Local(NOTICE_TURN)),
         _ => None,
     }
 }
@@ -638,7 +641,6 @@ async fn advance(
         earlier: None,
     };
     let (binding, sid) = chapters::binding(state, &q).await.ok()??;
-    use vapor_proto::chapters::SummaryObservation;
     let Some(wrapper) = binding.wrapper.as_deref() else {
         return Some(Progress::Done);
     };
@@ -718,16 +720,7 @@ async fn advance(
     {
         Ok(outcome) if n + 1 < rows.len() => (Progress::Next, outcome),
         Ok(outcome) => (Progress::CaughtUp, outcome),
-        Err("budget") => (Progress::Capacity, SummaryObservation::WaitingForFuel),
-        Err("price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED) => {
-            (Progress::Capacity, SummaryObservation::Unavailable)
-        }
-        Err("login" | "capacity" | "meter") => {
-            (Progress::Capacity, SummaryObservation::WaitingForCapacity)
-        }
-        Err("model") => (Progress::Capacity, SummaryObservation::WaitingForModel),
-        Err("source" | "predecessor") => return None,
-        Err(_) => (Progress::Done, SummaryObservation::Unavailable),
+        Err(reason) => after_failure(reason)?,
     };
     state
         .summary_checks()
@@ -736,6 +729,22 @@ async fn advance(
         crate::home::sessions::summarized(state, &w.record).await;
     }
     Some(progress)
+}
+
+// The turn keeps its place in the queue only for a reason named here.
+fn after_failure(reason: &str) -> Option<(Progress, SummaryObservation)> {
+    Some(match reason {
+        "budget" => (Progress::Capacity, SummaryObservation::WaitingForFuel),
+        "price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED => {
+            (Progress::Capacity, SummaryObservation::Unavailable)
+        }
+        "login" | "capacity" | "credits" | "meter" => {
+            (Progress::Capacity, SummaryObservation::WaitingForCapacity)
+        }
+        "model" => (Progress::Capacity, SummaryObservation::WaitingForModel),
+        "source" | "predecessor" => return None,
+        _ => (Progress::Done, SummaryObservation::Unavailable),
+    })
 }
 
 // A failed price lookup must stay retryable. Only a definite above-cap
@@ -882,6 +891,9 @@ async fn a_quiet_screen_learns_when_the_summary_warning_changes() {
 fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
     let mut row = json!({"action":"terminal", "status":"Interrupted"});
     assert!(matches!(outcome(&row), Some(Outcome::Local(s)) if s.contains("interrupted")));
+    row["status"] = json!("Notice");
+    assert_eq!(outcome(&row), Some(Outcome::Local(NOTICE_TURN)));
+    assert!(!vapor_proto::chapters::has_original(NOTICE_TURN));
     row["status"] = json!("Failed");
     assert!(matches!(outcome(&row), Some(Outcome::Local(s)) if s.contains("failed")));
     row["status"] = json!("Completed");
@@ -895,7 +907,7 @@ fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
     assert_eq!(outcome(&row), Some(Outcome::Completed));
     row["segments"] = json!([]);
     assert_eq!(outcome(&row), None);
-    for state in ["Failed", "Interrupted", "Working", "Unknown"] {
+    for state in ["Notice", "Failed", "Interrupted", "Working", "Unknown"] {
         assert_eq!(outcome(&json!({"action":"ready","status":state})), None);
         assert_eq!(outcome(&json!({"action":"oversized","status":state})), None);
     }
@@ -903,6 +915,23 @@ fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
         outcome(&json!({"action":"suppress","status":"Failed"})),
         None
     );
+}
+
+#[test]
+fn a_turn_keeps_its_place_while_no_login_can_write() {
+    for reason in ["login", "capacity", "credits", "meter"] {
+        assert!(
+            matches!(
+                after_failure(reason),
+                Some((Progress::Capacity, SummaryObservation::WaitingForCapacity))
+            ),
+            "{reason}"
+        );
+    }
+    assert!(matches!(
+        after_failure("unqualified"),
+        Some((Progress::Done, SummaryObservation::Unavailable))
+    ));
 }
 
 #[test]

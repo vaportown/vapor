@@ -83,22 +83,35 @@ def one_week(home):
 
 @journey("settings.now", limit=90)
 def settings(home):
-    """In a pane of 80 by 24 the whole list is in view. The person changes two of its rows, and Vapor has both at once."""
+    """In a pane of 80 by 24 the person opens Usage and changes two settings. Vapor applies both at once."""
     home.login("claude")
+    home.window = (80, 24)
     home.begin()
     me = home.screen()
-    me.size(80, 24)
-    me.tap("Settings")
-    me.sees("Model quality", "limits sooner.", "[✓] Renew sign-ins")
+    me.size(*home.window)
+    me.tap("USAGE")
+    me.sees(" ana ", "Add a login…")
+    me.tap("Settings", row=-1)
+    me.sees("New sessions", "close")
     me.picture("settings")
+    me.key("end")
+    me.sees("[✓] Renew sign-ins")
     me.tap("Renew sign-ins")
     me.sees("[ ] Renew sign-ins", "Enter turn on")
+    me.key("home")
+    me.tap("New sessions")
+    me.sees("Default effort Best")
+    me.tap("Default effort")
+    me.sees("(•) Best", "( ) Balanced", "Models use medium effort when available.")
     me.tap("Balanced")
+    me.sees("Default effort Balanced")
+    # The save confirmation can repeat “Default effort” above the menu.
+    me.tap("Default effort", row=-1)
     me.sees("(•) Balanced", "( ) Best")
     me.picture("changed")
     said = home.vapor("settings")
     home.check("on renew-sign-ins" not in " ".join(said.split()) and "Balanced" in said, f"`vapor settings` says {said}")
-    me.key("esc")
+    me.key("esc", "esc", "esc")
     me.sees(" ana ", "Add a login…")
 
 

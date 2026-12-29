@@ -128,10 +128,16 @@ fn confirm_start(
             "This request may have started. Check Sessions before trying again.",
         )
     };
-    let started = Started::of(task).ok_or_else(conflict)?;
+    // [prompt.start] The active choice follows the model in the pane.
+    // Older starts saved only a flag and kept the original choice there.
+    let started = match task.facets.get(OPENROUTER_START) {
+        Some(Value::Bool(true)) => Started::of(task),
+        Some(value) => serde_json::from_value::<Started>(value.clone()).ok(),
+        None => None,
+    }
+    .ok_or_else(conflict)?;
     let release = started.release.as_deref().ok_or_else(conflict)?;
-    if task.facets.get(OPENROUTER_START) != Some(&Value::Bool(true))
-        || task.prompt != new.prompt
+    if task.prompt != new.prompt
         || task.cwd != new.folder
         || task
             .facets
@@ -750,7 +756,7 @@ fn record(state: &DaemonState, id: String, new: NewSession) -> Result<TaskRecord
     };
     let mut started = Started::new(new.family, effort);
     if let Some(id) = new.openrouter_model {
-        if new.family != Family::OpenRouter {
+        if new.family != Family::OpenRouter || vapor_core::choice::deepseek_flash(id.as_str()) {
             return Err(No::new(
                 Refusal::Failed,
                 "Choose an OpenRouter model in Search OpenRouter.",
@@ -810,7 +816,7 @@ fn pin_openrouter(
             "retries": review.continue_turns
         }),
     );
-    task.facets.insert(OPENROUTER_START.into(), true.into());
+    task.facets.insert(OPENROUTER_START.into(), json!(started));
     Ok(())
 }
 
@@ -996,6 +1002,15 @@ async fn session_program(state: &DaemonState) -> Result<String, No> {
         .map_err(|why| No::new(Refusal::Failed, why))
 }
 
+fn note_opening(task: &mut TaskRecord, group: &str, block: &str) {
+    if task.rex_block.is_none()
+        || task.rex_block.as_deref() == Some(block) && task.rex_session.is_empty()
+    {
+        task.rex_session = group.to_owned();
+        task.rex_block = Some(block.to_owned());
+    }
+}
+
 /// Opens the pane of a session whose record is written. The record has the key, so Rex opens
 /// one pane even when Vapor asks again after a lost answer.
 async fn launch(
@@ -1066,10 +1081,7 @@ async fn launch(
     }
     let change = |task: &mut TaskRecord| match &opened {
         // The wrapper may have told Vapor first.
-        Ok(Opened::Pane { group, block }) if task.rex_block.is_none() => {
-            task.rex_session.clone_from(group);
-            task.rex_block = Some(block.clone());
-        }
+        Ok(Opened::Pane { group, block }) => note_opening(task, group, block),
         Err(no) if task.session_id.is_none() => {
             task.state = TaskState::Failed;
             task.headline = if no.0 == Refusal::Changed {
@@ -1650,6 +1662,7 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     for facet in [
         RESUME_FACET,
         ENDED,
+        super::finish::FACET,
         MISSION_KEY,
         crate::tasks::STAND_IN,
         vapor_proto::dispatch::Launched::FACET,

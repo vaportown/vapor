@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! `vapor msg`: session-to-session messaging with `/btw` side-chat and replies.
+//! `vapor msg`: messages from one session to another, and the replies.
 
 use crate::VaporClient;
 use vapor_proto::{MessageDeliveryMode, ReplySessionMessageRequest, SendSessionMessageRequest};
@@ -12,7 +12,9 @@ const HELP: &str = "Ask another Vapor session on this host a question or send a 
   vapor msg reply <correlation-id> <message...> [--mode btw|main] [--from <session-id>] [--json]
 
 Delivery modes
-  btw     Ask via `/btw` if supported, otherwise wait for a free main prompt (default).
+  btw     Ask during a turn (default). Codex and Antigravity answer on the side with `/btw`.
+          Claude Code reads the message with its next tool result, or as its next prompt
+          if the turn ends first.
   main    Wait until the foreground turn ends and the prompt is free.
   urgent  Flag a blocker during a turn. All modes wait while a person types or reviews a prompt.
 

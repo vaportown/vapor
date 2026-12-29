@@ -16,7 +16,8 @@ without one it works for three seconds and says "Done.".
   ["helpers", [["words", seconds], …], "command"]  Claude's agents in the background, and a shell that runs on
 `Home.tell` replaces the steps while it runs.
 
-Who is signed in and how much is used comes from trial.json in the login's own folder. There, `free` is when a free reset ends."""
+Who is signed in and how much is used comes from trial.json in the login's own folder. There, `free` is when a free reset ends,
+and `credits` is what Codex reports about paid credits."""
 import base64, codecs, contextlib, datetime, fcntl, json, os, re, secrets, select, shlex, shutil, signal, socket, subprocess, sys, termios, textwrap, time, tty, uuid
 
 NAME, ARGS = sys.argv[1], sys.argv[2:]
@@ -291,7 +292,7 @@ def codex_server():
             full = max(used("five"), used("week")) >= 100
             meter = {"limitId": "codex", "primary": {"usedPercent": used("five"), "resetsAt": reset("five", 9000), "windowDurationMins": 300},
                      "secondary": {"usedPercent": used("week"), "resetsAt": reset("week", 300000), "windowDurationMins": 10080},
-                     "credits": {"hasCredits": False, "unlimited": False, "balance": "0"}, "planType": LOGIN.get("plan", "pro"),
+                     "credits": LOGIN.get("credits") or {"hasCredits": False, "unlimited": False, "balance": "0"}, "planType": LOGIN.get("plan", "pro"),
                      "rateLimitReachedType": "rate_limit_reached" if full else None}
             if LOGIN.get("per_token"):  # It has no limits to tell. Nobody has recorded this answer.
                 meter.update(primary=None, secondary=None)

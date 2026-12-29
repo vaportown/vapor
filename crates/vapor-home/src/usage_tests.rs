@@ -1491,11 +1491,11 @@ fn row_about_files(id: &str, home: &Home, cx: &Cx) -> String {
 #[test]
 fn a_login_says_whose_instructions_and_tools_it_has() {
     let mut home = sharing(Files::Shared, Files::Separate);
-    for width in [40, 80, 120] {
+    for width in [40, 60, 80, 120] {
         let says = |id: &str| row_about_files(id, &home, &cx(width));
         assert_eq!(says("claude-a"), "its own instructions and tools");
         assert_eq!(says("claude-b"), "the instructions and tools of Claude A");
-        let alone = "its own instructions and tools. No session moves here or away.";
+        let alone = "its own instructions and tools. Shared guidance is off. No session moves here or away.";
         assert_eq!(says("claude-c"), alone);
     }
     // Vapor doesn't have the first login any more, and this one waits for a session.
@@ -1510,57 +1510,59 @@ fn a_login_says_whose_instructions_and_tools_it_has() {
 #[test]
 fn keeping_a_login_separate_and_sharing_it_ask_first() {
     let home = sharing(Files::Shared, Files::Separate);
-    let pane = cx(100);
-    let open = |id: &str| {
-        let mut part = Usage::default();
-        part.tap(&Tap(format!("login {id}")), &home, &pane);
-        part
-    };
-    let answer = |part: &mut Usage, pill: &str, question: &str, yes: &str| {
-        let at = pills(part, &home, &pane)
-            .iter()
-            .position(|p| p.trim_start_matches('>') == pill);
-        press(part, &home, &pane, &vec![Code::Right; at.unwrap()]);
-        press(part, &home, &pane, &[Code::Enter]);
-        let shown = part.lines(&home, &pane);
-        let asks = shown.iter().filter(|line| line.asks).map(Line::text);
-        let asks = asks.collect::<Vec<_>>().join(" ");
-        assert!(asks.starts_with(question), "{asks}");
-        assert_eq!(
-            pills(part, &home, &pane),
-            [format!(">{yes}"), "Not now".to_owned()]
-        );
-        self::asks(press(part, &home, &pane, &[Code::Enter]))
-    };
-    let ask = |id: &str, act| HomeRequest::Login { id: id.into(), act };
+    for width in [40, 60, 80, 100] {
+        let pane = cx(width);
+        let open = |id: &str| {
+            let mut part = Usage::default();
+            part.tap(&Tap(format!("login {id}")), &home, &pane);
+            part
+        };
+        let answer = |part: &mut Usage, pill: &str, question: &str, yes: &str| {
+            let at = pills(part, &home, &pane)
+                .iter()
+                .position(|p| p.trim_start_matches('>') == pill);
+            press(part, &home, &pane, &vec![Code::Right; at.unwrap()]);
+            press(part, &home, &pane, &[Code::Enter]);
+            let shown = part.lines(&home, &pane);
+            let asks = shown.iter().filter(|line| line.asks).map(Line::text);
+            let asks = asks.collect::<Vec<_>>().join(" ");
+            assert!(asks.starts_with(question), "{asks}");
+            assert_eq!(
+                pills(part, &home, &pane),
+                [format!(">{yes}"), "Not now".to_owned()]
+            );
+            self::asks(press(part, &home, &pane, &[Code::Enter]))
+        };
+        let ask = |id: &str, act| HomeRequest::Login { id: id.into(), act };
 
-    let mut part = open("claude-b");
-    let question = "Keep Claude B separate? No session moves here or away then, and it gets its \
+        let mut part = open("claude-b");
+        let question = "Keep Claude B separate? Shared guidance and automatic switches stop here. It gets its \
                     own instructions and tools back.";
-    let separate = answer(&mut part, "Keep separate…", question, "Keep separate");
-    assert_eq!(separate, ask("claude-b", LoginAct::KeepSeparate));
-    // Afterwards the page says what changed.
-    assert_eq!(
-        part.reply_to(&separate, HomeReply::Done, &home, &pane),
-        Did::Done
-    );
-    assert_eq!(part.step, Some(Step::Menu));
+        let separate = answer(&mut part, "Keep separate…", question, "Keep separate");
+        assert_eq!(separate, ask("claude-b", LoginAct::KeepSeparate));
+        // Afterwards the page says what changed.
+        assert_eq!(
+            part.reply_to(&separate, HomeReply::Done, &home, &pane),
+            Did::Done
+        );
+        assert_eq!(part.step, Some(Step::Menu));
 
-    let question = "Keep Claude A separate? No session moves here or away then, and Claude B \
+        let question = "Keep Claude A separate? Shared guidance and automatic switches stop here. Claude B \
                     gets its own instructions and tools back.";
-    answer(
-        &mut open("claude-a"),
-        "Keep separate…",
-        question,
-        "Keep separate",
-    );
+        answer(
+            &mut open("claude-a"),
+            "Keep separate…",
+            question,
+            "Keep separate",
+        );
 
-    let mut part = open("claude-c");
-    assert!(!pills(&part, &home, &pane).contains(&"Keep separate…".to_owned()));
-    let question = "Use the instructions and tools of Claude A? Vapor keeps what Claude C has of \
-                    its own in the folder before-sharing, and sessions can move here and away.";
-    let share = answer(&mut part, "Share…", question, "Share");
-    assert_eq!(share, ask("claude-c", LoginAct::Share));
+        let mut part = open("claude-c");
+        assert!(!pills(&part, &home, &pane).contains(&"Keep separate…".to_owned()));
+        let question = "Use the instructions and tools of Claude A? Vapor saves Claude C’s files in \
+                    before-sharing. Shared guidance and automatic switches resume.";
+        let share = answer(&mut part, "Share…", question, "Share");
+        assert_eq!(share, ask("claude-c", LoginAct::Share));
+    }
 }
 
 #[test]
@@ -1760,13 +1762,11 @@ fn the_settings_take_the_place_of_the_logins() {
     let (home, pane) = (busy(), cx(50));
     let mut part = settings(&home, &pane);
     let alone = Cx { room: None, ..pane };
-    // In a pane of 24 rows, each has one, and two sentences that nobody may miss.
+    // The shortest list keeps the approval, local model, session closing, and summary notices.
     assert_eq!(
         text(&part.lines(&home, &alone)),
-        " R  Review setup   L  Local models
- Model quality for new sessions
->(•) Best   Opus max, Astra persistent, Neon xhigh.
- ( ) Balanced  Opus, Astra, and Neon at medium.
+        ">N   New sessions
+ R  Review setup   L  Local models
 
  Vapor does these without asking.
  [✓] Claim usage resets
@@ -1780,6 +1780,10 @@ fn the_settings_take_the_place_of_the_logins() {
  [✓] Run Vapor Shepherd
  [ ] Local question hints
      Send question lines to local Ollama.
+ [ ] Close finished sessions
+     After one idle minute in a background Rex
+     pane. Done shows the same reply from the
+     saved conversation.
  [✓] Summarize sessions
      Session text goes to Claude, Codex, or
      Antigravity, at most 20 cents a day.
@@ -1801,14 +1805,14 @@ fn the_settings_take_the_place_of_the_logins() {
     assert_eq!(heading(50), words);
     assert_eq!(heading(37), "Settings  Esc close");
     let foot = |part: &Usage, cx: &Cx| crate::settings::tests::foot(part.foot(&home, cx), cx.width);
-    assert_eq!(foot(&part, &alone), "The models think as long as they can.");
+    assert_eq!(foot(&part, &alone), "Choose models and effort.  ↵ open");
     press(&mut part, &home, &pane, &[Code::Down, Code::Down]);
     assert_eq!(
         foot(&part, &alone),
         "Free ones only, never paid ones.  ↵ off"
     );
     // With more rows, the list has that sentence itself, and the last row goes on from there.
-    let more = Cx { rows: 31, ..alone };
+    let more = Cx { rows: 35, ..alone };
     assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
     let then = "Claimed at a limit, or before they expire.  ↵ off";
     assert_eq!(foot(&part, &more), then);
@@ -1913,26 +1917,6 @@ fn a_change_is_sent_at_once_and_shows_when_the_daemon_has_it() {
     part.changed(&home, &pane);
     assert_eq!(row(&part, &home, 2), "[ ] Claim usage resets");
 
-    // One of the qualities is always chosen, and only the other one has something to send.
-    let quality = |quality| HomeRequest::Set {
-        to: Default::default(),
-        quality: Some(quality),
-        local_model: None,
-        confirm: false,
-    };
-    for code in [Code::Enter, Code::Char(' ')] {
-        let mut part = settings(&home, &pane);
-        assert_eq!(press(&mut part, &home, &pane, &[code]), Did::Done);
-        let balanced = asks(press(&mut part, &home, &pane, &[Code::Down, code]));
-        assert_eq!(balanced, quality(Quality::Balanced));
-        part.reply_to(&balanced, HomeReply::Done, &home, &pane);
-        assert_eq!(listed(&part, &home)[..2], ["( ) Best", "> (•) Balanced"]);
-        let best = asks(press(&mut part, &home, &pane, &[Code::Up, code]));
-        assert_eq!(best, quality(Quality::Best));
-    }
-    let tap = |tap: &str| settings(&home, &pane).tap(&Tap(tap.into()), &home, &pane);
-    assert_eq!(asks(tap("balanced")), quality(Quality::Balanced));
-    assert_eq!(tap("best"), Did::Done);
     // There is nothing to the sides of a row.
     for code in [Code::Left, Code::Right] {
         let did = press(&mut settings(&home, &pane), &home, &pane, &[code]);
@@ -1981,11 +1965,11 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
         assert_eq!(marked.len(), 1);
         marked.concat()
     };
-    let (first, last) = ("> (•) Best", "> [✓] Renew sign-ins");
+    let (first, last) = ("> N   New sessions", "> [✓] Renew sign-ins");
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 13]), Did::Done);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 14]), Did::Done);
     assert_eq!(at(&part, &home), last);
     press(&mut part, &home, &pane, &[Code::Home]);
     assert_eq!(at(&part, &home), first);
@@ -2003,7 +1987,8 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     let rows = &mut home.settings.rows;
     rows.retain(|row| row.setting != Setting::SummarizeSessions);
     part.changed(&home, &pane);
-    assert_eq!(at(&part, &home), "> [✓] Approve routine permissions");
+    assert_eq!(at(&part, &home), first);
+    press(&mut part, &home, &pane, &[Code::Down, Code::Down]);
     assert_eq!(
         asks(press(&mut part, &home, &pane, &[Code::Enter])),
         set(Setting::ApprovePermissions, false)
@@ -2024,7 +2009,7 @@ fn the_settings_close_only_when_there_is_nothing_to_set() {
         &[Code::Left, Code::Right, Code::Enter],
     );
     let shown = listed(&part, &home);
-    assert_eq!(shown.len(), 13);
+    assert_eq!(shown.len(), Setting::ALL.len() + Quality::ALL.len());
     part.reply_to(&add, HomeReply::Done, &home, &pane);
     assert_eq!(listed(&part, &home), shown);
 
@@ -2054,8 +2039,8 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         let blank = lines.iter().filter(|line| is_blank(line)).count();
         (lines.len(), blank)
     };
-    // One after the quality, one under the words above the switches, and one between them.
-    let (all, close, short) = ((42, 12), (31, 1), (23, 1));
+    // One after the shortcuts, one under the words above the switches, and one between them.
+    let (all, close, short) = ((44, 13), (32, 1), (25, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -2064,19 +2049,19 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(42), all),
-        (low(41), close),
-        (low(31), close),
-        (low(30), short),
+        (low(44), all),
+        (low(43), close),
+        (low(32), close),
+        (low(31), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 42), all),
-        (tall(48, 41), close),
+        (tall(48, 44), all),
+        (tall(48, 43), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");
     }
-    // On a phone, each quality has space above it, too.
-    assert_eq!(rows(&alone(20, 37)).1, 14);
+    // On a phone, each shortcut has space above it, too.
+    assert_eq!(rows(&alone(20, 37)).1, 15);
 }
 
 #[test]
@@ -2104,7 +2089,9 @@ fn local_models_shortcut_and_tap_open_setup_and_fit_all_widths() {
         let mut part = Usage::default();
         part.tap(&Tap(crate::controls::SETTINGS.into()), &home, &pane);
         assert!(part.open());
-        let top = &part.lines(&home, &pane)[0];
+        let rows = part.lines(&home, &pane);
+        let top = rows.iter().find(|row| row.key == settings::REVIEW).unwrap();
+        assert!(rows.iter().any(|row| row.key == defaults::OPEN));
         let cells: usize = top.left.iter().map(Piece::width).sum();
         assert!(cells <= usize::from(width), "{width}: {}", top.text());
         if width < 34 {
@@ -2715,4 +2702,170 @@ fn a_team_policy_closes_login_settings_and_rejects_old_taps() {
     part.changed(&home, &pane);
     assert!(!part.open());
     assert!(!part.lines(&home, &pane).is_empty());
+}
+
+// [settings.now] [prompt.default] [screen.widths]
+#[test]
+fn home_and_each_subscription_have_independent_choices() {
+    use vapor_proto::home::{DefaultEdit, Effort, Family};
+    for width in [40, 60, 80] {
+        let pane = cx(width);
+        let mut home = busy();
+        home.choices.personal.revision = "before".into();
+        home.choices.personal.models = vec![Family::Sol, Family::Opus];
+        home.choices.personal.efforts = vec![(Family::Opus, Effort::Low)];
+        let mut part = settings(&home, &pane);
+        let click = |part: &mut Usage, label: &str| {
+            let lines = part.lines(&home, &pane);
+            let tap = lines
+                .iter()
+                .find(|l| l.text().contains(label))
+                .and_then(|l| l.tap.as_ref())
+                .unwrap_or_else(|| panic!("missing {label}\n{}", text(&lines)));
+            part.tap(tap, &home, &pane)
+        };
+        assert_eq!(click(&mut part, "New sessions"), Did::Done);
+        let shown = text(&part.lines(&home, &pane));
+        for word in [
+            "Home starts with",
+            "Claude Code",
+            "Opus",
+            "Sol",
+            "Default effort",
+        ] {
+            assert!(shown.contains(word), "{word}\n{shown}");
+        }
+        let change = |edit| HomeRequest::ChangeDefault {
+            revision: "before".into(),
+            edit,
+        };
+        click(&mut part, "Home starts with");
+        assert_eq!(
+            asks(click(&mut part, "Codex")),
+            change(DefaultEdit::Home {
+                client: Some(Client::Codex)
+            })
+        );
+        click(&mut part, "Claude Code");
+        assert_eq!(
+            asks(click(&mut part, "Sonnet")),
+            change(DefaultEdit::Model {
+                client: Client::Claude,
+                model: Some(Family::Sonnet),
+                effort: None,
+                ultra: false,
+                previous: None
+            })
+        );
+        click(&mut part, "Codex");
+        assert_eq!(
+            asks(click(&mut part, "Automatic")),
+            change(DefaultEdit::Model {
+                client: Client::Codex,
+                model: None,
+                effort: None,
+                ultra: false,
+                previous: None
+            })
+        );
+        click(&mut part, "Default effort");
+        assert_eq!(
+            asks(click(&mut part, "Balanced")),
+            change(DefaultEdit::Effort {
+                quality: Quality::Balanced
+            })
+        );
+        assert_eq!(
+            asks(click(&mut part, "Reset Opus")),
+            change(DefaultEdit::ResetEffort {
+                family: Family::Opus
+            })
+        );
+    }
+}
+
+// [settings.now] [prompt.default] [screen.tap]
+#[test]
+fn a_single_connection_skips_the_home_and_effort_selectors_and_checks_the_revision() {
+    let mut home = crate::sample::connections();
+    home.settings = busy().settings;
+    home.choices.connections.truncate(1);
+    let pane = cx(40);
+    let mut part = settings(&home, &pane);
+    press(&mut part, &home, &pane, &[Code::Char('n')]);
+    let shown = text(&part.lines(&home, &pane));
+    assert!(shown.contains("Codex"), "{shown}");
+    for word in ["Home starts", "effort", "Subscription", "Opus"] {
+        assert!(!shown.contains(word), "{word}\n{shown}");
+    }
+    press(&mut part, &home, &pane, &[Code::Enter, Code::Enter]);
+    let shown = text(&part.lines(&home, &pane));
+    for word in ["Payments", "code-eu", "Cancel"] {
+        assert!(shown.contains(word), "{word}\n{shown}");
+    }
+    home.choices.connections[0].revision = "new".into();
+    part.changed(&home, &pane);
+    let old = press(&mut part, &home, &pane, &[Code::Enter]);
+    assert!(!matches!(old, Did::And(Then::Ask(_))), "{old:?}");
+}
+
+// [settings.now] [prompt.default]
+#[test]
+fn the_subscription_hint_never_promises_a_substitute_for_a_saved_model() {
+    use vapor_proto::connection::ConnectionDefault;
+    use vapor_proto::home::{Family, Room};
+    let mut home = busy();
+    home.choices.connections = crate::sample::connections().choices.connections;
+    let c = &home.choices.connections[0];
+    home.choices.connection_policy.defaults.insert(
+        c.source.provider(),
+        ConnectionDefault {
+            id: c.id.clone(),
+            revision: c.revision.clone(),
+            stale: false,
+            admin: false,
+        },
+    );
+    home.choices.personal.models = vec![Family::Sol];
+    home.choices.models = vec![Family::Sol];
+    let pane = cx(80);
+    let mut part = settings(&home, &pane);
+    press(&mut part, &home, &pane, &[Code::Char('n')]);
+    let key = part
+        .lines(&home, &pane)
+        .into_iter()
+        .find(|row| row.text().contains("Codex"))
+        .unwrap()
+        .tap
+        .unwrap();
+    part.tap(&key, &home, &pane);
+    for status in [Some(Room::Ready), Some(Room::NoLogin), None] {
+        let row = home
+            .models
+            .iter_mut()
+            .find(|r| r.client == Client::Codex)
+            .unwrap();
+        if let Some(room) = status {
+            row.models
+                .iter_mut()
+                .find(|m| m.family == Family::Sol)
+                .unwrap()
+                .room = room;
+        } else {
+            row.models.retain(|m| m.family != Family::Sol);
+        }
+        part.changed(&home, &pane);
+        let shown = text(&part.lines(&home, &pane));
+        if status == Some(Room::Ready) {
+            assert!(
+                shown.contains("--subscription") && shown.contains("with Sol"),
+                "{shown}"
+            );
+        } else {
+            assert!(
+                shown.contains("Sol unavailable") && !shown.contains("--subscription"),
+                "{shown}"
+            );
+        }
+    }
 }

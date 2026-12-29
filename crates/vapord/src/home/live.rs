@@ -18,7 +18,7 @@ use vapor_proto::home::{Live, Now, Secs, Session, SessionState};
 use vapor_providers::recent::Doing;
 
 pub(super) use change::{Change, Changes};
-pub(super) use pull::{Pull, Pulls};
+pub(super) use pull::{Pull, Pulls, landing_line};
 pub(super) use sights::Sights;
 pub(crate) use sights::sight;
 

@@ -21,7 +21,7 @@ use axum::routing::post;
 use axum::{Extension, Json, Router};
 use vapor_core::shepherd_sweep::{
     LandingFact, MissionSessionRole, PrFact, RevivalFact, SessionEndKind, SessionFact, SweepInput,
-    UpgradeFact, WorktreeFact, evaluate_session_sweep,
+    UpgradeFact, WorkFact, WorktreeFact, evaluate_session_sweep,
 };
 use vapor_os::command_output::capture;
 use vapor_os::paths::dot_git;
@@ -83,18 +83,26 @@ async fn handle_sweep(
     }
 }
 
-// [work.request] An upgrade can outlive its session. Project identity spans
+#[derive(Default)]
+struct WorkFacts {
+    work: Vec<WorkFact>,
+    upgrades: Vec<UpgradeFact>,
+}
+
+// [work.request] A request can outlive its session. Project identity spans
 // linked worktrees, so filter on the request even if the session disappeared.
-// Strip the plan, runner, and original and current owners before classification.
-fn upgrade_facts(
-    records: &[vapor_proto::work::Record],
+// Strip all prose and runner details before classification.
+fn work_facts(
+    records: &[(vapor_proto::work::Record, vapor_store::work::WorkConditions)],
     tasks: &[TaskRecord],
     request: &SessionSweepRequest,
-) -> Result<Vec<UpgradeFact>, String> {
+    now: u64,
+) -> Result<WorkFacts, String> {
     use vapor_proto::work::{Subject, UpgradePhase};
 
-    if !records.iter().any(|r| r.upgrade.is_some()) {
-        return Ok(Vec::new());
+    let mut facts = WorkFacts::default();
+    if records.is_empty() {
+        return Ok(facts);
     }
     let project = request
         .folder
@@ -123,33 +131,46 @@ fn upgrade_facts(
         Subject::Session(id) => excluded.contains(id.as_str()),
         Subject::Mission(id) => !request.include_missions || Some(id.as_str()) == own_mission,
     };
-    Ok(records
-        .iter()
-        .filter_map(|r| {
-            let u = r.upgrade.as_deref()?;
-            if !r.open()
-                || project.as_ref().is_some_and(|p| p != &r.project)
-                || skip(&r.owner)
-                || skip(&u.owner)
+    for (r, conditions) in records {
+        if !r.open()
+            || project.as_ref().is_some_and(|p| p != &r.project)
+            || skip(&r.owner)
+            || skip(&r.origin)
+        {
+            continue;
+        }
+        if let Some(u) = r.upgrade.as_deref() {
+            if skip(&u.owner)
                 || u.proposer
                     .strip_prefix("session/")
                     .is_some_and(|id| excluded.contains(id))
             {
-                return None;
+                continue;
             }
-            match u.phase {
-                UpgradePhase::Authorized => Some(UpgradeFact::Authorized {
+            facts.upgrades.push(match u.phase {
+                UpgradePhase::Authorized => UpgradeFact::Authorized {
                     work: r.id,
                     expires: u.expires,
-                }),
-                UpgradePhase::Claimed => Some(UpgradeFact::Claimed {
+                },
+                UpgradePhase::Claimed => UpgradeFact::Claimed {
                     work: r.id,
                     claimed: u.changed,
-                }),
-                _ => None,
-            }
-        })
-        .collect())
+                },
+                _ => continue,
+            });
+            continue;
+        }
+        facts.work.push(WorkFact {
+            id: r.id,
+            owner: r.owner.clone(),
+            updated: r.updated,
+            blocked: !vapor_core::work::blockers_at(r, now).is_empty()
+                || !conditions.changed.is_empty()
+                || conditions.landing_error.is_some()
+                || conditions.evidence.as_ref().is_some_and(Result::is_err),
+        });
+    }
+    Ok(facts)
 }
 
 pub(crate) fn collect_and_evaluate(
@@ -228,8 +249,8 @@ pub(crate) fn collect_and_evaluate(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut upgrades = Vec::new();
     let mut limit_history = None;
+    let mut work = WorkFacts::default();
     // Snapshot SQLite facts (open notifications, landings, PRs, revivals, missions).
     let (
         open_notifs,
@@ -243,13 +264,13 @@ pub(crate) fn collect_and_evaluate(
     ) = match state.vapor_store() {
         Ok(db) => {
             match db
-                .work_list(None)
-                .and_then(|rows| upgrade_facts(&rows, &records, request))
+                .work_overview()
+                .and_then(|rows| work_facts(&rows, &records, request, now))
             {
-                Ok(rows) => upgrades = rows,
+                Ok(rows) => work = rows,
                 Err(_) => unknowns.push(SweepUnknown {
-                    scope: "upgrades".into(),
-                    reason: "Vapor could not check open upgrade requests for this project.".into(),
+                    scope: "work".into(),
+                    reason: "Vapor could not check open work and upgrades for this project.".into(),
                 }),
             }
             let notifs = match db.sessions_with_open_notifications() {
@@ -269,7 +290,10 @@ pub(crate) fn collect_and_evaluate(
                     }
                     rows.into_iter()
                         .map(|row| {
-                            let detail = if matches!(row.phase.as_str(), "failed" | "checking") {
+                            let detail = if matches!(
+                                row.phase.as_str(),
+                                "failed" | "checking" | "merging"
+                            ) {
                                 serde_json::from_str::<vapor_core::landing::LandingState>(
                                     &row.state_json,
                                 )
@@ -709,7 +733,8 @@ pub(crate) fn collect_and_evaluate(
         prs,
         revivals,
         landings,
-        upgrades,
+        work: work.work,
+        upgrades: work.upgrades,
         unknowns,
         worktrees_unreadable: git.unreadable,
         truncated: truncated || git.truncated,
@@ -1121,6 +1146,184 @@ mod tests {
         }
     }
 
+    // [work.request]
+    #[test]
+    fn sweep_lists_unresolved_followups_without_quoting_or_closing_them() {
+        use vapor_core::work::{Actor, update};
+        use vapor_proto::work::{Answer, Edit, Followup};
+        let dir = crate::TempDir::new("sweep-work");
+        let state = test_daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        let folder = dir.to_str().unwrap();
+        let project = vapor_field::project(folder).unwrap();
+        let answer = Answer {
+            items: vec![
+                Followup {
+                    action: "Inspect the private draft.".into(),
+                    wait: None,
+                },
+                Followup {
+                    action: "Rename the private project.".into(),
+                    wait: Some("private grant".into()),
+                },
+            ],
+        };
+        db.work_followups("writer", &project, &answer, 1).unwrap();
+        let rows = db.work_list(None).unwrap();
+        let mut request = SessionSweepRequest {
+            folder: Some(folder.into()),
+            ..Default::default()
+        };
+        let report = collect_and_evaluate(&state, &request);
+        assert_eq!(report.findings.len(), 2);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|i| i.kind == SweepKind::BlockedWork)
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|i| i.kind == SweepKind::UnfinishedWork)
+        );
+        let json = serde_json::to_string(&report.findings).unwrap();
+        for hidden in ["private", "writer", "followup-"] {
+            assert!(!json.contains(hidden));
+        }
+        assert_eq!(db.work_list(None).unwrap(), rows);
+        request.exclude_session = Some("writer".into());
+        assert!(collect_and_evaluate(&state, &request).findings.is_empty());
+        request.exclude_session = None;
+        request.folder = Some(dir.join(".config").to_string_lossy().into_owned());
+        assert!(collect_and_evaluate(&state, &request).findings.is_empty());
+        let row = rows.iter().find(|r| r.wait.is_none()).unwrap();
+        let actor = Actor::Session("writer");
+        let finish = Edit::Finish {
+            result: "Verified the draft.".into(),
+        };
+        db.work_change(
+            row.id,
+            row.revision,
+            &actor.name(),
+            &finish,
+            2,
+            None,
+            None,
+            |r| update(r, actor, &finish, &[]),
+        )
+        .unwrap();
+        let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, SweepKind::BlockedWork);
+    }
+
+    // [work.request] A receipt for the reviewed commit removes a blocker.
+    // Neither that receipt nor a merge for a different head closes the work.
+    #[test]
+    fn a_merge_only_unblocks_the_matching_reviewed_work() {
+        use vapor_core::work::{Actor, update};
+        use vapor_proto::work::{Edit, Goal, Record, Subject};
+        use vapor_store::landings::{LandingSave, NewLanding};
+
+        let dir = crate::TempDir::new("sweep-merge");
+        let state = test_daemon(&dir);
+        let db = state.vapor_store().unwrap();
+        let folder = dir.to_str().unwrap();
+        let owner = Subject::Session("writer".into());
+        let head = "a".repeat(40);
+        let url = "https://example.test/org/app/pull/1";
+        let row = db
+            .work_start_until(
+                &owner,
+                &vapor_field::project(folder).unwrap(),
+                "draft",
+                "Draft",
+                "Review",
+                1,
+                folder,
+                Some(Goal::Merged),
+            )
+            .unwrap();
+        let edit = |row: Record, actor: Actor, change: Edit| {
+            db.work_change(
+                row.id,
+                row.revision,
+                &actor.name(),
+                &change,
+                row.updated + 1,
+                None,
+                None,
+                |r| update(r, actor, &change, &[]),
+            )
+            .unwrap()
+        };
+        let row = edit(
+            row,
+            Actor::Session("writer"),
+            Edit::Target {
+                head: head.clone(),
+                reviewer: "peer".into(),
+                url: Some(url.into()),
+            },
+        );
+        let row = edit(
+            row,
+            Actor::Session("peer"),
+            Edit::Review {
+                head: head.clone(),
+                pass: true,
+                finding: "Tested.".into(),
+            },
+        );
+        db.landing_register(
+            &NewLanding {
+                id: "draft",
+                host: &state.host_id().0,
+                repo: "org/app",
+                pr: 1,
+                url,
+                merge: false,
+                merge_method: "squash",
+                upgrade_merge: false,
+                preserve_merge: true,
+                phase: "checking",
+                state_json: "{}",
+                session: None,
+            },
+            10,
+        )
+        .unwrap();
+        for (observed, kind) in [
+            ("b".repeat(40), SweepKind::BlockedWork),
+            (head.clone(), SweepKind::UnfinishedWork),
+        ] {
+            let receipt = serde_json::json!({
+                "repo":"org/app", "pr":1, "url":url, "phase":"merged",
+                "head_sha":head, "merged_head":observed, "merge_commit":"c".repeat(40)
+            });
+            assert!(
+                db.landing_save(
+                    &LandingSave {
+                        id: "draft",
+                        phase: "merged",
+                        head_sha: Some(&head),
+                        merge_sha: None,
+                        state_json: &receipt.to_string(),
+                        next_poll: None,
+                    },
+                    11
+                )
+                .unwrap()
+            );
+            let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
+            assert_eq!(report.findings.len(), 1);
+            assert_eq!(report.findings[0].kind, kind);
+            assert_eq!(db.work_get(row.id).unwrap(), row);
+        }
+    }
+
     // [work.request] Survey the store without the runner, even after
     // the owner exits. An ordinary progress edit cannot reset a claim's age.
     #[test]
@@ -1213,13 +1416,24 @@ mod tests {
         let caller = task(&state, "writer", &dir, TaskState::Idle);
         request.exclude_session = Some("vapor-writer".into());
         assert!(
-            upgrade_facts(std::slice::from_ref(&row), &[caller], &request)
-                .unwrap()
-                .is_empty()
+            work_facts(
+                &[(row.clone(), Default::default())],
+                &[caller],
+                &request,
+                row.updated
+            )
+            .unwrap()
+            .upgrades
+            .is_empty()
         );
         request.exclude_session = None;
         request.include_missions = false;
-        assert!(upgrade_facts(&[linked], &[], &request).unwrap().is_empty());
+        assert!(
+            work_facts(&[(linked, Default::default())], &[], &request, row.updated)
+                .unwrap()
+                .upgrades
+                .is_empty()
+        );
         request.folder = Some(dir.join(".config").to_str().unwrap().into());
         assert!(collect_and_evaluate(&state, &request).findings.is_empty());
         apply(

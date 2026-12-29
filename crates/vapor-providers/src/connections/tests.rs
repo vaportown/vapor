@@ -382,3 +382,32 @@ proptest! {
         }
     }
 }
+
+// [prompt.default] Another terminal can switch the payer during confirmation.
+#[test]
+fn a_stale_confirmation_never_changes_the_payer_or_the_saved_model() {
+    let temp = tempdir().unwrap();
+    let home = temp.path();
+    let a = change(home, Edit::Add(codex("first"))).unwrap().unwrap();
+    let b = change(home, Edit::Add(codex("second"))).unwrap().unwrap();
+    review_default(home, Codex, None, Some(&a), |_| Ok(())).unwrap();
+    let initial = effective(home, None).unwrap().policy.defaults[&Codex].clone();
+    review_default(home, Codex, Some(&initial), Some(&b), |_| Ok(())).unwrap();
+    let path = home.join(".config").join(FILE);
+    let before = fs::read(&path).unwrap();
+    for expected in [None, Some(&initial)] {
+        assert!(
+            review_default(home, Codex, expected, None, |_| panic!("wrote stale model")).is_err()
+        );
+    }
+    let latest = effective(home, None).unwrap().policy.defaults[&Codex].clone();
+    assert!(
+        review_default(home, Codex, Some(&latest), None, |_| Err(
+            "interrupted".into()
+        ))
+        .is_err()
+    );
+    assert_eq!(fs::read(&path).unwrap(), before);
+    review_default(home, Codex, Some(&latest), None, |_| Ok(())).unwrap();
+    assert!(effective(home, None).unwrap().policy.defaults.is_empty());
+}

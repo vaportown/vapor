@@ -26,7 +26,7 @@ pub struct Input<'a> {
     pub response: &'a str,
 }
 
-use vapor_proto::chapters::DigestOutcome as Outcome;
+use vapor_proto::chapters::{DigestOutcome as Outcome, TURN_SUMMARY_CHARS};
 
 #[derive(Deserialize, Serialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -64,7 +64,7 @@ fn line(s: &str, chars: usize, words: usize) -> bool {
 
 impl Digest {
     fn valid(&self, input: &Input<'_>) -> bool {
-        line(&self.turn_summary, 512, 40)
+        line(&self.turn_summary, TURN_SUMMARY_CHARS, 40)
             && line(&self.chapter_title, 96, 12)
             && self.chapter_title.trim().to_lowercase() != self.turn_summary.trim().to_lowercase()
             && line(&self.chapter_summary, 2048, 120)
@@ -97,13 +97,20 @@ pub struct CacheCreation {
     pub ephemeral_1h_input_tokens: u64,
 }
 
+/// A verified turn can survive a rejected pair of chapter instructions.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TurnSummary {
+    pub outcome: Outcome,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub struct Attempt {
     /// Usage may be present for a call that returned an invalid answer.
     pub usage: Option<Usage>,
     pub digest: Option<Digest>,
     /// An independently verified turn with contradictory chapter instructions.
-    pub turn_only: Option<String>,
+    pub turn_only: Option<TurnSummary>,
 }
 
 fn verified_usage(envelope: &Value, model: &str) -> (bool, Option<Usage>) {
@@ -145,7 +152,7 @@ fn verified_usage(envelope: &Value, model: &str) -> (bool, Option<Usage>) {
 }
 
 /// Validate both the typed answer and its relationship to this specific turn.
-pub fn parse_answer(answer: &str, input: &Input<'_>) -> (Option<Digest>, Option<String>) {
+pub fn parse_answer(answer: &str, input: &Input<'_>) -> (Option<Digest>, Option<TurnSummary>) {
     let Ok(mut answer) = serde_json::from_str::<Digest>(answer) else {
         return (None, None);
     };
@@ -155,7 +162,10 @@ pub fn parse_answer(answer: &str, input: &Input<'_>) -> (Option<Digest>, Option<
         && !answer.starts_chapter
         && let Some(extra) = answer.finalized_chapter.take()
     {
-        let turn = (extra.valid() && answer.valid(input)).then_some(answer.turn_summary);
+        let turn = (extra.valid() && answer.valid(input)).then_some(TurnSummary {
+            outcome: answer.outcome,
+            text: answer.turn_summary,
+        });
         return (None, turn);
     }
     (answer.valid(input).then_some(answer), None)
@@ -287,16 +297,24 @@ pub fn run_authorized(
     }
 }
 
+/// Why a login can't write a summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// It could spend paid credits. Its usage report is complete and shows no reached limit.
+    Credits,
+    Other,
+}
+
 /// Check all newly authorized subscription clients before reserving a call.
 pub fn eligible(
     account: &AccountRecord,
     route: &crate::mission_routing::ModelRoute,
     reserved_microfuel: u64,
-) -> bool {
+) -> Result<(), Skip> {
     match route.provider {
         ProviderKind::Codex => codex::eligible(account, route, reserved_microfuel),
-        ProviderKind::Antigravity => agy::eligible(account, route, reserved_microfuel),
-        ProviderKind::Claude => false,
+        ProviderKind::Antigravity if agy::eligible(account, route, reserved_microfuel) => Ok(()),
+        ProviderKind::Antigravity | ProviderKind::Claude => Err(Skip::Other),
     }
 }
 
@@ -447,9 +465,22 @@ mod tests {
         let partial = read(&answer, 2, model);
         assert!(partial.digest.is_none());
         assert_eq!(
-            partial.turn_only.as_deref(),
-            Some("Asked which edition to use.")
+            partial.turn_only,
+            Some(TurnSummary {
+                outcome: Outcome::Asked,
+                text: "Asked which edition to use.".into(),
+            })
         );
+        let mut progress = answer.clone();
+        progress["asks"] = json!([]);
+        progress["turn_summary"] = json!("The build passed.");
+        progress["outcome"] = json!("partial");
+        let waiting = read(&progress, 2, model).turn_only.unwrap();
+        progress["outcome"] = json!("done");
+        let done = read(&progress, 2, model).turn_only.unwrap();
+        assert_eq!(waiting.text, done.text);
+        assert_eq!(waiting.outcome, Outcome::Partial);
+        assert_eq!(done.outcome, Outcome::Done);
         assert!(read(&answer, 1, model).turn_only.is_none());
         assert!(read(&answer, 2, "other").turn_only.is_none());
         for (field, invalid) in [

@@ -625,15 +625,18 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         HomeRequest::Login { .. } => Feature::HomeLogin,
         HomeRequest::SetWake { .. }
         | HomeRequest::SetDefault { .. }
+        | HomeRequest::ChangeDefault { .. }
         | HomeRequest::Set { .. }
         | HomeRequest::DiskWatch {
             action: wire::DiskAction::Watch { .. } | wire::DiskAction::Pause,
         } => Feature::HomeSettings,
         HomeRequest::View { edit: Some(_), .. } => Feature::HomeView,
         HomeRequest::Open { .. } => Feature::HomeOpen,
-        HomeRequest::Input { .. }
+        HomeRequest::ArchivePane { .. }
+        | HomeRequest::Input { .. }
         | HomeRequest::View { .. }
         | HomeRequest::FindClosed { .. }
+        | HomeRequest::ArchiveSession { .. }
         | HomeRequest::Look { .. }
         | HomeRequest::ShowNeed { .. }
         | HomeRequest::Show { .. }

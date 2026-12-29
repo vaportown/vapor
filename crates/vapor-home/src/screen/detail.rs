@@ -9,10 +9,11 @@ use crate::cursor::{Field, Typed};
 use crate::dictation::{self, Dictation, End};
 use crate::tiles;
 use crate::voice::{State, Voice};
-use vapor_proto::home::{Client, Place, Refusal, Session, SessionInput};
+use vapor_proto::home::{Client, Place, Refusal, Session, SessionInput, SessionSection};
 use vapor_proto::session_input::{self, Availability, InputKey, Phase, SendInput, Timing};
 
 mod draw;
+mod finished;
 
 #[derive(Default)]
 pub(super) struct Replies {
@@ -100,6 +101,8 @@ impl Pending {
 #[derive(Default)]
 struct Reader {
     id: String,
+    from_feed: bool,
+    finished: Option<finished::Finished>,
     page: Page,
     offset: usize,
     height: usize,
@@ -134,6 +137,9 @@ impl Reader {
     }
 
     fn timing(&self, session: &Session) -> Option<Timing> {
+        if self.finished.is_some() || session.finished() {
+            return None;
+        }
         let offer = self.offer.as_ref()?;
         match session.state {
             SessionState::Working if !offer.idle => Some(Timing::Queue),
@@ -156,6 +162,17 @@ impl Replies {
         self.reader.is_some()
     }
 
+    pub(super) fn protected_sessions(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .drafts
+            .iter()
+            .filter(|(_, draft)| !draft.field.is_empty() || draft.pending.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(super) fn editing(&self) -> bool {
         self.reader
             .as_ref()
@@ -163,7 +180,7 @@ impl Replies {
     }
 
     pub(super) fn wake_at(&self) -> Option<u64> {
-        self.reader.as_ref()?.next
+        self.reader.as_ref().filter(|r| r.finished.is_none())?.next
     }
 
     pub(super) fn shown(&mut self, ms: u64) {
@@ -198,6 +215,9 @@ impl Replies {
         let Some(reader) = &self.reader else {
             return false;
         };
+        if reader.finished.is_some() {
+            return true;
+        }
         let draft = self.drafts.get_mut(&reader.id).unwrap();
         if draft.pending.is_some() {
             return true;
@@ -352,12 +372,21 @@ impl Screen {
         // transcript can arrive while the guards on new controls stay active.
         self.still_until = self.ms;
         self.move_to(Which::Sessions);
+        // A previous preview can share the full answer's sequence number.
+        // A fresh Look will return the complete message for this selection.
+        if self.home.session(&id).is_some_and(Session::finished)
+            && self.look.sent.as_ref().and_then(InView::selected) != Some(id.as_str())
+        {
+            self.home.recent.retain(|r| r.session != id);
+        }
         self.replies.drafts.entry(id.clone()).or_default();
         self.replies.reader = Some(Reader {
             id,
+            from_feed: self.side.feed.showing(),
             next: Some(0),
             ..Reader::default()
         });
+        self.pin_finished();
         self.pointer = None;
         self.stale = true;
         self.poll_detail();
@@ -373,6 +402,9 @@ impl Screen {
             && self.replies.drafts[&reader.id].pending.is_none()
         {
             self.replies.drafts.remove(&reader.id);
+        }
+        if reader.from_feed {
+            self.move_to(Which::Prompt);
         }
         self.keep_focus();
         self.prompt_returned = Some(Since::Pending);
@@ -412,6 +444,82 @@ impl Screen {
         }
     }
 
+    fn archiving(&self) -> bool {
+        self.asked.values().any(|a| {
+            matches!(&a.request, HomeRequest::ArchivePane { session, .. }
+                if Some(session.as_str()) == self.reading_session())
+        })
+    }
+
+    // [sessions.open] A draft stays with its live session, even when its reply box is offline.
+    fn archive_revision(&self) -> Option<u64> {
+        let reader = self.replies.reader.as_ref()?;
+        let session = self.home.session(&reader.id)?;
+        let seen = session.archive_revision?;
+        let draft = &self.replies.drafts[&reader.id];
+        (session.section() == SessionSection::Idle
+            && session.turn_end.is_none()
+            && matches!(session.place, Place::Rex { .. })
+            && session.mission.is_none()
+            && tiles::need(session, &self.home).is_none()
+            && reader.offer.as_ref().is_some_and(|offer| offer.idle)
+            && draft.field.is_empty()
+            && draft.pending.is_none()
+            && !self.replies.voice.is_open()
+            && self.paste_notice.is_none()
+            && self.away.is_none()
+            && !self.missed
+            && !self.archiving())
+        .then_some(seen)
+    }
+
+    fn archive_detail(&mut self, seen: u64, arrived: u64) {
+        // The shortcut has the same wait as a tap, including after a change of pane.
+        let key = format!("archive/{seen}");
+        if !self.held.is_empty()
+            || self.pressed_again(arrived)
+            || !self
+                .frame
+                .rows
+                .iter()
+                .enumerate()
+                .any(|(i, row)| row.key == key && self.targets.settled(i, arrived))
+        {
+            return;
+        }
+        self.pressed = Some(arrived);
+        let session = self.reading_session().unwrap().to_owned();
+        self.ask(Which::Sessions, HomeRequest::ArchivePane { session, seen });
+    }
+
+    pub(super) fn archive_reply(&mut self, id: &str, seen: u64, reply: HomeReply) {
+        (self.by_daemon, self.stale) = (true, true);
+        if self.reading_session() != Some(id) {
+            if let HomeReply::Refused { say, .. } = reply {
+                self.say(say, Some(Since::Pending));
+            }
+            return;
+        }
+        match reply {
+            HomeReply::Done => {
+                // The feed can remove the session before the reply arrives.
+                if !self.replies.editing()
+                    && !self.replies.voice.is_open()
+                    && self
+                        .home
+                        .session(id)
+                        .is_none_or(|s| s.archive_revision == Some(seen))
+                {
+                    self.leave_detail();
+                }
+            }
+            HomeReply::Refused { say, .. } => self.replies.note(id, say),
+            _ => self
+                .replies
+                .note(id, "Check Rex to see if the pane closed.".into()),
+        }
+    }
+
     fn submit_reply(&mut self, steer: bool, arrived: u64) {
         let reader = self.replies.reader.as_ref().unwrap();
         if self.away.is_some()
@@ -419,6 +527,7 @@ impl Screen {
             || !self.held.is_empty()
             || self.paste_notice.is_some()
             || self.replies.voice.is_open()
+            || self.archiving()
             || reader.changed.is_some_and(|since| !since.held(arrived))
             || self.pressed_again(arrived)
         {
@@ -494,6 +603,9 @@ impl Screen {
     }
 
     fn detail_key(&mut self, key: Key, arrived: u64) {
+        if self.replies.finished() {
+            return self.finished_key(key, arrived);
+        }
         let plain = key == Key::plain(key.code);
         let speaking = self.replies.voice.is_open();
         self.replies.hear();
@@ -501,6 +613,17 @@ impl Screen {
         if speaking && !self.replies.voice.is_open() && (key.code == Code::Enter || key.ctrl) {
             return;
         }
+        // Ctrl+A keeps its editing meaning when the reply box contains text.
+        if key.code == Code::Char('a')
+            && key.ctrl
+            && !key.alt
+            && !key.shift
+            && let Some(seen) = self.archive_revision()
+        {
+            self.archive_detail(seen, arrived);
+            return;
+        }
+        let archiving = self.archiving();
         let cx = self.reply_cx();
         let reader = self.replies.reader.as_mut().unwrap();
         let draft = self.replies.drafts.get_mut(&reader.id).unwrap();
@@ -513,13 +636,13 @@ impl Screen {
             voice.stop(&mut draft.field);
             return;
         }
-        if draft.pending.is_none() && voice.key(key, &mut draft.field) {
+        if !archiving && draft.pending.is_none() && voice.key(key, &mut draft.field) {
             return;
         }
         let page = reader.height.saturating_sub(1).max(1) as isize;
         match key.code {
             Code::Esc if !voice.is_open() => self.leave_detail(),
-            Code::Char('r') if key.ctrl && !voice.is_open() => {
+            Code::Char('r') if key.ctrl && !voice.is_open() && !archiving => {
                 let session = reader.id.clone();
                 if self.home.session(&session).is_some_and(|s| {
                     matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed
@@ -583,6 +706,11 @@ impl Screen {
 
     pub(super) fn detail_input(&mut self, input: &Input, arrived: u64) -> bool {
         match *input {
+            Input::Paste(_) | Input::PasteEnd | Input::PasteStopped(_)
+                if self.replies.finished() =>
+            {
+                return true;
+            }
             Input::Key(key) => {
                 if self.paste_notice.is_some() && (key.code == Code::Enter || key.ctrl) {
                     return true;
@@ -617,6 +745,9 @@ impl Screen {
                     return false;
                 }
                 let Some(hit) = targets::hit(&self.frame, col, row) else {
+                    if self.replies.finished() {
+                        return true;
+                    }
                     let margin = self.columns.conversation();
                     let in_main = col >= margin.from && col < margin.end() && row < self.rows;
                     if in_main && self.paste_notice.is_none() && !self.replies.voice.is_open() {
@@ -647,7 +778,7 @@ impl Screen {
                     }
                     return true;
                 }
-                if self.view_tap(&hit.tap.0) {
+                if !self.replies.finished() && self.view_tap(&hit.tap.0) {
                     return true;
                 }
                 let cx = self.reply_cx();
@@ -659,6 +790,10 @@ impl Screen {
                 let key = match hit.tap.0.as_str() {
                     "back" => Key::plain(Code::Esc),
                     "rex" => ctrl('r'),
+                    "archive" => ctrl('a'),
+                    "previous" => Key::plain(Code::PageUp),
+                    "next" => Key::plain(Code::PageDown),
+                    _ if reader.finished.is_some() => return true,
                     "speak" => Key::plain(Code::F2),
                     "send" => Key::plain(Code::Enter),
                     "steer" => ctrl('s'),
@@ -666,8 +801,6 @@ impl Screen {
                     "check" => ctrl('l'),
                     "cancel" => ctrl('x'),
                     "new" => ctrl('n'),
-                    "previous" => Key::plain(Code::PageUp),
-                    "next" => Key::plain(Code::PageDown),
                     tab @ ("latest" | "history" | "activity") => {
                         reader.select(match tab {
                             "history" => Page::History,
@@ -700,6 +833,7 @@ impl Screen {
 
 fn can_receive(session: &Session) -> bool {
     matches!(session.state, SessionState::Working | SessionState::Done)
+        && !session.finished()
         && session.client != Client::OpenCode
         && !session.cut_off
 }

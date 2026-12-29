@@ -9,6 +9,11 @@ These commands work offline. Saving a connection leaves your logins alone.
 Vapor can switch subscription logins at a limit. It never switches to a
 saved connection. Connections start on your chosen model and can incur charges.
 
+Check the subscription model and the connection separately with
+vapor connections here --json. Without access to the local service,
+the saved model is unverified. Set subscription models in Settings >
+New sessions or under [defaults] in ~/.config/vapor/config.toml.
+
 Start one session with the matching client
   vapor codex --connection work
   vapor claude --connection NAME

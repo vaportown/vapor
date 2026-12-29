@@ -649,7 +649,7 @@ fn an_answer_that_doesnt_fit_is_refused() {
 // [missions.any-client]
 #[test]
 fn a_worker_runs_on_any_client() {
-    for model in Family::ALL {
+    for model in Family::ALL.into_iter().filter(|m| *m != Family::DeepSeek) {
         let mut bed = Bed::new();
         bed.mission.models = vec![model];
         bed.wait(120);
@@ -740,13 +740,21 @@ fn a_worker_can_move_up_on_its_client_or_take_the_first_model_elsewhere() {
     }
 }
 
+// [missions.any-client]
+#[test]
+fn deepseek_flash_is_not_a_worker_option_on_an_old_mission() {
+    let allowed = [Family::DeepSeek, Family::Kimi];
+    assert!(!may_hire(&allowed, Family::Opus, Family::DeepSeek));
+    assert!(may_hire(&allowed, Family::Opus, Family::Kimi));
+}
+
 #[test]
 fn opencode_needs_a_place_on_the_missions_list_even_if_it_is_the_default() {
     let mut bed = Bed::new();
-    bed.seen.usual = Family::DeepSeek;
+    bed.seen.usual = Family::Kimi;
     let start = Act::Start {
         client: Client::OpenCode,
-        model: Family::DeepSeek,
+        model: Family::Kimi,
         effort: None,
         brief: "Fix it.".into(),
     };
@@ -754,7 +762,7 @@ fn opencode_needs_a_place_on_the_missions_list_even_if_it_is_the_default() {
     for by in [Author::Manager, Author::Chat, Author::Person] {
         assert!(bed.view().act(&by, &start).is_err());
     }
-    bed.mission.models = vec![Family::Opus, Family::DeepSeek];
+    bed.mission.models = vec![Family::Opus, Family::Kimi];
     assert!(bed.view().act(&Author::Manager, &start).is_ok());
 }
 
@@ -881,6 +889,28 @@ fn a_dismissal_or_a_partial_reply_does_not_authorize_other_answers() {
 
 // [missions.turn]
 proptest::proptest! {
+    // [missions.stop] The review depends on the policy, even after retirement.
+    #[test]
+    fn retiring_a_scheduled_worker_preserves_result_review(
+        until_done in proptest::bool::ANY,
+        text in ".{1,80}",
+    ) {
+        let mut bed = Bed::new();
+        bed.mission.auto_stop = until_done.then(Default::default);
+        bed.mission.every_secs = Some(HOUR);
+        bed.mission.run_at = Some(T0);
+        bed.wait(0);
+        bed.open("w1");
+        bed.write_about(Author::Worker, EntryKind::Result, &text, Some(W1.into()));
+        proptest::prop_assert!(!Work::new(bed.view()).wakes(bed.last()));
+        bed.finishes(W1, "t1", &text);
+        proptest::prop_assert_eq!(Work::new(bed.view()).wakes(bed.last()), until_done);
+        bed.manager.workers.clear();
+        let seq = bed.last().seq;
+        bed.manager.scheduled_results.push(seq);
+        proptest::prop_assert_eq!(Work::new(bed.view()).wakes(bed.last()), until_done);
+    }
+
     #[test]
     fn a_worker_cannot_turn_a_log_message_into_a_personal_decision(
         key in ".{0,128}", words in ".{0,64}",
@@ -2156,6 +2186,35 @@ fn shepherd_mission_leaves_healthy_checks_to_the_schedule() {
     assert!(bed.manager.scheduled_results.is_empty());
 }
 
+// [missions.any-client]
+#[test]
+fn deepseek_flash_cannot_start_or_redirect_a_scheduled_worker() {
+    let mut bed = Bed::checked();
+    bed.mission.every_secs = Some(HOUR);
+    bed.mission.run_at = Some(T0 + HOUR);
+    bed.mission.models = vec![Family::DeepSeek];
+    bed.wait(T0 + HOUR - bed.now);
+    assert!(bed.manager.workers.is_empty());
+    assert_eq!(bed.mission.run_at, Some(T0 + 2 * HOUR));
+    assert!(
+        bed.log
+            .iter()
+            .any(|e| e.kind == EntryKind::Problem && e.text.contains("DeepSeek Flash"))
+    );
+
+    // A worker queued by an older release cannot switch to a subscription.
+    let flash = Started::new(Family::DeepSeek, None);
+    let ready = ModelRow {
+        client: Client::Claude,
+        models: vec![
+            serde_json::from_value(serde_json::json!({"family":"opus","room":"ready"})).unwrap(),
+        ],
+    };
+    let allowed = [Family::DeepSeek, Family::Opus];
+    let actual = available_worker(&flash, Quality::Best, &flash, &[ready], &allowed);
+    assert_eq!(actual.family, Family::DeepSeek);
+}
+
 #[test]
 fn a_schedule_starts_workers_without_a_model() {
     let mut bed = Bed::checked();
@@ -2188,6 +2247,131 @@ fn a_schedule_starts_workers_without_a_model() {
     bed.wait(HOUR);
     assert_eq!(bed.manager.hired, 2, "the last run still works");
     assert_eq!(bed.mission.run_at, Some(T0 + 7 * HOUR));
+}
+
+// [missions.stop] [missions.turn]
+#[test]
+fn a_scheduled_result_can_finish_a_mission_before_the_next_run() {
+    let mut bed = Bed::new();
+    bed.mission.auto_stop = Some(Default::default());
+    bed.mission.every_secs = Some(6 * HOUR);
+    bed.mission.run_at = Some(T0 + 6 * HOUR);
+    bed.mission.check_at = bed.mission.run_at;
+    bed.manager.look_at = bed.mission.run_at;
+    bed.wait(6 * HOUR);
+    bed.open("w1");
+    bed.write_about(
+        Author::Worker,
+        EntryKind::Result,
+        "Approved.",
+        Some(W1.into()),
+    );
+    let result = bed.last().seq;
+    bed.look();
+    assert!(bed.manager.turn.is_none(), "the worker is writing");
+    bed.finishes(W1, "t1", "Approved.");
+    bed.wait(20);
+    assert!(bed.turn().shown.contains(&result));
+    assert_eq!(bed.count(EntryKind::Result), 1);
+    assert!(!bed.mission.done, "the manager must verify the result");
+
+    // The daemon stopped after saving the turn but before receiving an answer.
+    bed.seen.turn = None;
+    bed.look();
+    assert!(bed.turn().shown.contains(&result));
+    bed.answer(bed.now + DAY, true, Vec::new());
+    assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Finished));
+    bed.wait(6 * HOUR);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.hired, 1);
+}
+
+// [missions.stop] [missions.turn]
+#[test]
+fn a_scheduled_recount_during_pause_invalidates_the_earlier_verdict() {
+    for explicit in [true, false] {
+        let mut bed = Bed::checked();
+        bed.mission.auto_stop = Some(Default::default());
+        bed.mission.every_secs = Some(HOUR);
+        bed.mission.run_at = Some(T0 + HOUR);
+        bed.wait(T0 + HOUR - bed.now);
+        bed.open("w1");
+        bed.write(Author::Person, EntryKind::Message, "Count the reports.");
+        bed.wait(WRITING);
+        bed.answer(bed.now + DAY, true, Vec::new());
+        assert!(bed.mission.done);
+        assert_eq!(bed.mission.status, Status::Active);
+
+        bed.set(Status::Paused);
+        if explicit {
+            bed.write_about(
+                Author::Worker,
+                EntryKind::Result,
+                "Recount found zero.",
+                Some(W1.into()),
+            );
+        }
+        bed.finishes(W1, "recount", "Recount found zero.");
+        bed.wait(REST);
+        bed.set(Status::Active);
+        bed.wait(WRITING - 1);
+        assert_eq!(bed.mission.status, Status::Active);
+        assert!(bed.manager.turn.is_none());
+        assert!(!bed.mission.done, "the list must drop the earlier verdict");
+        assert_eq!(bed.manager.done, 0);
+        assert!(bed.mission.status_line.is_empty());
+        assert_eq!(bed.manager.stop.outcome, None);
+        assert_eq!(bed.count(EntryKind::Result), 1);
+        let seq = bed
+            .log
+            .iter()
+            .find(|e| e.kind == EntryKind::Result)
+            .unwrap()
+            .seq;
+        bed.wait(1);
+        assert!(bed.turn().shown.contains(&seq));
+        bed.answer(bed.now + DAY, true, Vec::new());
+        assert_eq!(bed.mission.status, Status::Paused);
+        assert_eq!(bed.manager.stop.outcome, Some(StopOutcome::Finished));
+        assert!(bed.mission.read_to >= seq);
+    }
+}
+
+// [missions.stop] [missions.turn]
+#[test]
+fn a_scheduled_result_withdraws_done_while_writing_without_spending_a_check() {
+    let mut bed = Bed::checked();
+    bed.mission.auto_stop = Some(vapor_proto::missions::StopPolicy {
+        max_checks: Some(1),
+        until: None,
+    });
+    bed.mission.every_secs = Some(HOUR);
+    bed.mission.run_at = Some(T0 + HOUR);
+    bed.wait(T0 + HOUR - bed.now);
+    bed.open("w1");
+    bed.write(Author::Person, EntryKind::Message, "Verify the count.");
+    bed.wait(WRITING);
+    bed.answer(bed.now + DAY, true, Vec::new());
+    assert!(bed.mission.done);
+    bed.write_about(
+        Author::Worker,
+        EntryKind::Result,
+        "Count differs.",
+        Some(W1.into()),
+    );
+    let result = bed.last().seq;
+    bed.look();
+    assert!(!bed.mission.done);
+    assert!(bed.manager.turn.is_none());
+    assert_eq!(bed.manager.stop.checks, 0);
+    bed.finishes(W1, "recount", "Count differs.");
+    bed.wait(REST);
+    assert!(bed.turn().shown.contains(&result));
+    bed.answer(bed.now + DAY, false, Vec::new());
+    assert_eq!(bed.manager.stop.checks, 1);
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.manager.stop.outcome, None);
+    assert!(bed.manager.stop.asked.is_some());
 }
 
 #[test]

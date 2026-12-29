@@ -184,7 +184,11 @@ fn no_width_cuts_a_word_around_the_text() {
         for word in &words {
             // In this order, a word that goes on where this one ends comes next.
             let next = words.range::<str, _>((Excluded(*word), Unbounded)).next();
-            if next.is_some_and(|next| next.starts_with(word)) && !SHORT.contains(word) {
+            // The save message says "Home starts with" above "Enter start".
+            if next
+                .is_some_and(|next| next.starts_with(word) && (*word, *next) != ("start", "starts"))
+                && !SHORT.contains(word)
+            {
                 cut.insert(format!("{state}: {word}"));
             }
         }

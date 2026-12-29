@@ -21,7 +21,7 @@
 use crate::curve::Slice;
 use crate::fit::{self, Token};
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, OurGroup, Secs};
+use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, OurGroup, Secs, Session};
 
 /// What a piece of text means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -793,6 +793,11 @@ pub trait Part {
     /// A visible session has an expanded preview in the list itself.
     fn expanded(&self, _key: &str) -> bool {
         false
+    }
+
+    /// Closed results come from a separate search and do not appear in Home.sessions.
+    fn closed_session(&self, _key: &str) -> Option<&Session> {
+        None
     }
 
     /// Something that the part has to ask for by itself, once, such as what only a wide pane

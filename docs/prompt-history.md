@@ -9,13 +9,15 @@ vapor sessions
 
 Use `vapor search "installer rollback" --project demo` to narrow the JSON results to one project.
 
-Run `vapor` in Rex. Sessions that need you come first, followed by done and working sessions. Within each status, projects appear alphabetically. The earliest session in each project comes first, so new output leaves the order alone.
+Run `vapor` in Rex. Sessions that need you come first, followed by **Done**, **Idle**, **Landing**, and **Working**. Within each status, projects appear alphabetically. The earliest session in each project comes first, so new output leaves the order alone.
 
 Vapor uses a leading `[project]` tag, then the repository name, then the launch folder to group sessions. A badge inferred from other words in the title doesn't move the row. You can arrange tabs in Rex. When a session asks for input, it moves up in Vapor and keeps its place in Rex.
 
 Press Ctrl+F to search, or `/` while a session has the highlight. Search puts the best match first. Press Esc to clear the search.
 
 At an empty prompt, press Up to bring back a prompt that you sent from this screen. Up again goes further back, and Down returns to newer ones and to the empty prompt. Enter starts it with the model in the heading.
+
+An idle session keeps its pane open. **Landing** means Vapor is watching a pull request. When **Close finished sessions** is on, Vapor can close a background pane after it verifies that the work is complete. Select a **Done** session to read the final answer. Press Ctrl+A to archive it in **Closed** or Ctrl+R to reopen it in Rex.
 
 Tap a live session or press Enter to read the latest answer. Scroll with the wheel, Page Up, or Page Down. Tab switches between the answer, history, and activity. Press Esc to go back. Each session keeps its draft until you close Vapor.
 

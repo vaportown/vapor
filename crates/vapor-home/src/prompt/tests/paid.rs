@@ -186,6 +186,7 @@ fn paid_start_requires_the_visible_quote_at_the_time_of_the_key_or_tap() {
             "safety",
             "Review",
             "24",
+            "retry may cost extra",
             "start paid",
         ] {
             assert!(text.contains(required), "{cols} {required}\n{text}");
@@ -457,6 +458,31 @@ fn paid_search_survives_a_required_connection_picker_until_a_new_choice() {
 
 // [prompt.choice] [prompt.start]
 #[test]
+fn paid_draft_skips_retired_models_before_quoting() {
+    let mut t = Try::new();
+    release(&mut t.home, MODEL);
+    choose(&mut t);
+    let (updates, _events) = channel();
+    t.prompt.paid.source = Some((quote, updates));
+    let retired = "deepseek/deepseek-v4.1-flash-1214";
+    let mut choice = t.prompt.pick.choice(&t.home);
+    choice.folder = Some("/src/api".into());
+    assert!(matches!(
+        t.prompt.paid_choice(&choice, &t.home),
+        Some(super::super::paid::Draft::Selected(_))
+    ));
+    release(&mut t.home, retired);
+    assert!(matches!(
+        t.prompt.paid_choice(&choice, &t.home),
+        Some(super::super::paid::Draft::NeedsModel)
+    ));
+    choice.target = Target::Model(Family::OpenRouter);
+    choice.openrouter_model = Some(retired.to_owned().try_into().unwrap());
+    assert!(t.prompt.paid_choice(&choice, &t.home).is_none());
+}
+
+// [prompt.choice] [prompt.start]
+#[test]
 fn paid_check_cannot_offer_a_start_after_the_team_requires_a_connection() {
     let mut t = Try::new();
     release(&mut t.home, MODEL);
@@ -610,6 +636,7 @@ fn paid_retry_requires_a_new_review_even_if_the_key_is_unchanged() {
     t.prompt.changed(&t.home, &t.cx);
     assert_eq!(t.sent.len(), 1);
     let text = t.drawn(80);
+    assert!(!text.contains("retry may cost extra"), "{text}");
     for word in [
         "$1.12",
         "No weekly limit",

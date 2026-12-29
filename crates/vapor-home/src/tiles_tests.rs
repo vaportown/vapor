@@ -77,6 +77,39 @@ fn upload_tile(rows: u16) -> Vec<Line> {
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
 }
 
+// [sessions.live]
+#[test]
+fn a_landing_rerun_replaces_the_old_check_in_the_tile_and_preview() {
+    let mut session = session(SessionState::Done);
+    session.title = "Upload".into();
+    session.turn_end = Some(TurnEnd::Landing);
+    session.summary = "demo/client#8 rerun passed".into();
+    let mut home = busy();
+    home.live = vec![Now {
+        id: session.id.clone(),
+        live: vec![Live::Pull {
+            number: 8,
+            state: PullState::Failed,
+            passed: 2,
+            checks: 3,
+        }],
+    }];
+    for width in [40, 80] {
+        let cx = cx(width, 20);
+        for rows in [
+            tile(&session, None, &home, &cx),
+            preview(&session, None, &[], &home, &cx),
+        ] {
+            let shown = text(&rows).join("\n");
+            assert!(
+                shown.contains("Landing · demo/client#8 rerun passed"),
+                "{shown}"
+            );
+            assert!(!shown.contains("checks failed"), "{shown}");
+        }
+    }
+}
+
 // [sessions.options]
 #[test]
 fn the_preview_explains_missing_settings_before_reopening() {
@@ -1676,4 +1709,66 @@ fn session_column_shortens_ultra_before_losing_the_icon_or_login() {
     ];
     let line = fit::line(identity(s, &home, &cx), status, cx.width);
     assert_eq!(line.text(), "(Claude) clb · Fable ultra  ● Working");
+}
+
+// [sessions.chapters] OpenCode has no grant to send the conversation
+// to another model. Shorten the visible answer on this screen.
+#[test]
+fn opencode_shows_a_local_summary_only_for_the_current_turn() {
+    for width in [40, 60, 80, 120, 240] {
+        let mut home = busy();
+        let mut session = session(SessionState::Done);
+        session.client = Client::OpenCode;
+        session.summary.clear();
+        session.turn_end = None;
+        session.title = "Check the upload and report which tests need another run".into();
+        home.recent.clear();
+        let compact = |home: &Home| {
+            let recent = home.recent(&session.id);
+            text(&tile(&session, recent, home, &cx(width, 2)))
+        };
+        let before = compact(&home);
+        assert!(!before[1].is_empty());
+        let mut recent = upload();
+        recent.session.clone_from(&session.id);
+        recent.moments = vec![
+            moment(MomentKind::Asked, "Fix the test"),
+            moment(
+                MomentKind::Said,
+                "**Two tests passed.**\n\nTest output follows.",
+            ),
+        ];
+        home.recent = vec![recent];
+        let cx = cx(width, 10);
+        assert_eq!(doing(&session, &home, &cx), "Two tests passed.");
+        assert_eq!(compact(&home)[1], "Two tests passed.");
+        let line = doing::line(&session, &[], &home, &cx, width);
+        assert_eq!(line.text(), "Two tests passed.");
+        let inline = activity::inline(&session, &home.recent[0].moments, width.into(), 4);
+        let shown = text(&inline).join("\n");
+        assert!(
+            shown.contains("Two tests passed.") && !shown.contains("No summary yet"),
+            "{shown}"
+        );
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Asked, "Repeat"));
+        assert_eq!(doing(&session, &home, &cx), "");
+        assert_eq!(compact(&home), before);
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Update, "Turn interrupted."));
+        assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
+        assert_eq!(compact(&home)[1], "Turn interrupted.");
+        let preview = preview(&session, Some(&home.recent[0]), &[], &home, &cx);
+        let shown = text(&preview).join("\n");
+        assert!(
+            shown.contains("Turn interrupted.") && !shown.contains("Two tests passed."),
+            "{shown}"
+        );
+        session.state = SessionState::Closed;
+        assert_eq!(doing(&session, &home, &cx), "Turn interrupted.");
+        session.summary = "A saved summary.".into();
+        assert_eq!(doing(&session, &home, &cx), session.summary);
+    }
 }

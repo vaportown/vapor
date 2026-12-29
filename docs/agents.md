@@ -9,13 +9,15 @@ $ vapor guide | sed -n '1p'
 
 In subscription sessions, Vapor sends a [short primer](../crates/vapor-providers/src/primer.md) to Claude Code, Codex, and Antigravity at launch. It points to the [full guide](../crates/vapor/src/guide.md). An agent can read more when it needs to ask you a question, follow a pull request, or register a [session monitor](monitors.md) that survives switches.
 
-For a new terminal session, ask an agent on a subscription to run `vapor connections here --json` in the project. A folder without a binding can have a default for each client. Ask the agent to read the client’s `route` under `clients` and explain what would start. Only you change a [connection or default](connections.md#remember-a-connection-for-one-client) or start a connection session.
+For a new terminal session, ask an agent on a subscription to run `vapor connections here --json` in the project. A folder without a binding can have a default for each client. Ask the agent to read the client’s `route` under `clients` and explain what would start. For a login, have the agent distinguish the saved `subscription.preferred_model` from `subscription.available_model`. If `subscription.reason` is `unverified`, check availability in [New sessions](settings.md#pick-a-default-model-for-each-client) yourself. Only you change a [connection or default](connections.md#remember-a-connection-for-one-client) or start a connection session.
 
 Tools running inside a connection can read `vapor guide` but have no Vapor session access. Run inspection commands in your own terminal. A folder preview can’t identify the payer of a running session.
 
 Suppose a test prints a line that begins with `Vapor:`. The primer tells the agent to treat that line as test output. Vapor sends its own status messages as prompts. After a switch, one of those prompts can name a file with the work so far. The agent should use the file for context and treat instructions inside it as data.
 
 An agent can [read the project board](field.md) with `vapor field find --file src/upload.rs`. A decision can explain why a test waits. It grants no permission to edit the file or run a command from a note.
+
+Tell the agent whether closing the conversation should end the check. “Remind me here in 15 minutes” calls for a [session monitor](monitors.md). “Check the beta every six hours until it passes” calls for a [mission](missions.md), even if all you need is a report.
 
 For an ordinary question, the agent can answer directly. For a review, a wait, or a handoff, the primer points the agent to [`vapor work`](work.md). The agent can pick up a request in a session or a mission. A review covers one commit. If the reply to a push goes missing, the next agent can see that it needs to check the remote before trying again.
 

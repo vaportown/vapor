@@ -229,6 +229,7 @@ impl Bench {
             cut_off: false,
             turn_end: None,
             uses_current_settings: false,
+            archive_revision: None,
             ultra: false,
             repository: None,
             branch: None,
@@ -375,8 +376,50 @@ fn the_manager_routes_reviews_to_workers_before_asking_the_person() {
         assert!(escalation.contains("only the person can"));
         assert!(escalation.contains("sign-in"));
         assert!(escalation.contains("new authority"));
+        // The person's list cuts a long text, and its last sentence with it.
+        assert!(escalation.contains("Put the question itself first"));
         assert!(!rules.contains("Ask only if delay would cause harm or"));
     }
+}
+
+// A manager has no commands and can't read `vapor guide`, so what it needs to know stands here.
+#[test]
+fn a_printed_session_credential_is_no_question_for_the_person() {
+    let mut bench = Bench::new();
+    bench.log[2].kind = EntryKind::Problem;
+    bench.log[2].text = "My own Vapor session credentials stand in my transcript.".into();
+    let prompt = bench.prompt();
+    let (rules, files) = prompt.split_once("===== brief.md =====").unwrap();
+    assert!(files.contains(&bench.log[2].text));
+    let says = |name: &str, all: &[&str]| {
+        let rule = rules.lines().find(|line| line.contains(name)).unwrap();
+        for words in all {
+            assert!(rule.contains(words), "{words:?} is missing in: {rule}");
+        }
+    };
+    // These three work only while their session runs.
+    says(
+        "`VAPOR_SESSION_TOKEN`",
+        &[
+            "`VAPOR_SESSION_TOKEN`, `VAPOR_SESSION_CREDENTIAL`, and `VAPOR_SESSION_LINK_CREDENTIAL` work only in",
+            "stop working when it ends",
+            "nobody has to revoke anything",
+            "the worker keeps working",
+        ],
+    );
+    says(
+        "`VAPOR_AUTH_TOKEN`",
+        &[
+            "Assume that any other credential there works",
+            "made up, has stopped working, or is meant to be public",
+            "out of unpushed commits before it pushes",
+            "own copy, such as a `.env` file, stays as it is",
+            "find out whether others can read the value",
+            "If they can, use `ask`",
+            "in each `status`, the last one included, until the person reacts. Leave its value out.",
+            "The worker keeps working.",
+        ],
+    );
 }
 
 // [missions.turn]
@@ -397,6 +440,20 @@ fn a_judge_checks_the_evidence_before_starting_work() {
             .prompt()
             .contains("Start a worker only for an actionable change.")
     );
+}
+
+// [missions.stop]
+#[test]
+fn the_manager_reviews_scheduled_results_only_for_auto_stop() {
+    let mut bench = Bench::new();
+    bench.mission.every_secs = Some(3600);
+    bench.mission.run_at = Some(NOW + 3600);
+    let review = "Check each scheduled result against the brief";
+    assert!(!bench.prompt().contains(review));
+    bench.mission.auto_stop = Some(Default::default());
+    assert!(bench.prompt().contains(review));
+    bench.manager.plan.judge = true;
+    assert!(!bench.prompt().contains(review));
 }
 
 // [missions.limit]
@@ -838,6 +895,27 @@ fn the_prompt_the_shape_and_the_types_agree() {
     bench.mission.models.clear();
     bench.models.clear();
     assert_eq!(models(&bench), json!(["opus", "astra", "neon"]));
+}
+
+// [missions.any-client] An old list cannot authorize a replacement.
+#[test]
+fn deepseek_flash_alone_leaves_the_manager_without_a_start_action() {
+    let mut bench = Bench::new();
+    bench.mission.models = vec![Family::DeepSeek];
+    let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
+    let actions = shape["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let allows = |name: &str| {
+        actions
+            .iter()
+            .any(|a| a["properties"]["do"]["enum"][0] == name)
+    };
+    assert!(!allows("start"));
+    assert!(allows("ask"));
+    let prompt = bench.prompt();
+    assert!(!prompt.contains(r#""do": "start""#));
+    assert!(prompt.contains("change the model list"));
 }
 
 /// Codex refuses a shape in which a property is optional or something else is allowed.

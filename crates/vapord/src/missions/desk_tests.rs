@@ -3540,6 +3540,60 @@ fn a_failed_git_probe_never_starts_a_worker_in_the_original_folder() {
     assert!(copy != app && copy.join(".git").is_file());
 }
 
+// [shepherd.disk]
+#[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+fn a_worktree_waits_across_restart_and_retries_on_the_same_branch() {
+    use vapor_proto::home::{DiskAction, HomeReply, HomeRequest};
+    let mut bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.start("Uploads");
+    let start = bed.pending_start();
+    let watch = |bed: &Bed, action| {
+        let reply = bed.stand.tokio.block_on(crate::home::carry_out(
+            &bed.stand.state,
+            HomeRequest::DiskWatch { action },
+        ));
+        assert!(matches!(reply, HomeReply::DiskWatch { .. }), "{reply:?}");
+    };
+    let reserve = |bed: &Bed, bytes| {
+        watch(
+            bed,
+            DiskAction::Watch {
+                directory: bed.home.path().to_str().unwrap().into(),
+                reserve_bytes: bytes,
+                recover_bytes: bytes + 1,
+            },
+        );
+    };
+    bed.stand
+        .tokio
+        .block_on(crate::home::missions::set_shepherd(&bed.stand.state, true))
+        .unwrap();
+    reserve(&bed, u64::MAX - 1);
+    let news = bed.desk.carry_out(&start, bed.clock());
+    assert!(
+        matches!(&news, News::Pane { pane: Pane::Stuck(why), .. } if why.contains("reserve")),
+        "{news:?}"
+    );
+    bed.desk.hear(news, bed.clock());
+    bed.restart();
+    bed.stand.world().models = vec![ready(Family::Sol, Effort::Low)];
+    bed.clients([says("w1 waits for space.", T0 + DAY, json!([]))]);
+    bed.wait(120);
+    assert!(!bed.panes().contains(&start.key()));
+    assert!(git(&app, &["branch", "--list", &format!("vapor/{id}/w1")]).is_empty());
+    assert_eq!(bed.log(&id, EntryKind::Problem).len(), 1);
+
+    watch(&bed, DiskAction::Pause);
+    reserve(&bed, 1);
+    bed.wait(120);
+    let session = bed.worker(&id).session.unwrap();
+    let copy = PathBuf::from(bed.stand.state.get_task(&session).unwrap().cwd);
+    assert!(copy != app && copy.join(".git").is_file());
+    assert!(bed.panes().contains(&start.key()));
+}
+
 #[test]
 #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
 fn a_worker_waits_until_git_works_again_and_the_log_says_so_once() {

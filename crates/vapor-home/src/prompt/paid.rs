@@ -168,15 +168,16 @@ impl Paid {
                 } else {
                     "ZDR · Hosts may keep data for safety."
                 };
-                let continuation = if quote.review.continue_turns {
-                    "on"
+                let steps = if !quote.review.continue_turns {
+                    format!("≤{} steps/prompt · continuation off", quote.steps)
+                } else if width < 60 {
+                    format!("≤{} steps · A retry may cost extra", quote.steps)
                 } else {
-                    "off"
+                    format!(
+                        "≤{} steps/prompt · continuation on · A retry may cost extra",
+                        quote.steps
+                    )
                 };
-                let steps = format!(
-                    "≤{} steps/prompt · continuation {continuation}",
-                    quote.steps
-                );
                 if id.width() > usize::from(Head::room(cx.width)) {
                     show(Tone::Title, id);
                 }
@@ -285,8 +286,9 @@ impl Prompt {
             return None;
         };
         if Cost::for_family(family) != Cost::PerRequest
+            || picker::retired(choice)
             || choice.searches_openrouter()
-            || self.pick.unselected()
+            || self.pick.unselected(home)
             || self.from.is_some()
             || self.pick.instead(home).is_some()
             || picker::needs_connection(choice, home)
@@ -300,6 +302,9 @@ impl Prompt {
         else {
             return Some(Draft::NeedsModel);
         };
+        if vapor_core::choice::deepseek_flash(model.as_str()) {
+            return Some(Draft::NeedsModel);
+        }
         let Some(folder) = choice.folder.as_ref().filter(|path| {
             std::path::Path::new(path).is_absolute() && !path.chars().any(char::is_control)
         }) else {

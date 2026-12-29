@@ -355,7 +355,7 @@ pub(crate) async fn report(
 
 /// The session's record, when the process that asks is the wrapper that runs it. A program
 /// inside the session must not be able to show the person another command.
-pub(super) fn wrapper(
+pub(crate) fn wrapper(
     state: &DaemonState,
     session: &str,
     peer: Option<Peer>,

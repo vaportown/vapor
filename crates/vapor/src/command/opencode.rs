@@ -15,6 +15,7 @@ pub(crate) mod launch;
 mod local;
 mod login;
 mod loopback;
+mod models;
 mod prompt;
 mod task;
 mod wallet;
@@ -128,6 +129,16 @@ fn read_optional(path: &Path) -> Option<Result<String, String>> {
     }
 }
 
+fn saved_settings(home: Option<&Path>) -> SavedSettings {
+    match home.and_then(|dir| read_optional(&dir.join(SavedSettings::FILE))) {
+        None => SavedSettings::default(),
+        Some(Ok(text)) => {
+            SavedSettings::read(Some(&text)).unwrap_or_else(|_| SavedSettings::careful())
+        }
+        Some(Err(_)) => SavedSettings::careful(),
+    }
+}
+
 pub(super) fn resolve_policy(
     home: Option<&Path>,
     env: impl Fn(&str) -> Option<String>,
@@ -149,13 +160,7 @@ pub(super) fn resolve_policy(
     } else {
         resolved.mode
     };
-    let saved_settings = match home.and_then(|dir| read_optional(&dir.join(SavedSettings::FILE))) {
-        None => SavedSettings::default(),
-        Some(Ok(text)) => {
-            SavedSettings::read(Some(&text)).unwrap_or_else(|_| SavedSettings::careful())
-        }
-        Some(Err(_)) => SavedSettings::careful(),
-    };
+    let saved_settings = saved_settings(home);
     let mut continue_turns = saved_settings.continue_turns.unwrap_or(true)
         && env_on(env("VAPOR_AUTO_CONTINUE").as_deref())
         && !flags.no_auto_continue;
@@ -289,6 +294,14 @@ pub(super) fn parse(args: Vec<String>) -> Result<Action, String> {
             "local" => assist::Page::Local,
             _ => return Err(USAGE.into()),
         }),
+        [flag, id]
+            if matches!(flag.as_str(), "--model" | "--local")
+                && vapor_core::choice::deepseek_flash(id) =>
+        {
+            return Err(
+                "DeepSeek Flash is unavailable. Run vapor opencode to choose another model.".into(),
+            );
+        }
         [flag, id] if flag == "--model" && valid_model(id) => Action::Start {
             model: Some(id.clone()),
             openrouter: true,
@@ -440,6 +453,8 @@ fn choose(
 
 struct Conversation {
     id: String,
+    resumed: bool,
+    mission: bool,
     prompt: Option<String>,
 }
 
@@ -482,9 +497,16 @@ impl Profile {
         config["compaction"]["auto"] = json!(automation.continue_turns);
         config["compaction"]["background"] = json!(false);
         config["enabled_providers"] = json!([provider]);
+        let mut models = json!({(id):{"name":id,"limit":{"context":context,"output":output}}});
+        if let Target::Cloud(cloud) = target {
+            for offer in cloud.offers() {
+                models[&offer.id] = json!({"name":offer.id,
+                    "limit":{"context":offer.context,"output":offer.max_output}});
+            }
+        }
         config["provider"][provider] = json!({
             "options":{"baseURL":format!("http://{address}/{base}"),"apiKey":token},
-            "models":{(id):{"name":id,"limit":{"context":context,"output":output}}}
+            "models":models
         });
         config["permissions"] = target.review().permissions_with(automation.auto_approve);
         config["policies"][1]["resource"] = json!(provider);
@@ -563,6 +585,22 @@ impl Profile {
     }
 }
 
+/// Only the active managed profile can supply a conversation. Reading
+/// the allowance snapshot neither opens the password store nor locks a turn.
+pub fn opencode_data(home: &Path, local: bool) -> Option<PathBuf> {
+    let root = home.join(".local/share/vapor-opencode");
+    let wallet = assist::inspect_wallet(&root).ok()?;
+    let profiles = root.join("managed");
+    let profile = if local {
+        profiles.join("ollama")
+    } else {
+        profiles
+            .join("openrouter")
+            .join(wallet.snapshot().ok()?.connection?)
+    };
+    Some(profile.join("data"))
+}
+
 fn home() -> Result<PathBuf, String> {
     vapor_os::paths::local_client_home()
         .filter(|p| p.is_absolute())
@@ -616,7 +654,7 @@ fn profile(root: &Path, missing: MissingBinary) -> Result<Option<Profile>, Strin
     }))
 }
 
-fn describe(review: Review, automation: Automation) {
+fn describe(review: Review, automation: Automation, paid: bool) {
     match (review, automation.auto_approve) {
         (Review::Supervised, true) => {
             eprintln!("Auto-approving edits, commands, and web access in OpenCode (--auto).");
@@ -635,10 +673,15 @@ fn describe(review: Review, automation: Automation) {
         "Up to {} model steps per prompt, including tool replies.",
         review.steps_with(automation)
     );
-    if automation.continue_turns {
+    if !automation.continue_turns {
+        eprintln!("Continuation is off. OpenCode stops at output limits and interruptions.");
+    } else if paid {
         eprintln!("Continuation is on within your weekly allowance.");
+        eprintln!(
+            "Vapor can retry an interrupted paid step once after verifying the receipt. Both attempts can cost money."
+        );
     } else {
-        eprintln!("Continuation is off. Review output limits before continuing.");
+        eprintln!("Continuation is on. OpenCode can retry an interrupted step.");
     }
 }
 
@@ -684,7 +727,7 @@ async fn start_local(
         "Folder · {:?}",
         std::env::current_dir().map_err(|e| e.to_string())?
     );
-    describe(target.review(), policy.automation);
+    describe(target.review(), policy.automation, false);
     if !confirm("Start in this folder? [y/N]")? {
         return Ok(None);
     }
@@ -751,14 +794,13 @@ async fn start_cloud(
     offers.check_funds(offer, &ledger)?;
     let policy = effective_cloud_policy(policy, offer, explicit_auto);
     let uncurated_manual = offer.reviewed().is_none() && !policy.automation.auto_approve;
-    let target = Target::Cloud(Cloud {
-        router,
-        wallet,
-        login,
-        catalog: offers.catalog,
-        model: id,
-        zdr,
-    });
+    // [missions.any-client] A worker keeps the model assigned by its mission.
+    let funds = broker::available(&ledger, offers.usage, offers.balance);
+    let others = if conversation.as_ref().is_some_and(|c| c.mission) {
+        Vec::new()
+    } else {
+        models::alternatives(&offers.catalog, offer, funds, policy, explicit_auto)
+    };
     if zdr {
         eprintln!(
             "Final charges can exceed the hold.\n\nOpenRouter bills per request.\nLinked providers can also bill you directly.\nZero Data Retention is on: upstream providers are asked not to retain prompts, while OpenRouter safety checks apply."
@@ -777,10 +819,19 @@ async fn start_cloud(
             "Non-curated OpenRouter model: review edits, commands, and web access in OpenCode (pass --auto to auto-approve)."
         );
     }
-    describe(target.review(), policy.automation);
-    if !confirm("Start in this folder? [y/N]")? {
+    describe(offers.catalog.review(&id), policy.automation, true);
+    let Some(switches) = models::review(&others)? else {
         return Ok(None);
-    }
+    };
+    let target = Target::Cloud(Cloud {
+        router,
+        wallet,
+        login,
+        catalog: offers.catalog,
+        model: id,
+        switches,
+        zdr,
+    });
     let Some(mut profile) = profile(root, MissingBinary::Ask)? else {
         return Ok(None);
     };
@@ -1166,6 +1217,19 @@ mod tests {
                 assert!(parse(more).is_err());
             }
         }
+    }
+
+    // [prompt.models]
+    #[test]
+    fn deepseek_flash_is_unavailable_for_direct_starts() {
+        for (flag, id) in [
+            ("--model", "deepseek/deepseek-v4.1-flash-1214"),
+            ("--model", "deepseek/deepseek-v4-flash:free"),
+            ("--local", "DeepSeek-V4.1-Flash:q4"),
+        ] {
+            assert!(parse(vec![flag.into(), id.into()]).is_err(), "{id}");
+        }
+        assert!(parse(vec!["--model".into(), "deepseek/deepseek-v4-pro".into()]).is_ok());
     }
 
     #[test]

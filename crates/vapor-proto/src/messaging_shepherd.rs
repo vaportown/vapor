@@ -76,7 +76,9 @@ pub enum MessageDeliveryMode {
     #[default]
     MainTurn,
     /// Deliver as a non-interrupting `/btw` side question when supported so the
-    /// recipient can answer without losing its active plan.
+    /// recipient can answer without losing its active plan. A Claude Code session
+    /// gets it as [`Self::UrgentInterrupt`] if it expires, and otherwise as
+    /// [`Self::MainTurn`].
     BtwSideChat,
     /// Deliver immediately even while the agent is actively working (still defers
     /// when a human is typing or an approval prompt is open).
@@ -271,6 +273,7 @@ pub enum TrackedPrAction {
     None,
     Conflict,
     ChecksFailed,
+    ActionRequired,
     ReviewRequested,
     ReadyToMerge,
     MergedFollowup,
@@ -284,6 +287,7 @@ impl TrackedPrAction {
             Self::None => "none",
             Self::Conflict => "conflict",
             Self::ChecksFailed => "checks_failed",
+            Self::ActionRequired => "action_required",
             Self::ReviewRequested => "review_requested",
             Self::ReadyToMerge => "ready_to_merge",
             Self::MergedFollowup => "merged_followup",
@@ -297,6 +301,7 @@ impl TrackedPrAction {
             "none" => Some(Self::None),
             "conflict" => Some(Self::Conflict),
             "checks_failed" => Some(Self::ChecksFailed),
+            "action_required" => Some(Self::ActionRequired),
             "review_requested" => Some(Self::ReviewRequested),
             "ready_to_merge" => Some(Self::ReadyToMerge),
             "merged_followup" => Some(Self::MergedFollowup),

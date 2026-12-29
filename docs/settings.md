@@ -21,15 +21,89 @@ Turning summaries on with `vapor settings summarize-sessions on` gives Claude pe
 
 Accepting that notice also lets Vapor read Codex and Antigravity sessions that began after you turned summaries on, starting with their first turn. Vapor keeps the chapters it already wrote.
 
-Each summary uses the plan allowance of the login that writes it. Vapor uses Trail’s reference prices to count that usage toward a shared daily limit of 20 cents. Vapor charges no separate fee for summaries.
+Each summary uses the plan allowance of the login that writes it. Vapor uses Trail’s reference prices to count that usage toward a shared daily limit of 20 cents. Vapor charges no separate fee for summaries. To avoid spending paid credits, Vapor skips a Codex login whose credit balance is positive or unclear, even if its plan has room.
+
+## Pick a default model for each client
+
+Suppose you want Home to start with Codex, and you want Astra for Codex and Opus for Claude Code. Run `vapor`, press F4, then press N for **New sessions**.
+
+1. Choose **Codex** under **Home starts with**. With one client, Vapor skips this question.
+2. Select **Codex**, then **Astra**. Select **Claude Code**, then **Opus**. You can save them in either order.
+3. Press Esc to return. Check the model above the prompt. To use Sonnet once, press Tab and choose it. To keep Sonnet for Claude Code, press Ctrl+S in the picker. Home keeps starting with Codex. Saving never sends your draft.
+
+For offline hints, summaries, or OpenCode, press L in Settings to [choose a local model](local-models.md). This leaves your subscription choices alone.
+
+To check a fresh terminal start without starting a client, run this in your project.
+
+```sh
+vapor connections here
+```
+
+With subscription logins and no connection default or folder rule, `vapor codex` uses Astra and `vapor claude` uses Opus. Choose **Antigravity** to set the model for `vapor agy`. A family follows its latest release on an eligible login. **Automatic** follows the available models. Fable requires an explicit choice.
+
+If a saved model disappears, Home shows the alternative before you send. The terminal command stops if it can’t verify your saved model. Your choice stays saved. A native model flag, a resume, or a choice for one session leaves your defaults alone. If `CODEX_HOME` or `CLAUDE_CONFIG_DIR` selects a separate login, that client chooses its own model. With either variable set, the preview marks that client’s offer as unverified.
+
+### If you also use a connection
+
+A [connection](connections.md#remember-a-connection-for-one-client) has its own model and payer label. Suppose you save `work` for Codex. Then `vapor codex` uses `work`, and `vapor codex --subscription` uses your saved subscription model once. A folder rule can require a connection. Check the rule with `vapor connections here`.
+
+In **New sessions**, choose a subscription model to switch back. Check the change and confirm, or press Esc to keep both choices. Editing a model in the file below only changes the subscription choice. If you use connections alone, choose a connection by name and check its model and payer label.
+
+### Use a file instead
+
+Vapor saves these choices in `~/.config/vapor/config.toml`. On Linux, a fresh setup can use `$XDG_CONFIG_HOME/vapor/config.toml` instead. Use **New sessions** or edit the same file. If you have an `[update]` section, keep it. Add `[defaults]` once.
+
+```toml
+[defaults]
+home = "codex"
+codex = "astra"
+claude = "opus"
+agy = "carbon"
+```
+
+Change `codex` to `"sol"` and `claude` to `"sonnet"` for a different pair. For Astra, Fable, and Carbon, change only `claude` in the example to `"fable"`. Omit a client to use Automatic for its subscription. Omit `home` to let Vapor choose the starting client.
+
+| Setting | Choices |
+| --- | --- |
+| `home` | `codex`, `claude`, `agy` |
+| `codex` | `astra`, `sol`, `terra` |
+| `claude` | `opus`, `sonnet`, `fable` |
+| `agy` | `neon`, `carbon`, `helium`, `claude-opus`, `claude-sonnet` |
+
+Vapor imports saved subscription choices once on upgrade. Values you put in the file take precedence. Recent folders and sessions stay separate. If a setting is invalid, fix the line Vapor names before saving again. A TOML syntax error also prevents update checks.
+
+### Choose how much effort to use
+
+**Default effort** starts at **Best**. It uses persistent when a Codex model offers it and the highest effort otherwise. **Balanced** uses medium when available. An effort saved for a specific model takes precedence. To follow the default again, select the model’s **Reset** row under **New sessions**. This keeps the model.
+
+To use Balanced with a higher effort for Astra, add these lines at the end of the `[defaults]` example.
+
+```toml
+effort = "balanced"
+
+[defaults.efforts]
+astra = "high"
+```
+
+Use `low`, `medium`, `high`, `xhigh`, or `max` where available. Codex also supports `persistent` on eligible models. For Ultra on a supported Claude Code or Codex model, add `ultra = ["opus"]` under `[defaults]`. Leave the model’s effort unset or choose `xhigh` or `max`. For one prompt, type `@astra @max` or use Shift+Tab to cycle through the choices.
+
+The terminal keeps the command name `model-quality`. These commands read the setting, choose Balanced, and restore Best. They preserve your models and their saved efforts.
+
+```sh
+vapor settings model-quality
+vapor settings model-quality balanced
+vapor settings model-quality best
+```
+
+**Ask your agent**
+
+```text
+Run vapor connections here --json in this folder. Tell me which model a fresh Codex session would use and who would pay. Separate my saved choice from what you can verify. Leave the settings alone and don’t start a session.
+```
 
 ## What each setting controls
 
-After you add a login, Vapor suggests **Best** for **Model quality** and selects the first six switches on the first-run list. **Local question hints** starts off there, and **Local session summaries** starts off in Settings. To change a switch, select the row and press Space. Press Enter on **Keep these** to confirm. Vapor waits for confirmation before starting Shepherd or sending text for automatic summaries. Updates preserve your choices, including a decision to turn summaries off.
-
-**Model quality** sets the effort for new sessions. **Best** uses persistent on Codex models that offer it and the highest effort otherwise. **Balanced** uses medium. A saved effort for the model takes precedence.
-
-Type `@astra @max` in the prompt to use max for one session. Choose `@persistent` to let Codex [spend longer on a turn](https://developers.openai.com/api/docs/guides/persistent-reasoning). Shift+Tab cycles through the choices. Ultra and persistent are separate choices. A fresh `vapor codex` with no options uses the same default when Vapor can reach the local service. Run `vapor settings model-quality` to see the current choice. Use `vapor settings model-quality balanced` to change it or `vapor settings model-quality best` to restore the default. Vapor saves the choice in `settings.json`.
+After you add a login, Vapor suggests **Best** for **Default effort** and selects the first six switches on the first-run list. **Local question hints** starts off there, and **Local session summaries** starts off in Settings. To change a switch, select the row and press Space. Press Enter on **Keep these** to confirm. Vapor waits for confirmation before starting Shepherd or sending text for automatic summaries. Updates preserve your choices, including a decision to turn summaries off.
 
 | Setting | What Vapor does and uses | When off | Where Vapor saves it |
 | --- | --- | --- | --- |
@@ -42,7 +116,12 @@ Type `@astra @max` in the prompt to use max for one session. Choose `@persistent
 | **Local session summaries** (`local-summaries`) | When **Summarize sessions** is also on, writes titles and chapters with your [local Ollama model](local-models.md) first at zero plan cost. | Summaries use your allowed subscription logins only. | `settings.json` and `automatic_summary_fallbacks` in `vapor.db` |
 | **Local question hints** (`question-hints`) | Sends one possible question line to [Muse Glimmer 1.5](https://ollama.com/library/muse-glimmer-1.5) or your chosen local model in Ollama. The model can confirm whether to highlight it. Only you can answer. | Vapor uses its built-in reader and shows the original question. | `settings.json` |
 | **Also switch to another client** (`other-clients`) | When switching is on and the original client has no room, another client can receive recent turns and screen output. The login whose week resets first takes the session, unless the sessions there would soon use it up. Antigravity comes last. A login without an equal model never takes the session. The session keeps its effort there, and Ultra stays on or off. If you pick another effort in that client, the session keeps it when it comes back. | The session stays with its client. | `policy.allow_cross_provider` in `pool.json` |
+| **Close finished sessions** (`close-finished`) | With **Continue incomplete turns** on, closes a background Rex pane after a completion review and one minute at an empty prompt. See the conditions below. | Keeps the pane open. This switch starts off. | `settings.json` |
 | **Renew sign-ins** (`renew-sign-ins`) | Uses the matching Vapor Browser profile to [renew a Claude Code sign-in](harness-sign-in.md) a week before the latest end date or a day before the earliest, whichever comes first. | Vapor warns you and leaves renewal to you. | `settings.json` |
+
+For new Claude Code, Codex, and Antigravity sessions you start in Vapor, a final answer must confirm the whole request is complete. Vapor rereads the saved exchange and checks for open work, watches, and drafts. A session waiting for pull requests shows **Landing**. OpenCode stays open because Vapor cannot check its draft.
+
+Select **Done** to read the answer from the saved conversation. Press Ctrl+A to archive it in Closed or Ctrl+R to reopen it in Rex. If the answer changed or disappeared, Vapor offers to reopen the session.
 
 To set up Ollama and a local model for hints, summaries, or OpenCode, press L in Settings or run `vapor local setup`. See [Run local open models with Ollama](local-models.md) for curated models, disk checks, and `vapor local` commands. Vapor skips question hints when Ollama is busy with another question or takes more than 1.5 seconds. Turn hints off with `vapor settings question-hints off`, or turn off both local features and unset the saved model with `vapor local off`. A saved `question-hints` choice takes precedence over `VAPOR_QUESTION_MODEL=muse-glimmer-1.5` on the service.
 

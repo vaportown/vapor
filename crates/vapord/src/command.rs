@@ -342,6 +342,10 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let mut state =
         DaemonState::load_for_host(RoutingPolicy::default(), cfg.state, cfg.reset_hook, host_id)
             .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+    let reader = state.clone();
+    if let Ok(Err(why)) = crate::blocking::run(move || crate::home::models::import(&reader)).await {
+        eprintln!("vapord: could not import new session defaults. {why}");
+    }
     state.find_claude_folder().await;
     if let Some(url) = custom_daemon_url {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));

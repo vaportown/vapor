@@ -1349,6 +1349,46 @@ fn archiving_again_finds_a_chat_reopened_while_a_worker_was_closing() -> Result<
 }
 
 // [missions.turn]
+// [missions.stop] The daemon loses the manager turn after a scheduled run.
+#[test]
+fn a_scheduled_result_survives_a_restart_without_repeating_the_job() -> Result<(), String> {
+    let mut week = Week::new(42, true);
+    week.faults = false;
+    let mission = &mut week.missions[0];
+    mission.record.every_secs = Some(6 * HOUR);
+    mission.record.auto_stop = Some(Default::default());
+    mission.record.run_at = Some(T0);
+    mission.record.check_at = Some(T0);
+    mission.manager.look_at = Some(T0);
+    week.keeps()?;
+    week.now += 5;
+    week.happens()?;
+    week.keeps()?;
+    week.goes_on("m-0-w1");
+    week.now += MINUTE;
+    week.keeps()?;
+    let (first, _) = week.missions[0].run.expect("review the worker result");
+    week.stops();
+    week.now = week.daemon;
+    week.keeps()?;
+    let (retry, _) = week.missions[0].run.expect("retry the review");
+    assert_ne!(first, retry);
+    let answer = ManagerAnswer {
+        status: "Approved.".into(),
+        next_check: String::new(),
+        done: true,
+        actions: Vec::new(),
+    };
+    let outcome = Outcome::Answer(answer, week.now + DAY);
+    week.look(0, |view| view.ended(retry, outcome))?;
+    week.keeps()?;
+    week.now += 6 * HOUR;
+    week.keeps()?;
+    assert_eq!(week.missions[0].record.status, Status::Paused);
+    assert_eq!(week.missions[0].manager.hired, 1);
+    Ok(())
+}
+
 #[test]
 fn a_withdrawal_cancels_only_earlier_asks_for_its_key() -> Result<(), String> {
     let mut week = Week::new(0, true);

@@ -77,7 +77,7 @@ fn an_agent_cannot_grant_revoke_or_reassign_access() {
         let (action, json) = command(&format!("{line} --json")).unwrap();
         assert!(json);
         assert_eq!(
-            execute(home.path(), action, json, false).unwrap_err(),
+            execute(home.path(), action, json, false, None).unwrap_err(),
             PERSON
         );
     }
@@ -141,7 +141,7 @@ fn here_explains_the_required_client_without_disclosing_other_folders() {
         projects: Default::default(),
     };
     let explain = |catalog: &Catalog, cwd: &Path| -> Value {
-        let output = here(catalog, cwd, true, false).unwrap();
+        let output = here(catalog, cwd, true, false, &Models::default()).unwrap();
         assert!(!output.contains("WORK_API_KEY"));
         assert!(!output.contains(root.to_str().unwrap()));
         serde_json::from_str(&output).unwrap()
@@ -160,23 +160,25 @@ fn here_explains_the_required_client_without_disclosing_other_folders() {
     assert_eq!(bound["command"], "vapor agy");
     assert_eq!(bound["clients"]["agy"]["route"], "folder");
     assert_eq!(bound["clients"]["codex"]["route"], "blocked");
+    assert_eq!(bound["clients"]["codex"]["subscription"], Value::Null);
+    assert_eq!(bound["clients"]["agy"]["subscription"], Value::Null);
     assert_eq!(bound["clients"]["codex"]["command"], Value::Null);
     assert_eq!(bound["inherited"], true);
     assert_eq!(explain(&catalog, &root)["inherited"], false);
     for person in [false, true] {
-        let text = here(&catalog, &child, false, person).unwrap();
+        let text = here(&catalog, &child, false, person, &Models::default()).unwrap();
         assert_eq!(text.contains(root.to_str().unwrap()), person);
         assert!(text.contains("vapor agy") && text.contains("Work"));
         assert!(!text.contains("unbind"));
     }
     catalog.policy.managed = false;
     assert!(
-        here(&catalog, &root, false, true)
+        here(&catalog, &root, false, true, &Models::default())
             .unwrap()
             .contains("vapor connections unbind")
     );
     catalog.projects.insert(child.clone(), "missing".into());
-    assert!(here(&catalog, &child, true, false).is_err());
+    assert!(here(&catalog, &child, true, false, &Models::default()).is_err());
 }
 
 // [usage.actions] [sessions.by-hand]
@@ -203,7 +205,7 @@ fn no_folder_binding_does_not_imply_a_subscription() {
         projects: Default::default(),
     };
     let inspect = |catalog: &Catalog| -> Value {
-        let json = here(catalog, home.path(), true, false).unwrap();
+        let json = here(catalog, home.path(), true, false, &Models::default()).unwrap();
         assert!(!json.contains("WORK_API_KEY"));
         assert!(!json.contains(home.path().to_str().unwrap()));
         serde_json::from_str(&json).unwrap()
@@ -212,6 +214,7 @@ fn no_folder_binding_does_not_imply_a_subscription() {
     assert_eq!(strict["connection"], Value::Null);
     assert_eq!(strict["connections_only"], true);
     assert_eq!(strict["clients"]["codex"]["route"], "choose");
+    assert_eq!(strict["clients"]["codex"]["subscription"], Value::Null);
     assert_eq!(strict["clients"]["codex"]["command"], Value::Null);
     assert_eq!(strict["clients"]["claude"]["route"], "unavailable");
     assert!(
@@ -225,7 +228,7 @@ fn no_folder_binding_does_not_imply_a_subscription() {
             .contains("vapor connections default work")
     );
     assert!(
-        !here(&catalog, home.path(), false, true)
+        !here(&catalog, home.path(), false, true, &Models::default())
             .unwrap()
             .contains("--subscription")
     );
@@ -252,7 +255,7 @@ fn no_folder_binding_does_not_imply_a_subscription() {
         let list: Value =
             serde_json::from_str(&preview(&catalog, None, true, false).unwrap()).unwrap();
         assert_eq!(list["connections"][0]["default"], route);
-        let text = here(&catalog, home.path(), false, true).unwrap();
+        let text = here(&catalog, home.path(), false, true, &Models::default()).unwrap();
         assert!(text.contains("Work") && text.contains("gpt-5"));
     }
     catalog.policy.connections_only = false;
@@ -260,8 +263,20 @@ fn no_folder_binding_does_not_imply_a_subscription() {
         inspect(&catalog)["clients"]["codex"]["route"],
         "personal_default"
     );
-    let mixed = here(&catalog, home.path(), false, true).unwrap();
+    let mixed = here(&catalog, home.path(), false, true, &Models::default()).unwrap();
     assert!(mixed.contains("--subscription") && mixed.contains("Your default"));
+    let path = home.path().join(".config/vapor/config.toml");
+    vapor_telemetry::fsutil::write_private_atomic(&path, b"[defaults]\ncodex='sol'\n").unwrap();
+    let preferences = Models::read(home.path(), None);
+    let summary = here(&catalog, home.path(), true, false, &preferences).unwrap();
+    let summary: Value = serde_json::from_str(&summary).unwrap();
+    let start = &summary["clients"]["codex"];
+    assert_eq!(start["connection"]["model"], "gpt-5");
+    assert_eq!(start["subscription"]["preferred_model"], "sol");
+    assert_eq!(start["subscription"]["available_model"], Value::Null);
+    assert_eq!(start["subscription"]["reason"], "unverified");
+    let mixed = here(&catalog, home.path(), false, true, &preferences).unwrap();
+    assert!(mixed.contains("gpt-5") && mixed.contains("Sol") && mixed.contains("--subscription"));
     catalog
         .projects
         .insert(home.path().canonicalize().unwrap(), "work".into());
@@ -282,7 +297,7 @@ fn no_folder_binding_does_not_imply_a_subscription() {
     assert_eq!(list["stale_defaults"], json!(["codex"]));
     assert!(list["connections"][0].get("default").is_none());
     assert!(
-        here(&catalog, home.path(), false, true)
+        here(&catalog, home.path(), false, true, &Models::default())
             .unwrap()
             .contains("vapor connections forget codex")
     );
@@ -312,7 +327,7 @@ fn only_a_person_can_enter_setup_and_scripts_never_prompt() {
     let (action, json) = command("add").unwrap();
     let temp = tempfile::tempdir().unwrap();
     assert_eq!(
-        execute(temp.path(), action, json, false).unwrap_err(),
+        execute(temp.path(), action, json, false, None).unwrap_err(),
         PERSON
     );
     assert!(!temp.path().join(".config").exists());

@@ -255,6 +255,7 @@ pub fn morning(closed: usize) -> Home {
     let closed = closed.map(|(n, from)| Session {
         id: format!("closed-{n}"),
         state: SessionState::Closed,
+        archive_revision: None,
         place: Place::Nowhere,
         updated: NOW - 9 * HOUR * (n as Secs + 1),
         ..from.clone()
@@ -421,11 +422,14 @@ pub fn connections() -> Home {
     home
 }
 
-/// All of it is on, and the person kept the list.
+/// The person kept the suggested choices.
 fn settings() -> Settings {
     let on = |setting| Row {
         setting,
-        on: !matches!(setting, Setting::QuestionHints | Setting::LocalSummaries),
+        on: !matches!(
+            setting,
+            Setting::QuestionHints | Setting::LocalSummaries | Setting::CloseFinished
+        ),
         note: None,
         fixed: None,
     };
@@ -587,6 +591,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                     cut_off: false,
                     turn_end: None,
                     uses_current_settings: false,
+                    archive_revision: (state == Done && !group.is_empty()).then_some(i as u64),
                     // The one that has most to do.
                     ultra: effort == Effort::Max,
                     repository: None,
@@ -644,6 +649,7 @@ fn sessions() -> (Vec<Session>, Vec<Chapter>) {
                 cut_off: false,
                 turn_end: None,
                 uses_current_settings: false,
+                archive_revision: None,
                 ultra: false,
                 repository: None,
                 branch: Some("main".into()),
@@ -1206,7 +1212,6 @@ pub fn name_models(home: &mut Home) {
     for model in models {
         let name = match model.family {
             Family::Kimi => "Kimi K3",
-            Family::DeepSeek => "DeepSeek V4.1 Flash",
             Family::Glm => "GLM 5.4",
             Family::Mistral => "Mistral 5 Flash",
             Family::OpenRouter => "Search OpenRouter",
@@ -1238,7 +1243,7 @@ fn models() -> Vec<ModelRow> {
             client,
             models: Family::ALL
                 .into_iter()
-                .filter(|f| f.client() == client && *f != Family::Local)
+                .filter(|f| f.client() == client && !matches!(f, Family::Local | Family::DeepSeek))
                 .map(|family| Model {
                     family,
                     name: None,

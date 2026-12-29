@@ -18,6 +18,7 @@ mod rows;
 
 use crate::controls::{ChoiceRows, pill_rows};
 use crate::curve;
+use crate::defaults;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
 use crate::layout::is_blank;
@@ -80,6 +81,7 @@ pub struct Usage {
     on: Option<Act>,
     /// The highlighted item of the settings. Without one it is the first.
     item: &'static str,
+    new_sessions: Option<defaults::Menu>,
     /// What the daemon saved since it sent these settings. Its next state comes a moment later,
     /// because the screen stands still while somebody presses keys.
     saved: Option<(Settings, Chosen)>,
@@ -456,7 +458,7 @@ fn uses(login: &Login, home: &Home) -> Option<String> {
         says.push_str(" once no session runs here");
     }
     if uses.files == Files::Separate {
-        says.push_str(". No session moves here or away.");
+        says.push_str(". Shared guidance is off. No session moves here or away.");
     }
     Some(says)
 }
@@ -494,28 +496,35 @@ fn shares(login: &Login, room: usize, cx: &Cx) -> Vec<Line> {
 fn question(step: &Step, login: &Login, home: &Home) -> String {
     match step {
         Step::Menu | Step::Add | Step::Settings => String::new(),
-        Step::Share => match first(login, home) {
-            Some(first) => format!(
-                "Use the instructions and tools of {first}? Vapor keeps what {} has of its own in \
-                 the folder before-sharing, and sessions can move here and away.",
-                name(login, &home.usage.logins)
-            ),
-            None => "Let sessions move here and away?".into(),
-        },
+        Step::Share => {
+            let mut question = match first(login, home) {
+                Some(first) => format!(
+                    "Use the instructions and tools of {first}? Vapor saves {}’s files in before-sharing.",
+                    name(login, &home.usage.logins)
+                ),
+                None => return "Allow shared guidance and automatic switches here?".into(),
+            };
+            if files(login) == Some(Files::Separate) {
+                question.push_str(" Shared guidance and automatic switches resume.");
+            }
+            question
+        }
         Step::Separate => {
-            let stays = "No session moves here or away then";
             let then = match sharers(login, home).as_slice() {
                 _ if files(login) == Some(Files::Shared) => {
-                    format!("{stays}, and it gets its own instructions and tools back.")
+                    " It gets its own instructions and tools back.".to_owned()
                 }
-                [] => format!("{stays}."),
-                [one] => format!("{stays}, and {one} gets its own instructions and tools back."),
+                [] => String::new(),
+                [one] => format!(" {one} gets its own instructions and tools back."),
                 more => {
                     let more = series(more);
-                    format!("{stays}, and {more} get their own instructions and tools back.")
+                    format!(" {more} get their own instructions and tools back.")
                 }
             };
-            format!("Keep {} separate? {then}", name(login, &home.usage.logins))
+            format!(
+                "Keep {} separate? Shared guidance and automatic switches stop here.{then}",
+                name(login, &home.usage.logins)
+            )
         }
         Step::Hold => "A hold keeps new sessions off this login.".into(),
         Step::Claim => {
@@ -1050,6 +1059,7 @@ impl Usage {
 
     fn show(&mut self, step: Option<Step>) {
         self.step = step;
+        self.new_sessions = None;
         self.on = None;
     }
 
@@ -1395,26 +1405,18 @@ impl Usage {
     /// row of the screen has some of the sentences.
     fn setting_rows(list: &List, cx: &Cx) -> settings::Rows {
         let room = usize::from(cx.room.unwrap_or(cx.rows));
-        // Keep one row for Review setup.
-        list.rows(cx, room.saturating_sub(1), cx.room.is_none())
+        list.rows(cx, room, cx.room.is_none())
     }
 
     fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if let Some(menu) = &self.new_sessions {
+            return menu.lines(home, cx);
+        }
         let list = self.list(home);
         let mut rows = Self::setting_rows(&list, cx);
         if let Some(at) = rows.at.get(self.item(&list.items)) {
             rows.lines[*at].marked = cx.focused;
         }
-        let (review_label, local_label) = if cx.width < 34 {
-            ("R Setup", "L Local")
-        } else {
-            ("R  Review setup", "L  Local models")
-        };
-        let review = Piece::tap(Tone::Title, review_label, settings::REVIEW);
-        let gap = Piece::new(Tone::Dim, "   ");
-        let local = Piece::tap(Tone::Title, local_label, settings::LOCAL_MODELS);
-        rows.lines
-            .insert(0, Line::new(settings::REVIEW, vec![review, gap, local]));
         rows.lines
     }
 
@@ -1431,6 +1433,15 @@ impl Usage {
     /// Asks for the other value of a switch, or for this quality. The row shows it when the
     /// daemon has it.
     fn turn(&mut self, item: &Item) -> Did {
+        match item.what {
+            settings::What::NewSessions => {
+                self.item = defaults::OPEN;
+                self.new_sessions = Some(defaults::Menu::default());
+                return Did::Done;
+            }
+            settings::What::Review => return self.review(),
+            _ => {}
+        }
         let mut one = Chosen::default();
         one.turn(item);
         if one == Chosen::default() {
@@ -1439,13 +1450,37 @@ impl Usage {
         self.ask(one.ask(std::slice::from_ref(item), false))
     }
 
+    fn menu_input(&mut self, home: &Home, code: Code, tap: Option<&str>) -> Did {
+        match self
+            .new_sessions
+            .as_mut()
+            .and_then(|menu| menu.input(home, code, tap))
+        {
+            None => {
+                self.new_sessions = None;
+                Did::Done
+            }
+            Some(Did::And(Then::Ask(req))) => self.ask(req),
+            Some(did) => did,
+        }
+    }
+
     /// Like the list of the first run, but nothing waits for a button here.
     fn key_in_settings(&mut self, code: Code, home: &Home) -> Did {
+        if self.new_sessions.is_some() {
+            return self.menu_input(home, code, None);
+        }
         let items = self.list(home).items;
         let at = self.item(&items);
         let to = match code {
             Code::Char('r' | 'R') => return self.review(),
             Code::Char('l' | 'L') => return self.local_models(),
+            Code::Char('n' | 'N') => {
+                return items
+                    .iter()
+                    .find(|i| i.what == settings::What::NewSessions)
+                    .map_or(Did::Done, |item| self.turn(item));
+            }
             Code::Enter | Code::Char(' ') => {
                 return items.get(at).map_or(Did::Done, |item| self.turn(item));
             }
@@ -1520,6 +1555,9 @@ impl Part for Usage {
             return None;
         }
         if self.step == Some(Step::Settings) {
+            if let Some(menu) = &self.new_sessions {
+                return Some(settings::head(menu.title(), "Esc back").tap("close"));
+            }
             // There is no button under them, so the heading says how they work.
             let now = Token::new(Tone::Dim, "Changes apply at once").or(10, "");
             let head = settings::head("Settings", "Esc close");
@@ -1561,6 +1599,9 @@ impl Part for Usage {
             return Foot::default();
         }
         if self.step == Some(Step::Settings) {
+            if let Some(menu) = &self.new_sessions {
+                return menu.foot(home, cx);
+            }
             let list = self.list(home);
             let item = list.items.get(self.item(&list.items));
             let short = Self::setting_rows(&list, cx).short;
@@ -1829,6 +1870,14 @@ impl Part for Usage {
         if picker::restricted(home) {
             return Did::Pass;
         }
+        if self.step == Some(Step::Settings) && self.new_sessions.is_some() {
+            let code = if tap.0 == "close" {
+                Code::Esc
+            } else {
+                Code::Enter
+            };
+            return self.menu_input(home, code, Some(&tap.0));
+        }
         let (what, of) = tap.0.split_once(' ').unwrap_or((&tap.0, ""));
         match what {
             "open" => {
@@ -1983,6 +2032,14 @@ impl Part for Usage {
 
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
         self.waits.retain(|request| request != to);
+        if let HomeRequest::ChangeDefault { edit, .. } = to {
+            let say = match reply {
+                HomeReply::Done => defaults::result(home, edit),
+                HomeReply::Refused { say, .. } => say,
+                _ => return Did::Done,
+            };
+            return Did::And(Then::Say(say));
+        }
         if let HomeRequest::Set { to, quality, .. } = to {
             if let HomeReply::Refused { say, .. } = reply {
                 return Did::And(Then::Say(say));

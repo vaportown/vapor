@@ -86,8 +86,11 @@ pub(crate) fn listed(rows: &[Line]) -> Vec<String> {
         else {
             return None;
         };
-        let named = ["(•)", "( )", "[✓]", "[ ]"].contains(&mark.as_str());
         let on = if line.marked { "> " } else { "" };
+        if line.key == REVIEW {
+            return Some(format!("{on}{mark}"));
+        }
+        let named = ["(•)", "( )", "[✓]", "[ ]", "N  "].contains(&mark.as_str());
         named.then(|| format!("{on}{mark}{name}"))
     });
     named.collect()
@@ -118,6 +121,44 @@ fn settings_has_each_of_them_once() {
     assert_eq!(BTreeSet::from(ALL), BTreeSet::from(Setting::ALL));
 }
 
+// [sessions.open]
+#[test]
+fn closing_finished_sessions_explains_where_to_read_the_reply() {
+    let setting = Setting::CloseFinished;
+    let settings = sample::quiet().settings;
+    let list = all(&settings);
+    let what = What::Switch(setting);
+    assert!(!item(&list, what).on);
+    for width in [40, 60, 80] {
+        let rows = rows(&list, width, 4);
+        let visible: Vec<_> = rows
+            .lines
+            .into_iter()
+            .filter(|line| line.key == setting.name())
+            .collect();
+        let shown = text(&visible)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            shown.contains("one idle minute in a background Rex pane"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Done shows the same reply from the saved conversation"),
+            "{shown}"
+        );
+        assert!(
+            visible
+                .iter()
+                .all(|line| line.tap == Some(Tap(setting.name().into())))
+        );
+    }
+    let mut chosen = Chosen::default();
+    chosen.turn(item(&list, what));
+    assert_eq!(chosen.to, [(setting, true)].into());
+}
+
 #[test]
 fn a_sentence_stands_beside_its_name_or_under_it() {
     let settings = with(|settings| set(settings, Setting::ContinueTurns, false, None));
@@ -125,7 +166,7 @@ fn a_sentence_stands_beside_its_name_or_under_it() {
     // Each has one row, except for the two that nobody may miss: what goes through without the
     // person, and who reads their text at what price.
     let beside = "\
-Model quality for new sessions     Best uses up your limits sooner.
+Default effort for new sessions    Best uses up your limits sooner.
 (•) Best                           Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced                       Opus, Astra, and Neon at medium.
 
@@ -144,7 +185,7 @@ Vapor does these without asking.
     }
     // The models are short, so they still stand beside their words here.
     let under = "\
-Model quality for new sessions
+Default effort for new sessions
 Best uses up your limits sooner.
 (•) Best   Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
@@ -169,7 +210,7 @@ Vapor does these without asking.
     assert_eq!(text(&rows(&list, 50, 22).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
-Model quality for new sessions
+Default effort for new sessions
 Best uses up your limits sooner.
 
 (•) Best
@@ -194,7 +235,7 @@ Vapor does these without asking.
     // The narrowest one has no room for the longest names in one row.
     let shown = text(&rows(&list, 27, 0).lines);
     let start = "\
-Model quality for new
+Default effort for new
 sessions
 Best uses up your
 limits sooner.
@@ -229,8 +270,11 @@ fn a_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_alone
                     let own: Vec<_> = own.collect();
                     let last = own.last().unwrap().text();
                     assert!(last.trim().contains(' '), "{last} at {width}");
-                    let longer = [Setting::ApprovePermissions, Setting::SummarizeSessions];
-                    let most = 1 + usize::from(longer.map(What::Switch).contains(&item.what));
+                    let most = match item.what {
+                        What::Switch(Setting::CloseFinished) => 3,
+                        What::Switch(Setting::ApprovePermissions | Setting::SummarizeSessions) => 2,
+                        _ => 1,
+                    };
                     assert!(width < 75 || own.len() == most, "{last} at {width}");
                 }
                 let heading = lines.iter().take_while(|line| line.key == "list");
@@ -250,12 +294,12 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 41, 12, false),
-        (41, 41, 12, false),
-        (40, 30, 1, false),
-        (30, 30, 1, false),
-        (29, 22, 1, true),
-        (4, 22, 1, true),
+        (60, 46, 13, false),
+        (46, 46, 13, false),
+        (45, 34, 1, false),
+        (34, 34, 1, false),
+        (33, 26, 1, true),
+        (4, 26, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
@@ -269,7 +313,7 @@ fn under_the_names_the_list_uses_the_room_there_is() {
 
     // What nobody may miss has its place in the shortest one, too.
     let shortest = "\
-Model quality for new sessions
+Default effort for new sessions
 (•) Best   Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
 
@@ -285,6 +329,10 @@ Vapor does these without asking.
 [✓] Run Vapor Shepherd
 [ ] Local question hints
     Send question lines to local Ollama.
+[ ] Close finished sessions
+    After one idle minute in a background Rex
+    pane. Done shows the same reply from the
+    saved conversation.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.
@@ -323,27 +371,18 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
             "" => setting.label(),
             more => more,
         };
-        for (width, does) in [
-            (50, "↵ off"),
-            (75, "Enter turn off"),
-            (100, "Enter turn off"),
-        ] {
-            let does = if item.on {
-                does.into()
-            } else {
-                does.replace("off", "on")
-            };
-            assert_eq!(of(setting, false, width), format!("{says}  {does}"));
+        let action = if item.on { "off" } else { "on" };
+        for (width, does) in [(50, "↵"), (75, "Enter turn"), (100, "Enter turn")] {
+            assert_eq!(
+                of(setting, false, width),
+                format!("{says}  {does} {action}")
+            );
         }
         // A phone has no room for the words. Its list has those that nobody may miss, like every
         // other.
         assert_eq!(
             of(setting, false, 37),
-            format!(
-                "{}  ↵ {}",
-                setting.label(),
-                if item.on { "off" } else { "on" }
-            )
+            format!("{}  ↵ {action}", setting.label())
         );
     }
     let turns = Setting::ContinueTurns;
@@ -461,22 +500,22 @@ fn the_quality_shows_what_new_sessions_start_with() {
     };
     let none = Chosen::default();
     let best = "\
-Model quality for new sessions  Best uses up your limits sooner.
-(•) Best                        Opus max, Astra persistent, Neon xhigh.
-( ) Balanced                    Opus, Astra, and Neon at medium.";
+Default effort for new sessions  Best uses up your limits sooner.
+(•) Best                         Opus max, Astra persistent, Neon xhigh.
+( ) Balanced                     Opus, Astra, and Neon at medium.";
     let balanced = best.replace("(•) Best", "( ) Best");
     let balanced = balanced.replace("( ) Balanced", "(•) Balanced");
     let mut settings = sample::quiet().settings;
     assert_eq!(shown(&settings, &none), best);
     assert_eq!(shown(&settings, &choose(Quality::Balanced)), balanced);
 
-    // A model that the person saved goes before both, until they choose one of them.
+    // The default effort and the saved model are independent.
     settings.quality.as_mut().unwrap().saved = Some("Opus high".into());
     let saved = "\
-Model quality for new sessions  You saved Opus high. Best or Balanced
-                                replaces it.
-( ) Best                        Opus max, Astra persistent, Neon xhigh.
-( ) Balanced                    Opus, Astra, and Neon at medium.";
+Default effort for new sessions  You saved Opus high. Saved effort
+                                 takes priority.
+(•) Best                         Opus max, Astra persistent, Neon xhigh.
+( ) Balanced                     Opus, Astra, and Neon at medium.";
     assert_eq!(shown(&settings, &none), saved);
     for (quality, then) in [(Quality::Best, best), (Quality::Balanced, &balanced)] {
         let then = then.replacen('\n', "\n\n", 1);
@@ -493,7 +532,7 @@ Model quality for new sessions  You saved Opus high. Best or Balanced
     // Without a client there are no models to name.
     let settings = quality(|row| (row.best, row.balanced) = (String::new(), String::new()));
     let words = "\
-Model quality for new sessions  Best uses up your limits sooner.
+Default effort for new sessions  Best uses up your limits sooner.
 (•) Best
 ( ) Balanced";
     assert_eq!(shown(&settings, &none), words);
@@ -739,7 +778,7 @@ fn one_that_is_fixed_says_why_and_keeps_its_value() {
     assert_eq!(
         text(&rows(&list, 48, 11).lines),
         "\
-Model quality for new sessions
+Default effort for new sessions
 Set in the service.
 (•) Best Opus max, Astra persistent, Neon xhigh.
 ( ) Balanced  Opus, Astra, and Neon at medium.
@@ -813,14 +852,17 @@ fn enter_does_to_an_item_what_the_words_say() {
 }
 
 #[test]
-fn either_quality_takes_the_place_of_a_saved_model() {
+fn saved_models_leave_the_default_effort_selected() {
     let settings = quality(|row| row.saved = Some("Opus high".into()));
     for quality in Quality::ALL {
         let list = List::of(&[], &settings, &Chosen::default());
-        assert!(list.items.iter().all(|item| !item.on));
+        assert!(item(&list, What::Quality(Quality::Best)).on);
         let mut chosen = Chosen::default();
         chosen.turn(item(&list, What::Quality(quality)));
-        assert_eq!(chosen, choose(quality));
+        assert_eq!(
+            chosen.quality,
+            (quality != Quality::Best).then_some(quality)
+        );
         let list = List::of(&[], &settings, &chosen);
         assert!(item(&list, What::Quality(quality)).on);
     }
