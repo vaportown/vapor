@@ -548,8 +548,11 @@ fn check_context(node: &Value) -> Result<(Check, Option<CheckRun<'_>>), String> 
         "SUCCESS" => Bucket::Pass,
         "NEUTRAL" | "SKIPPED" => Bucket::Skipping,
         "CANCELLED" => Bucket::Cancel,
-        "ACTION_REQUIRED" => Bucket::ActionRequired,
-        "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "STALE" => Bucket::Fail,
+        // Apps and scripts ask for a change with ACTION_REQUIRED. GitHub creates no
+        // check for a workflow it holds.
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "STALE" | "ACTION_REQUIRED" => {
+            Bucket::Fail
+        }
         _ => Bucket::Pending,
     };
     let check = Check {
@@ -1146,10 +1149,7 @@ impl Forge for GhForge {
                 // A separate status can pass before a fork workflow starts.
                 if view.state == PrState::Open
                     && value["isCrossRepository"] == true
-                    && !reply
-                        .checks
-                        .iter()
-                        .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
+                    && !reply.checks.iter().any(|c| c.bucket.failed())
                 {
                     view.action_required =
                         actions_need_attention(host, repo, pr, &view.head_sha).await;
@@ -2539,10 +2539,7 @@ async fn observe(
         let reply = checks?;
         if view.state != PrState::Merged
             && view.action_required != Some(true)
-            && !reply
-                .checks
-                .iter()
-                .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
+            && !reply.checks.iter().any(|c| c.bucket.failed())
         {
             let again = forge.reviewed_pr_for_url(url, repo, pr).await?;
             queue.read(&again);
@@ -4981,7 +4978,7 @@ mod tests {
         for (replaced, expected) in [
             ("FAILURE", Bucket::Fail),
             ("CANCELLED", Bucket::Cancel),
-            ("ACTION_REQUIRED", Bucket::ActionRequired),
+            ("ACTION_REQUIRED", Bucket::Fail),
         ] {
             let old = run(1, "Checks", "pull_request", replaced, before);
             for checks in [read(&old, &pass), read(&pass, &old)] {
@@ -6521,6 +6518,56 @@ mod tests {
             h.http("POST", path, Some(&token), Some(target)).await.1["preference"],
             Value::Null
         );
+    }
+
+    // [land.commit] GitHub holds a workflow before it creates a check. A check that
+    // asks for action comes from an app or a script, and it blocks the commit.
+    #[tokio::test]
+    async fn a_check_that_asks_for_action_fails_the_commit() {
+        let script = serde_json::json!({"event":"pull_request","workflow":{"name":"Review"}});
+        for (name, link, run) in [
+            ("DCO", "https://probot.github.io/apps/dco/", Value::Null),
+            ("Approval", "https://github.com/o/r/runs/7", script),
+        ] {
+            let h = WaitHarness::new().await;
+            let sha = h.forge.0.lock().unwrap().pr.head_sha.clone();
+            let page = serde_json::json!([{"data":{"repository":{"object":{
+                "oid":sha, "statusCheckRollup":{"contexts":{
+                    "totalCount":1, "pageInfo":{"hasNextPage":false}, "nodes":[{
+                        "__typename":"CheckRun", "name":name, "status":"COMPLETED",
+                        "conclusion":"ACTION_REQUIRED", "startedAt":"2026-12-29T09:00:00Z",
+                        "detailsUrl":link, "isRequired":false, "checkSuite":{"workflowRun":run}
+                    }]
+                }}
+            }}}}]);
+            let checks = parse_commit_checks(&page.to_string(), &sha).unwrap().checks;
+            h.forge.update(|f| {
+                // A failed check on a fork leaves its workflow runs unread.
+                f.pr.action_required = None;
+                f.checks = checks;
+            });
+            let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+            let (_, first) = h
+                .http("POST", "/v1/landings/wait", Some(WAIT_TOKEN), Some(request))
+                .await;
+            let id = first["landing"]["id"].as_str().unwrap();
+            let db = h.state.landing_store().unwrap();
+            let now = db.landing(id).unwrap().unwrap().created;
+            // A failure without a log has to be there on two polls.
+            for later in [1, 21] {
+                h.state.landing_tick(now + later).await.unwrap();
+            }
+            let poll = serde_json::json!({"waiter_id":first["waiter_id"],"timeout_ms":0});
+            let path = format!("/v1/landings/{id}/wait");
+            let (_, told) = h.http("POST", &path, Some(WAIT_TOKEN), Some(poll)).await;
+            assert_eq!(told["exit_code"], 1, "{told}");
+            let summary = told["summary"].as_str().unwrap();
+            let failed = format!("The check {name} failed on pull request o/r#7 at commit ");
+            assert!(summary.starts_with(&failed), "{summary}");
+            assert!(summary.contains(link), "{summary}");
+            assert!(!summary.contains(WORKFLOW_ACTION), "{summary}");
+            assert_eq!(db.landing(id).unwrap().unwrap().phase, "failed");
+        }
     }
 
     // [land.commit]

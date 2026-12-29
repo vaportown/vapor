@@ -152,7 +152,6 @@ async fn inspect_pr_view(
     if obs.state == PrState::Open
         && value["isCrossRepository"] == true
         && valid_sha(&obs.head_sha)
-        && !obs.action_required
         && obs.failed_check.is_none()
         && value["statusCheckRollup"]
             .as_array()
@@ -200,7 +199,6 @@ fn parse_pr_observation(value: &Value) -> Result<PrLiveObservation, String> {
         .unwrap_or(0);
 
     let mut failed_check = None;
-    let mut action_required = false;
     if let Some(checks) = value["statusCheckRollup"].as_array() {
         for check in checks {
             let conclusion = check
@@ -212,8 +210,9 @@ fn parse_pr_observation(value: &Value) -> Result<PrLiveObservation, String> {
                 .get("status")
                 .is_none_or(|status| status == "COMPLETED");
             match conclusion.to_ascii_uppercase().as_str() {
-                "ACTION_REQUIRED" if state == PrState::Open && completed => action_required = true,
-                "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" if failed_check.is_none() => {
+                "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
+                    if completed && failed_check.is_none() =>
+                {
                     failed_check = check
                         .get("name")
                         .or_else(|| check.get("context"))
@@ -273,7 +272,7 @@ fn parse_pr_observation(value: &Value) -> Result<PrLiveObservation, String> {
         head_sha,
         conflicting,
         failed_check,
-        action_required,
+        action_required: false,
         latest_external_activity_at,
         latest_external_author,
         latest_external_excerpt,
@@ -1120,21 +1119,30 @@ mod tests {
         );
     }
 
+    // [land.commit]
     #[tokio::test]
-    async fn action_required_in_the_rollup_clears_on_a_pending_or_successful_retry() {
-        for (status, conclusion, needs_action) in [
-            ("COMPLETED", "ACTION_REQUIRED", true),
-            ("IN_PROGRESS", "ACTION_REQUIRED", false),
-            ("IN_PROGRESS", "", false),
-            ("COMPLETED", "SUCCESS", false),
+    async fn a_check_that_asks_for_action_is_a_failed_check() {
+        for (status, conclusion, failed) in [
+            ("COMPLETED", "ACTION_REQUIRED", Some("DCO")),
+            ("IN_PROGRESS", "ACTION_REQUIRED", None),
+            ("IN_PROGRESS", "", None),
+            ("COMPLETED", "SUCCESS", None),
         ] {
             let view = serde_json::json!({
                 "state":"OPEN", "isCrossRepository":true, "headRefOid":"a".repeat(40),
-                "statusCheckRollup":[{"name":"build","status":status,"conclusion":conclusion}]
+                "statusCheckRollup":[{"name":"DCO","status":status,"conclusion":conclusion}]
             });
-            let obs = parse_pr_observation(&view).unwrap();
-            assert_eq!(obs.action_required, needs_action);
-            assert_eq!(obs.failed_check, None);
+            let mut read_runs = false;
+            let obs = inspect_pr_view(&view.to_string(), "", "org/repo", 7, async |_, _, _, _| {
+                read_runs = true;
+                Some(false)
+            })
+            .await
+            .unwrap();
+            assert_eq!(obs.failed_check.as_deref(), failed, "{status} {conclusion}");
+            assert!(!obs.action_required, "{status} {conclusion}");
+            // Report the check first. The next commit gets its own read of the runs.
+            assert_eq!(read_runs, failed.is_none(), "{status} {conclusion}");
         }
     }
 

@@ -85,7 +85,6 @@ pub enum Bucket {
     Pass,
     Fail,
     Pending,
-    ActionRequired,
     Skipping,
     Cancel,
 }
@@ -98,7 +97,6 @@ impl Bucket {
         match word {
             "pass" => Self::Pass,
             "fail" => Self::Fail,
-            "action_required" => Self::ActionRequired,
             "skipping" => Self::Skipping,
             "cancel" => Self::Cancel,
             _ => Self::Pending,
@@ -1046,8 +1044,7 @@ impl LandingState {
         if self.expire(now, out) || self.phase == LandingPhase::Advisory {
             return;
         }
-        let held = pr.action_required.unwrap_or(self.workflow_held)
-            || checks.iter().any(|c| c.bucket == Bucket::ActionRequired);
+        let held = pr.action_required.unwrap_or(self.workflow_held);
         if self.workflow_held && !held {
             self.sha_since = now;
         }
@@ -1182,10 +1179,7 @@ impl LandingState {
         if !passed
             && (failure.is_none()
                 || !unique
-                || matches!(
-                    current.bucket,
-                    Bucket::Pending | Bucket::ActionRequired | Bucket::Skipping
-                ))
+                || matches!(current.bucket, Bucket::Pending | Bucket::Skipping))
         {
             return;
         }
@@ -1224,12 +1218,10 @@ impl LandingState {
     }
 
     /// A poll with no failures can be partial, even when both counts match.
+    /// A workflow that GitHub holds has no check yet, so nothing has passed for it.
     /// A rerun can change the job URL but keeps its workflow and check name.
     fn rerun_detail(&self, checks: &[Check], conflicting: bool) -> &'static str {
-        if checks
-            .iter()
-            .any(|c| matches!(c.bucket, Bucket::Pending | Bucket::ActionRequired))
-        {
+        if checks.iter().any(|c| c.bucket == Bucket::Pending) {
             return RERUN_PENDING;
         }
         let passed = |failed: &Check| {
@@ -1237,7 +1229,8 @@ impl LandingState {
                 c.bucket == Bucket::Pass && c.name == failed.name && c.workflow == failed.workflow
             })
         };
-        if self.failed_check.as_ref().is_some_and(passed)
+        if !self.workflow_held
+            && self.failed_check.as_ref().is_some_and(passed)
             && self.downstream_failure.as_ref().is_none_or(passed)
             && self
                 .required_seen
@@ -1319,9 +1312,7 @@ impl LandingState {
         // No check is failing on the merged commit, so any earlier failure on this head
         // passed on rerun and must not be reported as a failure on the merged commit.
         self.failed_check = None;
-        let running = checks
-            .iter()
-            .any(|c| matches!(c.bucket, Bucket::Pending | Bucket::ActionRequired));
+        let running = checks.iter().any(|c| c.bucket == Bucket::Pending);
         if running && now.saturating_sub(since) < ADVISORY_SECS {
             self.phase = LandingPhase::Advisory;
             self.detail.clear();
@@ -1599,12 +1590,11 @@ pub fn verify_step(
         _ => None,
     };
     let failing = poll.is_some_and(|(_, checks)| checks.iter().any(|c| c.bucket.failed()));
-    let held = poll.is_some_and(|(pr, checks)| {
+    let held = poll.is_some_and(|(pr, _)| {
         let known = before.head_sha == pr.head_sha
             && before.base_ref == pr.base_ref
             && before.workflow_held;
         pr.action_required.unwrap_or(known)
-            || checks.iter().any(|c| c.bucket == Bucket::ActionRequired)
     });
     let mut merges = 0;
     let mut stops = 0;
@@ -1684,7 +1674,11 @@ pub fn verify_step(
                             && after.rerun_notice.as_ref() == Some(key)
                             && poll.is_some_and(|(pr, _)| pr.state == PrState::Open)
                             && (failing
-                                || matches!(after.detail.as_str(), RERUN_PASSED | RERUN_CONFLICT))
+                                || (!held
+                                    && matches!(
+                                        after.detail.as_str(),
+                                        RERUN_PASSED | RERUN_CONFLICT
+                                    )))
                     }
                     NotifyKind::AdvisoryFailed => after.phase == Merged && failing,
                     NotifyKind::Merged => {
@@ -3552,10 +3546,13 @@ mod tests {
     #[test]
     fn a_held_workflow_expires_and_cannot_move_with_a_new_base() {
         let mut s = new();
-        let action = check("build", Bucket::ActionRequired);
+        let fork = PrView {
+            action_required: Some(true),
+            ..open(A)
+        };
         let key = format!("workflow_action/{A}");
         assert_eq!(
-            go(&mut s, poll(open(A), &[action], &[]), 1_000),
+            go(&mut s, poll(fork, &[], &[]), 1_000),
             [notify(&key, NotifyKind::WorkflowAction)]
         );
         let mut expired = s.clone();
@@ -3576,6 +3573,43 @@ mod tests {
             judge_lines(&[&key], LandingNow::Stored(&s)),
             [LineFate::Stale]
         );
+    }
+
+    // [land.commit] A check can fail while GitHub holds a workflow of the same
+    // commit, and a maintainer can set it to pass before anyone approves the workflow.
+    #[test]
+    fn checks_have_not_passed_on_retry_while_a_workflow_is_held() {
+        let mut s = new();
+        let mut fork = open(A);
+        fork.action_required = Some(true);
+        assert_eq!(
+            go(&mut s, poll(fork.clone(), &[], &[]), 1_000),
+            [notify(
+                &format!("workflow_action/{A}"),
+                NotifyKind::WorkflowAction
+            )]
+        );
+        // A failed check leaves the workflow runs unread.
+        fork.action_required = None;
+        let failed = [status("DCO", Bucket::Fail)];
+        assert!(go(&mut s, poll(fork.clone(), &failed, &[]), 1_020).is_empty());
+        assert_eq!(
+            go(&mut s, poll(fork.clone(), &failed, &[]), 1_040),
+            [notify(&format!("failed/{A}"), NotifyKind::Failed)]
+        );
+        let passed = [status("DCO", Bucket::Pass)];
+        // A failed read of the workflow runs cannot clear the hold.
+        for (now, held) in [(1_050, Some(true)), (1_070, None)] {
+            fork.action_required = held;
+            assert!(go(&mut s, poll(fork.clone(), &passed, &[]), now).is_empty());
+            assert_eq!(s.detail, RERUN_INCOMPLETE);
+        }
+        fork.action_required = Some(false);
+        let [Effect::Notify { kind, .. }] = &go(&mut s, poll(fork, &passed, &[]), 1_090)[..] else {
+            panic!("expected one notice after the approval");
+        };
+        assert_eq!(*kind, NotifyKind::Rerun);
+        assert_eq!(s.detail, RERUN_PASSED);
     }
 
     #[test]

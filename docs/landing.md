@@ -11,6 +11,8 @@ Pass the pull request number or full GitHub URL to select a different request. U
 
 GitHub can hold a fork workflow before the first check appears. If Vapor reports `action_required`, inspect the workflow on GitHub. The `--wait` command exits with status 1. Vapor keeps watching the commit and leaves workflow approval to GitHub.
 
+A check that ends with `action_required`, such as one for a missing sign-off, counts as failed. Fix the commits and push to the same branch.
+
 When you use `--wait` in a Vapor session, the command confirms receipt of the result. If the daemon restarts before confirmation, it sends any pending notification to that session’s inbox. Starting a new conversation clears pending notifications from the previous one. You can still cancel the watch from that session with `vapor land --cancel <url>`.
 
 Vapor stops watching an unmerged pull request after 24 hours, even while it waits for approval. It tells the watching sessions how to restart. Run `vapor land --no-merge <url>` to watch again. After review and approval, use `vapor land --merge <url> --head <reviewed-commit> --base <branch>`.

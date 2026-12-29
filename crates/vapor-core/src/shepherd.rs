@@ -239,7 +239,7 @@ pub fn evaluate_tracked_pr(
     // Priority order for open pull requests:
     // 1. Merge conflict
     // 2. Failing check
-    // 3. Check that requires action
+    // 3. Workflow that GitHub holds
     // 4. Unseen external review/comment (newer than `last_review_notified_at`)
     // 5. Stale unchanged PR (only when `updated_at_secs > 0`)
     let mut new_review_ts: Option<u64> = None;

@@ -31,7 +31,6 @@ fn arb_bucket() -> impl Strategy<Value = Bucket> {
         1 => Just(Bucket::Fail),
         1 => Just(Bucket::Skipping),
         1 => Just(Bucket::Cancel),
-        1 => Just(Bucket::ActionRequired),
     ]
 }
 
