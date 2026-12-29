@@ -648,6 +648,9 @@ pub trait Part {
     /// must be quick and must not change anything.
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line>;
 
+    /// Extra rows for the selected request after measuring the lists in their usual places.
+    fn set_spare_rows(&mut self, _rows: usize) {}
+
     /// The heading above these rows, or none when there is nothing to say. A part can have a
     /// heading and no rows, such as sessions in a very low pane. The heading has the highlight
     /// then, and Enter goes to the part as always. Only the queue's "All clear" leads nowhere.
