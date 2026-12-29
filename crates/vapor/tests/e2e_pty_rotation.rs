@@ -7211,6 +7211,11 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         check_codex_network_retry(NetworkCase::Waiting);
     }
 
+    // [settings.now] Codex can draw "Working" once more before it shows the interruption.
+    fn real_pty_continues_a_codex_turn_that_seems_to_work_after_escape() {
+        check_codex_network_retry(NetworkCase::WorkingAgain);
+    }
+
     // [sessions.by-hand] This turn has already ended. Esc would interrupt the editor.
     fn real_pty_retries_a_failed_codex_workspace_lookup_without_escape() {
         check_codex_network_retry(NetworkCase::Failed);
@@ -7222,12 +7227,13 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
 
     enum NetworkCase {
         Waiting,
+        WorkingAgain,
         Failed,
         NewRequest,
     }
 
     fn check_codex_network_retry(case: NetworkCase) {
-        let ended = !matches!(case, NetworkCase::Waiting);
+        let ended = matches!(case, NetworkCase::Failed | NetworkCase::NewRequest);
         let dir = unique_temp_dir("codex-network");
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
@@ -7254,10 +7260,15 @@ sleep 0.1
 printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t1","last_agent_message":null,"error":{{"message":"workspace routing discovery failed","codex_error_info":"other"}}}}}}\n' "$({STAMP})" >&3"#
             )
         } else {
+            let again = match case {
+                NetworkCase::WorkingAgain => format!("cat '{working}'\nsleep 0.1"),
+                _ => String::new(),
+            };
             format!(
                 r#"cat '{}'
 {}
 [ "$esc" = 1b ] || exit 2
+{again}
 printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3
 # Codex reports its status before it draws the screen.
 printf '\033]7501;state=idle:app=codex\007'
@@ -18815,6 +18826,7 @@ exec perl -e '
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_recovers_a_codex_network_wait_once,
+        real_pty_continues_a_codex_turn_that_seems_to_work_after_escape,
         real_pty_retries_a_failed_codex_workspace_lookup_without_escape,
         real_pty_new_codex_request_after_reconnect_cancels_enter,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,

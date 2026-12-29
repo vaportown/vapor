@@ -140,8 +140,8 @@ impl Recovery {
         !matches!(self.phase, Phase::Idle)
     }
 
-    /// After our Escape, Codex reports that it's idle and clears its status line before it draws
-    /// the notice. That isn't a person taking over.
+    /// Between our Escape and the notice, Codex can report that it's idle, clear its status
+    /// line, or show "Working" again for a moment. None of these is a person taking over.
     fn expects_notice(&self, now: Instant) -> bool {
         matches!(self.phase, Phase::Escaped { until, .. } if now <= until)
     }
@@ -226,7 +226,7 @@ impl Recovery {
             return None;
         }
         if frame == Frame::Other {
-            if seen.working || !allowed || !self.expects_notice(now) {
+            if !allowed || !self.expects_notice(now) {
                 self.phase = Phase::Idle;
             }
             return None;
@@ -420,6 +420,9 @@ mod tests {
             screen.replace("Ask Codex to do anything", "my draft"),
             screen.replace("»", "• Working (2s • esc to interrupt)\n\n»"),
             screen.replace("»", "• Queued follow-up inputs\n  ? 1 question\n»"),
+            // Escape would pause this goal, or only end INSERT mode.
+            screen.replace("⌃/ for side", "⌃/ for side     Pursuing goal (3m)"),
+            screen.replace("⌃/ for side", "⌃/ for side     INSERT"),
         ] {
             assert_eq!(read(&bad, 160), Other, "{bad}");
         }
@@ -586,14 +589,17 @@ mod tests {
         for (at, seen, input, revision, allowed, waits) in [
             (1, (Waiting, false), 1, 1, true, true),
             (1, (Other, false), 1, 1, true, true),
-            (1, (Other, true), 1, 1, true, false),
+            (1, (Other, true), 1, 1, true, true),
             (1, (Waiting, false), 2, 1, true, false),
             (1, (Other, false), 2, 1, true, false),
             (1, (Waiting, false), 1, 2, true, false),
             (1, (Waiting, false), 1, 1, false, false),
             (1, (Other, false), 1, 1, false, false),
+            (1, (Other, true), 1, 1, false, false),
+            (30, (Other, true), 1, 1, true, true),
             (31, (Waiting, false), 1, 1, true, false),
             (31, (Other, false), 1, 1, true, false),
+            (31, (Other, true), 1, 1, true, false),
         ] {
             let mut recovery = escaped();
             let owner = (start, input, revision);
