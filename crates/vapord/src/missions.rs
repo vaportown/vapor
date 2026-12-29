@@ -127,7 +127,7 @@ impl DaemonState {
                 }
                 self.get_task(id)
                     .as_ref()
-                    .map(crate::home::sessions::state_of)
+                    .map(crate::home::sessions::mission_activity_of)
             },
         ))
     }
