@@ -1114,9 +1114,11 @@ impl Status {
                         (AttentionKind::Permission, "Waiting for your approval")
                     }
                     Some(BlockedKind::Auth) => (AttentionKind::Auth, "Sign-in required"),
-                    Some(BlockedKind::Question) | None => {
+                    Some(BlockedKind::Question) => {
                         (AttentionKind::Question, "Waiting for your answer")
                     }
+                    // An untyped block can be any dialog. Keep it for the person.
+                    None => (AttentionKind::Question, "Check the session for a request"),
                 };
                 let said = report
                     .message
@@ -2124,6 +2126,12 @@ fn mission_prompt(id: &str) -> bool {
     id.starts_with("mission/") && id.contains("#fx=")
 }
 
+// A monitor wake can start work just like a mission prompt. The client
+// has no way to recognize a second submission of the same wake.
+fn single_enter(id: &str) -> bool {
+    mission_prompt(id) || id.starts_with("monitor/")
+}
+
 /// Only an untyped Mission prompt is safe to refuse when the session ends.
 pub(crate) fn untyped_on_exit(id: &str) -> &'static str {
     if mission_prompt(id) {
@@ -2286,6 +2294,15 @@ impl Inbox {
         self.waiting.front().is_some_and(|message| {
             message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
         })
+    }
+
+    /// Reviewed input belongs to the idle recipient that claimed it.
+    pub(crate) fn bound_to_prompt(&self) -> bool {
+        self.typing
+            .as_ref()
+            .map(|t| &t.message)
+            .or_else(|| self.waiting.front())
+            .is_some_and(|message| message.selection_binding.is_some())
     }
 
     /// A focused side tab can acknowledge a submitted question without
@@ -2516,7 +2533,7 @@ impl Inbox {
         self.unconfirmed = None;
         self.idle_since = None;
         if let Some(typing) = self.typing.take() {
-            let outcome = if mission_prompt(&typing.message.id) {
+            let outcome = if single_enter(&typing.message.id) {
                 INBOX_UNCONFIRMED
             } else {
                 INBOX_SESSION_ENDED
@@ -2679,10 +2696,9 @@ impl Inbox {
                     return InboxAction::Nothing;
                 }
                 InboxStep::Started { .. } => {
-                    // A stale frame can show the draft after the client accepted
-                    // Enter. A Mission prompt has no receiver-side deduplication.
+                    // A stale frame can show the draft after the client accepted Enter.
                     let draft = draft_shown(&typing.message.text);
-                    if draft && mission_prompt(&typing.message.id) {
+                    if draft && single_enter(&typing.message.id) {
                         INBOX_UNCONFIRMED
                     } else if draft {
                         // Enter was taken as part of a paste, or not at all: the
@@ -4269,11 +4285,23 @@ mod tests {
         let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "");
         for says_nothing in [None, Some("dialog open".to_string())] {
             report.message = says_nothing;
+            report.kind = None;
+            assert_eq!(
+                Status::from_report(&report),
+                Status::needs_you(AttentionKind::Question, "Check the session for a request")
+            );
+            report.kind = Some(BlockedKind::Question);
             assert_eq!(
                 Status::from_report(&report),
                 Status::needs_you(AttentionKind::Question, "Waiting for your answer")
             );
         }
+        report.kind = None;
+        report.message = Some("Choose a folder".into());
+        assert_eq!(
+            Status::from_report(&report),
+            Status::needs_you(AttentionKind::Question, "Choose a folder")
+        );
         report.kind = Some(BlockedKind::Permission);
         report.message = Some("Allow Bash: cargo test".to_string());
         assert_eq!(
@@ -6375,11 +6403,19 @@ mod tests {
 
     #[test]
     fn a_mission_prompt_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
-        const PROMPT: &str = "mission/child#fx=1:1.0";
+        check_one_enter("mission/child#fx=1:1.0");
+    }
+
+    #[test]
+    fn a_monitor_wake_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
+        check_one_enter("monitor/timer/1");
+    }
+
+    fn check_one_enter(id: &str) {
         for replace in [false, true] {
             let start = Instant::now();
             let mut inbox = Inbox::new(Pace::default());
-            let offer = || message(PROMPT, "Check lint failed.");
+            let offer = || message(id, "Check lint failed.");
             inbox.offer(offer());
             assert_eq!(
                 blind(&mut inbox, quiet(start, Duration::ZERO)),
@@ -6403,11 +6439,11 @@ mod tests {
             let last = entered + ANSWER_GRACE;
             assert_eq!(
                 step(&mut inbox, drafted(start, last), true),
-                settled(PROMPT, INBOX_UNCONFIRMED),
+                settled(id, INBOX_UNCONFIRMED),
                 "client replaced: {replace}"
             );
             inbox.offer(offer());
-            assert_eq!(inbox.session_ended(), [(PROMPT.into(), INBOX_UNCONFIRMED)]);
+            assert_eq!(inbox.session_ended(), [(id.into(), INBOX_UNCONFIRMED)]);
         }
     }
 

@@ -654,7 +654,7 @@ pub fn step_timer(
         record.phase = MonitorPhase::Completed;
         record.next_check_at_secs = None;
         record.detail = Some(format!(
-            "delivered {} of {}",
+            "queued {} of {}",
             record.checks_fired,
             format_checks(record.max_checks)
         ));
@@ -1011,6 +1011,9 @@ mod tests {
         assert_eq!(mon.checks_fired, 2);
         assert_eq!(mon.phase, MonitorPhase::Completed);
         assert_eq!(mon.next_check_at_secs, None);
+        // Completing the timer queues the wake. The client can still be at a question.
+        assert_eq!(mon.detail.as_deref(), Some("queued 2 of 2 checks"));
+        assert_eq!(mon.pending_message_id.as_deref(), Some("monitor/mon-1/2"));
         let MonitorEffect::QueueWake { text, .. } = &second[0];
         assert!(text.contains("final check 2/2"), "{text}");
         assert!(!text.contains("vapor monitor done"), "{text}");

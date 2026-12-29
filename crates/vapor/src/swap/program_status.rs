@@ -33,6 +33,8 @@ struct ReportedRecord {
     id: Option<String>,
     status: Status,
     modal_dialog: bool,
+    // Supervision also treats errors and answered questions as idle.
+    claude_state: Option<ProgramStatus>,
 }
 
 impl ReportedRecord {
@@ -88,6 +90,7 @@ impl ReportedStatuses {
             id: report.id,
             status,
             modal_dialog,
+            claude_state: (report.app == "claude-code").then_some(report.state),
         });
     }
 
@@ -185,6 +188,34 @@ impl ReportedStatuses {
                 && id.is_some_and(|id| !id.starts_with('w'))
         };
         self.records.iter().filter(beside).count() as u32
+    }
+
+    /// Claude Code explicitly finished its turn and only named jobs are working.
+    /// A missing or evicted report is not evidence that the turn finished.
+    pub(super) fn background_only(&self) -> bool {
+        let mut finished = false;
+        let mut running = false;
+        for record in &self.records {
+            match record.status.activity {
+                SessionActivity::NeedsYou => return false,
+                SessionActivity::Working => {
+                    if own(record.id.as_deref())
+                        || record.claude_state != Some(ProgramStatus::Working)
+                    {
+                        return false;
+                    }
+                    running = true;
+                }
+                SessionActivity::Idle if record.id.is_none() => {
+                    finished = matches!(
+                        record.claude_state,
+                        Some(ProgramStatus::Idle | ProgramStatus::Done)
+                    );
+                }
+                SessionActivity::Idle => {}
+            }
+        }
+        finished && running
     }
 
     /// What the client says it does, once it has said anything.

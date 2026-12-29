@@ -1888,6 +1888,41 @@ impl LivePty {
         })
     }
 
+    /// Keep supervision working for the jobs. Only the inbox can use the free
+    /// foreground editor, including while it checks the echo of its own paste.
+    fn inbox_activity(
+        &self,
+        view: &ScreenView,
+        tracker: &StatusTracker,
+        approver: &Approver,
+        inbox: &Inbox,
+    ) -> SessionDeliveryState {
+        if tracker.is_idle() {
+            SessionDeliveryState::IdlePrompt
+        } else if !tracker.is_working() {
+            SessionDeliveryState::HumanActive
+        } else if self.provider != ProviderKind::Claude
+            || at_work(view.classification)
+            || !self
+                .reported
+                .as_ref()
+                .is_some_and(ReportedStatuses::background_only)
+        {
+            SessionDeliveryState::ActivelyWorking
+        } else if self.refused.get()
+            || self.paid.waits()
+            || self.blocked_handoff.is_some()
+            || view.asks()
+            || view.working_question
+            || approver.engaged()
+            || inbox.bound_to_prompt()
+        {
+            SessionDeliveryState::HumanActive
+        } else {
+            SessionDeliveryState::TurnDoneBackgroundRunning
+        }
+    }
+
     fn pending_question(&self, view: &ScreenView, answering: bool) -> Option<ScreenQuestion> {
         // A live answer panel takes priority over a delivery warning.
         // Keep the saved handoff available after the question clears.
@@ -2818,17 +2853,18 @@ fn compute_inbox_readiness(
     view_at_empty_working_composer: bool,
     frame_complete: bool,
     no_dialogs_or_block: bool,
-    tracker_idle: bool,
-    tracker_working: bool,
+    activity: SessionDeliveryState,
     inbox_holding: bool,
     has_readiness_channel: bool,
 ) -> (Observed, SessionDeliveryState, bool) {
+    let available = activity != SessionDeliveryState::HumanActive;
     let inbox_seen = Observed {
         at_empty_prompt: (view_at_empty_prompt || view_at_empty_working_composer)
             && frame_complete
-            && (tracker_idle || tracker_working),
-        working: seen.working || view_at_empty_working_composer,
-        clear_to_submit: no_dialogs_or_block && (tracker_idle || tracker_working),
+            && available,
+        working: view_at_empty_working_composer
+            || activity == SessionDeliveryState::ActivelyWorking,
+        clear_to_submit: no_dialogs_or_block && available,
         ..seen
     };
     let person_quiet = inbox_seen
@@ -2843,7 +2879,7 @@ fn compute_inbox_readiness(
     } else if inbox_seen.working {
         SessionDeliveryState::ActivelyWorking
     } else {
-        SessionDeliveryState::IdlePrompt
+        activity
     };
     let poll_ready = if has_readiness_channel {
         delivery_state != SessionDeliveryState::HumanActive
@@ -7012,8 +7048,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
-                    tracker.is_idle(),
-                    tracker.is_working(),
+                    active.inbox_activity(&view, &tracker, &approver, &inbox),
                     inbox.holding(),
                     link.readiness.is_some(),
                 );
@@ -7366,8 +7401,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
-                    tracker.is_idle(),
-                    tracker.is_working(),
+                    active.inbox_activity(&view, &tracker, &approver, &inbox),
                     inbox.holding(),
                     link.readiness.is_some(),
                 );
@@ -7394,15 +7428,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && !router.has_draft()
                         && router.input_current(input_at_detection)
                         && active.output_current();
-                    let clear = if view.working_session.is_some() {
+                    let clear = if view.working_session.is_some() && tracker.is_working() {
                         compute_inbox_readiness(
                             seen,
                             false,
                             true,
                             active.screen.frame_complete(),
                             no_dialogs_or_block,
-                            false,
-                            tracker.is_working(),
+                            SessionDeliveryState::ActivelyWorking,
                             inbox.holding(),
                             true,
                         )
@@ -25946,7 +25979,7 @@ exit 1
                 rep.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
             }
             let expected_msg = if native_status {
-                "Waiting for your answer"
+                "Check the session for a request"
             } else {
                 is_limit_state(ScreenView::read(&active).classification).expect("limit reason")
             };

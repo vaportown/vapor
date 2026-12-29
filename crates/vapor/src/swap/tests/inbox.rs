@@ -183,7 +183,9 @@ expect(b"\x1b[I")
 
 #[tokio::test(start_paused = true)]
 async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
-    use SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};
+    use SessionDeliveryState::{
+        ActivelyWorking, HumanActive, IdlePrompt, TurnDoneBackgroundRunning,
+    };
     let watch = InboxWatch::default();
     // Redraws alone cannot turn the working indicator into a polling loop.
     assert!(!watch.retry_on_open(HumanActive, ActivelyWorking));
@@ -193,6 +195,7 @@ async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
         .unwrap();
     assert!(!watch.retry_on_open(HumanActive, HumanActive));
     assert!(watch.retry_on_open(HumanActive, ActivelyWorking));
+    assert!(watch.retry_on_open(HumanActive, TurnDoneBackgroundRunning));
     assert!(!watch.retry_on_open(ActivelyWorking, ActivelyWorking));
     // A redraw can hide the free editor before the coalesced poll runs.
     assert!(watch.retry_on_open(HumanActive, IdlePrompt));
@@ -237,6 +240,138 @@ fn a_wrapped_codex_side_question_requires_the_whole_draft() {
 }
 
 #[test]
+fn a_monitor_can_wake_a_finished_turn_beside_another_job_once() {
+    use vapor_core::messaging::{DeliveryDecision, can_deliver};
+    use vapor_proto::{InboxSettle, MessageDeliveryMode};
+    use vapor_vt::samples::CLAUDE_IDLE;
+
+    let (mut pty, _reader, _writer, pace) = idle_handoff_client();
+    let start = Instant::now();
+    let session = SessionId("monitor".into());
+    let approver = Approver::new(crate::approvals::ApprovalMode::Off, session.clone(), pace);
+    let mut tracker = StatusTracker::new(session, start, pace);
+    let mut inbox = Inbox::new(pace);
+    let mut observe = |pty: &mut LivePty, inbox: &Inbox, after: Duration| {
+        let view = ScreenView::read(pty);
+        tracker.set_base(pty.supervision_status(&view).unwrap());
+        let seen = Observed {
+            now: start + after,
+            now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+            at_empty_prompt: false,
+            working: tracker.is_working(),
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        compute_inbox_readiness(
+            seen,
+            view.at_empty_prompt,
+            view.at_empty_working_composer,
+            pty.screen.frame_complete(),
+            view.inbox_open(&tracker, &approver),
+            pty.inbox_activity(&view, &tracker, &approver, inbox),
+            false,
+            true,
+        )
+    };
+    let main = |state| can_deliver(MessageDeliveryMode::MainTurn, state, false);
+    let report = |pty: &mut LivePty, fields: &str| {
+        pty.draw(format!("\x1b]7501;{fields}\x07").as_bytes());
+    };
+    report(&mut pty, "state=working:app=claude-code:id=b6kwclo75");
+    report(&mut pty, "state=working:app=claude-code:id=bfinished");
+    for fields in [
+        "state=clear:id=bfinished",
+        "state=idle:app=other",
+        "state=working:app=claude-code",
+        "state=error:app=claude-code",
+        "state=blocked:app=claude-code:kind=question",
+        "state=blocked:app=claude-code:kind=permission",
+        "state=blocked:app=claude-code:kind=auth",
+        "state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=",
+        "state=blocked:app=claude-code:id=bjob",
+        "state=idle:app=claude-code",
+        "state=clear:id=other",
+    ] {
+        report(&mut pty, fields);
+        let (_, state, _) = observe(&mut pty, &inbox, Duration::ZERO);
+        assert_eq!(main(state), DeliveryDecision::Defer, "{fields}");
+    }
+    report(&mut pty, "state=clear:id=bjob");
+    assert_eq!(
+        observe(&mut pty, &inbox, Duration::ZERO).1,
+        SessionDeliveryState::TurnDoneBackgroundRunning
+    );
+    pty.refused.set(true);
+    assert_eq!(
+        main(observe(&mut pty, &inbox, Duration::ZERO).1),
+        DeliveryDecision::Defer
+    );
+    pty.refused.set(false);
+    // An input claim from an earlier idle prompt cannot use this new window.
+    let mut claimed = Inbox::new(pace);
+    let mut reply = InboxMessage::simple("person/0123456789abcdef0123456789abcdef", "Check result");
+    reply.selection_binding = Some(vapor_proto::selection_effects::SelectionBinding {
+        pid: std::process::id(),
+        child_pid: 42,
+        provider: ProviderKind::Claude,
+        payer: "fixture".into(),
+    });
+    claimed.offer(reply);
+    let (blocked, state, _) = observe(&mut pty, &claimed, Duration::ZERO);
+    assert_eq!(state, SessionDeliveryState::HumanActive);
+    assert!(matches!(
+        claimed.tick(blocked, &pty.modes, &mut |_| false),
+        InboxAction::Settled {
+            outcome: crate::autopilot::INBOX_REFUSED,
+            ..
+        }
+    ));
+    report(&mut pty, "state=done:app=claude-code");
+    let (seen, state, poll) = observe(&mut pty, &inbox, Duration::ZERO);
+    assert_eq!(state, SessionDeliveryState::TurnDoneBackgroundRunning);
+    assert!(poll);
+    assert_eq!(main(state), DeliveryDecision::DeliverMain);
+    let wake = InboxMessage::simple("monitor/wait/1", "Check result");
+    inbox.offer(wake.clone());
+    assert_eq!(
+        inbox.tick(seen, &pty.modes, &mut |_| false),
+        InboxAction::Nothing
+    );
+    let mut tick = |pty: &mut LivePty, inbox: &mut Inbox, after| {
+        let (seen, _, _) = observe(pty, inbox, after);
+        inbox.tick(seen, &pty.modes, &mut |line| {
+            vapor_vt::prompt_echo(vapor_vt::ProviderKind::ClaudeCode, &pty.screen, line)
+                == Some(vapor_vt::PromptEcho::Complete)
+        })
+    };
+    let line = "Vapor: Check result";
+    assert_eq!(
+        tick(&mut pty, &mut inbox, pace.idle_settle),
+        InboxAction::Type(line.as_bytes().to_vec())
+    );
+    inbox.written(start + pace.idle_settle);
+    let enter = pace.idle_settle + pace.enter_delay;
+    pty.draw(CLAUDE_IDLE.replace("❯ ", &format!("❯ {line}")).as_bytes());
+    assert_eq!(
+        tick(&mut pty, &mut inbox, enter),
+        InboxAction::Type(b"\r".to_vec())
+    );
+    inbox.written(start + enter);
+    // The same background job cannot confirm that the client took Enter.
+    assert_eq!(tick(&mut pty, &mut inbox, enter), InboxAction::Nothing);
+    report(&mut pty, "state=working:app=claude-code");
+    let sent = InboxAction::Settled {
+        id: wake.id.clone(),
+        outcome: InboxSettle::SENT,
+    };
+    assert_eq!(tick(&mut pty, &mut inbox, enter), sent);
+    let mut reconnected = Inbox::new(pace);
+    reconnected.goes_on(Some(&inbox.outcomes()));
+    reconnected.offer(wake);
+    assert_eq!(tick(&mut pty, &mut reconnected, enter), sent);
+}
+
+#[test]
 fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
     let start = Instant::now();
     let pace = Pace::default();
@@ -257,7 +392,16 @@ fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
             last_typed_ms: None,
             clear_to_submit: false,
         };
-        compute_inbox_readiness(base_seen, false, true, true, true, false, true, false, true)
+        compute_inbox_readiness(
+            base_seen,
+            false,
+            true,
+            true,
+            true,
+            SessionDeliveryState::ActivelyWorking,
+            false,
+            true,
+        )
     };
 
     let (seen0, state0, poll0) = make_working(Duration::ZERO);
@@ -284,8 +428,7 @@ fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
         true,
         true,
         false,
-        false,
-        true,
+        SessionDeliveryState::ActivelyWorking,
         false,
         true,
     );
@@ -353,8 +496,7 @@ fn check_working_side_question(cols: usize, body: &str) {
             empty_working,
             true,
             true,
-            false,
-            true,
+            SessionDeliveryState::ActivelyWorking,
             holding,
             true,
         )
@@ -435,8 +577,7 @@ fn check_working_side_question(cols: usize, body: &str) {
         true,
         true,
         true,
-        true,
-        false,
+        SessionDeliveryState::IdlePrompt,
         false,
         true,
     );
@@ -777,8 +918,7 @@ fn check_approval_repaint(mode: crate::approvals::ApprovalMode, draw: ApprovalDr
             view.at_empty_working_composer,
             pty.screen.frame_complete(),
             view.inbox_open(&tracker, &approver),
-            tracker.is_idle(),
-            tracker.is_working(),
+            pty.inbox_activity(&view, &tracker, &approver, &inbox),
             false,
             true,
         );
