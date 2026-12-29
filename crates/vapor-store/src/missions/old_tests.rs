@@ -626,14 +626,10 @@ fn a_mission_that_waits_for_an_item_goes_on_with_it() {
     assert!(ids.contains(&"ntf_1".into()), "{ids:?}");
 }
 
-#[test]
-fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
-    let dir = TestDir::new("vapor-old-missions");
+fn forum_reports(id: &str, result: &str) -> VaporStore {
     let db = before();
-    // An ID never leads out of the folder.
-    let id = "../news";
     mission(&db, id, "active", "Write the news.", daily());
-    pass(&db, id, 1, Some("Posted to thr-1-a."));
+    pass(&db, id, 1, Some(result));
     for (id, title) in [("thr-1-a", "News of\nthe day"), ("thr-2-b", "Other")] {
         sql(
             &db,
@@ -657,6 +653,15 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
             );
         }
     }
+    db
+}
+
+#[test]
+fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
+    let dir = TestDir::new("vapor-old-missions");
+    // An ID never leads out of the folder.
+    let id = "../news";
+    let db = forum_reports(id, "Posted to thr-1-a.");
     db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
 
     let file = dir.join("news/thr-1-a.md");
@@ -676,6 +681,317 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
         )
     );
     assert!(!dir.join("news/thr-2-b.md").exists());
+}
+
+#[test]
+fn recovered_reports_follow_the_failure_log_even_when_thread_ids_sort_differently() {
+    let dir = TestDir::new("forum-order");
+    let db = forum_reports("news", "Posted to thr-2-b, thr-1-a and thr-2-b.");
+    let folder = dir.join("news");
+    let import = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+    std::fs::write(&folder, "Occupied").unwrap();
+    import();
+    let blocked = get(&db, "news");
+    let failures: Vec<_> = blocked
+        .log
+        .iter()
+        .filter(|entry| entry.text.contains("couldn't be saved"))
+        .map(|entry| entry.seq)
+        .collect();
+    assert_eq!(failures.len(), 2);
+    std::fs::remove_file(&folder).unwrap();
+    import();
+    let restored = get(&db, "news");
+    let recovered = &restored.log[blocked.log.len()..];
+    assert_eq!(recovered.len(), 2);
+    for ((entry, seq), file) in recovered
+        .iter()
+        .zip(failures)
+        .zip(["thr-2-b.md", "thr-1-a.md"])
+    {
+        assert!(entry.text.contains(file));
+        assert_eq!(entry.key, Some(format!("forum-recovered/{seq}")));
+    }
+    import();
+    assert_eq!(get(&db, "news"), restored);
+}
+
+#[test]
+fn a_failed_forum_export_recovers_once_even_if_its_log_write_is_interrupted() {
+    let dir = TestDir::new("forum-retry");
+    let db = forum_reports("news", "Posted to thr-1-a. See thr-1-a.");
+    let folder = dir.join("news");
+    let file = folder.join("thr-1-a.md");
+    let import = || db.move_old_missions(HOST, Some(&dir), NOW);
+    std::fs::write(&folder, "Occupied").unwrap();
+    import().unwrap();
+    let once = get(&db, "news");
+    assert!(once.log[0].text.contains("couldn't be saved"));
+    import().unwrap();
+    assert_eq!(get(&db, "news"), once);
+    std::fs::remove_file(&folder).unwrap();
+    moved(&db); // No export folder on this start.
+    assert_eq!(get(&db, "news"), once);
+
+    // Neither a different host nor a different mission can supply the pass.
+    sql(&db, "UPDATE mission_runs SET host='other'", &[]);
+    import().unwrap();
+    assert!(!folder.exists());
+    sql(&db, "UPDATE mission_runs SET host=?1", &[HOST.into()]);
+    mission(&db, "other", "paused", "Other work.", manual());
+    sql(&db, "UPDATE mission_runs SET mission_id='other'", &[]);
+    import().unwrap();
+    assert!(!folder.exists());
+    sql(&db, "UPDATE mission_runs SET mission_id='news'", &[]);
+
+    sql(
+        &db,
+        "CREATE TRIGGER interrupt BEFORE INSERT ON mission_log
+              BEGIN SELECT raise(ABORT,'interrupted'); END",
+        &[],
+    );
+    assert!(import().is_err());
+    sql(&db, "DROP TRIGGER interrupt", &[]);
+    assert_eq!(get(&db, "news"), once);
+    let exported = std::fs::read_to_string(&file).unwrap();
+    assert!(exported.ends_with("Page 2\n"));
+    import().unwrap();
+    let restored = get(&db, "news");
+    assert_eq!(restored.log.len(), once.log.len() + 1);
+    assert!(restored.log.starts_with(&once.log));
+    assert!(restored.log.last().unwrap().text.contains("thr-1-a.md"));
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), exported);
+
+    std::fs::write(&file, "My edits").unwrap();
+    import().unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "My edits");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+    std::fs::remove_file(&file).unwrap();
+    import().unwrap();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(get(&db, "news"), restored);
+}
+
+#[test]
+fn a_failed_forum_export_logged_by_an_earlier_release_retries_only_the_failed_thread() {
+    let dir = TestDir::new("forum-earlier");
+    let db = forum_reports("news", "IDs use thr-*. Posted to thr-1-a and thr-2-b.");
+    moved(&db);
+    // Earlier versions recorded the title and error, without the thread ID.
+    sql(&db, "UPDATE mission_log SET seq=seq+100", &[]);
+    sql(&db, "UPDATE mission_log SET seq=seq-98", &[]);
+    sql(&db, "UPDATE missions SET read_to=read_to+2", &[]);
+    sql(&db, "INSERT INTO mission_log(mission_id,seq,at,author,kind,text) VALUES
+        ('news',1,1,'vapor','note','What it wrote in Vapor Forum, News of the day, couldn''t be saved: Permission denied'),
+        ('news',2,1,'vapor','note','What it wrote in Vapor Forum: [News of the day](reports/news/thr-2-b.md)')", &[]);
+    // The threads had the same title. The one that failed was renamed,
+    // and the person removed the other report.
+    sql(
+        &db,
+        "UPDATE plugin_forum__threads SET title=CASE id WHEN 'thr-1-a' THEN 'Revised'
+            ELSE 'News of the day' END",
+        &[],
+    );
+    let restore = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+    restore();
+    let file = dir.join("news/thr-1-a.md");
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .ends_with("Page 2\n")
+    );
+    assert!(!dir.join("news/thr-2-b.md").exists());
+    let once = get(&db, "news");
+    assert_eq!(
+        once.log
+            .iter()
+            .filter(|e| e.text.contains("thr-1-a.md"))
+            .count(),
+        1
+    );
+    std::fs::remove_file(file).unwrap();
+    restore();
+    assert_eq!(std::fs::read_dir(dir.join("news")).unwrap().count(), 0);
+    assert_eq!(get(&db, "news"), once);
+}
+
+#[test]
+fn a_failed_forum_export_after_rollback_keeps_the_edited_report() {
+    let dir = TestDir::new("forum-retry-rollback");
+    let db = forum_reports("news", "Posted to thr-1-a.");
+    let import = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+    import();
+    let original = dir.join("news/thr-1-a.md");
+    std::fs::write(&original, "Edited").unwrap();
+
+    pass(&db, "news", 2, Some("Updated thr-1-a."));
+    sql(
+        &db,
+        "UPDATE mission_records SET data=json_set(data,'$.mission.revision',7)",
+        &[],
+    );
+    sql(&db, "UPDATE plugin_forum__posts SET body='Revised'", &[]);
+    let blocked = dir.join("occupied");
+    std::fs::write(&blocked, "Busy").unwrap();
+    db.move_old_missions(HOST, Some(&blocked), NOW).unwrap();
+    let failed = get(&db, "news");
+    assert!(failed.log.iter().any(|e| e.text.contains("couldn't be saved")));
+    import();
+    import();
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "Edited");
+    let retry = dir.join("news/thr-1-a.2.md");
+    assert!(std::fs::read_to_string(retry).unwrap().ends_with("Revised\n"));
+    assert_eq!(std::fs::read_dir(dir.join("news")).unwrap().count(), 2);
+    let restored = get(&db, "news");
+    assert!(restored.log.starts_with(&failed.log));
+    assert_eq!(restored.log.len(), failed.log.len() + 1);
+}
+
+#[test]
+fn a_keyed_export_failure_does_not_hide_an_older_failure_after_rollback() {
+    let dir = TestDir::new("forum-mixed");
+    let db = forum_reports("news", "Posted to thr-1-a.");
+    let folder = dir.join("news");
+    let import = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+    std::fs::write(&folder, "Occupied").unwrap();
+    import();
+    // An earlier importer recorded the failure without a request ID.
+    sql(&db, "UPDATE mission_log SET request_id=NULL", &[]);
+    pass(&db, "news", 2, Some("Posted to thr-2-b."));
+    sql(
+        &db,
+        "UPDATE mission_records SET data=json_set(data,'$.mission.revision',7)",
+        &[],
+    );
+    import();
+    let blocked = get(&db, "news");
+    assert_eq!(
+        blocked
+            .log
+            .iter()
+            .filter(|e| e.text.contains("couldn't be saved"))
+            .count(),
+        2
+    );
+    std::fs::remove_file(&folder).unwrap();
+    import();
+    let restored = get(&db, "news");
+    for thread in ["thr-1-a", "thr-2-b"] {
+        let file = folder.join(format!("{thread}.md"));
+        assert!(std::fs::read_to_string(file).unwrap().ends_with("Page 2\n"));
+    }
+    assert!(restored.log.starts_with(&blocked.log));
+    assert_eq!(restored.log.len(), blocked.log.len() + 2);
+    import();
+    assert_eq!(get(&db, "news"), restored);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+}
+
+#[test]
+fn an_import_without_report_notes_cannot_hide_a_pending_export() {
+    let dir = TestDir::new("forum-repeat");
+    let db = forum_reports("news", "Posted to thr-1-a.");
+    let folder = dir.join("news");
+    let import = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+    std::fs::write(&folder, "Occupied").unwrap();
+    import();
+
+    // A rollback adds a title-only failure for a different thread.
+    pass(&db, "news", 2, Some("Posted to thr-2-b."));
+    let failed = report_note(
+        "What it wrote in Vapor Forum, News, couldn't be saved: Busy".into(),
+        None,
+    );
+    db.write_missions(|conn| move_later_results(conn, "news", &[failed], NOW))
+        .unwrap();
+    let blocked = get(&db, "news");
+
+    // Both exports are pending, so a later pass naming A adds only its result.
+    pass(&db, "news", 3, Some("Updated thr-1-a."));
+    sql(
+        &db,
+        "UPDATE mission_records SET data=json_set(data,'$.mission.revision',9)",
+        &[],
+    );
+    import();
+    let again = get(&db, "news");
+    assert!(again.log.starts_with(&blocked.log));
+    let added = &again.log[blocked.log.len()..];
+    assert!(added.iter().any(|e| e.text == "Updated thr-1-a."));
+    assert!(!added.iter().any(|e| e.text.contains("Vapor Forum")));
+    std::fs::remove_file(&folder).unwrap();
+    import();
+    for thread in ["thr-1-a", "thr-2-b"] {
+        let file = folder.join(format!("{thread}.md"));
+        assert!(file.exists(), "missing {thread}");
+        assert!(std::fs::read_to_string(file).unwrap().ends_with("Page 2\n"));
+    }
+    let restored = get(&db, "news");
+    assert!(restored.log.starts_with(&again.log));
+    assert_eq!(restored.log.len(), again.log.len() + 2);
+    import();
+    assert_eq!(get(&db, "news"), restored);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+}
+
+#[test]
+fn a_newer_forum_export_during_rollback_closes_all_failures_for_its_thread() {
+    for keyed in [true, false] {
+        let dir = TestDir::new("forum-downgrade");
+        let db = forum_reports("news", "Posted to thr-1-a and thr-2-b.");
+        let folder = dir.join("news");
+        let import = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+        std::fs::write(&folder, "Occupied").unwrap();
+        import();
+        std::fs::remove_file(&folder).unwrap();
+        if !keyed {
+            sql(&db, "UPDATE mission_log SET request_id=NULL", &[]);
+        }
+
+        // An older importer failed again on both, then saved only the first.
+        let older = |n, result, notes: &[NewEntry]| {
+            pass(&db, "news", n, Some(result));
+            db.write_missions(|conn| move_later_results(conn, "news", notes, NOW))
+                .unwrap();
+        };
+        let failed = report_note(
+            "What it wrote in Vapor Forum, News, couldn't be saved: Busy".into(),
+            None,
+        );
+        older(2, "Both thr-1-a and thr-2-b.", &[failed.clone(), failed]);
+        let saved = report_note(
+            "What it wrote in Vapor Forum: [News](reports/news/thr-1-a.2.md)".into(),
+            None,
+        );
+        older(3, "Updated thr-1-a.", &[saved]);
+        let before = get(&db, "news");
+
+        // The first report was edited and its newer copy was removed.
+        std::fs::create_dir(&folder).unwrap();
+        let edited = folder.join("thr-1-a.md");
+        std::fs::write(&edited, "Edited").unwrap();
+        import();
+        assert_eq!(std::fs::read_to_string(edited).unwrap(), "Edited");
+        assert!(!folder.join("thr-1-a.2.md").exists());
+        let after = get(&db, "news");
+        assert_eq!(after.log.len(), before.log.len() + 1);
+        assert!(after.log.last().unwrap().text.contains("thr-2-b.md"));
+        let last_failure = before
+            .log
+            .iter()
+            .rev()
+            .find(|e| e.text.contains("couldn't be saved"))
+            .unwrap();
+        assert_eq!(
+            after.log.last().unwrap().key,
+            Some(format!("forum-recovered/{}", last_failure.seq))
+        );
+        std::fs::remove_file(folder.join("thr-2-b.md")).unwrap();
+        import();
+        assert_eq!(get(&db, "news"), after);
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    }
 }
 
 #[test]
