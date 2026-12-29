@@ -115,25 +115,21 @@ pub(super) fn copy_with_check(
 /// Count the whole tree even if the mission starts in a subdirectory. Git
 /// reports a dash for a submodule. The checkout doesn't populate submodules.
 pub(super) fn checkout_bytes(folder: &Path, commit: &str) -> Option<u64> {
-    let sizes = quick(
-        folder,
-        &[
-            "ls-tree",
-            "-r",
-            "--full-tree",
-            "--format=%(objectsize)",
-            commit,
-        ],
-    )
-    .ok()?;
+    let list = |how| quick(folder, &["ls-tree", "-r", "--full-tree", how, commit]).ok();
+    // Git before 2.36 has no `--format`, and a file that a partial clone hasn't
+    // fetched ends it. The long listing marks that file as BAD and goes on.
+    let sizes = list("--format=%(objectsize)").or_else(|| list("--long"))?;
     sum_sizes(&sizes)
 }
 
+/// Each line is a size. In a long listing, the size comes last before the tab
+/// and the path. The reserve has to cover a file that Git hasn't fetched.
 fn sum_sizes(sizes: &str) -> Option<u64> {
     sizes
         .lines()
-        .filter(|line| *line != "-")
-        .try_fold(0u64, |sum, line| sum.checked_add(line.parse::<u64>().ok()?))
+        .filter_map(|line| line.split('\t').next()?.rsplit(' ').next())
+        .filter(|size| !matches!(*size, "-" | "BAD"))
+        .try_fold(0u64, |sum, size| sum.checked_add(size.parse::<u64>().ok()?))
 }
 
 /// A worktree that is there.
@@ -491,11 +487,11 @@ fn git_output(at: &Path, args: &[&str], limit: Duration) -> Result<std::process:
     command.arg("-C").arg(at).args(args);
     // Looking at a repository must not get in the way of whoever works in it.
     command.env("GIT_OPTIONAL_LOCKS", "0");
-    // One decimal number per path. Keep the deadline and reject a partial
-    // result, while allowing trees with over a million ordinary files.
+    // Keep the deadline and reject a partial result, while allowing trees with
+    // about a million files. A long listing takes over 100 bytes for each.
     let budget = if args.first() == Some(&"ls-tree") {
         command.env("GIT_NO_LAZY_FETCH", "1");
-        16 * MOST
+        128 * MOST
     } else {
         MOST
     };
@@ -593,6 +589,37 @@ mod tests {
         commit(&app, "Drop asset from main");
         let again = copy_with_check(&state, &web, "m-1", "w1", check).unwrap();
         assert_eq!(first.from, again.from);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+    fn a_partial_clone_counts_the_files_it_has() {
+        let (dir, app, _) = bench();
+        std::fs::write(app.join("asset"), [0; 1024]).unwrap();
+        commit(&app, "Add an asset");
+        run(&app, &["config", "uploadpack.allowFilter", "true"]);
+        let from = format!("file://{}", app.display());
+        let filter = ["--filter=blob:none", "--sparse"];
+        run(
+            dir.path(),
+            &["clone", "-q", filter[0], filter[1], &from, "part"],
+        );
+        // The sparse checkout leaves out `web/a.txt`, so Git hasn't fetched it.
+        // An older Git fetches the file to measure it.
+        let bytes = checkout_bytes(&dir.path().join("part"), "HEAD");
+        assert!(matches!(bytes, Some(1024 | 1028)), "{bytes:?}");
+    }
+
+    #[test]
+    fn a_long_listing_has_the_same_sizes() {
+        let blob = "100644 blob 5626abf0f72e58d7a153368ba57db4c673c0e171";
+        let commit = "160000 commit 5626abf0f72e58d7a153368ba57db4c673c0e171";
+        let long = format!(
+            "{blob}    1024\tweb/7 8\n{commit}       -\tsub\n{blob}     BAD\tdocs/9\n{blob} 12345678\t\"odd\\tna\\nme 5\""
+        );
+        assert_eq!(sum_sizes(&long), Some(1024 + 12_345_678));
+        assert_eq!(sum_sizes(&format!("{blob}    ?\t1")), None);
     }
 
     #[test]
