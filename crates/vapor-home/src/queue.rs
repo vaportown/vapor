@@ -64,6 +64,8 @@ const CLEAR: Secs = 2;
 const GOES_ON: &str = "The item goes away when it's done.";
 /// For an item that no single key may answer.
 const CHOOSE: &str = "Press ← or → to choose an answer first.";
+/// The same when the answers take several rows.
+const CHOOSE_ROWS: &str = "Press ←, ↓, or → to choose an answer first.";
 /// Tap key for opening macOS Microphone settings when dictation permission is denied.
 const MICROPHONE_TAP: &str = "microphone-settings";
 
@@ -995,6 +997,15 @@ impl Queue {
         choices.find(|choice| target(*choice, need) == tap.0)
     }
 
+    /// The keys that choose a first answer, for the foot and for Enter without one. Up isn't
+    /// among them, because it leads to the item above.
+    fn first(&self, shown: &Shown<'_>, cx: &Cx) -> (&'static str, &'static str) {
+        match self.arrow(shown, Code::Down, cx) {
+            Some(_) => ("←↓→ choose", CHOOSE_ROWS),
+            None => ("←→ choose", CHOOSE),
+        }
+    }
+
     /// Enter sends what the person wrote or said, and the last row says so.
     fn is_on_words(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
         let words = match shown.choice() {
@@ -1059,7 +1070,7 @@ impl Queue {
     fn act(&mut self, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
         let need = shown.need;
         let Some(choice) = shown.choice() else {
-            return Did::And(Then::Say(CHOOSE.into()));
+            return Did::And(Then::Say(self.first(shown, cx).1.into()));
         };
         match choice {
             Choice::ShowAll(_) => {
@@ -1511,15 +1522,7 @@ impl Part for Queue {
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
-            None => {
-                let down = self.arrow(&shown, Code::Down, cx).is_some();
-                let keys = if down {
-                    "←↓→ choose"
-                } else {
-                    "←→ choose"
-                };
-                ("Choose an answer".into(), keys)
-            }
+            None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
         let least = does.width().min(TITLE);
         let mut left = vec![

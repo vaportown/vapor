@@ -208,7 +208,7 @@ fn wrapped_choices_need_a_fresh_selection_after_the_question_changes() {
     let pane = cx(46);
     assert_eq!(
         press_in(&mut queue, &home, &[Code::Enter], &pane),
-        say(CHOOSE)
+        say(CHOOSE_ROWS)
     );
     assert_eq!(press_in(&mut queue, &home, &[Code::Down], &pane), Did::Done);
     assert_eq!(queue.on, Some(Choice::Answer(0)));
@@ -218,7 +218,7 @@ fn wrapped_choices_need_a_fresh_selection_after_the_question_changes() {
     queue.changed(&home, &pane);
     assert_eq!(
         press_in(&mut queue, &home, &[Code::Enter], &pane),
-        say(CHOOSE)
+        say(CHOOSE_ROWS)
     );
 }
 
@@ -419,7 +419,7 @@ fn the_arrows_switch_items_while_a_spoken_answer_waits_for_its_last_words() {
 
 // [screen.widths] [queue.person-answers]
 #[test]
-fn the_foot_names_exactly_the_arrows_that_choose_a_first_answer() {
+fn the_foot_and_enter_name_exactly_the_arrows_that_choose_a_first_answer() {
     for (need, width, keys) in [
         (branches(), 46, "←↓→ choose"),
         (branches(), 110, "←→ choose"),
@@ -428,6 +428,10 @@ fn the_foot_names_exactly_the_arrows_that_choose_a_first_answer() {
         let home = home([Need { care: true, ..need }]);
         let foot = foot(&entered(&home), &home, width);
         assert!(foot.ends_with(keys), "{width}: {foot}");
+        let enter = press_in(&mut entered(&home), &home, &[Code::Enter], &cx(width));
+        let Did::And(Then::Say(said)) = enter else {
+            panic!("{width}: {enter:?}");
+        };
         for (arrow, code) in [
             ('←', Code::Left),
             ('↑', Code::Up),
@@ -438,6 +442,7 @@ fn the_foot_names_exactly_the_arrows_that_choose_a_first_answer() {
             press_in(&mut queue, &home, &[code], &cx(width));
             let chosen = queue.on == Some(Choice::Answer(0));
             assert_eq!(chosen, foot.contains(arrow), "{width}: {arrow} in {foot}");
+            assert_eq!(chosen, said.contains(arrow), "{width}: {arrow} in {said}");
         }
     }
 }
