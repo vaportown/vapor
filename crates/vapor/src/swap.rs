@@ -15999,6 +15999,7 @@ mod tests {
         exited: Arc<AtomicBool>,
         pid: Option<u32>,
         on_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+        each_poll: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     impl std::fmt::Debug for FakeChild {
@@ -16023,6 +16024,9 @@ mod tests {
     impl Child for FakeChild {
         fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
             if let Some(poll) = self.on_poll.take() {
+                poll();
+            }
+            if let Some(poll) = &self.each_poll {
                 poll();
             }
             Ok(
