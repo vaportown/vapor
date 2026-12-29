@@ -205,6 +205,46 @@ final class DesktopTests: XCTestCase {
                                       isARepeat: false, keyCode: code))
     }
 
+    // The child stands in for `vapor --here`, which copies with OSC 52.
+    func testTextCopiedInTheTerminalReachesThePasteboard() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let copied = "First line\nひとつ 🔎"
+        let program = folder.appendingPathComponent("program")
+        let source = """
+        #!/bin/sh
+        printf '\\033]52;c;%s\\033\\\\Copied' '\(Data(copied.utf8).base64EncodedString())'
+        exec /bin/cat
+        """
+        try Data(source.utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: program.path)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.declareTypes([.string, .html], owner: nil)
+        pasteboard.setString("Older", forType: .string)
+        pasteboard.setString("<b>Older</b>", forType: .html)
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { program.path }, openRexHandler: { false })
+        let owner = VaporPopoverController(daemonClient: client)
+        defer { owner.teardownTerminalNow(waitForExit: true) }
+        owner.terminalView.pasteboard = pasteboard
+        let host = VaporPresentation(screen: owner, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        host.showPopover()
+        awaitText("Copied", in: try XCTUnwrap(owner.engine))
+        let deadline = Date().addingTimeInterval(5)
+        while pasteboard.string(forType: .string) != copied, Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(pasteboard.string(forType: .string), copied)
+        XCTAssertNil(pasteboard.string(forType: .html), "An editor would paste the older text")
+    }
+
     private func awaitText(_ text: String, in engine: GhosttyTerminalEngine,
                            file: StaticString = #filePath, line: UInt = #line) {
         let deadline = Date().addingTimeInterval(5)

@@ -92,6 +92,8 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     var onRequestMove: (() -> Void)?
     var onCompositionChange: ((Bool) -> Void)?
     var movingBetweenHosts = false
+    /// Tests replace it, because the general pasteboard belongs to the person at this Mac.
+    var pasteboard = NSPasteboard.general
     public var onRequestClosePopover: (() -> Void)?
     public var onRequestSizePreset: ((Int) -> Void)?
     public var onRequestQuit: (() -> Void)?
@@ -762,12 +764,17 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public func pasteFromClipboard() {
-        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty,
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty,
               let encoded = engine?.encodePaste(text), !encoded.isEmpty
         else {
             return
         }
         onWriteInput?(encoded)
+    }
+
+    func copyToClipboard(_ text: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
     }
 
     func previewLayout() {
