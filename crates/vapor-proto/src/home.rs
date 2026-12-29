@@ -1217,7 +1217,8 @@ pub enum Outlook {
     NoneUsable,
     /// A login is ready, and no usage has been read from it so far.
     NotRead,
-    /// At the recent speed, every login is empty at `at` and stays so until `resets`.
+    /// At the recent speed, sessions pause at `at`. The first login can take work
+    /// at `resets`, even if its weekly balance doesn't increase then.
     Depleted {
         at: Secs,
         resets: Option<Secs>,
@@ -1401,8 +1402,15 @@ pub enum Changed {
     SignedIn,
 }
 
-/// What was left over time, in tenths of a percent, and what a forecast leaves of it. The
-/// points are equally far apart, and between two of them a rise is a reset.
+/// The balance before and after a refill, in tenths of a percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Refill {
+    pub at: Secs,
+    pub before: u16,
+    pub after: u16,
+}
+
+/// What was left over time, in tenths of a percent, and what a forecast leaves of it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Curve {
     /// The time of the last reading. `past` ends there, and `ahead` goes on from there.
@@ -1412,6 +1420,10 @@ pub struct Curve {
     pub past: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ahead: Vec<u16>,
+    /// Jumps in the combined balance, including ones spent between samples.
+    /// A five-hour window opening adds nothing to this balance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refills: Vec<Refill>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2150,6 +2162,22 @@ pub enum HomeReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [usage.line] The screen can reconnect to a daemon that sends only samples.
+    #[test]
+    fn a_curve_without_refill_times_round_trips() {
+        let old = serde_json::json!({"read": 3600, "step": 3600, "past": [100], "ahead": [0, 900]});
+        let mut curve: Curve = serde_json::from_value(old.clone()).unwrap();
+        assert!(curve.refills.is_empty());
+        assert_eq!(serde_json::to_value(&curve).unwrap(), old);
+        curve.refills.push(Refill {
+            at: 8100,
+            before: 0,
+            after: 1000,
+        });
+        let value = serde_json::to_value(&curve).unwrap();
+        assert_eq!(serde_json::from_value::<Curve>(value).unwrap(), curve);
+    }
 
     // The daemon and the screen can be of two releases for a while.
     #[test]

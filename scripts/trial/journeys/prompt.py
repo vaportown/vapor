@@ -14,17 +14,21 @@ def models(home):
     for client in ("claude", "codex", "agy"):
         home.login(client)
     home.begin()
+    home.wait_for_logins(3)
     me = home.screen()
     for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
         prompt = f"Write a {client} note"
         me.type(prompt)
-        me.sees(prompt, "Claude · Opus", "· max")  # The choice of the last one was for that one alone.
+        me.sees(prompt, "· Opus", "· max")  # The choice of the last one was for that one alone.
         me.key("tab")
-        me.sees("MODELS", "Claude", "Codex", "Mission", "EFFORT")
+        me.sees("MODELS", "Opus", "Astra", "Neon", "Mission", "EFFORT")
         me.picture(f"models-{client}")
         me.tap(name)
         me.sees(f"· {name}")
         me.tap("low")
+        me.key("enter")  # It only chooses, and the prompt stays for the next one.
+        me.misses("MODELS")
+        me.sees(f"❯ {prompt}", f"· {name}", "· low")
         me.key("enter")
         me.sees(f"Started {name}")
         new = home.client(prompt)
@@ -169,10 +173,10 @@ def two_enters(home):
     me.type("Then write the notes")
     me.key("tab")
     me.tap("Sonnet")
-    me.sees("Claude · Sonnet")  # The list has the name before the tap has arrived, too.
+    me.sees("· Sonnet")  # The list has the name before the tap has arrived, too.
     me.end()
     again = home.screen("again")
-    again.sees("Then write the notes", "Claude · Sonnet")
+    again.sees("❯ Then write the notes", "· Sonnet")
     again.picture("after-restart")
 
 

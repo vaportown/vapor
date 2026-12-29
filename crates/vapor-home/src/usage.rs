@@ -801,10 +801,13 @@ fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
 /// there is no curve that these words explain.
 fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
-    if cells == 0 || usage.curve.is_none() || head::says_all(usage) {
+    if cells == 0 || usage.curve.is_none() {
         return Vec::new();
     }
-    let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
+    let (_, says) = head::heading_and_caption(usage, cx);
+    if says.is_empty() {
+        return Vec::new();
+    }
     // The heading says the same of each client.
     let says = match says.strip_prefix("Empty") {
         Some(rest) if all_empty(home, cx.now) => format!("All empty{rest}"),
@@ -914,8 +917,9 @@ fn has_curve(home: &Home) -> bool {
 /// The curve of all logins in this many rows, and the days under it. Until there is one, a few
 /// words say what is missing.
 fn drawn(home: &Home, (cells, high): (u16, usize), cx: &Cx) -> Vec<Line> {
+    let refill = forecast::separate_refill(&home.usage, cx.now).map(|(_, _, at)| at);
     let mut rows: Vec<_> = match &home.usage.curve {
-        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset)
+        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset, refill)
             .into_iter()
             .map(|piece| Line::new("", vec![piece]))
             .collect(),
@@ -948,6 +952,7 @@ fn padded(mut pieces: Vec<Piece>, cells: u16) -> Vec<Piece> {
 fn split(home: &Home, cx: &Cx) -> u16 {
     let least = match home.usage.rates {
         Some(_) => 36,
+        None if forecast::separate_refill(&home.usage, cx.now).is_some() => 36,
         None => SPLIT,
     };
     if cx.width >= least { WORDS } else { 0 }
@@ -1013,6 +1018,16 @@ fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
         None if high < CURVE.0 => 0,
         _ => split(home, cx),
     };
+    // When the two returns won't fit beside the chart, keep the caption
+    // together under it if the curve can spare the rows. [usage.line]
+    if words == 0 && cx.width >= WORDS && forecast::separate_refill(&home.usage, cx.now).is_some() {
+        let caption = dates(home, (cx.width, usize::MAX), cx);
+        if high >= CURVE.0 + caption.len() {
+            let mut rows = drawn(home, (cx.width, high - caption.len()), cx);
+            rows.extend(caption);
+            return rows;
+        }
+    }
     let most = high + 1;
     let mut says = dates(home, (words, most), cx);
     let rates = token_rates(home, (words, most - says.len()));
@@ -1945,7 +1960,8 @@ impl Part for Usage {
         };
         let left: Vec<Vec<Piece>> = match &usage.curve {
             Some(curve) if high > 1 && cells >= CHART => {
-                let rows = curve::all(curve, (cells, 2), cx.utc_offset);
+                let refill = forecast::separate_refill(usage, cx.now).map(|(_, _, at)| at);
+                let rows = curve::all(curve, (cells, 2), cx.utc_offset, refill);
                 rows.into_iter().take(high).map(|row| vec![row]).collect()
             }
             Some(curve) => vec![curve::row(curve, cells)],

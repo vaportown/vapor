@@ -77,9 +77,8 @@ That command runs in this terminal. You can add one quoted prompt. The connectio
 
 On the Vapor screen, press Tab and use the arrow keys to choose the connection. Check the folder, model, and payer label.
 
-- Press Tab again to keep that choice without sending.
-- Press Esc in the picker to restore your previous choice. The draft stays in the prompt.
-- With a draft, Enter starts the session on the displayed choice.
+- Press Enter or Tab to keep that choice, or Esc to restore your previous one. The draft stays in the prompt.
+- With the picker closed, press Enter to start the session on the displayed choice.
 
 The Rex pane that starts the client needs access to the variable. A variable set only in another terminal might not reach it.
 
