@@ -12,6 +12,7 @@ use crate::first_run::{Computer, LocalModelInfo, LocalState, OllamaStatus, Progr
 use crate::screen::selection::On;
 use crate::view::{CellWidth, letters};
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use std::time::Duration;
 use vapor_proto::home::MomentKind;
 
 mod changes;
+mod random;
 
 /// The end of a session's title, which a list also shows when it shortens the title.
 const TITLE: &str = "upload test";
@@ -71,7 +73,7 @@ fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
         ("the setup", connect, page, "vapor connections add"),
         (
             "a view",
-            super::super::panels::tests::notes(80),
+            super::super::panels::tests::notes(80, "Notes stay in the reader"),
             page,
             "Notes stay in the reader",
         ),
@@ -129,8 +131,14 @@ fn click(screen: &mut Screen, at: Cell, ms: u64) {
 /// What the screen asks for, and what it shows.
 fn state(screen: &mut Screen) -> (Vec<String>, String) {
     let shown = text(screen);
-    let asks = |effect: &Effect| format!("{effect:?}");
-    let mut asked: Vec<_> = screen.effects().iter().map(asks).collect();
+    let mut asks = |mut effect: Effect| {
+        // Every request has a key of its own.
+        if let Effect::Ask(_, HomeRequest::Start { key, .. }) = &mut effect {
+            key.clear();
+        }
+        format!("{effect:?}")
+    };
+    let mut asked: Vec<_> = screen.effects().into_iter().map(&mut asks).collect();
     // A frame that comes earlier asks earlier for the words that it shows.
     asked.sort();
     (asked, shown)
@@ -279,6 +287,227 @@ fn an_error_that_needs_several_rows_is_copied_as_one_line() {
     }
 }
 
+/// A wide window whose preview says this about one of the rows that the arrows go through.
+fn preview(words: &str) -> Screen {
+    let mut screen = opened(sample::busy(), true, 240, 48);
+    let says = |row: &Row| {
+        let text = row.spots.iter().map(|spot| match &spot.what {
+            What::Words(text, _) => text.as_str(),
+            _ => "",
+        });
+        row.region == Region::Side && text.collect::<String>().contains(words)
+    };
+    for n in 1..20 {
+        if screen.frame().rows.iter().any(says) {
+            return screen;
+        }
+        press(&mut screen, Code::Down, 500 * n);
+    }
+    panic!("no preview says {words:?}");
+}
+
+// [screen.select]
+#[test]
+fn a_label_is_no_part_of_the_line_beside_it() {
+    let reset = "1 until 3 Jan. Vapor claims it when this login is empty.";
+    let asks = "Add rate limits to the public API, 600 calls a minute for each key.";
+    let previews = [
+        ("Vapor claims it", "claims", reset),
+        ("each key.", "each key", asks),
+        (
+            "bench/markers.ts",
+            "bench/markers",
+            "bun run bench/markers.ts",
+        ),
+        (
+            "src/settings/page.tsx",
+            "settings/page",
+            "src/settings/page.tsx",
+        ),
+    ];
+    let previews = previews.map(|(words, word, line)| (preview(words), Region::Side, word, line));
+    let mut found = opened(sample::busy(), true, 240, 48);
+    key(&mut found, Code::Char('f'), true, 1_000);
+    for letter in "upload".chars() {
+        press(&mut found, Code::Char(letter), 2_000);
+    }
+    let setup = opened(sample::defaults(), true, 100, 40);
+    let best = "Best uses up your limits sooner.";
+    let all = previews.into_iter().chain([
+        (found, Region::Side, "the race", "Fix the race"),
+        (setup, Region::Main, "limits", best),
+    ]);
+    for (mut screen, region, word, line) in all {
+        let screen = &mut screen;
+        let (at, _) = cells(screen, region, word);
+        for ms in [20_000, 20_180, 20_360] {
+            click(screen, at, ms);
+        }
+        assert_eq!(copied(screen).last().map(String::as_str), Some(line));
+    }
+    // Two clicks on the label itself take its word.
+    let screen = &mut preview("Vapor claims it");
+    let (at, _) = cells(screen, Region::Side, "Free reset");
+    for ms in [20_000, 20_180] {
+        click(screen, at, ms);
+    }
+    assert_eq!(copied(screen), ["Free"]);
+}
+
+// [screen.select]
+#[test]
+fn a_drag_takes_the_labels_on_its_way_and_no_blank_one() {
+    let reset = "empty, resets Mon 2pm\nFree reset  1 until";
+    let ran = "bun run bench/markers.ts\nfirst     148 KB";
+    for (from, to, copy) in [
+        ("empty, resets Mon 2pm", "1 until", reset),
+        ("bun run bench/markers.ts", "first     148 KB", ran),
+        ("minute for", "each key.", "minute for each key."),
+    ] {
+        let screen = &mut preview(to);
+        let (first, _) = cells(screen, Region::Side, from);
+        let (_, last) = cells(screen, Region::Side, to);
+        select(screen, (first, last), 20_000);
+        assert_eq!(copied(screen), [copy]);
+    }
+}
+
+// [screen.select] [screen.foot]
+#[test]
+fn the_words_of_the_last_row_are_text_too() {
+    for (cols, rows) in [(80, 48), (164, 48), (240, 43)] {
+        let screen = &mut opened(sample::busy(), true, cols, rows);
+        let frame = screen.frame();
+        let last = frame.rows.iter().max_by_key(|row| row.y).unwrap();
+        let words = last.spots.iter().find_map(|spot| match &spot.what {
+            What::Words(text, _) if spot.tap.is_none() && text.as_str().trim().len() > 3 => {
+                Some((text.as_str().trim_end().to_owned(), (spot.x, last.y)))
+            }
+            _ => None,
+        });
+        let (words, (col, row)) = words.unwrap_or_else(|| panic!("{}", text(screen)));
+        let end = (col + words.width() as u16 - 1, row);
+        select(screen, ((col, row), end), 10_000);
+        assert_eq!(copied(screen), [words.trim()], "{cols}x{rows}");
+    }
+}
+
+/// The rows of each text in this frame, by their numbers. A tile is a text of its own.
+fn numbered(frame: &Frame) -> HashMap<(Region, String, u16), BTreeMap<usize, &Row>> {
+    let mut all = HashMap::<_, BTreeMap<_, _>>::new();
+    for row in &frame.rows {
+        let text = match row.region {
+            Region::Tiles => (row.region, row.key.clone(), 0),
+            _ => (row.region, String::new(), row.margins.from),
+        };
+        if let Some(nth) = row.nth {
+            all.entry(text).or_default().insert(nth, row);
+        }
+    }
+    all
+}
+
+/// Longer than what a few rows have room for.
+const LONG: &str = "The worker that holds the lock writes its number first, and each of the others \
+    reads it before it tries again, so that no upload starts twice while a slow one still runs on \
+    another machine";
+
+// [screen.select]
+#[test]
+fn a_line_that_is_cut_at_an_edge_goes_on_out_of_view() {
+    let mut home = sample::busy();
+    home.sessions
+        .iter_mut()
+        .for_each(|session| session.title = LONG.into());
+    // Three rows for each tile, whether they all fit or not.
+    let mut tiles = opened(home, true, 164, 48);
+    key(&mut tiles, Code::Char('f'), true, 1_000);
+    let mut mission = opened(sample::busy(), true, 80, 48);
+    tap(&mut mission, "mission m1", 1_000);
+    let mut found = opened(sample::busy(), true, 80, 48);
+    key(&mut found, Code::Char('f'), true, 1_000);
+    let note = super::super::panels::tests::notes(80, LONG);
+    let (page, side, tile) = (Region::Main, Region::Side, Region::Tiles);
+    // Each of these puts its rows on the screen in its own way.
+    for (name, mut screen, region, cols, rows) in [
+        ("tiles", tiles, tile, 164, 24),
+        ("a column", mission, side, 80, 30),
+        ("a list", found, page, 44, 30),
+        ("an answer", finished_with(80, LONG), page, 44, 12),
+        ("a view", note, page, 44, 8),
+    ] {
+        screen.resize(cols, rows);
+        let mut frames = Vec::new();
+        for step in 0..80 {
+            let frame = screen.frame().clone();
+            let mut rows = frame.rows.iter();
+            let Some(row) = rows.find(|row| row.region == region && row.nth.is_some()) else {
+                panic!("{name} at {step}\n{}", text(&mut screen));
+            };
+            let (col, row) = (row.start, row.y);
+            frames.push(frame);
+            screen.input(Input::Wheel { by: 1, col, row }, 60_000 + step * 500);
+        }
+        let mut joins = HashMap::<_, HashMap<_, _>>::new();
+        for (text, rows) in frames.iter().flat_map(numbered) {
+            let rows = rows.into_iter().map(|(nth, row)| (nth, row.join));
+            joins.entry(text).or_default().extend(rows);
+        }
+        let mut cut = [0, 0];
+        for frame in &frames {
+            for (text, rows) in numbered(frame).into_iter().filter(|(of, _)| of.0 == region) {
+                let goes_on = |nth: &usize| joins[&text].get(nth).is_some_and(|j| *j != Join::Line);
+                let (first, last) = (*rows.keys().min().unwrap(), *rows.keys().max().unwrap());
+                let above = (0..=first).rev().take_while(goes_on).last();
+                let below = (last + 1..).take_while(goes_on).last();
+                let above = above.map_or(first, |nth| nth - 1)..first;
+                let below = last + 1..below.unwrap_or(last) + 1;
+                cut[0] += above.len();
+                cut[1] += below.len();
+                let beyond = rows.values().flat_map(|row| &row.beyond);
+                let beyond: Vec<_> = beyond.filter_map(|row| row.nth).collect();
+                assert_eq!(beyond, Vec::from_iter(above.chain(below)), "{name}");
+            }
+        }
+        assert!(cut[0] > 0 && cut[1] > 0, "{name}: {cut:?}");
+    }
+}
+
+// [screen.select]
+#[test]
+fn the_number_in_a_chart_is_text_too() {
+    let screen = &mut opened(sample::busy(), true, 164, 48);
+    let label = |row: &Row| {
+        row.spots.iter().find_map(|spot| match &spot.what {
+            What::Curve(slice) => {
+                let (at, says) = slice.label()?;
+                Some((says, spot.x + at, row.y))
+            }
+            _ => None,
+        })
+    };
+    let found = screen.frame().rows.iter().find_map(label);
+    let (says, col, row) = found.unwrap_or_else(|| panic!("{}", text(screen)));
+    let end = (col + says.len() as u16 - 1, row);
+    select(screen, ((col, row), end), 10_000);
+    assert_eq!(copied(screen), [says.as_str()]);
+    // What stands beside the chart keeps its place.
+    select(screen, ((0, row), (163, row)), 20_000);
+    let all = copied(screen).pop().unwrap_or_default();
+    let shown = text(screen);
+    let shown = shown.lines().nth(row.into()).unwrap_or_default();
+    let words = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let shown = words(shown);
+    assert!(
+        words(&all).iter().all(|word| shown.contains(word)),
+        "{all:?} in {shown:?}"
+    );
+}
+
 /// A cell of everything that a click can hit, once for each.
 fn hits(screen: &mut Screen) -> Vec<Cell> {
     let mut seen = HashSet::new();
@@ -319,10 +548,20 @@ fn nowhere(screen: &mut Screen) -> Cell {
 #[test]
 fn a_click_does_the_same_once_the_button_goes_up() {
     let (mut rows, mut buttons) = (0, 0);
-    let days: [(fn() -> Home, bool); 2] = [(sample::busy, true), (sample::first_run, false)];
+    let days: [fn(u16, u16) -> Screen; 3] = [
+        |cols, rows| opened(sample::busy(), true, cols, rows),
+        |cols, rows| opened(sample::first_run(), false, cols, rows),
+        // A paste took too long, and the words about it are still there.
+        |cols, rows| {
+            let mut screen = opened(sample::busy(), true, cols, rows);
+            screen.input(Input::PasteStopped("A slow draft".into()), 500);
+            screen.input(Input::PasteEnd, 600);
+            screen
+        },
+    ];
     let sizes = [(40, 24), (80, 48), (164, 48)].into_iter();
-    for ((cols, high), (home, login)) in sizes.flat_map(|size| days.map(|day| (size, day))) {
-        let made = || opened(home(), login, cols, high);
+    for ((cols, high), day) in sizes.flat_map(|size| days.map(|day| (size, day))) {
+        let made = || day(cols, high);
         for at in hits(&mut made()) {
             let (col, row) = at;
             let (mut tapped, mut clicked) = (made(), made());

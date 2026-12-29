@@ -188,7 +188,7 @@ pub(crate) fn label(
         top.metadata = view::Metadata::Gap;
     }
     let mut rows = vec![top];
-    rows.extend(rest.map(|rest| row(rest).joined(Join::Space)));
+    rows.extend(rest.map(|(rest, join)| row(rest).joined(join)));
     rows
 }
 
@@ -712,7 +712,7 @@ fn step(verb: &str, tone: Tone, text: impl Into<String>) -> Line {
     let mut row = words(tone, text);
     let verb = Piece::new(Tone::Dim, format!("{verb:VERB$}"));
     row.left.insert(0, verb);
-    row
+    row.labelled(1)
 }
 
 /// Puts rows on a ground. Its last `edge` cells stay free, and the words have `room`.
@@ -1417,6 +1417,7 @@ fn newest(chapters: &[&Chapter], cx: &Cx, mark: &Mark<'_>) -> (Vec<Line>, usize)
         let number = format!("{:>digits$}  ", chapter.number);
         let mut title = row(mark(&chapter.title, Text::Title, Tone::Text));
         title.left.insert(0, Piece::new(Tone::Dim, number));
+        title.label = 1;
         title.right = vec![Piece::new(Tone::Dim, age(cx.now, chapter.at))];
         // The first one is what the session works on.
         let tone = if i == 0 { Tone::Text } else { Tone::Dim };

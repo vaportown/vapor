@@ -756,7 +756,13 @@ fn nothing_reaches_the_draft_that_a_reader_hides() {
             for input in &act {
                 screen.input(input.clone(), ms);
             }
-            assert_eq!(copied(screen), NONE, "{ended} {cols} {act:?}");
+            // A drag copies words that stand there, and Esc ends their highlight.
+            for words in copied(screen) {
+                // The screen draws a heading in capitals.
+                let stands = before.to_lowercase().contains(&words.to_lowercase());
+                assert!(act.len() == 3 && stands, "{act:?} {words:?}");
+                press(screen, Code::Esc, ms + 500);
+            }
             assert_eq!(text(screen), before, "{ended} {cols} {act:?}");
         }
 

@@ -29,7 +29,7 @@ pub(super) fn moment(kind: MomentKind, text: &str) -> Moment {
 }
 
 /// The daemon says what this session did last. Nothing is drawn yet.
-fn hears(screen: &mut Screen, id: &str, seq: u64, moments: Vec<Moment>, ms: u64) {
+pub(super) fn hears(screen: &mut Screen, id: &str, seq: u64, moments: Vec<Moment>, ms: u64) {
     let recent = Recent {
         session: id.into(),
         seq,
@@ -735,4 +735,134 @@ fn a_lost_release_offers_ctrl_c() {
     screen.settle(30_000);
     let shown = text(screen);
     assert!(shown.contains("letters selected"), "{shown}");
+}
+
+// ---- A highlight that went away by itself ----
+
+/// The words of a step are selected, and then the session does something else.
+fn gone() -> Screen {
+    let mut screen = opened(sample::busy(), true, 164, 48);
+    screen.input(Input::Paste("Draft".into()), 1_000);
+    does(&mut screen, "s0", "Reading one.rs", 1_100);
+    screen.settle(9_000);
+    let words = cells(&mut screen, Region::Tiles, "Reading one.rs");
+    select(&mut screen, words, 10_000);
+    assert_eq!(copied(&mut screen), ["Reading one.rs"]);
+    does(&mut screen, "s0", "Writing two.rs", 10_700);
+    screen.settle(11_000);
+    let shown = text(&mut screen);
+    assert!(shown.contains("Writing two.rs"), "{shown}");
+    assert_eq!(lit(&mut screen), "");
+    screen
+}
+
+// [screen.select]
+#[test]
+fn a_key_that_was_on_its_way_is_still_about_the_highlight() {
+    let screen = &mut gone();
+    key(screen, Code::Char('c'), true, 11_500);
+    assert_eq!(copied(screen), ["Reading one.rs"]);
+    assert_eq!(draft(screen), "Draft");
+    // The next one does what it always does.
+    key(screen, Code::Char('c'), true, 12_000);
+    assert_eq!((copied(screen).len(), draft(screen)), (0, "".into()));
+
+    // After two seconds, or after another key, it is about the page again.
+    let screen = &mut gone();
+    key(screen, Code::Char('c'), true, 13_100);
+    assert_eq!((copied(screen).len(), draft(screen)), (0, "".into()));
+    let screen = &mut gone();
+    key(screen, Code::Char('s'), false, 11_300);
+    assert_eq!(draft(screen), "Drafts");
+    key(screen, Code::Char('c'), true, 11_500);
+    assert_eq!((copied(screen).len(), draft(screen)), (0, "".into()));
+
+    // So it is after a click.
+    let screen = &mut gone();
+    let empty = nowhere(screen);
+    click(screen, empty, 11_300);
+    key(screen, Code::Char('c'), true, 11_500);
+    assert_eq!((copied(screen).len(), draft(screen)), (0, "".into()));
+
+    // In an open session, Esc is about the highlight first, and then it goes back.
+    let screen = &mut pinned(false, 80);
+    let words = cells(screen, Region::Main, "holds the lock");
+    select(screen, words, 10_000);
+    hears(screen, "s0", 1_000, said("Something else"), 10_700);
+    screen.settle(11_000);
+    assert_eq!(lit(screen), "");
+    key(screen, Code::Esc, false, 11_500);
+    assert_eq!(screen.reading_session(), Some("s0"));
+    key(screen, Code::Esc, false, 12_000);
+    assert_eq!(screen.reading_session(), None);
+}
+
+// [screen.select]
+#[test]
+fn nobody_misses_a_highlight_without_letters() {
+    let screen = &mut opened(sample::busy(), true, 164, 48);
+    screen.input(Input::Paste("Draft".into()), 1_000);
+    does(screen, "s0", "Reading one.rs", 1_100);
+    screen.settle(9_000);
+    let (from, to) = cells(screen, Region::Tiles, "Reading one.rs");
+    down(screen, from, 10_000);
+    drag(screen, to, 10_200);
+    drag(screen, from, 10_400);
+    assert_eq!(lit(screen), "");
+    // The button stays down until the page goes on without it.
+    does(screen, "s0", "Writing two.rs", 10_500);
+    screen.settle(16_000);
+    let shown = text(screen);
+    assert!(shown.contains("Writing two.rs"), "{shown}");
+    key(screen, Code::Char('c'), true, 16_500);
+    assert_eq!((copied(screen).len(), draft(screen)), (0, "".into()));
+}
+
+// [screen.select]
+#[test]
+fn quick_clicks_around_a_stopped_paste_take_no_word() {
+    for (region, word) in [(Region::Main, "beta"), (Region::Side, "public")] {
+        let screen = &mut opened(sample::busy(), true, 240, 43);
+        screen.input(Input::Paste("alpha beta".into()), 1_000);
+        let (at, _) = cells(screen, region, word);
+        click(screen, at, 10_000);
+        // What is still to come would take the place of a word in the draft.
+        screen.input(Input::PasteStopped(" gamma".into()), 10_150);
+        click(screen, at, 10_250);
+        assert_eq!((lit(screen), copied(screen).len()), ("".into(), 0));
+    }
+}
+
+// [screen.select]
+#[test]
+fn a_new_size_leaves_the_words_to_the_key_that_comes_next() {
+    let mut screen = opened(sample::busy(), true, 80, 48);
+    let screen = &mut screen;
+    screen.input(Input::Paste("Draft".into()), 1_000);
+    let words = cells(screen, Region::Tiles, TITLE);
+    select(screen, words, 10_000);
+    assert_eq!(copied(screen), [TITLE]);
+    screen.resize(79, 48);
+    assert_eq!(lit(screen), "");
+    key(screen, Code::Char('c'), true, 11_000);
+    assert_eq!(copied(screen), [TITLE]);
+    assert_eq!(draft(screen), "Draft");
+    key(screen, Code::Char('c'), true, 12_000);
+    assert_eq!(copied(screen), NONE);
+    assert_eq!(draft(screen), "");
+}
+
+/// Blank rows at either end of a highlight don't count, and blank rows alone are nothing.
+#[test]
+fn blank_cells_leave_the_clipboard_alone() {
+    let screen = &mut pinned(false, 80);
+    hears(screen, "s0", 1_000, said("One\n\nTwo"), 1_000);
+    screen.settle(2_000);
+    let ((col, row), _) = cells(screen, Region::Main, "Two");
+    let blank = (col, row - 1);
+    select(screen, (blank, (col + 3, row - 1)), 10_000);
+    assert_eq!((copied(screen).len(), lit(screen).trim()), (0, ""));
+    select(screen, (blank, (col, row)), 12_000);
+    assert_eq!(copied(screen), ["T"]);
+    assert_eq!(lit(screen), "|T");
 }

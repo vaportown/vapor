@@ -629,7 +629,8 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
         let labels = std::iter::once(label.to_owned()).chain(std::iter::repeat(String::new()));
         labels.zip(rows).map(move |(label, (row, join))| {
             let label = Piece::new(Tone::Dim, format!("{label:<LABEL$}"));
-            Line::new("", vec![label, Piece::new(tone, row)]).joined(join)
+            let row = Line::new("", vec![label, Piece::new(tone, row)]);
+            row.joined(join).labelled(1)
         })
     });
     rows.collect()

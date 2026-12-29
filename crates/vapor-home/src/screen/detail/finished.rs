@@ -226,11 +226,14 @@ impl Screen {
                 add(y, line);
             }
         }
-        let rows = rows.iter().enumerate().skip(reader.offset);
-        for (y, (nth, (text, join))) in (2..end).zip(rows) {
-            let line = Line::new("content", vec![Piece::new(Tone::Text, text.as_str())]);
-            let nth = Some(nth);
-            add(y, Line { nth, ..line }.joined(*join));
+        let line = |nth: usize| {
+            let (text, join) = &rows[nth];
+            Line::new("content", vec![Piece::new(Tone::Text, text.as_str())]).joined(*join)
+        };
+        let room = end.saturating_sub(2).into();
+        let rows = layout::text(reader.offset, room, rows.len(), line);
+        for (y, line) in (2..end).zip(rows) {
+            add(y, line);
         }
         for (y, line) in (end..self.rows).zip(bottom) {
             add(y, line);

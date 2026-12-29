@@ -132,8 +132,9 @@ pub struct Row {
     pub metadata: Metadata,
     /// The column where the row's `left` starts.
     pub start: u16,
-    /// The column where its `right` starts, if it has one.
-    pub right: Option<u16>,
+    /// The columns of its text: after a label that has a column of its own, and before what
+    /// stands at the right end.
+    pub text: Range<u16>,
     /// The column of the text cursor.
     pub cursor: Option<u16>,
     /// The columns of selected text. In the row with the cursor, it stands in for the cursor.
@@ -147,6 +148,8 @@ pub struct Row {
     pub lit: bool,
     pub join: Join,
     pub nth: Option<usize>,
+    /// The rows out of view that its line goes on in. They have a number, but no place.
+    pub beyond: Vec<Row>,
     pub ground: Ground,
     /// The ground lies behind the whole tile, also behind its marks.
     pub wide: bool,
@@ -403,16 +406,22 @@ impl Frame {
             // The tile's rows share a target. Space below a shorter item,
             // such as the closed session count, belongs to the background.
             let whole = lines.first().and_then(|line| line.tap.clone());
-            for (row, line) in (place.top..last).zip(lines) {
-                let Some(y) = y(row) else { continue };
-                let line = Line {
-                    key: place.key.clone(),
-                    marked: row == place.top && at == Some(place.key.as_str()),
-                    tap: line.tap.or_else(|| whole.clone()),
-                    nth: Some(row - place.top),
-                    ..line
-                };
-                put(first.column(place.column), y, line, place.rows <= LOW, cut);
+            let lines = lines.into_iter().take(place.rows).enumerate();
+            let line = |(nth, line): (usize, Line)| Line {
+                key: place.key.clone(),
+                marked: nth == 0 && at == Some(place.key.as_str()),
+                tap: line.tap.or_else(|| whole.clone()),
+                nth: Some(nth),
+                ..line
+            };
+            let mut lines: Vec<_> = lines.map(line).collect();
+            let shown = start.saturating_sub(place.top)..lines.len().min(end - place.top);
+            let ends = beyond(&shown, lines.len(), |nth| lines[nth].clone());
+            complete(lines.get_mut(shown).into_iter().flatten(), ends);
+            for (row, line) in (place.top..).zip(lines) {
+                if let Some(y) = y(row) {
+                    put(first.column(place.column), y, line, place.rows <= LOW, cut);
+                }
             }
         }
         let thumb = thumb(room, start, wall.rows);
@@ -596,9 +605,13 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         Metadata::Word(_) => Metadata::Fixed,
         other => other,
     };
-    let begins = right.first().map(|spot| spot.x);
-    left.append(&mut right);
     let start = start as u16;
+    let ends = right.first().map_or(u16::MAX, |spot| spot.x);
+    let begins = match line.label {
+        0 => start,
+        label => left.get(label).map_or(ends, |spot| spot.x),
+    };
+    left.append(&mut right);
     // The text cursor can stand after the last letter.
     let last = margins.end().saturating_sub(1);
     Row {
@@ -610,7 +623,7 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         spots: left,
         metadata,
         start,
-        right: begins,
+        text: begins.min(ends)..ends,
         cursor: line.cursor.map(|c| start.saturating_add(c).min(last)),
         selected: line.selected.map(|cells| {
             let at = |cell: u16| start.saturating_add(cell).min(margins.end());
@@ -625,6 +638,11 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         lit: line.lit,
         join: line.join,
         nth: line.nth,
+        beyond: Vec::from_iter(
+            line.beyond
+                .into_iter()
+                .map(|line| fit(which, line, margins)),
+        ),
         ground: line.ground,
         wide: false,
         shown: false,
@@ -918,6 +936,10 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
         thumb => from + thumb.start..from + thumb.end,
     };
     let pages = crate::controls::Pages::new(list.len(), room, at);
+    let text = start..end.min(list.len());
+    let ends = beyond(&text, list.len(), |nth| list[nth].1.clone());
+    let lines = list.get_mut(text).into_iter().flatten();
+    complete(lines.map(|(_, line)| line), ends);
     shown.extend(list.into_iter().skip(at).zip(cuts));
     if let Some(mut heading) = heading {
         heading.1.nth = None;
@@ -928,6 +950,59 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
         thumb,
         pages,
     }
+}
+
+/// A line is followed so many rows out of view. Whoever selects all of it gets no more.
+const BEYOND: usize = 500;
+
+/// The rows out of view that the lines at both ends of the `shown` rows go on in. `line` makes a
+/// row, with its number.
+pub(crate) fn beyond(
+    shown: &Range<usize>,
+    all: usize,
+    line: impl Fn(usize) -> Line,
+) -> [Vec<Line>; 2] {
+    if shown.is_empty() {
+        return Default::default();
+    }
+    let goes_on = |nth: &usize| line(*nth).join != Join::Line;
+    let least = shown.start.saturating_sub(BEYOND);
+    let first = (least + 1..=shown.start).rev().take_while(goes_on).last();
+    let last = (shown.end..all.min(shown.end + BEYOND))
+        .take_while(goes_on)
+        .last();
+    let above = first.map_or(shown.start, |nth| nth - 1)..shown.start;
+    let below = shown.end..last.map_or(shown.end, |nth| nth + 1);
+    [above, below].map(|rows| rows.map(&line).collect())
+}
+
+/// Gives them to the first and the last one of those rows. So whatever moves or drops a row takes
+/// them along.
+pub(crate) fn complete<'a>(
+    mut shown: impl Iterator<Item = &'a mut Line>,
+    [above, below]: [Vec<Line>; 2],
+) {
+    if let Some(first) = shown.next() {
+        first.beyond = above;
+        shown.last().unwrap_or(first).beyond.extend(below);
+    }
+}
+
+/// The rows of a text that are in view, each with its number. `line` makes one of them.
+pub(crate) fn text(
+    offset: usize,
+    room: usize,
+    all: usize,
+    line: impl Fn(usize) -> Line,
+) -> Vec<Line> {
+    let line = |nth| Line {
+        nth: Some(nth),
+        ..line(nth)
+    };
+    let shown = offset..all.min(offset + room);
+    let mut lines: Vec<_> = shown.clone().map(line).collect();
+    complete(lines.iter_mut(), beyond(&shown, all, line));
+    lines
 }
 
 /// Which of `room` rows show, as a line, that they are only a part of `all`. There are none
@@ -994,6 +1069,62 @@ mod tests {
             }
         }
         format!("|{}|", cells.into_iter().collect::<String>())
+    }
+
+    // [screen.select]
+    #[test]
+    fn rows_out_of_view_come_with_the_line_that_goes_on_in_them() {
+        use Join::{Line as New, Space, Word};
+        let joins = [New, Space, Space, New, Word, Word, New, New];
+        let line = |nth: usize| Line::new("", vec![words("row")]).joined(joins[nth]);
+        let line = |nth| Line {
+            nth: Some(nth),
+            ..line(nth)
+        };
+        let numbers = |rows: &[Line]| rows.iter().map(|row| row.nth.unwrap()).collect::<Vec<_>>();
+        for (shown, above, below) in [
+            (0..8, vec![], vec![]),
+            (0..3, vec![], vec![]),
+            (3..6, vec![], vec![]),
+            (7..8, vec![], vec![]),
+            (4..4, vec![], vec![]),
+            (0..1, vec![], vec![1, 2]),
+            (1..2, vec![0], vec![2]),
+            (2..5, vec![0, 1], vec![5]),
+            (5..7, vec![3, 4], vec![]),
+        ] {
+            let ends = beyond(&shown, joins.len(), line);
+            assert_eq!(
+                ends.map(|rows| numbers(&rows)),
+                [above.clone(), below.clone()],
+                "{shown:?}"
+            );
+            // The rows at the ends take them along. In one row alone, both are there.
+            let mut rows: Vec<_> = shown.clone().map(line).collect();
+            complete(rows.iter_mut(), beyond(&shown, joins.len(), line));
+            let taken = rows.iter().map(|row| numbers(&row.beyond));
+            let taken: Vec<_> = taken.filter(|taken| !taken.is_empty()).collect();
+            let both = [above, below].into_iter().filter(|rows| !rows.is_empty());
+            let wanted = if rows.len() == 1 {
+                let both: Vec<_> = both.flatten().collect();
+                Vec::from_iter((!both.is_empty()).then_some(both))
+            } else {
+                both.collect()
+            };
+            assert_eq!(taken, wanted, "{shown:?}");
+            assert_eq!(text(shown.start, shown.len(), joins.len(), line), rows);
+        }
+        // A line can be a megabyte long, and each frame looks for its ends.
+        let line = |nth| Line {
+            nth: Some(nth),
+            ..Line::new("", vec![words("row")]).joined(Space)
+        };
+        let [above, below] = beyond(&(1_000..1_010), 9_000, line);
+        assert_eq!((above.len(), below.len()), (BEYOND, BEYOND));
+        assert_eq!(
+            (above[BEYOND - 1].nth, below[0].nth),
+            (Some(999), Some(1_010))
+        );
     }
 
     #[test]

@@ -131,13 +131,14 @@ impl Marked {
     }
 
     /// The first line shares its cells with the age and project. Under it the
-    /// entire width is free. Keep offsets in the original title for search.
+    /// entire width is free. Keep offsets in the original title for search. The second line
+    /// says whether it begins inside a word.
     pub(crate) fn title(
         &self,
         tone: Tone,
         first: usize,
         next: usize,
-    ) -> (Vec<Piece>, Option<Vec<Piece>>) {
+    ) -> (Vec<Piece>, Option<(Vec<Piece>, Join)>) {
         if next > 0 && first > 0 && self.text.width() > first {
             let mut end = prefix(&self.text, first);
             if !self.text[end..].starts_with(char::is_whitespace)
@@ -151,9 +152,11 @@ impl Marked {
                 end = space;
             }
             let from = self.text.len() - self.text[end..].trim_start().len();
-            let top = self.between(0..self.text[..end].trim_end().len(), tone);
+            let to = self.text[..end].trim_end().len();
+            let top = self.between(0..to, tone);
             if from < self.text.len() {
-                return (top, Some(self.last(tone, from, next)));
+                let join = if from == to { Join::Word } else { Join::Space };
+                return (top, Some((self.last(tone, from, next), join)));
             }
         }
         (self.last(tone, 0, first), None)
@@ -428,7 +431,7 @@ mod tests {
             How::Start,
         );
         let (_, next) = line.title(Tone::Title, 16, 35);
-        let last = show(&next.unwrap());
+        let last = show(&next.unwrap().0);
         assert!(last.ends_with("[prod]uction"), "{last}");
     }
 
@@ -438,7 +441,8 @@ mod tests {
         fn titles_stay_inside_both_rows(text in r"[a-z 鍵é👩‍🚀]{1,90}", first in 0usize..50, next in 0usize..70) {
             let marked = Marked::default().searched(&text, Text::Title, &Query::new("a"), How::Start);
             let (top, more) = marked.title(Tone::Title, first, next);
-            for (line, width) in [(top,first),(more.unwrap_or_default(),next)] {
+            let more = more.map_or_else(Vec::new, |(more, _)| more);
+            for (line, width) in [(top,first),(more,next)] {
                 prop_assert!(line.iter().map(Piece::width).sum::<usize>() <= width, "{line:?} {width}");
             }
         }

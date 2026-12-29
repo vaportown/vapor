@@ -38,13 +38,17 @@ fn document(choices: bool) -> Document {
 }
 
 fn item(choices: bool) -> View {
+    view(document(choices))
+}
+
+fn view(document: Document) -> View {
     let mut v = View::default();
     v.submit(
         "writer",
         Submission {
             base: 0,
             publish: false,
-            document: document(choices),
+            document,
         },
         sample::NOW,
     )
@@ -67,9 +71,14 @@ fn screen(cols: u16, rows: u16, view: &View) -> Screen {
     s
 }
 
-/// A view, open at the notes about one of its rows.
-pub(in crate::screen) fn notes(cols: u16) -> Screen {
-    let mut view = item(false);
+/// A view, open at these notes about one of its rows.
+pub(in crate::screen) fn notes(cols: u16, words: &str) -> Screen {
+    let mut document = document(false);
+    document
+        .rows
+        .iter_mut()
+        .for_each(|row| row.note = words.into());
+    let mut view = view(document);
     let mut s = screen(cols, 40, &view);
     open(&mut s, &mut view);
     tap(&mut s, "row/search");

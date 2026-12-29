@@ -303,7 +303,7 @@ impl Sessions {
             *spare -= usize::from(continuation.is_some());
             (
                 row,
-                continuation.map(|rest| tiles::row(rest).joined(Join::Space)),
+                continuation.map(|(rest, join)| tiles::row(rest).joined(join)),
             )
         };
         sessions.iter().zip(rows).map(fit).collect()

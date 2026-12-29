@@ -34,8 +34,6 @@ pub(super) struct Selection {
     /// What any field cut or copied last. Ctrl+Y puts it into each of them.
     cut: cursor::Cut,
     press: Option<Press>,
-    /// Where the last step of a drag went.
-    at: Option<(u16, u16)>,
     /// What stands under the press, as long as the click waits for the button to go up.
     waiting: Option<Waiting>,
     /// The press was on empty space, so the cursor stands at the end of the text instead of
@@ -44,10 +42,10 @@ pub(super) struct Selection {
     /// What the last copy or cut took, until the person goes on, and whether Ctrl+Y brings it back
     /// to where it was.
     taken: Option<(String, bool)>,
-    /// What is selected of a text to read.
+    /// What is selected of a text to read. It always belongs to the frame as it is.
     reading: Option<Reading>,
-    /// When other words took the place of what was selected.
-    lost: Option<u64>,
+    /// What was selected until its highlight went away by itself, and when that was.
+    lost: Option<(u64, String)>,
     /// When the words about a selection were tapped last.
     tapped: Option<u64>,
 }
@@ -70,13 +68,24 @@ struct Press {
     clicks: u8,
     down: bool,
     on: On,
+    /// A click there does something, or the one right before it did. So each of them is the first.
+    acts: bool,
     /// The pointer went on, so this is not a click.
     drags: bool,
+    /// The cell that the last step selected up to.
+    to: Option<(u16, u16)>,
     /// How many rows further down the text stands since the part took the click, which can close
     /// a list. The pointer goes on from the letter that it was on.
     moved: i32,
     /// Where the pointer rests beyond the text, and when the next rows come.
     pull: Option<((u16, u16), u64)>,
+}
+
+impl Press {
+    /// It selects something: as a drag, or as one of the quick clicks in a text to read.
+    fn selects(&self) -> bool {
+        self.drags || self.on == On::Words && self.clicks > 1
+    }
 }
 
 /// What a click hits: the item that the row belongs to, and what a tap there does.
@@ -88,7 +97,9 @@ struct Waiting {
     target: Option<Target>,
     /// The person had the time to see what stood there.
     settled: bool,
-    /// The words there, unless that is a button. Nothing of them is selected yet.
+    /// That is text to read, and no button.
+    words: bool,
+    /// The text, as long as its words are still there. Nothing of it is selected yet.
     reading: Option<Reading>,
 }
 
@@ -107,10 +118,10 @@ impl Selection {
         self.press.is_some_and(|press| press.down)
     }
 
-    /// Somebody drags over a text to read.
-    fn drags_on(&self) -> bool {
-        self.press
-            .is_some_and(|press| press.on == On::Words && press.down && press.drags)
+    /// Whether a quick click waits that is about the frame before the one shown at this time.
+    pub(super) fn waits_since(&self, shown: u64, ms: u64) -> bool {
+        let quick = |press: Press| press.at < shown && ms < press.at + HOLD;
+        self.waiting.is_some() && self.press.is_some_and(quick)
     }
 
     /// The button is down, or somebody has just copied or cut.
@@ -118,14 +129,17 @@ impl Selection {
         self.taken.is_some() || self.is_down()
     }
 
-    /// What was copied or cut a moment ago. When nobody saw the button go up, nothing was, and
-    /// this is how much of the text to read is selected.
+    /// What was copied or cut a moment ago, or how much of a text to read is selected.
     pub(super) fn note(&self) -> Option<String> {
         if let Some((words, _)) = &self.taken {
             return Some(words.clone());
         }
-        let text = self.read().filter(|_| !self.drags_on())?;
-        Some(format!("{} selected", amount(&text)))
+        // The note has its place in a row that stands still. Somebody can be dragging over it.
+        let here = |reading: &Reading| reading.stands_still() && self.is_down();
+        if self.reading.as_ref().is_some_and(here) {
+            return None;
+        }
+        Some(format!("{} selected", amount(&self.read()?)))
     }
 
     /// Whether anything is selected of a text to read.
@@ -233,7 +247,7 @@ impl Screen {
                     self.stale |= self.field().is_some_and(|field| field.release(true));
                 }
                 if let Some(cell) = wheel
-                    && matches!(self.selection.press, Some(press) if press.down && press.drags)
+                    && matches!(self.selection.press, Some(press) if press.down && press.selects())
                 {
                     self.busy(ms, arrived);
                     self.follow(cell);
@@ -302,29 +316,34 @@ impl Screen {
         if self.is_foot(cell) && self.selection.taps_again(arrived) {
             return;
         }
-        self.selection.at = None;
+        self.selection.lost = None;
         let waiting = self.waiting_at(cell, arrived);
         let last = self.selection.press.take().filter(|last| {
             let near = last.cell.1 == cell.1 && last.cell.0.abs_diff(cell.0) <= 1;
             // A drag was no click.
-            let click = !last.drags || last.clicks > 1;
-            near && click && arrived < last.at + HOLD && self.paste_notice.is_none()
+            near && !last.drags && arrived < last.at + HOLD && self.paste_notice.is_none()
         });
-        let Some(waiting) = waiting else {
+        let Some(mut waiting) = waiting else {
             return self.press_field(cell, last, ms, arrived);
         };
-        let words = waiting.reading.is_some();
-        let on = if words { On::Words } else { On::Button };
-        // Where a click does something, each one is the first.
-        let again = last.filter(|last| words && last.on == on && waiting.target.is_none());
-        let clicks = again.map_or(1, |last| last.clicks.saturating_add(1));
+        // The press was on what the person saw. That can be the frame before this one.
+        let frame = &self.frame;
+        waiting.reading.take_if(|reading| !reading.follow(frame));
+        let on = if waiting.words { On::Words } else { On::Button };
+        let acts = waiting.target.is_some() || last.is_some_and(|last| last.acts);
+        let clicks = match last {
+            Some(last) if !acts => last.clicks.saturating_add(1),
+            _ => 1,
+        };
         self.selection.press = Some(Press {
             at: arrived,
             cell,
             clicks,
             down: true,
             on,
-            drags: clicks > 1,
+            acts,
+            drags: false,
+            to: (clicks > 1).then_some(cell),
             moved: 0,
             pull: None,
         });
@@ -383,7 +402,9 @@ impl Screen {
             clicks: 1,
             down: true,
             on: On::Field,
+            acts: true,
             drags: false,
+            to: None,
             moved: if self.selection.beside { 0 } else { moved },
             pull: None,
         });
@@ -433,6 +454,7 @@ impl Screen {
         Some(Waiting {
             target: aim.map(|(target, _)| target),
             settled,
+            words: reading.is_some(),
             reading,
         })
     }
@@ -451,14 +473,15 @@ impl Screen {
         } else {
             down > 0 || across > 1 || late && across > 0
         };
-        if !begins && !press.drags {
+        let goes_on = press.selects();
+        if !begins && !goes_on {
             return;
         }
-        let first = !std::mem::replace(&mut press.drags, true);
+        press.drags |= begins;
         let words = press.on == On::Words;
         // Rows can move under a pointer that rests. It still means the letter that it was on.
-        let rests = self.selection.at.replace(cell) == Some(cell);
-        if first && words {
+        let rests = press.to.replace(cell) == Some(cell);
+        if words && !goes_on {
             self.start_reading(ms, arrived);
         } else {
             self.busy(ms, arrived);
@@ -484,10 +507,10 @@ impl Screen {
         for field in self.fields() {
             field.let_go();
         }
-        // The press was on what the person saw. That can be the frame before this one.
+        // What was copied before is another matter.
+        self.selection.taken = None;
         let waiting = self.selection.waiting.as_mut();
-        let reading = waiting.and_then(|waiting| waiting.reading.take());
-        self.selection.reading = reading.and_then(|reading| reading.into(&self.frame));
+        self.selection.reading = waiting.and_then(|waiting| waiting.reading.take());
         self.stale = true;
     }
 
@@ -526,7 +549,7 @@ impl Screen {
         let waiting = self.selection.waiting.take();
         self.ms = ms;
         self.keep_still();
-        if press.drags {
+        if press.selects() {
             self.stale = true;
             self.selection.taken = None;
             match self.selection.read() {
@@ -566,10 +589,6 @@ impl Screen {
         let more = &mut nothing.drain(..).peekable();
         self.take(Input::Tap { col, row }, ms, arrived, more);
         self.stale |= self.field().is_some_and(|field| field.release(true));
-        // What this click brought there gets a first click of its own.
-        if waiting.target.is_some() {
-            self.selection.press = None;
-        }
     }
 
     /// In a field, a click opens a folded paste.
@@ -592,6 +611,14 @@ impl Screen {
         self.stop_reading();
         self.let_up(false);
         (self.selection.press, self.selection.waiting) = (None, None);
+        self.selection.lost = None;
+    }
+
+    /// The pane has another size, and its text other rows. So a highlight goes away by itself.
+    pub(super) fn resized(&mut self) {
+        let text = self.selection.read();
+        self.end_press();
+        self.selection.lost = text.map(|text| (self.ms, text));
     }
 
     /// Another frame has the same text. What is selected of it stays, unless other words came.
@@ -599,18 +626,18 @@ impl Screen {
     pub(super) fn reread(&mut self) -> bool {
         let frame = &mut self.frame;
         if let Some(waiting) = &mut self.selection.waiting {
-            let reading = waiting.reading.take();
-            waiting.reading = reading.and_then(|reading| reading.into(frame));
+            waiting.reading.take_if(|reading| !reading.follow(frame));
         }
-        let Some(reading) = self.selection.reading.take() else {
+        let reading = &mut self.selection.reading;
+        let gone = reading.take_if(|reading| !reading.follow(frame));
+        if let Some(reading) = reading {
+            reading.show(frame);
+        }
+        // Nobody misses an empty highlight.
+        let Some(gone) = gone.filter(Reading::selects) else {
             return false;
         };
-        self.selection.reading = reading.into(frame);
-        if let Some(reading) = &self.selection.reading {
-            reading.show(frame);
-            return false;
-        }
-        self.selection.lost = Some(self.ms);
+        self.selection.lost = Some((self.ms, gone.text()));
         true
     }
 
@@ -647,7 +674,8 @@ impl Screen {
         }
         self.selection.press = Some(Press { pull, ..press });
         if let Some(reading) = &mut self.selection.reading {
-            reading.reach(to);
+            // The last row says how much that is.
+            self.stale |= reading.reach(to);
             reading.show(&mut self.frame);
         }
     }
@@ -665,15 +693,17 @@ impl Screen {
         let stays = key.code == Code::Copy;
         let copies = stays || key.code == Code::Char('c') && key.ctrl && !key.alt;
         let ours = copies || key == Key::plain(Code::Esc);
-        // A key that was on its way when the highlight went must not clear or close anything.
+        // A key that was on its way when the highlight went is still about that. It must not clear
+        // or close anything.
         let lost = self.selection.lost.take();
-        let lost = lost.is_some_and(|at| arrived < at + LOST);
-        if !ours || self.selection.reading.is_none() && !lost || self.speaks() {
+        let lost = lost.filter(|(at, _)| arrived < at + LOST);
+        if !ours || self.selection.reading.is_none() && lost.is_none() || self.speaks() {
             return false;
         }
         (self.ms, self.last_key) = (ms, arrived);
         self.selection.taken = None;
-        if copies && let Some(text) = self.selection.read() {
+        let lost = lost.map(|(_, text)| text).filter(|text| !text.is_empty());
+        if copies && let Some(text) = self.selection.read().or(lost) {
             self.copied(cursor::Cut::quote(text));
         }
         if !stays {

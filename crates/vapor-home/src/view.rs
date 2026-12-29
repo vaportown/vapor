@@ -310,6 +310,12 @@ pub struct Line {
     /// Its number among the rows that scroll together, from the first one of them on. The screen
     /// gives it out, and a row that stands still has none.
     pub nth: Option<usize>,
+    /// So many pieces at the start of `left` are a label in a column of its own. The text of the
+    /// row begins after them.
+    pub label: usize,
+    /// The rows out of view that the line on this row goes on in, for whoever selects all of it.
+    /// The screen adds them.
+    pub beyond: Vec<Line>,
 }
 
 impl Line {
@@ -339,6 +345,13 @@ impl Line {
     #[must_use]
     pub const fn joined(mut self, join: Join) -> Self {
         self.join = join;
+        self
+    }
+
+    /// The first `pieces` of the row are a label in a column of its own.
+    #[must_use]
+    pub const fn labelled(mut self, pieces: usize) -> Self {
+        self.label = pieces;
         self
     }
 
@@ -1150,15 +1163,17 @@ mod tests {
                     }
                 }
             }
-            let one_blank = |line: &str| {
-                let start = &line[..line.len() - line.trim_start().len()];
-                let words: Vec<_> = line.split_whitespace().collect();
-                let start = if words.is_empty() { "" } else { start };
-                format!("{start}{}", words.join(" "))
-            };
-            let given: Vec<_> = text.lines().map(one_blank).collect();
-            let back: Vec<_> = lines.iter().map(|line| one_blank(line)).collect();
-            prop_assert_eq!(back, if given.is_empty() { vec![String::new()] } else { given });
+            let indent = |line: &str| line.len() - line.trim_start().len();
+            let words = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+            let given: Vec<_> = if text.is_empty() { vec![""] } else { text.lines().collect() };
+            prop_assert_eq!(lines.len(), given.len());
+            for (back, line) in lines.iter().zip(given) {
+                prop_assert_eq!(words(back), words(line));
+                // An indent that is wider than a row can't stay whole.
+                if !line.trim().is_empty() && indent(line) <= width {
+                    prop_assert_eq!(indent(back), indent(line));
+                }
+            }
         }
 
         /// Plain letters take a shorter way. It must not change what belongs together, also beside

@@ -387,11 +387,15 @@ impl Screen {
         for (y, line) in (0..top).zip(head) {
             add(y, line);
         }
-        let rows = reader.cache.rows.iter().enumerate().skip(reader.offset);
-        for (y, (nth, (tone, text, join))) in (top..bottom).zip(rows) {
-            let nth = Some(nth);
-            let line = words(*tone, text).joined(*join);
-            add(y, Line { nth, ..line });
+        let rows = &reader.cache.rows;
+        let line = |nth: usize| {
+            let (tone, text, join) = &rows[nth];
+            words(*tone, text).joined(*join)
+        };
+        let room = bottom.saturating_sub(top).into();
+        let rows = layout::text(reader.offset, room, rows.len(), line);
+        for (y, line) in (top..bottom).zip(rows) {
+            add(y, line);
         }
         // The reply field stays mounted. Only use rows left after the conversation.
         if let Some(card) = attachment {

@@ -502,7 +502,7 @@ impl Screen {
         self.side.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
         self.keep_focus();
-        self.end_press();
+        self.resized();
         self.stale = true;
     }
 
@@ -1021,7 +1021,9 @@ impl Screen {
         let ended = self.reread();
         let targets = self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
-        if self.shown_at.take().is_some() {
+        // A quick click that waits for the button to go up is about the frame before its press.
+        let keeps = |shown| self.before.is_some() && self.selection.waits_since(shown, self.ms);
+        if self.shown_at.take().is_some_and(|shown| !keeps(shown)) {
             self.before = Some((last, targets));
         }
         ended

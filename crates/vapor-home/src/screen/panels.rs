@@ -598,6 +598,12 @@ impl Screen {
         }
         let top = if p.pending.is_some() { 0 } else { p.top };
         let rev = p.item.as_ref().map_or(0, |item| item.revision);
+        let shown = top..total.min(top + room);
+        let ends = layout::beyond(&shown, total, |nth| Line {
+            nth: Some(nth),
+            ..lines[nth].clone()
+        });
+        layout::complete(lines.get_mut(shown).into_iter().flatten(), ends);
         for (i, l) in lines.iter_mut().enumerate().skip(top).take(room) {
             l.marked = i == cursor;
             l.nth = Some(i);

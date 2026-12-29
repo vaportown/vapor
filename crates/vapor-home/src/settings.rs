@@ -691,23 +691,28 @@ fn rows_of(
     under: usize,
 ) -> Vec<Line> {
     let mut says = says.into_iter().enumerate();
+    let mut label = 0;
     if let (Some(at), Some(row)) = (beside, name.first_mut())
         && let Some((_, first)) = says.next()
     {
         let space = at.saturating_sub(indent + cells(row));
         row.push(Piece::new(Tone::Dim, " ".repeat(space)));
+        label = row.len();
         row.extend(first);
     }
     let name = name.into_iter().enumerate();
     let name = name.map(|(n, row)| (n, indent, row));
     let says = says.map(|(n, row)| (n, beside.unwrap_or(under), row));
-    name.chain(says)
-        .map(|(n, indent, left)| Line {
-            indent: u16::try_from(indent).unwrap_or(u16::MAX),
-            join: Join::nth(n),
-            ..Line::new(key, left)
-        })
-        .collect()
+    let rows = name.chain(says).map(|(n, indent, left)| Line {
+        indent: u16::try_from(indent).unwrap_or(u16::MAX),
+        join: Join::nth(n),
+        ..Line::new(key, left)
+    });
+    let mut rows: Vec<_> = rows.collect();
+    if let Some(first) = rows.first_mut() {
+        first.label = label;
+    }
+    rows
 }
 
 /// The text in as few rows as it needs. A single word in the last row looks left over, so the
