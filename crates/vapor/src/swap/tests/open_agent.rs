@@ -36,6 +36,14 @@ fn elsewhere(frame: &str) -> Vec<String> {
     [&open_agent(frame)[..], &[in_the_list(frame)]].concat()
 }
 
+/// The keys that lead to one of these from the conversation's editor.
+fn keys_to(elsewhere: &str) -> &'static str {
+    match elsewhere.contains("❯ ⏺ main") {
+        true => "\x1b[B",
+        false => "\x1b[B\x1b[B\r",
+    }
+}
+
 // [limit.switch] [limit.safe] A move to another login loses nothing there. Only a draft would be
 // lost, and the client shows one also while an agent is open.
 #[test]
@@ -267,23 +275,29 @@ fn a_paid_turn_behind_the_list_of_agents_stops_from_the_editor() {
     let works = with_credits(CLAUDE_WORKING);
     let answers = with_credits(CLAUDE_IDLE);
     let agent = open_agent(&works)[2].clone();
-    for (hidden, back) in [
-        (in_the_list(&works), works.clone()),
-        (in_the_list(&answers), works.clone()),
-        (in_the_list(&with_draft(&works)), with_draft(&works)),
-        (in_the_list(&with_draft(&answers)), with_draft(&works)),
+    for (seen, draft) in [
+        (&works, false),
+        (&answers, false),
+        (&works, true),
+        (&answers, true),
     ] {
+        let shown = |frame: &str| match draft {
+            true => with_draft(frame),
+            false => frame.to_owned(),
+        };
+        let [hidden, rests] = [seen, &answers].map(|frame| in_the_list(&shown(frame)));
+        let back = shown(&works);
         // They come from the editor, or from an agent. The turn ran before, or it begins there.
-        for (keys, before) in [
-            ("", &*works),
-            ("\x1b[B\x1b[B\r", &*agent),
-            ("", CLAUDE_LIMIT_WAIT),
+        for (keys, before, on) in [
+            ("", &*works, "\x1b[B"),
+            ("\x1b[B\x1b[B\r", &*agent, "\x1b[A\r"),
+            ("", CLAUDE_LIMIT_WAIT, "\x1b[B"),
         ] {
             let mut session = Paying::new();
             // A tool runs, and that costs nothing.
             session.records(2126, &[&sent[..], &step[..1]].concat());
             assert!(!session.escapes(keys, before));
-            assert!(!session.escapes("\x1b[A\r", &hidden), "{hidden:?}");
+            assert!(!session.escapes(on, &hidden), "{before:?} {hidden:?}");
             for steps in 1..3 {
                 session.records(2126, &[&sent[..], &step.repeat(steps)].concat());
                 assert!(
@@ -303,55 +317,147 @@ fn a_paid_turn_behind_the_list_of_agents_stops_from_the_editor() {
                 &["end", "hook", "over"],
             ] {
                 session.records(2126, &[&sent[..], &step.repeat(3), end].concat());
-                assert!(!session.escapes("", &hidden), "{end:?} {hidden:?}");
+                assert!(!session.escapes("", &rests), "{end:?} {rests:?}");
             }
         }
     }
 }
 
-// [limit.wait] The person pays for what they send at the limit. A look after an agent, or a draft
-// of their next message, ends no such turn, although the client can hide then that it runs.
+// [limit.wait] The person pays for what they send at the limit. A look after an agent ends no such
+// turn, although the client can hide then that it runs.
 #[test]
-fn a_turn_that_the_person_pays_for_outlasts_an_open_agent_and_a_draft() {
-    // The client has said before that a turn ended, and a hook sends the model back to work.
-    let before = ["Look for empty input.", "end", "over"];
+fn a_turn_that_the_person_pays_for_outlasts_an_open_agent() {
+    let over = ["Look for empty input.", "end", "over"];
     let turn = ["Go on.", "call", "result"];
-    let kept_going = [&before[..], &turn, &["end", "hook asks"]].concat();
+    // A hook sends the model back to work after its last answer.
+    let hook = ["end", "hook asks", "call", "result"];
     let (works, answers) = (with_credits(CLAUDE_WORKING), with_credits(CLAUDE_IDLE));
     let [agent, ..] = open_agent(CLAUDE_WORKING);
-    for hidden in [
-        open_agent(&answers)[0].clone(),
-        open_agent(&works)[2].clone(),
-        in_the_list(&works),
-        in_the_list(&answers),
-        in_the_list(&with_draft(&answers)),
-        with_draft(&answers),
-        // The words about credits don't always stay on the screen.
-        with_draft(CLAUDE_IDLE),
+    let [idle, busy] = [&answers, &works].map(|frame| open_agent(frame));
+    let listed = in_the_list(&answers);
+    let draft = in_the_list(&with_draft(&answers));
+    for (hidden, rests) in [
+        (&idle[0], &idle[0]),
+        // The agent works on after the conversation has come to rest.
+        (&busy[2], &busy[2]),
+        (&in_the_list(&works), &listed),
+        (&listed, &listed),
+        (&draft, &draft),
+    ] {
+        // The client has said before that a turn ended, or `/clear` began a new file.
+        for before in [&over[..], &["<command-name>/clear</command-name>"]] {
+            let mut session = Paying::new();
+            session.records(2025, before);
+            assert!(!session.escapes("", CLAUDE_LIMIT_WAIT));
+            // First they look after an agent, which works on.
+            assert!(!session.escapes("\x1b[B\x1b[B\r", &agent));
+            assert!(!session.escapes("\x1b[A\r", CLAUDE_LIMIT_WAIT));
+            assert!(!session.escapes("Go on.\r", &works));
+            // While a hook reads their message, the file holds only what was before it.
+            assert!(!session.escapes("", hidden), "{before:?} {hidden:?}");
+            for so_far in [
+                [before, &turn[..1]].concat(),
+                [before, &turn].concat(),
+                [before, &turn, &hook[..1]].concat(),
+                [before, &turn, &hook[..2]].concat(),
+                [before, &turn, &hook].concat(),
+            ] {
+                session.records(2126, &so_far);
+                assert!(!session.escapes("", hidden), "{so_far:?} {hidden:?}");
+                assert!(!session.escapes("", &works), "{so_far:?} {hidden:?}");
+            }
+            // Nobody can read the file at that moment.
+            fs::remove_file(&session.file).unwrap();
+            assert!(!session.escapes("", hidden), "{hidden:?}");
+            session.records(2126, &turn);
+            assert!(!session.escapes("", &works), "{hidden:?}");
+            // The turn ends out of sight, and the client begins the next one by itself.
+            session.records(2126, &[&turn[..], &["end", "over"]].concat());
+            assert!(!session.escapes("", rests), "{rests:?}");
+            let next = ["end", "over", "News.", "call", "result"];
+            session.records(2126, &[&turn[..], &next].concat());
+            assert!(session.escapes("", &works), "{rests:?}");
+        }
+    }
+}
+
+// [limit.wait] Their message can wait in the client while a turn runs, or they go to the list right
+// after they sent it. It is theirs to pay for in both cases, as from the editor.
+#[test]
+fn a_message_from_before_the_list_of_agents_is_the_persons_to_pay_for() {
+    let turn = ["Go on.", "call", "result"];
+    let over = [&turn[..], &["end", "over"]].concat();
+    let (works, answers) = (with_credits(CLAUDE_WORKING), with_credits(CLAUDE_IDLE));
+    let mut session = Paying::new();
+    session.records(2126, &turn);
+    assert!(!session.escapes("", CLAUDE_LIMIT_WAIT));
+    assert!(!session.escapes("Go on.\r", &works));
+    assert!(!session.escapes("And the notes.\r", &works));
+    // A hook reads it first. The file says only that the turn before it is over.
+    session.records(2126, &over);
+    assert!(!session.escapes("\x1b[B", &in_the_list(&works)));
+    session.records(
+        2126,
+        &[&over[..], &["And the notes.", "call", "result"]].concat(),
+    );
+    assert!(!session.escapes("", &in_the_list(&answers)));
+    assert!(!session.escapes("\x1b", &works));
+
+    for frame in [&works, &answers] {
+        let mut session = Paying::new();
+        session.records(2126, &turn);
+        assert!(!session.escapes("", CLAUDE_LIMIT_WAIT));
+        assert!(!session.escapes("Go on.\r\x1b[B", &in_the_list(frame)));
+        assert!(!session.escapes("\x1b", &works), "{frame:?}");
+    }
+}
+
+// [limit.wait] The person can write their next message while the answer that they pay for comes in.
+// The client looks at rest then, and its file says that the turn runs.
+#[test]
+fn a_turn_that_the_person_pays_for_outlasts_a_draft() {
+    let turn = ["Go on.", "call", "result"];
+    let works = with_credits(CLAUDE_WORKING);
+    // The words about credits don't always stay on the screen.
+    for frame in [&*with_credits(CLAUDE_IDLE), CLAUDE_IDLE] {
+        let mut session = Paying::new();
+        assert!(!session.escapes("", CLAUDE_LIMIT_WAIT));
+        assert!(!session.escapes("Go on.\r", &works));
+        session.records(2126, &turn);
+        assert!(!session.escapes("Look again.", &with_draft(frame)));
+        assert!(!session.escapes("", &with_draft(&works)), "{frame:?}");
+        // The turn ends, and the client begins the next one by itself.
+        session.records(2126, &[&turn[..], &["end", "over"]].concat());
+        assert!(!session.escapes("", &with_draft(frame)));
+        let next = ["end", "over", "News.", "call", "result"];
+        session.records(2126, &[&turn[..], &next].concat());
+        assert!(session.escapes("", &with_draft(&works)), "{frame:?}");
+    }
+}
+
+// [limit.wait] The file can't always tell that such a turn is over. Beside a draft, what the screen
+// shows counts then. The person pays for nothing that the client begins by itself after that.
+#[test]
+fn a_draft_pays_for_no_turn_that_the_client_begins() {
+    let over = ["Look for empty input.", "end", "over"];
+    let turn = ["Go on.", "call", "result"];
+    let (works, rests) = (with_credits(CLAUDE_WORKING), with_credits(CLAUDE_IDLE));
+    for so_far in [
+        // They took their message back before its first answer, and its words are a draft again.
+        vec!["Go on."],
+        [&over[..], &turn[..1]].concat(),
+        // Beside a teammate, the client doesn't say that a turn ended.
+        [&over[..], &turn, &["end"]].concat(),
     ] {
         let mut session = Paying::new();
-        session.records(2126, &before);
+        session.records(2126, &over);
         assert!(!session.escapes("", CLAUDE_LIMIT_WAIT));
-        // First they look after an agent, which works on.
-        assert!(!session.escapes("\x1b[B\x1b[B\r", &agent));
-        assert!(!session.escapes("\x1b[A\r", CLAUDE_LIMIT_WAIT));
         assert!(!session.escapes("Go on.\r", &works));
-        for so_far in [&["Go on."][..], &turn, &kept_going] {
-            session.records(2126, so_far);
-            assert!(!session.escapes("", &hidden), "{so_far:?} {hidden:?}");
-            assert!(!session.escapes("", &works), "{so_far:?} {hidden:?}");
-        }
-        // Nobody can read the file at that moment.
-        fs::remove_file(&session.file).unwrap();
-        assert!(!session.escapes("", &hidden), "{hidden:?}");
-        session.records(2126, &turn);
-        assert!(!session.escapes("", &works), "{hidden:?}");
-        // The turn ends out of sight, and the client begins the next one by itself.
-        session.records(2126, &[&turn[..], &["end"]].concat());
-        assert!(!session.escapes("", &hidden), "{hidden:?}");
-        let next = ["end", "News.", "call", "result"];
-        session.records(2126, &[&turn[..], &next].concat());
-        assert!(session.escapes("", &works), "{hidden:?}");
+        session.records(2126, &so_far);
+        assert!(!session.escapes("\x1b", &with_draft(&rests)));
+        let next = ["News.", "call", "result"];
+        session.records(2126, &[&so_far[..], &next].concat());
+        assert!(session.escapes("", &with_draft(&works)), "{so_far:?}");
     }
 }
 
@@ -364,6 +470,8 @@ fn what_follows_a_turn_that_the_person_pays_for_begins_none() {
     let over = [&turn[..], &["end", "over"]].concat();
     for after in [
         [&turn[..], &["end", "hook", "over"]].concat(),
+        // Beside a teammate, the client doesn't say that the turn ended.
+        [&over[..], &turn, &["end"]].concat(),
         [&over[..], &["compact"]].concat(),
         // They took a message back before its first answer.
         [&over[..], &["And the tests."]].concat(),
@@ -377,10 +485,8 @@ fn what_follows_a_turn_that_the_person_pays_for_begins_none() {
             assert!(!session.escapes("Go on.\r", &works));
             session.records(2126, &after);
             assert!(!session.escapes("", &rests));
-            assert!(
-                !session.escapes("\x1b[B\x1b[B\r", &hidden),
-                "{after:?} {hidden:?}"
-            );
+            let keys = keys_to(&hidden);
+            assert!(!session.escapes(keys, &hidden), "{after:?} {hidden:?}");
             assert!(!session.escapes("\x1b[A\r", &rests), "{after:?} {hidden:?}");
             let next = ["And the rest.", "call", "result"];
             session.records(2126, &[&after[..], &next].concat());
@@ -412,7 +518,7 @@ fn a_stopped_turn_waits_at_its_limit_while_the_person_looks_after_an_agent() {
                 assert!(!session.escapes("/clear\r", CLAUDE_IDLE));
                 session.records(2126, after);
             }
-            assert!(!session.escapes("\x1b[B\x1b[B\r", &hidden), "{hidden:?}");
+            assert!(!session.escapes(keys_to(&hidden), &hidden), "{hidden:?}");
             // Nobody can read the file at that moment.
             fs::remove_file(&session.file).unwrap();
             assert!(!session.escapes("", &hidden), "{hidden:?}");
@@ -421,8 +527,12 @@ fn a_stopped_turn_waits_at_its_limit_while_the_person_looks_after_an_agent() {
             assert!(session.client.paid.waits(), "{after:?} {hidden:?}");
             assert!(!session.escapes("\x1b[A\r", CLAUDE_IDLE), "{hidden:?}");
             assert!(session.client.paid.waits(), "{after:?} {hidden:?}");
+            if after == clear {
+                // An Enter at the limit counts as theirs, whatever it sent.
+                continue;
+            }
             session.records(2126, &[after, &["News.", "call", "result"]].concat());
-            assert!(session.escapes("", &works), "{after:?} {hidden:?}");
+            assert!(session.escapes("", &works), "{hidden:?}");
         }
     }
 }

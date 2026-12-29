@@ -463,9 +463,10 @@ impl TurnTail {
         self.provider == ProviderKind::Claude && claude::broke_off(&self.records)
     }
 
-    /// Whether Claude's turn runs, by the client's own record, where the screen doesn't show it.
-    /// Nothing while the record can't tell, such as after a request without an answer.
-    pub fn turn_runs(&self) -> Option<bool> {
+    /// Whether Claude's turn runs, by the client's own record, where the screen doesn't show it,
+    /// and when the client wrote so. Nothing while the record can't tell, such as after a request
+    /// without an answer, or after a last answer in a turn that the client hasn't closed.
+    pub fn turn_runs(&self) -> Option<(bool, u64)> {
         let claude = self.provider == ProviderKind::Claude;
         claude.then(|| claude::turn_runs(&self.records)).flatten()
     }

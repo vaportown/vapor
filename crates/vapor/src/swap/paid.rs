@@ -75,14 +75,7 @@ impl Paid {
             }
             None => (now, now_ms),
         };
-        if look.enters != self.enters {
-            self.by = if look.enters.0 == self.enters.0 {
-                By::Vapor
-            } else {
-                By::Person
-            };
-            self.enters = look.enters;
-        }
+        self.press(look.enters);
         let (worked, since) = *self.state.get_or_insert((look.works, now));
         let lasts = now.duration_since(since) >= settle;
         if look.works != worked {
@@ -108,11 +101,26 @@ impl Paid {
         look.works && !self.agreed
     }
 
-    /// The person looks after an agent. The Enter that opened it was no message.
-    fn hide(&mut self, now: Instant, now_ms: u64) {
-        if self.away.is_none() {
-            (self.away, self.by) = (Some((now, now_ms)), By::Client);
+    fn press(&mut self, enters: Enters) {
+        if enters != self.enters {
+            self.by = if enters.0 == self.enters.0 {
+                By::Vapor
+            } else {
+                By::Person
+            };
+            self.enters = enters;
         }
+    }
+
+    /// The person looks after an agent. The Enter that opened its transcript was no message. An
+    /// arrow key leads to the list, so an Enter from before that was one.
+    fn hide(&mut self, transcript: bool, enters: Enters, now: Instant, now_ms: u64) {
+        if transcript {
+            self.by = By::Client;
+        } else if self.away.is_none() {
+            self.press(enters);
+        }
+        self.away.get_or_insert((now, now_ms));
     }
 
     /// Whether the client rests because Vapor stopped its paid turn. It is at its limit then.
@@ -169,9 +177,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let screen = &active.screen;
         let (now, now_ms) = (Instant::now(), unix_ms(SystemTime::now()));
+        let enters = (router.pressed(), active.enters_written.get());
         let agent = screen.claude_shows_agent();
         let away = agent || screen.claude_lists_agents();
-        let mut works = at_work(view.classification);
+        // An agent's transcript shows the work of that agent.
+        let mut works = !agent && at_work(view.classification);
         let limited = is_limit_state(view.classification).is_some();
         let draft = !(works || away) && shows_draft(vapor_vt::ProviderKind::ClaudeCode, screen);
         // A question, or a picture that nobody can read, is neither work nor rest.
@@ -185,7 +195,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             return;
         }
         if away {
-            active.paid.hide(now, now_ms);
+            active.paid.hide(agent, enters, now, now_ms);
         }
         let pays = || {
             screen
@@ -201,19 +211,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         };
         // An agent's transcript hides the conversation. While the list of agents has the keys, or
         // beside a draft, the client doesn't show that an answer comes in. Its file says whether
-        // the turn goes on. While the file can't tell, nothing changes.
+        // the turn goes on.
+        let state = active.paid.state;
         let mut tail = None;
-        if away || draft && active.paid.state.is_some_and(|(worked, _)| worked) {
+        if !works && (away || draft && state.is_some_and(|(worked, _)| worked)) {
             if active.paid.agreed || active.paid.stopped || pays() {
                 if !due {
                     return;
                 }
                 active.paid.next = Some(now + settle / 3);
                 tail = record();
-                let Some(runs) = tail.as_ref().and_then(|tail| tail.turn_runs()) else {
-                    return;
-                };
-                works = runs;
+                let told = tail.as_ref().and_then(|tail| tail.turn_runs());
+                // What the file said before the last change is out of date.
+                let told = told.filter(|&(runs, at_ms)| {
+                    let age = u128::from(now_ms.saturating_sub(at_ms));
+                    state.is_none_or(|(worked, since)| {
+                        runs == worked || age <= now.duration_since(since).as_millis()
+                    })
+                });
+                match told {
+                    Some((runs, _)) => works = runs,
+                    // Words that the person took back stand in the editor like a draft.
+                    None if draft => {}
+                    None => return,
+                }
             } else if away {
                 return;
             }
@@ -221,12 +242,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let look = Look {
             works,
             limited,
-            enters: (router.pressed(), active.enters_written.get()),
+            enters,
         };
         let nobody_agreed = active.paid.look(look, pays, settle, now, now_ms);
         if away {
             // An Enter that leads back before the next look is no message either.
-            active.paid.hide(now, now_ms);
+            active.paid.away = Some((now, now_ms));
         }
         // Escape stops the agent whose transcript is open, so the turn waits until the person is
         // back. Beside a draft, it waits until the client shows that it runs.
@@ -321,8 +342,12 @@ mod tests {
         /// The person opens an agent with Enter, and its transcript hides the conversation.
         fn opens_an_agent(&mut self, tenths: u64) {
             self.enters.0 += 1;
+            self.looks_away(tenths, true);
+        }
+
+        fn looks_away(&mut self, tenths: u64, transcript: bool) {
             let now = self.start + Duration::from_millis(tenths * 100);
-            self.paid.hide(now, tenths);
+            self.paid.hide(transcript, self.enters, now, tenths);
         }
     }
 
@@ -401,6 +426,34 @@ mod tests {
             client.enters.0 += 2;
             assert!(!client.works(160));
         }
+    }
+
+    // [limit.wait]
+    #[test]
+    fn a_message_from_right_before_the_list_of_agents_is_the_persons() {
+        // The arrow key follows before the client shows that it works on the message.
+        for opened in [false, true] {
+            let mut client = Client::stopped();
+            client.rests(30, true);
+            client.enters.0 += 1;
+            client.looks_away(31, false);
+            if opened {
+                // Then nobody can tell which Enter opened the agent.
+                client.opens_an_agent(33);
+            } else {
+                // Enter on `main` leads back, and the keys stay in the list.
+                client.enters.0 += 1;
+                client.looks_away(33, false);
+            }
+            assert_eq!(client.works(40), opened);
+        }
+        // An Enter from the list sends nothing.
+        let mut client = Client::stopped();
+        client.rests(30, true);
+        client.looks_away(31, false);
+        client.enters.0 += 1;
+        client.looks_away(33, false);
+        assert!(client.works(40));
     }
 
     #[test]
