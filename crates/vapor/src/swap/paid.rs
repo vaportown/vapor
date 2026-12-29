@@ -20,7 +20,8 @@ enum By {
     Vapor,
 }
 
-/// What a complete picture shows of the client.
+/// What a complete picture shows of the client. Its file says whether it works where the picture
+/// doesn't.
 #[derive(Clone, Copy)]
 struct Look {
     works: bool,
@@ -33,7 +34,7 @@ struct Look {
 pub(super) struct Paid {
     /// Whether the client works, and since when.
     state: Option<(bool, Instant)>,
-    /// Since when the transcript of an agent has hidden the conversation.
+    /// Since when the person has looked after an agent, in its transcript or in the list of agents.
     away: Option<(Instant, u64)>,
     enters: Enters,
     /// Who pressed Enter last since the client came to rest.
@@ -44,6 +45,8 @@ pub(super) struct Paid {
     /// Only an answer from after this time shows whether the turn is paid for. The notice stays
     /// on the screen until then.
     since_ms: u64,
+    /// When the answer began for which Escape led back from the list of agents.
+    led_back_ms: u64,
     /// Vapor stopped this turn.
     stopped: bool,
     waits: bool,
@@ -63,8 +66,8 @@ impl Paid {
         now: Instant,
         now_ms: u64,
     ) -> bool {
-        // What the conversation did behind a transcript counts from when that hid it. The Enters
-        // from there, and the one that led back, sent it nothing.
+        // What the conversation did meanwhile counts from when the person went to an agent. The
+        // Enters from there, and the one that led back, sent it nothing.
         let (now, now_ms) = match self.away.take() {
             Some(hidden) => {
                 self.enters.0 = look.enters.0;
@@ -105,7 +108,7 @@ impl Paid {
         look.works && !self.agreed
     }
 
-    /// The transcript of an agent hides the conversation. The Enter that opened it was no message.
+    /// The person looks after an agent. The Enter that opened it was no message.
     fn hide(&mut self, now: Instant, now_ms: u64) {
         if self.away.is_none() {
             (self.away, self.by) = (Some((now, now_ms)), By::Client);
@@ -166,36 +169,66 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let screen = &active.screen;
         let (now, now_ms) = (Instant::now(), unix_ms(SystemTime::now()));
-        // Escape stops the agent whose transcript is open. The turn can wait until the person is
-        // back.
-        if screen.claude_shows_agent() {
-            active.paid.hide(now, now_ms);
-            return;
-        }
-        let works = at_work(view.classification);
+        let agent = screen.claude_shows_agent();
+        let away = agent || screen.claude_lists_agents();
+        let mut works = at_work(view.classification);
         let limited = is_limit_state(view.classification).is_some();
+        let draft = !(works || away) && shows_draft(vapor_vt::ProviderKind::ClaudeCode, screen);
         // A question, or a picture that nobody can read, is neither work nor rest.
         if !(works
             || limited
+            || draft
+            || away
             || view.at_empty_prompt
-            || screen.claude_rests_on_credits()
-            || shows_draft(vapor_vt::ProviderKind::ClaudeCode, screen))
+            || screen.claude_rests_on_credits())
         {
             return;
+        }
+        if away {
+            active.paid.hide(now, now_ms);
         }
         let pays = || {
             screen
                 .claude_limit_notice()
                 .is_some_and(vapor_vt::ClaudeLimitNotice::using_credits)
         };
+        let settle = self.config.pace.idle_settle;
+        let due = active.paid.next.is_none_or(|next| now >= next);
+        let mut record = || {
+            reader
+                .resolve_path(active.last_change)
+                .and_then(|path| read_turn_tail(ProviderKind::Claude, &path).ok())
+        };
+        // An agent's transcript hides the conversation. While the list of agents has the keys, or
+        // beside a draft, the client doesn't show that an answer comes in. Its file says whether
+        // the turn goes on. While nobody can read that, nothing changes.
+        let mut tail = None;
+        if away || draft && active.paid.state.is_some_and(|(worked, _)| worked) {
+            if active.paid.agreed || active.paid.stopped || pays() {
+                if !due {
+                    return;
+                }
+                active.paid.next = Some(now + settle / 3);
+                tail = record();
+                let Some(tail) = &tail else { return };
+                works = tail.unfinished();
+            } else if away {
+                return;
+            }
+        }
         let look = Look {
             works,
             limited,
             enters: (router.pressed(), active.enters_written.get()),
         };
-        let settle = self.config.pace.idle_settle;
         let nobody_agreed = active.paid.look(look, pays, settle, now, now_ms);
-        if !nobody_agreed || active.paid.next.is_some_and(|next| now < next) || !pays() {
+        if away {
+            // An Enter that leads back before the next look is no message either.
+            active.paid.hide(now, now_ms);
+        }
+        // Escape stops the agent whose transcript is open, so the turn waits until the person is
+        // back. Beside a draft, it waits until the client shows that it runs.
+        if !nobody_agreed || agent || draft || !due || !pays() {
             return;
         }
         active.paid.next = Some(now + settle / 3);
@@ -203,21 +236,29 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let quiet = Duration::from_millis(INBOX_PERSON_QUIET_MS);
         // Escape breaks off a tool that runs, such as a push, and a tool costs nothing. The
         // answer after it does. Fable can cost credits on every login: the person chose it.
-        let paid_for = reader
-            .resolve_path(active.last_change)
-            .and_then(|path| read_turn_tail(ProviderKind::Claude, &path).ok())
+        let answer = (tail.or_else(record))
             .and_then(|tail| tail.answer_without_tool())
-            .is_some_and(|(at_ms, model)| {
-                at_ms >= active.paid.since_ms
-                    && u128::from(now_ms.saturating_sub(at_ms)) >= settle.as_millis()
+            .filter(|(at_ms, model)| {
+                *at_ms >= active.paid.since_ms
+                    && (!away || *at_ms > active.paid.led_back_ms)
+                    && u128::from(now_ms.saturating_sub(*at_ms)) >= settle.as_millis()
                     && !model.contains("fable")
             });
-        if paid_for
-            && router.since_last_typed().is_none_or(|ago| ago >= quiet)
-            && active
+        let Some((at_ms, _)) = answer else {
+            return;
+        };
+        if router.since_last_typed().is_some_and(|ago| ago < quiet)
+            || !active
                 .send_keys_if(b"\x1b", || router.input_current(input))
                 .unwrap_or(false)
         {
+            return;
+        }
+        if away {
+            // From the list of agents, Escape only leads to the editor. The next one stops the turn
+            // there. If the person goes back to the list instead, it can wait for the next answer.
+            active.paid.led_back_ms = at_ms;
+        } else {
             // The next Escape needs an answer from after this one.
             active.paid.stopped = true;
             active.paid.since_ms = now_ms;
@@ -416,6 +457,12 @@ mod tests {
         };
         let pays = "Now using usage credits";
         let agent = "\x1b[2mMessage @reviewer…\x1b[22m";
+        // The list of agents has the keys.
+        let listed = |mut screen: VtScreen| {
+            let list = "↑/↓ to select  \r\n\r\n❯ ⏺ main\r\n  ◯ reviewer  Look for empty input";
+            screen.feed(format!("\x1b[6;3H{list}\x1b[1A\r").as_bytes());
+            screen
+        };
         let waiting = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
         let stopped = Client::stopped().paid;
         for (screen, at_limit) in [
@@ -425,6 +472,10 @@ mod tests {
             // The editor of an open agent is empty, too.
             (editor("", agent), true),
             (editor(pays, agent), true),
+            (listed(editor("", "")), true),
+            (listed(editor(pays, "")), true),
+            (listed(editor(pays, "Go on")), false),
+            (listed(editor("", "Go on")), false),
         ] {
             let state = classify(vapor_vt::ProviderKind::ClaudeCode, &screen);
             assert_ne!(state, waiting);

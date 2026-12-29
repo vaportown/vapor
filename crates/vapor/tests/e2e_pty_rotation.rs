@@ -14541,7 +14541,23 @@ cat handoffs/* >> received 2>/dev/null || :
         )
     }
 
-    /// Its words under that editor when the conversation itself has reached the limit.
+    /// The conversation itself, while an agent works beside it. The cursor is in its editor or,
+    /// after `↓`, in the list of agents.
+    fn claude_beside_agent(notice: &str, in_list: bool) -> String {
+        let rule = "─".repeat(80);
+        let (keys, pointer, cursor) = if in_list {
+            ("↑/↓ to select", '❯', "\x1b[1A\r")
+        } else {
+            ("? for shortcuts · ↓ to manage", ' ', "\x1b[4;3H")
+        };
+        format!(
+            "\x1b[2J\x1b[H⏺ The helper is looking.\r\n\r\n{rule}\r\n❯\u{a0}\r\n{rule}\r\n\
+             {notice}  {keys}\r\n\r\n{pointer} ⏺ main\r\n  \
+             ◯ general-purpose  Look for empty input   3s · ↑ 17 tokens{cursor}"
+        )
+    }
+
+    /// Its words under the editor when the conversation itself has reached the limit.
     const CLAUDE_LIMIT_BELOW: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
                                       Continuing automatically at 2am · esc to cancel\r\n";
 
@@ -14549,19 +14565,26 @@ cat handoffs/* >> received 2>/dev/null || :
     /// The person looks at the transcript of an agent when Claude Code reaches its limit. The empty
     /// editor writes to that agent then, and the session goes on elsewhere all the same. The client
     /// says so below the editor, or, before 2.1.332, only in its record. A command or another agent
-    /// can go on in the background.
+    /// can go on in the background. The cursor can also be in the list of agents while the
+    /// conversation itself is open.
     fn real_pty_claude_limit_moves_a_session_whose_agent_is_open() {
         const BESIDE: &str = "\x1b]7501;state=working:id=b403snbxt\x07";
         let history = claude_turn("Look for an empty input.", 1);
-        for (label, notice, in_list, recorded, status) in [
-            ("notice", CLAUDE_LIMIT_BELOW, false, false, "idle"),
-            ("record", "", false, true, "idle"),
-            ("list", CLAUDE_LIMIT_BELOW, true, true, "idle"),
-            ("list-record", "", true, true, "idle"),
-            ("list-beside", CLAUDE_LIMIT_BELOW, true, true, "busy"),
+        let (agent, main) = (claude_open_agent, claude_beside_agent);
+        for (label, screen, recorded, beside) in [
+            ("notice", agent(CLAUDE_LIMIT_BELOW, false), false, false),
+            ("record", agent("", false), true, false),
+            ("list", agent(CLAUDE_LIMIT_BELOW, true), true, false),
+            ("list-record", agent("", true), true, false),
+            ("list-beside", agent(CLAUDE_LIMIT_BELOW, true), true, true),
+            ("list-main", main(CLAUDE_LIMIT_BELOW, true), true, true),
         ] {
-            let beside = if status == "busy" { BESIDE } else { "" };
-            let screen = claude_open_agent(notice, in_list) + beside;
+            let (status, title) = if beside {
+                ("busy", BESIDE)
+            } else {
+                ("idle", "")
+            };
+            let screen = screen + title;
             let session = AtLimit {
                 screen: &screen,
                 recorded,
@@ -14580,14 +14603,6 @@ cat handoffs/* >> received 2>/dev/null || :
     /// who types there.
     fn real_pty_claude_keys_that_opened_an_agent_hold_no_session_at_its_limit() {
         let history = claude_turn("Look for an empty input.", 1);
-        let main = |status: &str, pointer: char, cursor: &str| {
-            let rule = "─".repeat(80);
-            format!(
-                "\x1b[2J\x1b[H⏺ The helper is looking.\r\n\r\n{rule}\r\n❯\u{a0}\r\n{rule}\r\n  \
-                 {status}\r\n\r\n{pointer} ⏺ main\r\n  ◯ general-purpose  Look for empty input   \
-                 3s · ↑ 17 tokens{cursor}"
-            )
-        };
         let (done, works) = ("⏺ Found no empty input.", "✶ Looking… (11s · ↓ 19 tokens)");
         let works = claude_open_agent("", true).replace(done, works);
         // The client goes on once Vapor has seen the agent at work.
@@ -14595,8 +14610,8 @@ cat handoffs/* >> received 2>/dev/null || :
             "says busy\nstty raw -echo\nprintf '%s' '{}'\ndd bs=1 count=3 of=/dev/null 2>/dev/null\n\
              printf '%s' '{}'\ndd bs=1 count=4 of=/dev/null 2>/dev/null\nrm -f at-work\nprintf '%s' '{works}'\n\
              for i in $(seq 40); do [ -e at-work ] && break; sleep 0.05; done\nsleep 0.3",
-            main("? for shortcuts · ↓ to manage", ' ', "\x1b[4;3H"),
-            main("↑/↓ to select", '❯', "\x1b[8;1H"),
+            claude_beside_agent("", false),
+            claude_beside_agent("", true),
         );
         let screen = claude_open_agent(CLAUDE_LIMIT_BELOW, true);
         let session = AtLimit {
@@ -14648,9 +14663,10 @@ cat handoffs/* >> received 2>/dev/null || :
 
     /// Claude Code 2.1.357 goes on with paid credits and says so above its editor. A tool of
     /// that turn ends, and the next answer is paid for. Escape stops that answer, and no key may
-    /// come before. With an agent's transcript open, it would stop that agent. Then the client
-    /// reads one message, and the turn of that one goes on, also after a look at an agent. `room`
-    /// says whether another login can take the session.
+    /// come before. With an agent's transcript open, it would stop that agent. The way back from
+    /// there ends in the list of agents, where a first Escape only leads to the editor. Then the
+    /// client reads one message, and the turn of that one goes on, also after a look at an agent.
+    /// `room` says whether another login can take the session.
     fn paid_session(label: &str, room: bool) -> (vapor::SessionOutcome, String, Vec<PoolEvent>) {
         let dir = unique_temp_dir(label);
         let cwd = dir.to_string_lossy().into_owned();
@@ -14678,6 +14694,10 @@ cat handoffs/* >> received 2>/dev/null || :
             let list = "\r\n\r\n  ◯ main\r\n  ⏺ reviewer  Look for empty input\x1b[4;3H";
             screen("working", turn, "? for shortcuts").replace("❯ ", editor) + list
         };
+        // The text of the answer comes in, and nothing says that a turn runs.
+        let listed = "\r\n\r\n❯ ⏺ main\r\n  ◯ reviewer  Look for empty input\x1b[8;1H";
+        let listed = screen("working", "⏺ The patch is ready.", "↑/↓ to select") + listed;
+        let listed = frame_file(&dir, "listed", &listed);
         let agent_works = frame_file(&dir, "agent-works", &agent("✶ Looking… (3s · ↓ 9 tokens)"));
         let agent_done = frame_file(&dir, "agent-done", &agent("⏺ Found no empty input."));
         let works = frame_file(&dir, "works", &works);
@@ -14710,6 +14730,9 @@ ends a
 early=$(key)
 [ -z "$early" ] || {{ echo "A_KEY_FOR_THE_AGENT $early"; exit 5; }}
 stty min 1 time 0
+cat '{listed}'
+back=$(key)
+[ "$back" = 1b ] || {{ echo "NOT_LED_BACK $back"; exit 6; }}
 cat '{works}'
 stop=$(key)
 [ "$stop" = 1b ] || {{ echo "NOT_STOPPED $stop"; exit 6; }}
@@ -14724,6 +14747,8 @@ stty -icanon min 0 time 45
 cat '{works}'
 sleep 0.5
 cat '{agent_done}'
+sleep 0.5
+cat '{listed}'
 sleep 0.5
 cat '{works}'
 # An answer from after the start of this turn, and no key of the person for three seconds.

@@ -789,14 +789,16 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.typing()));
 
     // The empty editor of an open agent leaves Enter to Vapor, too. A draft there doesn't, and in
-    // the list of agents, Enter opens the next one.
+    // the list of agents, Enter opens one of them.
     let frame = vapor_vt::samples::CLAUDE_IDLE;
     let draft = format!("{frame}\x1b[4;3HLook again.\x1b[4;3H");
     let hint = format!("{frame}\x1b[4;3H\x1b[2mMessage @reviewer…\x1b[22m\x1b[4;3H");
     let list = format!("{hint}\x1b[9;1H  ◯ main\r\n❯ ⏺ reviewer  Look for empty input\r");
+    let main = format!("{frame}\x1b[9;1H  ⏺ main\r\n❯ ◯ reviewer  Look for empty input\r");
     for (drawn, elsewhere, free) in [
         (&draft, false, false),
         (&list, true, false),
+        (&main, true, false),
         (&hint, true, true),
     ] {
         pty.draw(drawn.as_bytes());
