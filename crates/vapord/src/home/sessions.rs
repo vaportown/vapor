@@ -11,7 +11,7 @@ use super::{No, Reply};
 use crate::approvals::checked_out_branch;
 use crate::rex_link::{self, Layout, Pane};
 use crate::state::rex_panes::{NAMED, chosen_label};
-use crate::state::{DaemonState, TitleFrom, base_title, named_by_chapter};
+use crate::state::{DaemonState, TaskControlError, TitleFrom, base_title, named_by_chapter};
 use crate::trail::trail_session_id;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -99,7 +99,13 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
                 !ended
             });
             let rows = open
-                .map(|task| (session(task, &panes), Source::of(task)))
+                .map(|task| {
+                    let mut row = session(task, &panes);
+                    if matches!(row.place, Place::Rex { .. }) {
+                        row.archive_revision = kept.archive_revision(task);
+                    }
+                    (row, Source::of(task))
+                })
                 .unzip();
             // The list shows a resumed conversation only once, under its newest record.
             recent += ended_here.difference(&live).count() as u32;
@@ -125,6 +131,55 @@ fn open_at(state: &DaemonState, layout: Option<&Layout>, now: Secs) -> Open {
         closed,
         recent,
     )
+}
+
+/// Reading a session blocks automatic closure. A manual close may come
+/// from the reader itself, but must keep drafts and background commands.
+pub(crate) fn busy_for_archive(state: &DaemonState, task: &TaskRecord) -> bool {
+    let signal = state.home_signal();
+    signal.looks.has_draft(&task.id)
+        || task
+            .session_id
+            .as_ref()
+            .is_none_or(|s| signal.sights.busy(&s.0))
+}
+
+/// [sessions.open] Only the pane the person saw, and never a request to stop work.
+pub(super) async fn archive(state: &DaemonState, id: &str, seen: u64) -> Reply {
+    let layout = rex_link::layout(state);
+    let task = state.get_task(id).filter(|task| {
+        is_here(state, task)
+            && state.home_kept().archive_revision(task) == Some(seen)
+            && layout.as_ref().is_none_or(|layout| {
+                task.rex_block
+                    .as_deref()
+                    .is_some_and(|block| layout.pane(block).is_some())
+            })
+    });
+    let Some(task) = task else {
+        return Err(No::new(
+            Refusal::Changed,
+            "Session changed. Check it before archiving.",
+        ));
+    };
+    if busy_for_archive(state, &task) {
+        return Err(No::new(
+            Refusal::Changed,
+            "Check for an unsent reply or a running command before archiving.",
+        ));
+    }
+    match state.archive_from_detail(task).await {
+        Ok(()) => Ok(HomeReply::Done),
+        Err(TaskControlError::Conflict(say)) => Err(No::new(Refusal::Changed, say)),
+        Err(TaskControlError::Rex(_)) => Err(No::new(
+            Refusal::Rex,
+            "Check Rex to see if the pane closed.",
+        )),
+        Err(TaskControlError::Store(_)) => Err(No::new(
+            Refusal::Failed,
+            "Vapor couldn’t confirm the archive.",
+        )),
+    }
 }
 
 /// Closed sessions that can be reopened: the best matches for these words, or the newest ones
@@ -656,6 +711,36 @@ impl Kept {
             .hash_one((&task.id, title, task.updated_at_secs))
     }
 
+    /// The time on screen dates the state, so it can outlive a change of wrapper or pane.
+    fn archive_revision(&self, task: &TaskRecord) -> Option<u64> {
+        use vapor_proto::home::TurnEnd;
+        if state_of(task) != SessionState::Done
+            || actions::ended(task).is_some()
+            || client(task) == Client::OpenCode
+            || [TurnEnd::Checking, TurnEnd::Input]
+                .iter()
+                .any(|end| task.headline == end.label())
+            || mission_of(task).is_some()
+            || task.id.starts_with("mission-")
+            || crate::tasks::cut_off(task)
+            || !can_reopen(task)
+        {
+            return None;
+        }
+        Some(self.numbers.hash_one((
+            &task.id,
+            &task.host_id,
+            task.origin,
+            task.session_id.as_ref()?,
+            task.pid?,
+            task.created_at_secs,
+            task.updated_at_secs,
+            &task.rex_session,
+            &task.rex_window,
+            task.rex_block.as_ref().filter(|b| !b.trim().is_empty())?,
+        )))
+    }
+
     /// What was written about each of these sessions.
     fn stories<'a>(
         &self,
@@ -1027,6 +1112,7 @@ fn wait_for_answers(needs: &[Need], sessions: &mut [Session]) {
         if let Some(session) = sessions.iter_mut().find(asks) {
             session.state = SessionState::NeedsYou;
             session.turn_end = None;
+            session.archive_revision = None;
             session.updated = session.updated.max(need.since);
         }
     }
@@ -1195,6 +1281,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
             .into_iter()
             .find(|end| state == SessionState::Done && task.headline == end.label()),
         uses_current_settings: state == SessionState::Closed && actions::missing_options(task),
+        archive_revision: None,
         folder: task.cwd.clone(),
         state,
         place: match state {
@@ -1518,6 +1605,7 @@ fn mark_landings(state: &DaemonState, sessions: &mut [Session]) {
     for row in sessions.iter_mut().filter(|row| idle(row)) {
         if let Some(lines) = current.get(&row.id) {
             row.turn_end = Some(TurnEnd::Landing);
+            row.archive_revision = None;
             row.summary = lines.join(" · ");
         }
     }
