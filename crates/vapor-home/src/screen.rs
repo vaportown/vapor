@@ -679,7 +679,13 @@ impl Screen {
         let mut lines = if self.folded(which) {
             Vec::new()
         } else if compact {
-            let rows = if self.rows >= 28 { 3 } else { 1 };
+            let rows = match cx.room {
+                // Sessions and missions have their own columns, so the chart only leaves the
+                // queue its rows.
+                Some(room) if self.has_tiles() => room.clamp(1, 3),
+                _ if self.rows >= 28 => 3,
+                _ => 1,
+            };
             part.compact(&self.home, &Cx { rows, ..*cx })
         } else {
             part.lines(&self.home, cx)
@@ -1494,7 +1500,10 @@ impl Screen {
                 _ => count(lines) + layout::gap(lines, tall) * usize::from(blank),
             };
             let above = usize::from(blank && heading(head) == 0);
-            let prompt = above + count(head) + count(board);
+            // The empty row after the board stays, so that the next part doesn't read as more
+            // of it.
+            let after = usize::from(tall && !blank && count(board) > 0);
+            let prompt = above + count(head) + count(board) + after;
             let lists: usize = parts[1..].iter().map(|(_, lines)| size(lines)).sum();
             let all = rows.saturating_sub(lists);
             let left = all.saturating_sub(prompt + size(&parts[0].1));

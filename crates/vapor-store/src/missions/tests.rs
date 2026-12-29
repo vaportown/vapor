@@ -836,6 +836,23 @@ fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     let set = |act| db.set_mission(HOST, &id, act, NOW).unwrap();
     set(MissionAct::Pause);
     fails("worker", 1);
+    let review = crate::landings::InboxPut {
+        id: "landing-recall/l-1/review-1/to/worker",
+        session: "worker",
+        wrapper_session: "worker",
+        text: "Review the new commit.",
+        source: "landing-recall",
+    };
+    let urgent = crate::landings::InboxPut {
+        id: "landing-recall/l-1/100",
+        text: "Could not confirm cancellation.",
+        ..review
+    };
+    assert!(db.inbox_put(&review, NOW).unwrap());
+    assert!(db.inbox_put(&urgent, NOW).unwrap());
+    let (key, _) = db.inbox_claim("worker", NOW).unwrap().unwrap();
+    assert_eq!(key, urgent.id);
+    assert!(db.inbox_settle("worker", &key, "sent", NOW).unwrap());
     assert!(!arrives("worker"));
     // The person can go on in the chat, and in a session that the mission is done with.
     for other in ["chat", "ended", "other"] {
@@ -844,6 +861,9 @@ fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
     }
     set(MissionAct::Resume);
     assert!(arrives("worker"));
+    let (key, _) = db.inbox_claim("worker", NOW).unwrap().unwrap();
+    assert_eq!(key, review.id);
+    assert!(db.inbox_settle("worker", &key, "sent", NOW).unwrap());
 
     save(serde_json::json!({"limit": 500, "until": NOW + 60}), false);
     fails("worker", 2);

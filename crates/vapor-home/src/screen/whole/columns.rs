@@ -432,7 +432,9 @@ fn the_chart_and_daily_total_open_logins_and_escape_restores_both_grids() {
             shown.contains("tok/day") && !shown.contains("Login "),
             "{shown}"
         );
-        assert_eq!(shown.contains("tok/hr"), rows >= 28, "{shown}");
+        // From 92 columns on, sessions and missions have columns of their own.
+        let whole = rows >= 28 || width >= 92;
+        assert_eq!(shown.contains("tok/hr"), whole, "{shown}");
         let positions = |s: &mut Screen| [target(s, "open s1"), target(s, "mission m0")];
         let before = positions(&mut screen);
         tap(&mut screen, usage::COMPACT, 1000);
@@ -444,6 +446,188 @@ fn the_chart_and_daily_total_open_logins_and_escape_restores_both_grids() {
         press(&mut screen, Code::Enter, 3000);
         assert!(screen.parts[Which::Usage as usize].open(), "{width}");
     }
+}
+
+/// The rows of the closed Usage under its heading. The chart and the rates in them must leave
+/// these lists as they are without them.
+fn usage_rows(mut home: Home, (width, rows): (u16, u16), lists: &[Which]) -> usize {
+    home.usage.rates = Some(
+        [vapor_proto::home::TokenRate {
+            tokens: 12_000,
+            trend: None,
+        }; 3],
+    );
+    let keys = |screen: &mut Screen, which: Which| {
+        let rows = screen.frame().rows.iter();
+        let keys = rows.filter(|row| row.which == which && !row.key.is_empty());
+        keys.map(|row| row.key.clone()).collect::<Vec<_>>()
+    };
+    let mut screen = opened(home.clone(), true, width, rows);
+    assert!(screen.compact_usage());
+    // Without a curve and rates, it has one row.
+    (home.usage.curve, home.usage.rates) = (None, None);
+    let mut without = opened(home, true, width, rows);
+    for &which in lists {
+        let (shown, all) = (keys(&mut screen, which), keys(&mut without, which));
+        assert_eq!(shown, all, "{width}x{rows} {which:?}");
+    }
+    // They make no column scroll.
+    let pages = [&mut screen, &mut without].map(|screen| screen.frame().pages.is_some());
+    assert_eq!(pages[0], pages[1], "{width}x{rows}");
+    let usage = keys(&mut screen, Which::Usage);
+    usage.iter().filter(|key| *key == usage::COMPACT).count()
+}
+
+// [usage.line] [screen.rows]
+#[test]
+fn beside_the_session_columns_the_closed_chart_takes_only_rows_that_the_queue_leaves() {
+    for width in [92, 104, 156] {
+        let heights = (9..28).map(|rows| {
+            let size = (width, rows);
+            usage_rows(sample::busy(), size, &[Which::Queue])
+        });
+        let heights: Vec<_> = heights.collect();
+        assert!(heights.is_sorted(), "{width} {heights:?}");
+        let ends = (heights.first(), heights.last());
+        assert_eq!(ends, (Some(&0), Some(&3)), "{width} {heights:?}");
+        // With one or two rows to spare, it has those.
+        let has = |rows| heights.contains(&rows);
+        assert!(has(1) && has(2), "{width} {heights:?}");
+    }
+}
+
+// [usage.line] [screen.rows]
+#[test]
+fn in_one_column_the_curve_has_a_row_of_every_low_pane() {
+    let lists = [Which::Queue, Which::Sessions, Which::Missions];
+    for home in [sample::quiet(), sample::busy()] {
+        for width in [27, 31, 36, 44, 54, 80, 91] {
+            // A narrow pane with less rows shows one list at a time.
+            let low = if width <= 50 { 24 } else { 12 };
+            for rows in low..28 {
+                let size = (width, rows);
+                assert_eq!(usage_rows(home.clone(), size, &lists), 1, "{size:?}");
+                let mut screen = opened(home.clone(), true, width, rows);
+                let frame = screen.frame().rows.iter();
+                let row = frame.filter(|row| row.key == usage::COMPACT);
+                let spots = row.flat_map(|row| &row.spots);
+                let curves = spots.filter(|spot| matches!(spot.what, What::Curve(_)));
+                assert_eq!(curves.count(), 1, "{size:?}");
+            }
+        }
+    }
+}
+
+/// The panel as a person opens it, if it has a chart or more logins than the short list shows.
+fn with_logins(home: &Home, (width, rows): (u16, u16)) -> Option<Screen> {
+    let mut screen = opened(home.clone(), true, width, rows);
+    // The heading does the same as the row with the rest, but its first cells fold the panel.
+    let place = screen.frame().rows.iter().rev().find_map(|row| {
+        let opens = |tap: &Tap| [usage::COMPACT, "more"].contains(&tap.0.as_str());
+        let here = row.which == Which::Usage && row.tap.as_ref().is_some_and(opens);
+        here.then_some((row.margins.left + 8, row.y))
+    });
+    let (col, row) = place?;
+    screen.input(Input::Tap { col, row }, 1000);
+    screen.frame();
+    // On a phone they have a page of their own.
+    let opens = screen.parts[Which::Usage as usize].open() || screen.tab == Some(Which::Usage);
+    assert!(opens, "{width}x{rows}\n{}", text(&mut screen));
+    Some(screen)
+}
+
+// [usage.line] [usage.login]
+#[test]
+fn the_curve_makes_no_opened_list_of_logins_scroll() {
+    let sizes = [54, 73, 92, 100, 120, 177, 219]
+        .into_iter()
+        .flat_map(|width| {
+            let rows = [12, 14, 16, 18, 20, 22, 24, 26, 30, 36];
+            rows.map(|rows| (width, rows))
+        });
+    let mut all_in_view = 0;
+    for (size, home) in sizes.flat_map(|size| [(size, sample::quiet()), (size, sample::nine())]) {
+        let mut without = home.clone();
+        without.usage.curve = None;
+        let Some(mut without) = with_logins(&without, size) else {
+            continue;
+        };
+        if without.frame().pages.is_some() {
+            continue;
+        }
+        let mut screen = with_logins(&home, size).unwrap();
+        let shown = text(&mut screen);
+        assert!(screen.frame().pages.is_none(), "{size:?}\n{shown}");
+        for row in ["Add a login", "Settings"] {
+            assert!(shown.contains(row), "{size:?} {row}\n{shown}");
+        }
+        let logins = |screen: &mut Screen| visible(screen, Which::Usage, "login ");
+        assert_eq!(
+            logins(&mut screen),
+            logins(&mut without),
+            "{size:?}\n{shown}"
+        );
+        all_in_view += 1;
+    }
+    assert!(all_in_view > 50, "{all_in_view}");
+    // These have a row for everything, and only the first has none for the curve.
+    for (home, size, has_curve) in [
+        (sample::quiet(), (100, 16), false),
+        (sample::quiet(), (92, 24), true),
+        (sample::nine(), (73, 20), true),
+    ] {
+        let mut screen = with_logins(&home, size).unwrap();
+        let shown = text(&mut screen);
+        assert!(screen.frame().pages.is_none(), "{size:?}\n{shown}");
+        assert_eq!(has_a_curve(&mut screen), has_curve, "{size:?}\n{shown}");
+    }
+}
+
+fn has_a_curve(screen: &mut Screen) -> bool {
+    let rows = screen.frame().rows.iter();
+    let mut usage = rows.filter(|row| row.which == Which::Usage);
+    usage.any(|row| {
+        row.spots
+            .iter()
+            .any(|spot| matches!(spot.what, What::Curve(_)))
+    })
+}
+
+// [usage.line]
+#[test]
+fn an_opened_list_that_is_too_long_begins_with_the_curve() {
+    for size in [(54, 12), (80, 12), (100, 12)] {
+        let mut screen = with_logins(&sample::nine(), size).unwrap();
+        let shown = text(&mut screen);
+        let frame = screen.frame();
+        assert!(frame.pages.is_some(), "{size:?}\n{shown}");
+        assert!(has_a_curve(&mut screen), "{size:?}\n{shown}");
+    }
+}
+
+// [screen.rows] [prompt.choice]
+#[test]
+fn every_list_stays_in_view_under_the_board_of_models() {
+    for (home, size) in [
+        (sample::evening(), (120, 42)),
+        (sample::evening(), (120, 43)),
+        (sample::evening(), (177, 39)),
+        (sample::evening(), (219, 42)),
+        (sample::busy(), (177, 42)),
+    ] {
+        let mut screen = opened(home, true, size.0, size.1);
+        press(&mut screen, Code::Tab, 1000);
+        assert!(screen.board);
+        let shown = text(&mut screen);
+        assert!(screen.frame().pages.is_none(), "{size:?}\n{shown}");
+    }
+    // A low window has no empty rows between its parts. The chart gets that one, too.
+    let mut screen = opened(sample::busy(), true, 100, 26);
+    press(&mut screen, Code::Tab, 1000);
+    assert!(screen.board && screen.compact_usage());
+    let rows = screen.frame().rows.iter();
+    let chart = rows.filter(|row| row.which == Which::Usage && row.key == usage::COMPACT);
+    assert_eq!(chart.count(), 2, "{}", text(&mut screen));
 }
 
 // [screen.widths] [screen.guard]

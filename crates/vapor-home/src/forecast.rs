@@ -264,7 +264,7 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
     let when = |at| when(at, now, utc_offset);
     let then = |resets: Option<Secs>, to_claim: u32| match (to_claim, resets) {
         (0, None) => String::new(),
-        (0, Some(at)) => format!(", resets {}", when(at)),
+        (0, Some(at)) => format!(", back {}", when(at)),
         (1, _) => ", 1 reset to claim".into(),
         (n, _) => format!(", {n} resets to claim"),
     };
@@ -282,7 +282,8 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
             to_claim,
         } => {
             let at = about(at, now, utc_offset);
-            format!("Depleted {at}{}", then(resets, to_claim))
+            let about = if at.starts_with("in ") { "" } else { "~" };
+            format!("Empty {about}{at}{}", then(resets, to_claim))
         }
         Outlook::OnPace { resets } => format!("On pace, resets {}", when(resets)),
         Outlook::Spare {
@@ -583,17 +584,14 @@ mod tests {
                 to_claim,
             })
         };
-        assert_eq!(out(198_000, monday, 0), "Depleted Sat 10pm, resets Mon 1pm");
-        assert_eq!(out(104_400, monday, 0), "Depleted Fri 8pm, resets Mon 1pm");
-        assert_eq!(out(1_800, monday, 0), "Depleted in 30m, resets Mon 1pm");
-        assert_eq!(out(7_200, NOW + 16_200, 0), "Depleted 5pm, resets 7:30pm");
-        assert_eq!(
-            out(198_000, monday, 1),
-            "Depleted Sat 10pm, 1 reset to claim"
-        );
+        assert_eq!(out(198_000, monday, 0), "Empty ~Sat 10pm, back Mon 1pm");
+        assert_eq!(out(104_400, monday, 0), "Empty ~Fri 8pm, back Mon 1pm");
+        assert_eq!(out(1_800, monday, 0), "Empty in 30m, back Mon 1pm");
+        assert_eq!(out(7_200, NOW + 16_200, 0), "Empty ~5pm, back 7:30pm");
+        assert_eq!(out(198_000, monday, 1), "Empty ~Sat 10pm, 1 reset to claim");
         assert_eq!(
             out(198_000, monday, 2),
-            "Depleted Sat 10pm, 2 resets to claim"
+            "Empty ~Sat 10pm, 2 resets to claim"
         );
         let pace = |resets| says(Outlook::OnPace { resets });
         assert_eq!(pace(NOW + 360_000), "On pace, resets Mon 7pm");
@@ -609,8 +607,8 @@ mod tests {
         assert_eq!(spare(82, true), "82% expires from Mon 1pm");
         assert_eq!(spare(98, false), "98% expires Mon 1pm");
         let empty = |resets, to_claim| says(Outlook::Empty { resets, to_claim });
-        assert_eq!(empty(Some(NOW + 2_640), 0), "Empty, resets in 44m");
-        assert_eq!(empty(Some(monday), 0), "Empty, resets Mon 1pm");
+        assert_eq!(empty(Some(NOW + 2_640), 0), "Empty, back in 44m");
+        assert_eq!(empty(Some(monday), 0), "Empty, back Mon 1pm");
         assert_eq!(empty(Some(monday), 1), "Empty, 1 reset to claim");
         assert_eq!(empty(None, 0), "Empty");
         let read = NOW - 7_260;
@@ -628,11 +626,8 @@ mod tests {
     #[test]
     fn a_phone_has_the_main_part_of_the_line() {
         let phone = |line: &str| within(line.into(), 27);
-        assert_eq!(
-            phone("Depleted Sat 10pm, resets Sun 5am"),
-            "Depleted Sat 10pm"
-        );
-        assert_eq!(phone("Empty, resets Mon 1pm"), "Empty, resets Mon 1pm");
+        assert_eq!(phone("Empty ~Sat 10pm, back Sun 5am"), "Empty ~Sat 10pm");
+        assert_eq!(phone("Empty, back Mon 1pm"), "Empty, back Mon 1pm");
         assert_eq!(
             phone("82% expires from Mon 1pm"),
             "82% expires from Mon 1pm"

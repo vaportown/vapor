@@ -13,6 +13,9 @@ const INK: Colors = Colors {
     paper: Rgb([20; 3]),
 };
 
+/// The letters that a terminal without pictures makes a curve of.
+const DOTS: std::ops::RangeInclusive<char> = '\u{2801}'..='\u{28ff}';
+
 fn curve(past: Vec<u16>, ahead: Vec<u16>) -> Curve {
     Curve {
         read: NOW,
@@ -22,8 +25,8 @@ fn curve(past: Vec<u16>, ahead: Vec<u16>) -> Curve {
     }
 }
 
-/// Both forms, each as far as it reaches on the screen.
-const FORMS: [Form; 2] = [Form::Large, Form::All];
+/// All forms, each as far as it reaches on the screen.
+const FORMS: [Form; 3] = [Form::Large, Form::All, Form::Row];
 
 /// Five days and what follows them, with the same percentage left all the time.
 fn level(percent: u16) -> Curve {
@@ -33,7 +36,7 @@ fn level(percent: u16) -> Curve {
 fn rows(curve: &Curve, form: Form, size: (u16, u16)) -> Vec<Slice> {
     let reach = match form {
         Form::Large => WEEK,
-        Form::All => AHEAD,
+        Form::All | Form::Row => AHEAD,
     };
     let pieces = slices(curve, form, reach, size).into_iter();
     let slice = |piece| match piece {
@@ -144,6 +147,60 @@ fn without_pictures_the_line_is_made_of_dots() {
     let falls = rows(&falls, Form::Large, (20, 2));
     assert_eq!(dots(&falls[0]).0, "⠉⠓⠲⠤⣀⡀    ⢐⠁⠁⠁⠁⠁⠁⠁⠁⠁");
     assert_eq!(dots(&falls[1]).0, "     ⠉⠙⠒⠤⣄⣐         ");
+}
+
+// [usage.line]
+#[test]
+fn a_single_row_has_the_words_and_all_four_dots_of_the_curve() {
+    // It falls from full to empty in half of the days, and a reset fills it again.
+    let left = (0..=104_u32).map(|hour| match hour {
+        0..=52 => (1_000 - hour * 1_000 / 52) as u16,
+        _ => 1_000,
+    });
+    let falls = curve(vec![1_000], left.skip(1).collect());
+    let of = |curve: &Curve, cells| {
+        let pieces = row(curve, cells);
+        let wide: usize = pieces.iter().map(Piece::width).sum();
+        assert!(wide <= usize::from(cells));
+        let shown = pieces.iter().map(|piece| match piece {
+            Piece::Text { text, tone, .. } => {
+                let left = text.trim().trim_end_matches('%').parse().unwrap();
+                assert_eq!(*tone, Tone::Remaining(left));
+                text.clone()
+            }
+            Piece::Curve(slice) => {
+                assert_eq!((slice.label(), slice.text()), (None, String::new()));
+                dots(slice).0
+            }
+            other => panic!("{other:?}"),
+        });
+        shown.collect::<String>()
+    };
+    assert_eq!(of(&falls, 25), "100% ⠉⠉⠑⠒⠒⠤⠤⢄⣀⣀⡏⠉⠉⠉⠉⠉⠉⠉⠉⠉");
+    // The curve starts in the same cell whatever is left.
+    let starts = [level(4), level(43), level(100)]
+        .map(|curve| of(&curve, 25).find(|letter| DOTS.contains(&letter)));
+    assert_eq!(starts, [Some(5); 3]);
+    // A narrow place has room for the words only, or for nothing.
+    assert_eq!(
+        [10, 4, 3, 2].map(|cells| of(&level(43), cells)),
+        ["43%", "43%", "43%", ""]
+    );
+    assert_eq!(row(&curve(Vec::new(), vec![500; 9]), 25), []);
+
+    // The picture uses more than half of its row.
+    let line = |percent| {
+        let slice = &rows(&level(percent), Form::Row, (20, 1))[0];
+        let image = slice.draw((10, 20), INK);
+        let solid = (0..20).filter(|y| image.solid(100, *y) > 0.5);
+        solid.collect::<Vec<_>>()
+    };
+    let (full, empty) = (line(100), line(0));
+    assert!(
+        full[0] >= 2 && empty[empty.len() - 1] <= 17,
+        "{full:?} {empty:?}"
+    );
+    assert!(empty[0] - full[0] > 10, "{full:?} {empty:?}");
 }
 
 #[test]
