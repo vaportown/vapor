@@ -1820,14 +1820,7 @@ impl Screen {
         });
     }
 
-    fn watch(&mut self, mut wanted: InView) {
-        // The open detail already prevents closing. Editing it must not trigger
-        // another request until the person switches away.
-        if wanted.detail
-            && let Some(selected) = wanted.sessions.first()
-        {
-            wanted.drafts.retain(|id| id != selected);
-        }
+    fn watch(&mut self, wanted: InView) {
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
             // An earlier daemon doesn't know the request, so nobody sends it without a reason.
@@ -1838,11 +1831,14 @@ impl Screen {
         } else if self.look.wanted != wanted || self.look.due.is_none() {
             self.look.due = Some(self.ms + if self.look.sent.is_some() { LOOK } else { 0 });
         }
-        // [screen.fast] Do not debounce an explicit selection behind a hover.
-        let opening = wanted.detail
-            && wanted.selected() != self.look.sent.as_ref().and_then(InView::selected);
+        // [screen.fast] [sessions.open] A second reader can ask to archive during
+        // the hover delay. Report a selection or a draft starting or clearing at once.
+        let immediate = wanted.detail
+            && self.look.sent.as_ref().is_none_or(|sent| {
+                wanted.selected() != sent.selected() || wanted.drafts != sent.drafts
+            });
         self.look.wanted = wanted;
-        if opening {
+        if immediate {
             self.look.due = Some(self.ms);
         }
     }
@@ -3120,6 +3116,10 @@ impl Screen {
         }
         if let HomeRequest::View { edit, .. } = &request {
             self.view_reply(number, reply, edit.is_some());
+            return;
+        }
+        if let HomeRequest::ArchivePane { session, seen } = request {
+            self.archive_reply(&session, seen, reply);
             return;
         }
         if let HomeRequest::Input { action } = request {

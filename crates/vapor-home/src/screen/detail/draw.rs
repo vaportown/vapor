@@ -215,6 +215,8 @@ impl Screen {
         } else {
             Region::Main
         };
+        let archive = self.archive_revision();
+        let archiving = self.archiving();
         let reader = self.replies.reader.as_mut().unwrap();
         let session = self.home.session(&reader.id);
         let draft = &self.replies.drafts[&reader.id];
@@ -241,7 +243,8 @@ impl Screen {
         let mut head = vec![];
         if let Some(s) = session {
             header.push(Piece::new(Tone::Title, format!("  {}", s.title)));
-            if matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed {
+            if !archiving && matches!(s.place, Place::Rex { .. }) && s.state != SessionState::Closed
+            {
                 rex.push(Piece::tap(
                     Tone::Text,
                     if narrow {
@@ -257,12 +260,20 @@ impl Screen {
             if matches!(s.state, SessionState::WaitingForUsage { .. }) {
                 label = label.or(2, "Waiting");
             }
-            let state = vec![Token::of(tiles::sign(s, &self.home)), label];
+            let mut state = vec![Token::of(tiles::sign(s, &self.home)), label];
+            let key = if let Some(seen) = archive {
+                state.push(
+                    Token::new(Tone::Text, "Ctrl+A Archive ")
+                        .or(2, "Archive ")
+                        .gap("  ")
+                        .tap("archive"),
+                );
+                format!("archive/{seen}")
+            } else {
+                "model".into()
+            };
             let model = fit::line(tiles::identity(s, &self.home, &cx), state, cx.width);
-            head.push(Line {
-                key: "model".into(),
-                ..model
-            });
+            head.push(Line { key, ..model });
             reader.cache.read(reader.page, s, &self.home, &cx);
         } else {
             header.push(Piece::new(Tone::Caution, " Session closed"));
@@ -293,6 +304,8 @@ impl Screen {
             "Paste interrupted"
         } else if !available {
             "Offline. Draft kept."
+        } else if archiving {
+            "Archiving…"
         } else if let Some(p) = &draft.pending {
             p.status()
         } else if !draft.note.is_empty() {
@@ -366,7 +379,7 @@ impl Screen {
                 }
             } else if draft.field.selected().is_some() {
                 buttons.extend(Self::selection_buttons(narrow));
-            } else {
+            } else if !archiving {
                 if voice.hears() {
                     buttons.push(Piece::tap(
                         Tone::Text,
@@ -430,7 +443,13 @@ impl Screen {
                 .sum::<usize>()
                 + 2
                 > usize::from(cx.width);
-            if wide_note && !buttons.is_empty() && self.rows >= 10 {
+            if wide_note && notice == draft.note && notice != SUBMITTED && self.rows >= 10 {
+                let lines = few(notice, usize::from(cx.width), 4);
+                input.splice(0..0, lines.into_iter().map(|s| words(Tone::Caution, s)));
+                if !buttons.is_empty() {
+                    input.push(Line::new("buttons", Vec::new()).right(buttons));
+                }
+            } else if wide_note && !buttons.is_empty() && self.rows >= 10 {
                 input.insert(0, Line::new("delivery", label));
                 input.push(Line::new("buttons", Vec::new()).right(buttons));
             } else {

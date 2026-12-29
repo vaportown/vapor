@@ -293,6 +293,145 @@ fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
     assert!(!blocked_poll);
 }
 
+/// Claude Code 2.1.358 during a turn: `held` stands above the editor, and `editor` in it.
+fn claude_at_work(cols: usize, held: &[&str], editor: &str) -> VtScreen {
+    let rule = "─".repeat(cols);
+    let mut screen = VtScreen::new(24, cols, 16);
+    let held = held.iter().fold(String::new(), |rows, message| {
+        format!("{rows}❯ {message}\r\n\r\n")
+    });
+    screen.feed(
+        format!(
+            "⏺ Bash(count the parts)\r\n  ⎿  Running…\r\n\r\n{held}✳ Counting… (4s · ↓ 40 tokens)\r\n\r\n\
+             {rule}\r\n❯\u{a0}\x1b7{editor}\r\n{rule}\r\n  ⏵⏵ auto mode on · esc to interrupt\x1b8"
+        )
+        .as_bytes(),
+    );
+    screen
+}
+
+// Claude Code holds a prompt typed during a turn above its editor, and gives it to the model with
+// the next tool result. Its editor shows a hint until then.
+#[test]
+fn claude_code_holds_messages_for_its_turn_and_takes_the_next_one() {
+    const HINT: &str = "\x1b[7mP\x1b[27m\x1b[2mress up to edit queued messages\x1b[22m";
+    let claude = vapor_vt::ProviderKind::ClaudeCode;
+    let start = Instant::now();
+    let pace = Pace::default();
+    let mut inbox = Inbox::new(pace);
+    for (id, text) in [
+        ("msg/first", "Which failed?"),
+        ("msg/next", "And which passed?"),
+    ] {
+        let mut message = InboxMessage::simple(id, text);
+        message.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt;
+        inbox.offer(message);
+    }
+    let mut tick = |after: Duration, screen: &VtScreen, free: bool| {
+        // The session asks for its next message while the editor is free.
+        let empty = vapor_vt::has_empty_working_composer(claude, screen);
+        assert_eq!(empty, free);
+        let seen = Observed {
+            now: start + after,
+            now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+            at_empty_prompt: empty,
+            working: true,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        inbox.tick(seen, &TermModes::default(), &mut |text| {
+            vapor_vt::prompt_echo_while_working(claude, screen, text)
+                == Some(vapor_vt::PromptEcho::Complete)
+        })
+    };
+    let first = "Vapor: Which failed?";
+    let next = "Vapor: And which passed?";
+    let mut at = Duration::ZERO;
+    let mut held: Vec<&str> = Vec::new();
+    let mut editor = "";
+    for (id, text) in [("msg/first", first), ("msg/next", next)] {
+        let free = claude_at_work(80, &held, editor);
+        assert_eq!(
+            tick(at, &free, true),
+            InboxAction::Type(text.as_bytes().to_vec())
+        );
+        at += pace.enter_delay;
+        let typed = claude_at_work(80, &held, text);
+        assert_eq!(tick(at, &typed, false), InboxAction::Type(b"\r".to_vec()));
+        held.push(text);
+        editor = HINT;
+        at += Duration::from_millis(50);
+        let entered = claude_at_work(80, &held, editor);
+        assert_eq!(
+            tick(at, &entered, true),
+            InboxAction::Settled {
+                id: id.to_owned(),
+                outcome: vapor_proto::InboxSettle::SENT,
+            }
+        );
+        at += Duration::from_millis(50);
+    }
+}
+
+// The daemon decides by the client that the session has at that moment. Another one can be in the
+// pane before the message is typed.
+#[test]
+fn a_waiting_side_question_is_an_ordinary_message_once_claude_code_has_the_session() {
+    use vapor_proto::MessageDeliveryMode::BtwSideChat;
+    let start = Instant::now();
+    for (id, client, working, typed) in [
+        (
+            "msg/q",
+            ProviderKind::Codex,
+            true,
+            Some("/btw Vapor: Status?"),
+        ),
+        ("msg/q", ProviderKind::Claude, true, Some("Vapor: Status?")),
+        (
+            "reply/q/1",
+            ProviderKind::Claude,
+            true,
+            Some("Vapor: Status?"),
+        ),
+        // A reminder doesn't expire, and waits for the prompt.
+        ("shepherd/q", ProviderKind::Claude, true, None),
+        (
+            "shepherd/q",
+            ProviderKind::Claude,
+            false,
+            Some("Vapor: Status?"),
+        ),
+    ] {
+        let pace = Pace::default();
+        let mut inbox = Inbox::new(pace);
+        let mut message = InboxMessage::simple(id, "Status?");
+        message.delivery_mode = BtwSideChat;
+        inbox.offer(message);
+        inbox.client_replaced();
+        let mut last = InboxAction::Nothing;
+        for after in [Duration::ZERO, pace.idle_settle] {
+            // As in every pass of the session's loop.
+            inbox.suit(client);
+            assert!(client == ProviderKind::Codex || !inbox.next_is_btw());
+            let seen = Observed {
+                now: start + after,
+                now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+                at_empty_prompt: true,
+                working,
+                last_typed_ms: None,
+                clear_to_submit: true,
+            };
+            if last == InboxAction::Nothing {
+                last = inbox.tick(seen, &TermModes::default(), &mut |_| false);
+            }
+        }
+        let expected = typed.map_or(InboxAction::Nothing, |text| {
+            InboxAction::Type(text.as_bytes().to_vec())
+        });
+        assert_eq!(last, expected, "{id} {client:?} working={working}");
+    }
+}
+
 #[test]
 fn antigravity_working_screen_delivers_and_submits_btw_with_real_vt_readback() {
     check_working_side_question(80, "Quick status check on #478?");
@@ -375,6 +514,9 @@ fn check_working_side_question(cols: usize, body: &str) {
         vapor_vt::ProviderKind::Antigravity,
         &draft_screen
     ));
+    // With no message in hand, these words are the person's, and the session asks for no message.
+    let (_, state, poll) = make_seen(Duration::ZERO, false, false);
+    assert_eq!((state, poll), (SessionDeliveryState::HumanActive, false));
     let (seen2, _, _) = make_seen(pace.enter_delay, false, inbox.holding());
     let draft_shown = |screen: &VtScreen, text: &str| {
         matches!(
@@ -645,6 +787,19 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     pty.draw(vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
     let router = InputRouter::new(Arc::clone(&pty.writer));
     assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.typing()));
+
+    // The empty editor of an open agent leaves Enter to Vapor, too. A draft there doesn't.
+    for (words, free) in [
+        ("Look again.", false),
+        ("\x1b[2mMessage @reviewer…\x1b[22m", true),
+    ] {
+        let frame = vapor_vt::samples::CLAUDE_IDLE;
+        pty.draw(format!("{frame}\x1b[4;3H{words}\x1b[4;3H").as_bytes());
+        let view = ScreenView::read(&pty);
+        assert_eq!(menu.offer_reserve(&view, &pty, router.typing()), free);
+    }
+    router.forward(b"\r");
+    assert!(menu.reserve_enter(&ScreenView::read(&pty), &pty, router.typing()));
 }
 
 #[test]
