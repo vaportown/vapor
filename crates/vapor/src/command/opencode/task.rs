@@ -5,8 +5,8 @@
 //! somebody started them by hand.
 
 use super::{
-    Action, Conversation, LaunchFlags, SessionPolicy, finish, home, personal, valid_model,
-    wallet::now,
+    Action, Conversation, LaunchFlags, SessionPolicy, broker::Activity, finish, home, personal,
+    valid_model, wallet::now,
 };
 use crate::client::{VaporClient, spawn_session_task};
 use crate::command::{
@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
 use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::{Attachment, Launched, Started};
 use vapor_proto::home::{Client, Family};
@@ -190,12 +190,10 @@ impl<'a> Reports<'a> {
     fn starting(&self, native: Option<String>) {
         self.register(native, None, SessionPolicy::default());
         // The person agrees to the cost here, and may be looking at something else.
-        let asks = TaskAttention {
-            kind: AttentionKind::Question,
-            message: "OpenCode asks before it starts.".into(),
-            since_secs: now().unwrap_or_default(),
-        };
-        self.status(SessionActivity::NeedsYou, Some(asks));
+        self.status(
+            SessionActivity::NeedsYou,
+            Some((AttentionKind::Question, "OpenCode asks before it starts.")),
+        );
     }
 
     fn launched(&self, native: Option<String>, choice: &Started, policy: SessionPolicy) {
@@ -269,12 +267,18 @@ impl<'a> Reports<'a> {
         let _ = self.says.send(ToDaemon::Register(registration));
     }
 
-    fn status(&self, activity: SessionActivity, attention: Option<TaskAttention>) {
+    fn status(&self, activity: SessionActivity, attention: Option<(AttentionKind, &'static str)>) {
         self.event(PoolEvent::SessionStatus {
             session_id: self.request.session_id.clone(),
             activity,
-            attention,
-            detail: None,
+            attention: attention.map(|(kind, message)| TaskAttention {
+                kind,
+                message: message.into(),
+                since_secs: now().unwrap_or_default(),
+            }),
+            // Without a new headline the daemon keeps the previous error.
+            detail: (activity == SessionActivity::Working)
+                .then(|| vapor_proto::LiveActivity::Working.label().into()),
         });
     }
 
@@ -364,28 +368,54 @@ async fn run_client(
 
 /// A resumed conversation waits for input. With an initial prompt, OpenCode needs a moment
 /// to send it and already counts as working.
-async fn follow(mut works: watch::Receiver<bool>, prompted: bool, reports: &Reports<'_>) {
-    if !prompted {
-        reports.status(SessionActivity::Idle, None);
-        if works.wait_for(|works| *works).await.is_err() {
+async fn follow(mut works: watch::Receiver<Activity>, prompted: bool, reports: &Reports<'_>) {
+    let initial = if prompted {
+        SessionActivity::Working
+    } else {
+        SessionActivity::Idle
+    };
+    reports.status(initial, None);
+    let mut reported = (initial, None);
+    loop {
+        // A watch can coalesce an entire request. Its outcome stands on its own.
+        let current = *works.borrow_and_update();
+        let mut retry_deadline = None;
+        let next = match current {
+            Activity::Starting => reported,
+            Activity::Working => (SessionActivity::Working, None),
+            Activity::Idle => (SessionActivity::Idle, None),
+            Activity::Retrying { until, .. } if until > tokio::time::Instant::now() => {
+                retry_deadline = Some(until);
+                (SessionActivity::Working, None)
+            }
+            Activity::Failed(reason) | Activity::Retrying { reason, .. } => (
+                SessionActivity::NeedsYou,
+                Some((AttentionKind::Error, reason)),
+            ),
+        };
+        if next != reported {
+            if current == Activity::Idle {
+                match timeout(REST, works.changed()).await {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(_)) => return,
+                    Err(_) => {}
+                }
+            }
+            reports.status(next.0, next.1);
+            reported = next;
+        }
+        // OpenCode can stop before it sends the retry. At the deadline, read
+        // the latest state again so a new request supersedes the old error.
+        let changed = match retry_deadline {
+            Some(until) => match timeout_at(until, works.changed()).await {
+                Ok(changed) => changed,
+                Err(_) => continue,
+            },
+            None => works.changed().await,
+        };
+        if changed.is_err() {
             return;
         }
-    }
-    reports.status(SessionActivity::Working, None);
-    let mut begins = works.wait_for(|works| *works).await.is_ok();
-    while begins && works.wait_for(|works| !works).await.is_ok() {
-        let next = timeout(REST, works.wait_for(|works| *works)).await;
-        begins = match next.map(|next| next.is_ok()) {
-            Ok(begins) => begins,
-            Err(_) => {
-                reports.status(SessionActivity::Idle, None);
-                let begins = works.wait_for(|works| *works).await.is_ok();
-                if begins {
-                    reports.status(SessionActivity::Working, None);
-                }
-                begins
-            }
-        };
     }
 }
 
@@ -574,16 +604,133 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_fast_turn_can_finish_before_the_wrapper_observes_it_working() {
+        let (works, changes) = watch::channel(Activity::Starting);
+        let (reports, mut messages) = reports(Some("task"));
+        works.send_replace(Activity::Working);
+        works.send_replace(Activity::Idle);
+        let played = async move {
+            sleep(REST * 2).await;
+            drop(works);
+        };
+        tokio::join!(follow(changes, true, &reports), played);
+        assert_eq!(activity(&mut messages), SessionActivity::Working);
+        assert_eq!(activity(&mut messages), SessionActivity::Idle);
+        assert!(messages.is_empty());
+    }
+
+    // [sessions.live] [queue.unsure]
+    #[tokio::test(start_paused = true)]
+    async fn a_fast_failure_waits_for_the_person_until_the_next_turn() {
+        use vapor_providers::opencode::allowance::PENDING;
+
+        for prompted in [false, true] {
+            let (works, changes) = watch::channel(Activity::Starting);
+            let (reports, mut messages) = reports(Some("task"));
+            let played = async move {
+                sleep(REST).await;
+                // A refusal can replace Working before the receiver wakes.
+                works.send_replace(Activity::Working);
+                works.send_replace(Activity::Failed(PENDING));
+                sleep(REST * 2).await;
+                works.send_replace(Activity::Working);
+                sleep(REST).await;
+                works.send_replace(Activity::Idle);
+                sleep(REST * 2).await;
+            };
+            tokio::join!(follow(changes, prompted, &reports), played);
+            let initial = if prompted {
+                SessionActivity::Working
+            } else {
+                SessionActivity::Idle
+            };
+            assert_eq!(activity(&mut messages), initial);
+            let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
+                panic!("expected the broker error");
+            };
+            assert!(matches!(*event, PoolEvent::SessionStatus {
+                activity: SessionActivity::NeedsYou,
+                attention: Some(TaskAttention { kind: AttentionKind::Error, ref message, .. }),
+                ..
+            } if message == PENDING));
+            let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
+                panic!("expected the next turn");
+            };
+            assert!(matches!(*event, PoolEvent::SessionStatus {
+                activity: SessionActivity::Working,
+                attention: None,
+                detail: Some(ref detail),
+                ..
+            } if detail == vapor_proto::LiveActivity::Working.label()));
+            assert_eq!(activity(&mut messages), SessionActivity::Idle);
+            assert!(messages.is_empty());
+        }
+    }
+
+    // [sessions.live]
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_session_works_until_opencode_retries_or_the_wait_expires() {
+        for retries in [true, false] {
+            let (works, changes) = watch::channel(Activity::Starting);
+            let (reports, mut messages) = reports(Some("task"));
+            let played = async move {
+                sleep(REST).await;
+                works.send_replace(Activity::Retrying {
+                    reason: "Try again",
+                    until: tokio::time::Instant::now() + REST * 2,
+                });
+                sleep(if retries { REST } else { REST * 4 }).await;
+                works.send_replace(Activity::Working);
+                sleep(REST * 2).await;
+                works.send_replace(Activity::Idle);
+                sleep(REST * 2).await;
+            };
+            tokio::join!(follow(changes, false, &reports), played);
+            assert_eq!(activity(&mut messages), SessionActivity::Idle);
+            assert_eq!(activity(&mut messages), SessionActivity::Working);
+            if !retries {
+                let ToDaemon::Event(event, None, _) = messages.try_recv().unwrap() else {
+                    panic!("expected the retry deadline to report an error");
+                };
+                assert!(matches!(*event, PoolEvent::SessionStatus {
+                    activity: SessionActivity::NeedsYou,
+                    attention: Some(TaskAttention { kind: AttentionKind::Error, ref message, .. }),
+                    ..
+                } if message == "Try again"));
+                assert_eq!(activity(&mut messages), SessionActivity::Working);
+            }
+            assert_eq!(activity(&mut messages), SessionActivity::Idle);
+            assert!(messages.is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failure_replaces_a_scheduled_idle_report() {
+        let (works, changes) = watch::channel(Activity::Starting);
+        let (reports, mut messages) = reports(Some("task"));
+        let played = async move {
+            works.send_replace(Activity::Idle);
+            sleep(REST / 2).await;
+            works.send_replace(Activity::Failed("Stopped"));
+            sleep(REST * 2).await;
+        };
+        tokio::join!(follow(changes, true, &reports), played);
+        assert_eq!(activity(&mut messages), SessionActivity::Working);
+        assert_eq!(activity(&mut messages), SessionActivity::NeedsYou);
+        assert!(messages.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_session_waits_for_the_person_only_when_its_turn_is_over() {
-        let works = watch::Sender::new(false);
+        let works = watch::Sender::new(Activity::Starting);
         let (reports, mut messages) = reports(Some("task"));
         let followed = follow(works.subscribe(), true, &reports);
         let played = async move {
             sleep(REST * 2).await;
             for rest in [REST / 2, REST * 2, REST / 2] {
-                works.send_replace(true);
+                works.send_replace(Activity::Working);
                 sleep(Duration::from_secs(30)).await;
-                works.send_replace(false);
+                works.send_replace(Activity::Idle);
                 sleep(rest).await;
             }
         };
@@ -738,7 +885,7 @@ mod tests {
     #[tokio::test]
     async fn a_resumed_conversation_waits_for_input() {
         let (reports, mut messages) = reports(Some("task"));
-        let (works, working) = watch::channel(false);
+        let (works, working) = watch::channel(Activity::Starting);
         drop(works);
         follow(working, false, &reports).await;
         assert_eq!(activity(&mut messages), SessionActivity::Idle);

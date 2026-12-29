@@ -16,7 +16,9 @@ use vapor_proto::shepherd_sweep::{
 };
 use vapor_proto::{ProviderKind, TaskState, TrackedPrAction};
 
-use crate::landing::{CONFLICTING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING};
+use crate::landing::{
+    CONFLICTING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING, WORKFLOW_ACTION,
+};
 use crate::secrets::redact_secrets;
 
 /// Grace window before a newly launched session counts as stuck in Launching.
@@ -249,6 +251,7 @@ fn landing_is_actionable(landing: &LandingFact, live: bool, input: &SweepInput) 
     overdue
         || landing.cancel_requested
         || landing.detail == CONFLICTING
+        || landing.detail == WORKFLOW_ACTION
         || (is_failed_or_blocked_landing(&landing.phase, false) && landing.detail != RERUN_PENDING)
 }
 
@@ -264,6 +267,7 @@ fn landing_next_step(landing: &LandingFact, live: bool) -> &'static str {
             "Checks passed on retry, but the branch has merge conflicts. Check `vapor land --list` and verify the conflicts on GitHub."
         }
         CONFLICTING => "Check `vapor land --list` and verify the merge conflicts on GitHub.",
+        WORKFLOW_ACTION => "Inspect the workflow on GitHub. Vapor keeps watching the pull request.",
         RERUN_INCOMPLETE => {
             "Retry results are incomplete. Compare `vapor land --list` with the jobs on GitHub."
         }
@@ -1875,6 +1879,11 @@ mod tests {
         input.landings[0].detail.clear();
         input.landings[0].phase = "checking".into();
         assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].detail = WORKFLOW_ACTION.into();
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+        assert!(report.findings[0].next_step.contains("workflow"));
+        input.landings[0].detail.clear();
         input.landings[0].next_poll_secs = Some(input.now_secs - input.stale_after_secs);
         let report = evaluate_session_sweep(&input);
         assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);

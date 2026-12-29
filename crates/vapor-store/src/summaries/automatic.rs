@@ -150,6 +150,7 @@ pub enum SummaryResult {
     Published,
     Model,
     Capacity,
+    Credits,
     Login,
     Price,
     Meter,
@@ -487,6 +488,7 @@ impl VaporStore {
             SummaryResult::Published => "",
             SummaryResult::Model => "model",
             SummaryResult::Capacity => "capacity",
+            SummaryResult::Credits => "credits",
             SummaryResult::Login => "login",
             SummaryResult::Price => "price",
             SummaryResult::Meter => "meter",
@@ -860,6 +862,8 @@ fn a_summary_warning_needs_an_hour_of_waiting_without_a_publication() {
     db.note_summary(&job, SummaryResult::EstimateLimit, 8600)
         .unwrap();
     assert_eq!(delay(8600).as_deref(), Some("turn-limit"));
+    db.note_summary(&job, SummaryResult::Credits, 8600).unwrap();
+    assert_eq!(delay(8600).as_deref(), Some("credits"));
     db.note_summary(&job, SummaryResult::Published, 8601)
         .unwrap();
     db.note_summary(&job, SummaryResult::Meter, 8602).unwrap();

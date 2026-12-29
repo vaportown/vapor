@@ -819,6 +819,10 @@ impl Part for Sessions {
         self.told.contains(key)
     }
 
+    fn closed_session(&self, key: &str) -> Option<&Session> {
+        self.closed.iter().find(|session| session.id == key)
+    }
+
     fn tiles(&self, home: &Home, cx: &Cx) -> Tiles {
         self.wall(home, cx)
     }

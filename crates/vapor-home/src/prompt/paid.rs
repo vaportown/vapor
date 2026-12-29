@@ -168,15 +168,16 @@ impl Paid {
                 } else {
                     "ZDR · Hosts may keep data for safety."
                 };
-                let continuation = if quote.review.continue_turns {
-                    "on"
+                let steps = if !quote.review.continue_turns {
+                    format!("≤{} steps/prompt · continuation off", quote.steps)
+                } else if width < 60 {
+                    format!("≤{} steps · A retry may cost extra", quote.steps)
                 } else {
-                    "off"
+                    format!(
+                        "≤{} steps/prompt · continuation on · A retry may cost extra",
+                        quote.steps
+                    )
                 };
-                let steps = format!(
-                    "≤{} steps/prompt · continuation {continuation}",
-                    quote.steps
-                );
                 if id.width() > usize::from(Head::room(cx.width)) {
                     show(Tone::Title, id);
                 }

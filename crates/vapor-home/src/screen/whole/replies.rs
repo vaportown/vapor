@@ -933,6 +933,7 @@ fn opencode_latest_follows_a_finished_session_and_an_interrupted_turn() {
         screen.frame();
         screen.read_session("s0".into());
         screen.frame();
+        assert!(actions(screen.effects()).is_empty());
         let mut recent = Recent {
             session: "s0".into(),
             seq: 1,
@@ -973,6 +974,111 @@ fn opencode_latest_follows_a_finished_session_and_an_interrupted_turn() {
                     "{cols}\n{shown}"
                 );
             }
+            let ms = 1000 * recent.seq;
+            press(&mut screen, Code::Tab, ms + 100);
+            let history = text(&mut screen);
+            assert!(
+                history.contains("SUMMARY")
+                    && history.contains(reply)
+                    && history.contains("Test the fix"),
+                "{cols}\n{history}"
+            );
+            press(&mut screen, Code::Tab, ms + 200);
+            if kind == MomentKind::Update {
+                assert!(text(&mut screen).contains(reply));
+            }
+            press(&mut screen, Code::Tab, ms + 300);
+            let saved = screen.save(None).home.unwrap();
+            assert!(saved.recent.is_empty());
+            assert!(saved.session("s0").unwrap().summary.is_empty());
         }
     }
+}
+
+// [sessions.live] A visible row needs the latest turn even before it is opened.
+#[test]
+fn opencode_done_rows_request_a_preview_for_the_local_summary() {
+    for cols in [40, 60, 80] {
+        let mut home = sample::busy();
+        home.needs.clear();
+        home.chapters.clear();
+        home.recent.clear();
+        home.sessions.truncate(1);
+        let session = &mut home.sessions[0];
+        session.client = Client::OpenCode;
+        session.state = SessionState::Done;
+        session.summary.clear();
+        let mut screen = opened(home, true, cols, 40);
+        screen.frame();
+        screen.settle(1_000);
+        assert!(
+            screen.effects().iter().any(|effect| matches!(
+                effect, Effect::Ask(_, HomeRequest::Look { sessions, detail: false, .. })
+                    if sessions == &["s0"]
+            )),
+            "{cols}\n{}",
+            text(&mut screen)
+        );
+        let preview = serde_json::from_value(serde_json::json!({
+            "session":"s0", "seq":1,
+            "moments":[{"kind":"said","at":sample::NOW,"text":"**Build passed.**\n\nDetails below."}]
+        })).unwrap();
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version: screen.home.version + 1,
+                recent: vec![preview],
+                ..HomeChange::default()
+            }))),
+            2_000,
+        );
+        let shown = text(&mut screen);
+        assert!(
+            shown.contains("Build passed.") && !shown.contains("Details below."),
+            "{cols}\n{shown}"
+        );
+    }
+}
+
+// [sessions.live] Closed results arrive separately from the live sessions.
+#[test]
+fn opencode_closed_rows_request_a_preview_without_reopening() {
+    let mut home = sample::quiet();
+    home.recently_closed = 1;
+    let mut session = sample::busy().sessions.remove(0);
+    session.client = Client::OpenCode;
+    session.state = SessionState::Closed;
+    session.summary.clear();
+    let mut screen = opened(home, true, 60, 32);
+    screen.frame();
+    screen.move_to(Which::Sessions);
+    screen.stale = true;
+    screen.frame();
+    let request = press(&mut screen, Code::Enter, 1000)
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(n, HomeRequest::FindClosed { .. }) => Some(n),
+            _ => None,
+        })
+        .unwrap();
+    let found = HomeReply::Found {
+        sessions: vec![session],
+        chapters: Vec::new(),
+    };
+    screen.daemon(FromDaemon::Reply(request, found), 1500);
+    screen.frame();
+    screen.settle(2000);
+    let effects = screen.effects();
+    assert!(
+        effects.iter().any(|effect| matches!(
+            effect, Effect::Ask(_, HomeRequest::Look { sessions, detail: false, .. })
+                if sessions == &["s0"]
+        )),
+        "{}",
+        text(&mut screen)
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Ask(_, HomeRequest::Open { .. })))
+    );
 }

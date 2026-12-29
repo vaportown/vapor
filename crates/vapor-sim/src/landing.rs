@@ -263,6 +263,7 @@ impl Forge {
             auto_merge: self.auto_merge.is_some(),
             in_merge_queue: false,
             conflicting: false,
+            action_required: Some(false),
             review: self.review,
         }
     }
@@ -544,6 +545,10 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                             assert!(!state.required_ready, "seed {seed}");
                         }
                         NotifyKind::NoChecks => assert!(truth.is_empty(), "seed {seed}"),
+                        NotifyKind::WorkflowAction => {
+                            assert_eq!(forge.state, PrState::Open, "seed {seed}");
+                            assert!(!state.required_ready, "seed {seed}");
+                        }
                         NotifyKind::MergeFailed | NotifyKind::Conflicting => {}
                     }
                     // The inbox keeps the first message under a key, as the store does.
@@ -767,6 +772,7 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
         auto_merge: false,
         in_merge_queue: false,
         conflicting: false,
+        action_required: Some(false),
         review: None,
     };
     let passing = |pr: &PrView| CommitChecks {
@@ -810,6 +816,7 @@ fn a_persons_replacement_auto_merge_survives_cancellation() {
         auto_merge: false,
         in_merge_queue: false,
         conflicting: false,
+        action_required: Some(false),
         review: None,
     };
     let checks = CommitChecks {

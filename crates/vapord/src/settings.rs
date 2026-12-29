@@ -339,6 +339,9 @@ fn summary_note(issue: &str) -> String {
         "meter" => "Vapor needs a current usage reading.",
         "model" => "No login offers this model and effort.",
         "capacity" => "No idle login has enough usage left.",
+        "credits" => {
+            "Vapor skips a Codex login that could spend paid credits, and no other login can write."
+        }
         "unavailable" => "Vapor couldn't verify the last summary.",
         _ => "Vapor needs a completed turn.",
     };
@@ -351,6 +354,16 @@ fn summary_note(issue: &str) -> String {
 
 pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
     matches!(Current::new(state).value(setting), Ok((Some(true), _)))
+}
+
+/// A failed settings read must not silently disable a checkout's reserve.
+pub(crate) fn shepherd_active(state: &DaemonState) -> Result<bool, String> {
+    if is_disabled_by_env(Setting::Shepherd) {
+        return Ok(false);
+    }
+    Current::new(state)
+        .stored(Setting::Shepherd)
+        .map(|(on, _)| on == Some(true))
 }
 
 pub(crate) fn local_model(state: &DaemonState) -> Option<String> {
@@ -1070,6 +1083,11 @@ mod tests {
             ("turn-limit", "exceeds", "every minute"),
             ("budget", "daily", "00:00 UTC"),
             ("overrun", "cost more", "00:00 UTC"),
+            (
+                "credits",
+                "Vapor skips a Codex login that could spend paid credits, and no other login can write.",
+                "every minute",
+            ),
         ] {
             let note = summary_note(issue);
             assert!(note.contains(reason) && note.contains(retry), "{note}");
