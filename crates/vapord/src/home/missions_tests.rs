@@ -1699,7 +1699,10 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     assert!(!notice.failed);
     assert_eq!(
         notice.text,
-        format!("Mission finished\n{records}TOKEN=[redacted] DNS propagation verified.")
+        format!(
+            "{}\n{records}TOKEN=[redacted] DNS propagation verified.",
+            vapor_core::missions::stop::COMPLETION_TITLE
+        )
     );
     let shown = read(&state, &[], &needs);
     let row = shown.iter().find(|m| m.id == id).unwrap();

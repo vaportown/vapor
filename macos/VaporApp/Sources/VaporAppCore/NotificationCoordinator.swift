@@ -205,7 +205,7 @@ public final class NotificationCoordinator {
         case .review:
             subtitle = need.failed ? "Needs review" : "Ready for review"
         case .missionResult:
-            subtitle = need.failed ? "Mission failed" : "Mission finished"
+            subtitle = need.failed ? "Mission failed" : "Mission result"
         case .unknown:
             subtitle = "Needs attention"
         }
