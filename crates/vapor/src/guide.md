@@ -56,6 +56,7 @@ Vapor checks possible questions on this machine. Choose Local question hints dur
 - `vapor ask "<question>"` asks and waits, then prints the answer as JSON. Add `--choice <option>` two or more times for a choice, and `--many` to allow several answers. The person can also answer in their own words. Then `resolution.action` is `reply`, and `resolution.text` has the answer. With `--many`, the options that they chose come first, each on its own line.
 - The exit code says what happened: 0 answered, 2 the wait ran out, 3 the question expired, 4 it was withdrawn or replaced, and 5 the person dismissed it.
 - A shell tool may stop a long wait. Use `--key <key>` to find the same open question when you ask again. Changing it creates a new ID and tells the earlier caller that the question was replaced.
+- Put the question first, in one short sentence, and its background after it. The list under **Needs you** shows only the start of a long text.
 - Use `--no-wait` to return at once. Add `--expires-at <UTC timestamp>` to keep the question open after the session ends until the person answers or the deadline passes.
 - Say what you did, and what went wrong, in your last message. Put a long report into a Markdown file in the project, and name the file there.
 - The person answers under **Needs you**. `vapor notification ls` lists what your session has waiting there. The open Vapor screen tells Rex when a request arrives, so leave the tab badge to Rex.
@@ -260,6 +261,14 @@ With **Approve routine permissions** on, Vapor answers the trust question for th
 - Run `vapor sessions resume <id>` only when the person asks. A Vapor session ID reopens a closed session from any client if it has a saved conversation. An earlier ID of a Claude conversation leads to where it went on. If the agent went on in more than one copy, the command lists them, and the person picks one. Without an ID, the command lists only lost Claude sessions with saved conversations. `--all` reopens that list.
 - Reopening a session keeps its model, effort, permission mode, and limits on automatic help even when Rex recovery is off. If the session has no saved limits, the preview says it will run with the person's current settings.
 - The person can switch automatic help off. `--no-primer` or `VAPOR_PRIMER=0` drops the note that points here. `--no-auto-approve`, `--no-auto-continue`, and `--no-auto-followup` stop the matching behavior. `--approvals review` asks the person about each request, and `--approvals off` asks without a judge. Either flag also stops follow-ups for that session.
+
+## When a credential shows up in your output
+
+- `VAPOR_SESSION_TOKEN`, `VAPOR_SESSION_CREDENTIAL`, and `VAPOR_SESSION_LINK_CREDENTIAL` belong to this session. They work only in programs that run in it, and stop working when it ends. A copy in a transcript, a log, or a terminal needs no revocation and no question. Go on with your work.
+- Assume that any other credential works, including `VAPOR_AUTH_TOKEN`, unless you can show that it is made up, has stopped working, or is meant to be public. Keep its value out of later output and new commits, and take it out of unpushed ones before you push. Leave the person's own copy, such as a `.env` file, as it is. Name the credential in your last message, so the person can decide whether to replace it.
+- Find out whether others can read the value, for example in a pushed commit, a CI log, an upload, or a message. If they can, report it at once. In a mission, use `vapor mission log --problem "TEXT"`. Elsewhere, use `vapor ask --no-wait --expires-at <UTC timestamp> "<question>"`, so the question stays open after your session ends.
+- Look for the value without printing it. Let the command read it from its file or variable, and print only file names and commit IDs. A commit that was pushed once stays readable after a later push replaced it.
+- To see which variables are set, print only their names with `awk 'BEGIN { for (name in ENVIRON) print name }'`.
 
 ## Vapor Browser
 

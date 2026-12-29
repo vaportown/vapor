@@ -731,29 +731,38 @@ async fn a_session_s_tokens_go_only_to_its_own_wrapper() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_session_s_token_counts_only_from_its_own_programs() {
-    let (wrapper, agent) = wrapper_and_agent();
+    let (mut wrapper, agent) = wrapper_and_agent();
     let state = daemon_with_a_session(wrapper.id()).await;
     let (_, token) = state.tokens().issue("wrapper-1", "r").unwrap().unwrap();
-    for (to, body) in [
+    let requests = [
         (
             ("POST", "/v2/notifications"),
             json!({"request_id": "q1", "title": "May I?"}),
         ),
         (("POST", "/v1/mission"), json!({"do": "list", "all": false})),
         (("GET", "/v1/history/auto-summaries/check"), Value::Null),
-    ] {
+    ];
+    for (to, body) in &requests {
         for (peer, counts) in [
             (Peer::Process(agent), true),
             (Peer::Process(std::process::id()), false),
             (Peer::Process(1), false),
             (Peer::Unknown, false),
         ] {
-            let (status, said) = send(&state, to, Some(&token), peer, &body).await;
+            let (status, said) = send(&state, *to, Some(&token), peer, body).await;
             let expected = if counts { 200 } else { 403 };
             assert_eq!(status, expected, "{to:?} {peer:?} {said}");
         }
     }
-    end(wrapper);
+    // The session ends, and its agent runs on until this input closes.
+    let _input = wrapper.stdin.take();
+    wrapper.kill().unwrap();
+    wrapper.wait().unwrap();
+    assert_ne!(vapor_os::process::is_alive(agent), Some(false));
+    for (to, body) in &requests {
+        let (status, said) = send(&state, *to, Some(&token), Peer::Process(agent), body).await;
+        assert_eq!(status, 403, "{to:?} {said}");
+    }
 }
 
 /// A client runs in a terminal of its own, and what it starts can outlive it.
