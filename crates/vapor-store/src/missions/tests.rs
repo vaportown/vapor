@@ -792,6 +792,150 @@ fn a_pause_holds_only_the_missions_message_until_resume() {
     assert_eq!(claim(), None);
 }
 
+fn waiting_instruction(db: &VaporStore) -> (String, String) {
+    let mut pending = step(&start(db, "tell"));
+    let key = format!("mission/{}/1", pending.id);
+    pending.manager = serde_json::json!({
+        "workers": [{
+            "name": "w1", "session": "worker", "stage": "open", "ran": true, "owes": true,
+            "tell": {"key": key, "at": NOW, "text": "Check the download."}
+        }]
+    })
+    .to_string();
+    assert!(db.step_mission(HOST, &pending, NOW).unwrap());
+    let put = crate::landings::InboxPut {
+        id: &key,
+        session: "worker",
+        wrapper_session: "wrapper",
+        text: "Check the download.",
+        source: "mission",
+    };
+    assert!(db.inbox_put(&put, NOW).unwrap());
+    (pending.id, key)
+}
+
+// The manager saw no receipt, so it closed the old pane before reopening.
+fn timeout_step(db: &VaporStore, id: &str, key: &str, now: Secs) -> MissionStep {
+    let mut reopen = step(&db.mission_record(id).unwrap().unwrap());
+    assert_eq!(
+        db.mission_delivery("worker", key, now).unwrap(),
+        Delivery::Unconfirmed
+    );
+    reopen.manager = serde_json::json!({
+        "workers": [{
+            "name": "w1", "session": "worker", "ran": true,
+            "stage": {"ended": {"why": "again", "closing": true}},
+            "tell": {"key": key, "at": NOW, "text": "Check the download."}
+        }]
+    })
+    .to_string();
+    reopen
+}
+
+// [missions.recover] A paused worker can receive old text just before cleanup.
+#[test]
+fn worker_timeout_retains_a_fresh_claim_or_receipt_on_an_old_instruction() {
+    for confirmed in [false, true] {
+        let db = store();
+        let (_, key) = waiting_instruction(&db);
+        let now = NOW + crate::landings::INBOX_KEEP_SECS;
+        assert_eq!(db.inbox_claim("wrapper", now).unwrap().unwrap().0, key);
+        let expected = if confirmed {
+            assert!(db.inbox_settle("wrapper", &key, "sent", now).unwrap());
+            Delivery::Delivered
+        } else {
+            Delivery::Claimed
+        };
+        let prune = |id: &str, at| {
+            let put = crate::landings::InboxPut {
+                id,
+                session: "other",
+                wrapper_session: "other-wrapper",
+                text: "News.",
+                source: "msg",
+            };
+            assert!(db.inbox_put(&put, at).unwrap());
+            db.mission_delivery("worker", &key, at).unwrap()
+        };
+        assert_eq!(prune("msg/1", now + 1), expected);
+        assert_eq!(
+            prune("msg/2", now + crate::landings::INBOX_KEEP_SECS + 1),
+            Delivery::Unconfirmed
+        );
+    }
+}
+
+// [missions.recover] [missions.turn]
+#[test]
+fn worker_timeout_cannot_repeat_an_instruction_claimed_before_the_save() {
+    for (age, confirmed) in [(120, false), (120, true), (210, true)] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        let now = NOW + age;
+        let reopen = timeout_step(&db, &id, &key, now);
+        let (claimed, _) = db.inbox_claim("wrapper", now).unwrap().unwrap();
+        assert_eq!(claimed, key);
+        if confirmed {
+            assert!(db.inbox_settle("wrapper", &key, "sent", now).unwrap());
+        }
+        assert!(!db.step_mission(HOST, &reopen, now).unwrap());
+        if !confirmed {
+            assert!(db.inbox_settle("wrapper", &key, "sent", now).unwrap());
+        }
+        assert_eq!(
+            db.mission_delivery("worker", &key, now).unwrap(),
+            Delivery::Delivered
+        );
+        assert_eq!(db.inbox_claim("wrapper", now).unwrap(), None);
+    }
+}
+
+// [missions.recover] A slow wrapper can confirm after its claim expired.
+#[test]
+fn worker_timeout_cannot_repeat_an_instruction_confirmed_after_expiry() {
+    for closing in [false, true] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+        let now = NOW + crate::landings::INBOX_CLAIM_SECS;
+        let mut reopen = timeout_step(&db, &id, &key, now);
+        if closing {
+            // The receipt races the next save, after the first close request.
+            assert!(db.step_mission(HOST, &reopen, now).unwrap());
+            reopen = step(&db.mission_record(&id).unwrap().unwrap());
+        }
+        assert!(db.inbox_settle("wrapper", &key, "sent", now).unwrap());
+        assert!(!db.step_mission(HOST, &reopen, now).unwrap());
+    }
+}
+
+// [missions.recover] An unrelated message cannot hold up an undelivered instruction.
+#[test]
+fn worker_timeout_keeps_the_fallback_before_a_claim_or_after_failure() {
+    for failed in [false, true] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        if failed {
+            assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+            assert!(db.inbox_settle("wrapper", &key, "failed", NOW).unwrap());
+        }
+        let now = NOW + 120;
+        let reopen = timeout_step(&db, &id, &key, now);
+        let other = crate::landings::InboxPut {
+            id: "msg/1",
+            session: "worker",
+            wrapper_session: "other",
+            text: "News.",
+            source: "msg",
+        };
+        assert!(db.inbox_put(&other, now).unwrap());
+        assert!(db.inbox_claim("other", now).unwrap().is_some());
+        assert!(db.inbox_settle("other", other.id, "sent", now).unwrap());
+        assert!(db.step_mission(HOST, &reopen, now).unwrap());
+        assert_eq!(db.inbox_claim("wrapper", now).unwrap(), None);
+    }
+}
+
 // [missions.stop] [missions.limit] A check that failed starts a turn, as an instruction does.
 #[test]
 fn text_about_a_failed_check_waits_while_its_workers_mission_does() {
