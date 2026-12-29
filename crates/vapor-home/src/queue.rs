@@ -978,11 +978,21 @@ impl Queue {
         self.writing && shown.choice() == Some(Choice::Write)
     }
 
-    /// Up and Down have other rows of choices to reach before they leave the item.
-    fn wraps(&self, shown: &Shown<'_>, cx: &Cx) -> bool {
+    /// The choice in another row that Up or Down leads to. Without one, the key isn't about the
+    /// choices. Both the key and the words that name it ask here, so they agree.
+    fn arrow(&self, shown: &Shown<'_>, code: Code, cx: &Cx) -> Option<Choice> {
         let need = shown.need;
-        let lines = pills(need, &shown.choices, None, self.ticks(need), cx);
-        !self.edits(shown) && ChoiceRows::new(&lines).wraps()
+        let sends = self.hears(need) && self.voice.sends();
+        // Show all can hide a draft. Keep it for the reader without taking its arrows.
+        if sends || self.edits(shown) || !self.can_choose(shown, cx) {
+            return None;
+        }
+        let lines = pills(need, &shown.choices, shown.on, self.ticks(need), cx);
+        let rows = ChoiceRows::new(&lines);
+        // A text-only reply has a field in place of its first pill.
+        let tap = rows.tap(rows.step(code)?);
+        let mut choices = shown.choices.iter().copied();
+        choices.find(|choice| target(*choice, need) == tap.0)
     }
 
     /// Enter sends what the person wrote or said, and the last row says so.
@@ -1392,11 +1402,12 @@ impl Part for Queue {
             }
             lines.append(&mut open);
             if cx.tall && at + 1 < view.end {
-                let keys = match shown.on {
-                    _ if !self.wraps(&shown, cx) => "↑↓ switch · L later",
-                    // Before the first choice, Up goes to the item above.
-                    None => "↓ choose · L later",
-                    Some(_) => "↑↓ choose · L later",
+                let arrows = [Code::Up, Code::Down];
+                let keys = match arrows.map(|code| self.arrow(&shown, code, cx).is_some()) {
+                    [true, true] => "↑↓ choose · L later",
+                    [true, false] => "↑ choose · L later",
+                    [false, true] => "↓ choose · L later",
+                    [false, false] => "↑↓ switch · L later",
                 };
                 lines.push(next(items.len() - at - 1, keys, cx));
             }
@@ -1500,8 +1511,15 @@ impl Part for Queue {
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
             Some(Choice::Open) if need.session.is_none() => ("Mission details".into(), "↵ open"),
             Some(Choice::Open) => ("The session".into(), "↵ open"),
-            None if self.wraps(&shown, cx) => ("Choose an answer".into(), "←↓→ choose"),
-            None => ("Choose an answer".into(), "←→ choose"),
+            None => {
+                let down = self.arrow(&shown, Code::Down, cx).is_some();
+                let keys = if down {
+                    "←↓→ choose"
+                } else {
+                    "←→ choose"
+                };
+                ("Choose an answer".into(), keys)
+            }
         };
         let least = does.width().min(TITLE);
         let mut left = vec![
@@ -1715,22 +1733,11 @@ impl Part for Queue {
         let last = shown.choices.len() - 1;
         let to = |on: usize| (Some(shown.choices[on.min(last)]), false);
         let before = shown.on.map_or(0, |on| on.saturating_sub(1));
-        // Show all can hide a draft. Keep it for the reader without taking its arrows.
-        let editing = self.edits(&shown);
-        if chooses && !sends && !editing && !key.shift && matches!(key.code, Code::Up | Code::Down)
+        if !key.shift
+            && let Some(choice) = self.arrow(&shown, key.code, cx)
         {
-            let lines = pills(need, &shown.choices, shown.on, self.ticks(need), cx);
-            let rows = ChoiceRows::new(&lines);
-            if let Some(next) = rows.step(key.code) {
-                // A text-only reply has a field in place of its first pill.
-                let tap = rows.tap(next);
-                self.on = shown
-                    .choices
-                    .iter()
-                    .copied()
-                    .find(|c| target(*c, need) == tap.0);
-                return Did::Done;
-            }
+            self.on = Some(choice);
+            return Did::Done;
         }
         match (key.code, self.reads(&shown, cx)) {
             // The loop holds back Enter alone while an item is new, so no other key may do this.
