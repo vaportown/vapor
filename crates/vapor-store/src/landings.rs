@@ -336,6 +336,24 @@ pub struct InboxRow {
     pub delivery_mode: MessageDeliveryMode,
 }
 
+impl InboxRow {
+    /// [land.commit] The watch and withdrawal key of a request to review again.
+    /// A numeric recall key warns that GitHub could not confirm cancellation.
+    pub fn review_warning(&self) -> Option<(&str, &str)> {
+        if self.source != "landing-recall" {
+            return None;
+        }
+        let (id, key) = self.id.strip_prefix("landing-recall/")?.split_once('/')?;
+        Some((id, key.strip_prefix("review-")?))
+    }
+
+    /// [missions.limit] Pull request and monitor updates that wait with a
+    /// mission worker. A failed cancellation can need attention at any time.
+    pub fn is_worker_wake(&self) -> bool {
+        matches!(self.source.as_str(), "landing" | "monitor") || self.review_warning().is_some()
+    }
+}
+
 fn opt_u64(row: &SqlRow, idx: usize) -> Option<u64> {
     row.0
         .get(idx)
@@ -1515,8 +1533,7 @@ impl VaporStore {
                 let told = match row.source.as_str() {
                     "mission" => crate::missions::may_tell(conn, &row.session, &row.id, now)?,
                     "work" => crate::work::delivery::may_tell(conn, row, now)?,
-                    // A check that failed or a monitor wake gives a worker something to do too.
-                    "landing" | "monitor" => !crate::missions::rests(conn, &row.session, now)?,
+                    _ if row.is_worker_wake() => !crate::missions::rests(conn, &row.session, now)?,
                     _ => true,
                 };
                 if !told {

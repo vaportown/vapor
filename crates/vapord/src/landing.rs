@@ -2213,19 +2213,6 @@ fn notice_key(id: &str) -> Option<(&str, &str)> {
     ))
 }
 
-// [land.commit] A numeric recall key means that GitHub could not confirm
-// cancellation. That warning can outlive the watch. Only review-N expires.
-fn review_warning(message: &InboxRow) -> Option<(&str, &str)> {
-    if message.source != "landing-recall" {
-        return None;
-    }
-    let (id, key) = message
-        .id
-        .strip_prefix("landing-recall/")?
-        .split_once('/')?;
-    Some((id, key.strip_prefix("review-")?))
-}
-
 fn review_needed(row: &LandingRow, record: &str, key: &str) -> bool {
     let number = match key.split_once("/to/") {
         Some((number, recipient)) if recipient == record => number,
@@ -2274,7 +2261,7 @@ pub(crate) fn plan_inbox(
     for (at, row) in waiting.iter().enumerate() {
         if let Some((id, _)) = notice_key(&row.id)
             .filter(|_| row.source == MESSAGE_SOURCE)
-            .or_else(|| review_warning(row))
+            .or_else(|| row.review_warning())
         {
             lines.entry(id).or_default().push(at);
         }
@@ -2292,7 +2279,7 @@ pub(crate) fn plan_inbox(
         let mut review = None;
         rows.retain(|&at| {
             let message = &waiting[at];
-            if let Some((_, key)) = review_warning(message) {
+            if let Some((_, key)) = message.review_warning() {
                 if !row
                     .as_ref()
                     .is_some_and(|watch| review_needed(watch, &message.session, key))
