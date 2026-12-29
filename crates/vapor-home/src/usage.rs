@@ -1163,9 +1163,9 @@ impl Usage {
         }
         // Without any curve, a list that needs one more row for a tight five hours scrolls.
         let rows = usize::from(cx.rows);
-        let fits = |apart| rest(apart) + groups <= rows;
-        if !self.whole || fits(false) {
-            return (Above::Nothing, thumbs && fits(true));
+        let fits = |own: usize, apart: bool| rest(apart) + own <= rows;
+        if fits(groups, false) {
+            return (Above::Nothing, thumbs && fits(usual, true));
         }
         let low = |above: &Above| is_low(above) && 3 * above.rows() <= rows;
         let form = forms.into_iter().find(low);
@@ -1908,9 +1908,9 @@ impl Part for Usage {
         }
         let rates = usage.rates.filter(|_| cx.width >= RATE_WIDTH);
         let usual = RATE_WIDTH + GAP;
-        // In a single row that is narrow, shorter words leave room for the curve.
+        // In a single row that is narrow, shorter words leave room for the curve or the button.
         let narrow = BRIEF + curve::LEAST..usual + curve::LEAST;
-        let brief = rows == 1 && usage.curve.is_some() && narrow.contains(&cx.width);
+        let brief = rows == 1 && narrow.contains(&cx.width);
         let beside = match rates {
             Some(_) if brief => cx.width - BRIEF,
             Some(_) => cx.width.saturating_sub(usual),

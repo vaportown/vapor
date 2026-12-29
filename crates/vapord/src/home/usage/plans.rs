@@ -538,7 +538,7 @@ mod tests {
         fn new() -> Self {
             let home = crate::TempDir::new("vapor-plans");
             vapor_test_support::write_ready_script(
-                &home.join("claude"),
+                home.join("claude"),
                 r#"#!/bin/sh
 [ "$1" != auth ] || exec cat "$CLAUDE_CONFIG_DIR/status.json"
 exec cat "$CLAUDE_CONFIG_DIR/usage.json"
