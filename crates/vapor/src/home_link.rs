@@ -445,7 +445,7 @@ async fn start_again(marker: &str, installation: Option<ScreenInstall>) -> Strin
             command
                 .args(std::env::args_os().skip(1))
                 .env(RESTARTED, marker);
-            vapor_os::terminal::pass_desktop_motion(&mut command);
+            vapor_os::terminal::pass_desktop_pipes(&mut command);
             vapor_os::update::exec(&mut command)
         }
         Err(error) => error,
