@@ -804,10 +804,15 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
         return Vec::new();
     }
     let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
-    // The heading says the same of each client. A login that nothing can use may have some left.
+    // The heading says the same of each client. A login that the forecast leaves out can have
+    // some left.
+    let counted = |login: &Login| {
+        let separate = files(login) == Some(Files::Separate);
+        is_usable(login) && limit(login).is_some() && !login.by_name && !separate
+    };
     let empty = |login: &Login| {
         let none = limit(login).is_some_and(|limit| limit.left == 0);
-        is_usable(login) || login.state == LoginState::Empty || none
+        counted(login) || login.state == LoginState::Empty || none
     };
     let says = match says.strip_prefix("Empty") {
         Some(rest) if usage.logins.iter().all(empty) => format!("All empty{rest}"),
@@ -1916,7 +1921,7 @@ impl Part for Usage {
             Some(_) => cx.width.saturating_sub(usual),
             None => cx.width,
         };
-        let under = usage.curve.is_some() && beside < CHART && rows > 1;
+        let under = beside < CHART && rows > 1;
         let (cells, high) = match under {
             true => (cx.width, rows - 1),
             false => (beside, rows),
@@ -1928,16 +1933,25 @@ impl Part for Usage {
             }
             Some(curve) => vec![curve::row(curve, cells)],
             None => {
-                let says = match has_curve(home) && cells >= WORDS {
-                    true => too_soon(cells),
+                let shows = vec![Piece::new(Tone::Changed, "Show usage")];
+                // The button stays, and the sentence joins it where both have room.
+                let mut both: Vec<_> = match has_curve(home) {
+                    true => too_soon(cells).into_iter().map(|line| line.left).collect(),
                     false => Vec::new(),
                 };
-                let says = says.into_iter().map(|line| line.left);
-                let shows = vec![Piece::new(Tone::Changed, "Show usage")];
-                match says.len() {
-                    0 if cells < 10 => Vec::new(),
-                    lines if lines > high => vec![shows],
-                    _ => says.chain([shows]).take(high).collect(),
+                match both.last_mut() {
+                    Some(says) if high == 1 => {
+                        says.push(Piece::new(Tone::Dim, " · "));
+                        says.extend(shows.clone());
+                    }
+                    _ => both.push(shows.clone()),
+                }
+                let fits = |row: &Vec<Piece>| {
+                    row.iter().map(Piece::width).sum::<usize>() <= usize::from(cells)
+                };
+                match both.len() <= high && both.iter().all(fits) {
+                    true => both,
+                    false => [shows].into_iter().filter(fits).collect(),
                 }
             }
         };
@@ -2056,7 +2070,10 @@ impl Part for Usage {
             None => above,
             // What an open login says comes before the curve, which gets lower or goes.
             Some(_) => {
-                let used = lines.len() + 1 + last.len();
+                // An empty row sets the last rows apart, unless one stands there already.
+                let ends = [lines.last(), last.first()].into_iter().flatten();
+                let empty = ends.filter(|line| is_blank(line)).count();
+                let used = lines.len() + last.len() + 1 - empty;
                 let forms = Above::forms(home, cx).into_iter();
                 let mut forms = forms.skip_while(|form| *form != above);
                 let fits = |form: &Above| form.rows() + used <= self.most(*form, cx);

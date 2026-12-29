@@ -261,8 +261,9 @@ pub(super) fn returns(at: Secs, cx: &Cx) -> [String; 2] {
         None if day(at) == day(cx.now) => {
             format!("back {}", about.rsplit(' ').next().unwrap_or(&about))
         }
+        // The same day as in the long form.
         None => {
-            let time = forecast::clock(at, cx.now, cx.utc_offset);
+            let time = forecast::when(at, cx.now, cx.utc_offset);
             format!("back {}", without_hour(&time))
         }
     };

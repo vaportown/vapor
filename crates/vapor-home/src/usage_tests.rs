@@ -728,6 +728,44 @@ fn nothing_that_a_login_says_gives_way_to_the_curve() {
     }
 }
 
+// [usage.line]
+#[test]
+fn the_curve_above_an_open_login_takes_every_row_that_is_free() {
+    let mut lower = 0;
+    for home in [busy(), crate::sample::nine()] {
+        let mut without = home.clone();
+        without.usage.curve = None;
+        for width in 22..WIDE {
+            for rows in 8..60 {
+                let pane = Cx {
+                    rows,
+                    room: Some(rows),
+                    ..cx(width)
+                };
+                let mut part = Usage {
+                    whole: true,
+                    ..Usage::default()
+                };
+                let high = |part: &Usage| {
+                    let count = |home| curves(&part.lines(home, &pane));
+                    count(&home) - count(&without)
+                };
+                let most = high(&part);
+                let id = home.usage.logins[0].id.clone();
+                part.tap(&Tap(format!("login {id}")), &home, &pane);
+                let (high, used) = (high(&part), part.lines(&home, &pane).len());
+                // The least curve has its days in the same row, so the next one needs two more.
+                if (1..most).contains(&high) {
+                    let next = if high == 1 { 2 } else { 1 };
+                    assert!(used + next > rows.into(), "{width}x{rows} {high} {used}");
+                    lower += 1;
+                }
+            }
+        }
+    }
+    assert!(lower > 200, "{lower}");
+}
+
 // [usage.line] Nobody can tell a missing chart from a broken one, so the panel says when it
 // comes.
 #[test]
@@ -915,6 +953,22 @@ fn heading(part: &Usage, home: &Home, width: u16) -> String {
     head.rows(width, false, false)[0].text()
 }
 
+// [usage.line] [usage.login] The heading and the login's row can each show another form of it.
+#[test]
+fn every_form_of_a_return_names_the_same_day() {
+    let name = |says: &str| {
+        let is_name = |word: &&str| word.len() == 3 && word.chars().all(char::is_alphabetic);
+        says.split(' ').find(is_name).map(str::to_owned)
+    };
+    let mut named = 0;
+    for quarter in 1..8 * 24 * 4 {
+        let [long, short] = rows::returns(NOW + quarter * HOUR / 4, &cx(80));
+        assert_eq!(name(&long), name(&short), "{long}, {short}");
+        named += usize::from(name(&long).is_some());
+    }
+    assert!(named > 7 * 24 * 4, "{named}");
+}
+
 // [usage.line]
 #[test]
 fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
@@ -938,6 +992,27 @@ fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
         assert!(says(&home).contains(some));
         home.usage.logins[0].windows[0].left = 0;
         assert!(says(&home).contains(all));
+    }
+    // The forecast doesn't count these either.
+    let separate = |login: &mut Login| {
+        login.uses = Some(Uses {
+            files: Files::Separate,
+            first: None,
+            waits: false,
+        });
+    };
+    let others: [fn(&mut Login); 3] = [
+        separate,
+        |login| login.by_name = true,
+        |login| login.windows.clear(),
+    ];
+    for change in others {
+        let mut home = busy();
+        for login in &mut home.usage.logins {
+            login.state = LoginState::Ready;
+        }
+        change(&mut home.usage.logins[0]);
+        assert!(says(&home).contains(some), "{}", says(&home));
     }
 }
 
@@ -1254,14 +1329,29 @@ fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
         row.contains("[0%] back Mon 1pm ") && row.ends_with(" 0"),
         "{shown}"
     );
-    // A date alone wouldn't say that the client is empty.
     let mut home = home;
-    let mut clients = home.usage.clients.iter_mut();
-    let claude = clients.find(|client| client.client == Client::Claude);
-    claude.unwrap().outlook = Outlook::Empty {
-        resets: Some(NOW + 9 * DAY),
-        to_claim: 0,
+    let mut back_in = |seconds| {
+        let mut clients = home.usage.clients.iter_mut();
+        let claude = clients.find(|client| client.client == Client::Claude);
+        claude.unwrap().outlook = Outlook::Empty {
+            resets: Some(NOW + seconds),
+            to_claim: 0,
+        };
+        home.clone()
     };
+    // Today it gives the hour, as the login's row does.
+    for (width, words) in [
+        (
+            76,
+            "Codex ~10pm · Antigravity ~Fri 6am · Claude back 7:30pm",
+        ),
+        (50, "Cdx ~10p · Agy ~Fri · Cld back 8p"),
+    ] {
+        let says = heading(&part, &back_in(250 * 60), width);
+        assert_eq!(says, format!("◔ Usage  {words}"));
+    }
+    // A date alone wouldn't say that the client is empty.
+    let home = back_in(9 * DAY);
     let mut dated = 0;
     for width in 24..=100 {
         let says = heading(&part, &home, width);
@@ -2905,7 +2995,7 @@ fn a_few_words_say_what_comes_next_for_a_login() {
     type Case = (Option<Curve>, fn(&mut Login), &'static str, &'static str);
     let none = |_: &mut Login| {};
     let slow = ahead(HOUR, vec![429, 428, 427]);
-    let cases: [Case; 17] = [
+    let cases: [Case; 18] = [
         (ahead(44 * 60, vec![0]), none, "empty in 44m", "~44m"),
         // The short words say which of the two it is, and on which day.
         (
@@ -2937,6 +3027,12 @@ fn a_few_words_say_what_comes_next_for_a_login() {
             |login| returns_in(login, 1_160 * 60),
             "back Fri 10:40a",
             "back Fri",
+        ),
+        (
+            slow.clone(),
+            |login| returns_in(login, 2 * DAY + 500 * 60),
+            "back Sun 12am",
+            "back Sun",
         ),
         // A date says enough in a few cells.
         (
@@ -3176,26 +3272,45 @@ fn compact_usage_keeps_the_daily_total_as_rows_run_out() {
     home.usage.rates = metered().usage.rates;
     for (width, rows, says) in [
         (24, 1, "Show usage"),
-        (36, 1, "Show usage"),
         (40, 1, "Show usage"),
-        (53, 1, "Chart and rates need 3h of readings"),
-        (53, 3, "Chart and rates need 3h of readings"),
-        (40, 2, "Chart and rates"),
+        (65, 1, "Show usage"),
+        (66, 1, "Chart and rates need 3h of readings · Show usage"),
+        (24, 2, "Show usage"),
+        (40, 2, "Show usage"),
+        (53, 2, "Chart and rates need 3h of readings"),
+        (24, 3, "Show usage"),
         (40, 3, "Chart and rates"),
+        (53, 3, "Chart and rates need 3h of readings"),
     ] {
-        let lines = part.compact(&home, &Cx { rows, ..cx(width) });
-        let shown = text(&lines);
-        assert!(lines.len() <= usize::from(rows));
-        assert!(lines[0].text().starts_with(says), "{width}x{rows} {shown}");
-        let button = says == "Show usage";
-        assert_eq!(shown.contains("Show usage"), rows == 3 || button);
-        // The sentence is there to its end or not at all.
-        assert_eq!(
-            shown.contains("readings"),
-            !button,
-            "{width}x{rows} {shown}"
-        );
-        assert!(shown.contains("▼ 1.73M"), "{width}x{rows} {shown}");
+        let shown = text(&part.compact(&home, &Cx { rows, ..cx(width) }));
+        let first = shown.trim_start_matches([' ', '>']);
+        assert!(first.starts_with(says), "{width}x{rows} {shown}");
+    }
+    // The button leads to the logins and stays. The sentence joins it to its end or not at all.
+    for rates in [home.usage.rates, None] {
+        home.usage.rates = rates;
+        for width in 1..=100 {
+            for rows in 1..=3 {
+                let lines = part.compact(&home, &Cx { rows, ..cx(width) });
+                let shown = text(&lines);
+                assert!(lines.len() <= usize::from(rows), "{width}x{rows} {shown}");
+                // Beside the tokens of a day it needs a few cells more.
+                let has_rates = rates.is_some() && width >= RATE_WIDTH;
+                let least = if has_rates && rows == 1 { 24 } else { 10 };
+                let has_button = shown.contains("Show usage");
+                assert_eq!(has_button, width >= least, "{width}x{rows} {shown}");
+                let says = ["Chart and rates", "readings"].map(|part| shown.contains(part));
+                assert_eq!(says[0], says[1], "{width}x{rows} {shown}");
+                assert_eq!(shown.contains("▼ 1.73M"), has_rates, "{shown}");
+                for line in &lines {
+                    let cells = line.left.iter().chain(&line.right).map(Piece::width);
+                    assert!(
+                        cells.sum::<usize>() <= width.into(),
+                        "{width}x{rows} {shown}"
+                    );
+                }
+            }
+        }
     }
 }
 
