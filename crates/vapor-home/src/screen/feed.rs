@@ -250,10 +250,14 @@ fn fill(card: &mut Vec<Line>, session: &Session, home: &Home, cx: &Cx, height: u
             MomentKind::Asked | MomentKind::Said | MomentKind::Update
         )
     });
+    // Until the transcript arrives, let the Landing subtitle use the space
+    // below it for the rest of the watches instead of repeating the summary.
+    let watches_only = message.is_none() && tiles::has_landing_summary(session);
     let (label, body) = match message {
         Some(m) if m.kind == MomentKind::Asked => ("You asked", m.text.clone()),
         Some(m) if m.kind == MomentKind::Update => ("Update", tiles::plain(&m.text)),
         Some(m) => ("Answer", tiles::plain(&m.text)),
+        None if watches_only => ("", String::new()),
         None => ("Summary", session.summary.clone()),
     };
     let tag = (!body.is_empty()).then(|| Token::new(Tone::Dim, label));
@@ -270,8 +274,13 @@ fn fill(card: &mut Vec<Line>, session: &Session, home: &Home, cx: &Cx, height: u
         SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
     ) || session.turn_end.is_some()
     {
+        let rows = if watches_only {
+            height.saturating_sub(card.len())
+        } else {
+            1
+        };
         card.extend(
-            tiles::subtitle(session, home, cx, 1, Tone::Dim)
+            tiles::subtitle(session, home, cx, rows, Tone::Dim)
                 .into_iter()
                 .map(tiles::row),
         );

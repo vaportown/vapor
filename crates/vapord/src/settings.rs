@@ -862,13 +862,13 @@ mod tests {
             assert!(row.fixed.is_none());
             assert_eq!(
                 row.on,
-                !matches!(setting, Setting::QuestionHints | Setting::LocalSummaries)
+                !matches!(setting, QuestionHints | LocalSummaries | CloseFinished)
             );
             assert_eq!(
                 is_on(&state, setting),
                 !matches!(
                     setting,
-                    SummarizeSessions | Shepherd | Setting::QuestionHints | Setting::LocalSummaries
+                    SummarizeSessions | Shepherd | QuestionHints | LocalSummaries | CloseFinished
                 )
             );
         }
@@ -879,9 +879,40 @@ mod tests {
         assert!(read(&again).confirmed);
         assert!(is_on(&again, SummarizeSessions));
         assert!(is_on(&again, Shepherd));
+        assert!(!is_on(&again, CloseFinished));
         assert!(!ApprovalSettings::path(&dir).exists());
         let saved = fs::read_to_string(dir.join(Saved::FILE)).unwrap();
         assert!(Saved::read(Some(&saved)).unwrap().confirmed.is_some());
+    }
+
+    // [sessions.open] [settings.now]
+    #[tokio::test]
+    async fn closing_finished_sessions_is_an_independent_opt_in() {
+        let dir = crate::TempDir::new("settings-finished");
+        let state = daemon(&dir);
+        let path = dir.join(Saved::FILE);
+        fs::write(&path, r#"{"confirmed":7,"focus-needs":false,"later":1}"#).unwrap();
+        assert!(!is_on(&state, CloseFinished));
+        for on in [true, false] {
+            set(&state, [(CloseFinished, on)].into(), false)
+                .await
+                .unwrap();
+            assert_eq!(is_on(&state, CloseFinished), on);
+            let restored = read(&daemon(&dir));
+            assert_eq!(restored.row(CloseFinished).unwrap().on, on);
+            assert!(!restored.row(FocusNeeds).unwrap().on);
+            let file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(file["close-finished"], on);
+            assert_eq!(file["confirmed"], 7);
+            assert_eq!(file["later"], 1);
+        }
+        fs::write(&path, r#"{"close-finished":1}"#).unwrap();
+        assert!(!is_on(&state, CloseFinished));
+        assert!(
+            set(&state, [(CloseFinished, true)].into(), false)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

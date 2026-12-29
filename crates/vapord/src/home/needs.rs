@@ -17,7 +17,7 @@ pub(crate) use questions::report as report_question;
 mod steps;
 
 pub(crate) use held::Place;
-pub(crate) use menus::{MAX_BODY as MENU_BODY, report};
+pub(crate) use menus::{MAX_BODY as MENU_BODY, report, wrapper as verified_wrapper};
 
 use super::{No, Reply, actions, sessions, touch};
 use crate::notifications_v2::{self as records, now};

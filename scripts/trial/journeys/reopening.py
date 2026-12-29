@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: MIT
 
 """Closed sessions, and sessions that ended with Rex, come back with their conversations."""
-import re, time
+import time
 
 from home import choice, comes, until
 from journeys import journey
 
 
-CLOSED = "closed · all"  # The heading, while the list shows only the closed sessions.
+CLOSED = "Closed"  # The heading, while the list shows only the closed sessions.
 
 
 @journey("sessions.reopen", "sessions.search", limit=200)
@@ -20,20 +20,23 @@ def closed(home):
     home.begin()
     me = home.screen()
 
-    def count():
-        found = re.search(r"(\d+) closed", me.text())
-        return int(found[1]) if found else 0
-    for client, (model, effort) in models.items():
+    # Each pass leaves one more conversation closed. The previous count can
+    # outlive the idle row until the next feed update.
+    for listed, (client, (model, effort)) in enumerate(models.items(), start=1):
         title = f"Tidy the {client} notes"
         home.start_session(title, model, effort)
         first = home.client(title)
-        me.sees(title, "1 done")
+        me.sees(title, "1 idle")
         me.tap(title)
+        me.sees("‹ Back", "Rex")
+        me.key("ctrl+r")
         home.front("Done.")
+        pane = home.app.front_tab()
+        me.key("esc")  # Leave the reader so the grid shows the closed count.
+        home.app.show(*pane)
         home.app.type("/exit")
         home.app.key("enter")
-        me.misses("1 done")
-        listed = until(count, "the screen doesn't count the closed session")
+        me.misses("1 idle")
         me.tap(f"{listed} closed")
         me.sees(CLOSED, title)
         me.picture(f"closed-{client}")
@@ -51,14 +54,14 @@ def closed(home):
             home.check(comes(lambda: CLOSED not in me.text(), 5), "the closed sessions stay on screen when none is left")
         if CLOSED in me.text():
             me.key("esc")
-        me.sees("1 done")
+        me.sees("1 idle")
         home.app.close(*opened)
         me.key("esc")
 
 
 @journey("sessions.reopen", limit=200)
 def rex_ended(home):
-    """Rex ends under three sessions: one is done, one works, and one waits for an answer."""
+    """Rex ends under three sessions: one is idle, one works, and one waits for an answer."""
     home.login("claude")
     home.login("codex")
     home.approvals("off")
@@ -69,7 +72,7 @@ def rex_ended(home):
     home.start_session("Name the page", "opus")
     home.start_session("Sort the photos", "opus")
     home.start_session("Clean the build", "astra")
-    me.sees("rm -rf build", "1 done")
+    me.sees("rm -rf build", "1 idle")
     me.picture("before")
     time.sleep(20)  # Vapor looks which conversation Codex has at the start, and again after 15 s.
     was = home.clients()

@@ -1927,7 +1927,7 @@ fn the_settings_take_the_place_of_the_logins() {
     let (home, pane) = (busy(), cx(50));
     let mut part = settings(&home, &pane);
     let alone = Cx { room: None, ..pane };
-    // In a pane of 24 rows, each has one, and two sentences that nobody may miss.
+    // The shortest list keeps the approval, local model, session closing, and summary notices.
     assert_eq!(
         text(&part.lines(&home, &alone)),
         ">N   New sessions
@@ -1945,6 +1945,10 @@ fn the_settings_take_the_place_of_the_logins() {
  [✓] Run Vapor Shepherd
  [ ] Local question hints
      Send question lines to local Ollama.
+ [ ] Close finished sessions
+     After one idle minute in a background Rex
+     pane. Done shows the same reply from the
+     saved conversation.
  [✓] Summarize sessions
      Session text goes to Claude, Codex, or
      Antigravity, at most 20 cents a day.
@@ -1973,7 +1977,7 @@ fn the_settings_take_the_place_of_the_logins() {
         "Free ones only, never paid ones.  ↵ off"
     );
     // With more rows, the list has that sentence itself, and the last row goes on from there.
-    let more = Cx { rows: 31, ..alone };
+    let more = Cx { rows: 35, ..alone };
     assert!(text(&part.lines(&home, &more)).contains("\n     Free ones only, never paid ones.\n"));
     let then = "Claimed at a limit, or before they expire.  ↵ off";
     assert_eq!(foot(&part, &more), then);
@@ -2130,7 +2134,7 @@ fn the_highlight_stays_in_the_settings_and_with_its_item() {
     // An arrow too many doesn't leave them.
     assert_eq!(press(&mut part, &home, &pane, &[Code::Up]), Did::Done);
     assert_eq!(at(&part, &home), first);
-    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 13]), Did::Done);
+    assert_eq!(press(&mut part, &home, &pane, &[Code::Down; 14]), Did::Done);
     assert_eq!(at(&part, &home), last);
     press(&mut part, &home, &pane, &[Code::Home]);
     assert_eq!(at(&part, &home), first);
@@ -2170,7 +2174,7 @@ fn the_settings_close_only_when_there_is_nothing_to_set() {
         &[Code::Left, Code::Right, Code::Enter],
     );
     let shown = listed(&part, &home);
-    assert_eq!(shown.len(), 13);
+    assert_eq!(shown.len(), Setting::ALL.len() + Quality::ALL.len());
     part.reply_to(&add, HomeReply::Done, &home, &pane);
     assert_eq!(listed(&part, &home), shown);
 
@@ -2201,7 +2205,7 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         (lines.len(), blank)
     };
     // One after the shortcuts, one under the words above the switches, and one between them.
-    let (all, close, short) = ((39, 12), (28, 1), (21, 1));
+    let (all, close, short) = ((44, 13), (32, 1), (25, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -2210,19 +2214,19 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(39), all),
-        (low(38), close),
-        (low(28), close),
-        (low(27), short),
+        (low(44), all),
+        (low(43), close),
+        (low(32), close),
+        (low(31), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 39), all),
-        (tall(48, 38), close),
+        (tall(48, 44), all),
+        (tall(48, 43), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");
     }
     // On a phone, each shortcut has space above it, too.
-    assert_eq!(rows(&alone(20, 37)).1, 14);
+    assert_eq!(rows(&alone(20, 37)).1, 15);
 }
 
 #[test]
