@@ -1753,8 +1753,9 @@ impl Part for Usage {
         }
     }
 
-    /// [usage.line] The chart and rates share a tap target. Keep the daily total
-    /// when the other intervals would take rows away from sessions and missions.
+    /// [usage.line] The chart and rates share a tap target. When more would take rows away from
+    /// sessions and missions, one row has the curve and the daily total. In a narrow pane, the
+    /// total stands under the curve.
     fn compact(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let usage = &home.usage;
         let rows = usize::from(cx.rows.min(3));
@@ -1765,33 +1766,39 @@ impl Part for Usage {
             return Vec::new();
         }
         let rates = usage.rates.filter(|_| cx.width >= RATE_WIDTH);
-        let cells = if rates.is_some() {
-            cx.width.saturating_sub(RATE_WIDTH + GAP)
-        } else {
-            cx.width
+        let beside = match rates {
+            Some(_) => cx.width.saturating_sub(RATE_WIDTH + GAP),
+            None => cx.width,
         };
-        let chart = usage.curve.as_ref().filter(|_| rows >= 2 && cells >= CHART);
-        let all = rates.is_some() && rows == INTERVALS.len();
-        let height = if chart.is_some() || all { rows } else { 1 };
+        let under = usage.curve.is_some() && beside < CHART && rows > 1;
+        let (cells, high) = match under {
+            true => (cx.width, rows - 1),
+            false => (beside, rows),
+        };
+        let left: Vec<Vec<Piece>> = match &usage.curve {
+            Some(curve) if high > 1 && cells >= CHART => {
+                let rows = curve::all(curve, (cells, 2), cx.utc_offset);
+                rows.into_iter().take(high).map(|row| vec![row]).collect()
+            }
+            Some(curve) => vec![curve::row(curve, cells)],
+            None if cells >= 10 => vec![vec![Piece::new(Tone::Changed, "Show usage")]],
+            None => Vec::new(),
+        };
+        let rates: Vec<_> = match rates {
+            Some(rates) if rows == INTERVALS.len() && !under => {
+                rates.into_iter().zip(INTERVALS).collect()
+            }
+            Some(rates) => vec![(rates[1], INTERVALS[1])],
+            None => Vec::new(),
+        };
+        let from = if under { left.len() } else { 0 };
+        let height = left.len().max(from + rates.len()).max(1);
         let mut lines = vec![Line::new(COMPACT, Vec::new()); height];
-        if let Some(curve) = chart {
-            for (line, piece) in lines
-                .iter_mut()
-                .zip(curve::all(curve, (cells, 2), cx.utc_offset))
-            {
-                line.left.push(piece);
-            }
-        } else if cells >= 10 {
-            lines[0].left.push(Piece::new(Tone::Changed, "Show usage"));
+        for (line, left) in lines.iter_mut().zip(left) {
+            line.left = left;
         }
-        if let Some(rates) = rates {
-            if all {
-                for (line, (rate, unit)) in lines.iter_mut().zip(rates.into_iter().zip(INTERVALS)) {
-                    line.right = token_rate(rate, unit);
-                }
-            } else {
-                lines[0].right = token_rate(rates[1], INTERVALS[1]);
-            }
+        for (line, (rate, unit)) in lines[from..].iter_mut().zip(rates) {
+            line.right = token_rate(rate, unit);
         }
         lines[0].marked = cx.focused;
         for line in &mut lines {

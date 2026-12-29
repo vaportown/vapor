@@ -448,36 +448,67 @@ fn the_chart_and_daily_total_open_logins_and_escape_restores_both_grids() {
     }
 }
 
-// [usage.line] [screen.rows]
-#[test]
-fn beside_the_session_columns_the_closed_chart_takes_only_rows_that_the_queue_leaves() {
+/// The rows of the closed Usage under its heading. The chart and the rates in them must leave
+/// these lists as they are without them.
+fn usage_rows(mut home: Home, (width, rows): (u16, u16), lists: &[Which]) -> usize {
+    home.usage.rates = Some(
+        [vapor_proto::home::TokenRate {
+            tokens: 12_000,
+            trend: None,
+        }; 3],
+    );
     let keys = |screen: &mut Screen, which: Which| {
         let rows = screen.frame().rows.iter();
         let keys = rows.filter(|row| row.which == which && !row.key.is_empty());
         keys.map(|row| row.key.clone()).collect::<Vec<_>>()
     };
+    let mut screen = opened(home.clone(), true, width, rows);
+    assert!(screen.compact_usage());
+    // Without a curve and rates, it has one row.
+    (home.usage.curve, home.usage.rates) = (None, None);
+    let mut without = opened(home, true, width, rows);
+    for &which in lists {
+        let (shown, all) = (keys(&mut screen, which), keys(&mut without, which));
+        assert_eq!(shown, all, "{width}x{rows} {which:?}");
+    }
+    let usage = keys(&mut screen, Which::Usage);
+    usage.iter().filter(|key| *key == usage::COMPACT).count()
+}
+
+// [usage.line] [screen.rows]
+#[test]
+fn beside_the_session_columns_the_closed_chart_takes_only_rows_that_the_queue_leaves() {
     for width in [92, 104, 156] {
-        let heights = (12..28).map(|rows| {
-            let mut home = sample::busy();
-            home.usage.rates = Some(
-                [vapor_proto::home::TokenRate {
-                    tokens: 12_000,
-                    trend: None,
-                }; 3],
-            );
-            let mut screen = opened(home.clone(), true, width, rows);
-            assert!(screen.compact_usage());
-            // Without a curve and rates, the closed panel has one row.
-            (home.usage.curve, home.usage.rates) = (None, None);
-            let queue = keys(&mut opened(home, true, width, rows), Which::Queue);
-            assert_eq!(keys(&mut screen, Which::Queue), queue, "{width}x{rows}");
-            let usage = keys(&mut screen, Which::Usage);
-            usage.iter().filter(|key| *key == usage::COMPACT).count()
+        let heights = (9..28).map(|rows| {
+            let size = (width, rows);
+            usage_rows(sample::busy(), size, &[Which::Queue])
         });
         let heights: Vec<_> = heights.collect();
         assert!(heights.is_sorted(), "{width} {heights:?}");
-        assert!(heights[0] < 2, "{width} {heights:?}");
-        assert_eq!(heights.last(), Some(&3), "{width} {heights:?}");
+        let ends = (heights.first(), heights.last());
+        assert_eq!(ends, (Some(&0), Some(&3)), "{width} {heights:?}");
+    }
+}
+
+// [usage.line] [screen.rows]
+#[test]
+fn in_one_column_the_curve_has_a_row_of_every_low_pane() {
+    let lists = [Which::Queue, Which::Sessions, Which::Missions];
+    for home in [sample::quiet(), sample::busy()] {
+        for width in [36, 44, 54, 80, 91] {
+            // A narrow pane with less rows shows one list at a time.
+            let low = if width <= 50 { 24 } else { 12 };
+            for rows in low..28 {
+                let size = (width, rows);
+                assert_eq!(usage_rows(home.clone(), size, &lists), 1, "{size:?}");
+                let mut screen = opened(home.clone(), true, width, rows);
+                let frame = screen.frame().rows.iter();
+                let row = frame.filter(|row| row.key == usage::COMPACT);
+                let spots = row.flat_map(|row| &row.spots);
+                let curves = spots.filter(|spot| matches!(spot.what, What::Curve(_)));
+                assert_eq!(curves.count(), 1, "{size:?}");
+            }
+        }
     }
 }
 

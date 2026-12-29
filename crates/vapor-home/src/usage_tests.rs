@@ -574,7 +574,12 @@ fn a_low_pane_keeps_the_curve_and_folds_the_logins_that_matter_least() {
     press(&mut part, &home, &low, &[Code::Enter]);
     let lines = part.lines(&home, &low);
     assert_eq!((part.open(), curves(&lines)), (true, 2));
-    assert!(names(&lines).contains(", kim, sam, ana, 5h, ben, joe, mia, noa, "));
+    // Every login has a row then, and the first one that had none has the highlight.
+    let rows = lines
+        .iter()
+        .filter(|line| line.key.contains('-') && !is_blank(line));
+    let rows: Vec<_> = rows.cloned().collect();
+    assert_eq!(names(&rows), "alex, >kim, sam, ana, 5h, ben, joe, mia, noa");
 }
 
 // [usage.line] Nobody can tell a missing chart from a broken one, so the panel says when it
@@ -583,8 +588,8 @@ fn a_low_pane_keeps_the_curve_and_folds_the_logins_that_matter_least() {
 fn a_new_setup_says_when_the_chart_and_the_rates_start() {
     let part = Usage::default();
     let mut home = crate::sample::too_soon();
-    for rates in [true, false] {
-        home.usage.rates = home.usage.rates.filter(|_| rates);
+    for rates in [metered().usage.rates, None] {
+        home.usage.rates = rates;
         for width in [30, 36, 44, 48, 60, 69, 70, 78, 92] {
             let lines = part.lines(&home, &tall(width, 24));
             let shown = text(&lines);
@@ -600,7 +605,8 @@ fn a_new_setup_says_when_the_chart_and_the_rates_start() {
             for word in ["Chart", "and", "rates", "need", "3h", "of", "readings"] {
                 assert!(says.contains(word), "{width}: {word} missing in {shown}");
             }
-            assert_eq!(shown.contains("tok/day"), rates && width >= 36, "{shown}");
+            let has_rates = home.usage.rates.is_some() && width >= 36;
+            assert_eq!(shown.contains("tok/day"), has_rates, "{width}: {shown}");
             assert!(!shown.contains("Rate") && !shown.contains("%/h"), "{shown}");
             assert_eq!(curves(&lines), 0);
             // One empty row at most, wherever the words stand.
@@ -616,9 +622,19 @@ fn a_new_setup_says_when_the_chart_and_the_rates_start() {
         !shown.contains("readings") && !shown.contains("more"),
         "{shown}"
     );
-    // Without a login there is nothing to wait for.
-    home.usage.logins.clear();
-    assert!(!text(&part.lines(&home, &tall(48, 24))).contains("readings"));
+    // Where the chart waits for something else, a few hours of readings don't bring it.
+    let empty = Outlook::Empty {
+        resets: Some(NOW + DAY),
+        to_claim: 0,
+    };
+    let old = Outlook::Stale { read: NOW - DAY };
+    for outlook in [Outlook::NotRead, Outlook::NoneUsable, old, empty] {
+        home.usage.outlook = outlook;
+        for width in [48, 92] {
+            let shown = text(&part.lines(&home, &tall(width, 24)));
+            assert!(!shown.contains("readings"), "{shown}");
+        }
+    }
 }
 
 #[test]
@@ -2772,8 +2788,14 @@ fn compact_usage_keeps_the_daily_total_as_rows_run_out() {
             let shown = text(&lines);
             assert!(!lines.is_empty() && lines.len() <= usize::from(rows));
             assert!(shown.contains("▼ 1.73M tok/day"), "{shown}");
+            assert!(shown.contains("43%"), "{shown}");
+            // The narrowest pane has the curve above the daily total, and in one row only words.
+            let high = match (width, rows) {
+                (24, rows) => rows - 1,
+                (_, rows) => rows.min(2),
+            };
+            assert_eq!(curves(&lines), usize::from(high), "{width}x{rows} {shown}");
             if rows == 3 && width >= 36 {
-                assert_eq!(curves(&lines), 2, "{shown}");
                 for words in ["tok/hr", "tok/wk", "now"] {
                     assert!(shown.contains(words), "{shown}");
                 }
