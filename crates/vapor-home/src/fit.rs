@@ -137,6 +137,11 @@ impl Token {
     }
 
     #[must_use]
+    /// What a tap on it does.
+    pub(crate) fn does(&self) -> Option<&Tap> {
+        self.tap.as_ref()
+    }
+
     pub fn tap(mut self, tap: impl Into<String>) -> Self {
         self.tap = Some(Tap(tap.into()));
         self

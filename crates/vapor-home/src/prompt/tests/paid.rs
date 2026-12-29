@@ -205,6 +205,38 @@ fn paid_start_requires_the_visible_quote_at_the_time_of_the_key_or_tap() {
     }
 }
 
+// [screen.select] [screen.guard] [prompt.start]
+#[test]
+fn paid_action_stays_beside_its_price_while_text_is_selected() {
+    for cols in [40, 80, 120] {
+        let (mut screen, events) = open(cols, quote);
+        screen.input(enter(), 1_500);
+        learned(&mut screen, &events, 2_000);
+        screen.input(Input::Key(Key::plain(Code::All)), 2_600);
+        let text = draw(&mut screen);
+        assert!(
+            text.contains("start paid") && text.contains(MODEL),
+            "{text}"
+        );
+        assert!(!text.contains("selected"), "{text}");
+        let copy = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('c'))
+        };
+        screen.input(Input::Key(copy), 3_000);
+        assert!(
+            screen
+                .effects()
+                .iter()
+                .any(|e| matches!(e, Effect::Copy(text) if text == WORK))
+        );
+        let text = draw(&mut screen);
+        assert!(text.contains("start paid") && text.contains(WORK), "{text}");
+        screen.input(enter(), 3_900);
+        assert_eq!(starts(&mut screen).len(), 1, "{text}");
+    }
+}
+
 // [screen.guard] [screen.restart] [prompt.start]
 #[test]
 fn paid_start_preserves_the_key_but_never_saves_permission() {

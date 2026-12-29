@@ -285,7 +285,11 @@ impl Screen {
         let timing = session.and_then(|s| reader.timing(s));
         let question = session.and_then(|s| tiles::need(s, &self.home));
         let available = self.away.is_none() && !self.missed;
-        let notice = if self.paste_notice.is_some() {
+        let editing = self.paste_notice.is_none() && draft.pending.is_none();
+        let says = self.selection.says(&draft.field).filter(|_| editing);
+        let notice = if let Some(says) = &says {
+            says.as_str()
+        } else if self.paste_notice.is_some() {
             "Paste interrupted"
         } else if !available {
             "Offline. Draft kept."
@@ -360,6 +364,8 @@ impl Screen {
                         "new",
                     ));
                 }
+            } else if draft.field.selected().is_some() {
+                buttons.extend(Self::selection_buttons(narrow));
             } else {
                 if voice.hears() {
                     buttons.push(Piece::tap(
@@ -413,6 +419,8 @@ impl Screen {
                 }
             } else if notice == SUBMITTED {
                 tone = Tone::Good;
+            } else if says.is_some() {
+                tone = Tone::Text;
             }
             label.push(Piece::new(tone, notice));
             let wide_note = buttons

@@ -21,6 +21,7 @@ pub mod cursor;
 pub mod fit;
 pub mod layout;
 pub mod screen;
+pub mod select;
 pub mod targets;
 
 // The terminal and the loop.

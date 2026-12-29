@@ -218,7 +218,7 @@ mod tests {
         tokio::time::timeout(hour, feed.next()).await.is_err()
     }
 
-    // [screen.way-back]
+    // [sessions.count]
     #[tokio::test(start_paused = true)]
     async fn a_quiet_screen_rechecks_the_last_closed_session() {
         let mut feed = Feed::new(daemon(), None);

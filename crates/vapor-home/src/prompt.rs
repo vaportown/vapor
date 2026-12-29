@@ -7,7 +7,7 @@
 //! and leaves the person in the prompt, and a prompt that didn't start comes back.
 
 use crate::chooser::Chooser;
-use crate::cursor::{Field, Typed};
+use crate::cursor::{Field, Turn, Typed};
 use crate::defaults::{self, Review};
 use crate::dictation::{self, Dictation, End, Later, Taps};
 use crate::ends::{self, Enter};
@@ -50,7 +50,6 @@ pub struct Prompt {
     /// An override, restored draft, or retry keeps its folder until this prompt ends.
     keep_folder: bool,
     pick: Pick,
-    from: Option<String>,
     origins: Origins,
     under: Under,
     /// In the order they go out. The first is on its way, and the next one waits for its
@@ -130,7 +129,7 @@ enum Under {
         files: Vec<Found>,
     },
     /// The folders, and the models to go back to.
-    Folders(Folders, Option<Chooser>),
+    Folders(Box<Folders>, Option<Chooser>),
     OpenRouter(Box<Search>, Option<Chooser>),
 }
 
@@ -325,7 +324,6 @@ impl Default for Prompt {
         Self {
             field: Field::default(),
             pick: Pick::default(),
-            from: None,
             origins: Origins::default(),
             history: History::default(),
             projects: Default::default(),
@@ -632,7 +630,7 @@ impl Prompt {
             }
             self.field.replace(typed, "");
             self.history.edited();
-            self.track_request(false, None);
+            self.track_request(false);
         }
     }
 
@@ -781,14 +779,15 @@ impl Prompt {
 
     fn open_folders(&mut self) {
         self.under = match mem::take(&mut self.under) {
-            Under::Models(models) => Under::Folders(Folders::open(), Some(models)),
+            Under::Models(models) => Under::Folders(Box::new(Folders::open()), Some(models)),
             Under::Folders(folders, models) => Under::Folders(folders, models),
-            _ => Under::Folders(Folders::open(), None),
+            _ => Under::Folders(Box::new(Folders::open()), None),
         };
     }
 
     fn open_models(&mut self, home: &Home) {
         self.taken.clear();
+        self.field.let_go();
         self.under = Under::Models(Chooser::open(&self.pick, home));
         // Only a list with Search OpenRouter can reopen that search.
         // A required connection picker leaves the draft intact.
@@ -843,28 +842,31 @@ impl Prompt {
         self.field.text().trim_start().is_empty()
     }
 
-    fn track_request(&mut self, was_blank: bool, key: Option<Key>) {
+    fn track_request(&mut self, was_blank: bool) {
         let blank = self.blank();
         if blank == was_blank {
             return;
         }
-        let ctrl = key.filter(|k| k.ctrl);
-        let undo = ctrl.is_some_and(|k| !k.shift && k.code == Code::Char('z'));
-        let redo = ctrl.is_some_and(|k| {
-            k.code == Code::Char('y') || k.shift && matches!(k.code, Code::Char('z' | 'Z'))
-        });
+        let turn = self.field.turn();
         let Origins {
             undo: past,
             redo: future,
         } = &mut self.origins;
-        if !undo && !redo {
+        if matches!(turn, Turn::New | Turn::Put) {
             future.clear();
         }
-        let (save, restore) = if undo { (future, past) } else { (past, future) };
+        let (save, restore) = match turn {
+            Turn::Undone => (future, past),
+            _ => (past, future),
+        };
         if !blank {
-            self.from = restore.pop_back().flatten();
-        } else if self.from.is_some() || !save.is_empty() {
-            save.push_back(self.from.take());
+            self.field.of = match turn {
+                // Whoever puts a request back goes on with it.
+                Turn::Put => self.field.cut_of().cloned(),
+                _ => restore.pop_back().flatten(),
+            };
+        } else if self.field.of.is_some() || !save.is_empty() {
+            save.push_back(self.field.of.take());
             // Field keeps at most 200 undo steps.
             if save.len() > 200 {
                 save.pop_front();
@@ -943,7 +945,7 @@ impl Prompt {
             self.history.edited();
             return self.pasted(&[], fits, home);
         }
-        let (before, after) = self.field.text().split_at(self.field.at());
+        let (before, after) = self.field.sides();
         let (start, end) = (before.trim().is_empty(), after.trim().is_empty());
         let (names, rest) = names::split(text, home, start, end);
         let fits = self.field.paste(rest);
@@ -974,7 +976,7 @@ impl Prompt {
         let changed = self.field.changes() != before;
         if changed {
             self.history.edited();
-            self.track_request(was_blank, None);
+            self.track_request(was_blank);
         }
         (result, changed)
     }
@@ -1083,7 +1085,7 @@ impl Prompt {
             return Did::Done;
         }
         let instead_of = self.pick.instead(home).map(|_| self.pick.wanted(home));
-        let from = self.from.clone();
+        let from = self.field.of.clone();
         let route = self
             .pick
             .route
@@ -1114,7 +1116,7 @@ impl Prompt {
         self.paid.clear();
         self.field.take();
         self.history.edited();
-        self.track_request(false, None);
+        self.track_request(false);
         self.pick = start.after();
         self.keep_folder = false;
         self.under = Under::Nothing;
@@ -1243,7 +1245,7 @@ impl Prompt {
         self.history.edited();
         self.pick = start.pick();
         self.keep_folder = true;
-        self.from.clone_from(&start.from);
+        self.field.of.clone_from(&start.from);
         self.again = Some(start);
         self.started = None;
         self.say(Tone::Low, why, until);
@@ -1267,7 +1269,7 @@ impl Prompt {
             self.keep_folder = false;
             self.pick.suggest(None, home);
         } else if !self.keep_folder
-            && self.from.is_none()
+            && self.field.of.is_none()
             && self.pick.can_route(home)
             && matches!(self.under, Under::Nothing | Under::Models(_))
         {
@@ -1394,12 +1396,15 @@ impl Prompt {
                 if let Some(did) = self.press_in_models(key, home, cx) {
                     return did;
                 }
-                let tracking = self.from.is_some()
+                let tracking = self.field.of.is_some()
+                    || self.field.cut_of().is_some()
                     || !self.origins.undo.is_empty()
                     || !self.origins.redo.is_empty();
                 let was_blank = tracking && self.blank();
                 let at = self.field.at();
+                // An arrow that ends a selection does nothing else.
                 if (at == 0 || at == self.field.text().len())
+                    && self.field.selected().is_none()
                     && let Some(did) = self.recall(key)
                 {
                     return did;
@@ -1409,12 +1414,14 @@ impl Prompt {
                     Typed::Changed => {
                         self.history.edited();
                         if tracking {
-                            self.track_request(was_blank, Some(key));
+                            self.track_request(was_blank);
                         }
                         self.typed(home);
                     }
+                    // The text cursor stands where the keys go. The choice stays, as it does when
+                    // somebody types on.
                     Typed::Moved => {
-                        if let Under::Names { .. } = self.under {
+                        if let Under::Names { .. } | Under::Models(_) = self.under {
                             self.under = Under::Nothing;
                         }
                     }
@@ -1454,7 +1461,7 @@ impl Prompt {
         };
         let was_blank = self.blank();
         self.field.recall(&found);
-        self.track_request(was_blank, None);
+        self.track_request(was_blank);
         // A name at its end was text when it was sent.
         self.kept = names::typing(&self.field).map(|word| word.start);
         Some(Did::Done)
@@ -1589,7 +1596,7 @@ impl Prompt {
                 let was_blank = self.blank();
                 self.field.take();
                 self.history.edited();
-                self.track_request(was_blank, None);
+                self.track_request(was_blank);
                 self.kept = None;
                 if let Under::Models(_) = under {
                     self.under = under;
@@ -1817,6 +1824,10 @@ impl Part for Prompt {
             }
             _ => ends::foot(&pick, home, cx, enter, open),
         };
+        // [prompt.models] Nobody has to start or clear a draft to give it another model.
+        if matches!(self.under, Under::Models(_)) && !blank && !pick.unselected(home) {
+            foot.right.insert(0, ends::keep());
+        }
         // A `?` is a letter everywhere else in the prompt.
         if self.free() {
             if cx.tiles && (crate::sessions::has_open(home) || home.recently_closed > 0) {
@@ -2174,6 +2185,17 @@ impl Part for Prompt {
         true
     }
 
+    fn field(&mut self) -> Option<&mut Field> {
+        if self.review.is_some() {
+            return None;
+        }
+        Some(match &mut self.under {
+            Under::Folders(folders, _) => folders.field(),
+            Under::OpenRouter(search, _) => &mut search.field,
+            Under::Models(_) | Under::Names { .. } | Under::Nothing => &mut self.field,
+        })
+    }
+
     fn flashes(&mut self, home: &Home) -> Option<Tap> {
         let (chosen, ultra) = self.ultra(home);
         // Only for the model that was chosen already, and not when a session took it away.
@@ -2200,7 +2222,7 @@ impl Part for Prompt {
         let was_blank = self.blank();
         let fits = self.field.set(rest);
         self.history.edited();
-        self.track_request(was_blank, None);
+        self.track_request(was_blank);
         self.pasted(&names, fits, home)
     }
 
@@ -2325,7 +2347,7 @@ impl Part for Prompt {
             && matches!(did, Did::And(Then::Focus(Which::Prompt)))
             && let HomeRequest::Open { session, .. } = to
         {
-            self.from = Some(session.clone());
+            self.field.of = Some(session.clone());
         }
         did
     }
@@ -2446,7 +2468,7 @@ impl Part for Prompt {
         };
         let field = self.voice.kept(&self.field);
         json!({
-            "from": self.from,
+            "from": self.field.of,
             "field": field.as_ref().unwrap_or(&self.field).save(),
             "history": self.history,
             "project_exclusions": self.history.exclusions(),
@@ -2471,7 +2493,7 @@ impl Part for Prompt {
             .restore_exclusions(&saved["project_exclusions"]);
         self.pick = read(&saved["pick"]);
         self.keep_folder = !self.field.is_empty();
-        self.from = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());
+        self.field.of = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());
         self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
@@ -2833,7 +2855,7 @@ mod tests {
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max  persistent                       U  Ultra off
  Recent       1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra persistent · coa                        Esc undo · Enter start
+ gpt-6.3-astra persistent · coa             Tab keep · Esc undo · Enter start
 ";
         assert_eq!(drawing().drawn(80), want);
     }
@@ -2927,7 +2949,7 @@ mod tests {
  low  med  high  xhigh  max
  persistent  Ultra off
  Recent  1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra persistent · coa  Esc undo · ↵ start
+ gpt-6.3-astra persistent · coa  Tab keep · ↵ start
 ";
         assert_eq!(drawing().drawn(54), want);
     }
@@ -2967,7 +2989,7 @@ mod tests {
  Recent  1 Sol xhigh  2 Fable max
 
  Make this the default
- coa                       ↵ start
+ coa            Tab keep · ↵ start
 ";
         assert_eq!(drawing().drawn(36), want);
     }
@@ -3403,6 +3425,9 @@ Claude A   1 session                    resets Mon 7pm   71%
                         t.prompt.key(key, &t.home, &t.cx);
                     }
                     20 => { t.prompt.key(Key::plain(Code::Delete), &t.home, &t.cx); }
+                    // What goes back into another request belongs to that one, and then its
+                    // letters don't tell.
+                    29 | 30 if !before.is_empty() && !t.prompt.field.redoes() => {}
                     n => { t.press(KEYS[n - 21]); }
                 }
                 let owner = |text: &str| text.chars().find_map(|c| owners.get(&c));
@@ -3415,9 +3440,9 @@ Claude A   1 session                    resets Mon 7pm   71%
                 }
                 let text = t.text();
                 if text.trim().is_empty() {
-                    prop_assert_eq!(&t.prompt.from, &None);
+                    prop_assert_eq!(&t.prompt.field.of, &None);
                 } else if let Some(owner) = owner(text) {
-                    prop_assert_eq!(&t.prompt.from, owner, "{}", text);
+                    prop_assert_eq!(&t.prompt.field.of, owner, "{}", text);
                 }
             }
         }
@@ -3432,6 +3457,10 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("ctrl+c", "ctrl+z ctrl+y ctrl+z"),
             ("ctrl+z", "ctrl+y"),
             ("ctrl+c", "Look ctrl+z ctrl+z"),
+            // Cut and put back, also after something else.
+            ("ctrl+w", "ctrl+y"),
+            ("ctrl+a ctrl+k", "ctrl+y ctrl+z ctrl+y"),
+            ("ctrl+u", "Look ctrl+c ctrl+u ctrl+y"),
         ] {
             let mut t = closed_request();
             t.press(clear);
@@ -3798,7 +3827,10 @@ Claude A   1 session                    resets Mon 7pm   71%
         // So does a low one while a list is open.
         t.cx.tall = false;
         t.press("tab");
-        assert_eq!(t.foot(), format!("{whole}  Esc undo · Enter start"));
+        assert_eq!(
+            t.foot(),
+            format!("{whole}  Tab keep · Esc undo · Enter start")
+        );
     }
 
     #[test]

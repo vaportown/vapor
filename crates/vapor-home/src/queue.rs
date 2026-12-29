@@ -1936,6 +1936,13 @@ impl Part for Queue {
         true
     }
 
+    fn field(&mut self) -> Option<&mut Field> {
+        if self.writing {
+            return Some(self.written.entry(self.at.clone()?).or_default());
+        }
+        self.finished_field()
+    }
+
     fn paste(&mut self, text: &str, home: &Home, cx: &Cx) -> Did {
         if let Some(field) = self.waiting_field(home) {
             field.paste(text);

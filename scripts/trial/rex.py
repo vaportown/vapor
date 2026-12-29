@@ -169,10 +169,11 @@ def key_event(key, mods):
 
 class App:
     """A stand-in for Rex's app: one window that shows one group at a time, and one pane of it. It owns and sizes the panes
-    that it shows, sends keys, taps, and pastes, and does what Vapor asks an app for: bring a tab forward, or open a page."""
+    that it shows, sends keys, taps, and pastes, keeps what a program copies, and does what Vapor asks an app for: bring a tab
+    forward, or open a page."""
 
     def __init__(self, path, cols, rows):
-        self.views, self.fitted, self.shown, self.pages, self.fronts = {}, {}, None, [], []
+        self.views, self.fitted, self.shown, self.pages, self.fronts, self.copies = {}, {}, None, [], [], []
         self.window = (cols, rows, 10, 20, "dark")
         self.todo, self.lock, self.fitting = queue.Queue(), threading.RLock(), threading.Lock()
         self.rex = Rex(path, "app", self.event)
@@ -194,6 +195,8 @@ class App:
                 self.fronts.append((at, inner.get("session_id"), (what.get("payload") or {}).get("window_id")))
             elif what.get("type") == "session_view_changed" and inner.get("session_id") in self.views:
                 self.todo.put((at, None, "look", {"session_id": inner["session_id"]}))
+            elif what.get("type") == "block_event" and what["payload"].get("name") == "clipboard_written":
+                self.copies.append(what["payload"]["payload"].get("text"))  # A long one comes without its text.
 
     def work(self):
         while True:
@@ -285,11 +288,19 @@ class App:
     def paste(self, words):
         self.call("block.event", **self.pane(), event={"type": "paste", "payload": {"text": words}})
 
+    def mouse(self, action, x, y):
+        self.call("block.event", **self.pane(), event={"type": "mouse", "payload": {
+            "action": action, "button": "left", "x": x, "y": y, "buttons": {} if action == "release" else {"left": True}, "mods": "",
+            "pixel": {"x": x * self.window[2] + self.window[2] // 2, "y": y * self.window[3] + self.window[3] // 2}}})
+
     def click(self, x, y):
-        for action, held in (("press", {"left": True}), ("release", {})):
-            self.call("block.event", **self.pane(), event={"type": "mouse", "payload": {
-                "action": action, "button": "left", "x": x, "y": y, "buttons": held, "mods": "",
-                "pixel": {"x": x * self.window[2] + self.window[2] // 2, "y": y * self.window[3] + self.window[3] // 2}}})
+        self.mouse("press", x, y)
+        self.mouse("release", x, y)
+
+    def drag(self, start, end):
+        self.mouse("press", *start)
+        self.mouse("motion", *end)
+        self.mouse("release", *end)
 
     def open(self, label, command, folder, group="Mine"):
         """A tab of the person's own that runs a program, and stays when it ends."""

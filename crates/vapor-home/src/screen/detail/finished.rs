@@ -37,6 +37,7 @@ impl Screen {
             return;
         }
         let updated = session.updated;
+        self.let_go();
         self.replies.hush();
         let reader = self.replies.reader.as_mut().unwrap();
         reader.offer = None;

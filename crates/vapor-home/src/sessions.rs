@@ -728,6 +728,10 @@ impl Part for Sessions {
         true
     }
 
+    fn field(&mut self) -> Option<&mut Field> {
+        self.open.then_some(&mut self.field)
+    }
+
     /// The highlight goes on from the part above or below. In a wide pane the loop leads it.
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
         if !cx.tiles {

@@ -183,6 +183,14 @@ impl Replies {
         self.reader.as_ref().filter(|r| r.finished.is_none())?.next
     }
 
+    /// The open reply. On its way to the session, it can only be read, and a session that ended
+    /// takes none.
+    pub(super) fn field(&mut self) -> Option<&mut Field> {
+        let reader = self.reader.as_ref().filter(|r| r.finished.is_none())?;
+        let draft = self.drafts.get_mut(&reader.id)?;
+        draft.pending.is_none().then_some(&mut draft.field)
+    }
+
     pub(super) fn shown(&mut self, ms: u64) {
         if let Some(since) = self.reader.as_mut().and_then(|r| r.changed.as_mut()) {
             since.show(ms);
@@ -393,6 +401,7 @@ impl Screen {
     }
 
     fn leave_detail(&mut self) {
+        self.let_go();
         let Some(reader) = self.replies.reader.take() else {
             return;
         };
@@ -525,7 +534,7 @@ impl Screen {
         });
     }
 
-    fn detail_key(&mut self, key: Key, arrived: u64) {
+    pub(super) fn detail_key(&mut self, key: Key, arrived: u64) {
         if self.replies.finished() {
             return self.finished_key(key, arrived);
         }
@@ -581,7 +590,8 @@ impl Screen {
                 }
             }
             Code::Char('s') if key.ctrl => self.submit_reply(true, arrived),
-            Code::Char('x') if key.ctrl => self.check_reply(true),
+            // Before that, the field cuts what is selected.
+            Code::Char('x') if key.ctrl && draft.pending.is_some() => self.check_reply(true),
             // A missing receipt must never turn a repeated Enter into a retry.
             Code::Char('n')
                 if key.ctrl
@@ -676,6 +686,7 @@ impl Screen {
                                 });
                             if on_composer {
                                 draft.field.move_to_end();
+                                self.selection.beside(&mut draft.field);
                             }
                         }
                     }
@@ -690,7 +701,9 @@ impl Screen {
                     }
                     return true;
                 }
-                if !self.replies.finished() && self.view_tap(&hit.tap.0) {
+                if !self.replies.finished()
+                    && (self.view_tap(&hit.tap.0) || self.selection_tap(&hit.tap.0, arrived))
+                {
                     return true;
                 }
                 let cx = self.reply_cx();

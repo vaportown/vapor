@@ -231,6 +231,7 @@ impl Screen {
 
     pub(super) fn go_back(&mut self) {
         let back = self.back.take().unwrap_or(Which::Prompt);
+        self.let_go();
         self.parts[self.focus as usize].leave();
         self.focus = back;
         self.keep_focus();

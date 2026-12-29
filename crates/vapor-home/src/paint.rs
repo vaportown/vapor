@@ -145,7 +145,11 @@ impl Canvas {
         }
         // The text field that somebody types in has the cursor, and its sign on the first row.
         let typed = frame.rows.iter().position(|row| row.cursor.is_some());
-        canvas.cursor = typed.and_then(|i| Some((frame.rows[i].cursor?, frame.rows[i].y)));
+        canvas.cursor = typed.and_then(|i| {
+            let row = &frame.rows[i];
+            let shows = row.selected.is_none();
+            Some((row.cursor.filter(|_| shows)?, row.y))
+        });
         let field = typed.map(|i| {
             let mut rows = frame.rows.iter();
             let first =
@@ -185,8 +189,25 @@ impl Canvas {
                     canvas.band = Band::new(cue, spot, row, paper);
                 }
             }
+            canvas.select(row, &papers.selection);
         }
         canvas
+    }
+
+    /// Selected cells keep their letters and get another ground, also behind a line's end.
+    fn select(&mut self, row: &Row, paper: &Paper) {
+        for x in row.selected.iter().flat_map(Clone::clone) {
+            let here = |spot: &&Spot| (spot.x..spot.x.saturating_add(spot.width)).contains(&x);
+            let tone = row
+                .spots
+                .iter()
+                .find(here)
+                .and_then(|spot| match spot.what {
+                    What::Words(_, tone) => Some(tone),
+                    _ => None,
+                });
+            self.grid.light((x, row.y), paper.selected(tone));
+        }
     }
 
     /// Moves the sign of everything that works on to this step.
@@ -424,6 +445,7 @@ impl Canvas {
 /// What rows stand on.
 struct Papers {
     heading: Paper,
+    selection: Paper,
     /// Each ground as it is, under the pointer, and under the highlight.
     grounds: [[Paper; 3]; 3],
 }
@@ -433,6 +455,7 @@ impl Papers {
         let shades = |ground| [0.0, SHOWN, MARKED].map(|more| theme.ground(ground, more));
         Self {
             heading: theme.heading(),
+            selection: theme.selection(),
             grounds: [Ground::None, Ground::Soft, Ground::Alarm].map(shades),
         }
     }

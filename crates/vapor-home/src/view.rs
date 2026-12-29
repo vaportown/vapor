@@ -16,10 +16,13 @@
 //! - It scrolls. A part returns every row it has, and the loop keeps the marked one in view.
 //! - It sends a tap to the part that owns the row, after giving that part the highlight.
 //! - It ignores a second Enter, and a tap on a row that has only just appeared or moved.
+//! - It selects, copies, and cuts in the text field that a part gives out in [`Part::field`].
 //! - It cuts what doesn't fit and drops control characters, so any text is safe in a piece.
 
+use crate::cursor::Field;
 use crate::curve::Slice;
 use crate::fit::{self, Token};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, OurGroup, Secs, Session};
 
@@ -256,6 +259,9 @@ pub struct Line {
     pub marked: bool,
     /// Where the text cursor stands, in cells from the start of `left`.
     pub cursor: Option<u16>,
+    /// The selected cells, from the start of `left`. The row with the cursor has a range while
+    /// anything is selected, also an empty one, and then the cursor doesn't show.
+    pub selected: Option<Range<u16>>,
     /// Clicking anywhere on the row does this, unless a piece has its own tap.
     pub tap: Option<Tap>,
     /// Names the item that the row belongs to from one frame to the next, such as a session
@@ -501,6 +507,12 @@ pub enum Code {
     F2,
     F4,
     F12,
+    /// Cmd+C and Ctrl+Shift+C. The loop copies what is selected, so no part gets this one.
+    Copy,
+    /// Cmd+X and Ctrl+Shift+X.
+    Cut,
+    /// Cmd+A: select everything.
+    All,
 }
 
 /// A key press. `Tab` with `shift` is Shift+Tab.
@@ -684,6 +696,12 @@ pub trait Part {
     /// Clicking empty space that belongs to this part focuses its active text field, if any.
     fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
         false
+    }
+
+    /// The text field that has the text cursor while this part has the highlight, if there is
+    /// one. The loop drags in it, copies from it, and gives it what another field cut.
+    fn field(&mut self) -> Option<&mut Field> {
+        None
     }
 
     fn paste(&mut self, _text: &str, _home: &Home, _cx: &Cx) -> Did {

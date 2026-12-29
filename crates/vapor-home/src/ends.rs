@@ -670,16 +670,20 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     }
 }
 
-/// Keep all three choices below the list, even when its heading scrolls away.
-pub(crate) fn on_connection(c: &Selection, cx: &Cx, enter: Enter) -> Foot {
-    let keep = Token::new(Tone::Dim, "Tab keep")
+/// Closes the list with its new choice, back to the text. Enter would start that.
+pub(crate) fn keep() -> Token {
+    Token::new(Tone::Dim, "Tab keep")
         .or(45, "⇥ keep")
         .or(70, "⇥")
-        .tap(Hit::Models.tap());
+        .tap(Hit::Models.tap())
+}
+
+/// Keep all three choices below the list, even when its heading scrolls away.
+pub(crate) fn on_connection(c: &Selection, cx: &Cx, enter: Enter) -> Foot {
     let undo = Token::new(Tone::Dim, "Esc undo")
         .or(50, "Esc")
         .tap(Hit::Undo.tap());
-    let mut right = vec![keep, undo];
+    let mut right = vec![keep(), undo];
     right.extend(keys_of(cx, enter, false));
     // Room for "⇥ keep · Esc · ↵ choose" and the gap before the keys.
     Foot {

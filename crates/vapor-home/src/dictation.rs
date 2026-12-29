@@ -357,7 +357,7 @@ impl Dictation {
         if now.state == State::Finishing {
             return;
         }
-        let from = field.at();
+        let from = field.sides().0.len();
         put(field, &now.draft);
         if let Some(spoken) = &mut self.spoken {
             spoken.draft = Some(Draft {
@@ -443,7 +443,7 @@ impl Dictation {
         if in_text || draft.is_empty() {
             return None;
         }
-        let (before, after) = field.text().split_at(field.at());
+        let (before, after) = field.sides();
         Some(field.with(&fitted(before, &draft, after)))
     }
 
@@ -496,7 +496,7 @@ impl Dictation {
 /// Puts what was typed and pasted into the text, because the Enter before it sent nothing. It was
 /// meant for the next text, so it begins a row.
 pub(crate) fn write(field: &mut Field, later: Vec<Later>) {
-    let before = field.text()[..field.at()].chars().next_back();
+    let before = field.sides().0.chars().next_back();
     if !later.is_empty() && before.is_some_and(|c| c != '\n') {
         field.insert("\n");
     }
@@ -513,9 +513,9 @@ pub(crate) fn write(field: &mut Field, later: Vec<Later>) {
     }
 }
 
-/// Puts words at the cursor, with the spaces that they need.
+/// Puts words at the cursor or in the place of the selection, with the spaces that they need.
 fn put(field: &mut Field, words: &str) -> bool {
-    let (before, after) = field.text().split_at(field.at());
+    let (before, after) = field.sides();
     words.is_empty() || field.insert(&fitted(before, words, after))
 }
 

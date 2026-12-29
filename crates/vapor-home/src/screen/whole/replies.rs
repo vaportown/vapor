@@ -55,7 +55,7 @@ fn offer(screen: &mut Screen, offer: Availability, ms: u64) {
     screen.frame();
 }
 
-fn pinned(idle: bool, cols: u16) -> Screen {
+pub(super) fn pinned(idle: bool, cols: u16) -> Screen {
     let mut home = sample::busy();
     home.needs.clear();
     let session = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();

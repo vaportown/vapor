@@ -36,6 +36,7 @@ mod letters;
 mod panels;
 mod preview;
 mod sections;
+mod selection;
 mod tabs;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
@@ -127,6 +128,8 @@ pub enum Effect {
     Started,
     /// The words from this cell on have just changed, this many cells wide.
     Flash((u16, u16), u16),
+    /// Put this text on the person's clipboard.
+    Copy(String),
     End(Exit),
 }
 
@@ -273,6 +276,7 @@ pub struct Screen {
     pressed: Option<u64>,
     /// The last tap, for a second one on the same spot.
     tapped: Option<(u64, Hit)>,
+    selection: selection::Selection,
     /// Until then, events of the daemon wait here.
     still_until: u64,
     last_key: u64,
@@ -387,6 +391,7 @@ impl Screen {
             touched: focus != Which::Prompt,
             pressed: None,
             tapped: None,
+            selection: selection::Selection::default(),
             still_until: 0,
             last_key: 0,
             letters: letters::Letters::default(),
@@ -479,6 +484,7 @@ impl Screen {
         self.side.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
         self.keep_focus();
+        self.end_press();
         self.stale = true;
     }
 
@@ -517,6 +523,7 @@ impl Screen {
             self.words_due,
             self.look.due,
             self.letters.wake_at(),
+            self.selection.wake_at(),
         ]
         .into_iter();
         all.flatten().min()
@@ -958,7 +965,7 @@ impl Screen {
         if self.replies.open() {
             // The search can stay visible, but only the reply owns the cursor.
             for row in &mut self.frame.rows {
-                row.cursor = None;
+                (row.cursor, row.selected) = (None, None);
             }
             self.draw_detail();
         } else {
@@ -1220,6 +1227,7 @@ impl Screen {
             return;
         }
         let which = self.focus;
+        let selected = self.selection_foot();
         let Foot {
             mut left,
             mut right,
@@ -1261,6 +1269,19 @@ impl Screen {
             },
             None => self.parts[which as usize].foot(&self.home, &self.cx(which)),
         };
+        // The price and its key stay where Enter agrees to them.
+        let pays = |tap| prompt::paid::shortcut(tap).is_some();
+        let paid = left.iter().chain(&right).filter_map(Token::does).any(pays);
+        if let Some(Foot {
+            left: says,
+            right: keys,
+        }) = selected.filter(|_| !paid)
+        {
+            left = says;
+            if !keys.is_empty() {
+                right = keys;
+            }
+        }
         if left.is_empty() || right.is_empty() {
             let about = self.about_highlight();
             if left.is_empty() {
@@ -1880,7 +1901,7 @@ impl Screen {
         self.input_with(input, ms, arrived, &mut std::iter::empty().peekable());
     }
 
-    pub(crate) fn input_with(
+    fn take(
         &mut self,
         input: Input,
         ms: u64,
@@ -1951,7 +1972,7 @@ impl Screen {
                 return;
             }
         }
-        if self.replies.open() && self.detail_input(&input, arrived) {
+        if self.selection_key(&input) || self.replies.open() && self.detail_input(&input, arrived) {
             return;
         }
         match input {
@@ -2002,6 +2023,7 @@ impl Screen {
             }
             // What the terminal says about itself is for the painter.
             Input::Ink(_) | Input::Paper(_) | Input::NewColors | Input::Pictures => {}
+            Input::Press { .. } | Input::Drag { .. } | Input::Release { .. } => {}
             // It changes the pace. The pointer may have left too, and no terminal says so.
             Input::Focus(here) => {
                 self.stale |= !here && self.pointer.take().is_some();
@@ -2531,6 +2553,9 @@ impl Screen {
         let Some(at) = now else {
             return;
         };
+        if self.frame.rows[at].form == Form::Foot && self.selection_tap(&hit.tap.0, arrived) {
+            return;
+        }
         let row = &self.frame.rows[at];
         if hit.which == Which::Prompt
             && prompt::paid::shortcut(&hit.tap).is_some()
@@ -2815,7 +2840,11 @@ impl Screen {
             }
         }
         let cx = self.cx(target);
-        self.parts[target as usize].focus_input(&self.home, &cx);
+        if self.parts[target as usize].focus_input(&self.home, &cx)
+            && let Some(field) = self.parts[target as usize].field()
+        {
+            self.selection.beside(field);
+        }
     }
 
     /// The row of this frame that the tap is about. If it hit the frame `before` this one, the
@@ -2881,6 +2910,7 @@ impl Screen {
         if self.letters.wake_at().is_some_and(|due| ms >= due) {
             self.letters_count();
         }
+        self.pull();
         if ms >= self.still_until {
             self.take_in(ms);
         }
@@ -3276,6 +3306,7 @@ impl Screen {
     }
 
     fn move_from(&mut self, which: Which, from: From) {
+        self.let_go();
         // The queue can keep its place while the highlight is away, but nobody speaks into it.
         self.parts[self.focus as usize].hush();
         self.side.start = None;
