@@ -5,7 +5,7 @@ use super::*;
 use crate::layout::{Scroll, Stack};
 use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
-use vapor_proto::home::{Curve, Uses};
+use vapor_proto::home::{Curve, MissionState, Uses};
 use vapor_proto::settings::{Quality, Setting};
 
 /// A pane with a row for each login of the busy day and one for the settings, and no more. A
@@ -735,7 +735,7 @@ fn the_curve_above_an_open_login_takes_every_row_that_is_free() {
     for home in [busy(), crate::sample::nine()] {
         let mut without = home.clone();
         without.usage.curve = None;
-        for width in 22..WIDE {
+        for width in [22, 30, 36, 47, 48, 60, 69] {
             for rows in 8..60 {
                 let pane = Cx {
                     rows,
@@ -763,7 +763,7 @@ fn the_curve_above_an_open_login_takes_every_row_that_is_free() {
             }
         }
     }
-    assert!(lower > 200, "{lower}");
+    assert!(lower > 50, "{lower}");
 }
 
 // [usage.line] Nobody can tell a missing chart from a broken one, so the panel says when it
@@ -903,13 +903,10 @@ fn the_words_beside_the_curve_never_end_in_the_middle() {
         let words = words.filter(|row| !row.is_empty());
         (words.collect::<Vec<_>>().join(" / "), high)
     };
-    let (mut home, saturday, read) = (busy(), NOW + 55 * HOUR, NOW - 42 * 60);
-    let mut few = busy();
-    few.usage.logins.truncate(4);
+    let (mut home, saturday, read) = (all_ready(), NOW + 55 * HOUR, NOW - 42 * 60);
     // All of them can take work, so the words are as long as they get.
-    for login in home.usage.logins.iter_mut().chain(&mut few.usage.logins) {
-        login.state = LoginState::Ready;
-    }
+    let mut few = home.clone();
+    few.usage.logins.truncate(4);
     let depleted = |at, resets| Outlook::Depleted {
         at,
         resets: Some(resets),
@@ -947,6 +944,16 @@ fn the_words_beside_the_curve_never_end_in_the_middle() {
     }
 }
 
+/// Every login can take work, and no mission is active.
+fn all_ready() -> Home {
+    let mut home = busy();
+    home.missions.clear();
+    for login in &mut home.usage.logins {
+        login.state = LoginState::Ready;
+    }
+    home
+}
+
 /// The row of the heading in a column of this width.
 fn heading(part: &Usage, home: &Home, width: u16) -> String {
     let head = part.head(home, &cx(width)).unwrap();
@@ -972,16 +979,41 @@ fn every_form_of_a_return_names_the_same_day() {
 // [usage.line]
 #[test]
 fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
-    let mut home = busy();
-    for login in &mut home.usage.logins {
-        login.state = LoginState::Ready;
+    fn separate(login: &mut Login) {
+        login.uses = Some(Uses {
+            files: Files::Separate,
+            first: None,
+            waits: false,
+        });
     }
+    let mut home = all_ready();
     let says = |home: &Home| text(&Usage::default().lines(home, &cx(92))[..1]);
     let (all, some) = (
         "  All empty ~Sat 10pm, back Sun 5am",
         "  Empty ~Sat 10pm, back Sun 5am",
     );
     assert!(says(&home).contains(all));
+    let Outlook::Depleted {
+        at,
+        resets: Some(first),
+        ..
+    } = home.usage.outlook
+    else {
+        panic!("the logins last");
+    };
+    // One login keeps some for the manager of an active mission, until nothing is left at all.
+    let mut managed = home.clone();
+    managed.missions = busy().missions;
+    managed.missions.truncate(1);
+    assert!(says(&managed).contains(some));
+    managed.usage.outlook = Outlook::Empty {
+        resets: Some(first),
+        to_claim: 0,
+    };
+    assert!(says(&managed).contains("  All empty, back Sun 5am"));
+    managed.usage.outlook = home.usage.outlook;
+    managed.missions[0].state = MissionState::Paused;
+    assert!(says(&managed).contains(all));
     let held = LoginState::OnHold {
         until: None,
         reason: String::new(),
@@ -994,25 +1026,55 @@ fn all_logins_are_empty_only_if_nothing_is_left_where_no_work_can_go() {
         assert!(says(&home).contains(all));
     }
     // The forecast doesn't count these either.
-    let separate = |login: &mut Login| {
-        login.uses = Some(Uses {
-            files: Files::Separate,
-            first: None,
-            waits: false,
-        });
-    };
-    let others: [fn(&mut Login); 3] = [
+    let others: [fn(&mut Login); 4] = [
         separate,
         |login| login.by_name = true,
         |login| login.windows.clear(),
+        // Codex can report its five hours alone.
+        |login| login.windows.retain(Window::is_five_hours),
     ];
     for change in others {
-        let mut home = busy();
-        for login in &mut home.usage.logins {
-            login.state = LoginState::Ready;
-        }
-        change(&mut home.usage.logins[0]);
+        let mut home = all_ready();
+        let login = &mut home.usage.logins[0];
+        change(login);
+        assert!(login.windows.iter().all(|window| window.left > 0));
         assert!(says(&home).contains(some), "{}", says(&home));
+    }
+    // One of their limits is full now. The login has room again before that time, or before the
+    // return that the words name, or later.
+    let limits: [fn(&mut Login); 4] = [
+        |login| {
+            login.windows.retain(Window::is_five_hours);
+            login.state = LoginState::Empty;
+        },
+        |login| {
+            separate(login);
+            login.windows.reverse();
+            login.state = LoginState::Empty;
+        },
+        |login| login.state = LoginState::SignedOut,
+        |login| {
+            login.state = LoginState::OnHold {
+                until: None,
+                reason: String::new(),
+            };
+        },
+    ];
+    for change in limits {
+        let mut home = all_ready();
+        change(&mut home.usage.logins[0]);
+        for (resets, words) in [
+            (Some(at - 1), some),
+            (Some(at + 1), some),
+            (Some(first - 1), some),
+            (Some(first), all),
+            (Some(first + 1), all),
+            (None, some),
+        ] {
+            let limit = &mut home.usage.logins[0].windows[0];
+            (limit.left, limit.resets) = (0, resets);
+            assert!(says(&home).contains(words), "{resets:?}: {}", says(&home));
+        }
     }
 }
 

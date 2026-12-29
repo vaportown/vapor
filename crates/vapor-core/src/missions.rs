@@ -2126,6 +2126,11 @@ impl<'a> Work<'a> {
         if !self.step.manager.plan.judge && self.step.manager.look_at == Some(run_at) {
             self.step.manager.look_at = self.step.run_at;
         }
+        // [missions.stop] A final report waiting for the chat must not cost
+        // another scheduled check. Keep the next tick if the brief changes.
+        if self.chat_holds_result() {
+            return;
+        }
         if self.step.manager.plan.judge {
             let manager = &mut self.step.manager;
             if manager.turn.is_none() && !manager.wake.judging {

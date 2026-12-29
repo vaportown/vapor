@@ -23,6 +23,7 @@ use crate::defaults;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
 use crate::layout::is_blank;
+use crate::missions;
 use crate::picker::{self, Hit};
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
@@ -804,18 +805,9 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
         return Vec::new();
     }
     let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
-    // The heading says the same of each client. A login that the forecast leaves out can have
-    // some left.
-    let counted = |login: &Login| {
-        let separate = files(login) == Some(Files::Separate);
-        is_usable(login) && limit(login).is_some() && !login.by_name && !separate
-    };
-    let empty = |login: &Login| {
-        let none = limit(login).is_some_and(|limit| limit.left == 0);
-        counted(login) || login.state == LoginState::Empty || none
-    };
+    // The heading says the same of each client.
     let says = match says.strip_prefix("Empty") {
-        Some(rest) if usage.logins.iter().all(empty) => format!("All empty{rest}"),
+        Some(rest) if all_empty(home, cx.now) => format!("All empty{rest}"),
         _ => says,
     };
     let first = match usage.outlook {
@@ -839,6 +831,31 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
         rows.extend(part);
     }
     rows
+}
+
+/// Every login is empty at the time that the forecast names, and none is back before the return
+/// that it names.
+fn all_empty(home: &Home, now: Secs) -> bool {
+    let (at, first) = match home.usage.outlook {
+        Outlook::Empty { resets, .. } => (now, resets),
+        // While a mission is active, the last login with room keeps a tenth for managers.
+        Outlook::Depleted { at, resets, .. } if !missions::any_active(home) => (at, resets),
+        _ => return false,
+    };
+    // A login that the forecast leaves out can have some left, unless one of its limits is full.
+    let counted = |login: &Login| {
+        let works = is_usable(login) || login.state == LoginState::Empty;
+        let separate = files(login) == Some(Files::Separate);
+        works && week(login).is_some() && !login.by_name && !separate
+    };
+    let full = |limit: &Window| {
+        let back = limit.resets.filter(|back| limit.left == 0 && *back > at);
+        back.is_some_and(|back| first.is_none_or(|first| back >= first))
+    };
+    home.usage.logins.iter().all(|login| {
+        let mut limits = week(login).into_iter().chain(five_hours(login));
+        counted(login) || limits.any(full)
+    })
 }
 
 /// The tokens of the last hour, day, and week, in rows of this many cells. Rate changes have no
