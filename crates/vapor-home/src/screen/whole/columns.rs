@@ -495,7 +495,7 @@ fn beside_the_session_columns_the_closed_chart_takes_only_rows_that_the_queue_le
 fn in_one_column_the_curve_has_a_row_of_every_low_pane() {
     let lists = [Which::Queue, Which::Sessions, Which::Missions];
     for home in [sample::quiet(), sample::busy()] {
-        for width in [36, 44, 54, 80, 91] {
+        for width in [27, 31, 36, 44, 54, 80, 91] {
             // A narrow pane with less rows shows one list at a time.
             let low = if width <= 50 { 24 } else { 12 };
             for rows in low..28 {
@@ -509,6 +509,91 @@ fn in_one_column_the_curve_has_a_row_of_every_low_pane() {
                 assert_eq!(curves.count(), 1, "{size:?}");
             }
         }
+    }
+}
+
+/// The panel as a person opens it, if it has a chart or more logins than the short list shows.
+fn with_logins(home: &Home, (width, rows): (u16, u16)) -> Option<Screen> {
+    let mut screen = opened(home.clone(), true, width, rows);
+    let place = screen.frame().rows.iter().find_map(|row| {
+        let opens = |tap: &Tap| [usage::COMPACT, "more"].contains(&tap.0.as_str());
+        let here = row.which == Which::Usage && row.tap.as_ref().is_some_and(opens);
+        here.then_some((row.margins.left + 3, row.y))
+    });
+    let (col, row) = place?;
+    screen.input(Input::Tap { col, row }, 1000);
+    screen.frame();
+    let part = &screen.parts[Which::Usage as usize];
+    assert!(part.open(), "{width}x{rows}\n{}", text(&mut screen));
+    Some(screen)
+}
+
+// [usage.line] [usage.login]
+#[test]
+fn the_curve_makes_no_opened_list_of_logins_scroll() {
+    let sizes = [54, 73, 92, 100, 120, 177, 219]
+        .into_iter()
+        .flat_map(|width| {
+            let rows = [12, 14, 16, 18, 20, 22, 24, 26, 30, 36];
+            rows.map(|rows| (width, rows))
+        });
+    let mut all_in_view = 0;
+    for (size, home) in sizes.flat_map(|size| [(size, sample::quiet()), (size, sample::nine())]) {
+        let mut without = home.clone();
+        without.usage.curve = None;
+        let Some(mut without) = with_logins(&without, size) else {
+            continue;
+        };
+        if without.frame().pages.is_some() {
+            continue;
+        }
+        let mut screen = with_logins(&home, size).unwrap();
+        let shown = text(&mut screen);
+        assert!(screen.frame().pages.is_none(), "{size:?}\n{shown}");
+        for row in ["Add a login", "Settings"] {
+            assert!(shown.contains(row), "{size:?} {row}\n{shown}");
+        }
+        let logins = |screen: &mut Screen| visible(screen, Which::Usage, "login ");
+        assert_eq!(
+            logins(&mut screen),
+            logins(&mut without),
+            "{size:?}\n{shown}"
+        );
+        all_in_view += 1;
+    }
+    assert!(all_in_view > 50, "{all_in_view}");
+}
+
+// [usage.line]
+#[test]
+fn an_opened_list_that_is_too_long_begins_with_the_curve() {
+    for size in [(54, 12), (80, 12), (100, 12)] {
+        let mut screen = with_logins(&sample::nine(), size).unwrap();
+        let shown = text(&mut screen);
+        let frame = screen.frame();
+        assert!(frame.pages.is_some(), "{size:?}\n{shown}");
+        let rows = frame.rows.iter().filter(|row| row.which == Which::Usage);
+        let spots = rows.flat_map(|row| &row.spots);
+        let curves = spots.filter(|spot| matches!(spot.what, What::Curve(_)));
+        assert!((1..=2).contains(&curves.count()), "{size:?}\n{shown}");
+    }
+}
+
+// [screen.rows] [prompt.choice]
+#[test]
+fn every_list_stays_in_view_under_the_board_of_models() {
+    for (home, size) in [
+        (sample::evening(), (120, 42)),
+        (sample::evening(), (120, 43)),
+        (sample::evening(), (177, 39)),
+        (sample::evening(), (219, 42)),
+        (sample::busy(), (177, 42)),
+    ] {
+        let mut screen = opened(home, true, size.0, size.1);
+        press(&mut screen, Code::Tab, 1000);
+        assert!(screen.board);
+        let shown = text(&mut screen);
+        assert!(screen.frame().pages.is_none(), "{size:?}\n{shown}");
     }
 }
 

@@ -81,8 +81,8 @@ impl Plans {
     /// payer also ends a series. An unanswered probe never gets here.
     ///
     /// Vapor may have read this login before it kept a series for it. If it is `known` and
-    /// nobody has seen it change, those readings count too, and its series has no start. Such a
-    /// series learns its plan and period from the first reading that has them.
+    /// nobody has seen its account change, those readings count too, and its series has no start.
+    /// Such a series learns its plan and period from the first reading that has them.
     pub(crate) fn observe(
         &self,
         id: &AccountId,
@@ -97,6 +97,8 @@ impl Plans {
         let at = usage.observed_at_secs;
         let bucket = bucket(kind, usage);
         if let Some(last) = all.get_mut(id)
+            // Without a stamp, a series can't tell one account from another.
+            && (known || last.stamp.is_some())
             && last.bucket == bucket
             && at >= last.since
         {
@@ -513,59 +515,161 @@ mod tests {
         let plans = Plans::default();
         assert!(!plans.observe(&row.id, row.provider, &usage, plan("pro"), false));
         assert_eq!(plans.snapshot(now)[&row.id].since, now);
+        // Another account signs in before the login has named a plan.
+        for stamp in [None, plan("pro")] {
+            let plans = Plans::default();
+            assert!(!plans.observe(&row.id, row.provider, &usage, None, true));
+            assert!(speed(&plans).is_some());
+            assert!(plans.observe(&row.id, row.provider, &usage, stamp, false));
+            assert_eq!(speed(&plans), None);
+        }
     }
+
+    /// Claude Code logins whose client answers from files.
+    #[cfg(unix)]
+    struct Logins {
+        home: crate::TempDir,
+        state: DaemonState,
+        now: Secs,
+    }
+
+    #[cfg(unix)]
+    impl Logins {
+        fn new() -> Self {
+            let home = crate::TempDir::new("vapor-plans");
+            vapor_test_support::write_ready_script(
+                &home.join("claude"),
+                r#"#!/bin/sh
+[ "$1" != auth ] || exec cat "$CLAUDE_CONFIG_DIR/status.json"
+exec cat "$CLAUDE_CONFIG_DIR/usage.json"
+"#,
+                0o755,
+            );
+            Self {
+                home,
+                state: DaemonState::new(Default::default(), None, None),
+                now: DaemonState::now_secs(),
+            }
+        }
+
+        fn status(account: &str, plan: &str) -> Value {
+            json!({"loggedIn": true, "orgId": account, "subscriptionType": plan})
+        }
+
+        /// Vapor read this login a minute ago if it knows its `account`.
+        async fn add(&self, id: &str, account: Option<&str>, five_hours_full: bool) {
+            let mut row = login(id, 6_000, WEEK);
+            row.provider = ProviderKind::Claude;
+            row.config_dir = Some(self.home.join(id).to_string_lossy().into_owned());
+            row.usage = row.usage.filter(|_| account.is_some());
+            if let (Some(usage), Some(account)) = (&mut row.usage, account) {
+                usage.observed_at_secs = self.now - 60;
+                usage.weekly.as_mut().unwrap().resets_at_secs = Some(self.now + WEEK);
+                usage.five_hour = five_hours_full.then(|| vapor_proto::QuotaWindow {
+                    used: vapor_proto::BasisPoints::FULL,
+                    resets_at_secs: Some(self.now + HOUR),
+                    window_secs: 5 * HOUR,
+                });
+                let payer = crate::probe::payer(&Self::status(account, "pro"));
+                self.state.usage_payers().note(&row.id, payer);
+            }
+            self.state.upsert_account(row).await.unwrap();
+        }
+
+        /// What the client answers from here on, and what Vapor makes of that.
+        async fn read(&self, id: &str, account: &str, plan: &str, limits: &str) -> Series {
+            let folder = self.home.join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            let usage = json!({
+                "type": "result", "num_turns": 0, "total_cost_usd": 0, "result": limits,
+            });
+            let status = Self::status(account, plan);
+            for (name, said) in [("status.json", status), ("usage.json", usage)] {
+                std::fs::write(folder.join(name), said.to_string()).unwrap();
+            }
+            let client = self.home.join("claude");
+            self.state
+                .probe_local_usage_with_home_and_bins(
+                    &self.home,
+                    "missing-agy",
+                    client.to_str().unwrap(),
+                    "missing-codex",
+                )
+                .await
+                .unwrap();
+            let mut plans = self.state.usage_notes().plans.snapshot(self.now);
+            plans.remove(&AccountId(id.into())).unwrap()
+        }
+
+        fn resets(&self, id: &str) -> usize {
+            let id = AccountId(id.into());
+            self.state.quota_history(Some(&id), 0).unwrap().marks.len()
+        }
+    }
+
+    #[cfg(unix)]
+    const WEEK_ONLY: &str = "Current week (all models): 40% used · resets 3pm (UTC)";
 
     // [usage.forecast]
     #[cfg(unix)]
     #[tokio::test]
     async fn an_update_keeps_the_readings_of_the_same_account_only() {
-        let home = crate::TempDir::new("vapor-plans");
-        let client = home.join("claude");
-        vapor_test_support::write_ready_script(
-            &client,
-            r#"#!/bin/sh
-[ "$1" != auth ] || exec cat "$CLAUDE_CONFIG_DIR/status.json"
-exec cat "$CLAUDE_CONFIG_DIR/usage.json"
-"#,
-            0o755,
-        );
-        let status = |account: &str| json!({"loggedIn": true, "orgId": account});
-        let state = DaemonState::new(Default::default(), None, None);
-        let now = DaemonState::now_secs();
+        let logins = Logins::new();
+        let now = logins.now;
         for (id, before) in [
             ("same", Some("same")),
             ("other", Some("gone")),
             ("new", None),
         ] {
-            let mut row = login(id, 6_000, WEEK);
-            row.provider = ProviderKind::Claude;
-            let folder = home.join(id);
-            std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join("status.json"), status(id).to_string()).unwrap();
-            let said = json!({
-                "type": "result", "num_turns": 0, "total_cost_usd": 0,
-                "result": "Current week (all models): 40% used · resets 3pm (UTC)",
-            });
-            std::fs::write(folder.join("usage.json"), said.to_string()).unwrap();
-            row.config_dir = Some(folder.to_string_lossy().into_owned());
-            row.usage = row.usage.filter(|_| before.is_some());
-            if let (Some(usage), Some(before)) = (&mut row.usage, before) {
-                usage.observed_at_secs = now - 60;
-                usage.weekly.as_mut().unwrap().resets_at_secs = Some(now + WEEK);
-                let payer = crate::probe::payer(&status(before));
-                state.usage_payers().note(&row.id, payer);
+            logins.add(id, before, false).await;
+            let since = logins.read(id, id, "pro", WEEK_ONLY).await.since;
+            match id {
+                "same" => assert_eq!(since, 0),
+                "other" => assert!(since >= now - 60),
+                _ => assert!(since >= now),
             }
-            state.upsert_account(row).await.unwrap();
         }
-        let client = client.to_str().unwrap();
-        state
-            .probe_local_usage_with_home_and_bins(&home, "missing-agy", client, "missing-codex")
-            .await
-            .unwrap();
-        let plans = state.usage_notes().plans.snapshot(now);
-        let since = |id: &str| plans[&AccountId(id.into())].since;
-        assert_eq!(since("same"), 0);
-        assert!(since("other") >= now - 60 && since("new") >= now);
+    }
+
+    /// Claude Code can leave a full limit out of its report. Vapor keeps that limit until it
+    /// ends, and the login goes on.
+    // [usage.forecast] [usage.login]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_limit_that_the_client_leaves_out_ends_no_measurement() {
+        let logins = Logins::new();
+        let session = |used: u8| format!("Current session: {used}% used · resets 3pm (UTC)");
+        let both = |used| format!("{}\n{WEEK_ONLY}", session(used));
+        logins.add("a", Some("one"), false).await;
+        for limits in [both(100), WEEK_ONLY.into(), WEEK_ONLY.into(), both(1)] {
+            let series = logins.read("a", "one", "pro", &limits).await;
+            assert_eq!(series.since, 0, "{limits}");
+            assert!(series.stamp.is_some(), "{limits}");
+        }
+        assert_eq!(logins.resets("a"), 1, "the five hours started over");
+
+        // Another plan ends it even then. The full limit has an old clock, so the next
+        // reading begins the new series.
+        logins.read("a", "one", "pro", &both(100)).await;
+        let carried = logins.read("a", "one", "max", WEEK_ONLY).await;
+        assert!(carried.since > 0 && carried.stamp.is_none());
+        let next = logins.read("a", "one", "max", &both(1)).await;
+        assert!(next.since >= carried.since && next.stamp.is_some());
+        assert_eq!(logins.resets("a"), 1, "another plan is no reset");
+    }
+
+    // [usage.forecast]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn another_account_begins_again_even_before_the_login_named_a_plan() {
+        let logins = Logins::new();
+        logins.add("a", Some("one"), true).await;
+        let first = logins.read("a", "one", "pro", WEEK_ONLY).await;
+        assert_eq!((first.since, first.stamp), (0, None), "a limit is carried");
+        let fresh = WEEK_ONLY.replace("40%", "5%");
+        let other = logins.read("a", "two", "pro", &fresh).await;
+        assert!(other.since >= logins.now && other.stamp.is_some());
+        assert_eq!(logins.resets("a"), 0, "another account is no reset");
     }
 
     // [usage.forecast]

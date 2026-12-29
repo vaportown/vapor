@@ -69,12 +69,16 @@ impl Says {
             Outlook::Empty {
                 resets: Some(at), ..
             } if at > cx.now => {
-                let at = when(at, cx.now, cx.utc_offset);
-                let short = half(&at);
+                let [long, short] = rows::returns(at, cx);
+                // A date alone doesn't say that the client is empty.
+                let short = match short.starts_with("back ") {
+                    true => half(&short).to_owned(),
+                    false => long.clone(),
+                };
                 let forms = [
-                    (0, format!("back {at}"), 13),
-                    (HALF, format!("back {short}"), 12),
-                    (HOUR, format!("back {}", without_hour(short)), 8),
+                    (0, long.clone(), 13),
+                    (HALF, half(&long).to_owned(), 12),
+                    (HOUR, short, 8),
                     (BACK, "0%".into(), 4),
                 ];
                 Self::new(Tone::Low, forms)
@@ -114,7 +118,7 @@ impl Says {
 }
 
 /// `Thu 10p` for `Thu 10pm`.
-fn half(time: &str) -> &str {
+pub(super) fn half(time: &str) -> &str {
     let short = time.strip_suffix('m');
     short.filter(|t| t.ends_with(['a', 'p'])).unwrap_or(time)
 }

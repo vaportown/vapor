@@ -9,7 +9,8 @@
 //! what can be done with it. What gets the login going again comes first.
 //!
 //! The curve of all logins together stands above the rows, or beside them, with the forecast in
-//! words. In a low pane it takes the rows of the logins that matter least.
+//! words. In a low pane it takes the rows of the logins that matter least, until someone opens
+//! the list. Then every login comes first.
 //!
 //! The last row adds a login and opens the settings, which take the place of the logins.
 
@@ -43,6 +44,8 @@ use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowNa
 pub(crate) const COMPACT: &str = "compact-usage";
 /// Cells for a trend, a five-cell value, and the unit.
 const RATE_WIDTH: u16 = 15;
+/// The same in a row that has to have a curve as well, with the gap between them.
+const BRIEF: u16 = 13;
 /// Minimum width for the chart and its labels beside rates.
 const CHART: u16 = 12;
 const INTERVALS: [&str; 3] = ["hr", "day", "wk"];
@@ -52,6 +55,8 @@ const INTERVALS: [&str; 3] = ["hr", "day", "wk"];
 const WIDE: u16 = TABLE + GAP + WORDS;
 const TABLE: u16 = 48;
 const GAP: u16 = 3;
+/// From this width on, the columns have names.
+const NAMED: u16 = 27;
 /// Rows of the curve above the logins, at least and at most.
 const CURVE: (usize, usize) = (2, 6);
 /// Beside the logins it has this many before the token rates get any, and more in a long list.
@@ -799,10 +804,14 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
         return Vec::new();
     }
     let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
-    // The heading says the same of each client.
+    // The heading says the same of each client. A login that nothing can use may have some left.
+    let empty = |login: &Login| {
+        let none = limit(login).is_some_and(|limit| limit.left == 0);
+        is_usable(login) || login.state == LoginState::Empty || none
+    };
     let says = match says.strip_prefix("Empty") {
-        Some(rest) => format!("All empty{rest}"),
-        None => says,
+        Some(rest) if usage.logins.iter().all(empty) => format!("All empty{rest}"),
+        _ => says,
     };
     let first = match usage.outlook {
         Outlook::NoneUsable => Tone::Low,
@@ -833,11 +842,12 @@ fn token_rates(home: &Home, (cells, most): (u16, usize)) -> Vec<Line> {
     let rates = home.usage.rates.filter(|_| cells >= RATE_WIDTH);
     let rates = rates.into_iter().flatten().zip(INTERVALS).take(most);
     rates
-        .map(|(rate, unit)| Line::new("", token_rate(rate, unit)))
+        .map(|(rate, unit)| Line::new("", token_rate(rate, unit, false)))
         .collect()
 }
 
-fn token_rate(rate: TokenRate, unit: &str) -> Vec<Piece> {
+/// `▼ 1.73M tok/day`, or the brief `▼ 1.73M/day`.
+fn token_rate(rate: TokenRate, unit: &str, brief: bool) -> Vec<Piece> {
     let sign = match rate.trend {
         Some(Trend::Record) => "★",
         Some(Trend::Up) => "▲",
@@ -846,9 +856,13 @@ fn token_rate(rate: TokenRate, unit: &str) -> Vec<Piece> {
         None => " ",
     };
     let value = compact_tokens(rate.tokens);
+    let per = match brief {
+        true => format!("/{unit}"),
+        false => format!(" tok/{unit:<3}"),
+    };
     vec![
         Piece::new(Tone::Text, format!("{sign} {value:>5}")),
-        Piece::new(Tone::Dim, format!(" tok/{unit:<3}")),
+        Piece::new(Tone::Dim, per),
     ]
 }
 
@@ -917,10 +931,66 @@ fn split(home: &Home, cx: &Cx) -> u16 {
     if cx.width >= least { WORDS } else { 0 }
 }
 
+/// What stands above the logins in a column that has no room for it beside them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Above {
+    Nothing,
+    /// The curve in a single row with the tokens of a day, as in the lowest closed panel.
+    Row,
+    /// The curve in this many rows and the days under it, or the words in its place. An empty
+    /// row can set them apart from the logins.
+    Rows {
+        high: usize,
+        gap: bool,
+    },
+}
+
+impl Above {
+    /// The least curve that has all of this.
+    const LOW: Self = Self::Rows {
+        high: CURVE.0,
+        gap: true,
+    };
+
+    /// All that this column can have there, from the highest to the lowest.
+    fn forms(home: &Home, cx: &Cx) -> Vec<Self> {
+        let rows = |high, gap| Self::Rows { high, gap };
+        let (least, most) = CURVE;
+        if cx.width >= WIDE || !has_curve(home) {
+            Vec::new()
+        } else if home.usage.curve.is_some() {
+            let high = (least..=most).rev().map(|high| rows(high, true));
+            high.chain([rows(least, false), Self::Row]).collect()
+        } else {
+            // The words need fewer rows without the token rates beside them.
+            let own = too_soon(cx.width).len() - 1;
+            let rates = home.usage.rates.is_some() && split(home, cx) > 0;
+            let high = rates.then_some(Self::LOW).into_iter();
+            high.chain([rows(own, true), rows(own, false)]).collect()
+        }
+    }
+
+    fn rows(self) -> usize {
+        match self {
+            Self::Nothing => 0,
+            Self::Row => 1,
+            Self::Rows { high, gap } => high + 1 + usize::from(gap),
+        }
+    }
+
+    const fn has_gap(self) -> bool {
+        matches!(self, Self::Rows { gap: true, .. })
+    }
+}
+
 /// The curve of all logins above their rows. The forecast and the token rates stand at its right
 /// end, unless the column is too narrow for both.
 fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
-    let words = split(home, cx);
+    let words = match home.usage.curve {
+        // The words in its place have rows of the whole width.
+        None if high < CURVE.0 => 0,
+        _ => split(home, cx),
+    };
     let most = high + 1;
     let mut says = dates(home, (words, most), cx);
     let rates = token_rates(home, (words, most - says.len()));
@@ -1019,47 +1089,118 @@ impl Usage {
         room.map_or(0, usize::from)
     }
 
-    /// The rows of the curve above the logins, and all that it takes with the days and the empty
-    /// row under them. How many logins there are says how high it is, and never how they are
-    /// doing. So nothing moves by itself. An open login has these `lines`.
-    fn curve_above(&self, lines: usize, home: &Home, cx: &Cx) -> (usize, usize) {
-        if cx.width >= WIDE || !has_curve(home) {
-            return (0, 0);
-        }
-        let logins = &home.usage.logins;
+    /// The rows of the logins, and of what stands under them: a reset on offer, and what a new
+    /// login shares.
+    fn login_rows(&self, home: &Home, cx: &Cx) -> (usize, usize) {
+        let groups = self.groups(home);
+        let own = groups.iter().map(|group| rows::count(group, cx.now));
         let cells = usize::from(cx.width.saturating_sub(rows::indent(cx.width, cx)));
-        let under = logins.iter().map(|login| {
+        let under = home.usage.logins.iter().map(|login| {
             usize::from(offer(login, 0, cx).is_some()) + shares(login, cells, cx).len()
         });
-        let under: usize = under.sum();
-        let groups = self.groups(home);
-        let own: usize = groups.iter().map(|group| rows::count(group, cx.now)).sum();
-        // Two rows stay free for a tight five hours.
-        let list = lines.max(under + own.max(logins.len() + 2));
-        let last = self.last_rows(home, cx).len() + 1;
-        let spare = self.room(cx).checked_sub(list + last + 2);
-        // The words in its place take their own rows, or those of the token rates beside them.
-        let (least, most) = match (&home.usage.curve, home.usage.rates) {
-            (Some(_), _) => CURVE,
-            (None, Some(_)) if split(home, cx) > 0 => (CURVE.0, CURVE.0),
-            _ => [too_soon(cx.width).len() - 1; 2].into(),
-        };
-        if let Some(high) = spare.filter(|high| *high >= least) {
-            let high = high.min(most);
-            return (high, high + 2);
+        (own.sum(), under.sum())
+    }
+
+    /// What stands above the closed list. The number of logins says how high it is. Two of them
+    /// can have a tight five hours as well before anything moves.
+    fn closed(&self, home: &Home, cx: &Cx) -> Above {
+        let (own, under) = self.login_rows(home, cx);
+        let logins = &home.usage.logins;
+        let has_curve = home.usage.curve.is_some();
+        let list = under
+            + match has_curve {
+                true => own.max(logins.len() + 2),
+                // The words are there for a few hours only, and take what the list leaves.
+                false => own + 1,
+            };
+        let used = list + 1 + self.last_rows(home, false, cx).len();
+        let room = self.room(cx);
+        let fits = |above: &Above| above.has_gap() && above.rows() + used <= room;
+        if let Some(above) = Above::forms(home, cx).into_iter().find(fits) {
+            return above;
         }
-        if self.step.is_some() {
-            return (0, 0);
-        }
-        // The whole list scrolls. A closed one keeps a row for each client, one for the
-        // highlight, and the one that opens the rest. No login makes room for words.
+        // The list keeps a row for each client, one for the highlight, and the one that opens
+        // the rest. No login makes room for words.
         let clients = logins.chunk_by(|a, b| a.client == b.client).count();
-        let closed = home.usage.curve.is_some() && self.room(cx) >= CURVE.0 + 1 + clients + 2;
-        match self.whole {
-            true => (least, least + 2),
-            false if closed => (CURVE.0, CURVE.0 + 1),
-            false => (0, 0),
+        let least = Above::Rows {
+            high: CURVE.0,
+            gap: false,
+        };
+        match has_curve && cx.width < WIDE && room >= least.rows() + clients + 2 {
+            true => least,
+            false => Above::Nothing,
         }
+    }
+
+    /// What stands above the list once someone has opened it, and whether an empty row under
+    /// each login has room for a thumb. The logins come first, and the curve has the rows that
+    /// they leave. Only a list that scrolls anyway begins with a low one.
+    fn opened(&self, home: &Home, cx: &Cx) -> (Above, bool) {
+        let (own, under) = self.login_rows(home, cx);
+        let groups = self.groups(home).len();
+        // The names of the columns, and what comes after the logins.
+        let rest = |apart: bool| {
+            let last = self.button_rows(&Self::usual(home), None, apart, cx).len();
+            let empty = if apart { groups.saturating_sub(1) } else { 1 };
+            usize::from(cx.width >= NAMED) + under + empty + last
+        };
+        let forms = Above::forms(home, cx);
+        let is_low = |above: &Above| above.rows() <= Above::LOW.rows();
+        let find = |own: usize, apart: bool, may: fn(&Above) -> bool| {
+            let used = rest(apart) + own;
+            let fits = |above: &&Above| may(above) && above.rows() + used <= self.most(**above, cx);
+            Some((*forms.iter().find(fits)?, apart))
+        };
+        // As in the closed list, a tight five hours on two logins moves nothing above them. Only
+        // a low curve takes those rows, too.
+        let usual = own.max(home.usage.logins.len() + 2);
+        let thumbs = self.whole && cx.narrow();
+        let form = find(usual, thumbs, |above| above.has_gap())
+            .or_else(|| find(usual, false, |above| above.has_gap()))
+            .or_else(|| find(own, false, is_low));
+        if let Some(form) = form {
+            return form;
+        }
+        // Without any curve, a list that needs one more row for a tight five hours scrolls.
+        let rows = usize::from(cx.rows);
+        let fits = |apart| rest(apart) + groups <= rows;
+        if !self.whole || fits(false) {
+            return (Above::Nothing, thumbs && fits(true));
+        }
+        let low = |above: &Above| is_low(above) && 3 * above.rows() <= rows;
+        let form = forms.into_iter().find(low);
+        (form.unwrap_or(Above::Nothing), thumbs)
+    }
+
+    /// The rows for the list and this above it. With a low curve, a list that has the whole
+    /// screen can take all of them. A higher one leaves the other parts their rows.
+    fn most(&self, above: Above, cx: &Cx) -> usize {
+        match self.whole && above.rows() <= Above::LOW.rows() {
+            true => cx.rows.into(),
+            false => self.room(cx),
+        }
+    }
+
+    /// The rows of what stands above the logins.
+    fn above(&self, above: Above, home: &Home, cx: &Cx) -> Vec<Line> {
+        let mut lines = match above {
+            Above::Nothing => Vec::new(),
+            Above::Row => self.compact(
+                home,
+                &Cx {
+                    rows: 1,
+                    focused: false,
+                    ..*cx
+                },
+            ),
+            Above::Rows { high, .. } => self::above(high, home, cx),
+        };
+        for line in &mut lines {
+            // The list is open, so a tap on them leads nowhere.
+            (line.key, line.tap) = (String::new(), None);
+        }
+        lines.resize_with(above.rows(), Line::blank);
+        lines
     }
 
     /// The most rows that the list may take while nobody has opened it or a login. Headings of
@@ -1069,15 +1210,15 @@ impl Usage {
         let least = if cx.tall { None } else { Some(0) };
         let room = cx.room.map(usize::from).or(least);
         let room = room.filter(|_| !opened)?;
-        Some(room.saturating_sub(self.curve_above(0, home, cx).1))
+        Some(room.saturating_sub(self.closed(home, cx).rows()))
     }
 
     /// The pane has no room for every row, so a closed list leaves some out.
     fn is_short(&self, home: &Home, cx: &Cx) -> bool {
         let rows = |group: &&[Login]| rows::count(group, cx.now);
         let logins: usize = self.groups(home).iter().map(rows).sum();
-        let curve = self.curve_above(0, home, cx).1;
-        curve + logins + self.last_rows(home, cx).len() > usize::from(cx.room.unwrap_or_default())
+        let used = self.closed(home, cx).rows() + logins + self.last_rows(home, false, cx).len();
+        used > usize::from(cx.room.unwrap_or_default())
     }
 
     /// The logins that have a row, and how many have none. Where a closed list has no room for
@@ -1254,6 +1395,10 @@ impl Usage {
                 .map(Act::Add)
                 .into();
         }
+        Self::usual(home)
+    }
+
+    fn usual(home: &Home) -> Vec<Act> {
         // An earlier daemon doesn't know these settings.
         let known = !home.settings.rows.is_empty();
         let settings = known.then_some(Act::Show(Step::Settings));
@@ -1366,16 +1511,11 @@ impl Usage {
         if cx.narrow() { indent.min(2) } else { indent }
     }
 
-    fn button_rows(&self, acts: &[Act], login: Option<&str>, cx: &Cx) -> Vec<Line> {
-        let (tone, width, thumbs) = if login.is_some() {
-            (
-                Tone::Text,
-                cx.width.saturating_sub(Self::menu_indent(cx)),
-                cx.narrow(),
-            )
-        } else {
-            let thumbs = cx.narrow() && (self.whole || cx.room.is_none());
-            (Tone::Dim, cx.width, thumbs)
+    /// These pills in rows, each with an empty one above it if they are for thumbs.
+    fn button_rows(&self, acts: &[Act], login: Option<&str>, thumbs: bool, cx: &Cx) -> Vec<Line> {
+        let (tone, width) = match login {
+            Some(_) => (Tone::Text, cx.width.saturating_sub(Self::menu_indent(cx))),
+            None => (Tone::Dim, cx.width),
         };
         // The first and last spaces stand in the margins.
         pill_rows(
@@ -1402,7 +1542,7 @@ impl Usage {
             lines.extend(words(Tone::Text, &question(step, login, home), room));
         }
         let id = Some(login.id.as_str());
-        lines.extend(self.button_rows(&self.pills(home, cx), id, cx));
+        lines.extend(self.button_rows(&self.pills(home, cx), id, cx.narrow(), cx));
         for line in &mut lines {
             line.asks = !menu;
         }
@@ -1439,11 +1579,13 @@ impl Usage {
     }
 
     /// Every row of these logins: their own, a reset on offer, and what a login shows when it
-    /// is open. The rows of the list have this width.
+    /// is open. The rows of the list have this width. An empty one can keep the next login
+    /// `apart`.
     fn group(
         &self,
         group: &[Login],
         (mut lines, width): (Vec<Line>, u16),
+        apart: bool,
         home: &Home,
         cx: &Cx,
     ) -> Vec<Line> {
@@ -1482,16 +1624,15 @@ impl Usage {
                 line.tap = Some(Tap(format!("login {}", login.id)));
             }
         }
-        // In the open list, a thumb has room.
-        if unfolds || self.whole && cx.narrow() {
+        if unfolds || apart {
             lines.push(Line::blank());
         }
         lines
     }
 
     /// The row that adds a login and opens the settings.
-    fn last_rows(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        let mut lines = self.button_rows(&self.last(home), None, cx);
+    fn last_rows(&self, home: &Home, thumbs: bool, cx: &Cx) -> Vec<Line> {
+        let mut lines = self.button_rows(&self.last(home), None, thumbs, cx);
         for line in &mut lines {
             line.key = "last".into();
         }
@@ -1766,8 +1907,13 @@ impl Part for Usage {
             return Vec::new();
         }
         let rates = usage.rates.filter(|_| cx.width >= RATE_WIDTH);
+        let usual = RATE_WIDTH + GAP;
+        // In a single row that is narrow, shorter words leave room for the curve.
+        let narrow = BRIEF + curve::LEAST..usual + curve::LEAST;
+        let brief = rows == 1 && usage.curve.is_some() && narrow.contains(&cx.width);
         let beside = match rates {
-            Some(_) => cx.width.saturating_sub(RATE_WIDTH + GAP),
+            Some(_) if brief => cx.width - BRIEF,
+            Some(_) => cx.width.saturating_sub(usual),
             None => cx.width,
         };
         let under = usage.curve.is_some() && beside < CHART && rows > 1;
@@ -1781,8 +1927,19 @@ impl Part for Usage {
                 rows.into_iter().take(high).map(|row| vec![row]).collect()
             }
             Some(curve) => vec![curve::row(curve, cells)],
-            None if cells >= 10 => vec![vec![Piece::new(Tone::Changed, "Show usage")]],
-            None => Vec::new(),
+            None => {
+                let says = match has_curve(home) && cells >= WORDS {
+                    true => too_soon(cells),
+                    false => Vec::new(),
+                };
+                let says = says.into_iter().map(|line| line.left);
+                let shows = vec![Piece::new(Tone::Changed, "Show usage")];
+                match says.len() {
+                    0 if cells < 10 => Vec::new(),
+                    lines if lines > high => vec![shows],
+                    _ => says.chain([shows]).take(high).collect(),
+                }
+            }
         };
         let rates: Vec<_> = match rates {
             Some(rates) if rows == INTERVALS.len() && !under => {
@@ -1798,7 +1955,7 @@ impl Part for Usage {
             line.left = left;
         }
         for (line, (rate, unit)) in lines[from..].iter_mut().zip(rates) {
-            line.right = token_rate(rate, unit);
+            line.right = token_rate(rate, unit, brief);
         }
         lines[0].marked = cx.focused;
         for line in &mut lines {
@@ -1819,7 +1976,7 @@ impl Part for Usage {
             // A connection needs no subscription. Adding one and changing settings
             // must remain available even when there are no usage meters.
             return if picker::has_connections(home) {
-                self.last_rows(home, cx)
+                self.last_rows(home, cx.narrow() && (self.whole || cx.room.is_none()), cx)
             } else {
                 Vec::new()
             };
@@ -1827,7 +1984,11 @@ impl Part for Usage {
         let wide = cx.width >= WIDE;
         let width = if wide { TABLE } else { cx.width };
         let limit = self.limit(home, cx);
-        let last = self.last_rows(home, cx);
+        let (above, apart) = match self.whole || self.spread.is_some() {
+            true => self.opened(home, cx),
+            false => (self.closed(home, cx), false),
+        };
+        let mut last = self.last_rows(home, apart, cx);
         let (mut groups, more) = self.shown(home, cx);
         // The highlight brings the last row into view, and the first logins make room for it.
         let on_last = cx.focused && self.at == Row::Last && more == 0;
@@ -1856,7 +2017,7 @@ impl Part for Usage {
             })
             .sum();
         let columns = !groups.is_empty()
-            && width >= 27
+            && width >= NAMED
             && more == 0
             && limit.is_none_or(|room| needed + last.len() < room);
         let (header, rows) = rows::list(&groups, &usage.clients, width, columns, cx);
@@ -1866,7 +2027,7 @@ impl Part for Usage {
             let own = std::iter::from_fn(|| rows.next_if(|(of, _)| *of == n));
             let own = own.map(|(_, row)| row);
             let own: Vec<_> = own.collect();
-            blocks.push((own.len(), self.group(group, (own, width), home, cx)));
+            blocks.push((own.len(), self.group(group, (own, width), apart, home, cx)));
         }
         if let Some(room) = limit {
             let count: usize = blocks.iter().map(|(_, rows)| rows.len()).sum();
@@ -1891,10 +2052,19 @@ impl Part for Usage {
             lines.push(line);
         }
 
-        let opened = if limit.is_none() { lines.len() } else { 0 };
-        let (high, curve) = self.curve_above(opened, home, cx);
+        let above = match self.step {
+            None => above,
+            // What an open login says comes before the curve, which gets lower or goes.
+            Some(_) => {
+                let used = lines.len() + 1 + last.len();
+                let forms = Above::forms(home, cx).into_iter();
+                let mut forms = forms.skip_while(|form| *form != above);
+                let fits = |form: &Above| form.rows() + used <= self.most(*form, cx);
+                forms.find(fits).unwrap_or(Above::Nothing)
+            }
+        };
         // What the list may take without its last rows and the empty one before them.
-        let most = self.room(cx).saturating_sub(curve + last.len() + 1);
+        let most = self.room(cx).saturating_sub(above.rows() + last.len() + 1);
         // What an open login says takes the place of the curve beside the rows.
         let opens = self.step.is_some() && self.at != Row::Last;
         if wide && !opens && has_curve(home) {
@@ -1903,19 +2073,16 @@ impl Part for Usage {
         let fits = |room| more == 0 && lines.len() + last.len() <= room;
         if on_last || limit.is_none_or(fits) {
             // These aren't actions of the login above them. A low pane has no row for that.
-            let blanks = [lines.last(), last.first()];
-            let blank = blanks.into_iter().flatten().any(is_blank);
-            if !blank && (self.whole || lines.len() <= most) {
-                lines.push(Line::blank());
+            let blank = |line: Option<&Line>| line.is_some_and(is_blank);
+            match (blank(lines.last()), blank(last.first())) {
+                (true, true) => drop(last.remove(0)),
+                (false, false) if self.whole || lines.len() <= most => lines.push(Line::blank()),
+                _ => {}
             }
             lines.extend(last);
         }
         lines.truncate(limit.unwrap_or(lines.len()));
-        if curve > 0 {
-            let mut above = above(high, home, cx);
-            above.resize_with(curve, Line::blank);
-            lines.splice(0..0, above);
-        }
+        lines.splice(0..0, self.above(above, home, cx));
         lines
     }
 
@@ -1938,7 +2105,7 @@ impl Part for Usage {
                 Row::Login(id) => Some(id.as_str()),
                 Row::Last => None,
             };
-            let lines = self.button_rows(&pills, id, cx);
+            let lines = self.button_rows(&pills, id, cx.narrow(), cx);
             if let Some(next) = ChoiceRows::new(&lines).step(key.code) {
                 self.on = pills.get(next).cloned();
                 return Did::Done;

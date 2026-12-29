@@ -12,7 +12,7 @@
 //!     2×0 ──────── back Thu 9am                  0
 //! ```
 
-use super::head::without_hour;
+use super::head::{half, without_hour};
 use super::{back, five_hours, is_usable, late, limit, rate, short_limit, unread_limit, week};
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, Limit};
@@ -22,6 +22,8 @@ use vapor_proto::home::{Client, ClientUse, Login, LoginState, Secs};
 /// Under this share, the five hours have a row of their own.
 const SHORT: u8 = 15;
 const WEEK: Secs = 7 * 24 * 3_600;
+/// The cells for the words about a login.
+const LONG: u8 = 15;
 
 // What has the lowest rank gives way first. The count and the reason why a login can't take
 // work stay as long as possible.
@@ -217,7 +219,7 @@ impl Status {
     /// Without a bar, the reading takes the place of these words.
     fn token(self, brief: Piece) -> Token {
         Token::new(self.tone, self.long)
-            .cells(15)
+            .cells(LONG.into())
             .or(STATUS, self.short)
             .cells(9)
             .or_piece(BRIEF, brief)
@@ -243,18 +245,28 @@ pub(super) fn empties(at: Secs, cx: &Cx) -> [String; 2] {
 }
 
 /// `back Mon 7pm` and `back Mon`, or `back 7:30pm` and `back 8pm` within the day.
-fn returns(at: Secs, cx: &Cx) -> [String; 2] {
+pub(super) fn returns(at: Secs, cx: &Cx) -> [String; 2] {
     let day = |at| forecast::day(at, cx.utc_offset);
+    let exact = format!("back {}", forecast::when(at, cx.now, cx.utc_offset));
+    let long = match exact.len() > LONG.into() {
+        true => half(&exact).to_owned(),
+        false => exact,
+    };
     let about = roughly(at, cx);
-    let exact = match day(at) == day(cx.now) {
-        true => forecast::when(at, cx.now, cx.utc_offset),
-        false => about.clone(),
+    let short = match about.strip_prefix("in ") {
+        Some(minutes) => format!("back {minutes}"),
+        // A date says enough.
+        None if about == day(at) => about,
+        // Shortly before midnight, the nearest hour belongs to the next day.
+        None if day(at) == day(cx.now) => {
+            format!("back {}", about.rsplit(' ').next().unwrap_or(&about))
+        }
+        None => {
+            let time = forecast::clock(at, cx.now, cx.utc_offset);
+            format!("back {}", without_hour(&time))
+        }
     };
-    let short = match about.starts_with("in ") || about == day(at) {
-        true => about,
-        false => format!("back {}", without_hour(&about)),
-    };
-    [format!("back {exact}"), short]
+    [long, short]
 }
 
 /// `lasts to Sun`: the login reaches its reset at this speed.

@@ -1490,7 +1490,10 @@ impl Screen {
                 _ => count(lines) + layout::gap(lines, tall) * usize::from(blank),
             };
             let above = usize::from(blank && heading(head) == 0);
-            let prompt = above + count(head) + count(board);
+            // The empty row after the board stays, so that the next part doesn't read as more
+            // of it.
+            let after = usize::from(tall && !blank && count(board) > 0);
+            let prompt = above + count(head) + count(board) + after;
             let lists: usize = parts[1..].iter().map(|(_, lines)| size(lines)).sum();
             let all = rows.saturating_sub(lists);
             let left = all.saturating_sub(prompt + size(&parts[0].1));

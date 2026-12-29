@@ -85,19 +85,21 @@ pub fn all(curve: &Curve, (cells, rows): (u16, u16), utc_offset: i32) -> Vec<Pie
     pieces
 }
 
+/// `100%` and a gap, so that a curve in one row keeps its place.
+const WORDS: u16 = 5;
+/// The fewest cells in which that row has room for the curve.
+pub const LEAST: u16 = WORDS + 6;
+
 /// The same in one row. The words in front say how much is left now, and a place that is too
 /// narrow for the curve has only those.
 pub fn row(curve: &Curve, cells: u16) -> Vec<Piece> {
-    /// `100%` and a gap, so that the curve keeps its place.
-    const WORDS: u16 = 5;
-    const LEAST: u16 = 6;
     let Some(left) = curve.past.last() else {
         return Vec::new();
     };
     let tone = Tone::Remaining(rounded(*left));
     let words = percent(*left);
     match cells.checked_sub(WORDS) {
-        Some(rest) if rest >= LEAST => {
+        Some(rest) if cells >= LEAST => {
             let words = format!("{words:<width$}", width = usize::from(WORDS));
             let words = Piece::new(tone, words);
             [vec![words], slices(curve, Form::Row, AHEAD, (rest, 1))].concat()

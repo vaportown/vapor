@@ -582,6 +582,70 @@ fn a_low_pane_keeps_the_curve_and_folds_the_logins_that_matter_least() {
     assert_eq!(names(&rows), "alex, >kim, sam, ana, 5h, ben, joe, mia, noa");
 }
 
+// [usage.line] [usage.login]
+#[test]
+fn an_opened_list_has_a_row_for_every_login_before_the_curve() {
+    let home = crate::sample::nine();
+    let mut without = home.clone();
+    without.usage.curve = None;
+    let part = Usage {
+        whole: true,
+        ..idle()
+    };
+    let pane = |width, rows| Cx {
+        rows,
+        room: Some(rows),
+        ..cx(width)
+    };
+    // The names of the columns, eight rows of logins, a tight five hours, and the last row after
+    // an empty one.
+    let all = part.lines(&without, &pane(48, 40)).len();
+    assert_eq!(all, 12);
+    for width in [30, 36, 47, 48, 60, 69] {
+        let mut highest = 0;
+        for rows in 3..40 {
+            let lines = part.lines(&home, &pane(width, rows));
+            let (high, rows) = (curves(&lines), usize::from(rows));
+            let shown = format!("{width}x{rows}\n{}", text(&lines));
+            assert_eq!(lines.len() > rows, all > rows, "{shown}");
+            let empty = |line: &Line| line.text().trim().is_empty();
+            let twice = lines.windows(2).any(|pair| pair.iter().all(empty));
+            assert!(!twice && !lines.last().is_some_and(empty), "{shown}");
+            // It takes at most a third of a list that scrolls, and with a row to spare it's
+            // there. It never gets lower because the pane is higher.
+            match rows {
+                0..11 => assert!((1..=rows / 3).contains(&high), "{shown}"),
+                11..=12 => assert_eq!(high, 0, "{shown}"),
+                _ => {
+                    assert!((1..=6).contains(&high) && high >= highest, "{shown}");
+                    highest = high;
+                }
+            }
+        }
+        assert_eq!(highest, 6, "{width}");
+    }
+    // Two rows stay free for a tight five hours, unless the curve is a low one.
+    let high = |home: &Home, rows| curves(&part.lines(home, &pane(48, rows)));
+    let heights: Vec<_> = (13..24).map(|rows| high(&home, rows)).collect();
+    assert_eq!(heights, [1, 1, 2, 2, 2, 2, 3, 4, 5, 6, 6]);
+    let mut tight = home.clone();
+    let windows = tight.usage.logins[0].windows.iter_mut();
+    windows
+        .filter(|window| window.name == FIVE_HOURS)
+        .for_each(|window| window.left = 9);
+    for rows in 18..24 {
+        assert_eq!(high(&tight, rows), high(&home, rows), "{rows}");
+        let count = |home| part.lines(home, &pane(48, rows)).len();
+        assert_eq!(count(&tight), count(&home) + 1, "{rows}");
+    }
+    // Under a thumb, each login has two rows, unless the list would scroll for that.
+    let gaps = |rows| {
+        let lines = part.lines(&home, &pane(40, rows));
+        lines.iter().filter(|line| is_blank(line)).count()
+    };
+    assert_eq!([gaps(20), gaps(40)], [2, 9]);
+}
+
 // [usage.line] Nobody can tell a missing chart from a broken one, so the panel says when it
 // comes.
 #[test]
@@ -733,6 +797,27 @@ fn heading(part: &Usage, home: &Home, width: u16) -> String {
 
 // [usage.line]
 #[test]
+fn all_logins_are_empty_only_if_the_ones_on_hold_are_too() {
+    let mut home = busy();
+    let part = Usage::default();
+    let mut says = |change: fn(&mut Login)| {
+        change(&mut home.usage.logins[0]);
+        text(&part.lines(&home, &cx(92))[..1])
+    };
+    assert!(says(|_| ()).contains("  All empty ~Sat 10pm, back Sun 5am"));
+    let held = |login: &mut Login| {
+        login.state = LoginState::OnHold {
+            until: None,
+            reason: String::new(),
+        };
+        login.windows[0].left = 62;
+    };
+    assert!(says(held).contains("  Empty ~Sat 10pm, back Sun 5am"));
+    assert!(says(|login| login.windows[0].left = 0).contains("  All empty ~Sat 10pm"));
+}
+
+// [usage.line]
+#[test]
 fn the_heading_says_for_each_client_when_it_runs_out_or_how_much_is_left() {
     let mut home = busy();
     let shown = |home: &Home, width| heading(&Usage::default(), home, width);
@@ -774,6 +859,11 @@ fn the_heading_says_for_each_client_when_it_runs_out_or_how_much_is_left() {
     assert_eq!(
         says(empty(Some(NOW + 66 * HOUR)), Some(0)),
         ["back Sun 9am", "0%"]
+    );
+    // It gives the time that the login's row does.
+    assert_eq!(
+        says(empty(Some(NOW + 615 * 60)), Some(0)),
+        ["back Fri 1:35am", "0%"]
     );
     assert_eq!(says(empty(None), Some(0)), ["empty", "empty"]);
     let lasts = Outlook::OnPace { resets: NOW };
@@ -2616,6 +2706,12 @@ fn hidden_logins_and_their_session_models_use_the_client_mark() {
     assert!(rows.iter().all(|row| row.right.contains(&mark)));
 }
 
+/// The login is empty until then.
+fn returns_in(login: &mut Login, seconds: Secs) {
+    login.state = LoginState::Empty;
+    (login.windows[0].left, login.windows[0].resets) = (0, Some(NOW + seconds));
+}
+
 // [usage.login]
 #[test]
 fn a_few_words_say_what_comes_next_for_a_login() {
@@ -2630,8 +2726,39 @@ fn a_few_words_say_what_comes_next_for_a_login() {
     type Case = (Option<Curve>, fn(&mut Login), &'static str, &'static str);
     let none = |_: &mut Login| {};
     let slow = ahead(HOUR, vec![429, 428, 427]);
-    let cases: [Case; 8] = [
+    let cases: [Case; 14] = [
         (ahead(44 * 60, vec![0]), none, "empty in 44m", "~44m"),
+        // The short words say which of the two it is, and on which day.
+        (
+            slow.clone(),
+            |login| returns_in(login, 44 * 60),
+            "back in 44m",
+            "back 44m",
+        ),
+        (
+            slow.clone(),
+            |login| returns_in(login, 250 * 60),
+            "back 7:30pm",
+            "back 8pm",
+        ),
+        (
+            slow.clone(),
+            |login| returns_in(login, 500 * 60),
+            "back 11:40pm",
+            "back 12am",
+        ),
+        (
+            slow.clone(),
+            |login| returns_in(login, 615 * 60),
+            "back Fri 1:35am",
+            "back Fri",
+        ),
+        (
+            slow.clone(),
+            |login| returns_in(login, 1_160 * 60),
+            "back Fri 10:40a",
+            "back Fri",
+        ),
         (ahead(HOUR, vec![200, 0]), none, "empty ~5pm", "~5pm"),
         (
             ahead(HOUR, vec![420, 410, 400]),
@@ -2656,6 +2783,12 @@ fn a_few_words_say_what_comes_next_for_a_login() {
         // Nothing uses it, and nothing stops it.
         (
             slow.clone(),
+            |login| (login.sessions, login.speed) = (0, Some(0)),
+            "",
+            "",
+        ),
+        (
+            ahead(HOUR, vec![200, 0]),
             |login| (login.sessions, login.speed) = (0, Some(0)),
             "",
             "",
@@ -2785,17 +2918,24 @@ fn metered() -> Home {
 fn compact_usage_keeps_the_daily_total_as_rows_run_out() {
     let part = Usage::default();
     let mut home = metered();
-    for width in [24, 36, 40, 60, 80] {
+    for width in [24, 26, 28, 29, 36, 40, 60, 80] {
         for rows in 1..=3 {
             let pane = Cx { rows, ..cx(width) };
             let lines = part.compact(&home, &pane);
             let shown = text(&lines);
             assert!(!lines.is_empty() && lines.len() <= usize::from(rows));
-            assert!(shown.contains("▼ 1.73M tok/day"), "{shown}");
+            // In a single row, the narrowest panes leave out a word, and never the curve.
+            let brief = width < 29 && rows == 1;
+            let total = if brief {
+                "▼ 1.73M/day"
+            } else {
+                "▼ 1.73M tok/day"
+            };
+            assert!(shown.contains(total), "{width}x{rows} {shown}");
             assert!(shown.contains("43%"), "{shown}");
-            // The narrowest pane has the curve above the daily total, and in one row only words.
+            // With more rows, those have the curve above the daily total.
             let high = match (width, rows) {
-                (24, rows) => rows - 1,
+                (..30, 2..) => rows - 1,
                 (_, rows) => rows.min(2),
             };
             assert_eq!(curves(&lines), usize::from(high), "{width}x{rows} {shown}");
@@ -2831,7 +2971,28 @@ fn compact_usage_keeps_the_daily_total_as_rows_run_out() {
     home.usage.rates.as_mut().unwrap()[1].tokens = u64::MAX;
     let lines = part.compact(&home, &pane);
     assert!(!lines[0].marked);
-    assert!(text(&lines).contains("18.4E tok/day"));
+    assert!(text(&lines).contains("18.4E/day"));
+    // Before there is a curve, a sentence says when it comes, where it has room.
+    let mut home = crate::sample::too_soon();
+    home.usage.rates = metered().usage.rates;
+    for (width, rows, says) in [
+        (36, 1, "Show usage"),
+        (53, 1, "Chart and rates need 3h of readings"),
+        (53, 3, "Chart and rates need 3h of readings"),
+        (40, 3, "Chart and rates"),
+    ] {
+        let lines = part.compact(&home, &Cx { rows, ..cx(width) });
+        assert!(lines.len() <= usize::from(rows));
+        assert!(
+            lines[0].text().starts_with(says),
+            "{width}x{rows} {}",
+            text(&lines)
+        );
+        assert_eq!(
+            text(&lines).contains("Show usage"),
+            rows == 3 || says == "Show usage"
+        );
+    }
 }
 
 // [usage.line] [usage.actions]
