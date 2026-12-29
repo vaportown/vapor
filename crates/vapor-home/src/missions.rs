@@ -201,6 +201,10 @@ const fn active(mission: &Mission) -> bool {
             && mission.next_check.is_none())
 }
 
+pub(crate) fn any_active(home: &Home) -> bool {
+    home.missions.iter().any(active)
+}
+
 /// For a week after the last archive, the heading stays, so that the mission is within reach.
 fn any(home: &Home, now: Secs) -> bool {
     let shows =
