@@ -7238,13 +7238,13 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         };
         let empty = "Ask Codex to do anything";
         let wait = screen(
-            "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request",
+            "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request\r\n  └ Tip: Press f3 to search this conversation.",
             empty,
         );
         let stopped = if ended {
             "■ workspace routing discovery failed"
         } else {
-            "■ Conversation interrupted - tell the model what to do differently."
+            "■ Conversation interrupted - use /feedback if something went wrong"
         };
         let working = frame_file(&dir, "working", samples::CODEX_WORKING);
         let before_idle = if ended {
@@ -7258,7 +7258,10 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 r#"cat '{}'
 {}
 [ "$esc" = 1b ] || exit 2
-printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3"#,
+printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3
+# Codex reports its status before it draws the screen.
+printf '\033]7501;state=idle:app=codex\007'
+sleep 0.1"#,
                 frame_file(&dir, "wait", &wait),
                 read_key("esc"),
             )

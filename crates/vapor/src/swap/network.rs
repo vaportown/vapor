@@ -32,11 +32,12 @@ pub(super) fn frame(class: ScreenClassification, lines: &[String], cols: usize) 
     let Some(editor) = lines.iter().rposition(|l| l.starts_with(['›', '»'])) else {
         return Frame::Other;
     };
+    // From 30 seconds into a turn, Codex can show a tip below the error, always on one line.
     let mut above = lines[..editor]
         .iter()
         .rev()
         .map(|s| s.trim_end())
-        .skip_while(|s| s.is_empty() || s.chars().all(|c| c == '─'));
+        .skip_while(|s| s.is_empty() || s.chars().all(|c| c == '─') || s.starts_with("  └ Tip: "));
     let Some(last) = above.next() else {
         return Frame::Other;
     };
@@ -54,8 +55,15 @@ pub(super) fn frame(class: ScreenClassification, lines: &[String], cols: usize) 
         return Frame::Waiting;
     }
     if matches!(state, CodexState::EmptyInputBox | CodexState::Unknown) {
-        // The interruption notice can wrap under its own bullet.
-        for row in std::iter::once(last).chain(above).take(3) {
+        let above = std::iter::once(last).chain(above);
+        if ends_with(
+            above.clone(),
+            "■ Conversation interrupted - use /feedback if something went wrong",
+        ) {
+            return Frame::Interrupted;
+        }
+        // The older notice can wrap under its own bullet.
+        for row in above.take(3) {
             if row == "■ Conversation interrupted"
                 || row.starts_with(
                     "■ Conversation interrupted - tell the model what to do differently.",
@@ -69,6 +77,19 @@ pub(super) fn frame(class: ScreenClassification, lines: &[String], cols: usize) 
         }
     }
     Frame::Other
+}
+
+/// Whether the rows, read upward, end with this notice. A narrow pane wraps it at the left margin.
+fn ends_with<'a>(rows: impl Iterator<Item = &'a str>, notice: &str) -> bool {
+    let mut rest = notice;
+    for row in rows {
+        match rest.strip_suffix(row) {
+            Some("") => return true,
+            Some(start) if !row.is_empty() => rest = start.trim_end(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -117,6 +138,12 @@ fn confirmed_interrupt(records: &str) -> bool {
 impl Recovery {
     pub(super) fn pending(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
+    }
+
+    /// After our Escape, Codex reports that it's idle and clears its status line before it draws
+    /// the notice. That isn't a person taking over.
+    fn expects_notice(&self, now: Instant) -> bool {
+        matches!(self.phase, Phase::Escaped { until, .. } if now <= until)
     }
 
     pub(super) fn checking_route(&self) -> bool {
@@ -199,7 +226,9 @@ impl Recovery {
             return None;
         }
         if frame == Frame::Other {
-            self.phase = Phase::Idle;
+            if seen.working || !allowed || !self.expects_notice(now) {
+                self.phase = Phase::Idle;
+            }
             return None;
         }
         if !allowed {
@@ -222,7 +251,9 @@ impl Recovery {
             }
             return None;
         }
-        if !seen.working || matches!(self.phase, Phase::Interrupted { .. }) {
+        if !(seen.working || self.expects_notice(now))
+            || matches!(self.phase, Phase::Interrupted { .. })
+        {
             self.phase = Phase::Leave;
         }
         if matches!(self.phase, Phase::Idle) {
@@ -378,22 +409,36 @@ mod tests {
             read(&screen.replace("• Reconnecting...", "◦ Reconnecting…"), 80),
             Waiting
         );
+        let tip = format!("{WAIT}\n  └ Tip: Press f3 to search this conversation.\n\n{EDITOR}");
+        assert_eq!(read(&tip, 160), Waiting);
         for bad in [
             screen.replace("waiting for network", "2/5"),
             screen.replace("1h 09m 19s", "later"),
             screen.replace("esc to interrupt)", "esc to inter"),
             screen.replace("Connection failed:", "Tip:"),
+            tip.replace("Connection failed:", "Retrying:"),
             screen.replace("Ask Codex to do anything", "my draft"),
             screen.replace("»", "• Working (2s • esc to interrupt)\n\n»"),
             screen.replace("»", "• Queued follow-up inputs\n  ? 1 question\n»"),
         ] {
             assert_eq!(read(&bad, 160), Other, "{bad}");
         }
-        let stopped = format!(
-            "■ Conversation interrupted - tell the model what to do differently.\n  Something went wrong? Use /feedback.\n\n{EDITOR}"
-        );
-        assert_eq!(read(&stopped, 80), Interrupted);
-        assert_eq!(read(&stopped.replace("■", "  ■"), 80), Other);
+        for notice in [
+            "■ Conversation interrupted - tell the model what to do differently.\n  Something went wrong? Use /feedback.",
+            "■ Conversation interrupted - use /feedback if something went wrong",
+            "■ Conversation interrupted - use /feedback if something went\nwrong",
+        ] {
+            let stopped = format!("{notice}\n\n{EDITOR}");
+            assert_eq!(read(&stopped, 65), Interrupted, "{notice}");
+            assert_eq!(read(&stopped.replace("■", "  ■"), 65), Other);
+            assert_eq!(read(&format!("{notice}\n\n• Done\n\n{EDITOR}"), 65), Other);
+        }
+        for bad in [
+            "■ Conversation interrupted - use /feedback if something went",
+            "• Something went\nwrong",
+        ] {
+            assert_eq!(read(&format!("{bad}\n\n{EDITOR}"), 65), Other, "{bad}");
+        }
     }
 
     fn observe(
@@ -404,13 +449,32 @@ mod tests {
         allowed: bool,
         result: State,
     ) -> Option<TurnFailure> {
+        observe_status(
+            recovery,
+            owner,
+            at,
+            (frame, frame == Waiting),
+            allowed,
+            result,
+        )
+    }
+
+    /// Codex can report that it's idle while the screen still shows the wait.
+    fn observe_status(
+        recovery: &mut Recovery,
+        owner: (Instant, u64, u64),
+        at: u64,
+        (frame, working): (Frame, bool),
+        allowed: bool,
+        result: State,
+    ) -> Option<TurnFailure> {
         let seen = Observed {
             now: owner.0 + Duration::from_secs(at),
             now_ms: at * 1000,
             at_empty_prompt: frame != Waiting,
-            working: frame == Waiting,
+            working,
             last_typed_ms: None,
-            clear_to_submit: frame != Waiting,
+            clear_to_submit: !working,
         };
         recovery.observe(
             owner,
@@ -489,7 +553,10 @@ mod tests {
         let failure = wait(220, Online).unwrap();
         assert_eq!(failure.at_ms, 200_000);
         recovery.escaped(failure, true, owner.0 + Duration::from_secs(220));
-        assert!(observe(&mut recovery, owner, 221, Waiting, true, Online).is_none());
+        for working in [true, false] {
+            let seen = (Waiting, working);
+            assert!(observe_status(&mut recovery, owner, 221, seen, true, Online).is_none());
+        }
         assert!(observe(&mut recovery, owner, 222, Interrupted, true, Online).is_none());
         assert!(matches!(recovery.phase, Phase::Interrupted { .. }));
         observe(&mut recovery, owner, 223, Other, true, Online);
@@ -498,23 +565,68 @@ mod tests {
 
     // [settings.now]
     #[test]
+    fn after_escape_the_notice_has_30_seconds_to_appear() {
+        let start = Instant::now();
+        let owner = (start, 1, 1);
+        let escaped = || {
+            let mut recovery = Recovery {
+                owner: Some(owner),
+                ..Recovery::default()
+            };
+            let failure = TurnFailure {
+                id: "codex-network-0".into(),
+                at_ms: 0,
+                kind: FailureKind::Transient,
+                recent: 1,
+                summary: String::new(),
+            };
+            recovery.escaped(failure, true, start);
+            recovery
+        };
+        for (at, seen, input, revision, allowed, waits) in [
+            (1, (Waiting, false), 1, 1, true, true),
+            (1, (Other, false), 1, 1, true, true),
+            (1, (Other, true), 1, 1, true, false),
+            (1, (Waiting, false), 2, 1, true, false),
+            (1, (Other, false), 2, 1, true, false),
+            (1, (Waiting, false), 1, 2, true, false),
+            (1, (Waiting, false), 1, 1, false, false),
+            (1, (Other, false), 1, 1, false, false),
+            (31, (Waiting, false), 1, 1, true, false),
+            (31, (Other, false), 1, 1, true, false),
+        ] {
+            let mut recovery = escaped();
+            let owner = (start, input, revision);
+            assert!(observe_status(&mut recovery, owner, at, seen, allowed, Online).is_none());
+            assert_eq!(matches!(recovery.phase, Phase::Escaped { .. }), waits);
+            assert!(observe(&mut recovery, owner, 2, Interrupted, true, Online).is_none());
+            assert_eq!(matches!(recovery.phase, Phase::Interrupted { .. }), waits);
+        }
+        let mut late = escaped();
+        assert!(observe(&mut late, owner, 31, Interrupted, true, Online).is_none());
+        assert!(!matches!(late.phase, Phase::Interrupted { .. }));
+    }
+
+    // [settings.now]
+    #[test]
     fn input_settings_and_a_natural_recovery_discard_an_in_flight_check() {
         let start = Instant::now();
         let owner = (start, 1, 1);
-        for (at, frame, input, revision, allowed) in [
-            (40, Waiting, 2, 1, true),
-            (40, Waiting, 1, 2, true),
-            (40, Waiting, 1, 1, false),
-            (40, Other, 1, 1, true),
-            (51, Waiting, 1, 1, true),
-            (40, Interrupted, 1, 1, true),
+        for (at, seen, input, revision, allowed) in [
+            (40, (Waiting, true), 2, 1, true),
+            (40, (Waiting, true), 1, 2, true),
+            (40, (Waiting, true), 1, 1, false),
+            (40, (Waiting, false), 1, 1, true),
+            (40, (Other, false), 1, 1, true),
+            (51, (Waiting, true), 1, 1, true),
+            (40, (Interrupted, false), 1, 1, true),
         ] {
             let mut recovery = Recovery::default();
             for t in [0, 20, 20, 40] {
                 assert!(observe(&mut recovery, owner, t, Waiting, true, Online).is_none());
             }
             let owner = (start, input, revision);
-            assert!(observe(&mut recovery, owner, at, frame, allowed, Online).is_none());
+            assert!(observe_status(&mut recovery, owner, at, seen, allowed, Online).is_none());
             observe(&mut recovery, owner, 52, Interrupted, true, Online);
             assert!(!matches!(recovery.phase, Phase::Interrupted { .. }));
         }
