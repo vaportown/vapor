@@ -390,19 +390,33 @@ fn a_printed_session_credential_is_no_question_for_the_person() {
     let prompt = bench.prompt();
     let (rules, files) = prompt.split_once("===== brief.md =====").unwrap();
     assert!(files.contains(&bench.log[2].text));
-    let rule = (rules.lines())
-        .find(|line| line.contains("`VAPOR_SESSION_TOKEN`"))
-        .unwrap();
-    for words in [
-        "only in programs of that session",
-        "stop working when it ends",
-        "nobody has to revoke anything",
-        "without its value",
-        "the worker keeps working",
-        "only if the other credential reached a commit, an upload, or a message",
-    ] {
-        assert!(rule.contains(words), "{words:?} is missing in: {rule}");
-    }
+    let says = |name: &str, all: &[&str]| {
+        let rule = rules.lines().find(|line| line.contains(name)).unwrap();
+        for words in all {
+            assert!(rule.contains(words), "{words:?} is missing in: {rule}");
+        }
+    };
+    // These three belong to one session, and no other credential does.
+    says(
+        "`VAPOR_SESSION_TOKEN`",
+        &[
+            "`VAPOR_SESSION_TOKEN`, `VAPOR_SESSION_CREDENTIAL`, and `VAPOR_SESSION_LINK_CREDENTIAL` work only in",
+            "stop working when it ends",
+            "nobody has to revoke anything",
+            "the worker keeps working",
+        ],
+    );
+    says(
+        "`VAPOR_AUTH_TOKEN`",
+        &[
+            "Treat any other credential there as valid",
+            "out of files and unpushed commits before it pushes",
+            "find out whether the value left this computer",
+            "Use `ask` if it did.",
+            "without its value, until the person reacts or the mission ends",
+            "The worker keeps working.",
+        ],
+    );
 }
 
 // [missions.turn]

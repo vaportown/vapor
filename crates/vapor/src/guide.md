@@ -260,8 +260,9 @@ With **Approve routine permissions** on, Vapor answers the trust question for th
 
 ## When a credential shows up in your output
 
-- `VAPOR_SESSION_TOKEN`, `VAPOR_SESSION_CREDENTIAL`, and `VAPOR_SESSION_LINK_CREDENTIAL` belong to this session. Vapor accepts them only from programs that run in it, and from none after it ends. A copy in a transcript, a log, or a terminal needs no revocation and no question. Go on with your work.
-- Keep the value of any other credential out of later output. Name the credential in your last message, so the person can decide whether to replace it. Report it at once if it reached a commit, an upload, or a message.
+- `VAPOR_SESSION_TOKEN`, `VAPOR_SESSION_CREDENTIAL`, and `VAPOR_SESSION_LINK_CREDENTIAL` belong to this session. They work only in programs that run in it, and stop working when it ends. A copy in a transcript, a log, or a terminal needs no revocation and no question. Go on with your work.
+- Treat any other credential as valid, including `VAPOR_AUTH_TOKEN`. Keep its value out of later output, and take it out of files and unpushed commits before you push. Name the credential in your last message, so the person can decide whether to replace it.
+- Find out whether that value left this computer, for example in a push, a CI log, an upload, or a message. If it did, report it at once. In a mission, use `vapor mission log --problem "TEXT"`. Elsewhere, use `vapor ask --no-wait "<question>"`.
 - To see which variables are set, print only their names with `awk 'BEGIN { for (name in ENVIRON) print name }'`.
 
 ## Vapor Browser

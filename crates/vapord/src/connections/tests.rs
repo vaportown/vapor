@@ -167,29 +167,19 @@ async fn only_a_program_of_the_session_acts_in_its_name() {
     }
     assert!(from_session(&state, Some(me), "wrapper-2").is_err());
 
-    // A session next to this one, whose wrapper is another program that runs a program of its own.
-    let mut other = std::process::Command::new("sh")
-        .args(["-c", "exec 3<&0; cat <&3 & echo $!; wait"])
+    // A session next to this one, whose wrapper is another program.
+    let mut other = std::process::Command::new("cat")
         .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    // That program runs until this is dropped.
-    let _input = other.stdin.take();
-    let mut line = String::new();
-    let mut output = std::io::BufReader::new(other.stdout.take().unwrap());
-    std::io::BufRead::read_line(&mut output, &mut line).unwrap();
-    let inside = Peer::Process(line.trim().parse().unwrap());
     let state = daemon_with_a_session(other.id()).await;
     assert_eq!(wrapper(&state, "wrapper-1"), Some(other.id()));
-    assert!(from_session(&state, Some(inside), "wrapper-1").is_ok());
     assert!(from_session(&state, Some(me), "wrapper-1").is_err());
     assert!(from_session(&state, Some(held), "wrapper-1").is_err());
-    // Its wrapper ended. What it leaves running can't act for the session any more.
+    // Its wrapper ended, so nothing runs in it any more.
     other.kill().unwrap();
     other.wait().unwrap();
     assert_eq!(wrapper(&state, "wrapper-1"), None);
-    assert!(from_session(&state, Some(inside), "wrapper-1").is_err());
 }
 
 // A request names its process to spare the daemon a search. An agent can write any name.
@@ -741,29 +731,38 @@ async fn a_session_s_tokens_go_only_to_its_own_wrapper() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_session_s_token_counts_only_from_its_own_programs() {
-    let (wrapper, agent) = wrapper_and_agent();
+    let (mut wrapper, agent) = wrapper_and_agent();
     let state = daemon_with_a_session(wrapper.id()).await;
     let (_, token) = state.tokens().issue("wrapper-1", "r").unwrap().unwrap();
-    for (to, body) in [
+    let requests = [
         (
             ("POST", "/v2/notifications"),
             json!({"request_id": "q1", "title": "May I?"}),
         ),
         (("POST", "/v1/mission"), json!({"do": "list", "all": false})),
         (("GET", "/v1/history/auto-summaries/check"), Value::Null),
-    ] {
+    ];
+    for (to, body) in &requests {
         for (peer, counts) in [
             (Peer::Process(agent), true),
             (Peer::Process(std::process::id()), false),
             (Peer::Process(1), false),
             (Peer::Unknown, false),
         ] {
-            let (status, said) = send(&state, to, Some(&token), peer, &body).await;
+            let (status, said) = send(&state, *to, Some(&token), peer, body).await;
             let expected = if counts { 200 } else { 403 };
             assert_eq!(status, expected, "{to:?} {peer:?} {said}");
         }
     }
-    end(wrapper);
+    // The session ends, and its agent runs on until this input closes.
+    let _input = wrapper.stdin.take();
+    wrapper.kill().unwrap();
+    wrapper.wait().unwrap();
+    assert_ne!(vapor_os::process::is_alive(agent), Some(false));
+    for (to, body) in &requests {
+        let (status, said) = send(&state, *to, Some(&token), Peer::Process(agent), body).await;
+        assert_eq!(status, 403, "{to:?} {said}");
+    }
 }
 
 /// A client runs in a terminal of its own, and what it starts can outlive it.
