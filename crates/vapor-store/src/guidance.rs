@@ -18,7 +18,7 @@ impl VaporStore {
         client: Option<ProviderKind>,
     ) -> Result<Vec<Entry>, String> {
         self.read(|db| {
-            let mut entries = Vec::new();
+            let mut entries: Vec<Entry> = Vec::new();
             for row in db.query_cached(
                 "SELECT project='',topic,revision,instruction FROM guidance
                  WHERE project IN ('',?1) ORDER BY topic,project",
@@ -32,9 +32,15 @@ impl VaporStore {
                 {
                     continue;
                 }
+                // [field.project] The global row sorts first. Only a matching,
+                // active project row can replace it in a login's view.
+                let topic = row.get_string(1);
+                if client.is_some() && entries.last().is_some_and(|e| e.topic == topic) {
+                    entries.pop();
+                }
                 entries.push(Entry {
                     global: row.get_i64(0) != 0,
-                    topic: row.get_string(1),
+                    topic,
                     revision: row.get_u64(2),
                     instruction,
                 });
@@ -97,6 +103,53 @@ impl VaporStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [field.project]
+    #[test]
+    fn project_overrides_apply_only_to_matching_clients_until_revoked() {
+        use ProviderKind::{Claude, Codex};
+        let dir = crate::TestDir::new("guidance-topics");
+        let db = VaporStore::open(&dir.join("store"), "here").unwrap();
+        let save = |global, clients: Vec<_>, text: &str| {
+            db.edit_guidance(
+                "one",
+                &Entry {
+                    topic: "tests".into(),
+                    global,
+                    revision: 0,
+                    instruction: Instruction::Share {
+                        clients,
+                        text: text.into(),
+                    },
+                },
+            )
+            .unwrap()
+        };
+        let global = save(true, vec![Claude, Codex], "List the tests.");
+        let local = save(false, vec![Codex], "Report failures only.");
+        let read = |client| db.guidance("one", Some(client)).unwrap();
+        assert_eq!(read(Codex), std::slice::from_ref(&local));
+        assert_eq!(read(Claude), std::slice::from_ref(&global));
+        assert_eq!(
+            db.guidance("two", Some(Codex)).unwrap(),
+            std::slice::from_ref(&global)
+        );
+        assert_eq!(
+            db.guidance("one", None).unwrap(),
+            [global.clone(), local.clone()]
+        );
+        let revoked = db
+            .edit_guidance(
+                "one",
+                &Entry {
+                    instruction: Instruction::Revoke,
+                    ..local
+                },
+            )
+            .unwrap();
+        assert_eq!(read(Codex), std::slice::from_ref(&global));
+        assert_eq!(db.guidance("one", None).unwrap(), [global, revoked]);
+    }
 
     // [field.project]
     #[test]
