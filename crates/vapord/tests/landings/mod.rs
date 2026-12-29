@@ -89,6 +89,7 @@ fn view(sha: &str) -> PrView {
         auto_merge: false,
         in_merge_queue: false,
         conflicting: false,
+        action_required: Some(false),
         review: None,
     }
 }

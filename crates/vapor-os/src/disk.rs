@@ -10,6 +10,7 @@ use std::path::Path;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Space {
     pub available_bytes: u64,
+    pub total_bytes: u64,
     /// Identity of the directory whose descriptor supplied this reading.
     pub identity: (u64, u64),
     /// At least one component of the requested directory was missing.
@@ -62,6 +63,7 @@ pub fn space(path: &Path) -> Option<Space> {
         return Some(Space {
             identity: crate::private_file::directory_identity(&metadata)?,
             available_bytes: stat.f_bavail.checked_mul(stat.f_frsize)?,
+            total_bytes: stat.f_blocks.checked_mul(stat.f_frsize)?,
             ancestor: depth != 0,
         });
     }
@@ -82,7 +84,9 @@ mod tests {
     fn missing_directories_need_an_unambiguous_parent() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
-        assert!(!space(dir).unwrap().ancestor);
+        let here = space(dir).unwrap();
+        assert!(!here.ancestor);
+        assert!(here.total_bytes > 0 && here.total_bytes >= here.available_bytes);
         assert!(space(&dir.join("new/child")).unwrap().ancestor);
         assert!(!dir.join("new").exists());
         assert!(space(&dir.join("new/../child")).is_none());

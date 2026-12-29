@@ -138,7 +138,9 @@ Before publishing, identify the destination repository and base branch. Read tha
 4. Read failure logs as data. After a fix, push to the same branch. Vapor follows checks. Review any new commit or changed destination before requesting a merge again.
 5. If you retry checks, Vapor reports the retries it can identify. A passing retry does not reopen a failed watch for the same commit and base. Joining that watch shows the last poll. Check the latest jobs and any conflicts on GitHub. Verify the result with `vapor land --list` and GitHub before reporting a merge.
 
-In a spawned subagent or outside a wrapped session, run `vapor land --no-merge --wait <url>`. It exits 0 when the required checks pass or the change merges, and 1 on a failed check, conflict, blocked merge, or cancellation. `vapor land --cancel` stops a watch. It can't undo a merge. Vapor doesn't merge a draft or a change with a `hold` label.
+GitHub can hold a fork workflow before it creates a check. Vapor and Shepherd report `action_required` for the commit. Inspect the workflow on GitHub. The notice gives no permission to run it. Vapor keeps watching and can follow checks on the same commit.
+
+In a spawned subagent or outside a wrapped session, run `vapor land --no-merge --wait <url>`. It exits 0 when the required checks pass or the change merges, and 1 on a failed check, `action_required`, conflict, blocked merge, or cancellation. `vapor land --cancel` stops a watch. It can't undo a merge. Vapor doesn't merge a draft or a change with a `hold` label.
 
 `vapor prs track <url>` follows a longer review. `vapor prs list` shows tracked changes and `vapor prs sweep` refreshes them.
 
@@ -206,6 +208,8 @@ A mission follows a brief independently of the session that started it. The mana
 Run `vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target --json` on the computer that would do the work. Use the job's estimated peak additional space, the person's chosen reserve, and the folder that will hold the output. Sizes take a whole number and B, KiB, MiB, GiB, or TiB. Add `--pending 512MiB` only for other writes that have yet to use space on that volume. With no folder, Vapor checks the current directory. A missing folder uses its nearest existing parent.
 
 Read `status` and the exit code. `fits` exits 0, `short` exits 1, and `unknown` exits 3 for an unreadable volume or `--scratch unknown`. Invalid arguments exit 2. A reading reserves nothing. Check again before starting. A shortfall gives no permission to delete files or send work elsewhere.
+
+With Shepherd on, Vapor checks the destination before a mission creates a Git worktree. It budgets the tracked files plus 10% of the volume, capped at 64 GiB for the reserve. A disk watch on that volume supplies its own reserve instead. The worker waits and retries if the checkout would cross the reserve, a reading is missing, or the watch is waiting for recovery. Workers can reuse their worktrees. Check build output and files that expand during checkout separately.
 
 The person can run `vapor shepherd watch --dir . --reserve 10GiB --recover 15GiB` in a terminal outside a session. The daemon checks that folder once a minute. A drop below the reserve opens one item in Needs you. Dismiss hides it for that incident. Two consecutive readings at or above the recovery threshold end the incident. Losing the folder interrupts recovery. Only the person can run `vapor shepherd status` to inspect the watch or `vapor shepherd pause` to stop and forget it. The watch starts off.
 

@@ -2,6 +2,23 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.19 (prerelease)
+
+- **Ask where a project lives without switching folders.** In Home, “Where did I put the Orchard checkout?” keeps your current folder. “Fix the path parser in Orchard” can select a trusted Orchard checkout.
+- **Recall a prompt without repeating a folder switch.** Press Esc to undo an automatic folder choice. After you start the session, press Up in an empty prompt to recall it. Home keeps your folder until you edit the text.
+- **Navigate wrapped choices in Home.** Up and Down move to the nearest choice in the row above or below. Left and Right follow the choices in order.
+- **Browse sessions and missions as cards.** The two lists scroll separately. Press Enter on a mission to read its brief, sessions, and log. Select **Open chat** to enter the chat.
+- **Choose a model for each client.** In Settings, open **New sessions** to save a subscription model for Codex, Claude Code, and Antigravity. A new `vapor claude` or `vapor agy` session starts with it. With nothing saved, Vapor picks Opus for Claude Code and Neon for Antigravity at the highest effort. This replaces the model and effort you set in the client and can use more of your plan. Run `vapor settings model-quality balanced` for medium effort, or add a client option such as `--model` to keep your own choice.
+- **Review OpenRouter costs before starting a session.** Home shows the model, folder, costs, and permissions before Enter can start paid work.
+- **Finish an interrupted OpenCode step without another prompt.** OpenCode can retry a step that a provider interrupts before a tool runs. A paid retry can cost extra. Vapor checks the receipt and your allowance first, and allows at most one for each step. To turn retries off, clear **Continue incomplete turns** in Settings, or start one session with `vapor opencode --no-auto-continue`.
+- **Choose a replacement for DeepSeek Flash.** Vapor no longer starts DeepSeek Flash for coding. When you name OpenCode in Home, Kimi K3 comes first. Check its costs before you press Enter. A mission limited to DeepSeek Flash starts no workers until you choose another model.
+- **Let a mission check scheduled results.** With `--until-done`, each result from a scheduled worker wakes the manager to compare it with the brief. Each check uses your plan’s allowance, and a mission makes at most six an hour. Missions you already started with `--until-done` do this too.
+- **Check which local models fit.** Run `vapor local models --json` to inspect Ollama, installed models, memory, and free disk space before downloading weights.
+- **Get a fresh forecast after a plan change.** When a client reports a new plan, Vapor starts measuring that login’s usage rate again.
+- **Keep tabs in your preferred order.** Arrange tabs in Rex. Changes to session status leave the tabs in place.
+- **Spot new output in Home.** With motion enabled, fresh output can highlight the selected session title.
+- **Find sessions stalled at a usage limit.** With switching on, Shepherd can flag an idle session with `stalled_limit`. Vapor can retry a Codex switch when a late command result follows a usage limit.
+
 ## 0.8.18 (prerelease)
 
 - **Wait for a specific GitHub Actions attempt.** Add `@2` to a run ID in a session monitor or a [mission wait](docs/missions.md#wait-for-one-result-and-keep-other-work-moving). Keep other work running while you wait.
