@@ -1928,11 +1928,13 @@ fn in_view(stage: &mut Stage, ms: u64) -> Option<InView> {
             Effect::Ask(
                 _,
                 HomeRequest::Look {
+                    drafts,
                     sessions,
                     rows,
                     detail,
                 },
             ) => InView {
+                drafts,
                 sessions,
                 rows,
                 detail,
@@ -2007,6 +2009,7 @@ fn a_row_asks_what_goes_on_and_the_preview_asks_for_the_words_too() {
     let look = |sessions: &[&str], rows: &[&str]| {
         let own = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
         Some(InView {
+            drafts: Vec::new(),
             detail: false,
             sessions: own(sessions),
             rows: own(rows),

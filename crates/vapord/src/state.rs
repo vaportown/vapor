@@ -65,7 +65,7 @@ pub enum TaskControlError {
 }
 
 /// Lives inside the blocking Rex worker even if the HTTP caller disconnects.
-struct PaneControl {
+pub(crate) struct PaneControl {
     store: Arc<StdRwLock<TaskStore>>,
     block: Option<String>,
     archive_task: Option<String>,
@@ -2018,6 +2018,41 @@ impl DaemonState {
             response: response.clone(),
         });
         Ok(response)
+    }
+
+    /// Hold only through the local store write. The exclusive reservation in
+    /// reserve_finish must see that write or reject it before Rex can close.
+    /// Never await, call the forge, or reacquire the task lock under this guard.
+    pub(crate) fn admit_delivery(
+        &self,
+        id: &str,
+        wrapper: Option<&str>,
+    ) -> Option<vapor_store::locks::RwLockReadGuard<'_, TaskStore>> {
+        let tasks = self.inner.tasks.read().ok()?;
+        if !tasks.accepts_work(id)
+            || wrapper.is_some_and(|w| {
+                tasks
+                    .by_id(id)
+                    .and_then(|t| t.session_id.as_ref())
+                    .is_none_or(|s| s.0 != w)
+            })
+        {
+            return None;
+        }
+        Some(tasks)
+    }
+
+    pub(crate) fn reserve_finish(&self, task: &TaskRecord) -> Option<PaneControl> {
+        let wrapper = &task.session_id.as_ref()?.0;
+        let db = self.vapor_store().ok()?;
+        // Delivery holds a task read lock through its commit. Under the
+        // matching write lock, check the store before publishing a reservation.
+        // Even a brief reservation on an active watch could lose its callback.
+        self.reserve_pane_control(task, true, |current| {
+            current == task
+                && db.session_can_finish(&self.host_id().0, &task.id, wrapper) == Ok(true)
+        })
+        .ok()
     }
 
     fn reserve_pane_control(

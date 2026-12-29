@@ -125,7 +125,7 @@ impl SweepSeverity {
     }
 }
 
-/// Classification of an orphaned session, worktree, pull request, or landing.
+/// Classification of a session, worktree, pull request, landing, or work request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SweepKind {
@@ -141,6 +141,8 @@ pub enum SweepKind {
     OrphanedWorktree,
     OrphanedPr,
     StalledLanding,
+    UnfinishedWork,
+    BlockedWork,
     StalledUpgrade,
     ExpiredUpgrade,
     MissionWorkerOrphan,
@@ -162,6 +164,8 @@ impl SweepKind {
             Self::OrphanedWorktree => "orphaned_worktree",
             Self::OrphanedPr => "orphaned_pr",
             Self::StalledLanding => "stalled_landing",
+            Self::UnfinishedWork => "unfinished_work",
+            Self::BlockedWork => "blocked_work",
             Self::StalledUpgrade => "stalled_upgrade",
             Self::ExpiredUpgrade => "expired_upgrade",
             Self::MissionWorkerOrphan => "mission_worker_orphan",
@@ -244,6 +248,11 @@ pub enum SweepReason {
     UnresolvedLimit {
         age_secs: u64,
     },
+    // [work.request] Leave the request text and its owner out of the report.
+    Work {
+        work: u64,
+        age_secs: u64,
+    },
     Upgrade {
         work: u64,
         age_secs: u64,
@@ -282,6 +291,7 @@ enum SweepReasonCode {
     WaitingTooLong,
     WorkingWithoutUpdate,
     UnresolvedLimit,
+    Work,
     Upgrade,
     MissionWorkerNoReport,
     MissionNotActive,
@@ -436,6 +446,11 @@ impl Serialize for SweepReason {
                 w.code = Some(SweepReasonCode::UnresolvedLimit);
                 w.age_secs = Some(*age_secs);
             }
+            Self::Work { work, age_secs } => {
+                w.code = Some(SweepReasonCode::Work);
+                w.work = Some(*work);
+                w.age_secs = Some(*age_secs);
+            }
             Self::Upgrade { work, age_secs } => {
                 w.code = Some(SweepReasonCode::Upgrade);
                 w.work = Some(*work);
@@ -530,6 +545,10 @@ impl<'de> Deserialize<'de> for SweepReason {
             SweepReasonCode::UnresolvedLimit => Self::UnresolvedLimit {
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
             },
+            SweepReasonCode::Work => Self::Work {
+                work: w.work.ok_or_else(|| req("work"))?,
+                age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
+            },
             SweepReasonCode::Upgrade => Self::Upgrade {
                 work: w.work.ok_or_else(|| req("work"))?,
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
@@ -615,6 +634,8 @@ pub struct SweepSummary {
     pub worktrees_unreadable: usize,
     pub prs_scanned: usize,
     pub landings_scanned: usize,
+    #[serde(default)]
+    pub work_scanned: usize,
     #[serde(default)]
     pub upgrades_scanned: usize,
     pub truncated: bool,
@@ -782,6 +803,10 @@ mod tests {
             SweepReason::WaitingTooLong { age_secs: 1800 },
             SweepReason::WorkingWithoutUpdate { age_secs: 7200 },
             SweepReason::UnresolvedLimit { age_secs: 1800 },
+            SweepReason::Work {
+                work: 9,
+                age_secs: 900,
+            },
             SweepReason::Upgrade {
                 work: 10,
                 age_secs: 1800,

@@ -1090,14 +1090,14 @@ impl LandingState {
             .any(|label| label.eq_ignore_ascii_case(HOLD_LABEL));
         let wait = if let Some(reason) = pr.review {
             reason.detail()
+        } else if hold {
+            "held by the hold label"
+        } else if pr.draft {
+            "draft"
         } else if !ready {
             ""
         } else if !self.merge {
             "checks passed"
-        } else if pr.draft {
-            "draft"
-        } else if hold {
-            "held by the hold label"
         } else if self.merge_blocked {
             "the merge could not be queued"
         } else {
@@ -2592,6 +2592,13 @@ mod tests {
             assert!(go(&mut s, poll(open(A), &passing, &["build"]), at).is_empty());
         }
         assert_eq!((s.phase, s.detail.as_str()), (Checking, "checks passed"));
+        // [sessions.live] A watch alone must keep a release hold visible.
+        let held = PrView {
+            labels: vec!["hold".into()],
+            ..open(A)
+        };
+        assert!(go(&mut s, poll(held, &passing, &["build"]), 1_060).is_empty());
+        assert_eq!(s.detail, "held by the hold label");
         // The daemon turns merging on: the next poll queues it.
         s.merge = true;
         assert_eq!(

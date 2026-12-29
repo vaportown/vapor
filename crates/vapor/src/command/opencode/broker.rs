@@ -14,6 +14,7 @@ use super::{
     wallet::{self, Wallet, now},
 };
 use crate::command::{FileLock, connection_session::check_unbound};
+mod answers;
 mod forms;
 mod recovery;
 pub(super) use recovery::Activity;
@@ -34,11 +35,11 @@ use std::{
     path::Path,
     process::Command,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, watch},
+    sync::{broadcast, mpsc, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -360,7 +361,7 @@ async fn relay(
     upstream: Upstream,
     tx: &mpsc::Sender<Bytes>,
     session: &Session,
-) -> Result<Activity, Failure> {
+) -> Result<(Activity, Option<String>), Failure> {
     let Upstream {
         interruption,
         mut body,
@@ -369,6 +370,7 @@ async fn relay(
     } = upstream;
     let mut stopped = None;
     let mut next = Activity::Idle;
+    let mut answered = false;
     let mut tool_finish = false;
     let mut tools = Vec::new();
     let model = debit
@@ -403,6 +405,7 @@ async fn relay(
                 stopped = Some(reason);
                 continue;
             }
+            answered |= finish == "stop";
             tool_finish |= finish == "tool_calls";
             if tool_finish || continues {
                 next = Activity::Working;
@@ -441,7 +444,7 @@ async fn relay(
         if let (Some(d), Target::Cloud(cloud)) = (&debit, &session.target) {
             d.settle(&stream, Some(cloud)).await?;
         }
-        return Ok(Activity::Idle);
+        return Ok((Activity::Idle, None));
     }
     let finished = stream.has_finished();
     if stream.ended() && !finished {
@@ -462,7 +465,8 @@ async fn relay(
         }
         tx.send(Bytes::from(tools)).await.map_err(|_| REFUSED)?;
     }
-    Ok(next)
+    let answer = (answered && next == Activity::Idle).then(|| model.to_owned());
+    Ok((next, answer))
 }
 
 fn response(status: StatusCode, value: Value) -> Answer {
@@ -477,6 +481,10 @@ fn response(status: StatusCode, value: Value) -> Answer {
 fn stream(upstream: Upstream, session: Arc<Session>, mut turn: Turn) -> Answer {
     let (tx, rx) = mpsc::channel::<Bytes>(8);
     tokio::spawn(async move {
+        let started_ms = SystemTime::UNIX_EPOCH
+            .elapsed()
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok());
         let result = relay(upstream, &tx, &session).await;
         if tx.is_closed() {
             if let Err(failure) = result
@@ -487,19 +495,26 @@ fn stream(upstream: Upstream, session: Arc<Session>, mut turn: Turn) -> Answer {
             drop(turn);
             return;
         }
-        let end = match result {
-            Ok(activity) => {
+        let (end, model) = match result {
+            Ok((activity, model)) => {
                 turn.outcome = activity;
-                Bytes::from_static(b"data: [DONE]\n\n")
+                (Bytes::from_static(b"data: [DONE]\n\n"), model)
             }
             Err(failure) => {
                 let code = turn.fail(&session, &failure).as_u16();
                 let error = json!({"error":{"message":failure.reason,"code":code}});
-                Bytes::from(format!("data: {error}\n\ndata: [DONE]\n\n"))
+                (
+                    Bytes::from(format!("data: {error}\n\ndata: [DONE]\n\n")),
+                    None,
+                )
             }
         };
         drop(turn);
-        let _ = tx.send(end).await;
+        if tx.send(end).await.is_ok()
+            && let (Some(started), Some(model)) = (started_ms, model)
+        {
+            let _ = session.stops.send((started, model));
+        }
     });
     let body = futures_util::stream::unfold(rx, |mut rx| async move {
         let chunk = rx.recv().await?;
@@ -589,6 +604,8 @@ struct Session {
     selected: watch::Sender<String>,
     /// The person's first request.
     asked: watch::Sender<Option<String>>,
+    /// Match each successful stop to its own model even if the next request uses another.
+    stops: broadcast::Sender<(u64, String)>,
 }
 
 impl Session {
@@ -785,16 +802,24 @@ pub(in crate::command) struct Running {
 }
 
 impl Running {
-    pub(super) fn questions(
+    pub(super) fn watch<F: Fn(vapor_proto::work::Answer)>(
         &self,
         client: crate::VaporClient,
         session: String,
-    ) -> impl Future<Output = ()> + use<> {
+        on_answer: Option<F>,
+    ) -> impl Future<Output = ()> + use<F> {
         let endpoint = self.forms.as_ref().map(forms::Server::endpoint);
         let works = self.works();
+        let answers = on_answer.map(|send| (self.session.stops.subscribe(), send));
+        let provider = self.session.target.provider();
         async move {
             if let Some(endpoint) = endpoint {
-                endpoint.watch(client, session, works).await;
+                let questions = endpoint.watch(client, session, works);
+                if let Some((stops, send)) = answers {
+                    tokio::join!(questions, endpoint.followups(stops, provider, send));
+                } else {
+                    questions.await;
+                }
             }
         }
     }
@@ -878,6 +903,7 @@ pub(super) async fn start(
         home: Some(home.to_owned()),
         works: watch::Sender::new(Activity::Starting),
         asked: watch::Sender::default(),
+        stops: broadcast::Sender::new(8),
     });
     Ok(Running {
         child,
