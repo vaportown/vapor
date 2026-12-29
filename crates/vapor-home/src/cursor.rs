@@ -13,7 +13,7 @@
 //! points, and never inside a folded paste.
 
 use crate::select::{Grain, word_at};
-use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone};
+use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone, letters};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, collections::VecDeque, mem, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -1428,15 +1428,18 @@ impl Field {
         let ends = folds.iter().map(Some).chain(std::iter::once(None));
         starts.zip(ends).flat_map(move |(start, fold)| {
             let end = fold.map_or(part.end, |f| f.start);
-            let letters = text[start..end].grapheme_indices(true).map(move |(i, s)| {
+            let mut next = start;
+            let letters = letters(&text[start..end]).map(move |(s, cells)| {
                 let (kind, cells) = match s {
                     "\n" => (Kind::Break, 0),
                     "\t" => (Kind::Space, 4),
-                    s if s.chars().all(char::is_whitespace) => (Kind::Space, s.width().max(1)),
-                    s => (Kind::Letter, s.width()),
+                    s if s.chars().all(char::is_whitespace) => (Kind::Space, cells.max(1)),
+                    _ => (Kind::Letter, cells),
                 };
+                let at = next;
+                next += s.len();
                 Unit {
-                    at: start + i,
+                    at,
                     shown: s.into(),
                     cells,
                     kind,
