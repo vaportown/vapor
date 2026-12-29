@@ -147,6 +147,20 @@ impl Token {
         self
     }
 
+    /// Whether it says what Enter does.
+    pub(crate) fn is_enter(&self) -> bool {
+        let signs = ["Enter ", "↵ "];
+        matches!(&self.first.piece, Piece::Text { text, .. }
+            if signs.iter().any(|sign| text.starts_with(sign)))
+    }
+
+    /// It goes away from this rank on, if nothing makes it go earlier.
+    #[must_use]
+    pub(crate) fn until(self, rank: u8) -> Self {
+        let last = self.later.last().unwrap_or(&self.first).rank;
+        if last < rank { self.or(rank, "") } else { self }
+    }
+
     /// What stands before it when it isn't the first word.
     fn before(&self, table: bool) -> &'static str {
         self.gap.unwrap_or(if table { " " } else { " · " })

@@ -322,12 +322,12 @@ fn edits(code: Code, shift: u16) -> Option<(Code, u16)> {
         Code::Char('a') if shift == 0 => (Code::All, 0),
         Code::Char('c') if shift == 0 => (Code::Copy, 0),
         Code::Char('x') if shift == 0 => (Code::Cut, 0),
-        Code::Char('z') => (code, CTRL | shift),
+        Code::Char('z') => (Code::Undo, shift),
         Code::Left => (Code::Home, shift),
         Code::Right => (Code::End, shift),
         Code::Up => (Code::Home, CTRL | shift),
         Code::Down => (Code::End, CTRL | shift),
-        Code::Backspace => (Code::Char('u'), CTRL),
+        Code::Backspace => (Code::Erase, 0),
         _ => return None,
     })
 }
@@ -614,14 +614,14 @@ mod tests {
             // The keys that type ф and с on a Cyrillic keyboard.
             ("[1092::97;9u", All, 0),
             ("[1089::99;9u", Copy, 0),
-            ("[122;9u", Char('z'), CTRL),
-            ("[122:90;10u", Char('z'), CTRL | SHIFT),
+            ("[122;9u", Undo, 0),
+            ("[122:90;10u", Undo, SHIFT),
             ("[1;9D", Home, 0),
             ("[1;10D", Home, SHIFT),
             ("[1;9C", End, 0),
             ("[1;9A", Home, CTRL),
             ("[1;10B", End, CTRL | SHIFT),
-            ("[127;9u", Char('u'), CTRL),
+            ("[127;9u", Erase, 0),
             // Caps Lock changes nothing.
             ("[97;73u", All, 0),
         ] {

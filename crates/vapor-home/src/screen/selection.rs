@@ -30,6 +30,8 @@ pub(super) struct Selection {
     /// What the last copy or cut took, until the person goes on, and whether Ctrl+Y brings it back
     /// to where it was.
     taken: Option<(String, bool)>,
+    /// When the words about a selection were tapped last.
+    tapped: Option<u64>,
 }
 
 /// The left button went down in a field.
@@ -53,6 +55,11 @@ impl Selection {
         Some(self.press?.pull?.1)
     }
 
+    /// The button is down, or somebody has just copied or cut.
+    pub(super) fn goes_on(&self) -> bool {
+        self.taken.is_some() || self.press.is_some_and(|press| press.down)
+    }
+
     /// What stands beside a field: how much of it is selected, or what was copied or cut.
     pub(super) fn says(&self, field: &Field) -> Option<String> {
         if let Some((words, _)) = &self.taken {
@@ -66,9 +73,18 @@ impl Selection {
     }
 
     /// A press on empty space put the cursor at the end of the text. A drag goes on from there.
-    pub(super) fn beside(&mut self, field: &mut Field) {
-        field.grab(Grain::Letter);
+    pub(super) fn beside(&mut self) {
         self.beside = true;
+    }
+
+    /// Whether this is one more quick tap in the row where the words about a selection stood.
+    /// Whoever taps there twice means those words, and not what takes their place.
+    pub(super) fn taps_again(&mut self, arrived: u64) -> bool {
+        let again = self.tapped.is_some_and(|at| arrived < at + HOLD);
+        if again {
+            self.tapped = Some(arrived);
+        }
+        again
     }
 }
 
@@ -132,9 +148,9 @@ impl Screen {
             }
         }
         if let Some((cut, clipboard)) = self.field().and_then(Field::take_cut) {
-            if clipboard {
+            if let Some(text) = clipboard {
                 self.selection.taken = Some((format!("Cut {}", amount(cut.text())), true));
-                self.effects.push(Effect::Copy(cut.text().to_owned()));
+                self.effects.push(Effect::Copy(text));
             }
             self.selection.cut = cut;
         }
@@ -194,8 +210,14 @@ impl Screen {
         if let Some(last) = again {
             self.busy(ms, arrived);
             let clicks = last.clicks.saturating_add(1);
+            // Empty space has no word.
+            let beside = self.selection.beside;
             if let Some(field) = self.field() {
-                field.grab(Grain::of_clicks(clicks));
+                field.grab(if beside {
+                    Grain::Letter
+                } else {
+                    Grain::of_clicks(clicks)
+                });
                 self.selection.press = Some(Press {
                     at: arrived,
                     clicks,
@@ -368,18 +390,20 @@ impl Screen {
         }
         let field = self.parts[self.focus as usize].field()?;
         let says = Token::new(Tone::Text, self.selection.says(field)?);
-        let (says, keys) = if field.selected().is_some() {
+        let (says, keys) = if let Some(text) = field.selected() {
+            // Both stay where a finger is the only way to them.
             let keys = vec![
                 Token::new(Tone::Dim, "Ctrl+C copy")
                     .or(20, "⌃C copy")
+                    .or(70, "copy")
                     .tap(COPY),
                 Token::new(Tone::Dim, "Ctrl+X cut")
                     .or(20, "⌃X cut")
-                    .or(40, "")
+                    .or(70, "cut")
                     .tap(CUT),
                 Token::new(Tone::Dim, "Esc deselect").or(10, "").tap(DROP),
             ];
-            (says, keys)
+            (says.or(50, amount(text)), keys)
         } else {
             match self.selection.taken {
                 Some((_, true)) => {
@@ -423,18 +447,20 @@ impl Screen {
                 _ => return false,
             })
         };
+        self.selection.tapped = Some(arrived);
         // Whoever taps a word that went away meanwhile must not close anything with Esc.
-        if self.selection_key(&Input::Key(key)) || key.code == Code::Esc {
-            return true;
+        if !self.selection_key(&Input::Key(key)) && key.code != Code::Esc {
+            if tap == BACK {
+                self.lend();
+            }
+            if self.replies.open() {
+                self.detail_key(key, arrived);
+            } else {
+                self.key(key, arrived);
+            }
         }
-        if tap == BACK {
-            self.lend();
-        }
-        if self.replies.open() {
-            self.detail_key(key, arrived);
-        } else {
-            self.key(key, arrived);
-        }
+        // For what stands there next, this was a tap and no key.
+        self.pressed = Some(arrived);
         true
     }
 

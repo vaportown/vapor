@@ -738,6 +738,12 @@ impl Screen {
                 if self.shown_at.is_none_or(|ms| ms > arrived) {
                     return true;
                 }
+                let on_buttons = |at: usize| self.frame.rows[at].key == "buttons";
+                if self.frame.at(col, row).is_some_and(on_buttons)
+                    && self.selection.taps_again(arrived)
+                {
+                    return true;
+                }
                 if self.columns.side.is_some() && self.columns.region(col) != Region::Side {
                     if self.paste_notice.is_some() || self.replies.voice.is_open() {
                         return true;
@@ -761,6 +767,7 @@ impl Screen {
                     let margin = self.columns.conversation();
                     let in_main = col >= margin.from && col < margin.end() && row < self.rows;
                     if in_main && self.paste_notice.is_none() && !self.replies.voice.is_open() {
+                        let cx = self.reply_cx();
                         let reader = self.replies.reader.as_ref().unwrap();
                         let draft = self.replies.drafts.get_mut(&reader.id).unwrap();
                         if draft.pending.is_none() {
@@ -773,8 +780,8 @@ impl Screen {
                                     !non_empty(r) || matches!(r.key.as_str(), "reply" | "buttons")
                                 });
                             if on_composer {
-                                draft.field.move_to_end();
-                                self.selection.beside(&mut draft.field);
+                                draft.field.tap_beside(&cx);
+                                self.selection.beside();
                             }
                         }
                     }

@@ -1599,9 +1599,9 @@ impl Folders {
             .tap(&Tap(place.into()), cell, &Cx { rows: 1, ..*cx })
     }
 
-    pub(crate) fn focus_input(&mut self) {
+    pub(crate) fn focus_input(&mut self, cx: &Cx) {
         self.pending = None;
-        self.field.move_to_end();
+        self.field.tap_beside(&Cx { rows: 1, ..*cx });
     }
 
     pub(crate) fn field_lines(&self, cx: &Cx) -> Vec<Line> {

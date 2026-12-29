@@ -296,11 +296,8 @@ impl Screen {
         let timing = session.and_then(|s| reader.timing(s));
         let question = session.and_then(|s| tiles::need(s, &self.home));
         let available = self.away.is_none() && !self.missed;
-        let editing = self.paste_notice.is_none() && draft.pending.is_none();
-        let says = self.selection.says(&draft.field).filter(|_| editing);
-        let notice = if let Some(says) = &says {
-            says.as_str()
-        } else if self.paste_notice.is_some() {
+        let says = self.selection.says(&draft.field);
+        let notice = if self.paste_notice.is_some() {
             "Paste interrupted"
         } else if !available {
             "Offline. Draft kept."
@@ -316,6 +313,8 @@ impl Screen {
             correction(draft.field.text().trim())
         } else if session.is_none() || session.is_some_and(|s| s.state == SessionState::Closed) {
             "Session closed. Draft kept."
+        } else if let Some(says) = &says {
+            says
         } else if session.is_some_and(|s| s.state == SessionState::NeedsYou) {
             "Reply after the request."
         } else if timing.is_none() {
@@ -432,7 +431,7 @@ impl Screen {
                 }
             } else if notice == SUBMITTED {
                 tone = Tone::Good;
-            } else if says.is_some() {
+            } else if says.as_deref() == Some(notice) {
                 tone = Tone::Text;
             }
             label.push(Piece::new(tone, notice));

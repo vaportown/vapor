@@ -572,7 +572,9 @@ impl Screen {
                 .any(|l| l.key == "folder" && l.cursor.is_some()),
             _ => false,
         };
-        if editing || self.replies.editing() {
+        let selecting =
+            self.selection.goes_on() || self.frame.rows.iter().any(|row| row.selected.is_some());
+        if editing || selecting || self.replies.editing() {
             self.last_key + 60_000
         } else {
             0
@@ -1280,9 +1282,16 @@ impl Screen {
             right: keys,
         }) = selected.filter(|_| !paid)
         {
+            // Enter goes on with all of the text. What it does stays in the row as long as it
+            // fits, and so does the folder, which a low pane has nowhere else.
+            let opens_folders = |token: &Token| token.does().is_some_and(prompt::opens_folders);
+            let folder = left.into_iter().find(opens_folders);
             left = says;
+            left.extend(folder.map(|token| token.until(60)));
             if !keys.is_empty() {
+                let enter = right.into_iter().rfind(Token::is_enter);
                 right = keys;
+                right.extend(enter.map(|token| token.until(95)));
             }
         }
         if left.is_empty() || right.is_empty() {
@@ -2488,6 +2497,9 @@ impl Screen {
                 .is_some_and(|hit| check(targets, hit.row, arrived))
         };
         let (settled, read) = (is(Targets::settled), is(Targets::has_read));
+        let foot = hit
+            .as_ref()
+            .is_some_and(|hit| frame.rows[hit.row].form == Form::Foot);
         let now = hit.as_ref().and_then(|hit| self.still_there(hit, before));
         if let Some(notice) = self.paste_notice.take() {
             let there = hit
@@ -2510,6 +2522,9 @@ impl Screen {
         let repeated = self.pressed_again(arrived);
         self.pressed = Some(arrived);
         self.quitting = false;
+        if foot && self.selection.taps_again(arrived) {
+            return;
+        }
         // Somebody aimed at what stood here before the words came.
         if self.unread.is_some_and(|since| !since.held(arrived)) {
             return;
@@ -2833,10 +2848,8 @@ impl Screen {
             }
         }
         let cx = self.cx(target);
-        if self.parts[target as usize].focus_input(&self.home, &cx)
-            && let Some(field) = self.parts[target as usize].field()
-        {
-            self.selection.beside(field);
+        if self.parts[target as usize].focus_input(&self.home, &cx) {
+            self.selection.beside();
         }
     }
 
