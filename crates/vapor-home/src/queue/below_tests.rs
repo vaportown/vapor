@@ -885,6 +885,8 @@ fn own_words_are_selected_copied_and_cut_as_in_every_field() {
         assert_eq!(pane.marked(), "");
         assert!(pane.below.here());
         assert!(pane.text().contains("Copied 10 letters"), "{}", pane.text());
+        pane.types("\x1b[C");
+        assert!(!pane.text().contains("Copied"), "{}", pane.text());
 
         // A second click takes the word, and a third one the line. Cmd+C leaves them selected.
         let word = pane.find("the");
@@ -896,8 +898,10 @@ fn own_words_are_selected_copied_and_cut_as_in_every_field() {
         pane.types("\x1b[99;9u");
         assert_eq!(pane.copied(), "fix the upload");
         assert_eq!(pane.marked(), "fix the upload");
+        assert!(pane.text().contains("Copied 14 letters"), "{}", pane.text());
         pane.down(word, 2 * HOLD);
         pane.up(word, 60);
+        assert!(!pane.text().contains("Copied"), "{}", pane.text());
         pane.types("\x1b[99;9u");
         assert_eq!((pane.copied(), pane.marked()), ("".into(), "".into()));
         assert!(pane.below.here());
@@ -926,12 +930,14 @@ fn the_words_about_a_selection_do_what_their_keys_do() {
         (pane.copied(), pane.marked()),
         ("the ".into(), "the ".into())
     );
-    // Whoever taps twice means the first word that stood there.
+    // Whoever goes on tapping means the first word that stood there.
     pane.tap("cut", HOLD);
     assert_eq!(pane.copied(), "the ");
     let back = pane.find("put back");
-    pane.down(back, 100);
-    pane.up(back, 50);
+    for _ in 0..4 {
+        pane.down(back, 200);
+        pane.up(back, 50);
+    }
     assert!(pane.text().contains("fix upload"), "{}", pane.text());
     pane.tap("put back", HOLD);
     assert!(pane.text().contains("fix the upload"), "{}", pane.text());
@@ -974,6 +980,52 @@ fn escape_and_the_way_back_to_the_client_end_a_selection_first() {
         pane.types("!\r"),
         [answer("name", Given::Text("fix the upload!".into()))]
     );
+}
+
+// [screen.select]
+#[test]
+fn what_was_copied_comes_back_with_its_key() {
+    let long = "a line of the log\n".repeat(20);
+    let mut pane = wrote(104, "see ");
+    pane.types(&format!("\x1b[200~{long}\x1b[201~"));
+    pane.types("first ");
+    pane.types("\x01\x01\x03");
+    assert_eq!(pane.copied(), format!("see {long}first "));
+    // The long part is folded again, and the words around it aren't.
+    let own = "see [paste · 20 lines]first";
+    let text = |pane: &Pane| flat(&pane.text());
+    assert_eq!(text(&pane).matches(own).count(), 1, "{}", pane.text());
+    pane.types("\x19");
+    assert!(
+        text(&pane).contains(&format!("{own} {own}")),
+        "{}",
+        pane.text()
+    );
+}
+
+// [screen.select]
+#[test]
+fn a_press_ends_when_the_words_can_move() {
+    let key = |pane: &mut Pane| {
+        let input = Input::Key(Key::plain(Code::Char('!')));
+        assert_eq!(pane.below.input(input, pane.ms), None);
+    };
+    let size = |pane: &mut Pane| {
+        pane.cols = 99;
+        pane.below.resize(99, 40);
+    };
+    for moves in [&key as &dyn Fn(&mut Pane), &size] {
+        let mut pane = wrote(104, "fix the upload");
+        let (col, row) = pane.find("the");
+        pane.down((col, row), HOLD);
+        moves(&mut pane);
+        pane.below.shown(pane.ms);
+        pane.drag((col + 5, row), 200);
+        assert_eq!(pane.marked(), "");
+        // The next press isn't the second one at this place either.
+        pane.down((col, row), 100);
+        assert_eq!(pane.marked(), "");
+    }
 }
 
 // [screen.select] [queue.answer-once]
@@ -1170,6 +1222,10 @@ proptest! {
                 Some(_) => prop_assert!(false, "{asked:?}"),
             }
             prop_assert!(pane.below.copied().is_none_or(|text| !text.is_empty()));
+            // The rows show everything that has changed.
+            let shows = pane.below.print();
+            pane.below.place(false);
+            prop_assert_eq!(shows, pane.below.print());
             let height = pane.below.height();
             prop_assert!(height == 0 || rows >= LOWEST && height <= rows - 2);
             prop_assert!(!pane.below.here() || height > 0);

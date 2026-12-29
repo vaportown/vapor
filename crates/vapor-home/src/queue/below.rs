@@ -20,7 +20,7 @@ use crate::screen::selection::{Selection, puts_back, text_rows};
 use crate::targets::{self, HOLD, Hit, Targets};
 use crate::theme::{Depth, Theme};
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, Form, Head, Key, Line, Part, Piece, Then, Tone, Which,
+    CellWidth, Code, Cx, Did, Foot, Head, Key, Line, Part, Piece, Then, Tone, Which,
 };
 use vapor_proto::below::is_part_of_form;
 use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
@@ -244,6 +244,13 @@ impl Below {
         if self.height == 0 {
             return None;
         }
+        let goes_on = match input {
+            Input::Drag { .. } | Input::Release { .. } | Input::Point { .. } => false,
+            // Whoever taps twice hasn't read yet what stands there since the first tap.
+            Input::Press { .. } => !self.is_again(ms),
+            _ => true,
+        };
+        let said = goes_on && self.selection.moves_on();
         let request = match input {
             Input::Press { col, row } => self.press((col, row), ms),
             Input::Drag { col, row } => {
@@ -257,11 +264,10 @@ impl Below {
             Input::Point { .. } => self.lift(false),
             input => {
                 self.selection.end(self.queue.field());
-                self.selection.moves_on();
                 self.go_on(input, ms)
             }
         };
-        if self.selection.note_cut(self.queue.field()) {
+        if self.selection.note_cut(self.queue.field()) || said {
             self.place(false);
         }
         request
@@ -471,7 +477,7 @@ impl Below {
         if self.rows < LOWEST || clear && self.said.is_none() && !waits {
             return Vec::new();
         }
-        let field = self.queue.field().filter(|_| self.here && !waits);
+        let field = self.queue.field();
         let selected = field.and_then(|field| self.selection.foot(field));
         let rule = self.rule(&cx, selected.unwrap_or_default());
         if clear || waits || self.is_folded() {
@@ -665,7 +671,6 @@ impl Below {
         self.scroll.follow();
         let cx = self.cx();
         let takes = self.queue.writing || self.queue.start_words(&self.home, &cx);
-        self.selection.lend(&mut self.queue);
         if !takes || self.queue.paste(text, &self.home, &cx) == Did::Pass {
             self.say(SET.into());
         }
@@ -676,8 +681,7 @@ impl Below {
     /// drag goes on from there, and the next press takes the word.
     fn press(&mut self, cell: (u16, u16), ms: u64) -> Option<HomeRequest> {
         self.lift(false);
-        self.selection.moves_on();
-        let again = self.here && self.selection.presses_again(cell, ms);
+        let again = self.selection.presses_again(cell, ms);
         if again && self.selection.grab(ms, self.queue.field()) {
             self.place(false);
             return None;
@@ -698,10 +702,6 @@ impl Below {
             self.take(None, ms);
             return None;
         };
-        let on_rule = self.frame.rows[hit.row].form == Form::Rule;
-        if on_rule && self.selection.taps_again(ms) {
-            return None;
-        }
         let last = self.tapped.replace((ms, hit.clone()));
         let again = last.is_some_and(|(at, last)| {
             ms < at + HOLD && (last.row, &last.tap) == (hit.row, &hit.tap)
@@ -711,12 +711,7 @@ impl Below {
             return None;
         }
         if let Some(key) = self.selection.key_of(&hit.tap.0, ms) {
-            let field = self.queue.field();
-            let selected = field.is_some_and(|field| field.selected().is_some());
-            // Whoever taps a word that went away meanwhile must not close anything with Esc.
-            if selected || key.code != Code::Esc {
-                self.key(key, ms);
-            }
+            self.key(key, ms);
             // For what stands there next, this was a tap and no key.
             self.pressed = Some(ms);
             return None;

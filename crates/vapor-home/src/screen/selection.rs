@@ -139,9 +139,10 @@ impl Selection {
         self.copied.take()
     }
 
-    /// Somebody goes on, so nobody has to read what the last copy or cut took.
-    pub(crate) fn moves_on(&mut self) {
-        self.taken = None;
+    /// Somebody goes on, so nobody has to read what the last copy or cut took. Says whether that
+    /// stood there.
+    pub(crate) fn moves_on(&mut self) -> bool {
+        self.taken.take().is_some()
     }
 
     /// Whether this press comes right after another one at the same place.

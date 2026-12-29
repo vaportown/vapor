@@ -483,6 +483,9 @@ mod tests {
         pane.draw("\x1b]0;half a ti");
         pane.key(b"\x03");
         assert!(!pane.draw("t").contains("52;c"));
+        // It waits for as long as that takes, whatever changes in the rows.
+        pane.key(b"!");
+        assert!(!pane.draw("l").contains("52;c"));
         // The client's own copies pass as they are, and this one goes out once.
         let own = "\x1b]52;c;b3du\x07";
         let sent = pane.draw(&format!("le\x07{own}"));
