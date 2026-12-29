@@ -313,7 +313,55 @@ async fn archive_from_detail_requires_the_idle_wrapper_shown_and_keeps_history()
     assert_eq!(state.get_task("watcher").unwrap().state, TaskState::Idle);
     assert!(!rex.closed.load(Ordering::SeqCst));
     rex.missing.store(false, Ordering::SeqCst);
-    let result = confirm(6, true).await;
+    // [queue.changed] A hook can ask while the wrapper reports an idle prompt.
+    // The session revision and the last idle poll are both unchanged.
+    state
+        .register_wrapper(&lease.session_id, Some(&lease.host_id), std::process::id())
+        .await
+        .unwrap();
+    let ask = || {
+        let mut request = Request::post(vapor_notify::question::ASK)
+            .header("authorization", format!("Bearer {agent}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"prompt":"Which target?", "labels":["Desktop","Phone"], "many":false})
+                    .to_string(),
+            ))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(Peer::Process(std::process::id())));
+        app.clone().oneshot(request)
+    };
+    let question = async || {
+        let mut wake = state.home_signal().subscribe();
+        loop {
+            wake.borrow_and_update();
+            let needs = crate::home::needs::read(&state);
+            if needs.iter().any(|n| n.id.starts_with("native-")) {
+                assert!(read(&state, &needs).1[0].archive_revision.is_none());
+                return;
+            }
+            wake.changed().await.unwrap();
+        }
+    };
+    let mut hook = Box::pin(ask());
+    tokio::select! {
+        reply = &mut hook => panic!("question returned early: {reply:?}"),
+        _ = question() => {}
+    }
+    let refused = confirm(6, true).await;
+    assert_eq!(refused["why"], "changed", "{refused}");
+    assert!(!rex.closed.load(Ordering::SeqCst));
+    drop(hook);
+    // [sessions.open] Once the close starts, a new hook cannot enter the queue.
+    let pane = state.reserve_finish(&row).unwrap();
+    tokio::select! {
+        reply = ask() => assert_eq!(reply.unwrap().status(), StatusCode::CONFLICT),
+        _ = question() => panic!("asked after the close reservation"),
+    }
+    drop(pane);
+    let result = confirm(7, true).await;
     assert_eq!(result["result"], "done", "{result}");
     assert!(rex.closed.load(Ordering::SeqCst));
     let (_, live, _, _, recent) = open(&state, None);

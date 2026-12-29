@@ -2102,6 +2102,13 @@ impl DaemonState {
         let block = expected.rex_block.as_ref().ok_or_else(changed_pane)?;
         if !tasks
             .current_pane_owner(expected, self.host_id())
+            .filter(|task| {
+                !archive
+                    || !self
+                        .notifications()
+                        .menus
+                        .has_native_request(task, self.host_id())
+            })
             .is_some_and(allow)
             || (archive && tasks.archiving_sessions.contains(&expected.id))
             || !tasks.controlling_panes.insert(block.clone())

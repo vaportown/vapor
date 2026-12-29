@@ -10,7 +10,7 @@ use axum::{Extension, Json, extract::State, http::StatusCode};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::oneshot;
 use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL, Selection, WAIT_SECS};
-use vapor_proto::{AccountId, SessionId};
+use vapor_proto::{AccountId, HostId, SessionId};
 use vapor_store::locks::Mutex;
 
 #[derive(Default)]
@@ -29,6 +29,17 @@ struct Pending {
 }
 
 impl Pending {
+    fn live(&self, task: &TaskRecord, host: &HostId) -> bool {
+        self.need.session.as_deref() == Some(&task.id)
+            && task.host_id.as_ref() == Some(host)
+            && task.pid == Some(self.pid)
+            && task.session_id.as_ref() == Some(&self.wrapper)
+            && task.account_id == self.login
+            && actions::ended(task).is_none()
+            && (self.send.as_ref().is_some_and(|s| !s.is_closed())
+                || self.receipt.as_ref().is_some_and(|s| !s.is_closed()))
+    }
+
     fn accepted(&self, given: Given) -> Option<Vec<String>> {
         let names = &self.field.labels;
         match given {
@@ -62,6 +73,17 @@ impl Pending {
     }
 }
 impl Menus {
+    /// [sessions.open] Archive holds the task table exclusively. Check the
+    /// current owner under that lock without reading the table a second time.
+    pub(crate) fn has_native_request(&self, task: &TaskRecord, host: &HostId) -> bool {
+        self.native
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|call| call.live(task, host))
+    }
+
     /// [queue.changed] The wrapper may still report idle while its client
     /// holds a question open. Include requests awaiting a receipt.
     pub(crate) fn native_sessions(&self, state: &DaemonState) -> Option<Vec<String>> {
@@ -93,14 +115,7 @@ impl Calls {
             let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
             active.retain(|_, call| {
                 let task = call.need.session.as_deref().and_then(|id| tasks.by_id(id));
-                task.is_some_and(|task| {
-                    task.host_id.as_ref() == Some(state.host_id())
-                        && task.pid == Some(call.pid)
-                        && task.session_id.as_ref() == Some(&call.wrapper)
-                        && task.account_id == call.login
-                        && actions::ended(task).is_none()
-                }) && (call.send.as_ref().is_some_and(|s| !s.is_closed())
-                    || call.receipt.as_ref().is_some_and(|s| !s.is_closed()))
+                task.is_some_and(|task| call.live(task, state.host_id()))
             });
             visit(&mut active)
         })
@@ -343,10 +358,31 @@ async fn present(
         until: Some(since + WAIT_SECS),
     };
     let (send, rx) = oneshot::channel();
+    let pending = Pending {
+        pid,
+        wrapper: SessionId(session),
+        login: task.account_id,
+        need,
+        field,
+        send: Some(send),
+        confirm,
+        receipt: None,
+        later: false,
+    };
     {
-        // [missions.stop] Order the new question with Archive. Release
-        // the lock before the client waits for an answer.
+        // [missions.stop] [sessions.open] The report lock orders a new
+        // question with a mission result. Hold the task read lock through
+        // insertion so a pane close either sees this call or bars it.
         let _report = state.report_lock();
+        let tasks = state
+            .admit_delivery(&task.id, None)
+            .ok_or(StatusCode::CONFLICT)?;
+        if !tasks
+            .by_id(&task.id)
+            .is_some_and(|current| pending.live(current, state.host_id()))
+        {
+            return Err(StatusCode::CONFLICT);
+        }
         let mut active = state
             .notifications()
             .menus
@@ -357,26 +393,13 @@ async fn present(
         if active.len() >= 64
             || active
                 .values()
-                .filter(|p| p.need.session == need.session)
+                .filter(|p| p.need.session == pending.need.session)
                 .count()
                 >= 8
         {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        active.insert(
-            id.clone(),
-            Pending {
-                pid,
-                wrapper: SessionId(session),
-                login: task.account_id,
-                need,
-                field,
-                send: Some(send),
-                confirm,
-                receipt: None,
-                later: false,
-            },
-        );
+        active.insert(id.clone(), pending);
     }
     let _wait = Waiting(state.clone(), id.clone(), false);
     touch(&state);
