@@ -233,6 +233,13 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             needs = json.loads(response.readline())["all"]["needs"]
             return next((n for n in needs if n["seen"].startswith("question-")), None)
 
+    def back_at_prompt(command):
+        # [queue.changed] Losing a poll can withdraw the choices while the
+        # child is in raw mode. Its reply follows stty restoring line input.
+        marker = f"{command} from {client}.".encode()
+        until(f"line input after {command}", lambda: marker in shown
+              and not question_item() and session()["state"] == "idle")
+
     def person(*words):
         """Runs a command in a terminal of the person's own."""
         done = subprocess.run([programs / "vapor", *words], env=env, stdin=subprocess.DEVNULL,
@@ -305,7 +312,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert ask("POST", "/v1/home/act", reply)["result"] == "done"
             assert (home / "paste").read_bytes() == b"\x1b[200~Alpha\x1b[201~"
             assert (home / "confirm").read_bytes() == b"\r"
-            until("an idle editor", lambda: not question_item())
+            back_at_prompt("writein")
 
             # [queue.changed] A reveal and the new form can share a
             # delivery. A local paste must retire that form immediately.
@@ -358,11 +365,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             for step, expected in [("reveal", b"\x1b[1;2D"), ("cancel", b"\x1b"),
                                    ("up", b"\x1b[A"), ("answered", b"\r")]:
                 assert (home / step).read_bytes() == expected, step
-            # The temporary view can report idle while the child is
-            # waiting for the original size in raw mode. Its reply comes
-            # after stty restores carriage-return handling for the shell.
-            until("the original pane", lambda: f"clipped from {client}.".encode() in shown
-                  and not question_item() and session()["state"] == "idle")
+            back_at_prompt("clipped")
 
             # The first submission leaves a single question with no position.
             os.write(terminal, b"queued\r")
@@ -378,7 +381,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "pick").read_bytes() == b"\r"
             assert (home / "final_paste").read_bytes() == b"\x1b[200~Alpha\x1b[201~"
             assert (home / "final_enter").read_bytes() == b"\r"
-            until("no queued questions", lambda: not question_item())
+            back_at_prompt("queued")
 
             os.write(terminal, b"question\r")
             item = until("an answerable question", question_item)
@@ -389,8 +392,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "arrow").read_bytes() == b"\x1b[B"
             assert (home / "enter").read_bytes() == b"\r"
             assert ask("POST", "/v1/home/act", choose)["result"] == "refused"
-            until("an idle session", lambda: session()["state"] == "idle")
-            until("the question closed", lambda: not question_item())
+            back_at_prompt("question")
 
             # The client sees Enter, then the reader disconnects before the receipt.
             os.write(terminal, b"lost\r")
@@ -404,7 +406,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert ask("POST", "/v1/home/act", once)["result"] == "refused"
             (home / "settle").write_text("ready\n")
             assert (home / "once").read_bytes() == b"\r"
-            until("no replay", lambda: not question_item())
+            back_at_prompt("lost")
             assert ask("POST", "/v1/home/act", once)["result"] == "refused"
             says("idle")
             for end, action, code in ((signal.SIGKILL, "allow_once", 0), (signal.SIGTERM, "reject_once", 6)):

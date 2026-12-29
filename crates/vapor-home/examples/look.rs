@@ -1253,7 +1253,7 @@ fn needs() -> Home {
 fn dialog() -> Home {
     let mut home = needs();
     let prompt = &mut home.needs[0];
-    prompt.kind = NeedKind::Question;
+    prompt.kind = NeedKind::CheckSession;
     prompt.text = vapor_proto::CLIENT_DIALOG.into();
     prompt.reply = Reply::Pane;
     prompt.care = false;

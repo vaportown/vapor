@@ -1138,7 +1138,13 @@ impl DaemonState {
                 {
                     self.approval_controls().interrupt_prompt(&session_id.0);
                 }
-                store.apply_pool_event(&event, Self::now_secs())
+                let (task, replaced) =
+                    store.apply_pool_event_with_prompt_change(&event, Self::now_secs())?;
+                // [queue.changed] The store can miss the entire pause. Drop
+                // its controls at the transition, before a reader can see
+                // another task state or a notification write can fail.
+                self.notifications().menus.status(&task, replaced);
+                Some(task)
             })
         } else {
             None
@@ -1745,6 +1751,25 @@ impl DaemonState {
             .or_else(|| ledger.get_account(account).map(|row| (row.provider, None)))
     }
 
+    /// A new login or wrapper can retire a terminal prompt before the next report.
+    /// Check the Browser handoff under the same task lock and refresh both after dropping it.
+    fn registration_changed_needs(&self, task: &TaskRecord, prior: Option<&TaskRecord>) -> bool {
+        let changed = prior.is_some_and(|old| {
+            old.pid != task.pid
+                || old.session_id != task.session_id
+                || old.account_id != task.account_id
+        });
+        if changed {
+            // [queue.changed] A form can precede its first status report.
+            self.notifications().menus.forget(&task.id);
+        }
+        self.inner
+            .runtime
+            .browser
+            .registration(task, self.host_id())
+            || (prior.is_some_and(|old| old.attention.is_some()) && task.attention.is_none())
+    }
+
     /// Attaches a live `vapor` PTY process and session to a dispatched task.
     ///
     /// A record that this daemon opened takes only the wrapper that holds its start. Any
@@ -1776,6 +1801,8 @@ impl DaemonState {
             let home = state.effective_home_dir();
             let holds = vapor_providers::mission_receipts::holds(&home, &id, req.pid);
             let wrapper = crate::connections::wrapper(&state, &id);
+            // A form cannot register between checking its owner and replacing it.
+            let report = state.report_lock();
             let mut store = state
                 .inner
                 .tasks
@@ -1784,7 +1811,8 @@ impl DaemonState {
             let local_wrapper = req.host_id.as_ref() == Some(state.host_id())
                 && req.pid != 0
                 && vapor_proto::dispatch::usable_launch_id(&req.session_id.0);
-            let free = store.by_id(&id).is_none_or(|task| {
+            let prior = store.by_id(&id);
+            let free = prior.is_none_or(|task| {
                 // It registers again after a switch to another login.
                 let again = task.session_id.as_ref() == Some(&req.session_id);
                 if crate::home::actions::opened_here(task) {
@@ -1802,6 +1830,7 @@ impl DaemonState {
             if req.host_id.as_ref().is_none_or(|h| h == state.host_id()) {
                 store.allow_pane_registration(req.rex_block.as_deref(), Some(&id))?;
             }
+            let prior = prior.cloned();
             let attached = store
                 .attach_registered(
                     &id,
@@ -1812,14 +1841,11 @@ impl DaemonState {
                     launch.as_ref(),
                 )
                 .map(|task| store.keep_options(task, choices));
-            let invalidated = attached.as_ref().is_some_and(|task| {
-                state
-                    .inner
-                    .runtime
-                    .browser
-                    .registration(task, state.host_id())
-            });
+            let invalidated = attached
+                .as_ref()
+                .is_some_and(|task| state.registration_changed_needs(task, prior.as_ref()));
             drop(store);
+            drop(report);
             if invalidated {
                 crate::notifications_v2::refresh_session(&state, &id);
             }
@@ -1856,6 +1882,7 @@ impl DaemonState {
             .filter(|(provider, _)| *provider == req.provider)
             .and_then(|(_, tier)| tier);
         let (task, invalidated) = {
+            let _report = self.report_lock();
             let mut store = self
                 .inner
                 .tasks
@@ -1872,12 +1899,16 @@ impl DaemonState {
                     "This connection has already reopened in another terminal.",
                 ));
             }
-            if req.host_id.as_ref().is_none_or(|h| h == self.host_id())
-                && !store.controlling_panes.is_empty()
-            {
-                let prior = store.id_for_session(&req.session_id.0);
-                store.allow_pane_registration(req.rex_block.as_deref(), prior.as_deref())?;
+            let prior = store
+                .records()
+                .find(|task| task.session_id.as_ref() == Some(&req.session_id));
+            if req.host_id.as_ref().is_none_or(|h| h == self.host_id()) {
+                store.allow_pane_registration(
+                    req.rex_block.as_deref(),
+                    prior.map(|task| task.id.as_str()),
+                )?;
             }
+            let prior = prior.cloned();
             let title = store.adoption_title(&req);
             let task = store.adopt_with_title(
                 &req,
@@ -1887,11 +1918,7 @@ impl DaemonState {
                 title,
             );
             let task = store.keep_options(task, choices);
-            let invalidated = self
-                .inner
-                .runtime
-                .browser
-                .registration(&task, self.host_id());
+            let invalidated = self.registration_changed_needs(&task, prior.as_ref());
             (task, invalidated)
         };
         if invalidated {
@@ -2075,6 +2102,13 @@ impl DaemonState {
         let block = expected.rex_block.as_ref().ok_or_else(changed_pane)?;
         if !tasks
             .current_pane_owner(expected, self.host_id())
+            .filter(|task| {
+                !archive
+                    || !self
+                        .notifications()
+                        .menus
+                        .has_native_request(task, self.host_id())
+            })
             .is_some_and(allow)
             || (archive && tasks.archiving_sessions.contains(&expected.id))
             || !tasks.controlling_panes.insert(block.clone())
