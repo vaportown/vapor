@@ -46,8 +46,11 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
                 let label =
                     Token::title(handoff(end).0, end.label(), end.label().width().min(LEAST));
                 left.insert(0, label);
-            } else if !session.summary.is_empty() {
-                left.push(words(&session.summary));
+            } else {
+                let summary = tiles::summary(session, home);
+                if !summary.is_empty() {
+                    left.push(words(&summary));
+                }
             }
             (left, Vec::new())
         }

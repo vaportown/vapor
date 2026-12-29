@@ -3746,7 +3746,10 @@ exit 8
     /// A session reaches its limit while another one of this computer starts its next client,
     /// which takes that one `other` from then on. Tells how long this session needed to start
     /// its own, and whether the other one was done by then.
-    fn next_client_beside_another_one(typed: Option<&str>, other: Duration) -> (Duration, bool) {
+    fn next_client_beside_another_one(
+        typed: Option<&'static [u8]>,
+        other: Duration,
+    ) -> (Duration, bool) {
         let dir = unique_temp_dir("one-after-the-other");
         let store = LocalPoolStore::in_memory();
         for id in ["first", "next"] {
@@ -3785,11 +3788,18 @@ exit 8
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.pace = fast_pace();
         config.handoff_dir = dir.join("handoffs");
-        let (keys, rx) = mpsc::channel::<Vec<u8>>();
-        if let Some(typed) = typed {
-            keys.send(format!("{typed}\r").into_bytes()).unwrap();
-        }
+        let (tx, rx) = mpsc::channel();
         let screen = SharedBuf::default();
+        // A slow client start can outlast the recent-key window. Type at the first prompt.
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: typed
+                .into_iter()
+                .map(|keys| ("? for shortcuts", keys))
+                .collect(),
+            tx,
+            signal: None,
+        };
         let outcome = PtySessionRunner::new(config, store)
             .with_turns(turns)
             .with_event_callback(move |event| {
@@ -3819,9 +3829,8 @@ exit 8
                 spec.program = script.to_string_lossy().into_owned();
                 spec
             })
-            .run_with_writer(screen.clone(), Some(rx))
+            .run_with_writer(host, Some(rx))
             .unwrap();
-        drop(keys);
         let screen = screen.as_string();
         assert_eq!(outcome.active_account_id.0, "next", "{screen}");
         assert_eq!(outcome.exit_code, 0, "{screen}");
@@ -3838,7 +3847,7 @@ exit 8
     /// The person waits for the answer to a message, so this session comes first.
     fn real_pty_a_person_at_the_pane_waits_for_no_other_session() {
         let other = Duration::from_secs(300);
-        let (after, _) = next_client_beside_another_one(Some("Ship the patch."), other);
+        let (after, _) = next_client_beside_another_one(Some(b"Ship the patch.\r"), other);
         assert!(after < Duration::from_secs(20), "it waited {after:?}");
     }
 

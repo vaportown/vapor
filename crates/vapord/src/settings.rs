@@ -339,6 +339,9 @@ fn summary_note(issue: &str) -> String {
         "meter" => "Vapor needs a current usage reading.",
         "model" => "No login offers this model and effort.",
         "capacity" => "No idle login has enough usage left.",
+        "credits" => {
+            "Vapor skips a Codex login that could spend paid credits, and no other login can write."
+        }
         "unavailable" => "Vapor couldn't verify the last summary.",
         _ => "Vapor needs a completed turn.",
     };
@@ -1070,6 +1073,11 @@ mod tests {
             ("turn-limit", "exceeds", "every minute"),
             ("budget", "daily", "00:00 UTC"),
             ("overrun", "cost more", "00:00 UTC"),
+            (
+                "credits",
+                "Vapor skips a Codex login that could spend paid credits, and no other login can write.",
+                "every minute",
+            ),
         ] {
             let note = summary_note(issue);
             assert!(note.contains(reason) && note.contains(retry), "{note}");

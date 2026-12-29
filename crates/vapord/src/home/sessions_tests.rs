@@ -45,6 +45,20 @@ pub(crate) fn shown(id: &str) -> Session {
     session(&task(id), &Panes::of(None))
 }
 
+// [sessions.chapters] The preview can summarize a closed OpenCode session.
+#[test]
+fn opencode_closing_a_pane_leaves_room_for_its_last_answer() {
+    let mut task = task("open");
+    task.account_id = Some(AccountId("opencode".into()));
+    task.state = TaskState::Exited;
+    task.headline = crate::tasks::CLOSED_IN_REX.into();
+    let closed = session(&task, &Panes::of(None));
+    assert_eq!(closed.state, SessionState::Closed);
+    assert!(closed.summary.is_empty());
+    task.headline = "Could not finish".into();
+    assert_eq!(said(&task), "Could not finish");
+}
+
 // [sessions.open] [prompt.choice]
 #[test]
 fn a_connection_is_never_a_login_or_a_source_of_chapters_in_session_results() {

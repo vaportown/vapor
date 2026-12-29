@@ -1208,6 +1208,11 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
 fn said(task: &TaskRecord) -> &str {
     use vapor_proto::LiveActivity::*;
     if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+        if crate::tasks::is_closed(task) && runs(task) == Client::OpenCode {
+            // The closed list already identifies the pane's state. Leave
+            // the summary to the screen that can see the saved answer.
+            return "";
+        }
         if task.headline == "Cut off"
             || task
                 .headline
