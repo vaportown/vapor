@@ -1228,10 +1228,22 @@ async fn settle_locked(state: &DaemonState, task: TaskRecord, close_unclaimed: b
     if ended(&task).is_none() {
         let never = |task: &mut TaskRecord| {
             if task.session_id.is_none() {
+                let now = DaemonState::now_secs();
+                let reason = if matches!(mission_of(task), Some((_, Role::Worker)))
+                    && task.facets.contains_key(RESUME_FACET)
+                {
+                    if !close_unclaimed || overdue(task, now) {
+                        "The client timed out while reopening the conversation."
+                    } else {
+                        "The conversation didn't reopen."
+                    }
+                } else {
+                    NEVER_STARTED
+                };
                 task.state = TaskState::Failed;
-                task.headline = NEVER_STARTED.into();
-                task.updated_at_secs = DaemonState::now_secs();
-                lost::refused(task, NEVER_STARTED);
+                task.headline = reason.into();
+                task.updated_at_secs = now;
+                lost::refused(task, reason);
             }
         };
         state.change_session(&id, never).await;

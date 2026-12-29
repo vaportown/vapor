@@ -204,6 +204,7 @@ impl Bench {
             checks: None,
             auto_stop: None,
             failed: false,
+            report_revision: None,
         };
         let missions = [
             other("m-1", MissionState::Working),

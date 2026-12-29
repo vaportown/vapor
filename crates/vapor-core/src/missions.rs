@@ -1178,7 +1178,7 @@ impl<'a> View<'a> {
     pub fn plan(self) -> Option<Step> {
         let mut work = Work::new(self);
         if work.active() && self.manager.expired(self.now) {
-            work.pause_and_report("The report time arrived.");
+            work.report_deadline();
             return work.finish();
         }
         work.tidy();
@@ -1316,7 +1316,7 @@ impl<'a> View<'a> {
         let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
         let mut work = Work::new(self);
         if work.active() && self.manager.expired(self.now) {
-            work.pause_and_report("The report time arrived.");
+            work.report_deadline();
             return work.finish();
         }
         // A signal or timer can become due while the manager is thinking,
@@ -2299,6 +2299,9 @@ impl<'a> Work<'a> {
             EntryKind::Answer | EntryKind::Message | EntryKind::Problem => {
                 e.author != Author::Manager
             }
+            // [missions.stop] A progress report stays in the log across a
+            // resume. It must not wake a quiet wait as if a worker finished.
+            EntryKind::Result if e.author == Author::Vapor && e.session.is_none() => false,
             // [missions.stop] A scheduled result can meet the brief. Wait for the
             // worker to finish before asking the manager to decide.
             EntryKind::Result => {

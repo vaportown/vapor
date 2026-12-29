@@ -381,15 +381,32 @@ fn parse(
             request
         }
         "worker" => worker(rest, text)?,
-        "pause" | "resume" | "archive" | "reopen" => Request::Set {
-            mission: Args::read(rest, &[], &[])?.mission(),
-            act: match verb {
-                "pause" => MissionAct::Pause,
-                "resume" => MissionAct::Resume,
-                "archive" => MissionAct::Archive,
-                _ => MissionAct::Reopen,
-            },
-        },
+        "pause" | "resume" | "archive" | "reopen" => {
+            let options = if verb == "resume" {
+                &["--after-report"][..]
+            } else {
+                &[]
+            };
+            let args = Args::read(rest, &[], options)?;
+            let mission = args.mission();
+            let act = match args.get("--after-report") {
+                Some(value) => {
+                    let revision = value
+                        .parse()
+                        .ok()
+                        .filter(|_| mission.is_some())
+                        .ok_or("Use the ID and report revision from vapor mission show ID.")?;
+                    MissionAct::ResumeAfterReport { revision }
+                }
+                None => match verb {
+                    "pause" => MissionAct::Pause,
+                    "resume" => MissionAct::Resume,
+                    "archive" => MissionAct::Archive,
+                    _ => MissionAct::Reopen,
+                },
+            };
+            Request::Set { mission, act }
+        }
         "ask-question" => {
             let args = Args::read(rest, &[], &["--text"])?;
             let words = args.get("--text").map_or(args.words, |text| vec![text]);
@@ -996,12 +1013,32 @@ fn id_and_state(shown: &Shown, now: Secs, offset: i32) -> String {
     format!("{}  {}", shown.mission.id, state(shown, now, offset))
 }
 
+fn report_pause(shown: &Shown) -> Option<Secs> {
+    if shown.mission.status != vapor_proto::missions::Status::Paused || shown.mission.done {
+        return None;
+    }
+    let wake = &shown.progress.as_ref()?["wake"];
+    shown
+        .plan
+        .as_ref()?
+        .reported_deadline(wake["reported_at"].as_u64(), !wake["observed_at"].is_null())
+}
+
 fn state(shown: &Shown, now: Secs, offset: i32) -> String {
     let open = |s: &Option<SessionState>| s.is_some_and(|s| s != SessionState::Closed);
     let workers = shown.workers.iter().filter(|w| open(&w.state)).count();
-    let (action, label) = match doing(shown.state, workers, now, offset) {
-        Some(action) => (action, "check"),
-        None => ("active".into(), "next check"),
+    let (action, label) = match report_pause(shown) {
+        Some(at) => (
+            format!(
+                "paused automatically at the {} report",
+                clock(at, now, offset)
+            ),
+            "check",
+        ),
+        None => match doing(shown.state, workers, now, offset) {
+            Some(action) => (action, "check"),
+            None => ("active".into(), "next check"),
+        },
     };
     let check = shown
         .mission
@@ -1059,8 +1096,19 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         lines.push(parts.join(", "));
     }
     if let Some(plan) = &shown.plan {
-        if let Some(at) = plan.report_at {
+        if report_pause(shown).is_some() {
+            lines.push("Resume past report removes only this deadline. You can also run this command in your terminal.".into());
+            lines.push(format!(
+                "  vapor mission resume {} --after-report {}",
+                mission.id, mission.revision
+            ));
+        } else if let Some(at) = plan.report_at.filter(|at| *at > now) {
             lines.push(format!("Pause and report at {}", clock(at, now, offset)));
+        } else if let Some(at) = plan.report_at {
+            lines.push(format!(
+                "Report deadline passed at {}",
+                clock(at, now, offset)
+            ));
         }
         if let Some(run) = &plan.github_run {
             lines.push(format!("GitHub Actions run {run}"));

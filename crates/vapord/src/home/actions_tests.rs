@@ -2307,6 +2307,42 @@ async fn a_start_that_nobody_registers_fails_by_itself() {
     }
 }
 
+// [missions.recover] A later attempt can time out after a worker made progress.
+#[tokio::test]
+async fn a_reopen_timeout_distinguishes_the_saved_conversation_from_the_new_attempt() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let new = NewSession {
+        mission: Some(("m-1".into(), Role::Worker)),
+        ..session("m-1-w1", "Check the build.")
+    };
+    let mut task = record(&state, "m-1-w1".into(), new).unwrap();
+    task.facets.insert(
+        NATIVE_SESSION_FACET.into(),
+        json!({"id": "first", "account_id": "claude:a"}),
+    );
+    let first = task.facets.get(OPENING).cloned();
+    open_again(&mut task, "m-1-w1-2", Some("Check the tests.".into()));
+    task.rex_block = Some("b-2".into());
+    let deadline = task.updated_at_secs + STARTING.as_secs();
+    state.hold_tasks().upsert(task);
+
+    settle_timeout(&state, "m-1-w1", first.as_ref()).await;
+    let task = || state.get_task("m-1-w1").unwrap();
+    assert!(starting(&task()));
+    reap_starts(&state, deadline - 1).await;
+    assert!(starting(&task()));
+    reap_starts(&state, deadline).await;
+    let failed = task();
+    assert_eq!(failed.state, TaskState::Failed);
+    assert_eq!(
+        failed.headline,
+        "The client timed out while reopening the conversation."
+    );
+    assert_eq!(super::conversation(&failed), Some(("first", "claude:a")));
+    assert_eq!(failed.facets[RESUME_FACET]["prompt"], "Check the tests.");
+}
+
 #[tokio::test]
 async fn a_wrapper_that_exits_after_claiming_its_start_receipt_still_settles() {
     let fake = FakeRex::new();

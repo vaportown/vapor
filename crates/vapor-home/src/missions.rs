@@ -98,22 +98,27 @@ impl Action {
             Self::Set(MissionAct::Pause) => " Pause ",
             // Opening an archived mission brings it back paused, and this one lets it go on.
             Self::Set(MissionAct::Resume | MissionAct::Reopen) => " Resume ",
+            Self::Set(MissionAct::ResumeAfterReport { .. }) => " Resume past report ",
             Self::Set(MissionAct::CheckNow) => " Check now ",
             Self::Set(MissionAct::Archive) => " Archive ",
         }
     }
 
     // A delayed tap must not fall through to the action that moved into its place.
-    const fn key(self) -> &'static str {
+    fn key(self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Open => "open",
             Self::View => "view",
             Self::Set(MissionAct::Pause) => "pause",
             Self::Set(MissionAct::Resume) => "resume",
+            Self::Set(MissionAct::ResumeAfterReport { revision }) => {
+                return format!("report-{revision}").into();
+            }
             Self::Set(MissionAct::Reopen) => "reopen",
             Self::Set(MissionAct::CheckNow) => "check",
             Self::Set(MissionAct::Archive) => "archive",
         }
+        .into()
     }
 
     const fn of(mission: &Mission) -> &'static [Self] {
@@ -147,6 +152,7 @@ impl Action {
             |c| matches!(&c.subject,vapor_proto::views::Subject::Mission(id) if id==&mission.id),
         );
         let restricted = crate::picker::restricted(home);
+        let report = mission.report_revision;
         Self::of(mission)
             .iter()
             .copied()
@@ -156,6 +162,12 @@ impl Action {
                         action,
                         Self::Set(MissionAct::Resume | MissionAct::Reopen | MissionAct::CheckNow)
                     )
+            })
+            .map(move |action| match (action, report) {
+                (Self::Set(MissionAct::Resume), Some(revision)) => {
+                    Self::Set(MissionAct::ResumeAfterReport { revision })
+                }
+                _ => action,
             })
             .chain(view.then_some(Self::View))
     }
@@ -358,6 +370,9 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         }
         (MissionState::WaitingForUsage { .. }, _) => dim("waits for usage".into()).or(5, "waits"),
         (MissionState::Paused, _) if mission.failed => Token::new(Tone::NeedsYou, "failed"),
+        (MissionState::Paused, _) if mission.report_revision.is_some() => {
+            dim("paused at report time".into()).or(5, "report pause")
+        }
         (MissionState::Paused, _) => dim("paused".into()),
         (MissionState::Archived, _) => dim(age(cx.now, mission.updated)),
         (_, Some(used)) => {

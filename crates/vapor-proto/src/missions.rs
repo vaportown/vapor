@@ -652,6 +652,14 @@ impl Launch {
 }
 
 impl Plan {
+    /// [missions.stop] A manual pause can outlast a deadline. A completed
+    /// notification also writes a report, but it finishes the GitHub wait.
+    pub fn reported_deadline(&self, reported_at: Option<Secs>, observed: bool) -> Option<Secs> {
+        let report = reported_at?;
+        self.report_at
+            .filter(|at| *at <= report && !(self.notify_only && observed))
+    }
+
     pub fn quiet_start(&self) -> bool {
         self.notify_only
             || self

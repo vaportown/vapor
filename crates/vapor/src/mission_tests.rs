@@ -185,6 +185,20 @@ fn each_command_asks_for_one_thing() {
     assert_eq!(request(&["list", "--all"]), Request::List { all: true });
     let mission = Some("Ship 0.8".to_owned());
     assert_eq!(
+        request(&["resume", "m-0a1b2c3d", "--after-report", "9"]),
+        Request::Set {
+            mission: Some("m-0a1b2c3d".into()),
+            act: MissionAct::ResumeAfterReport { revision: 9 },
+        }
+    );
+    for bad in [
+        &["resume", "--after-report", "9"][..],
+        &["resume", "ship", "--after-report", "bad"],
+        &["pause", "ship", "--after-report", "9"],
+    ] {
+        assert!(plan(bad, "").is_err());
+    }
+    assert_eq!(
         request(&["show", "Ship", "0.8", "--log", "3"]),
         Request::Show {
             mission: mission.clone(),
@@ -567,6 +581,26 @@ Log
     resumed.state = MissionState::Paused;
     resumed.mission.status = Status::Paused;
     assert_eq!(receipt(edit, &resumed), "m-0a1b2c3d  paused");
+    // [missions.stop] A manual pause can outlast the timer. Only a saved
+    // report at or after that deadline identifies an automatic pause.
+    let mut timed = resumed.clone();
+    timed.plan = Some(MissionPlan {
+        report_at: Some(NOW - 60),
+        ..MissionPlan::default()
+    });
+    assert_eq!(list(timed.clone()), list(resumed.clone()));
+    for at in [serde_json::json!(NOW - 61), serde_json::json!("bad")] {
+        timed.progress = Some(serde_json::json!({"wake": {"reported_at": at}}));
+        assert!(!show(&timed, NOW, 0).contains("--after-report"));
+    }
+    timed.progress = Some(serde_json::json!({"wake": {"reported_at": NOW}}));
+    assert!(list(timed.clone()).contains("paused automatically"));
+    let report = show(&timed, NOW, 0);
+    assert!(!report.contains("Pause and report at"));
+    assert!(report.contains(&format!(
+        "vapor mission resume {} --after-report {}",
+        timed.mission.id, timed.mission.revision
+    )));
     assert_eq!(
         json_reply(&reply).unwrap(),
         serde_json::to_string_pretty(&shown).unwrap()

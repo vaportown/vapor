@@ -1188,8 +1188,14 @@ fn report_deadline_preempts_a_due_worker_and_does_not_claim_success() {
     bed.mission.every_secs = Some(120);
     bed.mission.run_at = Some(T0 + 120);
     bed.manager.plan.report_at = Some(T0 + 120);
+    bed.mission.status_line = HOURLY_WAIT.into();
+    bed.manager.before_hourly_wait = Some("Two checks pending.".into());
     bed.wait(120);
     assert_eq!(bed.mission.status, Status::Paused);
+    assert!(bed.notices[0].body.contains("paused automatically"));
+    assert!(bed.notices[0].body.contains("report time"));
+    assert!(bed.notices[0].body.contains("Two checks pending."));
+    assert!(!bed.notices[0].body.contains(HOURLY_WAIT));
     assert!(!bed.mission.done);
     assert_eq!(bed.manager.hired, 0);
     assert_eq!(bed.notices.len(), 1);

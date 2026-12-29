@@ -776,6 +776,57 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
     }
 }
 
+// [missions.stop] Only a person looking at this report can remove its deadline.
+#[tokio::test]
+async fn resume_after_report_rechecks_the_caller_and_the_plan() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "report").await;
+    let db = state.vapor_store().unwrap();
+    let at = DaemonState::now_secs() - 1;
+    let edit = Edit {
+        plan: Some(wire::Plan {
+            report_at: Some(at),
+            judge: true,
+            ..Default::default()
+        }),
+        schedule: Some(Schedule::Every {
+            secs: 3600,
+            next: at + 3600,
+        }),
+        ..Default::default()
+    };
+    db.edit_mission(&id, &edit, Author::Person, None, at - 120)
+        .unwrap();
+    assert_eq!(look(&db, &id, at, None), 0);
+    let (_, chat) = session(&state, "chat", Some((&id, Role::Chat))).await;
+    let report = db.mission_record(&id).unwrap().unwrap();
+    assert_eq!(report.status, Status::Paused);
+    let revision = report.revision;
+    assert_eq!(read(&state, &[], &[])[0].report_revision, Some(revision));
+    let action = MissionAct::ResumeAfterReport { revision };
+    let request = Request::Set {
+        mission: Some(id.clone()),
+        act: action,
+    };
+    assert!(refused(&ask(&state, &chat, &request).await));
+    assert!(act(&state, id.clone(), MissionAct::Resume).await.is_err());
+    state.connections_only_for_test(true);
+    assert!(act(&state, id.clone(), action).await.is_err());
+    state.connections_only_for_test(false);
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), report);
+    let Said::Mission { mission } = ask(&state, "person", &request).await else {
+        panic!("the report could not resume")
+    };
+    assert_eq!(mission.mission.status, Status::Active);
+    let plan = mission.plan.as_ref().unwrap();
+    assert_eq!(plan.report_at, None);
+    assert!(plan.judge);
+    assert_eq!(mission.mission.run_at, report.run_at);
+    assert_eq!(read(&state, &[], &[])[0].report_revision, None);
+    assert!(refused(&ask(&state, "person", &request).await));
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), mission.mission);
+}
+
 // [missions.wait] [missions.turn] The person can ask for a review between timer ticks.
 #[tokio::test]
 async fn check_now_does_not_spend_a_watch_or_move_the_worker() {
@@ -1540,6 +1591,18 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
         closing: false,
     };
     assert_eq!(says(ended, closed, rests, 4, on), "");
+
+    // [missions.recover] A failed worker needs the manager's attention even
+    // when its last log entry has scrolled away. Never hide a running retry.
+    let failed = Stage::Ended {
+        why: vapor_core::missions::Why::Failed,
+        closing: false,
+    };
+    assert_eq!(
+        says(failed.clone(), closed, rests, 4, on),
+        "closed after a failure"
+    );
+    assert_eq!(says(failed, works, rests, 4, on), "");
 
     let says = |worker: Hired| waits(&worker, &mission, &Manager::default(), |_| None).unwrap();
     // No login has room for it, or Git fails.

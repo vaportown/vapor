@@ -243,6 +243,14 @@ fn on_the_screen(
         checks: mission.checks.clone(),
         failed: mission.status == Status::Paused
             && manager.stop.outcome == Some(StopOutcome::Failed),
+        report_revision: (mission.status == Status::Paused && !mission.done)
+            .then(|| {
+                manager
+                    .plan
+                    .reported_deadline(manager.wake.reported_at, manager.wake.observed_at.is_some())
+            })
+            .flatten()
+            .map(|_| mission.revision),
     }
 }
 
@@ -267,6 +275,14 @@ fn waits(
 ) -> Option<String> {
     let state = |w: &Hired| w.session.as_deref().and_then(&state);
     match worker.stage {
+        Stage::Ended {
+            why: vapor_core::missions::Why::Failed,
+            closing: false,
+        } if mission.status == Status::Active
+            && state(worker).is_none_or(|s| s == SessionState::Closed) =>
+        {
+            Some("closed after a failure".into())
+        }
         Stage::Open | Stage::Ended { .. } => None,
         Stage::Queued if mission.status != Status::Active => Some("waits".into()),
         Stage::Queued if manager.limit.full.is_some() => Some("waits for the limit".into()),
@@ -678,7 +694,10 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Rep
 async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
     let daemon = state.clone();
     db(state, move |db, now| {
-        let starts = matches!(act, MissionAct::Resume | MissionAct::Reopen);
+        let starts = matches!(
+            act,
+            MissionAct::Resume | MissionAct::ResumeAfterReport { .. } | MissionAct::Reopen
+        );
         if (starts || act == MissionAct::CheckNow)
             && let Some(mission) = db.mission_record(&id)?
         {
@@ -1368,6 +1387,18 @@ async fn answer(
             show(state, caller, id, 0).await
         }
         Request::Set { mission, act } => {
+            if matches!(act, MissionAct::ResumeAfterReport { .. }) {
+                if *caller != Caller::Person {
+                    return Err(No::new(
+                        Refusal::Failed,
+                        "Only the person can remove a report deadline.",
+                    ));
+                }
+                // Never fall back to a matching title after a mission is gone.
+                let id = mission.ok_or_else(|| No::new(Refusal::Failed, NAME))?;
+                set(state, id.clone(), act).await?;
+                return show(state, caller, id, 0).await;
+            }
             let mission = find(state, caller, mission, NAME).await?;
             let id = mission.id;
             caller.may_change(&id)?;
