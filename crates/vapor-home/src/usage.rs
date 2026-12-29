@@ -8,8 +8,8 @@
 //! stand next to each other share one, and Enter shows each of them. On a login, Enter shows
 //! what can be done with it. What gets the login going again comes first.
 //!
-//! Where the pane has room, the curve of all logins together stands above the rows, or beside
-//! them, with the forecast in words.
+//! The curve of all logins together stands above the rows, or beside them, with the forecast in
+//! words. In a low pane it takes the rows of the logins that matter least.
 //!
 //! The last row adds a login and opens the settings, which take the place of the logins.
 
@@ -31,10 +31,10 @@ use crate::view::{
     age, wrap,
 };
 use std::sync::{Arc, OnceLock, mpsc::Sender};
-use vapor_core::usage_outlook::{LATE, series};
+use vapor_core::usage_outlook::{ENOUGH, LATE, series};
 use vapor_proto::home::{
-    Change, Changed, Client, Curve, FIVE_HOURS, Files, Home, HomeReply, HomeRequest, Login,
-    LoginAct, LoginState, Outlook, Refusal, Secs, Session, SessionState, TokenRate, Trend, Window,
+    Change, Changed, Client, FIVE_HOURS, Files, Home, HomeReply, HomeRequest, Login, LoginAct,
+    LoginState, Outlook, Refusal, Secs, Session, SessionState, TokenRate, Trend, Window,
 };
 use vapor_proto::pool_governor::LimitException;
 use vapor_proto::settings::Settings;
@@ -42,18 +42,20 @@ use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowNa
 
 pub(crate) const COMPACT: &str = "compact-usage";
 /// Cells for a trend, a five-cell value, and the unit.
-const RATE_WIDTH: u16 = 16;
+const RATE_WIDTH: u16 = 15;
 /// Minimum width for the chart and its labels beside rates.
 const CHART: u16 = 12;
 const INTERVALS: [&str; 3] = ["hr", "day", "wk"];
 
 /// From this width on, the curve of all logins stands beside their rows. These keep this many
-/// cells then, with a few empty ones after them.
-const WIDE: u16 = 78;
-const TABLE: u16 = 50;
+/// cells then, with a few empty ones after them. The rest has room for the forecast in words.
+const WIDE: u16 = TABLE + GAP + WORDS;
+const TABLE: u16 = 48;
 const GAP: u16 = 3;
 /// Rows of the curve above the logins, at least and at most.
 const CURVE: (usize, usize) = (2, 6);
+/// Beside the logins it has this many before the token rates get any, and more in a long list.
+const BESIDE: (usize, usize) = (4, 10);
 /// Cells for the forecast in words at the right of that curve, from this width on.
 const WORDS: u16 = 19;
 const SPLIT: u16 = 44;
@@ -782,13 +784,19 @@ fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
 // ---- The list ----
 
 /// The forecast for all logins, in rows of this many cells. What happens first comes first, and
-/// a part that needs more than these rows goes as a whole. Nothing, when the heading says it.
+/// a part that needs more than these rows goes as a whole. Nothing, when the heading says it or
+/// there is no curve that these words explain.
 fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
-    if cells == 0 || head::says_all(usage) {
+    if cells == 0 || usage.curve.is_none() || head::says_all(usage) {
         return Vec::new();
     }
     let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
+    // The heading says the same of each client.
+    let says = match says.strip_prefix("Empty") {
+        Some(rest) => format!("All empty{rest}"),
+        None => says,
+    };
     let first = match usage.outlook {
         Outlook::NoneUsable => Tone::Low,
         _ => Tone::Title,
@@ -812,30 +820,23 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     rows
 }
 
-/// [usage.line] Use the free rows below the dates. Rate changes have
-/// no good or bad direction, so only the remaining capacity uses color.
-fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
-    let mut rows = dates(home, (cells, most), cx);
-    let Some(rates) = home.usage.rates.filter(|_| cells > RATE_WIDTH) else {
-        return rows;
-    };
-    if !rows.is_empty() && most > rows.len() + rates.len() {
-        rows.push(Line::blank());
-    }
-    let room = most.saturating_sub(rows.len());
-    for (rate, unit) in rates.into_iter().zip(INTERVALS).take(room) {
-        rows.push(Line::new("", token_rate(rate, unit)));
-    }
-    rows
+/// The tokens of the last hour, day, and week, in rows of this many cells. Rate changes have no
+/// good or bad direction, so only the remaining capacity uses color.
+fn token_rates(home: &Home, (cells, most): (u16, usize)) -> Vec<Line> {
+    let rates = home.usage.rates.filter(|_| cells >= RATE_WIDTH);
+    let rates = rates.into_iter().flatten().zip(INTERVALS).take(most);
+    rates
+        .map(|(rate, unit)| Line::new("", token_rate(rate, unit)))
+        .collect()
 }
 
 fn token_rate(rate: TokenRate, unit: &str) -> Vec<Piece> {
     let sign = match rate.trend {
-        Some(Trend::Record) => " ★",
-        Some(Trend::Up) => " ▲",
-        Some(Trend::Down) => " ▼",
-        Some(Trend::Same) => " =",
-        None => "  ",
+        Some(Trend::Record) => "★",
+        Some(Trend::Up) => "▲",
+        Some(Trend::Down) => "▼",
+        Some(Trend::Same) => "=",
+        None => " ",
     };
     let value = compact_tokens(rate.tokens);
     vec![
@@ -862,46 +863,110 @@ fn compact_tokens(tokens: u64) -> String {
     unreachable!("a u64 has at most 20 digits")
 }
 
-/// The curve of all logins above their rows, with the days under it. The forecast stands at
-/// its right end, unless the column is too narrow for both.
-fn above(curve: &Curve, high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
-    let words = if cx.width >= SPLIT || (cx.width >= 36 && home.usage.rates.is_some()) {
-        WORDS
-    } else {
-        0
-    };
-    let says = caption(home, (words, high + 1), cx);
-    let taken = if says.is_empty() { 0 } else { words + GAP };
-    let pieces = curve::all(curve, (cx.width - taken, high as u16), cx.utc_offset);
-    let mut says = says.into_iter();
-    let rows = pieces.into_iter().map(|piece| {
-        let says = says.next().map(|line| line.left).unwrap_or_default();
-        Line::new("", vec![piece]).right(says)
-    });
-    rows.chain([Line::blank()]).collect()
+/// There is a curve, or there will be one after a few hours.
+fn has_curve(home: &Home) -> bool {
+    home.usage.curve.is_some() || matches!(home.usage.outlook, Outlook::TooSoon { .. })
 }
 
-/// The same curve at the right of these rows, between the forecast and the days. It adds rows
-/// to a short list while the list has no more than `most`.
-fn beside(lines: &mut Vec<Line>, curve: &Curve, most: usize, home: &Home, cx: &Cx) {
+/// The curve of all logins in this many rows, and the days under it. Until there is one, a few
+/// words say what is missing.
+fn drawn(home: &Home, (cells, high): (u16, usize), cx: &Cx) -> Vec<Line> {
+    let mut rows: Vec<_> = match &home.usage.curve {
+        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset)
+            .into_iter()
+            .map(|piece| Line::new("", vec![piece]))
+            .collect(),
+        None => too_soon(cells),
+    };
+    rows.resize_with(high + 1, Line::blank);
+    rows
+}
+
+/// What stands in the place of the curve until there is one.
+fn too_soon(cells: u16) -> Vec<Line> {
+    let says = format!("Chart and rates need {}h of readings", ENOUGH / HOUR);
+    // In several rows they are about equally long, as those of the forecast are.
+    let cells = match says.width() <= cells.into() {
+        true => cells,
+        false => cells.min(WORDS),
+    };
+    words(Tone::Dim, &says, cells.into())
+}
+
+/// These pieces from the left edge of this many cells.
+fn padded(mut pieces: Vec<Piece>, cells: u16) -> Vec<Piece> {
+    let used: usize = pieces.iter().map(Piece::width).sum();
+    let rest = usize::from(cells).saturating_sub(used);
+    pieces.push(Piece::new(Tone::Dim, " ".repeat(rest)));
+    pieces
+}
+
+/// The cells for words at the right of the curve above the logins, or none in a narrow column.
+fn split(home: &Home, cx: &Cx) -> u16 {
+    let least = match home.usage.rates {
+        Some(_) => 36,
+        None => SPLIT,
+    };
+    if cx.width >= least { WORDS } else { 0 }
+}
+
+/// The curve of all logins above their rows. The forecast and the token rates stand at its right
+/// end, unless the column is too narrow for both.
+fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
+    let words = split(home, cx);
+    let most = high + 1;
+    let mut says = dates(home, (words, most), cx);
+    let rates = token_rates(home, (words, most - says.len()));
+    if !says.is_empty() && says.len() + rates.len() < most {
+        says.push(Line::blank());
+    }
+    says.extend(rates);
+    let taken = if says.is_empty() { 0 } else { words + GAP };
+    let mut says = says.into_iter();
+    let rows = drawn(home, (cx.width - taken, high), cx).into_iter();
+    rows.map(|line| match says.next() {
+        Some(says) => line.right(padded(says.left, words)),
+        None => line,
+    })
+    .collect()
+}
+
+/// The same curve at the right of these rows, between the forecast and the token rates. It adds
+/// rows to a short list while the list has no more than `most`.
+fn beside(lines: &mut Vec<Line>, most: usize, home: &Home, cx: &Cx) {
     let cells = cx.width - TABLE - GAP;
-    // The days and the least curve come before the words.
-    let room = most.max(lines.len()).saturating_sub(1 + CURVE.0);
-    let says = caption(home, (cells, room), cx);
-    let around = 1 + says.len();
+    if home.usage.curve.is_none() {
+        // Nothing keeps a place for the curve, so the rates stand under the words.
+        let mut rows = too_soon(cells);
+        rows.push(Line::blank());
+        rows.extend(token_rates(home, (cells, INTERVALS.len())));
+        rows.truncate(most.max(lines.len()));
+        return at_right(lines, rows, cells);
+    }
+    // The least curve and its days come before the words, and a good one before the rates.
+    let room = most.max(lines.len()).saturating_sub(1);
+    let mut says = dates(home, (cells, room.saturating_sub(CURVE.0)), cx);
+    if says.len() == 1 && room > CURVE.0 + 1 {
+        // The curve keeps its place when the words need another row.
+        says.push(Line::blank());
+    }
+    let rates = token_rates(home, (cells, room.saturating_sub(says.len() + BESIDE.0)));
+    let around = says.len() + 1 + rates.len();
     let high = lines.len().max(most.min(around + CURVE.1));
     if high < around + CURVE.0 {
         return;
     }
     lines.resize_with(high, Line::blank);
-    let rows = curve::all(curve, (cells, (high - around) as u16), cx.utc_offset);
-    let rows = rows.into_iter().map(|piece| vec![piece]);
-    let rows = says.into_iter().map(|line| line.left).chain(rows);
-    for (line, mut right) in lines.iter_mut().zip(rows) {
-        let used: usize = right.iter().map(Piece::width).sum();
-        let rest = usize::from(cells).saturating_sub(used);
-        right.push(Piece::new(Tone::Dim, " ".repeat(rest)));
-        line.right = right;
+    says.extend(drawn(home, (cells, (high - around).min(BESIDE.1)), cx));
+    says.extend(rates);
+    at_right(lines, says, cells);
+}
+
+/// These rows at the right of the list, in this many cells.
+fn at_right(lines: &mut Vec<Line>, rows: Vec<Line>, cells: u16) {
+    lines.resize_with(lines.len().max(rows.len()), Line::blank);
+    for (line, row) in lines.iter_mut().zip(rows) {
+        line.right = padded(row.left, cells);
     }
 }
 
@@ -941,20 +1006,71 @@ impl Usage {
         matches!(&self.at, Row::Login(id) if *id == login.id)
     }
 
+    /// The rows that the panel has, and none where nobody says how many.
+    fn room(&self, cx: &Cx) -> usize {
+        let room = cx.room.or(self.whole.then_some(cx.rows));
+        room.map_or(0, usize::from)
+    }
+
+    /// The rows of the curve above the logins, and all that it takes with the days and the empty
+    /// row under them. How many logins there are says how high it is, and never how they are
+    /// doing. So nothing moves by itself. An open login has these `lines`.
+    fn curve_above(&self, lines: usize, home: &Home, cx: &Cx) -> (usize, usize) {
+        if cx.width >= WIDE || !has_curve(home) {
+            return (0, 0);
+        }
+        let logins = &home.usage.logins;
+        let cells = usize::from(cx.width.saturating_sub(rows::indent(cx.width, cx)));
+        let under = logins.iter().map(|login| {
+            usize::from(offer(login, 0, cx).is_some()) + shares(login, cells, cx).len()
+        });
+        let under: usize = under.sum();
+        let groups = self.groups(home);
+        let own: usize = groups.iter().map(|group| rows::count(group, cx.now)).sum();
+        // Two rows stay free for a tight five hours.
+        let list = lines.max(under + own.max(logins.len() + 2));
+        let last = self.last_rows(home, cx).len() + 1;
+        let spare = self.room(cx).checked_sub(list + last + 2);
+        // The words in its place take their own rows, or those of the token rates beside them.
+        let (least, most) = match (&home.usage.curve, home.usage.rates) {
+            (Some(_), _) => CURVE,
+            (None, Some(_)) if split(home, cx) > 0 => (CURVE.0, CURVE.0),
+            _ => [too_soon(cx.width).len() - 1; 2].into(),
+        };
+        if let Some(high) = spare.filter(|high| *high >= least) {
+            let high = high.min(most);
+            return (high, high + 2);
+        }
+        if self.step.is_some() {
+            return (0, 0);
+        }
+        // The whole list scrolls. A closed one keeps a row for each client, one for the
+        // highlight, and the one that opens the rest. No login makes room for words.
+        let clients = logins.chunk_by(|a, b| a.client == b.client).count();
+        let closed = home.usage.curve.is_some() && self.room(cx) >= CURVE.0 + 1 + clients + 2;
+        match self.whole {
+            true => (least, least + 2),
+            false if closed => (CURVE.0, CURVE.0 + 1),
+            false => (0, 0),
+        }
+    }
+
     /// The most rows that the list may take while nobody has opened it or a login. Headings of
     /// three rows stand only where every login has a row, so the screen needs no shorter form.
-    fn limit(&self, cx: &Cx) -> Option<usize> {
+    fn limit(&self, home: &Home, cx: &Cx) -> Option<usize> {
         let opened = self.whole || self.step.is_some() || self.spread.is_some();
         let least = if cx.tall { None } else { Some(0) };
         let room = cx.room.map(usize::from).or(least);
-        room.filter(|_| !opened)
+        let room = room.filter(|_| !opened)?;
+        Some(room.saturating_sub(self.curve_above(0, home, cx).1))
     }
 
     /// The pane has no room for every row, so a closed list leaves some out.
     fn is_short(&self, home: &Home, cx: &Cx) -> bool {
         let rows = |group: &&[Login]| rows::count(group, cx.now);
         let logins: usize = self.groups(home).iter().map(rows).sum();
-        logins + self.last_rows(home, cx).len() > usize::from(cx.room.unwrap_or_default())
+        let curve = self.curve_above(0, home, cx).1;
+        curve + logins + self.last_rows(home, cx).len() > usize::from(cx.room.unwrap_or_default())
     }
 
     /// The logins that have a row, and how many have none. Where a closed list has no room for
@@ -964,7 +1080,7 @@ impl Usage {
         let groups = self.groups(home);
         let rows = |n: &usize| rows::count(groups[*n], cx.now);
         let all: usize = (0..groups.len()).map(|n| rows(&n)).sum();
-        let Some(room) = self.limit(cx).filter(|room| *room < all) else {
+        let Some(room) = self.limit(home, cx).filter(|room| *room < all) else {
             return (groups, 0);
         };
         let level = |group: &[Login]| rows::level(group, &home.usage.clients);
@@ -1239,7 +1355,7 @@ impl Usage {
 
     fn menu_indent(cx: &Cx) -> u16 {
         let width = if cx.width >= WIDE { TABLE } else { cx.width };
-        let indent = rows::indent(width);
+        let indent = rows::indent(width, cx);
         if cx.narrow() { indent.min(2) } else { indent }
     }
 
@@ -1333,7 +1449,7 @@ impl Usage {
         }
         let unfolds = here && self.step.is_some();
         if others.is_empty() {
-            let indent = rows::indent(width);
+            let indent = rows::indent(width, cx);
             let cells = usize::from(width.saturating_sub(indent)).saturating_sub(2);
             let offer = offer(login, cells, cx).map(|offer| {
                 let words = [(Tone::Dim, "↳ "), (Tone::Text, offer.as_str())];
@@ -1696,7 +1812,7 @@ impl Part for Usage {
         }
         let wide = cx.width >= WIDE;
         let width = if wide { TABLE } else { cx.width };
-        let limit = self.limit(cx);
+        let limit = self.limit(home, cx);
         let last = self.last_rows(home, cx);
         let (mut groups, more) = self.shown(home, cx);
         // The highlight brings the last row into view, and the first logins make room for it.
@@ -1716,7 +1832,7 @@ impl Part for Usage {
             .map(|group| {
                 let extra = match *group {
                     [login] => {
-                        let cells = usize::from(width.saturating_sub(rows::indent(width)));
+                        let cells = usize::from(width.saturating_sub(rows::indent(width, cx)));
                         usize::from(offer(login, cells, cx).is_some())
                             + shares(login, cells, cx).len()
                     }
@@ -1761,28 +1877,14 @@ impl Part for Usage {
             lines.push(line);
         }
 
+        let opened = if limit.is_none() { lines.len() } else { 0 };
+        let (high, curve) = self.curve_above(opened, home, cx);
         // What the list may take without its last rows and the empty one before them.
-        let room = cx.room.or(self.whole.then_some(cx.rows));
-        let most = room.map(usize::from).unwrap_or_default();
-        let most = most.saturating_sub(last.len() + 1);
+        let most = self.room(cx).saturating_sub(curve + last.len() + 1);
+        // What an open login says takes the place of the curve beside the rows.
         let opens = self.step.is_some() && self.at != Row::Last;
-        if let Some(curve) = &usage.curve {
-            if wide && !opens {
-                // What an open login says takes the place of the curve.
-                beside(&mut lines, curve, most, home, cx);
-            } else if !wide {
-                // How many logins there are says how high it is, and never how they are doing.
-                // So nothing moves by itself. Two rows stay free for a tight five hours, and
-                // two are for the days and the empty row.
-                let offers = usage.logins.iter().filter(|of| offer(of, 0, cx).is_some());
-                let room = usize::from(width.saturating_sub(rows::indent(width)));
-                let shares = usage.logins.iter().map(|of| shares(of, room, cx).len());
-                let rows = usage.logins.len() + offers.count() + shares.sum::<usize>() + 2;
-                let high = most.saturating_sub(rows.max(lines.len()) + 2);
-                if high >= CURVE.0 {
-                    lines.splice(0..0, above(curve, high.min(CURVE.1), home, cx));
-                }
-            }
+        if wide && !opens && has_curve(home) {
+            beside(&mut lines, most, home, cx);
         }
         let fits = |room| more == 0 && lines.len() + last.len() <= room;
         if on_last || limit.is_none_or(fits) {
@@ -1795,6 +1897,11 @@ impl Part for Usage {
             lines.extend(last);
         }
         lines.truncate(limit.unwrap_or(lines.len()));
+        if curve > 0 {
+            let mut above = above(high, home, cx);
+            above.resize_with(curve, Line::blank);
+            lines.splice(0..0, above);
+        }
         lines
     }
 

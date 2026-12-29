@@ -668,7 +668,13 @@ impl Screen {
         let mut lines = if self.folded(which) {
             Vec::new()
         } else if compact {
-            let rows = if self.rows >= 28 { 3 } else { 1 };
+            let rows = match cx.room {
+                // Sessions and missions have their own columns, so the chart only leaves the
+                // queue its rows.
+                Some(room) if self.has_tiles() => room.clamp(1, 3),
+                _ if self.rows >= 28 => 3,
+                _ => 1,
+            };
             part.compact(&self.home, &Cx { rows, ..*cx })
         } else {
             part.lines(&self.home, cx)

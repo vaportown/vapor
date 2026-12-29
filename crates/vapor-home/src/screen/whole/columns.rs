@@ -432,7 +432,9 @@ fn the_chart_and_daily_total_open_logins_and_escape_restores_both_grids() {
             shown.contains("tok/day") && !shown.contains("Login "),
             "{shown}"
         );
-        assert_eq!(shown.contains("tok/hr"), rows >= 28, "{shown}");
+        // From 92 columns on, sessions and missions have columns of their own.
+        let whole = rows >= 28 || width >= 92;
+        assert_eq!(shown.contains("tok/hr"), whole, "{shown}");
         let positions = |s: &mut Screen| [target(s, "open s1"), target(s, "mission m0")];
         let before = positions(&mut screen);
         tap(&mut screen, usage::COMPACT, 1000);
@@ -443,6 +445,39 @@ fn the_chart_and_daily_total_open_logins_and_escape_restores_both_grids() {
         assert_eq!(positions(&mut screen), before);
         press(&mut screen, Code::Enter, 3000);
         assert!(screen.parts[Which::Usage as usize].open(), "{width}");
+    }
+}
+
+// [usage.line] [screen.rows]
+#[test]
+fn beside_the_session_columns_the_closed_chart_takes_only_rows_that_the_queue_leaves() {
+    let keys = |screen: &mut Screen, which: Which| {
+        let rows = screen.frame().rows.iter();
+        let keys = rows.filter(|row| row.which == which && !row.key.is_empty());
+        keys.map(|row| row.key.clone()).collect::<Vec<_>>()
+    };
+    for width in [92, 104, 156] {
+        let heights = (12..28).map(|rows| {
+            let mut home = sample::busy();
+            home.usage.rates = Some(
+                [vapor_proto::home::TokenRate {
+                    tokens: 12_000,
+                    trend: None,
+                }; 3],
+            );
+            let mut screen = opened(home.clone(), true, width, rows);
+            assert!(screen.compact_usage());
+            // Without a curve and rates, the closed panel has one row.
+            (home.usage.curve, home.usage.rates) = (None, None);
+            let queue = keys(&mut opened(home, true, width, rows), Which::Queue);
+            assert_eq!(keys(&mut screen, Which::Queue), queue, "{width}x{rows}");
+            let usage = keys(&mut screen, Which::Usage);
+            usage.iter().filter(|key| *key == usage::COMPACT).count()
+        });
+        let heights: Vec<_> = heights.collect();
+        assert!(heights.is_sorted(), "{width} {heights:?}");
+        assert!(heights[0] < 2, "{width} {heights:?}");
+        assert_eq!(heights.last(), Some(&3), "{width} {heights:?}");
     }
 }
 

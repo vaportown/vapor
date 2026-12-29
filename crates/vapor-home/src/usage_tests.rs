@@ -5,11 +5,13 @@ use super::*;
 use crate::layout::{Scroll, Stack};
 use crate::sample::{NOW, busy, evening};
 use proptest::prelude::*;
-use vapor_proto::home::Uses;
+use vapor_proto::home::{Curve, Uses};
 use vapor_proto::settings::{Quality, Setting};
 
-/// A pane with a row for each login of the busy day and one for the settings, and no more.
+/// A pane with a row for each login of the busy day and one for the settings, and no more. A
+/// narrow one has the least curve above them.
 fn cx(width: u16) -> Cx {
+    let curve = if width < WIDE { 3 } else { 0 };
     Cx {
         width,
         rows: 20,
@@ -17,7 +19,7 @@ fn cx(width: u16) -> Cx {
         now: NOW,
         utc_offset: 0,
         pictures: false,
-        room: Some(9),
+        room: Some(9 + curve),
         tall: false,
         tiles: false,
         beside: None,
@@ -127,7 +129,7 @@ fn session_counts_keep_their_column_as_rates_change() {
             assert!(header.text().contains("Sessions"), "{}", text(&rows));
             assert!(header.tap.is_none() && !header.marked);
             assert_eq!(line.key, "claude-b");
-            assert!(has_word(line, Tone::Text, "43%"));
+            assert!(line.text().contains("[43%]"), "{}", line.text());
             let tone = if n == 0 { Tone::Dim } else { Tone::Text };
             assert!(has_word(line, tone, &n.to_string()), "{}", line.text());
             assert!(!line.text().contains("live") && !line.text().contains("ready"));
@@ -135,8 +137,10 @@ fn session_counts_keep_their_column_as_rates_change() {
             assert_eq!(cells(header), cells(line));
             positions.push(cells(line));
             if width >= 48 {
-                assert!(header.text().contains("Rate"));
-                assert_eq!(line.text().contains("%/h"), speed.unwrap_or(0) > 0);
+                // A column without a single rate has no name either.
+                let rated = speed.unwrap_or(0) > 0;
+                assert_eq!(header.text().contains("Rate"), rated);
+                assert_eq!(line.text().contains("%/h"), rated);
                 if let Some(speed @ 1..) = speed {
                     assert!(has_word(line, Tone::Quiet, &rate(speed)));
                 }
@@ -266,52 +270,84 @@ fn an_interrupted_reading_keeps_the_login_and_count() {
     }
 }
 
-// [usage.login]
+// [usage.login] A reset matters most to a login that waits for it.
 #[test]
 fn an_empty_login_promotes_its_reset_time() {
-    let mut home = one(|_| {});
-    for (left, state, tone) in [
-        (43, LoginState::Ready, Tone::Quiet),
-        (0, LoginState::Empty, Tone::Text),
+    let ahead = |points: [u16; 3]| Curve {
+        read: NOW,
+        step: HOUR,
+        past: vec![430],
+        ahead: points.into(),
+    };
+    for (left, state, week, tone, words) in [
+        (
+            43,
+            LoginState::Ready,
+            ahead([429, 428, 427]),
+            Tone::Quiet,
+            "lasts to Mon",
+        ),
+        (
+            43,
+            LoginState::Ready,
+            ahead([200, 100, 0]),
+            Tone::Text,
+            "empty ~6pm",
+        ),
+        (
+            0,
+            LoginState::Empty,
+            ahead([0; 3]),
+            Tone::Text,
+            "back Mon 1pm",
+        ),
     ] {
+        let mut home = one(|_| {});
         let login = &mut home.usage.logins[0];
         (login.windows[0].left, login.state) = (left, state);
+        login.week = Some(week);
         let rows = Usage::default().lines(&home, &tall(50, 20));
         let row = rows.iter().find(|r| r.key == "claude-b").unwrap();
-        assert!(has_word(row, tone, "Mon 1p"), "{}", row.text());
+        assert!(has_word(row, tone, words), "{}", row.text());
     }
 }
 
 // [usage.login]
 #[test]
 fn every_login_says_what_is_left_and_its_speed_or_why_nothing_can_use_it() {
-    let (mut part, home) = (Usage::default(), busy());
+    let (mut part, mut home) = (Usage::default(), busy());
+    home.usage.curve = None;
     let pane = tall(50, 10);
     part.enter(From::Above, &home, &pane);
+    // The words take the place of percentages, and the bar keeps the number for a screen reader.
     assert_eq!(
         text(&part.lines(&home, &pane)),
-        "     Login     Left Forecast Resets   Rate Sessions
->Cdx coa  [59%]  59% ~25h     Sun 5a   4%/h        4
-     cob  [39%]  39% to reset Sun 10a  1%/h        1
-     coc  [88%]  88% sign in  Sun 10a              0
-     cod  [0%]   0% empty    Sun 1p               0
- Cld clb  [43%]  43% ~24h     Mon 1p   3%/h        5
-     cla  [71%]  71% to reset Mon 7p  <1%/h        1
-     clc  [0%]   0% empty    Tue 11p              0
- Agy ant  [87%]  87% waits    Wed 9a               0
+        " Login                                Rate Sessions
+>Cdx coa [59%] empty ~Fri 4pm    4%/h        4
+     cob [39%] lasts to Sun      1%/h        1
+     coc [88%] sign in                       0
+     cod [0%] back Sun 1pm                  0
+ Cld clb [43%] empty ~Fri 3pm    3%/h        5
+     cla [71%] lasts to Mon     <1%/h        1
+     clc [0%] back Tue 11pm                 0
+ Agy ant [87%] standby                       0
   Add a login…    Settings"
     );
-    // On a phone, the count and the reason a login can't work outlast the rate and reset.
+    // On a phone, the count and the reason a login can't work outlast the rate and the hour.
     let phone = text(&part.lines(&home, &tall(37, 10)));
-    assert!(
-        phone.starts_with("     Login     Left Forecast Sessions\n"),
-        "{phone}"
+    assert_eq!(
+        phone,
+        " Login                        Sessions
+>Cdx coa [59%] ~Fri 4pm         4
+     cob [39%] lasts            1
+     coc [88%] sign in          0
+     cod [0%] back Sun         0
+ Cld clb [43%] ~Fri 3pm         5
+     cla [71%] lasts            1
+     clc [0%] back Tue         0
+ Agy ant [87%] standby          0
+  Add a login…    Settings"
     );
-    assert!(
-        phone.contains("\n     coc  [88%]  88% sign in         0\n"),
-        "{phone}"
-    );
-    assert!(phone.ends_with("\n  Add a login…    Settings"), "{phone}");
 }
 
 /// The curves in these rows, of the whole list or of a login.
@@ -322,36 +358,43 @@ fn curves(lines: &[Line]) -> usize {
     pieces.filter(|p| matches!(p, Piece::Curve(_))).count()
 }
 
+/// The logins in these rows by name, and what the other rows say.
+fn names(lines: &[Line]) -> String {
+    let rows = lines
+        .iter()
+        .filter(|line| line.stick != crate::view::Stick::Heading)
+        .map(|line| {
+            let mark = if line.marked { ">" } else { "" };
+            let name = match line.key.rsplit_once('-') {
+                Some((_, name)) if !line.text().contains("↳") => name.to_owned(),
+                Some(_) => "5h".into(),
+                None => line.text().trim().to_owned(),
+            };
+            format!("{mark}{name}")
+        });
+    rows.collect::<Vec<_>>().join(", ")
+}
+
+/// The panel while the highlight is on no login of the list.
+fn idle() -> Usage {
+    Usage {
+        at: Row::Login("gone".into()),
+        ..Usage::default()
+    }
+}
+
 // [usage.login]
 #[test]
 fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
-    let (mut part, home) = (Usage::default(), crate::sample::nine());
+    let (mut part, mut home) = (Usage::default(), crate::sample::nine());
+    home.usage.curve = None;
     let pane = |room| Cx {
         room: Some(room),
         ..cx(48)
     };
-    let shown = |part: &Usage, room| {
-        let rows = part
-            .lines(&home, &pane(room))
-            .into_iter()
-            .filter(|line| line.stick != crate::view::Stick::Heading)
-            .map(|line| {
-                let mark = if line.marked { ">" } else { "" };
-                let name = match line.key.rsplit_once('-') {
-                    Some((_, name)) if !line.text().contains("↳") => name.to_owned(),
-                    Some(_) => "5h".into(),
-                    None => line.text().trim().to_owned(),
-                };
-                format!("{mark}{name}")
-            });
-        rows.collect::<Vec<_>>().join(", ")
-    };
+    let shown = |part: &Usage, room| names(&part.lines(&home, &pane(room)));
     // One for each client, then what stands under these, another one in use, the next one, and
     // one to sign in.
-    let idle = Usage {
-        at: Row::Login("gone".into()),
-        ..Usage::default()
-    };
     for (room, logins) in [
         (0, ""),
         (1, ""),
@@ -368,7 +411,7 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
             "alex, kim, sam, ana, 5h, ben, joe, mia, noa, Add a login…    Settings",
         ),
     ] {
-        assert_eq!(shown(&idle, room), logins, "{room}");
+        assert_eq!(shown(&idle(), room), logins, "{room}");
     }
     // Headings of three rows stand only where all of them have room.
     let least = |tall| Cx {
@@ -393,7 +436,7 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
     };
     assert_eq!(
         foot(110),
-        "Cdx·ben 64% · Cld·kim 100% · Cdx·joe sign in · Agy·noa waits · Cld·sam empty \
+        "Cdx·ben 64% · Cld·kim 100% · Cdx·joe sign in · Agy·noa standby · Cld·sam empty \
          · Cld·lee empty  Enter show all"
     );
     assert_eq!(foot(50), "Cdx·ben 64% · Cld·kim 100%  ↵ show all");
@@ -469,15 +512,24 @@ fn rows_to_spare_go_to_the_curve_of_all_logins() {
         assert!(lines.len() <= room.into(), "{} in {room}", lines.len());
         curves(&lines)
     };
-    let wanted = [(10, 0), (15, 0), (16, 2), (19, 5), (20, 6), (60, 6)];
+    let wanted = [
+        (7, 0),
+        (8, 2),
+        (12, 2),
+        (16, 2),
+        (17, 3),
+        (19, 5),
+        (20, 6),
+        (60, 6),
+    ];
     for (room, rows) in wanted {
         assert_eq!(high(&home, room), rows, "{room}");
     }
-    assert_eq!(text(&part.lines(&home, &tall(48, 9))), short);
+    assert_eq!(text(&part.lines(&home, &tall(48, 12))), short);
     let shown = text(&part.lines(&home, &tall(48, 16)));
     let rows: Vec<_> = shown.lines().collect();
-    assert!(rows[0].ends_with("  Depleted Sat 10pm"), "{shown}");
-    assert!(rows[1].ends_with("  resets Sun 5am"), "{shown}");
+    assert!(rows[0].ends_with("  All empty ~Sat 10pm"), "{shown}");
+    assert!(rows[1].ends_with("  back Sun 5am"), "{shown}");
     assert!(
         rows[2].starts_with(" now ") && rows[3].is_empty(),
         "{shown}"
@@ -491,15 +543,98 @@ fn rows_to_spare_go_to_the_curve_of_all_logins() {
     }
 }
 
+// [usage.line] [usage.login]
+#[test]
+fn a_low_pane_keeps_the_curve_and_folds_the_logins_that_matter_least() {
+    let home = crate::sample::nine();
+    let pane = |room| Cx {
+        room: Some(room),
+        ..cx(48)
+    };
+    for (room, high, logins) in [
+        // Three clients, the highlight, and the row that opens the rest need five.
+        (7, 0, "alex, kim, ana, 5h, ben, mia, ↓ 4 more"),
+        (8, 2, "alex, ana, 5h, mia, ↓ 6 more"),
+        (9, 2, "alex, ana, 5h, ben, mia, ↓ 5 more"),
+        (10, 2, "alex, kim, ana, 5h, ben, mia, ↓ 4 more"),
+        (11, 2, "alex, kim, ana, 5h, ben, joe, mia, ↓ 3 more"),
+    ] {
+        let lines = idle().lines(&home, &pane(room));
+        assert!(lines.len() <= room.into(), "{} in {room}", lines.len());
+        assert_eq!(curves(&lines), high, "{room}");
+        // The days stand right above the logins.
+        let list = if high > 0 { high + 1 } else { 0 };
+        assert_eq!(names(&lines[list..]), logins, "{room}");
+    }
+    // The row that opens the rest leaves the curve where it is.
+    let (mut part, low) = (Usage::default(), pane(8));
+    part.enter(From::Above, &home, &low);
+    press(&mut part, &home, &low, &[Code::Down; 3]);
+    assert!(names(&part.lines(&home, &low)).ends_with(">↓ 6 more"));
+    press(&mut part, &home, &low, &[Code::Enter]);
+    let lines = part.lines(&home, &low);
+    assert_eq!((part.open(), curves(&lines)), (true, 2));
+    assert!(names(&lines).contains(", kim, sam, ana, 5h, ben, joe, mia, noa, "));
+}
+
+// [usage.line] Nobody can tell a missing chart from a broken one, so the panel says when it
+// comes.
+#[test]
+fn a_new_setup_says_when_the_chart_and_the_rates_start() {
+    let part = Usage::default();
+    let mut home = crate::sample::too_soon();
+    for rates in [true, false] {
+        home.usage.rates = home.usage.rates.filter(|_| rates);
+        for width in [30, 36, 44, 48, 60, 69, 70, 78, 92] {
+            let lines = part.lines(&home, &tall(width, 24));
+            let shown = text(&lines);
+            let says = lines
+                .iter()
+                .flat_map(|line| line.left.iter().chain(&line.right));
+            let says = says.filter_map(|piece| match piece {
+                Piece::Text { tone, text, .. } if *tone == Tone::Dim => Some(text.trim()),
+                _ => None,
+            });
+            let says: Vec<_> = says.flat_map(str::split_whitespace).collect();
+            let says = says.join(" ");
+            for word in ["Chart", "and", "rates", "need", "3h", "of", "readings"] {
+                assert!(says.contains(word), "{width}: {word} missing in {shown}");
+            }
+            assert_eq!(shown.contains("tok/day"), rates && width >= 36, "{shown}");
+            assert!(!shown.contains("Rate") && !shown.contains("%/h"), "{shown}");
+            assert_eq!(curves(&lines), 0);
+            // One empty row at most, wherever the words stand.
+            let empty = |line: &Line| line.text().trim().is_empty();
+            let twice = lines.windows(2).any(|pair| pair.iter().all(empty));
+            assert!(!twice, "{width}: {shown}");
+        }
+    }
+    // The logins come before a sentence.
+    let low = part.lines(&home, &tall(48, 12));
+    let shown = text(&low);
+    assert!(
+        !shown.contains("readings") && !shown.contains("more"),
+        "{shown}"
+    );
+    // Without a login there is nothing to wait for.
+    home.usage.logins.clear();
+    assert!(!text(&part.lines(&home, &tall(48, 24))).contains("readings"));
+}
+
 #[test]
 fn a_wide_column_has_the_curve_beside_the_logins() {
     let (mut part, mut home) = (Usage::default(), busy());
     let lines = part.lines(&home, &cx(92));
-    assert_eq!(curves(&lines), 6, "between the forecast and the days");
-    assert_eq!(lines.len(), part.lines(&home, &cx(50)).len());
+    // The words have two rows, so the curve stays where it is when they need the second one.
+    assert_eq!(curves(&lines), 5, "between the forecast and the days");
+    assert_eq!(
+        lines.len(),
+        9,
+        "it adds no row to eight logins and the last one"
+    );
     let rows: Vec<_> = lines.iter().map(Line::text).collect();
     let row = |n: usize| rows[n].trim_end();
-    assert!(row(0).ends_with("  Depleted Sat 10pm, resets Sun 5am"));
+    assert!(row(0).ends_with("  All empty ~Sat 10pm, back Sun 5am"));
     assert!(row(7).contains("0 sessions  now ") && row(7).ends_with("Mon"));
     for line in &lines[..8] {
         let cells = |pieces: &[Piece]| pieces.iter().map(Piece::width).sum::<usize>();
@@ -511,11 +646,15 @@ fn a_wide_column_has_the_curve_beside_the_logins() {
     let open = part.lines(&home, &cx(92));
     assert_eq!(curves(&open), 0);
     let first = open.iter().find(|line| line.key == "codex-a").unwrap();
-    assert!(first.marked && first.text().contains("59%") && first.text().ends_with(" 4"));
+    assert!(first.marked && first.text().contains("[59%]") && first.text().ends_with(" 4"));
+    assert!(text(&open).contains("59% left, resets Sun 5am"));
     // Two logins have room for a curve only where the pane has rows to spare.
     home.usage.logins.truncate(2);
     let high = |pane| curves(&Usage::default().lines(&home, &pane));
-    assert_eq!([3, 4, 9, 60].map(|room| high(tall(92, room))), [0, 2, 5, 6]);
+    assert_eq!(
+        [3, 4, 8, 9, 11, 60].map(|room| high(tall(92, room))),
+        [0, 2, 3, 4, 6, 6]
+    );
 }
 
 // [usage.line]
@@ -527,6 +666,7 @@ fn the_words_beside_the_curve_never_end_in_the_middle() {
         let right = lines.into_iter().map(|line| line.right);
         let words = right.take_while(|row| !matches!(row[..], [] | [Piece::Curve(_), ..]));
         let words = words.map(|row| Line::new("", row).text().trim().to_owned());
+        let words = words.filter(|row| !row.is_empty());
         (words.collect::<Vec<_>>().join(" / "), high)
     };
     let (mut home, saturday, read) = (busy(), NOW + 55 * HOUR, NOW - 42 * 60);
@@ -540,9 +680,9 @@ fn the_words_beside_the_curve_never_end_in_the_middle() {
     for (outlook, wide, narrow, low) in [
         (
             depleted(saturday, saturday + 7 * HOUR),
-            "Depleted Sat 10pm, resets Sun 5am",
-            "Depleted Sat 10pm / resets Sun 5am",
-            ("Depleted Sat 10pm", 2),
+            "All empty ~Sat 10pm, back Sun 5am",
+            "All empty ~Sat 10pm / back Sun 5am",
+            ("All empty ~Sat 10pm", 2),
         ),
         (
             depleted(NOW, saturday),
@@ -558,7 +698,7 @@ fn the_words_beside_the_curve_never_end_in_the_middle() {
         ),
     ] {
         (home.usage.outlook, few.usage.outlook) = (outlook, outlook);
-        assert_eq!(shown(&home, cx(92)), (wide.into(), 6));
+        assert_eq!(shown(&home, cx(92)), (wide.into(), 5));
         assert_eq!(shown(&home, cx(78)), (narrow.into(), 5));
         // With four rows in all, the curve keeps its own, and only a whole part stands above it.
         let four = Cx {
@@ -633,15 +773,15 @@ fn the_logins_of_one_client_have_the_whole_forecast_in_the_heading() {
     let mut home = busy();
     home.usage.clients.truncate(1);
     let shown = |home: &Home, width| heading(&Usage::default(), home, width);
-    let long = "◔ Usage  Depleted Sat 10pm, resets Sun 5am";
+    let long = "◔ Usage  Empty ~Sat 10pm, back Sun 5am";
     assert_eq!(shown(&home, 50), long);
-    assert_eq!(shown(&home, 33), "◔ Usage  Depleted Sat 10pm");
+    assert_eq!(shown(&home, 33), "◔ Usage  Empty ~Sat 10pm");
     assert_eq!(shown(&home, 25), "◔ Usage  ~Sat 11am");
     // The curve doesn't say it again, and has the space for itself.
     let part = Usage::default();
     for (width, rows) in [(48, 6), (92, 8)] {
         let lines = part.lines(&home, &tall(width, 40));
-        assert!(!text(&lines).contains("Depleted"), "{width}");
+        assert!(!text(&lines).contains("Sat 10pm"), "{width}");
         assert_eq!(curves(&lines), rows, "{width}");
     }
     // An earlier daemon says nothing about single clients.
@@ -662,14 +802,17 @@ fn the_last_row_of_the_screen_writes_out_the_highlighted_login() {
     let (mut part, mut home, pane) = (Usage::default(), busy(), cx(76));
     home.usage.logins[0].name = "alex.long-name@example.com".into();
     part.enter(From::Above, &home, &pane);
-    let long = "alex.long-name@example.com · Codex Pro · 4 sessions · 4%/h over 3h";
+    let long = "alex.long-name@example.com · Codex Pro · 59% left · 4 sessions · 4%/h over 3h";
     let whole = format!("{long}, then 2%/h after 5h · resets Sun 5am  Enter details");
     let without_reset = format!("{long}  ↵ details");
     for (width, words) in [
-        (126, whole.as_str()),
-        (90, without_reset.as_str()),
-        (60, "alex.long-name@example.com · 4 sessions  ↵ details"),
-        (50, "alex.long-name@example.com · 4 sessions  ↵ details"),
+        (137, whole.as_str()),
+        (101, without_reset.as_str()),
+        (
+            62,
+            "alex.long-name@example.com · 59% left · 4 sessions  ↵ details",
+        ),
+        (50, "alex.long-name@example.com · 59% left  ↵ details"),
         (40, "alex.long-name@example.com  ↵ details"),
         (30, "alex.long-name  ↵ details"),
         (20, "coa  ↵ details"),
@@ -680,9 +823,9 @@ fn the_last_row_of_the_screen_writes_out_the_highlighted_login() {
     for (speed, usual) in [(Some(40), Some(42)), (None, Some(20)), (Some(0), Some(20))] {
         let login = &mut home.usage.logins[0];
         (login.speed, login.usual_speed) = (speed, usual);
-        let same = foot(&part, &home, 120);
+        let same = foot(&part, &home, 131);
         assert!(
-            same.contains(" · Codex Pro · 4 sessions · ")
+            same.contains(" · Codex Pro · 59% left · 4 sessions · ")
                 && same.contains("resets")
                 && !same.contains("then"),
             "{same}"
@@ -735,7 +878,7 @@ fn empty_logins_beside_each_other_share_a_row_until_enter_shows_each() {
     let shown = text(&part.lines(&home, &pane));
     let row = shown.lines().find(|line| line.contains("2×0")).unwrap();
     assert!(
-        row.contains("0% empty") && row.contains("Mon 7p") && row.ends_with(" 1"),
+        row.contains("[0%] back Mon 7pm ") && row.ends_with(" 1"),
         "{shown}"
     );
     press(&mut part, &home, &pane, &[Code::Down]);
@@ -830,10 +973,7 @@ fn the_five_hours_alone_are_never_taken_for_the_week() {
         .find(|line| line.key == login.id)
         .unwrap()
         .text();
-    assert!(
-        row.contains(" 0% ") && row.contains("5h limit") && row.contains("5pm"),
-        "{row}"
-    );
+    assert!(row.contains("[0%] back 5pm "), "{row}");
     // One with room shows them in its own row, once.
     let home = one(|login| {
         login.windows.remove(0);
@@ -843,7 +983,7 @@ fn the_five_hours_alone_are_never_taken_for_the_week() {
     let login = &home.usage.logins[0];
     assert_eq!(summary(login, &cx(76)), "5% left, resets 5pm");
     let shown = text(&Usage::default().lines(&home, &cx(76)));
-    assert_eq!(shown.matches(" 5% ").count(), 1, "{shown}");
+    assert_eq!(shown.matches("[5%]").count(), 1, "{shown}");
 }
 
 // [usage.line] [usage.login]
@@ -866,12 +1006,12 @@ fn an_evening_without_claude_says_when_it_is_back_and_what_goes_on() {
     }
     assert_eq!(
         forecast::for_logins(&home.usage, NOW, 0).unwrap(),
-        "Depleted Fri 6am, resets Sun 5am"
+        "Empty ~Fri 6am, back Sun 5am"
     );
     let shown = text(&part.lines(&home, &cx(76)));
     let row = shown.lines().find(|line| line.contains("3×0")).unwrap();
     assert!(
-        row.contains("0% empty") && row.contains(" Mon 1pm ") && row.ends_with(" 0"),
+        row.contains("[0%] back Mon 1pm ") && row.ends_with(" 0"),
         "{shown}"
     );
 }
@@ -993,7 +1133,7 @@ fn a_login_that_stopped_says_why_and_until_when() {
     };
     check("3%/h", "43% left, resets Mon 1pm", |_| {});
     check(
-        "100%",
+        "[100%]",
         "100% left, and the week starts at its first use",
         |login| {
             login.speed = Some(0);
@@ -1001,17 +1141,17 @@ fn a_login_that_stopped_says_why_and_until_when() {
         },
     );
     check(
-        "missions",
+        "for missions",
         "43% left, resets Mon 1pm. Missions keep the last 10%, and a session uses it only \
          after you press Enter in it.",
         |login| login.state = LoginState::Kept,
     );
-    check("empty", "Empty until Mon 1pm", |login| {
+    check("back Mon 1pm", "Empty until Mon 1pm", |login| {
         login.state = LoginState::Empty;
         login.windows[0].left = 0;
     });
     check(
-        "5h limit",
+        "back 5pm",
         "At its 5-hour limit until 5pm. 43% of the week is left.",
         |login| {
             login.state = LoginState::Empty;
@@ -1052,7 +1192,7 @@ fn a_login_that_stopped_says_why_and_until_when() {
         },
     );
     check(
-        "waits",
+        "standby",
         "43% left, resets Mon 1pm. Claude allows one sign-in at a time, and another one is \
          active.",
         |login| login.state = LoginState::Parked,
@@ -1069,7 +1209,16 @@ fn a_login_that_stopped_says_why_and_until_when() {
 
 #[test]
 fn a_reset_more_than_a_week_away_is_a_date_at_every_width() {
-    let home = one(|login| login.windows[0].resets = Some(NOW + 8 * 24 * HOUR));
+    let home = one(|login| {
+        login.windows[0].resets = Some(NOW + 8 * 24 * HOUR);
+        // It loses so little that it reaches the reset.
+        login.week = Some(Curve {
+            read: NOW,
+            step: HOUR,
+            past: vec![431],
+            ahead: vec![430; 3],
+        });
+    });
     for width in [33, 48, 76] {
         let part = Usage::default();
         let row = part
@@ -1081,7 +1230,7 @@ fn a_reset_more_than_a_week_away_is_a_date_at_every_width() {
         let preview = text(&part.preview("claude-b", &home, &cx(width)));
         assert!(preview.contains("1 Jan"), "{width} cells: {preview}");
         if width >= 48 {
-            assert!(row.contains(" 1 Jan"), "{width} cells: {row}");
+            assert!(row.contains("lasts to 1 Jan"), "{width} cells: {row}");
         }
     }
 }
@@ -1153,7 +1302,7 @@ fn an_old_reading_shows_its_age_in_place_of_a_speed_and_a_forecast() {
     );
     let row = text(&Usage::default().lines(&home, &cx(48)));
     assert!(
-        row.contains("43% 42m old") && row.contains("Mon 1p") && !row.contains("%/h"),
+        row.contains("[43%] read 42m ago") && !row.contains("%/h"),
         "{row}"
     );
     let preview = preview(&home);
@@ -1173,7 +1322,7 @@ fn the_five_hours_have_a_row_of_their_own_while_they_end_before_the_week() {
     };
     assert_eq!(shown(|_| {}), "", "62% are enough until 5pm");
     let little = shown(|login| login.windows[1].left = 14);
-    assert_eq!(little, "↳5h  [14%]  14% to reset 5p");
+    assert_eq!(little, "↳5h [14%] resets 5pm");
     let fast = shown(|login| {
         login.windows[1].left = 40;
         login.day = Some(vapor_proto::home::Curve {
@@ -1183,7 +1332,7 @@ fn the_five_hours_have_a_row_of_their_own_while_they_end_before_the_week() {
             ahead: vec![200, 0],
         });
     });
-    assert_eq!(fast, "↳5h  [40%]  40% ~1h      5p");
+    assert_eq!(fast, "↳5h [40%] empty ~4pm");
     // At the limit, the row of the login says until when.
     let row = shown(|login| {
         login.state = LoginState::Empty;
@@ -1290,20 +1439,20 @@ fn an_open_login_says_everything_about_it() {
     let alone = Cx { room: None, ..pane };
     assert_eq!(
         text(&part.lines(&home, &alone)[2..]),
-        "        Claude B  Claude Max 20x
-        5 sessions · 3%/h over 3h · 2%/h over 2 days
-        43% left, resets Mon 1pm
-         Hold…    Read again    Claim a reset…    Sign in again…    Remove…
+        "     Claude B  Claude Max 20x
+     5 sessions · 3%/h over 3h · 2%/h over 2 days
+     43% left, resets Mon 1pm
+      Hold…    Read again    Claim a reset…    Sign in again…    Remove…
 
-        5 hours     62% left, resets 5pm
-        Fable week  empty, resets Mon 1pm
-        Free reset  1 until 3 Jan. Vapor claims it when this login is empty.
-        Read        2m ago
-        Sign-in     expires Tue 3pm
-        Signed in   2d ago, by you
+     5 hours     62% left, resets 5pm
+     Fable week  empty, resets Mon 1pm
+     Free reset  1 until 3 Jan. Vapor claims it when this login is empty.
+     Read        2m ago
+     Sign-in     expires Tue 3pm
+     Signed in   2d ago, by you
 
-        ● Fix the flaky upload test  Opus high   2m
-        ? Add rate limits to the public API  Opus high   3m
+     ● Fix the flaky upload test  Opus high   2m
+     ? Add rate limits to the public API  Opus high   3m
 
   Add a login…    Settings"
     );
@@ -1582,7 +1731,7 @@ fn a_new_login_says_what_it_shares_with_one_thing_to_press() {
         rows.take_while(|row| !row.contains(" cla "))
             .collect::<Vec<_>>()
     };
-    let long = "        ↳ Uses your instructions and tools  Keep separate";
+    let long = "     ↳ Uses your instructions and tools  Keep separate";
     assert_eq!(list(&home, 60), [long]);
     // Beside the curve of all logins the rows are short, too.
     for width in [48, 80, 120] {
@@ -2384,10 +2533,12 @@ proptest! {
                 prop_assert!(used <= usize::from(width) + 2, "{used}: {}", line.text());
             }
             let marked = lines.iter().filter(|line| line.marked).count();
-            let (rows, limit) = (lines.len(), part.limit(&pane).unwrap_or(usize::MAX));
-            prop_assert!(rows <= limit, "{rows} rows in {limit}");
+            let (rows, limit) = (lines.len(), part.limit(home, &pane));
+            let most = limit.map_or(usize::MAX, |_| part.room(&pane));
+            prop_assert!(rows <= most, "{rows} rows in {most}");
             // Without a row for it, the heading has the highlight.
-            prop_assert!(marked == 1 || marked == 0 && limit < 2, "{marked} in {limit}");
+            let none = limit.is_some_and(|limit| limit < 2);
+            prop_assert!(marked == 1 || marked == 0 && none, "{marked} in {limit:?}");
             Ok(())
         };
         check(&part, &home)?;
@@ -2441,6 +2592,100 @@ fn hidden_logins_and_their_session_models_use_the_client_mark() {
     let rows = sessions(login, &home, cx.width, &cx);
     assert!(!rows.is_empty());
     assert!(rows.iter().all(|row| row.right.contains(&mark)));
+}
+
+// [usage.login]
+#[test]
+fn a_few_words_say_what_comes_next_for_a_login() {
+    let ahead = |step, ahead: Vec<u16>| {
+        Some(Curve {
+            read: NOW,
+            step,
+            past: vec![430],
+            ahead,
+        })
+    };
+    type Case = (Option<Curve>, fn(&mut Login), &'static str, &'static str);
+    let none = |_: &mut Login| {};
+    let slow = ahead(HOUR, vec![429, 428, 427]);
+    let cases: [Case; 8] = [
+        (ahead(44 * 60, vec![0]), none, "empty in 44m", "~44m"),
+        (ahead(HOUR, vec![200, 0]), none, "empty ~5pm", "~5pm"),
+        (
+            ahead(HOUR, vec![420, 410, 400]),
+            none,
+            "empty ~Sat 10am",
+            "~Sat 10am",
+        ),
+        (slow.clone(), none, "lasts to Mon", "lasts"),
+        // The last reading can be at zero before the client reports the limit.
+        (
+            slow.clone(),
+            |login| login.windows[0].left = 0,
+            "back Mon 1pm",
+            "back Mon",
+        ),
+        (
+            slow.clone(),
+            |login| (login.windows[0].left, login.windows[0].resets) = (0, None),
+            "empty",
+            "empty",
+        ),
+        // Nothing uses it, and nothing stops it.
+        (
+            slow.clone(),
+            |login| (login.sessions, login.speed) = (0, Some(0)),
+            "",
+            "",
+        ),
+        (
+            slow,
+            |login| login.state = LoginState::Kept,
+            "for missions",
+            "missions",
+        ),
+    ];
+    for (week, change, long, short) in cases {
+        let mut home = one(change);
+        home.usage.logins[0].week = week;
+        // A phone has the short words.
+        for (width, words) in [(48, long), (37, short)] {
+            let row = text(&Usage::default().lines(&home, &tall(width, 4))[1..2]);
+            let after = row.split_once("%]").unwrap().1.trim_start();
+            match words {
+                "" => assert!(after.starts_with('0'), "{width}: {row}"),
+                words => assert!(after.starts_with(&format!("{words} ")), "{width}: {row}"),
+            }
+        }
+    }
+    // The next one gets the work that has nowhere else to go.
+    let home = crate::sample::eleven();
+    let shown = text(&Usage::default().lines(&home, &tall(48, 24)));
+    let next: Vec<_> = shown
+        .lines()
+        .filter(|row| row.contains("next up"))
+        .collect();
+    assert_eq!(next.len(), 2, "{shown}");
+    assert!(next[0].contains("lee [100%]") && next[1].contains("joe [71%]"));
+}
+
+// [usage.login] The icon and the three letters take six cells, and the bar has the rest.
+#[test]
+fn an_icon_takes_two_cells_and_the_name_of_a_client_three() {
+    let home = busy();
+    let before = |pictures| {
+        let pane = Cx { pictures, ..cx(48) };
+        let lines = Usage::default().lines(&home, &pane);
+        let row = |id| lines.iter().find(|line| line.key == id).unwrap();
+        // The first login of a client has the icon, and the others keep its place free.
+        ["codex-a", "codex-b"].map(|id| {
+            let pieces = row(id).left.iter();
+            let pieces = pieces.take_while(|piece| !matches!(piece, Piece::Bar { .. }));
+            pieces.map(Piece::width).sum::<usize>()
+        })
+    };
+    assert_eq!(before(true), [7, 7], "2 and 3, with a space after each");
+    assert_eq!(before(false), [8, 8]);
 }
 
 // [usage.login] An icon leads each group, including a collapsed group. The
@@ -2615,8 +2860,8 @@ fn rates_fit_below_the_forecast_without_displacing_a_login() {
     assert_eq!(keys(&lines), keys(&before));
     let shown = text(&lines);
     for words in [
-        "Depleted Sat 10pm",
-        "resets Sun 5am",
+        "All empty ~Sat 10pm",
+        "back Sun 5am",
         "84.2k",
         "tok/hr",
         "tok/day",
