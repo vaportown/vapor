@@ -92,7 +92,10 @@ impl Light {
                 let end = width + size as u16;
                 // The incremental writer cannot repair a terminal that expands a
                 // multi-codepoint cluster. Leave the whole cluster on its original paper.
-                if letter.chars().nth(1).is_none() {
+                // Selected letters have a paper of their own, and the light goes around them.
+                let at = spot.x + width;
+                let selected = row.selected.iter().any(|cells| cells.contains(&at));
+                if letter.chars().nth(1).is_none() && !selected {
                     spans.push(width..end);
                 }
                 width = end;
@@ -208,7 +211,7 @@ impl Canvas {
                     What::Words(_, tone) => Some(tone),
                     _ => None,
                 });
-            self.grid.light((x, row.y), paper.selected(tone));
+            self.grid.dress((x, row.y), paper.selected(tone));
         }
     }
 
@@ -1354,6 +1357,35 @@ mod tests {
                 assert_eq!(lit > 0, lights, "{theme:?}, {cue:?}");
             }
         }
+    }
+
+    // [screen.rows] [screen.select]
+    #[test]
+    fn a_light_goes_around_selected_letters() {
+        let words = "Landing · demo/site#8 2/3 checks passed";
+        let row = Line {
+            selected: Some(8..20),
+            ..Line::new("s", vec![Piece::new(Tone::Flow, words)])
+        };
+        let stack = Stack {
+            parts: vec![(Which::Sessions, vec![row])],
+            ..Stack::default()
+        };
+        let frame = stack.place(70, 6, &mut Scroll::default());
+        let mut selected = frame.rows.iter().filter_map(|row| row.selected.clone());
+        let selected = selected.next().unwrap();
+        let mut canvas = Canvas::new(&frame, 6, &moving());
+        let before = looks(&canvas.grid);
+        let mut lit = 0;
+        for step in 0..64 {
+            canvas.turn(step);
+            let cells = looks(&canvas.grid).into_iter().zip(&before);
+            for (i, _) in cells.enumerate().filter(|(_, (now, was))| now != *was) {
+                assert!(!selected.contains(&(i as u16 % frame.cols)), "step {step}");
+                lit += 1;
+            }
+        }
+        assert!(lit > 0, "the other words have their light");
     }
 
     /// The look of each cell.
