@@ -11,8 +11,9 @@
 //! Three things get through, and no recorded client does any of them. One that sets a smaller
 //! region of its own, stands below it, and moves down from there reaches the last rows. One that
 //! goes back twice to a cursor it saved once can find the place of another cursor, because a
-//! terminal remembers one only. One that comes back from the alternate screen without its cursor,
-//! after the terminal got another size there, can find an old line of the last rows.
+//! terminal remembers one only. One that saves its cursor, goes to the alternate screen, and
+//! comes back without it, after the terminal got another size there, can find an old line of the
+//! last rows.
 
 #![allow(unexpected_cfgs)] // Kani sets cfg(kani) for the proof below.
 
@@ -35,6 +36,8 @@ pub struct Dock {
     /// The first row with a line of these, on the main and on the alternate screen, or
     /// [`BELOW`]. A screen out of sight shows its old ones until the client goes back to it.
     drawn: [Option<u16>; 2],
+    /// The client left that screen when there was only the room for them.
+    blank: [bool; 2],
     /// The cursor may stand in the last rows, or old lines on this screen. The client has drawn
     /// this many rows below its cursor.
     room_due: Option<u16>,
@@ -42,6 +45,10 @@ pub struct Dock {
     lines_due: bool,
     /// The terminal knows that the person's keys go to these rows.
     turned: bool,
+    /// The client's last character. It can ask the terminal to repeat it.
+    letter: Vec<u8>,
+    /// These rows were drawn after it, so the terminal would repeat one of theirs.
+    drew: bool,
 }
 
 /// A row from the cursor's on. A terminal moves its rows when it gets another size, and nobody
@@ -60,7 +67,7 @@ enum At {
     Long,
     /// A string that ends with a bell or with `ESC \`.
     Osc,
-    /// One that only `ESC \` ends.
+    /// One that only `ESC \` ends. What has begun includes the letter after its Escape.
     Words,
     WordsEscape,
 }
@@ -77,6 +84,8 @@ struct Client {
     origin: bool,
     hides_cursor: bool,
     brackets_pastes: bool,
+    /// The terminal says in pixels where the pointer is.
+    pixels: bool,
 }
 
 #[derive(Debug)]
@@ -141,6 +150,15 @@ impl Client {
             out.extend(b"\x1b8");
         }
     }
+
+    /// Clears everything below a picture that has this many rows below the cursor.
+    fn erase_under(&self, below: u16, out: &mut Vec<u8>) {
+        self.aside(out);
+        out.extend(b"\x1b[r\x1b8");
+        make_room(below + 1, out);
+        put(out, format_args!("\x1b7\x1b[{}B", below + 1));
+        out.extend(b"\x1b[0m\x1b[2K\x1b[J\x1b8");
+    }
 }
 
 /// Moves the picture up until the cursor has this many rows below it. It stays where it is if
@@ -195,6 +213,12 @@ impl Dock {
         self.room_due.is_some() || self.region_due || self.lines_due
     }
 
+    /// Whether the terminal tells the client in pixels where the pointer is, and not in cells.
+    #[must_use]
+    pub fn pixels(&self) -> bool {
+        self.client.pixels
+    }
+
     /// The first and the last row that the main screen would go on showing if the program
     /// ended at once, for [`give_back`].
     #[must_use]
@@ -238,8 +262,28 @@ impl Dock {
         out: &mut Vec<u8>,
     ) {
         if self.size != size {
-            self.size = size;
-            self.drawn.iter_mut().flatten().for_each(|row| *row = BELOW);
+            let old = std::mem::replace(&mut self.size, size);
+            // The client may not draw its picture again. So only the old lines go.
+            let screen = usize::from(self.client.alternate);
+            if let Some(first) = self.drawn[screen].filter(|row| *row != BELOW) {
+                let lines = old.0 + 1 - first;
+                self.end_link(out);
+                if self.client.alternate {
+                    // They have moved up at most as far as the last row did.
+                    let first = first.saturating_sub(old.0.saturating_sub(size.0)).max(1);
+                    self.client.erase(first, old.0.min(size.0), out);
+                    self.drawn[screen] = None;
+                } else if old.1 == size.1 && below.saturating_add(lines) < size.0 {
+                    // Whatever moves, they are still below the client's picture. Only another
+                    // width wraps it anew, and without room for all of it, its cursor stops at
+                    // the first row.
+                    self.client.erase_under(below, out);
+                    self.drawn[screen] = None;
+                }
+            }
+            for (drawn, blank) in self.drawn.iter_mut().zip(self.blank) {
+                *drawn = drawn.filter(|_| !blank).map(|_| BELOW);
+            }
         }
         if self.kept.is_none() && lines.is_empty() {
             return;
@@ -370,6 +414,8 @@ impl Dock {
                 put(out, format_args!("\x1b[{row};1H\x1b[0m\x1b[2K{line}"));
             }
             self.drawn[usize::from(self.client.alternate)] = Some(first);
+            self.blank[usize::from(self.client.alternate)] = false;
+            self.drew = true;
         }
         out.extend(b"\x1b8");
     }
@@ -398,6 +444,12 @@ impl Dock {
             (WordsEscape, b'\\') => {
                 out.extend(b"\x1b\\");
                 Text
+            }
+            (WordsEscape, _) if self.hands_on() => {
+                out.extend([0x1b, byte]);
+                self.remember(0x1b);
+                self.remember(byte);
+                Words
             }
             (WordsEscape, _) => {
                 // Something else cut the string short, and the terminal must not wait for its end.
@@ -443,19 +495,22 @@ impl Dock {
                 self.string_ends();
                 Text
             }
-            (Osc, _) => {
+            (Osc | Words, _) => {
                 out.push(byte);
-                if self.begun.len() < LONGEST {
-                    self.begun.push(byte);
-                }
-                Osc
+                self.remember(byte);
+                at
             }
             (Long, 0x40..=0x7e) => {
                 out.push(byte);
                 self.undone(true);
                 Text
             }
-            (Text | Words | Long, _) => {
+            (Text, b' '..=b'~' | 0x80..) => {
+                out.push(byte);
+                self.follow(byte);
+                Text
+            }
+            (Text | Long, _) => {
                 out.push(byte);
                 at
             }
@@ -476,6 +531,30 @@ impl Dock {
         }
     }
 
+    /// Keeps the first part of a string.
+    fn remember(&mut self, byte: u8) {
+        if self.begun.len() < LONGEST {
+            self.begun.push(byte);
+        }
+    }
+
+    /// Whether this is a string that tmux or GNU screen hands on to the terminal around it. An
+    /// Escape belongs to it, unless a backslash follows. It ends any other string.
+    fn hands_on(&self) -> bool {
+        self.begun.strip_prefix(b"P").is_some_and(|words| {
+            words.is_empty() || words.starts_with(b"\x1b") || words.starts_with(b"tmux;")
+        })
+    }
+
+    /// Takes one more byte of the client's text.
+    fn follow(&mut self, byte: u8) {
+        if !matches!(byte, 0x80..=0xbf) || self.letter.len() > 3 {
+            self.letter.clear();
+        }
+        self.letter.push(byte);
+        self.drew = false;
+    }
+
     fn escape(&mut self, byte: u8, out: &mut Vec<u8>) -> At {
         self.begun.clear();
         if byte == b'[' {
@@ -488,7 +567,10 @@ impl Dock {
         out.extend([0x1b, byte]);
         match byte {
             b']' => return At::Osc,
-            b'P' | b'_' | b'^' | b'X' => return At::Words,
+            b'P' | b'_' | b'^' | b'X' => {
+                self.remember(byte);
+                return At::Words;
+            }
             0x20..=0x2f => return At::Middle(byte),
             b'7' => *self.client.holds_cursor() = true,
             b'8' => *self.client.holds_cursor() = false,
@@ -534,10 +616,23 @@ impl Dock {
                     return;
                 }
             }
+            (Some([times, _]), b'b', Some(_)) if self.drew => {
+                if !self.letter.is_empty() {
+                    out.extend(&self.letter);
+                    self.drew = false;
+                    if times > 1 {
+                        put(out, format_args!("\x1b[{}b", times - 1));
+                    }
+                }
+                return;
+            }
             (Some([0 | 2, _]), b'J', _) => self.undone(false),
             (Some(_), b's', _) if begun.is_empty() => *self.client.holds_cursor() = true,
             (Some(_), b'u', _) if begun.is_empty() => *self.client.holds_cursor() = false,
             _ => {}
+        }
+        if modes(&begun, last).any(|mode| matches!(mode, b"47" | b"1047" | b"1049")) {
+            self.leave(out);
         }
         out.extend(b"\x1b[");
         out.extend(&begun);
@@ -547,24 +642,36 @@ impl Dock {
         }
     }
 
+    /// Takes the lines off the screen that the client is about to leave. Nobody can say where
+    /// they stand there once the terminal gets another size.
+    fn leave(&mut self, out: &mut Vec<u8>) {
+        let screen = usize::from(self.client.alternate);
+        if self.kept.is_some()
+            && !self.client.saved[screen]
+            && let Some(first) = self.drawn[screen].filter(|row| *row != BELOW)
+        {
+            self.client.erase(first, self.size.0, out);
+            self.blank[screen] = true;
+        }
+    }
+
     /// Follows a control that has more than numbers in it.
     fn marked(&mut self, begun: &[u8], last: u8, out: &mut Vec<u8>) {
-        if let (Some(modes), b'h' | b'l') = (begun.strip_prefix(b"?"), last) {
-            for mode in modes.split(|b| *b == b';') {
-                self.mode(mode, last == b'h', out);
-            }
-            return;
+        for mode in modes(begun, last) {
+            self.mode(mode, last == b'h', out);
         }
         match (begun.last(), last) {
             (Some(b'!'), b'p') => {
                 let Client {
                     alternate,
                     brackets_pastes,
+                    pixels,
                     ..
                 } = self.client;
                 self.client = Client {
                     alternate,
                     brackets_pastes,
+                    pixels,
                     ..Client::default()
                 };
                 self.undone(true);
@@ -609,6 +716,10 @@ impl Dock {
                 }
             }
             b"1048" => *self.client.holds_cursor() = on,
+            // Each of them replaces the others.
+            b"1005" | b"1006" | b"1015" | b"1016" => {
+                self.client.pixels = on && mode == b"1016";
+            }
             b"2004" => {
                 self.client.brackets_pastes = on;
                 self.hold_keys(out);
@@ -623,6 +734,15 @@ impl Dock {
             out.extend(b"\x1b[?25l\x1b[?2004h");
         }
     }
+}
+
+/// The private modes that a control turns on or off.
+fn modes(begun: &[u8], last: u8) -> impl Iterator<Item = &[u8]> {
+    let modes = begun.strip_prefix(b"?");
+    let modes = modes.filter(|_| matches!(last, b'h' | b'l'));
+    modes
+        .into_iter()
+        .flat_map(|modes| modes.split(|b| *b == b';'))
 }
 
 /// The first two numbers of a control, where 0 stands for none. Nothing if it has other marks.
@@ -713,6 +833,9 @@ mod tests {
         const ROWS: &str = "\x0f\x1b(B\x1b[8;1H\x1b[0m\x1b[2Kone\x1b[9;1H\x1b[0m\x1b[2Ktwo\x1b[10;1H\x1b[0m\x1b[2Kthree";
         let rows = format!("\x1b7{ROWS}\x1b8");
         let both = format!("\x1b7\x1b[1;7r{ROWS}\x1b8");
+        // Before the client goes to the other screen, and before it comes back.
+        let gone =
+            "\x1b7\x1b[8;1H\x1b[0m\x1b[2K\x1b[9;1H\x1b[0m\x1b[2K\x1b[10;1H\x1b[0m\x1b[2K\x1b8";
         for (given, expected) in [
             // What stays within the region, or draws nothing.
             ("─ text\r\n\t\x08\x07", None),
@@ -727,6 +850,18 @@ mod tests {
             (
                 "\x1b]0;a [2J title\x07\x1bP+q544e\x1b\\\x1b_Ga=T;AA\x1b\\",
                 None,
+            ),
+            // What tmux and GNU screen hand on to the terminal around them.
+            (
+                "\x1bPtmux;\x1b\x1b]777;notify;a;b\x07\x1b\\\x1bPtmux;\x1b\x1b]11;?\x1b\x1b\\\x1b\\",
+                None,
+            ),
+            ("\x1bP\x1b]52;c;QQ==\x07\x1b\\x", None),
+            // Anything else ends where the next sequence begins.
+            ("\x1bP+q5\x1b[1mx", Some("\x1bP+q5\x1b\\\x1b[1mx".into())),
+            (
+                "\x1b_Ptmux;\x1b[1mx",
+                Some("\x1b_Ptmux;\x1b\\\x1b[1mx".into()),
             ),
             // A row past the end is the client's last one.
             (
@@ -744,8 +879,11 @@ mod tests {
             // What clears the last rows is followed by them.
             ("\x1b[J", Some(format!("\x1b[J{rows}"))),
             ("\x1b[2Jx", Some(format!("\x1b[2J{rows}x"))),
-            ("\x1b[?1049h", Some(format!("\x1b[?1049h{both}"))),
-            ("\x1b[?25;1049l", Some(format!("\x1b[?25;1049l{both}"))),
+            ("\x1b[?1049h", Some(format!("{gone}\x1b[?1049h{both}"))),
+            (
+                "\x1b[?25;1049l",
+                Some(format!("{gone}\x1b[?25;1049l{both}")),
+            ),
             ("\x1bc", Some(format!("\x1bc{both}"))),
             ("\x1b[!p", Some(format!("\x1b[!p{both}"))),
             ("\x1b#8", Some(format!("\x1b#8{both}"))),
@@ -784,6 +922,7 @@ mod tests {
             ("", "\x1b[?25h\x1b[?2004l"),
             ("\x1b[?25l\x1b[?2004h", ""),
             ("\x1b[?25l\x1b[?25h\x1b[?2004h", "\x1b[?25h"),
+            ("\x1b[?2004h\x1b[?25h", "\x1b[?25h"),
         ] {
             let (mut dock, opened) = docked(true);
             assert!(opened.ends_with(b"\x1b8\x1b[?25l\x1b[?2004h"));
@@ -803,6 +942,7 @@ mod tests {
         const KEYS: &str = "\x1b[?25l\x1b[?2004h";
         for (begun, rest, at_once) in [
             ("\x1b]0;a", " title\x07", ""),
+            ("\x1bPtmux;\x1b\x1b]777;notify;a", ";b\x07\x1b\\", ""),
             // Who has the keys changes nothing that a client has open here.
             ("\x1b7\x1b[3;3H", "x\x1b8", KEYS),
             ("\x1b]8;;https://a.b\x07x", "\x1b]8;;\x07", KEYS),
@@ -887,11 +1027,15 @@ mod tests {
         }
 
         fn keep(&mut self, size: (u16, u16), lines: &[&str]) {
+            self.keep_below(size, 0, lines);
+        }
+
+        fn keep_below(&mut self, size: (u16, u16), below: u16, lines: &[&str]) {
             let (rows, cols) = (usize::from(size.0), usize::from(size.1));
             self.screen.resize(rows, cols);
             let lines: Vec<String> = lines.iter().copied().map(String::from).collect();
             let mut out = Vec::new();
-            self.dock.keep(size, 0, &lines, false, &mut out);
+            self.dock.keep(size, below, &lines, false, &mut out);
             self.screen.feed(&out);
         }
 
@@ -973,6 +1117,102 @@ mod tests {
         }
     }
 
+    /// Some clients draw nothing again when only the height changes.
+    #[test]
+    fn a_terminal_of_another_height_keeps_the_clients_picture() {
+        const PICTURE: [&str; 5] = ["text", "────", "> typed", "────", "footer"];
+        for (height, alternate) in (6..16).flat_map(|rows| [(rows, false), (rows, true)]) {
+            let mut seen = Seen {
+                dock: Dock::default(),
+                screen: VtScreen::new(usize::from(ALL), COLS, 99),
+            };
+            if alternate {
+                seen.client("\x1b[?1049h\x1b[H");
+            }
+            seen.client(&format!("{}\x1b[2A\x1b[8G", PICTURE.join("\r\n")));
+            seen.keep_below(SIZE, 2, &["a", "b"]);
+            seen.keep_below((height, 12), 2, &["c"]);
+            let all = seen.screen.tail_text(99);
+            // The client draws the alternate screen again after a change of its size.
+            if !alternate || height >= ALL {
+                let drawn: Vec<&str> = all.lines().filter(|row| !row.is_empty()).collect();
+                assert_eq!(drawn[..5], PICTURE, "{height} rows, {alternate}");
+                assert_eq!(drawn[5..], ["c"], "{height} rows, {alternate}");
+            }
+            // A terminal that loses many rows can lose the one with the cursor, too.
+            if height + 2 >= ALL && (!alternate || height >= ALL) {
+                let (row, col) = seen.screen.cursor();
+                assert_eq!(seen.screen.visible_lines()[row], "> typed");
+                assert_eq!(col, 7);
+            }
+            assert!(!all.contains(['a', 'b']), "{all} in {height} rows");
+            assert!(all.trim_end().ends_with('c'), "{all} in {height} rows");
+        }
+    }
+
+    /// The client is on the other screen while the terminal gets another height.
+    #[test]
+    fn a_visit_to_the_other_screen_costs_the_client_nothing() {
+        let mut seen = Seen::new();
+        seen.client("\x1b[3A");
+        seen.keep_below(SIZE, 3, &["a", "b", "c"]);
+        seen.shows("1234567abc");
+        seen.client("\x1b[?1049h\x1b[Hx");
+        seen.keep((14, 12), &["d"]);
+        seen.shows("xd");
+        seen.client("\x1b[?1049l+");
+        seen.shows("1234+567d");
+        // The other way round, for a client that comes back to what it drew there.
+        let mut seen = Seen::new();
+        seen.client("\x1b[?47h\x1b[2;1Hx");
+        seen.keep(SIZE, &["a", "b", "c"]);
+        seen.client("\x1b[?47l");
+        seen.keep((14, 12), &["d"]);
+        seen.client("\x1b[?47h");
+        seen.shows("xd");
+    }
+
+    #[test]
+    fn a_letter_that_comes_again_is_the_clients_own() {
+        for (given, drawn, expected) in [
+            ("\x1b[5b", true, "─\x1b[4b"),
+            ("\x1b[1b", true, "─"),
+            ("\x1b[b", true, "─"),
+            // The terminal knows it.
+            ("\x1b[5b", false, "\x1b[5b"),
+            ("a\x1b[5b", true, "a\x1b[5b"),
+        ] {
+            let mut dock = docked(false).0;
+            passed(&mut dock, "x─".as_bytes());
+            if drawn {
+                dock.draw(&["ONE".into()], false, &mut Vec::new());
+            }
+            let got = passed(&mut dock, given.as_bytes());
+            assert_eq!(String::from_utf8(got).unwrap(), expected, "{given:?}");
+            // Once is enough.
+            assert_eq!(passed(&mut dock, b"\x1b[2b"), b"\x1b[2b", "{given:?}");
+        }
+        // Without one, nothing comes again.
+        assert_eq!(passed(&mut docked(false).0, b"\x1b[5b"), b"");
+    }
+
+    #[test]
+    fn the_last_mode_says_how_the_pointer_is_reported() {
+        for (output, pixels) in [
+            ("\x1b[?1003;1006h", false),
+            ("\x1b[?1006h\x1b[?1016h", true),
+            ("\x1b[?1006;1016h\x1b[!p", true),
+            ("\x1b[?1016h\x1b[?1006h", false),
+            ("\x1b[?1016h\x1b[?1016l", false),
+            ("\x1b[?1016h\x1bc", false),
+            ("\x1b[?1016$p", false),
+        ] {
+            let mut dock = Dock::default();
+            passed(&mut dock, output.as_bytes());
+            assert_eq!(dock.pixels(), pixels, "{output:?}");
+        }
+    }
+
     /// Claude Code's classic renderer ends each row with a line feed and goes back up to its
     /// prompt. On a smaller terminal it draws its last rows again, from the top, and expects
     /// the others in the scrollback. It counts the blank row after its text, too.
@@ -1006,7 +1246,7 @@ mod tests {
             ("", &["a", "b", "c"][..]),
             // They stand on the alternate screen only, or on the main one only.
             ("\x1b[?1049h", &["a", "b", "c"]),
-            ("\x1b[?1049h", &[]),
+            ("\x1b7\x1b[?47h", &[]),
         ] {
             let mut seen = Seen::new();
             if lines.is_empty() {
@@ -1024,8 +1264,7 @@ mod tests {
         assert!(Seen::new().dock.left_behind().is_none());
     }
 
-    /// What a client draws. `CSI b` is left out: it repeats the last character of whoever drew
-    /// one, and no client sends it.
+    /// What a client draws.
     fn drawing() -> impl Strategy<Value = Vec<u8>> {
         prop_oneof![
             4 => "[a-z ─❯日]{1,16}".prop_map(String::into_bytes),
@@ -1033,7 +1272,7 @@ mod tests {
                 .prop_map(|c| c.as_bytes().to_vec()),
             6 => (
                 prop::collection::vec(0u16..14, 0..3),
-                prop::sample::select(b"ABCDEFGHJKLMPSTXZ@`adefm".to_vec()),
+                prop::sample::select(b"ABCDEFGHJKLMPSTXZ@`abdefm".to_vec()),
             )
                 .prop_map(|(numbers, last)| {
                     let numbers: Vec<String> = numbers.iter().map(u16::to_string).collect();
