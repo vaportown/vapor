@@ -1061,3 +1061,41 @@ fn a_drag_goes_on_when_the_last_words_come() {
 }
 
 pub(super) const NONE: [&str; 0] = [];
+
+// [screen.tap]
+/// Another question can take its place, and its answer must not end up there.
+#[test]
+fn an_input_that_has_just_moved_takes_no_click() {
+    let mut home = sample::quiet();
+    let mut questions = sample::busy().needs.into_iter();
+    let question = questions.find(|n| n.reply == Reply::Text).unwrap();
+    home.needs = vec![question.clone()];
+    let screen = &mut opened(home.clone(), true, 80, 40);
+    press(screen, Code::Down, 1_000);
+    for (ms, input) in [
+        (1_100, pressed('x')),
+        (1_200, back()),
+        (1_300, Input::Paste("fix the upload".into())),
+    ] {
+        screen.input(input, ms);
+    }
+    let (before, _) = cells(screen, "the upload");
+    home.version += 1;
+    let id = "new".into();
+    home.needs.insert(0, Need { id, ..question });
+    screen.daemon(all(home), 10_000);
+    let mut click_and_type = |ms: u64, letter: char| {
+        let (at, _) = cells(screen, "the upload");
+        screen.shown(ms);
+        down(screen, at, ms + 100);
+        up(screen, at, ms + 150);
+        screen.input(pressed(letter), ms + 200);
+        (at, text(screen))
+    };
+    let (at, shown) = click_and_type(10_010, 'n');
+    assert!(at.1 > before.1, "{at:?} {before:?}\n{shown}");
+    assert!(shown.contains("fix the uploadn"), "{shown}");
+    // Once it has stood still, a click counts.
+    let (_, shown) = click_and_type(11_000, 'o');
+    assert!(shown.contains("fix othe uploadn"), "{shown}");
+}
