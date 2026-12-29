@@ -1436,7 +1436,8 @@ fn the_preview_answers_the_item_that_it_shows() {
 fn a_long_command_breaks_before_what_runs_next() {
     let request = |need: &Need, width| -> Vec<String> {
         let rows = super::request(need, width).into_iter();
-        rows.map(|row| Line::new("", vec![row]).text()).collect()
+        rows.map(|(row, _)| Line::new("", vec![row]).text())
+            .collect()
     };
     let check = "./scripts/check.sh --env staging";
     let mut need = keys();
@@ -1691,7 +1692,7 @@ fn the_lines_of_an_edit_have_their_own_colors() {
     need.text = "Edit file: README.md\n 9  fn a() {\n10 -    old\n10 +    new\n 1 -old\n+x".into();
     let tones: Vec<_> = super::request(&need, 60)
         .iter()
-        .map(|row| match row {
+        .map(|(row, _)| match row {
             Piece::Text { tone, .. } => *tone,
             _ => Tone::Dim,
         })

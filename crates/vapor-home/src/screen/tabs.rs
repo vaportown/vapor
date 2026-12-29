@@ -91,9 +91,7 @@ impl Screen {
                 };
                 lines = Head::of(page).rows(self.columns.main.width, false, false);
                 let width = usize::from(self.columns.main.width);
-                for text in crate::view::wrap(hint, width, 0) {
-                    lines.push(Line::new("empty", vec![Piece::new(Tone::Dim, text)]));
-                }
+                lines.extend(Line::flow("empty", Tone::Dim, hint, width));
             }
             (which, lines)
         };

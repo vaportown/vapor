@@ -8,7 +8,7 @@ use crate::cursor::{Field, Typed};
 use crate::ends;
 use crate::files::Found;
 use crate::names::{Word, last, words};
-use crate::view::{CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut, wrap};
+use crate::view::{CellWidth, Code, Cx, Key, Line, Piece, Tap, Tone, cut};
 use crate::{curve, usage};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
@@ -1162,14 +1162,8 @@ pub(crate) fn thumb(cx: &Cx) -> Option<Line> {
 /// the curves go first.
 pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     let choice = pick.choice(home);
-    let mut lines: Vec<_> = wrap(&words(&choice), cx.width.into(), 0)
-        .into_iter()
-        .map(|text| Line::new("", vec![Piece::new(Tone::Title, text)]))
-        .collect();
-    let about = |text: &str| {
-        let rows = wrap(text, cx.width.into(), 0).into_iter();
-        rows.map(|row| Line::new("", vec![Piece::new(Tone::Dim, row)]))
-    };
+    let mut lines = Line::flow("", Tone::Title, &words(&choice), cx.width.into());
+    let about = |text: &str| Line::flow("", Tone::Dim, text, cx.width.into()).into_iter();
     if let Some(reason) = blocked(home) {
         return about(reason).chain(about(check_command(home))).collect();
     }

@@ -4,7 +4,7 @@
 use super::*;
 use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
-use crate::view::Tap;
+use crate::view::{Join, Tap, flow};
 use vapor_proto::home::{Moment, MomentKind, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
@@ -13,7 +13,7 @@ use vapor_proto::work::{Card, Subject};
 pub(super) struct Cache {
     stamp: Option<(u64, u64, Page, u16)>,
     work: Vec<Card>,
-    rows: Vec<(Tone, String)>,
+    rows: Vec<(Tone, String, Join)>,
 }
 
 impl Cache {
@@ -23,12 +23,13 @@ impl Cache {
         }
         if !title.is_empty() {
             if !self.rows.is_empty() {
-                self.rows.push((Tone::Dim, String::new()));
+                self.rows.push((Tone::Dim, String::new(), Join::Line));
             }
-            self.rows.push((Tone::Name, title.to_owned()));
+            self.rows.push((Tone::Name, title.to_owned(), Join::Line));
         }
+        let rows = flow(text, width, 0).into_iter();
         self.rows
-            .extend(wrap(text, width, 0).into_iter().map(|s| (Tone::Text, s)));
+            .extend(rows.map(|(row, join)| (Tone::Text, row, join)));
     }
 
     fn read(&mut self, page: Page, session: &Session, home: &Home, cx: &Cx) {
@@ -89,8 +90,9 @@ impl Cache {
                 }
                 // Requests stay first. The activity tab has room for every detail.
                 let tab = if cx.width < 35 { "Log" } else { "Activity" };
+                let work = crate::work::summary(&self.work, width, tab).into_iter();
                 self.rows
-                    .extend(crate::work::summary(&self.work, width, tab));
+                    .extend(work.map(|(tone, text)| (tone, text, Join::Line)));
                 let start = asked.max(said).map_or(0, |i| i + 1);
                 if let Some(update) = moments[start..]
                     .iter()
@@ -286,7 +288,7 @@ impl Screen {
         let question = session.and_then(|s| tiles::need(s, &self.home));
         let available = self.away.is_none() && !self.missed;
         let editing = self.paste_notice.is_none() && draft.pending.is_none();
-        let says = self.selection.says(&draft.field).filter(|_| editing);
+        let says = self.selection.says(editing.then_some(&draft.field));
         let notice = if let Some(says) = &says {
             says.as_str()
         } else if self.paste_notice.is_some() {
@@ -331,7 +333,7 @@ impl Screen {
                     0..0,
                     few(&note, usize::from(cx.width), 3)
                         .into_iter()
-                        .map(|s| words(Tone::Caution, s)),
+                        .map(|(s, join)| words(Tone::Caution, s).joined(join)),
                 );
             }
         } else {
@@ -410,7 +412,9 @@ impl Screen {
             }
             let mut label = Vec::new();
             let mut tone = Tone::Dim;
-            if let Some(p) = &draft.pending {
+            if says.is_some() {
+                tone = Tone::Text;
+            } else if let Some(p) = &draft.pending {
                 if !available || p.progress == Progress::Unconfirmed {
                     tone = Tone::Caution;
                 } else if self.paste_notice.is_none() {
@@ -419,8 +423,6 @@ impl Screen {
                 }
             } else if notice == SUBMITTED {
                 tone = Tone::Good;
-            } else if says.is_some() {
-                tone = Tone::Text;
             }
             label.push(Piece::new(tone, notice));
             let wide_note = buttons
@@ -490,8 +492,11 @@ impl Screen {
         for (y, line) in (0..top).zip(head) {
             add(y, line);
         }
-        for (y, (tone, text)) in (top..bottom).zip(reader.cache.rows.iter().skip(reader.offset)) {
-            add(y, words(*tone, text));
+        let rows = reader.cache.rows.iter().enumerate().skip(reader.offset);
+        for (y, (nth, (tone, text, join))) in (top..bottom).zip(rows) {
+            let nth = Some(nth);
+            let line = words(*tone, text).joined(*join);
+            add(y, Line { nth, ..line });
         }
         // The reply field stays mounted. Only use rows left after the conversation.
         if let Some(card) = attachment {

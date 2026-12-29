@@ -15,8 +15,8 @@ use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, LIST, Line, Part, Piece, Then, Tiles,
-    Tone, Which, cut, wrap,
+    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Join, Key, LIST, Line, Part, Piece, Then,
+    Tiles, Tone, Which, cut, flow,
 };
 use crate::{controls, first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
@@ -35,6 +35,7 @@ mod idle;
 mod letters;
 mod panels;
 mod preview;
+mod reading;
 mod sections;
 mod selection;
 mod tabs;
@@ -998,11 +999,24 @@ impl Screen {
     /// The frame is laid out in the place of the last one. If the person saw that one, a tap can
     /// be about it.
     fn replaced(&mut self, last: Frame) {
+        self.reread();
         let targets = self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
         if self.shown_at.take().is_some() {
             self.before = Some((last, targets));
         }
+    }
+
+    /// The frame before this one, if the person hadn't seen this one yet at that time.
+    fn unseen(&self, arrived: u64) -> Option<&(Frame, Targets)> {
+        let unseen = self.shown_at.is_none_or(|at| arrived < at);
+        self.before.as_ref().filter(|_| unseen)
+    }
+
+    /// The frame that the person saw at that time, and what a tap there did.
+    fn seen(&self, arrived: u64) -> (&Frame, &Targets) {
+        let before = self.unseen(arrived).map(|(f, t)| (f, t));
+        before.unwrap_or((&self.frame, &self.targets))
     }
 
     /// Lays out what has changed. The person saw the rows as they were before a new second, so it
@@ -1102,8 +1116,9 @@ impl Screen {
         let mut words = Vec::new();
         let mut say = |key: &str, tone, text: &str| {
             let rows = few(text, width, most).into_iter();
-            words.extend(rows.map(|row| Line {
+            words.extend(rows.map(|(row, join)| Line {
                 tap: (key == END_PASTE).then(|| crate::view::Tap(END_PASTE.into())),
+                join,
                 ..Line::new(key, vec![Piece::new(tone, row)])
             }));
             if key == queue::FINISHED
@@ -2479,9 +2494,8 @@ impl Screen {
         self.still_until = self.ms + HOLD;
         self.touched = true;
         // The rows may have moved since the frame that the person saw. The tap is about that one.
-        let unseen = self.shown_at.is_none_or(|at| arrived < at);
-        let before = self.before.as_ref().filter(|_| unseen);
-        let (frame, targets) = before.map_or((&self.frame, &self.targets), |(f, t)| (f, t));
+        let before = self.unseen(arrived);
+        let (frame, targets) = self.seen(arrived);
         let hit = targets::hit(frame, col, row);
         let empty = hit
             .is_none()
@@ -3447,11 +3461,11 @@ fn heading(lines: &[Line]) -> usize {
 }
 
 /// The words in at most this many rows.
-fn few(words: &str, width: usize, most: usize) -> Vec<String> {
-    let mut rows = wrap(words, width, 0);
+fn few(words: &str, width: usize, most: usize) -> Vec<(String, Join)> {
+    let mut rows = flow(words, width, 0);
     if rows.len() > most {
         rows.truncate(most);
-        if let Some(last) = rows.last_mut() {
+        if let Some((last, _)) = rows.last_mut() {
             *last = cut(&format!("{last}…"), width);
         }
     }

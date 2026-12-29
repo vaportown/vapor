@@ -6,7 +6,7 @@
 
 use crate::fit::Token;
 use crate::picker::{self, Pick};
-use crate::view::{Code, Cx, Did, Foot, Line, Piece, Tap, Then, Tone, wrap};
+use crate::view::{Code, Cx, Did, Foot, Line, Piece, Tap, Then, Tone, flow};
 use vapor_core::strength;
 use vapor_proto::ProviderKind;
 use vapor_proto::connection::{ConnectionDefault, Selection};
@@ -206,10 +206,7 @@ pub(crate) fn result(home: &Home, edit: &DefaultEdit) -> String {
 }
 
 fn lines(text: &str, tone: Tone, cx: &Cx) -> Vec<Line> {
-    wrap(text, cx.width.into(), 0)
-        .into_iter()
-        .map(|row| Line::new(OPEN, vec![Piece::new(tone, row)]))
-        .collect()
+    Line::flow(OPEN, tone, text, cx.width.into())
 }
 
 pub(crate) const REVIEW: &str = "connection/review/";
@@ -746,7 +743,7 @@ impl Menu {
             for (line, text) in row.text.lines().enumerate() {
                 let prefix = if line == 0 { mark } else { "    " };
                 let text = format!("{prefix}{text}");
-                for part in wrap(&text, cx.width.into(), 4) {
+                for (part, join) in flow(&text, cx.width.into(), 4) {
                     let tone = if line > 0 {
                         Tone::Dim
                     } else if row.on {
@@ -757,6 +754,7 @@ impl Menu {
                     out.push(Line {
                         marked: cx.focused && Some(i) == index && out.len() == start,
                         tap: Some(Tap(row.key.clone())),
+                        join,
                         ..Line::new(&row.key, vec![Piece::new(tone, part)])
                     });
                 }

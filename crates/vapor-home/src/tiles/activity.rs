@@ -216,11 +216,7 @@ pub(super) fn preview(moments: &[Moment], width: usize, room: usize) -> Vec<Line
             rows.push(Line::heading("", title));
         }
         let limit = left.saturating_sub(needed + header).clamp(1, max);
-        rows.extend(
-            said(message, width, limit)
-                .into_iter()
-                .map(|s| words(Tone::Text, s)),
-        );
+        rows.extend(said(message, width, limit, Tone::Text));
     }
     let left = room.saturating_sub(rows.len() + tool_rows);
     rows.extend(active.grid(width, left.min(5)));
@@ -239,11 +235,7 @@ pub(super) fn tile(moments: &[Moment], width: usize, room: usize, ink: Tone) -> 
         if left == 0 {
             break;
         }
-        rows.extend(
-            said(m, width, left.min(3))
-                .into_iter()
-                .map(|s| words(ink, s)),
-        );
+        rows.extend(said(m, width, left.min(3), ink));
     }
     rows.extend(active.calls(width, room.saturating_sub(rows.len())));
     rows.extend(active.grid(width, room.saturating_sub(rows.len())));

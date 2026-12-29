@@ -15,8 +15,8 @@ use crate::dictation::{Dictation, End, Taps};
 use crate::fit::{self, Token};
 use crate::tiles;
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Key, Line, Part, Piece, Stick,
-    Tap, Then, Tone, Which, age, wrap,
+    CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Join, Key, Line, Part, Piece,
+    Stick, Tap, Then, Tone, Which, age, flow, wrap,
 };
 use crate::voice::{State, Voice};
 use serde_json::Value;
@@ -169,7 +169,7 @@ impl Choice {
 struct Shown<'a> {
     need: &'a Need,
     /// The rows of the request, and under them what its client says about it.
-    text: Vec<Piece>,
+    text: Vec<(Piece, Join)>,
     /// Only the first rows of it stand here.
     cut: bool,
     choices: Vec<Choice>,
@@ -224,18 +224,19 @@ pub(crate) fn version(need: &Need) -> (String, String) {
 
 /// All rows of a request. A long line of a command breaks before `&&`, `||`, and `|` first, and
 /// goes on further in, so that nobody takes the rest of it for a line of its own.
-fn request(need: &Need, width: usize) -> Vec<Piece> {
+fn request(need: &Need, width: usize) -> Vec<(Piece, Join)> {
     let mut rows = Vec::new();
     let asks = need.kind == NeedKind::Permission;
     for line in need.text.lines() {
         let line = line.replace('\t', "    ");
         let tone = if asks { changed(&line) } else { Tone::Text };
-        let mut add = |text: &str, hang| {
-            let parts = wrap(text, width, hang).into_iter();
-            rows.extend(parts.map(|part| Piece::new(tone, part)));
+        let mut add = |text: &str, hang, first| {
+            let parts = flow(text, width, hang).into_iter().enumerate();
+            let parts = parts.map(|(n, (part, join))| (part, if n == 0 { first } else { join }));
+            rows.extend(parts.map(|(part, join)| (Piece::new(tone, part), join)));
         };
         if !asks || line.width() <= width {
-            add(&line, 0);
+            add(&line, 0, Join::Line);
             continue;
         }
         let mut text = line.trim_start_matches(' ').to_owned();
@@ -244,8 +245,12 @@ fn request(need: &Need, width: usize) -> Vec<Piece> {
             text = text.replace(&format!(" {sign} "), &format!("\n{sign} "));
         }
         for (n, part) in text.lines().enumerate() {
-            let own = if n == 0 { own } else { own + 4 };
-            add(&format!("{:own$}{part}", ""), own + 4);
+            let (own, join) = if n == 0 {
+                (own, Join::Line)
+            } else {
+                (own + 4, Join::Space)
+            };
+            add(&format!("{:own$}{part}", ""), own + 4, join);
         }
     }
     rows
@@ -641,8 +646,8 @@ fn row(need: &Need, text: Piece) -> Line {
 /// Why Vapor left it to the person.
 fn held(need: &Need, cx: &Cx) -> Vec<Line> {
     let why = need.held.iter();
-    let why = why.flat_map(|why| wrap(&format!("held: {why}"), cx.width.into(), 2));
-    why.map(|why| row(need, Piece::new(Tone::Caution, why)))
+    let why = why.flat_map(|why| flow(&format!("held: {why}"), cx.width.into(), 2));
+    why.map(|(why, join)| row(need, Piece::new(Tone::Caution, why)).joined(join))
         .collect()
 }
 
@@ -659,9 +664,10 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
     let mut lines = Vec::new();
     // The queue and the heading cut a long title, so here is the place to read it.
     if need.from.width() > headroom(need, cx.width + INDENT, cx.now) {
-        let names = tiles::start(&need.from, width, 3).into_iter();
-        lines.extend(names.map(|name| Line {
+        let names = tiles::begin(&need.from, width, 3, 0).into_iter();
+        lines.extend(names.map(|(name, join)| Line {
             stick: Stick::Top,
+            join,
             ..row(need, Piece::new(Tone::Title, name))
         }));
     }
@@ -674,8 +680,8 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
     if !lines.is_empty() {
         lines.push(Line::blank());
     }
-    let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
-    let about = about.map(|text| row(need, Piece::new(Tone::Text, text)));
+    let about = need.detail.iter().flat_map(|about| flow(about, width, 0));
+    let about = about.map(|(text, join)| row(need, Piece::new(Tone::Text, text)).joined(join));
     let mut why: Vec<_> = about.collect();
     if !why.is_empty() {
         why.push(Line::blank());
@@ -686,7 +692,7 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, Cow<'a, [Momen
         ..*cx
     };
     let request = request(need, ground.width.into()).into_iter();
-    let request = request.map(|text| row(need, text));
+    let request = request.map(|(text, join)| row(need, text).joined(join));
     let edge = || std::iter::once(Line::blank());
     let request = held(need, &ground).into_iter().chain(request);
     let request = edge().chain(request).chain(edge());
@@ -876,8 +882,8 @@ impl Queue {
 
     fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
         let width = usize::from(cx.width);
-        let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
-        let about = about.map(|row| Piece::new(Tone::Dim, row));
+        let about = need.detail.iter().flat_map(|about| flow(about, width, 0));
+        let about = about.map(|(row, join)| (Piece::new(Tone::Dim, row), join));
         let mut shown = Shown {
             need,
             text: request(need, width).into_iter().chain(about).collect(),
@@ -1174,13 +1180,13 @@ impl Queue {
         let note = note.or_else(|| self.unheard.clone()).filter(|_| writes);
         let note = note
             .iter()
-            .flat_map(|note| wrap(note, usize::from(cx.width), 0));
+            .flat_map(|note| flow(note, usize::from(cx.width), 0));
         let mut note: Vec<Line> = note
-            .map(|words| row(need, Piece::new(Tone::Text, words)))
+            .map(|(words, join)| row(need, Piece::new(Tone::Text, words)).joined(join))
             .collect();
         if writes && self.unheard.is_some() && self.voice.microphone_denied() {
-            for words in wrap(crate::voice::MICROPHONE_WHY, usize::from(cx.width), 0) {
-                note.push(row(need, Piece::new(Tone::Dim, words)));
+            for (words, join) in flow(crate::voice::MICROPHONE_WHY, cx.width.into(), 0) {
+                note.push(row(need, Piece::new(Tone::Dim, words)).joined(join));
             }
             let cue = if cx.width >= 34 {
                 vec![
@@ -1263,7 +1269,8 @@ impl Queue {
             (true, false) => START,
         };
         let text = shown.text[..shows].iter().cloned();
-        let mut text: Vec<_> = text.map(|text| row(need, text)).collect();
+        let text = text.map(|(text, join)| row(need, text).joined(join));
+        let mut text: Vec<_> = text.collect();
         if shown.cut && !alone {
             // They are in the preview.
             let more = format!("{} more lines", all - shows);
@@ -1328,11 +1335,12 @@ impl Queue {
             key: format!("{name} held"),
             ..line
         }));
-        for (n, text) in shown.text.into_iter().enumerate() {
+        for (n, (text, join)) in shown.text.into_iter().enumerate() {
             lines.push(Line {
                 key: format!("{name}/{}", n / size * size),
                 marked: cx.focused && n == at,
                 tap: None,
+                join,
                 ..row(need, text)
             });
         }
@@ -1366,8 +1374,8 @@ impl Part for Queue {
                 ..Line::new(key, vec![piece])
             };
             let mut lines = vec![close(FINISHED, Piece::new(Tone::Title, from))];
-            for text in wrap(NOTICE, cx.width.into(), 0) {
-                lines.push(close(FINISHED, Piece::new(Tone::Dim, text)));
+            for (text, join) in flow(NOTICE, cx.width.into(), 0) {
+                lines.push(close(FINISHED, Piece::new(Tone::Dim, text)).joined(join));
             }
             // The last row tells the person what Esc does.
             lines.last_mut().unwrap().asks = true;

@@ -27,8 +27,8 @@ use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
 use crate::tiles;
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
-    age, wrap,
+    CellWidth, Code, Cx, Did, Foot, From, Head, Join, Key, Line, Part, Piece, Tap, Then, Tone,
+    Which, age, flow,
 };
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_core::usage_outlook::{LATE, series};
@@ -627,9 +627,9 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
     let rows = facts.into_iter().flat_map(|(label, says, tone)| {
         let rows = phrases(&says, width.saturating_sub(LABEL)).into_iter();
         let labels = std::iter::once(label.to_owned()).chain(std::iter::repeat(String::new()));
-        labels.zip(rows).map(move |(label, row)| {
+        labels.zip(rows).map(move |(label, (row, join))| {
             let label = Piece::new(Tone::Dim, format!("{label:<LABEL$}"));
-            Line::new("", vec![label, Piece::new(tone, row)])
+            Line::new("", vec![label, Piece::new(tone, row)]).joined(join)
         })
     });
     rows.collect()
@@ -760,8 +760,8 @@ fn morning(now: Secs, utc_offset: i32) -> Secs {
 
 /// The text in rows that end at a comma, so a number stays beside what it says. Where that
 /// takes more rows, it breaks at any space.
-fn phrases(text: &str, width: usize) -> Vec<String> {
-    let rows = wrap(text, width, 0);
+fn phrases(text: &str, width: usize) -> Vec<(String, Join)> {
+    let rows = flow(text, width, 0);
     let mut parts: Vec<String> = Vec::new();
     for part in text.split_inclusive(", ") {
         match parts.last_mut() {
@@ -769,8 +769,11 @@ fn phrases(text: &str, width: usize) -> Vec<String> {
             _ => parts.push(part.into()),
         }
     }
-    let parts: Vec<_> = parts.iter().map(|row| row.trim_end().to_owned()).collect();
-    let fits = parts.iter().all(|row| row.width() <= width);
+    let parts = parts.iter().enumerate();
+    let parts: Vec<_> = parts
+        .map(|(n, row)| (row.trim_end().to_owned(), Join::nth(n)))
+        .collect();
+    let fits = parts.iter().all(|(row, _)| row.width() <= width);
     if fits && parts.len() == rows.len() && !text.contains('\n') {
         parts
     } else {
@@ -782,7 +785,7 @@ fn phrases(text: &str, width: usize) -> Vec<String> {
 fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
     let rows = phrases(text, width).into_iter();
     let rows = rows.filter(|_| !text.is_empty());
-    rows.map(|row| Line::new("", vec![Piece::new(tone, row)]))
+    rows.map(|(row, join)| Line::new("", vec![Piece::new(tone, row)]).joined(join))
         .collect()
 }
 

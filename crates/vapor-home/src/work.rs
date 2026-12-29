@@ -4,7 +4,7 @@
 //! [work.request] Read-only lines in the detail that owns the work.
 //! Keep the order of the feed. Nothing here adds an action or a request.
 
-use crate::view::{CellWidth, Tone, cut, wrap};
+use crate::view::{CellWidth, Join, Tone, cut, flow};
 use vapor_proto::work::Card;
 
 fn fields(card: &Card) -> [(Tone, String); 3] {
@@ -42,11 +42,12 @@ pub(crate) fn summary(cards: &[Card], width: usize, tab: &str) -> Vec<(Tone, Str
 pub(crate) fn details<'a>(
     cards: impl IntoIterator<Item = &'a Card>,
     width: usize,
-) -> Vec<(Tone, String)> {
+) -> Vec<(Tone, String, Join)> {
     let mut rows = Vec::new();
     for card in cards {
         for (tone, text) in fields(card) {
-            rows.extend(wrap(&text, width, 0).into_iter().map(|s| (tone, s)));
+            let text = flow(&text, width, 0).into_iter();
+            rows.extend(text.map(|(row, join)| (tone, row, join)));
         }
     }
     rows

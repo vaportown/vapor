@@ -7,7 +7,7 @@
 use crate::columns::Wall;
 use crate::curve::Slice;
 use crate::grid::Safe;
-use crate::view::{Form, Ground, Line, Mark, Metadata, Piece, Stick, Tap, Tone, Which};
+use crate::view::{Form, Ground, Join, Line, Mark, Metadata, Piece, Stick, Tap, Tone, Which};
 use std::iter::repeat_n;
 use std::ops::Range;
 
@@ -143,6 +143,8 @@ pub struct Row {
     pub more: bool,
     pub form: Form,
     pub lit: bool,
+    pub join: Join,
+    pub nth: Option<usize>,
     pub ground: Ground,
     /// The ground lies behind the whole tile, also behind its marks.
     pub wide: bool,
@@ -405,6 +407,7 @@ impl Frame {
                     key: place.key.clone(),
                     marked: row == place.top && at == Some(place.key.as_str()),
                     tap: line.tap.or_else(|| whole.clone()),
+                    nth: Some(row - place.top),
                     ..line
                 };
                 put(first.column(place.column), y, line, place.rows <= LOW, cut);
@@ -616,6 +619,8 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         more: line.more,
         form: line.form,
         lit: line.lit,
+        join: line.join,
+        nth: line.nth,
         ground: line.ground,
         wide: false,
         shown: false,
@@ -820,6 +825,9 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
     let (top, mut list): (Vec<_>, Vec<_>) = list
         .into_iter()
         .partition(|(_, l)| open && l.stick == Stick::Top);
+    for (nth, (_, line)) in list.iter_mut().enumerate() {
+        line.nth = Some(nth);
+    }
     let whole = top.into_iter().map(|row| (row, Cut::default()));
     let mut shown: Vec<_> = whole.take(room).collect();
     let room = room - shown.len();
@@ -907,7 +915,8 @@ fn view(list: Vec<Placed>, room: usize, open: bool, scroll: &mut Scroll) -> View
     };
     let pages = crate::controls::Pages::new(list.len(), room, at);
     shown.extend(list.into_iter().skip(at).zip(cuts));
-    if let Some(heading) = heading {
+    if let Some(mut heading) = heading {
+        heading.1.nth = None;
         shown[from] = (heading, Cut::default());
     }
     Viewport {

@@ -67,6 +67,15 @@ fn screen(cols: u16, rows: u16, view: &View) -> Screen {
     s
 }
 
+/// A view, open at the notes about one of its rows.
+pub(in crate::screen) fn notes(cols: u16) -> Screen {
+    let mut view = item(false);
+    let mut s = screen(cols, 40, &view);
+    open(&mut s, &mut view);
+    tap(&mut s, "row/search");
+    s
+}
+
 fn draw(s: &mut Screen) -> String {
     let rows = s.rows;
     Canvas::new(s.frame(), rows, &Theme::default()).grid.text()
@@ -367,12 +376,15 @@ fn the_same_reader_handles_split_terminal_taps_and_kitty_bars() {
         panic!("{}", draw(&mut screen))
     };
     // The blank line below a narrow row belongs to the same finger target.
-    let bytes = format!("\x1b[<0;{};{}M", col + 1, row + 2);
+    let (x, y) = (col + 1, row + 2);
+    let bytes = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
     for b in bytes.bytes() {
         parser.feed(&[b], &mut keys);
     }
-    assert_eq!(keys.len(), 1);
-    send(&mut screen, keys.pop().unwrap());
+    assert_eq!(keys.len(), 2, "the button goes down and up");
+    for key in keys.drain(..) {
+        send(&mut screen, key);
+    }
     respond(&mut screen, &mut view);
     let rich = Theme {
         pictures: true,

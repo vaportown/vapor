@@ -12,7 +12,7 @@
 //! stands only where a person would put it: never inside a letter made of several code
 //! points, and never inside a folded paste.
 
-use crate::select::{Grain, word_at};
+use crate::select::{Grain, span, word_at};
 use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone};
 use serde::{Deserialize, Serialize};
 use std::{borrow::Cow, collections::VecDeque, mem, ops::Range};
@@ -139,6 +139,14 @@ pub(crate) struct Cut {
 }
 
 impl Cut {
+    /// Words that were copied from somewhere else on the screen. A long quote is a label.
+    pub(crate) fn quote(text: String) -> Self {
+        Self {
+            bit: Bit::folded(text),
+            of: None,
+        }
+    }
+
     pub(crate) fn text(&self) -> &str {
         &self.bit.text
     }
@@ -710,11 +718,7 @@ impl Field {
         let Held { part, grain, .. } = held.clone();
         self.hold(self.view.width, self.view.rows);
         let here = self.taken(self.under(to, cell), grain);
-        let (from, at) = if here.start < part.start {
-            (part.end, here.start)
-        } else {
-            (part.start, here.end.max(part.end))
-        };
+        let (from, at) = span(&part, &here);
         let was = (self.from, self.at);
         (self.from, self.at, self.column) = (Some(from), at, None);
         was != (self.from, self.at)

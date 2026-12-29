@@ -110,11 +110,13 @@ impl Sessions {
         let wrap = cx.rows > 1 + u16::from(found.is_some());
         let mut rows = tiles::label(session, title, home, cx, labels, Tone::Title, wrap);
         let room = usize::from(cx.rows).saturating_sub(rows.len()).min(2);
-        let about = match found {
-            Some(line) => line.rows(Tone::Dim, width, room),
-            None => tiles::subtitle(session, home, cx, room, Tone::Dim),
-        };
-        rows.extend(about.into_iter().map(tiles::row));
+        match found {
+            Some(line) => {
+                let about = line.rows(Tone::Dim, width, room).into_iter();
+                rows.extend(about.map(|(row, join)| tiles::row(row).joined(join)));
+            }
+            None => rows.extend(tiles::subtitle(session, home, cx, room, Tone::Dim)),
+        }
         tiles::low(session, rows, cx)
     }
 

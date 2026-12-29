@@ -7,7 +7,7 @@ use super::*;
 use crate::cursor::Field;
 use unicode_width::UnicodeWidthStr;
 
-type Cell = (u16, u16);
+pub(super) type Cell = (u16, u16);
 
 /// Each place where a person writes, with the text cursor in an empty field. A new one belongs
 /// in this list.
@@ -141,15 +141,15 @@ fn marked(screen: &mut Screen) -> String {
     rows.collect::<Vec<_>>().join("|")
 }
 
-fn down(screen: &mut Screen, (col, row): Cell, ms: u64) {
+pub(super) fn down(screen: &mut Screen, (col, row): Cell, ms: u64) {
     screen.input(Input::Press { col, row }, ms);
 }
 
-fn drag(screen: &mut Screen, (col, row): Cell, ms: u64) {
+pub(super) fn drag(screen: &mut Screen, (col, row): Cell, ms: u64) {
     screen.input(Input::Drag { col, row }, ms);
 }
 
-fn up(screen: &mut Screen, (col, row): Cell, ms: u64) {
+pub(super) fn up(screen: &mut Screen, (col, row): Cell, ms: u64) {
     screen.input(Input::Release { col, row }, ms);
 }
 
@@ -162,7 +162,7 @@ fn select(screen: &mut Screen, words: &str, ms: u64) {
 }
 
 /// What the screen put on the clipboard since the last time.
-fn copied(screen: &mut Screen) -> Vec<String> {
+pub(super) fn copied(screen: &mut Screen) -> Vec<String> {
     screen.frame();
     let copies = screen
         .effects()
@@ -174,7 +174,7 @@ fn copied(screen: &mut Screen) -> Vec<String> {
     copies.collect()
 }
 
-fn key(screen: &mut Screen, code: Code, ctrl: bool, ms: u64) {
+pub(super) fn key(screen: &mut Screen, code: Code, ctrl: bool, ms: u64) {
     screen.input(
         Input::Key(Key {
             ctrl,
@@ -477,4 +477,4 @@ fn ctrl_c_copies_the_selection_then_clears_the_prompt_and_then_quits() {
     assert_eq!(copy(5_500), (0, 1, String::new()));
 }
 
-const NONE: [&str; 0] = [];
+pub(super) const NONE: [&str; 0] = [];

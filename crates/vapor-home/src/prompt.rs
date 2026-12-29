@@ -19,7 +19,8 @@ use crate::openrouter::launch::Check;
 use crate::openrouter::{Reader, Search};
 use crate::picker::{self, Folders, Hit, Pick, Route, around};
 use crate::view::{
-    Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
+    Code, Cx, Did, Foot, Head, Join, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut,
+    flow,
 };
 use crate::voice::Voice;
 use serde::de::DeserializeOwned;
@@ -1632,22 +1633,22 @@ impl News {
     }
 
     /// The words, broken where the pane ends.
-    fn rows(&self, cx: &Cx) -> Vec<String> {
+    fn rows(&self, cx: &Cx) -> Vec<(String, Join)> {
         let keys = picker::width(&self.keys());
         let sign = usize::from(self.sign.is_some()) * 2;
         let gap = if keys > 0 { 2 } else { 0 };
         let room = usize::from(cx.width).saturating_sub(sign + gap + keys);
-        let mut rows = wrap(&self.words, room, 0);
+        let mut rows = flow(&self.words, room, 0);
         if rows.len() > ROWS {
             rows.truncate(ROWS);
-            let last = &mut rows[ROWS - 1];
+            let (last, _) = &mut rows[ROWS - 1];
             *last = cut(&format!("{last}…"), room);
         }
         rows
     }
 
     fn lines(&self, cx: &Cx) -> Vec<Line> {
-        let line = |(i, row): (usize, String)| {
+        let line = |(i, (row, join)): (usize, (String, Join))| {
             let sign = self.sign.iter().flat_map(|sign| match i {
                 0 => [sign.clone(), Piece::new(Tone::Dim, " ")],
                 _ => [Piece::new(Tone::Dim, " "), Piece::new(Tone::Dim, " ")],
@@ -1656,14 +1657,14 @@ impl News {
             Line {
                 tap: self.opens.then(|| Tap(Hit::Open.tap())),
                 right: if i == 0 { self.keys() } else { Vec::new() },
+                join,
                 ..Line::new("said", left)
             }
         };
         let mut lines: Vec<Line> = self.rows(cx).into_iter().enumerate().map(line).collect();
         if self.microphone {
-            for row in wrap(crate::voice::MICROPHONE_WHY, usize::from(cx.width), 0) {
-                lines.push(Line::new("said", vec![Piece::new(Tone::Dim, row)]));
-            }
+            let why = crate::voice::MICROPHONE_WHY;
+            lines.extend(Line::flow("said", Tone::Dim, why, cx.width.into()));
             let cue = if cx.width >= 30 {
                 vec![
                     Piece::new(Tone::Dim, "Microphone  "),
@@ -1896,11 +1897,9 @@ impl Part for Prompt {
             && news.is_none()
             && let Some(reason) = defaults::notice(&pick, home)
         {
-            for row in wrap(&reason, cx.width.into(), 0) {
-                lines.push(Line::new(
-                    "default",
-                    vec![Piece::tap(Tone::Caution, row, Hit::Models.tap())],
-                ));
+            for (row, join) in flow(&reason, cx.width.into(), 0) {
+                let row = Piece::tap(Tone::Caution, row, Hit::Models.tap());
+                lines.push(Line::new("default", vec![row]).joined(join));
             }
         }
         if !in_foot && let Some(news) = news {

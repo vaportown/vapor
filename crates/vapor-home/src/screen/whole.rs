@@ -758,14 +758,22 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
                 screen.scroll.free || screen.tiles.scroll.free || screen.missions.scroll.free || screen.help.is_some()
             };
             screen.stale = true;
+            let reads = screen.selection.reads();
             let frame = screen.frame();
             prop_assert_eq!(&kept, frame);
             let shown = Canvas::new(frame, rows, &theme).grid.text();
-            // Only the field that somebody types in shows a selection, and all of it at once.
+            // One text at a time shows a selection: the field that somebody types in, and all of
+            // it at once, or a text to read, in its own column.
             let typed = frame.rows.iter().find(|row| row.cursor.is_some());
+            let mut column = None;
             for row in frame.rows.iter().filter(|row| row.selected.is_some()) {
-                prop_assert_eq!(typed.map(Row::item), Some(row.item()), "{:?}", so_far);
-                prop_assert!(typed.is_some_and(|typed| typed.selected.is_some()), "{:?}", so_far);
+                if reads {
+                    let here = (row.region, row.margins.from);
+                    prop_assert_eq!(*column.get_or_insert(here), here, "{:?}", so_far);
+                } else {
+                    prop_assert_eq!(typed.map(Row::item), Some(row.item()), "{:?}", so_far);
+                    prop_assert!(typed.is_some_and(|typed| typed.selected.is_some()), "{:?}", so_far);
+                }
                 prop_assert!(row.selected.iter().all(|part| part.end <= row.margins.end()));
             }
             if cols >= 20 && rows >= 8 && !freely {
@@ -3455,6 +3463,7 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
 }
 
 mod columns;
+mod reading;
 mod replies;
 mod selection;
 mod updates;
