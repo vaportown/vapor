@@ -14493,34 +14493,47 @@ cat handoffs/* >> received 2>/dev/null || :
     // [limit.switch]
     /// The person looks at the transcript of an agent when Claude Code 2.1.358 reaches its limit.
     /// The empty editor writes to that agent then, and the session goes on elsewhere all the same.
-    /// The client says so below the editor, or, before 2.1.332, only in its record.
+    /// The client says so below the editor, or, before 2.1.332, only in its record. `↓ ↓ Enter`
+    /// opens an agent and leaves the cursor in the list under the editor.
     fn real_pty_claude_limit_moves_a_session_whose_agent_is_open() {
         const NOTICE: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
                               Continuing automatically at 2am · esc to cancel\r\n";
         let history = claude_turn("Look for an empty input.", 1);
-        for (label, hint, notice) in [
+        const HINT: &str = "\x1b[2mMessage @general-purpose…\x1b[22m";
+        const FOCUSED: &str = "\x1b[7mM\x1b[27m\x1b[2message @general-purpose…\x1b[22m";
+        const MODE: &str = "⏵⏵ accept edits on (shift+tab to cycle) · ↓ to manage";
+        for (label, hint, notice, keys, pointer, cursor, recorded) in [
             (
                 "open-agent-notice",
-                "\x1b[7mM\x1b[27m\x1b[2message @general-purpose…\x1b[22m",
+                FOCUSED,
                 NOTICE,
+                MODE,
+                ' ',
+                "\x1b[4;3H",
+                false,
             ),
+            ("open-agent-record", HINT, "", MODE, ' ', "\x1b[4;3H", true),
             (
-                "open-agent-record",
-                "\x1b[2mMessage @general-purpose…\x1b[22m",
-                "",
+                "open-agent-list",
+                HINT,
+                NOTICE,
+                "↑/↓ to select",
+                '❯',
+                "\r",
+                true,
             ),
         ] {
             let task = "Look for empty input";
             let screen = format!(
                 "\x1b[2J\x1b[H⏺ Found no empty input.\r\n\r\n{} {task} ─\r\n❯\u{a0}{hint}\r\n{}\r\n\
-                 {notice}  ⏵⏵ accept edits on (shift+tab to cycle) · ↓ to manage\r\n\r\n  ◯ main\r\n  \
-                 ⏺ general-purpose  {task}   14s · ↑ 52 tokens\x1b[4;3H",
+                 {notice}  {keys}\r\n\r\n  ◯ main\r\n{pointer} \
+                 ⏺ general-purpose  {task}   14s · ↑ 52 tokens{cursor}",
                 "─".repeat(57),
                 "─".repeat(80),
             );
             let session = AtLimit {
                 screen: &screen,
-                recorded: notice.is_empty(),
+                recorded,
                 ..AtLimit::after(&history)
             };
             let (given, limits) = session.run(label);

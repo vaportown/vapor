@@ -8,13 +8,15 @@ use super::*;
 use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_LIMIT_WAIT};
 
 /// `frame` with the hint of an open agent in its empty editor, without the terminal's focus and
-/// with it.
-fn open_agent(frame: &str) -> [String; 2] {
+/// with it. After `↓ ↓ Enter`, the cursor is in the list of agents under the editor.
+fn open_agent(frame: &str) -> [String; 3] {
+    const HINT: &str = "\x1b[2mMessage @reviewer…\x1b[22m";
     [
-        "\x1b[2mMessage @reviewer…\x1b[22m",
-        "\x1b[7mM\x1b[27m\x1b[2message @reviewer…\x1b[22m",
+        format!("{HINT}\x1b[4;3H"),
+        "\x1b[7mM\x1b[27m\x1b[2message @reviewer…\x1b[22m\x1b[4;3H".into(),
+        format!("{HINT}\x1b[9;1H  ◯ main\r\n❯ ⏺ reviewer  Look for empty input\r"),
     ]
-    .map(|hint| format!("{frame}\x1b[4;3H{hint}\x1b[4;3H"))
+    .map(|editor| format!("{frame}\x1b[4;3H{editor}"))
 }
 
 // [limit.switch] [limit.safe] A move to another login loses nothing there. Only a draft would be
@@ -40,10 +42,15 @@ fn only_a_draft_keeps_a_session_with_an_open_agent_at_its_limit() {
         assert!(!limit::nothing_typed(&client, &view, &router, None));
         client.draft_aside = false;
 
-        client.draw(b"\x1b[4;3H\x1b[KLook again.");
-        let view = ScreenView::read(&client);
-        assert!(!view.elsewhere && client.holds_draft(&view), "{frame:?}");
-        assert!(!limit::nothing_typed(&client, &view, &router, None));
+        // The client can show their words above the list as well.
+        client.draw(b"\x1b[s\x1b[4;3H\x1b[KLook again.\x1b[u");
+        for cursor in ["", "\x1b[4;14H\x1b[7;1H\x1b[J\x1b[4;14H"] {
+            client.draw(cursor.as_bytes());
+            let view = ScreenView::read(&client);
+            assert!(!view.elsewhere, "{frame:?}");
+            assert!(!limit::nothing_typed(&client, &view, &router, None));
+        }
+        assert!(client.holds_draft(&ScreenView::read(&client)), "{frame:?}");
     }
 }
 

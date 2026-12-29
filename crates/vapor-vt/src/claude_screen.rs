@@ -12,6 +12,8 @@
 //! cursor shape. A reader that had them could check a little more. Each place where such a check
 //! is missing says so, and why the reading is still safe.
 
+use std::ops::Range;
+
 use crate::rows::{
     above_title_rule, contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words,
     eq_norm_words_iter, hint_clauses, indent, is_blank, is_decorative, is_dialog_hint,
@@ -602,7 +604,14 @@ impl crate::VtScreen {
         self.frame_complete()
             && self.drawn_since_resize()
             && own_words(self, &lines)
+                .or_else(|| words_above_list(self, &lines))
                 .is_some_and(|(row, at)| begin_like(&lines[row][at..], &ELSEWHERE))
+    }
+
+    /// Whether the keys go to the list of agents under that editor. Enter opens an agent there.
+    #[must_use]
+    pub fn claude_lists_agents(&self) -> bool {
+        self.claude_writes_elsewhere() && words_above_list(self, &self.visible_lines()).is_some()
     }
 
     /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
@@ -1010,14 +1019,37 @@ fn begin_like(words: &str, hints: &[&str]) -> bool {
 fn own_words(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize, usize)> {
     let (row, col) = screen.cursor();
     let (top, bottom, _) = composer_bounds(lines)?;
-    let (at, first) = lines.get(row)?.char_indices().nth(col)?;
+    (row == top + 1).then(|| words_from(screen, lines, row..bottom, col))?
+}
+
+/// The same while the cursor points at a row of the list of agents under the editor. `↓` leads
+/// there from an empty editor, and Enter opens an agent without leaving the list.
+fn words_above_list(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize, usize)> {
+    let (row, col) = screen.cursor();
+    let (top, bottom, _) = composer_bounds(lines)?;
+    let mark = |c: &char| c.is_whitespace() || matches!(c, '❯' | '>');
+    let first = lines[top + 1].chars().take_while(mark).count();
+    let pointed = lines.get(row).filter(|line| is_pointer_row(line))?;
+    (row > bottom && indent(pointed) == col)
+        .then(|| words_from(screen, lines, top + 1..bottom, first))?
+}
+
+/// Whether the words of the client stand from `col` on in the first of the `editor`'s rows, and
+/// nothing in the others.
+fn words_from(
+    screen: &crate::VtScreen,
+    lines: &[String],
+    editor: Range<usize>,
+    col: usize,
+) -> Option<(usize, usize)> {
+    let row = editor.start;
+    let (at, first) = lines[row].char_indices().nth(col)?;
     let mark = &lines[row][..at];
-    (row == top + 1
-        && matches!(mark.trim(), "❯" | ">")
+    (matches!(mark.trim(), "❯" | ">")
         && mark.ends_with(char::is_whitespace)
         && first != ' '
         && (screen.dim_from(row, col) || screen.dim_from(row, col + 1))
-        && lines[row + 1..bottom].iter().all(|line| is_blank(line)))
+        && lines[editor].iter().skip(1).all(|line| is_blank(line)))
     .then_some((row, at))
 }
 

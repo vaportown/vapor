@@ -1935,6 +1935,85 @@ mod tests {
         }
     }
 
+    /// Claude Code 2.1.358 after `↓ ↓ Enter`: an agent is open, and the cursor stays in the list of
+    /// agents under the editor. `dot` marks the open one, which the platform decides.
+    fn in_the_list(editor: &str, notice: &str, dot: char) -> VtScreen {
+        let task = "Look for empty input";
+        feed_screen(
+            16,
+            80,
+            &format!(
+                "❯ Look for an empty input.\r\n\r\n⏺ Found no empty input.\r\n\r\n{} {task} ─\r\n\
+                 ❯\u{a0}{editor}\r\n{}\r\n{notice}  ↑/↓ to select\r\n\r\n  ◯ main\r\n❯ {dot} \
+                 general-purpose  {task}   14s · ↑ 52 tokens\r",
+                "─".repeat(57),
+                "─".repeat(80),
+            ),
+        )
+    }
+
+    /// The keys go to the list then, and the editor holds nothing of the person's. So a session at
+    /// its limit can move from there as well.
+    #[test]
+    fn the_list_of_agents_can_have_the_keys() {
+        const LIMIT: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
+                             Continuing automatically at 2am · esc to cancel\r\n";
+        let claude = ProviderKind::ClaudeCode;
+        let hint = |words: &str| format!("\x1b[2m{words}\x1b[22m");
+        for words in [
+            "Message @general-purpose…",
+            "Message @gen…",
+            "Message the team in builds…",
+        ] {
+            for (notice, dot) in [("", '⏺'), (LIMIT, '⏺'), (LIMIT, '●')] {
+                let mut screen = in_the_list(&hint(words), notice, dot);
+                assert!(screen.claude_writes_elsewhere(), "{words:?}");
+                assert!(screen.claude_lists_agents(), "{words:?}");
+                assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
+                assert!(!has_empty_working_composer(claude, &screen), "{words:?}");
+                let mut resized = screen.clone();
+                resized.resize(16, 79);
+                screen.feed(b"\x1b[?2026h");
+                for unsure in [resized, screen] {
+                    assert!(!unsure.claude_writes_elsewhere(), "{words:?}");
+                    assert!(!unsure.claude_lists_agents(), "{words:?}");
+                }
+            }
+        }
+        // No agent is open, somebody's words stand in the editor, or they could be somebody's.
+        let hint_and_more = format!("{} now", hint("Message @reviewer…"));
+        for editor in [
+            "",
+            "Look again.",
+            "Message @reviewer, please.",
+            &hint("run the tests again"),
+            &hint("Taking your message back…"),
+            &hint_and_more,
+            &format!("{}\r\n  Look again.", hint("Message @reviewer…")),
+            "Message @general-purpose…",
+        ] {
+            let screen = in_the_list(editor, LIMIT, '⏺');
+            assert!(!screen.claude_writes_elsewhere(), "{editor:?}");
+            assert!(!screen.claude_lists_agents(), "{editor:?}");
+        }
+        // The cursor tells who has the keys. In the editor, it is the open agent.
+        let open = in_the_list(&hint("Message @reviewer…"), LIMIT, '⏺');
+        for (moved, elsewhere) in [
+            ("\x1b[1C", false),
+            ("\x1b[2C", false),
+            ("\x1b[1A", false),
+            ("\x1b[1A\x1b[2C", false),
+            ("\x1b[6;1H", false),
+            ("\x1b[1;1H", false),
+            ("\x1b[6;3H", true),
+        ] {
+            let mut screen = open.clone();
+            screen.feed(moved.as_bytes());
+            assert_eq!(screen.claude_writes_elsewhere(), elsewhere, "{moved:?}");
+            assert!(!screen.claude_lists_agents(), "{moved:?}");
+        }
+    }
+
     /// Claude Code 2.1.358 holds a message that comes during a turn above its editor. It gives
     /// it to the model with the next tool result, and its editor shows only a hint until then.
     #[test]
