@@ -255,6 +255,57 @@ async fn an_expired_permission_menu_leaves_only_the_session_prompt() {
     assert_eq!(read(&state), generic);
 }
 
+// [queue.changed] Both Mac and Rex identify alerts by request and version.
+#[tokio::test]
+async fn a_permission_keeps_one_version_across_poll_renewals() {
+    let state = state();
+    session(&state, "s1").await;
+    session(&state, "s2").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    let (other, _) = state.tokens().issue("s2", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some("Waiting for you to approve a command"));
+    let mut previous = None;
+    for (id, text) in [
+        (1, "Run cargo test"),
+        (1, "Run cargo test"),
+        (2, "Run cargo build"),
+    ] {
+        let report = shows(Some((id, text)), None);
+        let mut poll = Box::pin(post(&state, wrapper(), &token, menu::PATH, &report));
+        let live = tokio::select! {
+            _ = &mut poll => panic!("the menu ended before an answer"),
+            items = until(&state, |ns| ns[0].reply != wire::Reply::Pane) => items,
+        }
+        .remove(0);
+        assert_eq!(live.kind, NeedKind::Permission);
+        if let Some(before) = previous {
+            assert_eq!(live.seen == before, id == 1);
+        }
+        drop(poll);
+        // A different wrapper can report before this one renews.
+        let mut empty = shows(None, None);
+        empty.session_id = "s2".into();
+        assert_eq!(
+            post(&state, wrapper(), &other, menu::PATH, &empty).await.0,
+            StatusCode::OK
+        );
+        let away = read(&state).remove(0);
+        assert_eq!(away.seen, live.seen);
+        assert_eq!(away.id, live.id);
+        assert!(away.seen.starts_with("permission-"));
+        assert_eq!(away.kind, NeedKind::CheckSession);
+        assert_eq!(away.reply, wire::Reply::Pane);
+        assert_eq!(away.text, vapor_proto::CLIENT_DIALOG);
+        assert!(away.detail.is_none());
+        previous = Some(live.seen);
+    }
+    prompts(&state, "s1", None);
+    prompts(&state, "s1", Some("Waiting for you to approve a command"));
+    let next = read(&state).remove(0);
+    assert_eq!(next.kind, NeedKind::Permission);
+    assert!(!next.seen.starts_with("permission-"));
+}
+
 #[tokio::test]
 async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     let state = state();
@@ -291,7 +342,13 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     };
     let wake = state.home_signal().subscribe();
     drop(first);
-    assert_eq!(read(&state), [generic]);
+    assert_eq!(
+        read(&state),
+        [Need {
+            seen: old[0].seen.clone(),
+            ..generic
+        }]
+    );
     assert!(wake.has_changed().unwrap());
     let stale = answer(
         &state,

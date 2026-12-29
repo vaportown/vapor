@@ -67,6 +67,9 @@ struct Wrapper {
     /// A wrapper can outlive the daemon. Only screens from this registration may answer.
     registration: Option<u128>,
     menu: Option<Menu>,
+    /// [queue.changed] Keep the last displayed number until the session leaves
+    /// this prompt. The command and buttons belong only to the live connection.
+    displayed: Option<u64>,
     /// Its newest report, which is the only one that waits.
     report: PollId,
     asked: Option<Asked>,
@@ -87,7 +90,11 @@ impl Wrapper {
             return None;
         }
         let menu = self.unanswered()?;
-        Some((menu, format!("{:032x}-{}", self.registration?, menu.id)))
+        Some((menu, self.seen(menu.id)?))
+    }
+
+    fn seen(&self, id: u64) -> Option<String> {
+        Some(format!("permission-{:032x}-{id}", self.registration?))
     }
 
     fn settles(&self) -> bool {
@@ -122,6 +129,8 @@ pub(super) enum Shown {
         menu: Menu,
         seen: String,
     },
+    /// Only the identity survives between calls for this prompt.
+    Suspended(String),
     /// Vapor pressed the answer, and the session has yet to say that it goes on.
     Pressed,
     /// The client shows none that Vapor can read, or its wrapper is from an earlier release.
@@ -140,17 +149,18 @@ impl Menus {
 
     /// `pid` is the process that runs the session now.
     pub(super) fn shown(&self, session: &str, pid: Option<u32>) -> Shown {
-        let sessions = self.lock();
-        let Some(wrapper) = sessions.get(session).filter(|w| pid == Some(w.pid)) else {
+        let mut sessions = self.lock();
+        let Some(wrapper) = sessions.get_mut(session).filter(|w| pid == Some(w.pid)) else {
             return Shown::Nothing;
         };
         if let Some((menu, seen)) = wrapper.offer() {
-            Shown::Menu {
-                menu: menu.clone(),
-                seen,
-            }
+            let menu = menu.clone();
+            wrapper.displayed = Some(menu.id);
+            Shown::Menu { menu, seen }
         } else if wrapper.settles() {
             Shown::Pressed
+        } else if let Some(seen) = wrapper.displayed.and_then(|id| wrapper.seen(id)) {
+            Shown::Suspended(seen)
         } else {
             Shown::Nothing
         }
@@ -182,6 +192,7 @@ impl Menus {
                 instance: report.instance,
                 registration: registration(),
                 menu: None,
+                displayed: None,
                 report: poll,
                 asked: None,
                 last_sent: None,
@@ -198,6 +209,7 @@ impl Menus {
         {
             if took.pressed && !asked.retired {
                 known.pressed = Some(Instant::now());
+                known.displayed = None;
                 changed = true;
             }
             confirmed = Some((asked, took.pressed));
@@ -211,7 +223,9 @@ impl Menus {
         }
         known.menu = report.menu;
         known.report = poll;
-        sessions.retain(|_, w| w.menu.is_some() || w.asked.is_some() || w.settles());
+        sessions.retain(|_, w| {
+            w.menu.is_some() || w.displayed.is_some() || w.asked.is_some() || w.settles()
+        });
         sessions.insert(session.to_owned(), known);
         drop(sessions);
         // Try to record the choice once, even if the screen disconnected.
@@ -301,6 +315,7 @@ impl Menus {
             if let Some(asked) = wrapper.asked.as_mut().filter(|a| a.dispatch.is_none()) {
                 asked.retired = true;
                 wrapper.menu = None;
+                wrapper.displayed = None;
                 wrapper.pressed = None;
             } else {
                 sessions.remove(session);
@@ -335,11 +350,13 @@ impl Drop for Poll {
         let mut sessions = self.state.notifications().menus.lock();
         if let Some(wrapper) = sessions.get_mut(&self.session)
             && wrapper.report == self.id
-            && wrapper.unanswered().is_some()
         {
+            let changed = wrapper.unanswered().is_some();
             wrapper.menu = None;
             drop(sessions);
-            touch(&self.state);
+            if changed {
+                touch(&self.state);
+            }
         }
     }
 }
@@ -486,7 +503,7 @@ mod tests {
         let person = menus.press("t", &seen, true);
         let wrapper = async {
             tokio::time::advance(tick).await;
-            assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+            assert_eq!(menus.shown("t", Some(7)), Shown::Suspended(seen.clone()));
             assert_eq!(answer(menus.reply("t", number)), None);
         };
         assert_eq!(tokio::join!(person, wrapper).0, Delivery::NotPressed);
@@ -558,7 +575,7 @@ mod tests {
             assert_eq!(other, Delivery::NotPressed);
             // The wrapper stops offering the menu before the client takes Enter.
             let (pending, _) = menus.take("t", 7, says(None, None));
-            assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+            assert_eq!(menus.shown("t", Some(7)), Shown::Suspended(seen.clone()));
             assert_eq!(answer(menus.reply("t", pending)), None);
             menus.take("t", 7, says(None, Some((1, true))));
         };
@@ -719,7 +736,7 @@ mod tests {
             menus.take("t", 7, says(None, Some((1, true))));
         };
         assert_eq!(tokio::join!(person, wrapper).0, Delivery::NotPressed);
-        assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+        assert_eq!(menus.shown("t", Some(7)), Shown::Suspended(seen.clone()));
     }
 
     #[tokio::test(start_paused = true)]
@@ -749,7 +766,7 @@ mod tests {
             assert!(answer(menus.reply("t", number)).unwrap().allow);
         };
         assert_eq!(tokio::join!(person, wrapper).0, Delivery::Unknown);
-        assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+        assert_eq!(menus.shown("t", Some(7)), Shown::Suspended(seen.clone()));
         let (next, _) = menus.take("t", 7, says(menu(1, "Run ls"), None));
         let retry = menus.press("t", &seen, true);
         let wrapper = async {

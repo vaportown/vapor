@@ -341,6 +341,35 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(deliverer.delivered.count, 3)
     }
 
+    // [queue.changed] A renewal must neither leave the command on screen
+    // during the gap nor sound another alert when its choices return.
+    func testPermissionPollRenewalWithdrawsTheBannerAndAlertsOnlyForANewMenu() {
+        let deliverer = RecordingDeliverer()
+        let coordinator = NotificationCoordinator(deliverer: deliverer)
+        func show(_ items: [Need]) {
+            coordinator.process(needs: items, connection: .connected(rex: .connected),
+                                isPopoverVisible: false, isRexFrontmost: false)
+        }
+        func command(_ number: Int) -> Need {
+            Need(id: "p", kind: .permission, from: "Build", session: "s",
+                 text: number == 1 ? "Run cargo test" : "Run cargo build",
+                 reply: .one([Answer(id: "allow_once", label: "Allow once")]),
+                 seen: "permission-instance-\(number)")
+        }
+        let away = Need(id: "p", kind: .checkSession, from: "Build", session: "s",
+                        text: "Open session", reply: .pane, seen: command(1).seen)
+        show([])
+        show([command(1)])
+        show([away])
+        XCTAssertEqual(deliverer.removed, [["vapor.need.p"]])
+        show([away])
+        show([command(1)])
+        XCTAssertEqual(deliverer.delivered.count, 1)
+        show([command(2)])
+        XCTAssertEqual(deliverer.delivered.map(\.subtitle), ["Needs permission", "Needs permission"])
+        XCTAssertEqual(deliverer.delivered.last?.body, "Run cargo build")
+    }
+
     // [queue.changed] On a broken feed the watcher can supply its previous snapshot.
     func testLostFeedWithdrawsStaleBannersAndWaitsForFreshVersions() {
         for loss in [DaemonConnectionState.offline("Disconnected"), .offline("Feed out of sync."), .formatMismatch] {

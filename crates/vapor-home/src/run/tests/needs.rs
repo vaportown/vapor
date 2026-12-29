@@ -136,6 +136,38 @@ fn rex_needs_you_marks_a_suspended_question_once_across_poll_renewal() {
     );
 }
 
+// [queue.changed] The command leaves the screen while its poll renews.
+#[test]
+fn rex_needs_you_alerts_once_per_permission_menu() {
+    let mut home = sample::busy();
+    home.needs.retain(|n| n.kind == NeedKind::Permission);
+    home.needs.truncate(1);
+    let command = &mut home.needs[0];
+    command.seen = "permission-instance-1".into();
+    let away = Need {
+        kind: NeedKind::CheckSession,
+        text: vapor_proto::CLIENT_DIALOG.into(),
+        reply: Reply::Pane,
+        ..command.clone()
+    };
+    let next = Need {
+        seen: "permission-instance-2".into(),
+        text: "Run cargo build".into(),
+        ..command.clone()
+    };
+    let events = vec![
+        (0, all(1, home.clone())),
+        (100, needs(2, &[away])),
+        (200, needs(3, &home.needs)),
+        (300, needs(4, &[next])),
+        (400, needs(5, &[])),
+    ];
+    assert_eq!(
+        play_with(&rex(), events, 400).statuses,
+        [blocked(), blocked(), clear()]
+    );
+}
+
 #[test]
 fn rex_needs_you_waits_for_live_data_and_recovers_a_missed_change() {
     let folder = tempfile::tempdir().unwrap();

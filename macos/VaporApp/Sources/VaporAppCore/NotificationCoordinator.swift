@@ -133,8 +133,9 @@ public final class NotificationCoordinator {
             let key = SeenKey(id: need.id, seen: need.seen)
             let previous = lastSeen[need.id]
             // [queue.changed] Withdraw the banner during confirmation or
-            // a disconnect. Remember the form in case the same one returns.
-            if need.kind == .checkSession && need.reply == .pane && need.seen.hasPrefix("question-") {
+            // a disconnect. Remember the form or menu in case it returns.
+            if need.kind == .checkSession && need.reply == .pane &&
+                (need.seen.hasPrefix("question-") || need.seen.hasPrefix("permission-")) {
                 seen[need.id] = previous
                 continue
             }

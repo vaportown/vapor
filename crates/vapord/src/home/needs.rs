@@ -314,7 +314,11 @@ fn need(
                 (need.text, need.detail, need.seen) = (menu.text, menu.detail, seen);
             }
             Shown::Pressed => return None,
-            Shown::Nothing if hint.is_some() => {
+            Shown::Nothing if hint.is_none() => {}
+            unread @ (Shown::Suspended(_) | Shown::Nothing) => {
+                if let Shown::Suspended(seen) = unread {
+                    need.seen = seen;
+                }
                 need.kind = NeedKind::CheckSession;
                 // [queue.unsure] A model picker and an approval menu can
                 // carry the same status. Only the live menu identifies an approval.
@@ -324,7 +328,6 @@ fn need(
                 }
                 .into();
             }
-            Shown::Nothing => {}
         }
     }
     Some(need)
