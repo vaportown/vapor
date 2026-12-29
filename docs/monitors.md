@@ -1,12 +1,20 @@
-# Watch a schedule or GitHub run across switches
+# Wake an open session
 
-Client-side timers, background shells, and in-session loops stop when a coding session switches logins, moves to another client at a usage limit, or restarts its wrapper. With `vapor monitor`, `vapord` stores the watch in local SQLite against your `VAPOR_SESSION_ID`. It polls GitHub Actions runs without calling a model and delivers a `Vapor:` wake prompt to whichever login or client runs your session next.
+Use a monitor when closing the conversation should end the watch. It can wake the same session across login and client switches. For a report you need even after closing the conversation, [start a mission](missions.md#choose-what-wakes-the-mission).
+
+Suppose a beta build is in review. Ask your agent to “Remind me here in 15 minutes to check the review.” Inside an open Vapor session, the agent can run this command.
+
+```sh
+vapor monitor add --in 15m --key beta-reminder "Remind me here to check the beta review."
+```
+
+The timer sends your prompt to this conversation. It cannot read the review status itself. If you want the agent to keep checking until approval, give that job to a mission instead.
 
 Use the [terminal installer](../README.md#install-by-hand) for the CLI and service. Keep `vapord` running. GitHub Actions watches also require an authenticated GitHub CLI (`gh`) where `vapord` can find it.
 
 ## Watch a GitHub Actions workflow run
 
-Inside a Vapor session, register a workflow run by full HTTPS URL (including GitHub Enterprise hosts) or `owner/repo#id`. Add an optional next-step prompt that Vapor appends when the run completes.
+To get one run’s conclusion in this conversation, supply the HTTPS URL or `owner/repo#id`. Use the full URL for GitHub Enterprise. Replace the example with a run you can read.
 
 ```sh
 vapor monitor add --github-run vaportown/vapor#52040951746 \
@@ -17,23 +25,21 @@ vapor monitor add --github-run vaportown/vapor#52040951746 \
 
 To follow one attempt, use `owner/repo#123456@2` or a run URL ending in `/attempts/2` with matching builds of `vapor` and `vapord` from this source. An earlier attempt cannot complete this monitor. If the work needs an owner after the session ends, use a [mission wait](missions.md#wait-for-one-result-and-keep-other-work-moving).
 
-Vapor prints the monitor ID and polling cadence.
+Vapor prints the monitor ID, polling interval, and session. For example, a build watch might print the following line.
 
 ```text
-Watching Release build (mon-6b3074a8-93f687a1, polling every 1m, session vapor-73609-1798309313).
+Watching Release build (mon-example, polling every 1m, session example). Closing or resetting that session ends the monitor.
 ```
 
-`vapord` polls `gh api repos/<owner>/<repo>/actions/runs/<id>` every minute by default (configurable with `--every`, minimum `30s`). Your session uses zero model tokens while waiting. When GitHub reports `status: "completed"`, `vapord` queues one wake line with the run conclusion (`success`, `failure`, `cancelled`, and so on) and your next-step prompt.
+`vapord` polls `gh api repos/<owner>/<repo>/actions/runs/<id>` every minute by default (configurable with `--every`, minimum `30s`). Polling uses no model turns. When GitHub reports `status: "completed"`, `vapord` queues one wake line with the run conclusion (`success`, `failure`, `cancelled`, and so on) and your next-step prompt.
 
-## Schedule a one-shot or recurring check
+## Repeat a reminder in this conversation
 
-For work that `vapord` cannot poll directly, such as an Apple App Store Connect review page or a local staging server, register a timer monitor. Use `--every` for recurring checks or `--in` for a single wake. Timer monitors require a prompt describing what to check.
+Use `--every` for repeated prompts while you work here. This example asks for up to three reminders within 40 minutes. Vapor skips duplicate wakes while an earlier prompt waits in the inbox.
 
 ```sh
-vapor monitor add --every 10m --max-checks 24 --until 12h \
-  --label "Release review" \
-  --key release-review \
-  "Check the release page and report any status change."
+vapor monitor add --every 10m --max-checks 3 --until 40m \
+  --key beta-reminder-loop "Remind me here to check the beta review."
 ```
 
 Retry with the same `--key` to get the active monitor in this session. If you change the target, interval, lifetime, check limit, label, or prompt, Vapor keeps the original work. It reports the difference on stderr and exits successfully. With `--json`, stdout contains the active record. Otherwise stdout stays empty for a conflict. Use a different key to monitor both targets, or reuse the key after the original monitor finishes.
@@ -42,45 +48,43 @@ For API clients, the `X-Vapor-Monitor-Registration` response header on `POST /v1
 
 On each recurring check before the final one, `vapord` reminds the session to run `vapor monitor done <id>` once the watched work finishes.
 
-For a single reminder after a delay, use `--in`:
-
-```sh
-vapor monitor add --in 15m \
-  --label "Deploy verify" \
-  "Check error rates after the rollout."
-```
-
 ## Inspect, complete, or remove monitors
 
-Run these commands inside a Vapor session to manage its watches:
+List this session’s watches. Replace `mon-example` with an ID from the list.
 
 ```sh
 vapor monitor ls
-vapor monitor show mon-6b3074a8-93f687a1
+vapor monitor show mon-example
 ```
 
-Use `done` to mark an active monitor completed once the watched work finishes, or `rm` to cancel it early:
+Run one of the following commands. Use `done` when the work finishes or `rm` to cancel the watch early.
 
 ```sh
-vapor monitor done mon-6b3074a8-93f687a1 --note "Release approved"
-vapor monitor rm mon-6b3074a8-93f687a1
+vapor monitor done mon-example --note "Read the build log"
+vapor monitor rm mon-example
 ```
 
 Every subcommand accepts `--json` for machine-readable output. Pass `--all` to `vapor monitor ls` to include finished monitors. Outside a Vapor session, `vapor monitor ls` lists active monitors across all sessions on this host. Pass `--session <id>` to filter `ls` to one session, or to name a live target session for `vapor monitor add`.
 
 ## Choose the right watch
 
-If you need to remember why a build matters, [track a request](work.md). A recorded wait keeps the next step visible. To wake a session when the build finishes, add a monitor in that session. Transferring a request leaves the monitor with the original session.
+| What you need | Use |
+| --- | --- |
+| A prompt here once or at intervals | `vapor monitor add --in` or `--every` |
+| The result of one GitHub Actions run here | `vapor monitor add --github-run` |
+| One GitHub Actions result on github.com after this session closes | [`vapor mission create`](missions.md#choose-what-wakes-the-mission) with `--github-run` and `--notify-only` |
+| Fresh observations until a condition holds, even after you leave | A [mission](missions.md#choose-what-wakes-the-mission) with `--every` and `--until-done` |
+| Checks on a pull request as its commits change | [`vapor land --no-merge`](landing.md) |
+| Follow-up after a pull request merges | [`vapor prs track`](session-messaging-and-pr-shepherd.md) |
 
-| Tool | Best for | Better than `vapor monitor` at |
-| --- | --- | --- |
-| `vapor monitor add --github-run` | Waiting on one GitHub Actions workflow run inside a live session across switches | Baseline |
-| `vapor monitor add --every` or `--in` | Periodic checks of external UIs, browser tabs, or delayed follow-ups in one session | Baseline |
-| [`vapor land --no-merge`](landing.md) | Watching every required check on a GitHub pull request, with optional auto-merge after review | Tracking commit updates, review state, merge queues, and auto-merge withdrawal |
-| [`vapor prs track`](session-messaging-and-pr-shepherd.md) | Following an open pull request over days or triggering follow-up work after an upstream merge | Surviving after the original session closes |
-| [`@mission` / `vapor mission create`](missions.md) | Ongoing multi-session work with its own manager, worker branches, and fuel cap | Running work after you close the original session or across multiple workers |
-| Claude Code `/loop`, `Monitor` tool, or `gh run watch` | Quick polling in a single client without Vapor, or streaming arbitrary stdout and WebSocket events | Running arbitrary local stream commands or needing zero Vapor setup |
-| Cloud scheduled workflows (such as Claude Code `/schedule`) | Recurring repository checks that must run while your laptop is closed | Running on provider cloud infrastructure when your machine is offline |
+[Tracking a request](work.md) records the next step. Transferring it leaves the monitor with its original session. If you only need to watch a workflow in the foreground, use `gh run watch`.
+
+## Move a check to a mission
+
+1. Run `vapor monitor show mon-example --json` in the original session. Record the target, next check, and time left. Read the conversation for the last result and any lookup in progress.
+2. Check `vapor mission list` for the same work. If needed, [preview the mission](missions.md#choose-what-wakes-the-mission) with the last observation and remaining limits in the brief. Use `--next` with the next due time and UTC offset. A mission’s `--max-checks` counts manager checks, so copying the monitor’s count can change the stopping point.
+3. Start the mission and verify its folder, schedule, and stop conditions with `vapor mission show ID --json`. If the reply went missing, repeat the same start in the same session.
+4. Once you verify the replacement, cancel the original watch with `vapor monitor rm mon-example`. Check `vapor monitor ls --all` and reconcile any lookup that started during the handoff.
 
 ## Options and limits
 

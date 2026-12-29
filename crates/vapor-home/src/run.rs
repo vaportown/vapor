@@ -2411,7 +2411,7 @@ mod tests {
             events.extend(last.iter().copied().map(keys));
             play(events, 20_000).shown
         };
-        let said = "Claude Opus max Ultra is the default.";
+        let said = "Opus saved for Claude Code.";
         let shown = day(&[(12_000, "a")]);
         assert!(shown.contains(said), "{shown}");
         let shown = day(&[(12_000, "a"), (13_100, "b")]);
@@ -2569,6 +2569,9 @@ mod tests {
     fn a_tap_opens_the_session_that_stood_there_until_the_rows_moved() {
         let mut home = sample::busy();
         home.needs.truncate(1);
+        // Keep the target visible in either column of the inline grid.
+        let title = "Retry upload";
+        home.sessions[1].title = title.into();
         let play = |end, tap_at: Option<(u64, (usize, usize))>| {
             let home = HomeEvent::All(Box::new(home.clone()));
             let mut events = vec![
@@ -2584,12 +2587,12 @@ mod tests {
         let place = |shown: &str| {
             let mut lines = shown.lines().enumerate();
             lines.find_map(|(row, line)| {
-                let before = &line[..line.find("Rotate the signing")?];
+                let before = &line[..line.find(title)?];
                 Some((row + 1, before.chars().count() + 1))
             })
         };
         let there = place(&play(11_990, None).shown).unwrap();
-        assert_ne!(place(&play(13_000, None).shown), Some(there));
+        assert_ne!(place(&play(13_000, None).shown).unwrap(), there);
         let opens = |at| {
             let mut requests = play(13_500, Some((at, there))).requests.into_iter();
             requests.find_map(|request| match request {

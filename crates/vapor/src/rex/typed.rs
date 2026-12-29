@@ -124,15 +124,15 @@ fn opens_a_screen(client: Client, args: &[String]) -> bool {
     true
 }
 
-/// A bare Codex start, optionally with a prompt. Let Codex interpret its own
-/// options, profiles, subcommands, and conversation references.
-pub(crate) fn fresh_codex(args: &[String]) -> bool {
+/// Only a fresh command with an optional prompt uses the saved model.
+/// The native client owns its options, profiles, commands, and resumes.
+pub(crate) fn fresh_subscription(client: Client, args: &[String]) -> bool {
     match args {
         [] => true,
         [text] => {
             !text.starts_with('-')
-                && !matches!(text.as_str(), "resume" | "fork")
-                && opens_a_screen(Client::Codex, args)
+                && !matches!(text.as_str(), "resume" | "fork" | "help")
+                && opens_a_screen(client, args)
         }
         _ => false,
     }
@@ -140,21 +140,33 @@ pub(crate) fn fresh_codex(args: &[String]) -> bool {
 
 // [sessions.by-hand]
 #[test]
-fn codex_options_and_restores_keep_their_own_defaults() {
-    let fresh =
-        |args: &[&str]| fresh_codex(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    assert!(fresh(&[]));
-    assert!(fresh(&["Review this project"]));
-    for args in [
-        &["resume"][..],
-        &["fork"],
-        &["exec"],
-        &["--model=sol"],
-        &["-p", "work"],
-        &["-c", "model_reasoning_effort=low"],
-        &["resume", "--last"],
-    ] {
-        assert!(!fresh(args), "{args:?}");
+fn native_options_commands_and_restores_keep_their_own_defaults() {
+    for client in [Client::Codex, Client::Claude, Client::Antigravity] {
+        let fresh = |args: &[&str]| {
+            fresh_subscription(
+                client,
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert!(fresh(&[]));
+        assert!(fresh(&["Review this project"]));
+        for command in commands(client) {
+            assert!(!fresh(&[command]), "{client:?} {command}");
+        }
+        for args in [
+            &["resume"][..],
+            &["fork"],
+            &["help"],
+            &["--resume"],
+            &["--continue"],
+            &["--model=sol"],
+            &["-p", "work"],
+            &["-c", "model_reasoning_effort=low"],
+            &["resume", "--last"],
+            &["--", "login"],
+        ] {
+            assert!(!fresh(args), "{client:?} {args:?}");
+        }
     }
 }
 

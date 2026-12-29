@@ -136,6 +136,11 @@ pub fn validate_pull_tag(tag: &str) -> Result<&str, &'static str> {
         return Err("Cloud aliases are not local models. Choose offline weights instead.");
     }
     if !valid(tag) {
+        if vapor_core::choice::deepseek_flash(tag) {
+            return Err(
+                "DeepSeek Flash is unavailable. Choose another model with vapor local setup.",
+            );
+        }
         return Err("Invalid Ollama model tag. Use letters, digits, '.', '_', ':', '-', or '/'.");
     }
     Ok(tag)
@@ -349,6 +354,7 @@ pub fn valid(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 160
         && !id.to_ascii_lowercase().contains("cloud")
+        && !vapor_core::choice::deepseek_flash(id)
         && id.split('/').all(|part| {
             part.as_bytes()
                 .first()
@@ -498,6 +504,18 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [prompt.models]
+    #[test]
+    fn local_setup_cannot_restore_a_retired_model() {
+        for id in ["deepseek-v4.1-flash:q4", "vendor/DeepSeek-Flash:latest"] {
+            assert!(validate_pull_tag(id).is_err());
+            assert!(!valid(id));
+        }
+        assert!(valid("deepseek-v4-pro:q4"));
+        assert!(valid("mistral-flash:latest"));
+    }
+
     // [prompt.choice] Both runners ship the same release. A renamed model
     // or a replacement behind a mutable tag must not gain coding tools.
     #[test]

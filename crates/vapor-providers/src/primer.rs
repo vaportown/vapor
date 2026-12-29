@@ -306,7 +306,8 @@ mod tests {
         assert!(PRIMER.contains("vapor guide"));
         assert!(PRIMER.contains("vapor guidance")); // [field.project]
         assert!(PRIMER.contains("vapor mission create"));
-        assert!(PRIMER.contains("vapor monitor"));
+        assert!(PRIMER.contains("`vapor monitor` wakes this session"));
+        assert!(PRIMER.contains("outlives it"));
         assert_eq!(PRIMER.matches("`vapor work`").count(), 1);
         assert!(PRIMER.contains("vapor field find --file PATH"));
         assert!(PRIMER.contains("vapor land --no-merge"));

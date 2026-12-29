@@ -1025,6 +1025,23 @@ async fn reopening_a_legacy_mission_worktree_worker_backfills_its_missions_folde
     }
 }
 
+// [prompt.choice] Old screens can send an ID without opening search.
+#[test]
+fn deepseek_flash_is_refused_before_creating_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let state =
+        DaemonState::new(Default::default(), None, None).with_home_dir(home.path().to_owned());
+    let mut new = session("key", "Fix the build");
+    new.family = Family::OpenRouter;
+    new.openrouter_model = Some(
+        "deepseek/deepseek-v4.1-flash-1214"
+            .to_owned()
+            .try_into()
+            .unwrap(),
+    );
+    assert!(record(&state, "one".into(), new).is_err());
+}
+
 #[tokio::test]
 async fn openrouter_keeps_the_chosen_model_in_the_task() {
     let fake = FakeRex::new();
@@ -3070,6 +3087,24 @@ mod reviewed_openrouter {
         assert!(claim.reviewed() && claim.matches(&task, &review, task.created_at_secs));
         drop(claim);
 
+        // The active model can change before the retry arrives.
+        let mut switched = task.clone();
+        switched.account_id = Some(vapor_proto::AccountId(models::OPENCODE.into()));
+        let mut original = super::session(KEY, "Look around");
+        original.family = Family::OpenRouter;
+        original.openrouter_model = Some(review.model.clone());
+        let mut legacy = switched.clone();
+        legacy.facets.insert(OPENROUTER_START.into(), true.into());
+        assert!(confirm_start(&legacy, &original, None, Some(&review)).is_ok());
+        let mut current = Started::new(Family::Glm, None);
+        current.release = Some("z-ai/glm-5.3-flash".into());
+        switched
+            .facets
+            .insert(Started::FACET.into(), json!(current));
+        assert!(confirm_start(&switched, &original, None, Some(&review)).is_ok());
+        original.openrouter_model = Some("z-ai/glm-5.3-flash".to_owned().try_into().unwrap());
+        assert!(confirm_start(&switched, &original, None, None).is_err());
+
         // An earlier request is safe to look up after a policy change.
         state.connections_only_for_test(true);
         fs::remove_file(home.join(".local/share/vapor-opencode/allowance.json")).unwrap();
@@ -3286,4 +3321,120 @@ mod reviewed_openrouter {
         assert_eq!(state.get_task(KEY).unwrap(), original);
         assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
     }
+}
+
+// [prompt.default] [settings.now]
+#[tokio::test]
+async fn personal_models_change_independently_of_home_and_require_the_reviewed_payer() {
+    use vapor_proto::home::{DefaultEdit, HomeReply, HomeRequest};
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    let work = add_connection(&home, "work", "Tools");
+    let snapshot = || crate::home::read(&state).choices;
+    let update = |edit| HomeRequest::ChangeDefault {
+        revision: snapshot().personal.revision,
+        edit,
+    };
+    let apply = |edit| crate::home::carry_out(&state, update(edit));
+    let sol = |previous| DefaultEdit::Model {
+        client: Client::Codex,
+        model: Some(Family::Sol),
+        effort: Some(Effort::Low),
+        ultra: false,
+        previous,
+    };
+    let old = update(sol(None));
+    assert_eq!(
+        apply(DefaultEdit::Home {
+            client: Some(Client::Claude)
+        })
+        .await,
+        HomeReply::Done
+    );
+    assert!(matches!(
+        crate::home::carry_out(&state, old).await,
+        HomeReply::Refused { .. }
+    ));
+    assert_eq!(apply(sol(None)).await, HomeReply::Done);
+    let before = snapshot();
+    assert_eq!(before.default.target, Target::Model(Family::Opus));
+    assert_eq!(before.personal.models, [Family::Sol]);
+    assert_eq!(
+        apply(DefaultEdit::Connection {
+            selection: work.clone(),
+            previous: None,
+            folder: None
+        })
+        .await,
+        HomeReply::Done
+    );
+    assert!(matches!(apply(sol(None)).await, HomeReply::Refused { .. }));
+    let paid = snapshot();
+    let reviewed = paid.connection_policy.defaults[&ProviderKind::Codex].clone();
+    assert!(reviewed.matches(&work));
+    assert_eq!(paid.personal, before.personal);
+    assert_eq!(apply(sol(Some(reviewed))).await, HomeReply::Done);
+    assert!(snapshot().connection_policy.defaults.is_empty());
+    assert_eq!(
+        apply(DefaultEdit::ResetEffort {
+            family: Family::Sol
+        })
+        .await,
+        HomeReply::Done
+    );
+    let next = snapshot();
+    assert_eq!(next.personal.models, [Family::Sol]);
+    assert!(next.efforts.is_empty());
+    assert_eq!(next.personal.home, Some(Client::Claude));
+    assert!(next.recent.is_empty());
+}
+
+#[tokio::test]
+async fn missing_offers_leave_the_saved_family_intact_and_reject_stale_edits() {
+    use vapor_proto::home::{DefaultEdit, HomeReply, HomeRequest};
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let config = state.effective_home_dir().join(".config/vapor/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        "[defaults]\nhome='codex'\ncodex='sol'\nclaude='sonnet'\n",
+    )
+    .unwrap();
+    let mut rows = models::read(&state);
+    let offered = models::choices_for(&state, &rows);
+    assert_eq!(offered.default.target, Target::Model(Family::Sol));
+    for row in &mut rows {
+        row.models.retain(|m| m.family != Family::Sol);
+    }
+    let temporary = models::choices_for(&state, &rows);
+    assert_eq!(temporary.default.target, Target::Model(Family::Astra));
+    assert_eq!(temporary.personal, offered.personal);
+    let edit = |client, model| HomeRequest::ChangeDefault {
+        revision: offered.personal.revision.clone(),
+        edit: DefaultEdit::Model {
+            client,
+            model: Some(model),
+            effort: None,
+            ultra: false,
+            previous: None,
+        },
+    };
+    for bad in [
+        edit(Client::Claude, Family::Sol),
+        edit(Client::Antigravity, Family::Carbon),
+        edit(Client::OpenCode, Family::DeepSeek),
+    ] {
+        assert!(matches!(
+            crate::home::carry_out(&state, bad).await,
+            HomeReply::Refused { .. }
+        ));
+    }
+    let bad = "[defaults]\ncodex='opus'\nclaude='sonnet'\n";
+    fs::write(&config, bad).unwrap();
+    let choices = models::choices(&state);
+    assert!(choices.personal.problems.contains_key(&Client::Codex));
+    assert_eq!(choices.default.target, Target::Model(Family::Sonnet));
+    assert_eq!(fs::read_to_string(config).unwrap(), bad);
 }

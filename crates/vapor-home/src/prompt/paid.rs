@@ -285,8 +285,9 @@ impl Prompt {
             return None;
         };
         if Cost::for_family(family) != Cost::PerRequest
+            || picker::retired(choice)
             || choice.searches_openrouter()
-            || self.pick.unselected()
+            || self.pick.unselected(home)
             || self.from.is_some()
             || self.pick.instead(home).is_some()
             || picker::needs_connection(choice, home)
@@ -300,6 +301,9 @@ impl Prompt {
         else {
             return Some(Draft::NeedsModel);
         };
+        if vapor_core::choice::deepseek_flash(model.as_str()) {
+            return Some(Draft::NeedsModel);
+        }
         let Some(folder) = choice.folder.as_ref().filter(|path| {
             std::path::Path::new(path).is_absolute() && !path.chars().any(char::is_control)
         }) else {

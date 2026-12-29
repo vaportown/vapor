@@ -161,9 +161,55 @@ impl Server {
     }
 }
 
+// The default applies to fresh sessions. OpenCode keeps a model on each
+// saved conversation and can retain it after it leaves the catalog.
+fn resume_model(
+    row: &Value,
+    session: &str,
+    folder: &str,
+    provider: &str,
+    model: &str,
+) -> Option<bool> {
+    if row["id"] != session
+        || !row["parentID"].is_null()
+        || row["location"]["directory"] != folder
+        || row["model"]["providerID"] != provider
+    {
+        return None;
+    }
+    let matches = row["model"]["id"].as_str()? == model;
+    if !matches && row["time"]["busy"].as_u64().unwrap_or(0) > row["time"]["idle"].as_u64()? {
+        return None;
+    }
+    Some(matches)
+}
+
 impl Endpoint {
+    pub(super) async fn resume(&self, provider: &str, model: &str) -> Result<(), &'static str> {
+        const MISSING: &str = "Vapor couldn’t verify the saved OpenCode session and model. Reopen the session from its original folder.";
+        let folder = std::env::current_dir()
+            .and_then(|p| p.canonicalize())
+            .map_err(|_| MISSING)?;
+        let folder = folder.to_str().ok_or(MISSING)?;
+        let check = |row: &Value| resume_model(row, &self.conversation, folder, provider, model);
+        if check(&self.request("", None).await.ok_or(MISSING)?).ok_or(MISSING)? {
+            return Ok(());
+        }
+        let choice = json!({"model":{"providerID":provider,"id":model}});
+        // A lost receipt must not submit a prompt or repeat the change.
+        let _ = self.request("model", Some(choice)).await;
+        match self.request("", None).await.as_ref().and_then(check) {
+            Some(true) => Ok(()),
+            _ => Err(MISSING),
+        }
+    }
+
     async fn request(&self, path: &str, body: Option<Value>) -> Option<Value> {
-        let path = format!("/api/session/{}/{path}", self.conversation);
+        let path = if path.is_empty() {
+            format!("/api/session/{}", self.conversation)
+        } else {
+            format!("/api/session/{}/{path}", self.conversation)
+        };
         timeout(Duration::from_secs(2), self.exchange(&path, body))
             .await
             .ok()?
@@ -577,6 +623,33 @@ mod tests {
             "https://example.com",
         ] {
             assert!(address(json!({"url":bad}).to_string().as_bytes()).is_none());
+        }
+    }
+
+    // [sessions.reopen] An approved replacement may only change an idle
+    // conversation in this folder, on the same source.
+    #[test]
+    fn resume_checks_the_session_before_changing_its_model() {
+        let mut row = json!({"id":"ses_here","location":{"directory":"/work"},
+            "time":{"idle":42,"busy":21},
+            "model":{"providerID":"openrouter","id":"old/model"}});
+        let check = |row: &Value| resume_model(row, "ses_here", "/work", "openrouter", "new/model");
+        assert_eq!(check(&row), Some(false));
+        row["time"]["busy"] = json!(50);
+        assert_eq!(check(&row), None);
+        row["time"]["idle"] = json!(60);
+        row["model"]["id"] = json!("new/model");
+        assert_eq!(check(&row), Some(true));
+        for (key, value) in [
+            ("id", json!("ses_elsewhere")),
+            ("parentID", json!("ses_parent")),
+            ("location", json!({"directory":"/elsewhere"})),
+            ("model", json!({"providerID":"ollama","id":"new/model"})),
+            ("model", json!({})),
+        ] {
+            let mut changed = row.clone();
+            changed[key] = value;
+            assert_eq!(check(&changed), None);
         }
     }
 }

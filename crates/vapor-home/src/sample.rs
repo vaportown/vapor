@@ -1206,7 +1206,6 @@ pub fn name_models(home: &mut Home) {
     for model in models {
         let name = match model.family {
             Family::Kimi => "Kimi K3",
-            Family::DeepSeek => "DeepSeek V4.1 Flash",
             Family::Glm => "GLM 5.4",
             Family::Mistral => "Mistral 5 Flash",
             Family::OpenRouter => "Search OpenRouter",
@@ -1238,7 +1237,7 @@ fn models() -> Vec<ModelRow> {
             client,
             models: Family::ALL
                 .into_iter()
-                .filter(|f| f.client() == client && *f != Family::Local)
+                .filter(|f| f.client() == client && !matches!(f, Family::Local | Family::DeepSeek))
                 .map(|family| Model {
                     family,
                     name: None,

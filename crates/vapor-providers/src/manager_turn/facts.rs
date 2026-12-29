@@ -296,8 +296,9 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
             ("until", seconds),
             ("reason", text.clone()),
         ]);
-        let acts = [
-            object(&[
+        let mut acts = Vec::new();
+        if !families.is_empty() {
+            acts.push(object(&[
                 ("do", it("start")),
                 ("client", one_of(clients.iter().map(word).collect())),
                 ("model", one_of(families.iter().map(word).collect())),
@@ -306,7 +307,9 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
                     json!({"type": ["string", "null"], "enum": efforts}).to_string(),
                 ),
                 ("brief", text.clone()),
-            ]),
+            ]));
+        }
+        acts.extend([
             object(&[
                 ("do", it("tell")),
                 ("session", text.clone()),
@@ -342,7 +345,7 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
                 ("evidence", text.clone()),
                 ("next", text.clone()),
             ]),
-        ];
+        ]);
         object(&[
             ("status", text.clone()),
             ("next_check", text),
@@ -400,15 +403,16 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
                 at(run_at)
             ),
             (Some(every), Some(run_at)) => {
-                let leave = if mission.auto_stop.is_some() {
-                    ""
+                let follow_up = if mission.auto_stop.is_some() {
+                    "Check each scheduled result against the brief. If the condition is pending, \
+                     leave the next check to the schedule. Do not start a duplicate worker."
                 } else {
-                    " Leave `done` false."
+                    "Routine results wait in the log. Handle failures, answers, and messages. \
+                     Leave `done` false."
                 };
                 format!(
                     "- This mission runs on a schedule. Vapor starts a worker with the brief every \
-                     {}, next at {}, and logs its result. You look after what the schedule can't: \
-                     failures, answers, and messages.{leave}\n",
+                     {}, next at {}, and logs its result. {follow_up}\n",
                     span(every),
                     at(run_at)
                 )
@@ -481,9 +485,13 @@ Track up to 16 objectives by key. Use open, working, blocked, uncertain, done, o
                 "The folder isn't under git, so Vapor lets one worker at a time work in it."
             }
         };
-        let worker = self.families()[0];
-        let client = word(&worker.client());
-        let model = word(&worker);
+        let start = match self.families().first() {
+            Some(worker) => format!(
+                r#"{{"do": "start", "client": "{}", "model": "{}", "effort": null, "brief": "…"}} starts a worker. `effort` can be null."#,
+                word(&worker.client()), word(worker),
+            ),
+            None => "No model on this mission's list can start a worker. Ask the person to change the model list.".into(),
+        };
         let (tools, rest) = if self.reads() {
             let rest = "Read one there when it is cut off here.";
             (
@@ -541,11 +549,11 @@ Your answer is one JSON object and nothing else:
 {{"status": "The parser is merged. One worker fixes two screen tests.", "next_check": "{example}", "done": false, "actions": []}}
 
 - `status` is one line for the person. Give the verified outcome, remaining blocker, and next action or wake. Record routine updates here without asking a question.
-- `next_check` is when to look again if nothing happens before, from 5 minutes to {longest} from now. You are woken anyway when a worker finishes, fails, or is silent for 20 minutes, when a check or merge fails, and when the person or another mission writes. So choose a late time while workers work.
+- `next_check` is when to look again if nothing happens before, from 5 minutes to {longest} from now. You wake for results from workers you assign, failures, 20 minutes of worker silence, and messages from the person or another mission. So choose a late time while workers work.
 - `done` is true when the brief is met and you checked it. {done_line}
 - `actions` happen in this order. Leave the list empty when nothing has to change.
 
-{{"do": "start", "client": "{client}", "model": "{model}", "effort": null, "brief": "…"}} starts a worker. `effort` can be null.
+{start}
 {{"do": "tell", "session": "w2", "text": "…"}} tells a worker something. It keeps its conversation, also after it ended.
 {{"do": "stop", "session": "w1"}} closes a worker.
 {{"do": "ask", "key": "release", "question": "…", "choices": ["Yes", "No"]}} asks the person. The same key changes a question that is open. `choices` is empty or has 2 to 8.

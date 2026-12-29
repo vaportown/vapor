@@ -115,7 +115,6 @@ pub fn opencode(home: &Path) -> Vec<Family> {
     let mut families = Vec::new();
     if setup.and_then(|s| s.connection).is_some() {
         families.extend([
-            Family::DeepSeek,
             Family::Kimi,
             Family::Glm,
             Family::Mistral,
@@ -440,7 +439,7 @@ impl Lists {
 
     /// See [`offer`].
     pub fn offer(&self, login: &AccountId, family: Family) -> Option<Offer> {
-        if !belongs(login, family.client()) {
+        if family == Family::DeepSeek || !belongs(login, family.client()) {
             return None;
         }
         if let Some(answer) = self.answer(login) {
@@ -588,11 +587,9 @@ const fn guess(family: Family) -> (&'static str, &'static [Effort]) {
         Family::AntigravityOpus => ("claude-opus-5-5", &[Low, Medium, High]),
         Family::AntigravitySonnet => ("claude-sonnet-5-5", &[Low, Medium, High]),
         Family::Kimi => ("moonshotai/kimi-k3", &[]),
-        Family::DeepSeek => ("deepseek/deepseek-v4.1-flash-1214", &[]),
         Family::Glm => ("z-ai/glm-5.4", &[]),
         Family::Mistral => ("mistralai/mistral-5-flash", &[]),
-        Family::OpenRouter => ("", &[]),
-        Family::Local => ("", &[]),
+        Family::DeepSeek | Family::OpenRouter | Family::Local => ("", &[]),
     }
 }
 
@@ -1030,15 +1027,11 @@ mod tests {
             args(Family::Neon, None),
             "--model gemini-4-neon-xhigh --effort xhigh"
         );
-        assert_eq!(
-            args(Family::DeepSeek, high),
-            "--model deepseek/deepseek-v4.1-flash-1214"
-        );
+        assert_eq!(args(Family::Kimi, high), "--model moonshotai/kimi-k3");
         assert_eq!(args(Family::Local, None), "--local");
         assert_eq!(args(Family::OpenRouter, None), "");
         for (family, name) in [
             (Family::Kimi, "Kimi"),
-            (Family::DeepSeek, "DeepSeek"),
             (Family::Glm, "GLM"),
             (Family::Mistral, "Mistral"),
         ] {
@@ -1289,6 +1282,14 @@ mod tests {
         }
     }
 
+    // [prompt.choice] A saved family must not launch a different model.
+    #[test]
+    fn deepseek_flash_cannot_start_from_a_saved_family() {
+        let login = id("opencode");
+        let place = Place::new();
+        assert!(offer(&place.0, &login, Family::DeepSeek).is_none());
+    }
+
     #[test]
     fn opencode_preferences_order_only_models_the_wrapper_can_start() {
         let place = Place::new();
@@ -1303,7 +1304,7 @@ mod tests {
         let config = ".config/opencode/opencode.jsonc";
         let state = ".local/state/opencode/model.json";
         let kimi = guess(Family::Kimi).0;
-        let deepseek = guess(Family::DeepSeek).0;
+        let deepseek = "deepseek/deepseek-v4.1-flash-1214";
         let mistral = guess(Family::Mistral).0;
         write(config, &format!(r#"{{"model":"openrouter/{mistral}"}}"#));
         write(
@@ -1322,8 +1323,8 @@ mod tests {
             ".local/share/vapor-opencode/allowance.json",
             r#"{"connection":{}}"#,
         );
-        use Family::{DeepSeek, Glm, Kimi, Local, Mistral, OpenRouter};
-        assert_eq!(families(), [Mistral, DeepSeek, Kimi, Glm, OpenRouter]);
+        use Family::{Glm, Kimi, Local, Mistral, OpenRouter};
+        assert_eq!(families(), [Mistral, Kimi, Glm, OpenRouter]);
 
         let model = ".ollama/models/manifests/registry.ollama.ai/library/qwen3-coder";
         write(&format!("{model}/latest"), "{}");
@@ -1335,25 +1336,16 @@ mod tests {
             "model": {"providerID":"ollama", "model":"qwen3-coder"}, /* default */
         }"#,
         );
-        assert_eq!(
-            families(),
-            [Local, DeepSeek, Mistral, Kimi, Glm, OpenRouter]
-        );
+        assert_eq!(families(), [Local, Mistral, Kimi, Glm, OpenRouter]);
         assert_eq!(rows()[0].release, "qwen3-coder:latest");
 
         // With two tags, OpenCode asks which one in the pane.
         write(&format!("{model}/30b"), "{}");
-        assert_eq!(
-            families(),
-            [DeepSeek, Mistral, Kimi, Glm, OpenRouter, Local]
-        );
-        assert!(rows()[5].release.is_empty());
+        assert_eq!(families(), [Mistral, Kimi, Glm, OpenRouter, Local]);
+        assert!(rows()[4].release.is_empty());
         write(config, r#"{"model":"unfinished"#);
         write(state, "null");
-        assert_eq!(
-            families(),
-            [DeepSeek, Kimi, Glm, Mistral, OpenRouter, Local]
-        );
+        assert_eq!(families(), [Kimi, Glm, Mistral, OpenRouter, Local]);
     }
 
     #[test]
@@ -1379,6 +1371,13 @@ mod tests {
             configured_local_model(&place.0).as_deref(),
             Some("muse-glimmer-1.5:30b")
         );
+        // [prompt.models] A retired tag in settings cannot restore the local choice.
+        fs::write(
+            config_dir.join("settings.json"),
+            r#"{"local-model":"deepseek-v4.1-flash:q4"}"#,
+        )
+        .unwrap();
+        assert!(opencode(&place.0).is_empty());
         // Invalid or cloud aliases never enable Family::Local.
         fs::write(
             config_dir.join("settings.json"),
@@ -1398,7 +1397,6 @@ mod tests {
         assert_eq!(
             opencode(&place.0),
             [
-                Family::DeepSeek,
                 Family::Kimi,
                 Family::Glm,
                 Family::Mistral,

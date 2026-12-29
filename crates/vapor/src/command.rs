@@ -32,10 +32,11 @@ mod connections;
 mod harness_login;
 mod local;
 mod opencode;
-pub use opencode::SummaryRoute;
+pub use opencode::{SummaryRoute, opencode_data};
 pub(crate) use opencode::{launch as openrouter_launch, openrouter_models};
 mod settings;
 mod shepherd;
+mod subscription;
 mod to_daemon;
 mod usage;
 use crate::shared::{account_room, label, session_row, session_table_header, terminal_safe};
@@ -1585,7 +1586,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Agent(provider) => agent::run(provider).await,
         Command::Local(action) => local::run(action).await,
         Command::OpenCode(action) => opencode::run(action).await,
-        Command::Connections(args) => connections::run(args),
+        Command::Connections(args) => connections::run(args).await,
         Command::ConnectionWrapper(id) => connection_session::from_screen(&id).await,
         Command::History(args) => crate::history_cli::run(&args).await,
         Command::SessionApproval(args) => crate::session_approval::run(&args).await,
@@ -2502,12 +2503,11 @@ async fn run_provider(
     } else if restore.is_none() && handover.is_none() {
         let shown = vapor_providers::model_cache::client(provider);
         config.first_login = crate::onboarding::logins::named_in_shell(&client, shown).await;
-        if provider == ProviderKind::Codex
-            && !reopens
+        if !reopens
             && config.first_login.is_none()
-            && crate::rex::typed::fresh_codex(&extra_args)
+            && crate::rex::typed::fresh_subscription(shown, &extra_args)
         {
-            config.started = settings::codex_start(&client).await;
+            config.started = subscription::start(&client, shown).await?;
         }
     }
     // The checkpoint has only what the last login made of the person's choice.

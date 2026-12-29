@@ -130,7 +130,7 @@ fn open_in_rex(home: &Home) -> impl Iterator<Item = &Session> {
     sessions.filter(move |session| own(home, session) && in_rex(session))
 }
 
-fn has_open(home: &Home) -> bool {
+pub(crate) fn has_open(home: &Home) -> bool {
     home.sessions
         .iter()
         .any(|s| own(home, s) && s.place != Place::Nowhere)
@@ -163,12 +163,14 @@ fn open_view(id: String) -> Did {
     Did::And(Then::View(vapor_proto::views::Subject::Session(id)))
 }
 
+pub(crate) fn readable(session: &Session) -> bool {
+    session.state != SessionState::Closed && !session.cut_off
+}
+
 /// Read a live session in place. Closed sessions keep the recovery path.
 fn open(home: &Home, id: &str) -> Did {
     match home.session(id) {
-        Some(session) if session.state != SessionState::Closed && !session.cut_off => {
-            Did::And(Then::Detail(id.into()))
-        }
+        Some(session) if readable(session) => Did::And(Then::Detail(id.into())),
         _ => Did::And(Then::Ask(HomeRequest::Open {
             session: id.into(),
             from: None,
@@ -722,11 +724,13 @@ impl Part for Sessions {
 
     /// The highlight goes on from the part above or below. In a wide pane the loop leads it.
     fn enter(&mut self, from: From, home: &Home, cx: &Cx) {
-        if !self.open && !cx.tiles {
-            match from {
-                From::Tab => self.settle(true, home, cx),
-                From::Above => self.go(0, &self.items(home, cx)),
-                From::Below => self.go(usize::MAX, &self.items(home, cx)),
+        if !cx.tiles {
+            match (self.open, from) {
+                // Opening search can replace the grid with a list. Remember
+                // the highlighted session before a status update moves it.
+                (true, _) | (_, From::Tab) => self.settle(true, home, cx),
+                (_, From::Above) => self.go(0, &self.items(home, cx)),
+                (_, From::Below) => self.go(usize::MAX, &self.items(home, cx)),
             }
             self.follow(home, cx);
         }

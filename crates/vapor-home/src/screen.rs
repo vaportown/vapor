@@ -28,11 +28,14 @@ use vapor_proto::home::{
 
 mod activity;
 mod detail;
+mod feed;
+mod grids;
 mod help;
 mod idle;
 mod letters;
 mod panels;
 mod preview;
+mod sections;
 mod tabs;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
@@ -150,12 +153,15 @@ enum LiveNeeds {
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
 
-/// The column beside the list. It shows more about one item.
+/// The column beside the list. A pointed or selected item takes the place of the feed.
 #[derive(Debug, Default)]
 struct Side {
+    feed: feed::Feed,
     /// The item that the pointer came to last, of those that have more. A key forgets it.
     pointed: Option<Item>,
     shown: Option<Item>,
+    /// Opening a mission replaces its preview with the actions for that mission.
+    detail: bool,
     /// The same, but for the choice of a model, which has the column only while it is open.
     kept: Option<Item>,
     /// The session started from the prompt, until the feed lists it or the person moves on.
@@ -163,17 +169,16 @@ struct Side {
     scroll: Scroll,
 }
 
-/// The sessions in columns of their own.
+/// One independently scrollable section of the work list.
 #[derive(Debug, Default)]
-struct Sessions {
+struct Grid {
+    area: Range<u16>,
+    body: Range<u16>,
     wall: Wall,
     scroll: Scroll,
     /// The tile with the highlight, with its column and its row. If it goes away, the highlight
     /// goes to what stands there then.
     at: Option<(String, u16, usize)>,
-    /// The part that had the highlight before. It keeps its place until the highlight goes
-    /// somewhere else.
-    back: Option<Which>,
 }
 
 /// The sessions whose words the daemon sends.
@@ -281,10 +286,14 @@ pub struct Screen {
     effects: Vec<Effect>,
 
     tab: Option<Which>,
+    folds: [bool; 6],
     columns: Columns,
     scroll: Scroll,
     side: Side,
-    tiles: Sessions,
+    tiles: Grid,
+    missions: Grid,
+    /// Focus before entering the right column.
+    back: Option<Which>,
     /// The cell under the pointer. A key forgets it, because it means the highlight.
     pointer: Option<(u16, u16)>,
     /// Rows of text that the prompt may show, and rows that the parts under it have.
@@ -387,10 +396,13 @@ impl Screen {
             asked_so_far: 0,
             effects: Vec::new(),
             tab: None,
+            folds: [false; 6],
             columns: Columns::one(80),
             scroll: Scroll::default(),
             side: Side::default(),
-            tiles: Sessions::default(),
+            tiles: Grid::default(),
+            missions: Grid::default(),
+            back: None,
             pointer: None,
             prompt_rows: 1,
             room: 1,
@@ -462,6 +474,8 @@ impl Screen {
             self.closed = None;
         }
         self.tiles.scroll.free &= cols == self.cols;
+        self.missions.scroll.free &= cols == self.cols;
+        self.side.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
         self.keep_focus();
         self.stale = true;
@@ -496,6 +510,7 @@ impl Screen {
         let daemon = held.or(away).map(|at| at.max(self.still_until));
         let all = [
             daemon,
+            self.side.feed.wake_at(),
             self.idle.wake_at(),
             self.update_until,
             self.words_due,
@@ -598,29 +613,33 @@ impl Screen {
         self.first_run() || self.parts[Which::Setup as usize].open()
     }
 
-    /// The sessions stand in columns of their own.
+    /// An open reader can cover the grid. The list must not jump back under the prompt.
     const fn has_tiles(&self) -> bool {
-        self.columns.tiles.is_some()
+        self.columns.tiles.is_some() || self.columns.side.is_some()
     }
 
     fn cx(&self, which: Which) -> Cx {
         let Columns { main, side, tiles } = self.columns;
-        let own = tiles.filter(|_| which == Which::Sessions);
+        let own = self
+            .in_grid(which)
+            .then(|| tiles.unwrap_or_else(|| self.columns.inline()));
         Cx {
             width: own.map_or(main, |(first, _)| first).width,
             rows: match which {
                 Which::Prompt => self.prompt_rows,
-                _ if own.is_some() => self.tile_rows().len() as u16,
+                _ if own.is_some() => self.grid(which).body.len() as u16,
                 _ => self.room,
             },
             room: self.rooms[which as usize],
             tall: self.tall,
-            tiles: tiles.is_some(),
+            tiles: self.has_tiles() || own.is_some(),
             // Its heading stands above it, and an empty row under it.
-            beside: side.map(|side| {
-                let rows = self.high().saturating_sub(self.head_rows() + 1);
-                (side.width, rows)
-            }),
+            beside: side
+                .filter(|_| tiles.is_some() || which == self.focus)
+                .map(|side| {
+                    let rows = self.high().saturating_sub(self.head_rows() + 1);
+                    (side.width, rows)
+                }),
             focused: self.focus == which,
             now: self.now,
             utc_offset: self.utc_offset,
@@ -638,14 +657,22 @@ impl Screen {
             Which::Prompt | Which::Setup => false,
             Which::Queue if self.focus == Which::Queue => false,
             Which::Usage if self.first_run() => true,
-            Which::Sessions if self.has_tiles() => true,
+            _ if self.in_grid(which) => true,
             _ => !self.known,
         };
         if hidden {
             return Vec::new();
         }
         let part = &self.parts[which as usize];
-        let mut lines = part.lines(&self.home, cx);
+        let compact = which == Which::Usage && self.compact_usage();
+        let mut lines = if self.folded(which) {
+            Vec::new()
+        } else if compact {
+            let rows = if self.rows >= 28 { 3 } else { 1 };
+            part.compact(&self.home, &Cx { rows, ..*cx })
+        } else {
+            part.lines(&self.home, cx)
+        };
         let head = part.head(&self.home, cx).or_else(|| {
             let head = Head::of(which);
             match which {
@@ -660,7 +687,19 @@ impl Screen {
             }
         });
         if let Some(head) = head {
-            let mut head = head.rows(cx.width, cx.tall, cx.focused);
+            let head = if compact {
+                head.tap(usage::COMPACT)
+            } else {
+                head
+            };
+            let mut head = self.section_head(
+                which,
+                head,
+                &Cx {
+                    tall: cx.tall && !compact,
+                    ..*cx
+                },
+            );
             // Of one row, and of three, this one has the words.
             let words = head.len() / 2;
             head[words].marked =
@@ -675,31 +714,21 @@ impl Screen {
         self.rows.saturating_sub(self.foot_rows)
     }
 
-    /// The rows in which the tiles scroll. Above them stand their heading and one row for the
-    /// search, and the last row above the foot stays empty.
-    const fn tile_rows(&self) -> Range<u16> {
-        self.head_rows() + 1..self.high().saturating_sub(1)
-    }
-
     /// The rows of each heading.
     const fn head_rows(&self) -> u16 {
         if self.tall { 3 } else { 1 }
     }
 
-    fn sessions(&self) -> Tiles {
-        if !(self.known && self.has_tiles()) {
-            return Tiles::default();
-        }
-        let cx = self.cx(Which::Sessions);
-        self.parts[Which::Sessions as usize].tiles(&self.home, &cx)
-    }
-
     /// The part has something on screen that can have the highlight.
     fn shows(&self, which: Which) -> bool {
-        if which == Which::Sessions && self.has_tiles() {
-            let Tiles { field, groups, .. } = self.sessions();
-            // A search that finds nothing keeps its field.
-            return !field.is_empty() || groups.iter().any(|group| !group.items.is_empty());
+        if self.in_grid(which) {
+            let cx = self.cx(which);
+            let part = &self.parts[which as usize];
+            let Tiles { field, groups, .. } = part.tiles(&self.home, &cx);
+            return self.known
+                && (!field.is_empty()
+                    || groups.iter().any(|g| !g.items.is_empty())
+                    || part.head(&self.home, &cx).is_some());
         }
         // Only a list whose short form says something gets any rows. The room of the last frame
         // may have been for more than there is by now.
@@ -709,7 +738,9 @@ impl Screen {
         };
         let lines = self.lines_in(which, &cx);
         // Without a request, the queue says "All clear" for a moment, and that leads nowhere.
-        let clear = which == Which::Queue && lines.iter().all(|line| line.key == HEAD);
+        let clear = which == Which::Queue
+            && !self.folded(which)
+            && lines.iter().all(|line| line.key == HEAD);
         !(clear || lines.is_empty())
     }
 
@@ -718,7 +749,7 @@ impl Screen {
     fn order(&self) -> [Which; 6] {
         let mut order = ALL;
         if self.has_tiles() {
-            order[Which::Sessions as usize..].rotate_left(1);
+            order[Which::Sessions as usize..].rotate_left(2);
         }
         order
     }
@@ -727,7 +758,7 @@ impl Screen {
     /// with the highlight, or else the one that had it before. A closed part with the
     /// highlight must stay in view.
     fn open_part(&self) -> Option<Which> {
-        let beside = |which| which == Which::Sessions && self.has_tiles();
+        let beside = |which| self.in_grid(which);
         let opens = |which: &Which| {
             let lists = *which != Which::Prompt && self.known;
             lists && self.on_page(*which) && !beside(*which) && self.parts[*which as usize].open()
@@ -749,7 +780,9 @@ impl Screen {
             // It has long sentences, and nothing else shows beside it.
             Columns::one(self.cols)
         } else {
-            Columns::of(self.cols)
+            let detail =
+                self.replies.open() || self.parts[self.focus as usize].inspected().is_some();
+            Columns::home(self.cols, detail)
         };
         self.foot_rows = FOOT.map(|rows| u16::from(self.rows >= rows)).iter().sum();
         self.tab = self.tab_for_width();
@@ -852,6 +885,7 @@ impl Screen {
         if self.words_due.take().is_some() {
             self.words_at = self.ms;
         }
+        self.side.feed.hide();
         self.measure();
         if self.replies.open() && self.panel.is_none() && self.columns.side.is_none() {
             let last = std::mem::replace(&mut self.frame, Frame::empty(self.cols));
@@ -906,11 +940,15 @@ impl Screen {
             stack = self.stack(Some(list));
             self.alone = true;
         }
-        let next = stack.place_in(self.columns.main, self.high(), &mut self.scroll);
+        let next = if self.mission_detail() && !self.has_tiles() {
+            Frame::empty(self.cols)
+        } else {
+            stack.place_in(self.columns.main, self.high(), &mut self.scroll)
+        };
         let last = std::mem::replace(&mut self.frame, next);
         self.frame.cols = self.cols;
         // The highlight may move on to another tile here, and the foot is about where it stands.
-        self.wall();
+        self.draw_grids();
         self.foot();
         self.draw_tabs();
         if self.replies.open() {
@@ -1121,6 +1159,11 @@ impl Screen {
         let parts = match only {
             None if self.first_run() => all(self),
             None if let Some(page) = self.tab => self.tab_parts(page),
+            // A focused inline grid can hide the queue and usage to keep its
+            // selection visible. The cached row counts cannot express that.
+            None if self.in_grid(self.focus) && !self.has_tiles() => {
+                self.share(rows, &head, &board)
+            }
             None => match self.closed.filter(|_| self.open.is_some()) {
                 Some(rooms) => {
                     self.rooms = rooms;
@@ -1158,7 +1201,11 @@ impl Screen {
             tall,
             // The missions and the usage, with setup between them. They stay where they are
             // when a request or a session comes.
-            low: if self.tab.is_some() { 0 } else { low },
+            low: if self.tab.is_some() && !self.overview() {
+                0
+            } else {
+                low
+            },
             space: None,
         }
     }
@@ -1174,7 +1221,11 @@ impl Screen {
             mut right,
         } = match &self.help {
             _ if self.replies.open() => Foot {
-                left: vec![Token::new(Tone::Dim, "Select another session").or(1, "Sessions")],
+                left: if self.columns.tiles.is_some() {
+                    vec![Token::new(Tone::Dim, "Select another session").or(1, "Sessions")]
+                } else {
+                    vec![Token::new(Tone::Dim, "Sessions")]
+                },
                 right: vec![Token::new(Tone::Text, "Esc Back")],
             },
             Some(help) if help.preview.is_some() => help::draft_foot(),
@@ -1192,6 +1243,18 @@ impl Screen {
                     right: crate::settings::enter("review choices", "review", &self.cx(which)),
                 }
             }
+            None if self.clipped_default(which) => Foot {
+                left: vec![Token::new(Tone::Dim, "Esc cancel").tap(crate::defaults::CANCEL)],
+                right: vec![Token::new(Tone::Caution, "Enlarge to review")],
+            },
+            None if which == Which::Usage && self.compact_usage() && !self.folded(which) => Foot {
+                left: vec![Token::new(Tone::Dim, "Usage")],
+                right: vec![Token::new(Tone::Dim, "Enter show usage")],
+            },
+            None if self.folded(which) => Foot {
+                left: Vec::new(),
+                right: vec![Token::new(Tone::Dim, "Enter expand")],
+            },
             None => self.parts[which as usize].foot(&self.home, &self.cx(which)),
         };
         if left.is_empty() || right.is_empty() {
@@ -1368,7 +1431,9 @@ impl Screen {
             count => format!(" {count} need you"),
         };
         // Sent answers can be hidden before the next update removes them.
-        if self.lines(Which::Queue).iter().all(|line| line.key == HEAD) {
+        if !self.folded(Which::Queue)
+            && self.lines(Which::Queue).iter().all(|line| line.key == HEAD)
+        {
             return None;
         }
         let words = vec![Head::of(Which::Queue).sign, Piece::new(Tone::Text, words)];
@@ -1421,6 +1486,18 @@ impl Screen {
             let left = all.saturating_sub(prompt + size(&parts[0].1));
             (all.saturating_sub(prompt.min(usual)), left)
         };
+        // Inline grids get the gap left after the stack is placed. Count its
+        // blank rows too. The stack only removes them when it overflows.
+        if self.in_grid(Which::Sessions) && !self.has_tiles() {
+            if self.in_grid(self.focus) && free(true).1 < 4 {
+                for (which, lines) in &mut parts {
+                    if matches!(which, Which::Queue | Which::Usage) {
+                        lines.clear();
+                    }
+                }
+            }
+            return parts;
+        }
         let (all, mut spare) = free(tall || narrow);
         if tall && !narrow {
             // The first few sessions, and two rows of the others, matter more than the empty
@@ -1428,8 +1505,10 @@ impl Screen {
             spare = spare.max(free(false).1.min(SOME + 2));
         }
         let queue = parts[0].1.len();
-        let keeps = if self.has_tiles() { 0 } else { SOME };
+        let apart = self.has_tiles() || self.folded(Which::Sessions);
+        let keeps = if apart { 0 } else { SOME };
 
+        let half = (all / 2).min(spare.saturating_sub(keeps));
         let mut give = |which: Which, most: usize| {
             let lines = &mut parts[which as usize - 1].1;
             if lines.is_empty() || most == 0 {
@@ -1441,7 +1520,6 @@ impl Screen {
             *lines = layout::trim(self.lines(which));
             lines.len().saturating_sub(had)
         };
-        let half = (all / 2).min(spare.saturating_sub(keeps));
         let missions = give(Which::Missions, half.div_ceil(3).max(2).min(half));
         let usage = give(Which::Usage, half.saturating_sub(missions));
         spare = spare.saturating_sub(missions + usage);
@@ -1464,60 +1542,18 @@ impl Screen {
         parts
     }
 
-    /// Adds the sessions in columns of their own.
-    fn wall(&mut self) {
-        let Some((first, across)) = self.columns.tiles else {
-            self.tiles.wall = Wall::default();
-            return;
-        };
-        let Tiles {
-            field,
-            groups,
-            at,
-            low,
-        } = self.sessions();
-        let height = match low {
-            true => Height::Three,
-            false if Columns::high(self.cols, self.rows) => Height::Tall,
-            false => Height::Low,
-        };
-        let rows = self.tile_rows();
-        let wall = Wall::new(groups, across, rows.len(), height);
-        let cx = self.cx(Which::Sessions);
-        let part = &mut self.parts[Which::Sessions as usize];
-        let mut at = at.filter(|key| wall.find(key).is_some());
-        if cx.focused && at.is_none() {
-            let was = self.tiles.at.as_ref();
-            let (column, top) = was.map_or((0, self.tiles.scroll.offset), |at| (at.1, at.2));
-            if let Some(place) = wall.near(column, top) {
-                part.go_to(&place.key, &self.home, &cx);
-                at = Some(place.key.clone());
-            }
-        }
-        let at = at.filter(|_| cx.focused);
-        let place = at.as_ref().and_then(|key| wall.find(key));
-        self.tiles.at = place.map(|p| (p.key.clone(), p.column, p.top));
-        // Their heading runs across all of them.
-        let over = first.over(across);
-        let width = over.width;
-        let head = part.head(&self.home, &Cx { width, ..cx });
-        let head = head.filter(|_| self.known).into_iter();
-        let head = head.flat_map(|head| head.rows(width, cx.tall, cx.focused));
-        let above = head.map(|line| (over, line));
-        let above = above.chain(field.into_iter().map(|line| (first, line)));
-        let above = (above.collect(), &wall);
-        let tile = |key: &str, rows| part.tile(key, &self.home, &Cx { rows, ..cx });
-        let scroll = &mut self.tiles.scroll;
-        self.frame
-            .tiles((first, rows), above, at.as_deref(), scroll, tile);
-        self.tiles.wall = wall;
+    fn inspected(&self) -> Option<Item> {
+        let key = self.parts[self.focus as usize].inspected()?;
+        Some((self.focus, key.to_owned()))
     }
 
-    /// Adds the column that shows more about one item: about the one under the pointer, or else
-    /// about the one with the highlight. While there is no more to say about these, it stays
-    /// as it was. At the start it shows the first request, or what changed last.
+    /// A request, a pointed item, or the highlight takes priority over session updates.
     fn beside(&mut self) {
-        let Some(margins) = self.columns.side else {
+        let Some(margins) = self
+            .columns
+            .side
+            .or_else(|| self.mission_detail().then_some(self.columns.main))
+        else {
             self.side.shown = None;
             self.shade();
             return;
@@ -1529,6 +1565,14 @@ impl Screen {
             .take_if(|id| self.home.session(id).is_some())
         {
             self.side.kept = Some((Which::Sessions, id));
+            self.side.feed.keep(self.ms);
+        }
+        let preview = [self.inspected(), self.side.pointed.clone()]
+            .into_iter()
+            .flatten()
+            .find_map(|item| self.more(item));
+        if preview.is_none() && self.draw_feed(margins) {
+            return;
         }
         let first = self.home.needs.first();
         let newest = self
@@ -1537,17 +1581,19 @@ impl Screen {
             .iter()
             .max_by_key(|session| session.updated);
         let items = [
-            self.side.pointed.clone(),
             self.highlighted(),
             self.side.kept.clone(),
             first.map(request),
             newest.map(|session| (Which::Sessions, session.id.clone())),
         ];
-        let found = items.into_iter().flatten().find_map(|item| self.more(item));
+        let found =
+            preview.or_else(|| items.into_iter().flatten().find_map(|item| self.more(item)));
         let (item, lines) = found.unzip();
-        if item != self.side.shown {
+        let detail = self.mission_detail();
+        if item != self.side.shown || detail != self.side.detail {
             self.side.scroll = Scroll::default();
         }
+        self.side.detail = detail;
         self.side.shown = item;
         if let Some(item) = self.side.shown.as_ref().filter(|i| i.0 != Which::Prompt) {
             self.side.kept = Some(item.clone());
@@ -1596,7 +1642,10 @@ impl Screen {
     fn item_at(&self, (col, row): (u16, u16)) -> Option<Item> {
         let row = &self.frame.rows[self.frame.at(col, row)?];
         let of_a_list = row.form == Form::Row && row.which != Which::Prompt;
-        if !of_a_list || row.region == Region::Side || row.key.is_empty() {
+        if !of_a_list
+            || (row.region == Region::Side && !self.side.feed.showing())
+            || row.key.is_empty()
+        {
             return None;
         }
         let taps = |other: &Row| other.tap.is_some() || other.spots.iter().any(|s| s.tap.is_some());
@@ -1650,14 +1699,18 @@ impl Screen {
 
     fn preview(&self, (which, key): &Item) -> Vec<Line> {
         let cx = self.cx(*which);
-        let Some((width, rows)) = cx.beside.filter(|_| self.known && !key.is_empty()) else {
+        let detail = *which == Which::Missions && self.mission_detail();
+        let beside = cx
+            .beside
+            .or_else(|| detail.then_some((self.columns.main.width, self.high())));
+        let Some((width, rows)) = beside.filter(|_| self.known && !key.is_empty()) else {
             return Vec::new();
         };
         let cx = Cx {
             width,
             rows,
             room: None,
-            focused: false,
+            focused: detail,
             ..cx
         };
         let part = &self.parts[*which as usize];
@@ -1666,7 +1719,7 @@ impl Screen {
         let Some(head) = head.filter(|_| !lines.is_empty()) else {
             return lines;
         };
-        let head = head.rows(width, self.tall, false).into_iter();
+        let head = head.rows(width, self.tall, detail).into_iter();
         let head = head.map(|line| Line {
             key: key.clone(),
             ..line
@@ -1688,12 +1741,13 @@ impl Screen {
             }
         }
         let start = self.tiles.scroll.offset;
-        let end = start + self.tile_rows().len();
+        let end = start + self.tiles.body.len();
         let places = self.tiles.wall.places.iter();
         let (tall, low): (Vec<_>, Vec<_>) = places
             .filter(|p| p.top < end && p.top + p.rows > start)
             .partition(|p| p.is_tall());
         let mut sessions: Vec<_> = tall.iter().map(|p| p.key.clone()).collect();
+        sessions.extend(self.side.feed.visible().cloned());
         if !self.replies.open()
             && let Some((which, key)) = &self.side.shown
         {
@@ -1706,7 +1760,7 @@ impl Screen {
         let mut rows: Vec<_> = rows.cloned().collect();
         rows.sort_unstable();
         rows.dedup();
-        let inline = self.columns.side.is_none() && !self.has_tiles();
+        let inline = !self.in_grid(Which::Sessions);
         let part = &self.parts[Which::Sessions as usize];
         rows.retain(|id| {
             if self.home.session(id).is_none() {
@@ -1907,9 +1961,27 @@ impl Screen {
             }
             Input::Tap { col, row } => self.tap(col, row, arrived),
             Input::Point { col, row } => self.point(col, row),
-            Input::Wheel { by, col } => {
+            Input::Wheel { by, col, row } => {
                 self.still_until = ms + HOLD;
-                let scroll = self.scroll_of(self.columns.region(col));
+                let region = self.columns.region(col);
+                if region == Region::Side && self.side.feed.showing() {
+                    self.side.feed.scroll(by.into());
+                    return;
+                }
+                let scroll = if self.mission_detail() && !self.has_tiles() || region == Region::Side
+                {
+                    &mut self.side.scroll
+                } else if (region == Region::Tiles || !self.has_tiles())
+                    && self.missions.area.contains(&row)
+                {
+                    &mut self.missions.scroll
+                } else if region == Region::Tiles
+                    || self.tiles.area.contains(&row) && !self.has_tiles()
+                {
+                    &mut self.tiles.scroll
+                } else {
+                    &mut self.scroll
+                };
                 (scroll.free, scroll.tapped) = (true, None);
                 scroll.offset = scroll.offset.saturating_add_signed(isize::from(by));
             }
@@ -1918,6 +1990,9 @@ impl Screen {
             // It changes the pace. The pointer may have left too, and no terminal says so.
             Input::Focus(here) => {
                 self.stale |= !here && self.pointer.take().is_some();
+                if !here {
+                    self.release_hover();
+                }
                 if !here && self.close_voice() {
                     let words = "Voice stopped when you left this pane. Press F2 to go on.";
                     self.say(words.into(), None);
@@ -1938,10 +2013,11 @@ impl Screen {
         }
     }
 
-    const fn scroll_of(&mut self, region: Region) -> &mut Scroll {
+    const fn scroll_of(&mut self, region: Region, which: Which) -> &mut Scroll {
         match region {
             Region::Main => &mut self.scroll,
             Region::Side => &mut self.side.scroll,
+            Region::Tiles if matches!(which, Which::Missions) => &mut self.missions.scroll,
             Region::Tiles => &mut self.tiles.scroll,
         }
     }
@@ -1949,9 +2025,14 @@ impl Screen {
     /// The pointer came to this cell. A light shade and the preview follow it. The highlight and
     /// the text cursor stay where they are, because Enter can approve a command.
     fn point(&mut self, col: u16, row: u16) {
+        let was_over_feed = self.over_feed();
         let before = self.pointer.replace((col, row));
         let before = before.and_then(|at| self.item_at(at));
         let after = self.item_at((col, row));
+        self.stale |= self.side.feed.showing() && was_over_feed != self.over_feed();
+        if after.is_none() {
+            self.release_hover();
+        }
         // What the preview shows has the shade anyway.
         let apart = |item: &Option<Item>| item.is_some() && *item != self.side.shown;
         self.stale |= after != before && (apart(&before) || apart(&after));
@@ -2008,6 +2089,12 @@ impl Screen {
         let plain = key == Key::plain(key.code);
         let hidden = self.hidden_request().is_some();
         let pointed = self.side.pointed.take();
+        if let Some((Which::Sessions, id)) = &self.side.shown
+            && self.home.session(id).is_some()
+            && (pointed.is_some() || self.focus == Which::Sessions)
+        {
+            self.side.feed.keep(self.ms);
+        }
         self.pointer = None;
         // These parts also press the button on Shift+Enter. In a field it types a newline.
         let accepts_shift = matches!(self.focus, Which::Setup | Which::Missions | Which::Usage);
@@ -2026,13 +2113,18 @@ impl Screen {
         self.pressed = (enter || resolve).then_some(arrived);
         self.still_until = self.ms + HOLD;
         self.touched = true;
-        let free = [&mut self.scroll, &mut self.tiles.scroll].map(Scroll::follow);
+        let free = [
+            &mut self.scroll,
+            &mut self.tiles.scroll,
+            &mut self.missions.scroll,
+        ]
+        .map(Scroll::follow);
         let save = self.focus == Which::Prompt
             && key.ctrl
             && key.code == Code::Char('s')
             && crate::picker::has_connections(&self.home);
         if (enter || space || save || resolve)
-            && (again || hidden || !self.can_enter(free != [false; 2], arrived))
+            && (again || hidden || !self.can_enter(free != [false; 3], arrived))
         {
             return;
         }
@@ -2053,6 +2145,7 @@ impl Screen {
             }
             Which::Prompt
         } else if ctrl('f') {
+            self.set_fold(Which::Sessions, false);
             Which::Sessions
         } else {
             self.focus
@@ -2081,7 +2174,16 @@ impl Screen {
                 return;
             }
         }
-        if plain && which == Which::Sessions && self.has_tiles() && self.walk(key.code) {
+        if ctrl('l') && self.can_fold(which) {
+            self.set_fold(which, !self.folded(which));
+            return;
+        }
+        if plain
+            && self.in_grid(which)
+            && !self.folded(which)
+            && !self.mission_detail()
+            && self.walk(which, key.code)
+        {
             return;
         }
         let letter = key.letter();
@@ -2104,25 +2206,38 @@ impl Screen {
                 self.say("Press Ctrl+C again to quit.".into(), None);
             }
             Code::Up | Code::Down if plain => self.step(key.code == Code::Down),
-            Code::Right if plain && self.has_tiles() && self.shows(Which::Sessions) => {
-                self.move_to(Which::Sessions);
+            Code::Right if plain && self.has_tiles() => {
+                if let Some(which) = [Which::Sessions, Which::Missions]
+                    .into_iter()
+                    .find(|w| self.shows(*w))
+                {
+                    self.move_to(which);
+                }
             }
             // No part has a use for these, so they turn the pages of the preview.
-            Code::PageUp | Code::PageDown if plain && self.columns.side.is_some() => {
+            Code::PageUp | Code::PageDown
+                if plain && (self.columns.side.is_some() || self.mission_detail()) =>
+            {
                 self.side.pointed = pointed;
+                if self.side.feed.showing() {
+                    self.side.feed.turn(key.code == Code::PageDown);
+                    return;
+                }
                 let page = self.high().saturating_sub(4).max(1).cast_signed();
                 let by = if key.code == Code::PageUp {
                     -page
                 } else {
                     page
                 };
+                self.side.scroll.free = true;
                 let offset = &mut self.side.scroll.offset;
                 *offset = offset.saturating_add_signed(by.into());
             }
             Code::Esc if self.focus != Which::Prompt => self.move_to(Which::Prompt),
             // The prompt has nothing to close, but a list under it or beside it does.
             Code::Esc => {
-                let search = self.has_tiles() && self.parts[Which::Sessions as usize].open();
+                let search =
+                    self.in_grid(Which::Sessions) && self.parts[Which::Sessions as usize].open();
                 let search = search.then_some(Which::Sessions);
                 if let Some(open) = self.open_part().or(search) {
                     let did = self.offer(open, key, arrived);
@@ -2135,7 +2250,10 @@ impl Screen {
                 let to = match letter {
                     // Among the rows, these two aren't the start of a text.
                     Some('?') => return self.show_help(key, arrived),
-                    Some('/') if self.shows(Which::Sessions) => Which::Sessions,
+                    Some('/') if self.shows(Which::Sessions) => {
+                        self.set_fold(Which::Sessions, false);
+                        Which::Sessions
+                    }
                     _ => Which::Prompt,
                 };
                 self.move_to(to);
@@ -2146,42 +2264,24 @@ impl Screen {
         }
     }
 
-    /// Moves the highlight among the sessions in their own columns, and out of them at the left
-    /// and at the top. Other keys belong to the part.
-    fn walk(&mut self, code: Code) -> bool {
-        let page = self.tile_rows().len();
-        let at = self.tiles.at.as_ref().map(|at| at.0.as_str());
-        let leads = matches!(
-            code,
-            Code::Up
-                | Code::Down
-                | Code::Left
-                | Code::Right
-                | Code::Home
-                | Code::End
-                | Code::PageUp
-                | Code::PageDown
-        );
-        let to = self.tiles.wall.step(at, code, page).filter(|_| leads);
-        if let Some(key) = to.map(|place| place.key.clone()) {
-            self.go_to(&key);
-        } else if matches!(code, Code::Up | Code::Left) {
-            self.go_back();
-        }
-        leads
-    }
-
-    fn go_to(&mut self, tile: &str) {
-        let cx = self.cx(Which::Sessions);
-        self.parts[Which::Sessions as usize].go_to(tile, &self.home, &cx);
-    }
-
-    /// The highlight returns from the sessions to the place where it was before.
-    fn go_back(&mut self) {
-        let back = self.tiles.back.take().unwrap_or(Which::Prompt);
-        self.parts[Which::Sessions as usize].leave();
-        self.focus = back;
-        self.keep_focus();
+    /// The prompt's fixed rows can lose the end of a long payer label.
+    /// In Settings, a scroll can instead hide the beginning of the offer.
+    fn clipped_default(&self, which: Which) -> bool {
+        let mut review = self
+            .frame
+            .rows
+            .iter()
+            .filter(|row| row.which == which && row.key.starts_with(crate::defaults::REVIEW));
+        review.next().is_some_and(|first| {
+            first.cut.missing
+                || !review.any(|row| {
+                    row.spots.iter().any(|spot| {
+                        spot.tap
+                            .as_ref()
+                            .is_some_and(|tap| tap.0 == crate::defaults::ACCEPT)
+                    })
+                })
+        })
     }
 
     fn connection_steady(&self, arrived: u64) -> bool {
@@ -2196,7 +2296,8 @@ impl Screen {
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
     /// ago. The wheel may have left a part of it behind an edge.
     fn can_enter(&self, scrolled: bool, arrived: u64) -> bool {
-        if self.unread.is_some_and(|since| !since.held(arrived)) {
+        if self.clipped_default(self.focus) || self.unread.is_some_and(|since| !since.held(arrived))
+        {
             return false;
         }
         if self.focus == Which::Prompt {
@@ -2212,13 +2313,13 @@ impl Screen {
         if self.focus == Which::Sessions && row.cursor.is_some() || row.is_unread() {
             return false;
         }
-        if self.focus == Which::Sessions && self.has_tiles() {
-            let Some((key, ..)) = &self.tiles.at else {
-                return false;
-            };
-            // The wheel can move the selected tile without changing the selection.
-            if row.item() != (Region::Tiles, self.focus, key.as_str())
-                || !self.targets.settled(at, arrived)
+        if self.in_grid(self.focus) && !self.mission_detail() {
+            let key = self
+                .grid(self.focus)
+                .at
+                .as_ref()
+                .map_or(HEAD, |at| at.0.as_str());
+            if row.item() != (Region::Tiles, self.focus, key) || !self.targets.settled(at, arrived)
             {
                 return false;
             }
@@ -2230,11 +2331,26 @@ impl Screen {
         if !(self.known || matches!(which, Which::Prompt | Which::Setup | Which::Queue)) {
             return Did::Pass;
         }
+        if self.folded(which) {
+            if matches!(key.code, Code::Enter | Code::Right) {
+                self.set_fold(which, false);
+                return Did::Done;
+            }
+            return Did::Pass;
+        }
+        if which == Which::Usage && self.compact_usage() {
+            if matches!(key.code, Code::Enter | Code::Right) && !key.ctrl && !key.alt {
+                let cx = self.cx(which);
+                let tap = crate::view::Tap(usage::COMPACT.into());
+                return self.parts[which as usize].tap(&tap, &self.home, &cx);
+            }
+            return Did::Pass;
+        }
         if which == Which::Queue && key == Key::plain(Code::Esc) && self.warn_before_close(arrived)
         {
             return Did::Done;
         }
-        let cx = self.cx(which);
+        let mut cx = self.cx(which);
         // Only the paid action on the frame the terminal took can authorize
         // a start or resolve a charge. Keys can arrive before a repaint.
         if which == Which::Prompt
@@ -2253,6 +2369,14 @@ impl Screen {
                 return Did::Done;
             }
             return self.parts[which as usize].tap(tap, &self.home, &cx);
+        }
+        if which == Which::Missions
+            && self.mission_detail()
+            && matches!(key.code, Code::Up | Code::Down | Code::Left | Code::Right)
+        {
+            // The actions wrap at the width of the reader, which can span several cards.
+            cx.width = self.columns.conversation().width;
+            self.side.scroll.follow();
         }
         self.parts[which as usize].key(key, &self.home, &cx)
     }
@@ -2293,6 +2417,7 @@ impl Screen {
         self.quitting = false;
         self.scroll.follow();
         self.tiles.scroll.follow();
+        self.missions.scroll.follow();
         (self.side.pointed, self.pointer) = (None, None);
         self.hush();
         let stopped = self.paste_stopped();
@@ -2305,6 +2430,9 @@ impl Screen {
                 field.paste(text, &screen.home, &cx)
             }
         };
+        if self.folded(self.focus) {
+            self.move_to(Which::Prompt);
+        }
         let mut did = insert(self);
         if did == Did::Pass && self.focus != Which::Prompt {
             self.move_to(Which::Prompt);
@@ -2362,6 +2490,9 @@ impl Screen {
             }
             return;
         };
+        if hit.tap.0 == crate::defaults::ACCEPT && self.clipped_default(hit.which) {
+            return;
+        }
         // Starting and saving follow the same rule as their keys. A double tap
         // on "choose" must not send the draft when "start" takes its place.
         if hit.which == Which::Prompt
@@ -2434,6 +2565,10 @@ impl Screen {
             }
             return;
         }
+        if row.key == HEAD && matches!(hit.tap.0.as_str(), sections::FOLD | sections::SHOW) {
+            self.set_fold(hit.which, hit.tap.0 == sections::FOLD);
+            return;
+        }
         let (region, cut, whole) = (row.region, row.cut, row.tap.clone());
         let unread = row.is_unread();
         let count = hit.which == Which::Queue && hit.tap.0 == HIDDEN_COUNT;
@@ -2449,12 +2584,18 @@ impl Screen {
         let Some(tap) = read.then_some(hit.tap).or(whole) else {
             return;
         };
+        if region == Region::Side && tap.0 == feed::LATEST && self.side.feed.showing() {
+            self.side.feed.scroll(isize::MIN);
+            return;
+        }
+        // A tap keeps the rows under the finger, except when the heading
+        // selects a mission in the archive, possibly below the visible cards.
+        let archive = region == Region::Tiles && hit.which == Which::Missions && row.key == HEAD;
         if settled && !again && self.view_tap(&tap.0) {
             return;
         }
-        let scroll = self.scroll_of(region);
-        // The rows stay where the finger found them.
-        (scroll.free, scroll.tapped) = (true, None);
+        let scroll = self.scroll_of(region, hit.which);
+        (scroll.free, scroll.tapped) = (!archive, None);
         // The tap may be about words that are out of view. They come into view first.
         let hidden = cut.above.filter(|_| hit.which != Which::Prompt);
         if let Some(offset) = hidden.or(cut.below.filter(|_| unread)) {
@@ -2468,6 +2609,8 @@ impl Screen {
         if region != Region::Side {
             // A finger doesn't point before it taps.
             self.side.pointed = None;
+            // Only a card in Updates should return the reader to the feed.
+            self.side.feed.hide();
         }
         self.hush();
         if count && let Some(open) = self.open.filter(|which| *which != Which::Queue) {
@@ -2483,10 +2626,17 @@ impl Screen {
             // Reach the queue without activating its first row. That row can
             // be the button that dismisses a returned answer.
             self.scroll = Scroll::default();
+            self.set_fold(Which::Queue, false);
             self.move_from(Which::Queue, From::Above);
             return;
         }
+        self.set_fold(hit.which, false);
         self.move_to(hit.which);
+        // On a phone, focusing Usage already opens its tab. Opening the
+        // full list inside it would add a second Esc on the way back.
+        if self.tab.is_some() && hit.which == Which::Usage && tap.0 == usage::COMPACT {
+            return;
+        }
         let cx = self.cx(hit.which);
         let did = self.parts[hit.which as usize].tap_at(&tap, hit.cell, &self.home, &cx);
         self.done(hit.which, did);
@@ -2634,14 +2784,14 @@ impl Screen {
         }
         if target == Which::Sessions && self.has_tiles() {
             self.tiles.scroll.follow();
+            self.missions.scroll.follow();
         } else {
             self.scroll.follow();
         }
         self.side.pointed = None;
         self.hush();
         if self.focus != target {
-            if self.focus == Which::Sessions && self.has_tiles() && self.tiles.back == Some(target)
-            {
+            if self.focus == Which::Sessions && self.has_tiles() && self.back == Some(target) {
                 self.go_back();
             } else if target == Which::Queue {
                 self.move_from(Which::Queue, From::Above);
@@ -2705,6 +2855,9 @@ impl Screen {
     /// Takes in what waited, once the screen has been still for a moment.
     pub fn settle(&mut self, ms: u64) {
         self.ms = ms;
+        if self.side.feed.wake(ms) {
+            (self.by_daemon, self.stale) = (true, true);
+        }
         if self.update_until.is_some_and(|end| ms >= end) {
             self.update_until = None;
             self.stale = true;
@@ -2986,8 +3139,12 @@ impl Screen {
             match then {
                 Then::Detail(id) => self.read_session(id),
                 Then::Ask(request) => self.ask(part, request),
-                Then::Focus(which) => self.move_to(which),
+                Then::Focus(which) => {
+                    self.set_fold(which, false);
+                    self.move_to(which);
+                }
                 Then::Tap(which, tap) => {
+                    self.set_fold(which, false);
                     self.move_to(which);
                     let cx = self.cx(which);
                     let did = self.parts[which as usize].tap(&tap, &self.home, &cx);
@@ -3092,16 +3249,21 @@ impl Screen {
         // The queue can keep its place while the highlight is away, but nobody speaks into it.
         self.parts[self.focus as usize].hush();
         self.side.start = None;
-        if which == Which::Sessions && self.has_tiles() {
+        if self.in_grid(which) && self.has_tiles() {
+            self.set_fold(which, false);
             // The part keeps its place, so that the highlight can go back there. Only what is
             // open under the prompt closes at once.
-            self.tiles.back = Some(self.focus);
-            if self.focus == Which::Prompt {
-                self.parts[Which::Prompt as usize].leave();
+            if !self.in_grid(self.focus) {
+                self.back = Some(self.focus);
+            }
+            // A detail that the grid replaces must release its actions too.
+            let previous = &mut self.parts[self.focus as usize];
+            if self.focus == Which::Prompt || previous.inspected().is_some() {
+                previous.leave();
             }
         } else {
             self.parts[self.focus as usize].leave();
-            if let Some(back) = self.tiles.back.take() {
+            if let Some(back) = self.back.take() {
                 self.parts[back as usize].leave();
             }
         }
@@ -3122,7 +3284,7 @@ impl Screen {
             .order()
             .into_iter()
             .filter(|which| {
-                let beside = *which == Which::Sessions && self.has_tiles();
+                let beside = self.in_grid(*which) && self.has_tiles();
                 let under = open.is_none_or(|open| open == *which) || beside;
                 [Which::Prompt, self.focus].contains(which) || under && self.shows(*which)
             })
@@ -3137,11 +3299,12 @@ impl Screen {
             return;
         };
         self.move_to(next);
-        // From above, the highlight comes to the first one, wherever it was before.
-        let first = self.tiles.wall.places.first();
-        let first = first.filter(|_| next == Which::Sessions && self.has_tiles());
-        if let Some(key) = first.map(|place| place.key.clone()) {
-            self.go_to(&key);
+        if self.in_grid(next) && !self.folded(next) {
+            let places = &self.grid(next).wall.places;
+            let place = if down { places.first() } else { places.last() };
+            if let Some(key) = place.map(|place| place.key.clone()) {
+                self.go_to(next, &key);
+            }
         }
     }
 

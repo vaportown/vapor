@@ -93,7 +93,7 @@ pub(crate) fn read(state: &DaemonState) -> Home {
         chapters,
         closed,
         recently_closed,
-        settings: crate::settings::for_models(state, &models),
+        settings: crate::settings::for_models(state, &models, &choices.personal),
         wake: state.home_signal().manual.read(),
         update,
         needs,
@@ -248,7 +248,19 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::Answer { need, seen, given } => needs::answer(state, need, seen, given).await,
         HomeRequest::Later { need } => needs::later(state, need).await,
         HomeRequest::SetWake { from, to } => crate::awake::set(state, from, to).await,
-        HomeRequest::SetDefault { choice } => models::set_default(state, choice).await,
+        HomeRequest::ChangeDefault { revision, edit } => {
+            models::change_default(state, revision, edit).await
+        }
+        HomeRequest::SetDefault { choice }
+            if matches!(
+                choice.target,
+                Target::Mission | Target::Model(wire::Family::Local)
+            ) =>
+        {
+            models::set_default(state, choice).await
+        }
+        // A subscription or connection change needs the reviewed revision.
+        HomeRequest::SetDefault { .. } => Err(connections::changed()),
         HomeRequest::Mission { id, act } => missions::act(state, id, act).await,
         HomeRequest::Login { id, act } => usage::act(state, id, act).await,
         HomeRequest::AddLogin { client } => usage::add(state, client).await,

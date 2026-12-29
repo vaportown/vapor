@@ -18,6 +18,7 @@ mod rows;
 
 use crate::controls::{ChoiceRows, pill_rows};
 use crate::curve;
+use crate::defaults;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
 use crate::layout::is_blank;
@@ -33,11 +34,18 @@ use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_core::usage_outlook::{LATE, series};
 use vapor_proto::home::{
     Change, Changed, Client, Curve, FIVE_HOURS, Files, Home, HomeReply, HomeRequest, Login,
-    LoginAct, LoginState, Outlook, Refusal, Secs, Session, SessionState, Window,
+    LoginAct, LoginState, Outlook, Refusal, Secs, Session, SessionState, TokenRate, Trend, Window,
 };
 use vapor_proto::pool_governor::LimitException;
 use vapor_proto::settings::Settings;
 use vapor_proto::{BasisPoints, HarnessQuotaHistory, QuotaMarkKind, QuotaWindowName};
+
+pub(crate) const COMPACT: &str = "compact-usage";
+/// Cells for a trend, a five-cell value, and the unit.
+const RATE_WIDTH: u16 = 16;
+/// Minimum width for the chart and its labels beside rates.
+const CHART: u16 = 12;
+const INTERVALS: [&str; 3] = ["hr", "day", "wk"];
 
 /// From this width on, the curve of all logins stands beside their rows. These keep this many
 /// cells then, with a few empty ones after them.
@@ -73,6 +81,7 @@ pub struct Usage {
     on: Option<Act>,
     /// The highlighted item of the settings. Without one it is the first.
     item: &'static str,
+    new_sessions: Option<defaults::Menu>,
     /// What the daemon saved since it sent these settings. Its next state comes a moment later,
     /// because the screen stands still while somebody presses keys.
     saved: Option<(Settings, Chosen)>,
@@ -806,33 +815,33 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
 /// [usage.line] Use the free rows below the dates. Rate changes have
 /// no good or bad direction, so only the remaining capacity uses color.
 fn caption(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
-    use vapor_proto::home::Trend;
     let mut rows = dates(home, (cells, most), cx);
-    let Some(rates) = home.usage.rates.filter(|_| cells >= 17) else {
+    let Some(rates) = home.usage.rates.filter(|_| cells > RATE_WIDTH) else {
         return rows;
     };
     if !rows.is_empty() && most > rows.len() + rates.len() {
         rows.push(Line::blank());
     }
-    for (rate, unit) in rates.into_iter().zip(["hr", "day", "wk"]) {
-        if rows.len() >= most {
-            break;
-        }
-        let sign = match rate.trend {
-            Some(Trend::Record) => " ★",
-            Some(Trend::Up) => " ▲",
-            Some(Trend::Down) => " ▼",
-            Some(Trend::Same) => " =",
-            None => "  ",
-        };
-        let value = compact_tokens(rate.tokens);
-        let parts = vec![
-            Piece::new(Tone::Text, format!("{sign} {value:>5}")),
-            Piece::new(Tone::Dim, format!(" tok/{unit:<3}")),
-        ];
-        rows.push(Line::new("", parts));
+    let room = most.saturating_sub(rows.len());
+    for (rate, unit) in rates.into_iter().zip(INTERVALS).take(room) {
+        rows.push(Line::new("", token_rate(rate, unit)));
     }
     rows
+}
+
+fn token_rate(rate: TokenRate, unit: &str) -> Vec<Piece> {
+    let sign = match rate.trend {
+        Some(Trend::Record) => " ★",
+        Some(Trend::Up) => " ▲",
+        Some(Trend::Down) => " ▼",
+        Some(Trend::Same) => " =",
+        None => "  ",
+    };
+    let value = compact_tokens(rate.tokens);
+    vec![
+        Piece::new(Tone::Text, format!("{sign} {value:>5}")),
+        Piece::new(Tone::Dim, format!(" tok/{unit:<3}")),
+    ]
 }
 
 /// Three significant digits at most. Round before choosing the unit at 1,000.
@@ -1043,6 +1052,7 @@ impl Usage {
 
     fn show(&mut self, step: Option<Step>) {
         self.step = step;
+        self.new_sessions = None;
         self.on = None;
     }
 
@@ -1388,26 +1398,18 @@ impl Usage {
     /// row of the screen has some of the sentences.
     fn setting_rows(list: &List, cx: &Cx) -> settings::Rows {
         let room = usize::from(cx.room.unwrap_or(cx.rows));
-        // Keep one row for Review setup.
-        list.rows(cx, room.saturating_sub(1), cx.room.is_none())
+        list.rows(cx, room, cx.room.is_none())
     }
 
     fn settings(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        if let Some(menu) = &self.new_sessions {
+            return menu.lines(home, cx);
+        }
         let list = self.list(home);
         let mut rows = Self::setting_rows(&list, cx);
         if let Some(at) = rows.at.get(self.item(&list.items)) {
             rows.lines[*at].marked = cx.focused;
         }
-        let (review_label, local_label) = if cx.width < 34 {
-            ("R Setup", "L Local")
-        } else {
-            ("R  Review setup", "L  Local models")
-        };
-        let review = Piece::tap(Tone::Title, review_label, settings::REVIEW);
-        let gap = Piece::new(Tone::Dim, "   ");
-        let local = Piece::tap(Tone::Title, local_label, settings::LOCAL_MODELS);
-        rows.lines
-            .insert(0, Line::new(settings::REVIEW, vec![review, gap, local]));
         rows.lines
     }
 
@@ -1424,6 +1426,15 @@ impl Usage {
     /// Asks for the other value of a switch, or for this quality. The row shows it when the
     /// daemon has it.
     fn turn(&mut self, item: &Item) -> Did {
+        match item.what {
+            settings::What::NewSessions => {
+                self.item = defaults::OPEN;
+                self.new_sessions = Some(defaults::Menu::default());
+                return Did::Done;
+            }
+            settings::What::Review => return self.review(),
+            _ => {}
+        }
         let mut one = Chosen::default();
         one.turn(item);
         if one == Chosen::default() {
@@ -1432,13 +1443,37 @@ impl Usage {
         self.ask(one.ask(std::slice::from_ref(item), false))
     }
 
+    fn menu_input(&mut self, home: &Home, code: Code, tap: Option<&str>) -> Did {
+        match self
+            .new_sessions
+            .as_mut()
+            .and_then(|menu| menu.input(home, code, tap))
+        {
+            None => {
+                self.new_sessions = None;
+                Did::Done
+            }
+            Some(Did::And(Then::Ask(req))) => self.ask(req),
+            Some(did) => did,
+        }
+    }
+
     /// Like the list of the first run, but nothing waits for a button here.
     fn key_in_settings(&mut self, code: Code, home: &Home) -> Did {
+        if self.new_sessions.is_some() {
+            return self.menu_input(home, code, None);
+        }
         let items = self.list(home).items;
         let at = self.item(&items);
         let to = match code {
             Code::Char('r' | 'R') => return self.review(),
             Code::Char('l' | 'L') => return self.local_models(),
+            Code::Char('n' | 'N') => {
+                return items
+                    .iter()
+                    .find(|i| i.what == settings::What::NewSessions)
+                    .map_or(Did::Done, |item| self.turn(item));
+            }
             Code::Enter | Code::Char(' ') => {
                 return items.get(at).map_or(Did::Done, |item| self.turn(item));
             }
@@ -1513,6 +1548,9 @@ impl Part for Usage {
             return None;
         }
         if self.step == Some(Step::Settings) {
+            if let Some(menu) = &self.new_sessions {
+                return Some(settings::head(menu.title(), "Esc back").tap("close"));
+            }
             // There is no button under them, so the heading says how they work.
             let now = Token::new(Tone::Dim, "Changes apply at once").or(10, "");
             let head = settings::head("Settings", "Esc close");
@@ -1554,6 +1592,9 @@ impl Part for Usage {
             return Foot::default();
         }
         if self.step == Some(Step::Settings) {
+            if let Some(menu) = &self.new_sessions {
+                return menu.foot(home, cx);
+            }
             let list = self.list(home);
             let item = list.items.get(self.item(&list.items));
             let short = Self::setting_rows(&list, cx).short;
@@ -1587,6 +1628,53 @@ impl Part for Usage {
             },
             right: vec![right],
         }
+    }
+
+    /// [usage.line] The chart and rates share a tap target. Keep the daily total
+    /// when the other intervals would take rows away from sessions and missions.
+    fn compact(&self, home: &Home, cx: &Cx) -> Vec<Line> {
+        let usage = &home.usage;
+        let rows = usize::from(cx.rows.min(3));
+        if rows == 0
+            || picker::restricted(home)
+            || usage.outlook == Outlook::NotSetUp && !picker::has_connections(home)
+        {
+            return Vec::new();
+        }
+        let rates = usage.rates.filter(|_| cx.width >= RATE_WIDTH);
+        let cells = if rates.is_some() {
+            cx.width.saturating_sub(RATE_WIDTH + GAP)
+        } else {
+            cx.width
+        };
+        let chart = usage.curve.as_ref().filter(|_| rows >= 2 && cells >= CHART);
+        let all = rates.is_some() && rows == INTERVALS.len();
+        let height = if chart.is_some() || all { rows } else { 1 };
+        let mut lines = vec![Line::new(COMPACT, Vec::new()); height];
+        if let Some(curve) = chart {
+            for (line, piece) in lines
+                .iter_mut()
+                .zip(curve::all(curve, (cells, 2), cx.utc_offset))
+            {
+                line.left.push(piece);
+            }
+        } else if cells >= 10 {
+            lines[0].left.push(Piece::new(Tone::Changed, "Show usage"));
+        }
+        if let Some(rates) = rates {
+            if all {
+                for (line, (rate, unit)) in lines.iter_mut().zip(rates.into_iter().zip(INTERVALS)) {
+                    line.right = token_rate(rate, unit);
+                }
+            } else {
+                lines[0].right = token_rate(rates[1], INTERVALS[1]);
+            }
+        }
+        lines[0].marked = cx.focused;
+        for line in &mut lines {
+            line.tap = Some(Tap(COMPACT.into()));
+        }
+        lines
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -1674,7 +1762,8 @@ impl Part for Usage {
         }
 
         // What the list may take without its last rows and the empty one before them.
-        let most = cx.room.map(usize::from).unwrap_or_default();
+        let room = cx.room.or(self.whole.then_some(cx.rows));
+        let most = room.map(usize::from).unwrap_or_default();
         let most = most.saturating_sub(last.len() + 1);
         let opens = self.step.is_some() && self.at != Row::Last;
         if let Some(curve) = &usage.curve {
@@ -1774,6 +1863,14 @@ impl Part for Usage {
         if picker::restricted(home) {
             return Did::Pass;
         }
+        if self.step == Some(Step::Settings) && self.new_sessions.is_some() {
+            let code = if tap.0 == "close" {
+                Code::Esc
+            } else {
+                Code::Enter
+            };
+            return self.menu_input(home, code, Some(&tap.0));
+        }
         let (what, of) = tap.0.split_once(' ').unwrap_or((&tap.0, ""));
         match what {
             "open" => {
@@ -1797,6 +1894,13 @@ impl Part for Usage {
                 // The highlight is on another login if this one went away.
                 let (id, act) = (of.to_owned(), LoginAct::KeepSeparate);
                 return self.ask(HomeRequest::Login { id, act });
+            }
+            COMPACT => {
+                self.close();
+                self.whole = true;
+                let groups = self.groups(home);
+                let first = groups.iter().position(|group| is_usable(&group[0]));
+                self.go(home, cx, first.unwrap_or_default());
             }
             "more" => self.show_all(home, cx),
             "login" => {
@@ -1873,6 +1977,13 @@ impl Part for Usage {
         }
     }
 
+    fn inspected(&self) -> Option<&str> {
+        match &self.at {
+            Row::Login(id) if self.step == Some(Step::Menu) => Some(id),
+            _ => None,
+        }
+    }
+
     fn preview_head(&self, key: &str, home: &Home, _cx: &Cx) -> Option<Head> {
         if picker::restricted(home) {
             return None;
@@ -1914,6 +2025,14 @@ impl Part for Usage {
 
     fn reply_to(&mut self, to: &HomeRequest, reply: HomeReply, home: &Home, _cx: &Cx) -> Did {
         self.waits.retain(|request| request != to);
+        if let HomeRequest::ChangeDefault { edit, .. } = to {
+            let say = match reply {
+                HomeReply::Done => defaults::result(home, edit),
+                HomeReply::Refused { say, .. } => say,
+                _ => return Did::Done,
+            };
+            return Did::And(Then::Say(say));
+        }
         if let HomeRequest::Set { to, quality, .. } = to {
             if let HomeReply::Refused { say, .. } = reply {
                 return Did::And(Then::Say(say));

@@ -399,6 +399,20 @@ fn a_judge_checks_the_evidence_before_starting_work() {
     );
 }
 
+// [missions.stop]
+#[test]
+fn the_manager_reviews_scheduled_results_only_for_auto_stop() {
+    let mut bench = Bench::new();
+    bench.mission.every_secs = Some(3600);
+    bench.mission.run_at = Some(NOW + 3600);
+    let review = "Check each scheduled result against the brief";
+    assert!(!bench.prompt().contains(review));
+    bench.mission.auto_stop = Some(Default::default());
+    assert!(bench.prompt().contains(review));
+    bench.manager.plan.judge = true;
+    assert!(!bench.prompt().contains(review));
+}
+
 // [missions.limit]
 #[test]
 fn the_manager_knows_what_can_move_and_what_cannot() {
@@ -838,6 +852,27 @@ fn the_prompt_the_shape_and_the_types_agree() {
     bench.mission.models.clear();
     bench.models.clear();
     assert_eq!(models(&bench), json!(["opus", "astra", "neon"]));
+}
+
+// [missions.any-client] An old list cannot authorize a replacement.
+#[test]
+fn deepseek_flash_alone_leaves_the_manager_without_a_start_action() {
+    let mut bench = Bench::new();
+    bench.mission.models = vec![Family::DeepSeek];
+    let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
+    let actions = shape["properties"]["actions"]["items"]["anyOf"]
+        .as_array()
+        .unwrap();
+    let allows = |name: &str| {
+        actions
+            .iter()
+            .any(|a| a["properties"]["do"]["enum"][0] == name)
+    };
+    assert!(!allows("start"));
+    assert!(allows("ask"));
+    let prompt = bench.prompt();
+    assert!(!prompt.contains(r#""do": "start""#));
+    assert!(prompt.contains("change the model list"));
 }
 
 /// Codex refuses a shape in which a property is optional or something else is allowed.
