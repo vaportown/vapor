@@ -3858,7 +3858,7 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     all
 }
 
-/// The keys of a voice in the last row, as one word.
+/// The keys of a voice in the last row and where they stand, as one word.
 fn voice_keys(frame: &Frame) -> Option<String> {
     let mut rows = frame.rows.iter();
     let row = rows.find(|row| row.which == Which::Queue && row.key == "foot")?;
@@ -3869,7 +3869,8 @@ fn voice_keys(frame: &Frame) -> Option<String> {
     };
     row.spots.iter().any(voice).then(|| {
         let taps = row.spots.iter().filter(|spot| spot.tap.is_some());
-        taps.map(|spot| says(&spot.what)).collect()
+        let place = |spot: &Spot| format!("{}@{},{}", says(&spot.what), spot.x, row.y);
+        taps.map(place).collect()
     })
 }
 
@@ -3967,7 +3968,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                     let input = match act {
                         Act::Tap(_) => {
                             sends = ["↵ send", "↵", "Send"].contains(&says.as_str());
-                            // Nobody taps on keys that have only just come.
+                            // Nobody aims at keys that have only just come to this place.
                             let since = voiced.as_ref().and_then(|keys| there.get(keys));
                             let stood = since.is_some_and(|since| ms >= since + 400);
                             cancels = says.starts_with("Esc") && stood;
@@ -4252,6 +4253,31 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
         key(Code::Down),
     ];
     assert_eq!(follow((160, 50), &lower), Ok(Vec::new()));
+    // The last words are on their way. "Esc cancel" gets under a tap in the same moment, so the
+    // tap was about what stood there before, and the answer goes out.
+    let moved = [
+        Act::Feed(vec![(2, 1)]),
+        key(Code::Down),
+        key(Code::F2),
+        Act::Hear(LISTENS),
+        Act::Hear(DRAFT),
+        Act::Wait(400),
+        key(Code::Enter),
+        Act::Wait(400),
+        Act::Resize(80, 13),
+        Act::Tap(3),
+        Act::Hear(WORDS),
+        Act::Hear(OVER),
+    ];
+    let sent = Ok(vec!["n2".to_owned()]);
+    assert_eq!(follow((80, 24), &moved), sent);
+    // Once the row has stood there for a moment, the same tap takes the answer back.
+    let stood = moved.iter().flat_map(|act| {
+        let wait = matches!(act, Act::Resize(..)).then_some(Act::Wait(400));
+        std::iter::once(act.clone()).chain(wait)
+    });
+    let stood: Vec<_> = stood.collect();
+    assert_eq!(follow((80, 24), &stood), Ok(Vec::new()));
 }
 
 fn walk(cases: u32) {
