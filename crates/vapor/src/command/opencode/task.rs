@@ -116,7 +116,7 @@ pub(super) async fn run(id: &str) -> Result<i32, String> {
         };
         ((reports, sender), started)
     };
-    let result = run_client(started, prompted, &reports, client, native).await;
+    let result = run_client(started, prompted, &reports, client, native, Some(&task)).await;
     reports.ended(&result, sender).await;
     result
 }
@@ -139,7 +139,7 @@ pub(super) async fn by_hand(action: Action) -> Result<i32, String> {
     };
     let folder = folder.to_string_lossy().into_owned();
     let (reports, sender) = Reports::new(None, &home, folder, client.clone());
-    let result = run_client(Ok(Some(running)), false, &reports, client, native).await;
+    let result = run_client(Ok(Some(running)), false, &reports, client, native, None).await;
     reports.ended(&result, sender).await;
     result
 }
@@ -322,12 +322,18 @@ fn selection(model: &str, local: bool) -> Started {
     }
 }
 
+// [work.request] Only personal sessions can record answers as their own work.
+fn capture_work(task: Option<&TaskRecord>, local_daemon: bool) -> bool {
+    local_daemon && task.and_then(vapor_proto::missions::mission_of).is_none()
+}
+
 async fn run_client(
     started: Result<Option<super::Running>, String>,
     prompted: bool,
     reports: &Reports<'_>,
     client: VaporClient,
     native: String,
+    task: Option<&TaskRecord>,
 ) -> Result<i32, String> {
     let Some(running) = started? else {
         // Report an interrupt to the shell and the mission. No client ran a turn.
@@ -349,11 +355,21 @@ async fn run_client(
         }
     };
     let works = running.works();
-    let questions = running.questions(client, reports.request.session_id.0.clone());
+    let session = reports.request.session_id.clone();
+    let capture = capture_work(task, client.session_access_endpoint().is_some());
+    let updates = running.watch(
+        client,
+        session.0.clone(),
+        capture.then_some(|answer| {
+            let _ = reports
+                .says
+                .send(ToDaemon::Followups(session.clone(), answer));
+        }),
+    );
     let finished = async {
         let client = finish(Some(running));
         tokio::pin!(client);
-        tokio::select! {result=&mut client=>result,()=questions=>client.await}
+        tokio::select! {result=&mut client=>result,()=updates=>client.await}
     };
     let follow = async {
         tokio::join!(changes, follow(works, prompted, reports));
@@ -592,15 +608,52 @@ mod tests {
         let (reports, messages) = reports(Some("task"));
         let client = VaporClient::new("http://127.0.0.1:1", None).unwrap();
         assert_eq!(
-            run_client(Ok(None), true, &reports, client.clone(), "unused".into()).await,
+            run_client(
+                Ok(None),
+                true,
+                &reports,
+                client.clone(),
+                "unused".into(),
+                None
+            )
+            .await,
             Ok(130)
         );
         let error = "Could not start OpenCode.".to_owned();
         assert_eq!(
-            run_client(Err(error.clone()), true, &reports, client, "unused".into()).await,
+            run_client(
+                Err(error.clone()),
+                true,
+                &reports,
+                client,
+                "unused".into(),
+                None
+            )
+            .await,
             Err(error)
         );
         assert!(messages.is_empty());
+    }
+
+    // [work.request]
+    #[test]
+    fn only_personal_sessions_can_report_answers_to_the_local_daemon() {
+        use vapor_proto::{home::Role, missions};
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id":"one", "prompt":"Test", "title":"", "provider":"claude",
+            "cwd":"/", "project":"/", "rex_session":"", "state":"launching",
+            "headline":"", "created_at_secs":1, "updated_at_secs":1
+        }))
+        .unwrap();
+        for local in [false, true] {
+            assert_eq!(capture_work(None, local), local);
+            assert_eq!(capture_work(Some(&task), local), local);
+        }
+        for role in [Role::Worker, Role::Chat] {
+            task.facets
+                .insert(missions::FACET.into(), missions::facet("mission", role));
+            assert!(!capture_work(Some(&task), true));
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -2725,6 +2725,15 @@ impl DaemonState {
             state_json: &state_json,
             session: session_pair,
         };
+        // A close can start during the forge read. Recheck even a recipient
+        // named by a person. An independent waiter has no recipient.
+        let delivery = bound
+            .map(|(id, wrapper)| {
+                self.admit_delivery(id, wrapper.as_deref()).ok_or_else(|| {
+                    LandError::Forbidden("The session changed during registration.".into())
+                })
+            })
+            .transpose()?;
         let (row, created) = joined(db.landing_join_after_lookup(
             &new,
             session_scoped,
@@ -2733,6 +2742,7 @@ impl DaemonState {
             before.as_ref(),
             review.as_ref(),
         ))?;
+        drop(delivery);
         if session_scoped
             && req.merge
             && row.merge
@@ -7552,6 +7562,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
+    }
+
+    // [sessions.open]
+    #[tokio::test]
+    async fn a_session_cannot_start_a_landing_while_its_pane_is_reserved_to_finish() {
+        let h = WaitHarness::new().await;
+        let (id, token) = h.adopt_session("alpha").await;
+        let mut task = h.state.get_task(&id).unwrap();
+        task.state = TaskState::Idle;
+        task.rex_block = Some("b-1".into());
+        h.state.hold_tasks().upsert(task.clone());
+        let db = h.state.landing_store().unwrap();
+        let watch = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+        let reservation = h.state.reserve_finish(&task).unwrap();
+        for route in ["/v1/landings", "/v1/landings/wait"] {
+            let (status, reply) = h
+                .http("POST", route, Some(&token), Some(watch.clone()))
+                .await;
+            assert!(matches!(status, 403 | 409), "{route} returned {status}");
+            assert!(
+                db.landing_for_pr(&h.state.host_id().0, "o/r", 7)
+                    .unwrap()
+                    .is_none(),
+                "{reply}"
+            );
+        }
+        drop(reservation);
+        let (status, reply) = h
+            .http("POST", "/v1/landings", Some(&token), Some(watch))
+            .await;
+        assert_eq!(status, 200, "{reply}");
     }
 
     #[tokio::test]

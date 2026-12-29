@@ -132,6 +132,17 @@ pub struct LandingNotice<'a> {
     pub readers: &'a [Arc<LandingRecipient>],
 }
 
+/// One active recipient for the session list, without any inbox text.
+pub struct SessionLanding {
+    pub session: String,
+    pub repo: String,
+    pub pr: u64,
+    pub phase: vapor_proto::LandingPhase,
+    pub state_json: String,
+    pub cancelling: bool,
+    pub queued: bool,
+}
+
 /// One session record registered on a landing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandingSession {
@@ -1120,6 +1131,35 @@ impl VaporStore {
             )
         })?;
         Ok(rows.iter().map(|row| row.get_string(0)).collect())
+    }
+
+    /// All current watches with a recipient, including checks after a merge.
+    /// The newest facet alone can be for a different, finished pull request.
+    pub fn session_landings(&self, host: &str) -> Result<Vec<SessionLanding>, String> {
+        self.read(|conn| {
+            let rows = conn.query_cached(
+                "SELECT s.session,l.repo,l.pr,l.phase,l.state_json,l.cancel_requested,l.merge_sha
+                 FROM landings l JOIN landing_sessions s ON s.landing_id=l.id
+                 WHERE l.host=?1 AND l.next_poll IS NOT NULL AND NOT s.muted
+                 ORDER BY l.updated DESC,l.id",
+                &[host.into()],
+            )?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|row| {
+                    Some(SessionLanding {
+                        session: row.get_string(0),
+                        repo: row.get_string(1),
+                        pr: row.get_u64(2),
+                        phase: serde_json::from_value(serde_json::Value::String(row.get_string(3)))
+                            .ok()?,
+                        state_json: row.get_string(4),
+                        cancelling: opt_u64(&row, 5).is_some(),
+                        queued: row.get_opt_string(6).is_some(),
+                    })
+                })
+                .collect())
+        })
     }
 
     /// The landings of `host`, running or over, the newest first, at most `limit`.

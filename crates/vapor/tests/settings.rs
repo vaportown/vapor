@@ -176,6 +176,70 @@ fn changing_effort_never_writes_to_an_older_service() {
     );
 }
 
+// [sessions.open] [settings.now]
+#[test]
+fn close_finished_reads_and_changes_only_the_chosen_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let setting = Setting::CloseFinished;
+    let saved = Mutex::new(false);
+    let at = stand_in::serve(move |asked| {
+        if asked.what == format!("POST {}", wire::ACT) {
+            let mut on = saved.lock().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<HomeRequest>(&asked.body).unwrap(),
+                HomeRequest::Set {
+                    to: [(setting, !*on)].into(),
+                    quality: None,
+                    local_model: None,
+                    confirm: false,
+                }
+            );
+            *on = !*on;
+            asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+            return;
+        }
+        assert_eq!(
+            asked.what,
+            format!("GET {}?format={}", wire::FEED, wire::FORMAT)
+        );
+        let mut home = Home::empty();
+        home.settings.rows.push(Row {
+            setting,
+            on: *saved.lock().unwrap(),
+            fixed: None,
+            note: None,
+        });
+        let line = serde_json::to_string(&HomeEvent::All(Box::new(home))).unwrap();
+        asked.answer(200, &format!("{line}\n"));
+    });
+    let read = command(&dir, at, "close-finished").output().unwrap();
+    let text = String::from_utf8(read.stdout).unwrap();
+    assert!(
+        read.status.success() && text.contains("off  close-finished"),
+        "{text}"
+    );
+    assert!(text.contains(setting.says()));
+    for (choice, on) in [("on", true), ("off", false)] {
+        let out = command(&dir, at, &format!("close-finished {choice} --json"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let settings: Settings = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(settings.row(setting).unwrap().on, on);
+    }
+    let old = stand_in::serve(|asked| {
+        asked.answer(200, &feed_with_quality(None));
+    });
+    let out = command(&dir, old, "close-finished --json")
+        .output()
+        .unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty());
+}
+
 #[test]
 fn quality_checks_the_returned_value_even_when_the_service_reports_success() {
     let dir = tempfile::tempdir().unwrap();
@@ -307,22 +371,66 @@ fn sessions_and_bad_arguments_are_refused_before_contacting_the_daemon() {
     assert!(String::from_utf8_lossy(&down.stderr).contains("vapor daemon start"));
 }
 
+// [settings.now] A service can accept a change even when the screen
+// cannot read its answer. Check the feed and the requested row first.
+#[test]
+fn an_incompatible_feed_or_missing_setting_refuses_a_change_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    for status in [426, 200] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let at = stand_in::serve(move |asked| {
+            seen.lock().unwrap().push(asked.what.clone());
+            if asked.what.starts_with("POST ") {
+                asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap());
+            } else {
+                asked.answer(status, &feed_with_quality(None));
+            }
+        });
+        for args in [
+            "switch-logins off",
+            "close-finished on --json",
+            "model-quality balanced",
+        ] {
+            let out = command(&dir, at, args).output().unwrap();
+            assert_eq!(
+                std::mem::take(&mut *requests.lock().unwrap()),
+                [format!("GET {}?format={}", wire::FEED, wire::FORMAT)],
+                "{args} with HTTP {status}"
+            );
+            assert!(!out.status.success() && out.stdout.is_empty());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("vapor daemon restart"));
+        }
+    }
+}
+
 #[test]
 fn a_lost_reply_never_repeats_a_change_or_reports_success() {
     let dir = tempfile::tempdir().unwrap();
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let seen = requests.clone();
-    let at = stand_in::serve(move |asked| {
-        seen.lock().unwrap().push(asked.what.clone());
-        asked.answer(200, "{");
-    });
-    let out = command(&dir, at, "claim-resets off").output().unwrap();
-    assert!(!out.status.success() && out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("vapor settings"));
-    assert_eq!(
-        *requests.lock().unwrap(),
-        vec![format!("POST {}", wire::ACT)]
-    );
+    let feed = format!("GET {}?format={}", wire::FEED, wire::FORMAT);
+    for lost_readback in [false, true] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let at = stand_in::serve(move |asked| {
+            let mut calls = seen.lock().unwrap();
+            calls.push(asked.what.clone());
+            match calls.len() {
+                1 => asked.answer(200, &feed_with_quality(None)),
+                2 if lost_readback => {
+                    asked.answer(200, &serde_json::to_string(&HomeReply::Done).unwrap())
+                }
+                _ => asked.answer(200, "{"),
+            };
+        });
+        let out = command(&dir, at, "claim-resets off").output().unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("vapor settings"));
+        let mut expected = vec![feed.clone(), format!("POST {}", wire::ACT)];
+        if lost_readback {
+            expected.push(feed.clone());
+        }
+        assert_eq!(*requests.lock().unwrap(), expected);
+    }
 }
 
 // [shepherd.disk]

@@ -72,7 +72,7 @@ enum Close {
 }
 
 /// Lives inside the blocking Rex worker even if the HTTP caller disconnects.
-struct PaneControl {
+pub(crate) struct PaneControl {
     store: Arc<StdRwLock<TaskStore>>,
     block: Option<String>,
     archive_task: Option<String>,
@@ -2027,6 +2027,41 @@ impl DaemonState {
         Ok(response)
     }
 
+    /// Hold only through the local store write. The exclusive reservation in
+    /// reserve_finish must see that write or reject it before Rex can close.
+    /// Never await, call the forge, or reacquire the task lock under this guard.
+    pub(crate) fn admit_delivery(
+        &self,
+        id: &str,
+        wrapper: Option<&str>,
+    ) -> Option<vapor_store::locks::RwLockReadGuard<'_, TaskStore>> {
+        let tasks = self.inner.tasks.read().ok()?;
+        if !tasks.accepts_work(id)
+            || wrapper.is_some_and(|w| {
+                tasks
+                    .by_id(id)
+                    .and_then(|t| t.session_id.as_ref())
+                    .is_none_or(|s| s.0 != w)
+            })
+        {
+            return None;
+        }
+        Some(tasks)
+    }
+
+    pub(crate) fn reserve_finish(&self, task: &TaskRecord) -> Option<PaneControl> {
+        let wrapper = &task.session_id.as_ref()?.0;
+        let db = self.vapor_store().ok()?;
+        // Delivery holds a task read lock through its commit. Under the
+        // matching write lock, check the store before publishing a reservation.
+        // Even a brief reservation on an active watch could lose its callback.
+        self.reserve_pane_control(task, true, |current| {
+            current == task
+                && db.session_can_finish(&self.host_id().0, &task.id, wrapper) == Ok(true)
+        })
+        .ok()
+    }
+
     fn reserve_pane_control(
         &self,
         expected: &TaskRecord,
@@ -2116,23 +2151,31 @@ impl DaemonState {
         };
         let prompt = if close == Close::Detail {
             let controls = self.approval_controls();
-            let prompt = controls.archive_prompt(&task)?;
+            let prompt = controls.archive_prompt(self, &task)?;
             controls
-                .refresh_prompts(prompt.as_slice())
+                .refresh_prompts(std::slice::from_ref(&prompt))
                 .await
                 .ok_or_else(changed_pane)?;
-            prompt
+            Some(prompt)
         } else {
             None
         };
         let state = self.clone();
         let expected = task.clone();
         let _control = crate::blocking::run(move || {
-            let control = state.reserve_pane_control(&expected, verify_archive, |now| {
-                now.updated_at_secs == expected.updated_at_secs
-                    && matches!(now.state, TaskState::Idle | TaskState::Waiting)
-                    && (!verify_archive || now == &expected)
-            })?;
+            let control = if close == Close::Detail {
+                // A watch, monitor, or delivery can start after the last screen update.
+                state.reserve_finish(&expected).ok_or_else(|| {
+                    TaskControlError::Conflict(
+                        "Check for open work, watches, or pending replies before archiving.".into(),
+                    )
+                })?
+            } else {
+                state.reserve_pane_control(&expected, verify_archive, |now| {
+                    now.updated_at_secs == expected.updated_at_secs
+                        && matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                })?
+            };
             if verify_archive {
                 state.check_archive_questions(&expected)?;
                 // The app can retry a prior close after losing its answer. The reader
@@ -2142,12 +2185,18 @@ impl DaemonState {
                 }
                 // Recheck the binding and prompt together after the blocking Rex lookup.
                 state.check_archive_owner(&expected, &block, |now| {
-                    now == &expected
-                        && (close != Close::Detail
-                            || state
+                    if let Some(prompt) = &prompt {
+                        now == &expected
+                            && !crate::home::sessions::busy_for_archive(&state, now)
+                            && state
                                 .approval_controls()
-                                .archive_prompt(now)
-                                .is_ok_and(|current| current == prompt))
+                                .archive_prompt(&state, now)
+                                .is_ok_and(|current| &current == prompt)
+                    } else {
+                        matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                            && now.updated_at_secs == expected.updated_at_secs
+                            && now.attention.is_none()
+                    }
                 })?;
             }
             // Block ids are unique across Rex, including when its session was renamed.
@@ -2183,9 +2232,22 @@ impl DaemonState {
             {
                 return Err(changed_pane());
             }
-            tasks
-                .close(id, CLOSED_FROM_VAPOR, Self::now_secs())
-                .ok_or_else(changed_pane)?
+            if close == Close::Detail {
+                // [sessions.reopen] Rex Undo can restore the same wrapper for a minute.
+                // Use the same marker as a close in Rex and let the wrapper report exit.
+                use crate::home::actions::{ENDED, Ended};
+                let mut closed = now.clone();
+                closed
+                    .facets
+                    .insert(ENDED.into(), serde_json::json!(Ended::Closed));
+                closed.updated_at_secs = Self::now_secs();
+                tasks.upsert(closed.clone());
+                closed
+            } else {
+                tasks
+                    .close(id, CLOSED_FROM_VAPOR, Self::now_secs())
+                    .ok_or_else(changed_pane)?
+            }
         };
         self.publish_if_present(closed.clone());
         self.persist_tasks()

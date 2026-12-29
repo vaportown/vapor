@@ -126,6 +126,57 @@ fn tapping_the_grid_without_hover_returns_to_the_grid_even_beside_updates() {
     }
 }
 
+// [sessions.live]
+#[test]
+fn updates_show_each_landing_watch_once_before_the_transcript_arrives() {
+    let mut home = day();
+    let session = &mut home.sessions[0];
+    session.state = SessionState::Done;
+    session.turn_end = Some(vapor_proto::home::TurnEnd::Landing);
+    session.summary = "demo/app#7 1/3 checks passed · demo/app#8 held · demo/app#9 merging".into();
+    let mut screen = opened(home, true, 219, 43);
+    let shown = screen
+        .frame()
+        .rows
+        .iter()
+        .filter(|row| row.region == Region::Side && row.key == "s0")
+        .flat_map(|row| &row.spots)
+        .filter_map(|spot| match &spot.what {
+            What::Words(words, _) => Some(words.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    for watch in ["demo/app#7", "demo/app#8", "demo/app#9"] {
+        assert_eq!(shown.matches(watch).count(), 1, "{shown}");
+    }
+}
+
+// [sessions.live] [sessions.open]
+#[test]
+fn done_opens_from_the_grid_without_offering_a_reply_in_updates() {
+    let mut home = day();
+    let done = &mut home.sessions[0];
+    done.state = SessionState::Done;
+    done.place = vapor_proto::home::Place::Nowhere;
+    // A previous interruption must not turn a finished answer into a reopen.
+    done.cut_off = true;
+    let id = done.id.clone();
+    let mut screen = opened(home, true, 240, 43);
+    let updates = cards(&mut screen);
+    assert!(!updates.is_empty() && !updates.contains(&id));
+    let (col, row) = position(&mut screen, Region::Tiles, &id);
+    screen.input(Input::Tap { col, row }, 1_000);
+    assert!(text(&mut screen).contains("FINAL ANSWER"));
+    assert!(!screen.side.feed.showing());
+    assert!(screen.effects().iter().all(|e| !matches!(
+        e,
+        Effect::Ask(_, HomeRequest::Input { .. } | HomeRequest::Open { .. })
+    )));
+    press(&mut screen, Code::Esc, 2_000);
+    assert_eq!(screen.highlighted(), Some((Which::Sessions, id)));
+}
+
 // [screen.tap] [sessions.open]
 #[test]
 fn scrolling_and_reading_an_update_keep_the_same_session_and_drafts() {

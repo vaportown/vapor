@@ -702,6 +702,7 @@ async fn session_with(target: Target, policy: SessionPolicy) -> (Arc<Session>, T
             home: None,
             works: watch::Sender::new(Activity::Starting),
             asked: watch::Sender::default(),
+            stops: broadcast::Sender::new(8),
         }),
         listener,
     )
@@ -793,6 +794,7 @@ async fn authenticated_broker_charges_once_and_never_copies_a_prompt_or_credenti
     }
 }
 
+// [work.request] A repeated finish on the charge receipt is one answer.
 #[tokio::test]
 async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
     let manual = SessionPolicy {
@@ -824,6 +826,7 @@ async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
         let wallet = ledger(root.path());
         let fixture = Fixture::serve(wallet.clone(), mode).await;
         let (s, l) = session_with(Target::Cloud(fixture.cloud(wallet.clone())), policy).await;
+        let mut stops = s.stops.subscribe();
         let reply = request(&s, &l, SESSION, "").await;
         assert!(
             reply.contains("fixture-result") && reply.contains(MODEL) && reply.contains("[DONE]"),
@@ -838,6 +841,11 @@ async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
             assert!(!reply.contains("\"error\""), "{reply}");
         }
         assert_eq!(*s.works.borrow() == Activity::Working, expected_works);
+        assert_eq!(
+            stops.try_recv().is_ok(),
+            matches!(mode, Outcome::TrailingUsage)
+        );
+        assert!(stops.is_empty());
         let ledger = wallet.read().unwrap();
         assert_eq!(ledger.spent.precise(), "$0.003000000");
         assert!(ledger.pending.is_none());
@@ -1065,6 +1073,7 @@ async fn two_terminals_cannot_both_reserve_the_final_cents() {
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
+// [work.request]
 #[tokio::test]
 async fn only_an_answer_that_calls_a_tool_leaves_the_model_at_work() {
     let manual = SessionPolicy {
@@ -1084,9 +1093,13 @@ async fn only_an_answer_that_calls_a_tool_leaves_the_model_at_work() {
         let fixture = Fixture::serve(wallet.clone(), mode).await;
         let (s, l) = session_with(Target::Cloud(fixture.cloud(wallet)), policy).await;
         let mut seen = s.works.subscribe();
+        let mut stops = s.stops.subscribe();
         request(&s, &l, SESSION, "").await;
         assert!(seen.has_changed().unwrap());
         assert_eq!(*seen.borrow_and_update() == Activity::Working, works);
+        assert_eq!(stops.try_recv().is_ok(), matches!(mode, Outcome::Complete));
+        assert!(stops.is_empty());
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -1412,11 +1425,13 @@ async fn recovery_respects_the_receipt_allowance_and_selected_host() {
         }
         let fixture = Fixture::serve(wallet.clone(), mode).await;
         let (s, l) = session(Target::Cloud(fixture.cloud(wallet.clone()))).await;
+        let stops = s.stops.subscribe();
         let reply = with_client_retry(&s, &l).await;
         assert!(
             reply.contains("\"error\"") && !reply.contains("never-run"),
             "{reply}"
         );
+        assert!(stops.is_empty());
         assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
         let state = wallet.snapshot().unwrap();
         match mode {
@@ -1552,7 +1567,7 @@ async fn a_stalled_tool_needs_a_receipt_and_a_connected_client_to_retry() {
             continue;
         }
         if cancel {
-            assert!(matches!(result, Ok(Activity::Idle)));
+            assert!(matches!(result, Ok((Activity::Idle, None))));
         } else {
             assert_eq!(result.unwrap_err().reason, recovery::INTERRUPTED);
         }
@@ -2628,6 +2643,7 @@ async fn opencode_picker_switches_within_the_reviewed_models() {
         assert_eq!(models[m["id"].as_str().unwrap()]["limit"]["output"], 4096);
     }
     let (s, l) = session(target).await;
+    let mut stops = s.stops.subscribe();
     let send = |model, text| request_model(&s, &l, SESSION, "", text, model);
     assert!(!send("other/model", "Unlisted").await.contains("[DONE]"));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
@@ -2637,6 +2653,12 @@ async fn opencode_picker_switches_within_the_reviewed_models() {
         assert_eq!(wallet.read().unwrap().last.unwrap().model, model);
         assert_eq!(*s.selected.borrow(), model);
     }
+    // [work.request] The history reader can wake after the person switched back.
+    for expected in [MODEL, SECOND, MODEL] {
+        let (_, model) = stops.try_recv().unwrap();
+        assert_eq!(model, expected);
+    }
+    assert!(stops.is_empty());
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
     assert!(wallet.read().unwrap().pending.is_none());
 }
@@ -2674,6 +2696,7 @@ async fn a_picker_retry_stays_on_the_approved_request_model() {
     let (s, l) = session(Target::Cloud(cloud)).await;
     let send = |model, text| request_model(&s, &l, SESSION, "", text, model);
     assert!(send(MODEL, "First").await.contains("[DONE]"));
+    let mut stops = s.stops.subscribe();
     let broken = send(SECOND, "Next").await;
     assert!(
         broken.contains("\"code\":503") && broken.contains(SECOND),
@@ -2688,6 +2711,7 @@ async fn a_picker_retry_stays_on_the_approved_request_model() {
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 2);
     assert_eq!(wallet.read().unwrap(), before);
     assert!(matches!(*s.works.borrow(), Activity::Retrying { .. }));
+    assert!(stops.is_empty());
     let reply = send(SECOND, "Next").await;
     assert!(
         reply.contains("[DONE]") && reply.contains(SECOND),
@@ -2695,6 +2719,8 @@ async fn a_picker_retry_stays_on_the_approved_request_model() {
     );
     assert!(!reply.contains(MODEL));
     assert_eq!(*s.selected.borrow(), SECOND);
+    assert_eq!(stops.try_recv().unwrap().1, SECOND);
+    assert!(stops.is_empty());
     let final_state = wallet.read().unwrap();
     assert_receipt(&reply, &final_state, "gen-fixture-2", "$0.003000000");
     assert!(final_state.pending.is_none());

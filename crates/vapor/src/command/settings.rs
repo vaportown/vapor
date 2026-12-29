@@ -262,7 +262,12 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
     client::require_person_context("Settings").map_err(|_| PERSON)?;
     let (action, json) = parse(args)?;
     let settings = match action {
-        Action::Switch(setting, on) => apply_home_set([(setting, on)].into(), None).await?,
+        Action::Switch(setting, on) => {
+            // Only the feed checks the screen format. Verify the setting
+            // before an older service can apply a change we cannot read back.
+            fetch_settings().await?.row(setting).ok_or(OLD)?;
+            apply_home_set([(setting, on)].into(), None).await?
+        }
         Action::Quality(Some(quality)) => {
             // An older service accepts Set but clears saved models. Read the
             // current format first and send only the revision we saw. A service
@@ -280,6 +285,11 @@ pub(super) async fn run(args: &[String]) -> Result<i32, String> {
         }
         _ => fetch_settings().await?,
     };
+    if let Action::Show(setting) | Action::Switch(setting, _) = action
+        && settings.row(setting).is_none()
+    {
+        return Err(OLD.into());
+    }
     // Verify the value the service reports after the edit.
     if let Action::Quality(requested) = action {
         let row = settings.quality.as_ref().ok_or(OLD)?;

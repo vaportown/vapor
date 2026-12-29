@@ -247,6 +247,7 @@ impl DaemonState {
                     }
                     None => {
                         task.facets.remove(ENDED);
+                        task.facets.remove(crate::home::finish::FACET);
                     }
                 }
                 changed.push(task);

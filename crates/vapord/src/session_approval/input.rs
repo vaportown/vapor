@@ -79,29 +79,25 @@ impl PendingPrompts {
 }
 
 impl Sessions {
-    /// A Done session can have a draft in Rex or a reply queued on another screen.
-    /// Clients without a reply channel have no prompt to poll.
+    /// [sessions.open] Idle alone cannot rule out a terminal draft or a queued reply.
     pub(crate) fn archive_prompt(
         &self,
+        state: &DaemonState,
         task: &TaskRecord,
-    ) -> Result<Option<IdlePrompt>, crate::state::TaskControlError> {
+    ) -> Result<IdlePrompt, crate::state::TaskControlError> {
         let busy = || {
             crate::state::TaskControlError::Conflict(
                 "Check for a draft or pending reply in Rex before archiving.".into(),
             )
         };
+        let (subject, pid) = binding(state, task).map_err(|_| busy())?;
         let sessions = self.0.lock().map_err(|_| busy())?;
-        let Some(live) = task.session_id.as_ref().and_then(|id| sessions.get(&id.0)) else {
-            return Ok(None);
-        };
-        let Some(input) = &live.input else {
-            return Ok(None);
-        };
-        let prompt = input.prompt(live.pid);
-        if task.pid != Some(live.pid) || task.id != live.subject.task_id || !prompt.matches(live) {
+        let live = sessions.get(&subject.session_id).ok_or_else(busy)?;
+        let prompt = live.input.as_ref().ok_or_else(busy)?.prompt(pid);
+        if live.subject != subject || !prompt.matches(live) {
             return Err(busy());
         }
-        Ok(Some(prompt))
+        Ok(prompt)
     }
 
     pub(crate) fn interrupt_prompt(&self, session: &str) {
@@ -446,7 +442,7 @@ fn dispatch(
     state
         .with_tasks(|tasks| {
             let task = tasks.by_id(id).ok_or(Error::NOT_FOUND)?;
-            if matches!(action, Action::Send(_)) && tasks.archiving_sessions.contains(id) {
+            if matches!(action, Action::Send(_)) && !tasks.accepts_work(id) {
                 return Err(Error::CONFLICT);
             }
             let (subject, pid) = binding(state, task)?;
@@ -936,7 +932,12 @@ mod tests {
         let (code, queued) = call("home", person, &send).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(queued["receipt"]["phase"], "queued");
-        assert!(state.approval_controls().archive_prompt(&task_b).is_err());
+        assert!(
+            state
+                .approval_controls()
+                .archive_prompt(&state, &task_b)
+                .is_err()
+        );
         assert_eq!(call("status", person, &key).await.1, queued["receipt"]);
         let cancel = home(json!({"kind":"check","cancel":true,"key":key}));
         assert_eq!(
@@ -1073,12 +1074,12 @@ mod tests {
             (StatusCode::OK, Value::Null)
         );
         assert_eq!(call("read", person, &subject).await.1["idle"], true);
-        // [sessions.open] A terminal draft need not change the session's Done state.
+        // [sessions.open] A terminal draft need not change the session's Idle state.
         let archivable = || {
             state
                 .approval_controls()
-                .archive_prompt(&task_b)
-                .is_ok_and(|p| p.is_some())
+                .archive_prompt(&state, &task_b)
+                .is_ok()
         };
         assert!(archivable());
         assert_eq!(

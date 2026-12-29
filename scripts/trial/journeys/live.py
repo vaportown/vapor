@@ -12,12 +12,12 @@ from home import HERE, until
 from journeys import journey
 from journeys.limits import claudes
 
-LIST = 52  # These columns are the list. The preview beside it has a title and words of its own.
+WINDOW = (80, 60)  # Ctrl+F gives each session the full width for its activity row.
 
 
 def under(me, title):
     """The row under this title in the list of sessions."""
-    rows = [row[:LIST] for row in me.rows()]
+    rows = me.rows()
     at = next((n for n, row in enumerate(rows[:-1]) if title in row), None)
     return "" if at is None else re.sub("[─━▕]", " ", rows[at + 1]).strip()
 
@@ -33,6 +33,7 @@ def each_client(home):
     for client in ("claude", "codex", "agy"):
         home.login(client)
     home.set("reports", True)
+    home.window = WINDOW
     home.begin()
     home.plan(**{
         # A workflow has words of its own, so it isn't in the number.
@@ -41,6 +42,7 @@ def each_client(home):
         "Name the page": [["leaves", "npm run serve"], ["runs", "npm run build -- --mode zebra", 900]],
         "Turn the photos": [["counts", "Photo", 2, 5], ["leaves", "make serve"], ["runs", "go vet ./zebra/...", 900]]})
     me = home.screen()
+    home.wait_for_logins(3)
     for prompt, model in (("Sort the menu", "opus"), ("Name the page", "sol"), ("Turn the photos", "neon")):
         home.start_session(prompt, model)
     me.sees("3 working", within=40)
@@ -58,7 +60,7 @@ def each_client(home):
     home.tell("Sort the menu", "steps", steps=[["counts", "sort-menu", 4, 4], ["runs", "git push origin main", 900]])
     until(lambda: under(me, "Sort the menu").startswith("git push"), lambda: f"the workflow is over, and the row says {under(me, 'Sort the menu')}")
     home.tell("Turn the photos", "steps", steps=[["counts", "Photo", 5, 5], ["say", "All of them stand upright."], ["wait"]])
-    me.misses("Steps ", "go vet", cols=LIST)
+    me.misses("Steps ", "go vet")
 
     # A client shortens its conversation, and nothing else goes on until it is through.
     for title, words in (("Sort the menu", "Compacting conversation"), ("Name the page", "Compacting context")):
@@ -69,13 +71,14 @@ def each_client(home):
     says(me, "Name the page", "npm run lint")
     # It dies during its command, and its record never says how that ended.
     os.kill(home.client("Name the page")["pid"], signal.SIGKILL)
-    me.misses("npm run lint", cols=LIST)
+    me.misses("npm run lint")
     me.picture("after")
 
 
 @journey(limit=200)
 def two_moves(home):
     """The session moves to another login twice. Each time its row says where to, and nothing else until it is there."""
+    home.window = WINDOW
     claudes(home, "ben", "cem", week_resets=60)
     home.plan(**{"Fix the upload": [["work", 3], ["limit", "week", 60 * 3600]], "ontinu": [["work", 3], ["limit", "week", 90 * 3600]]})
     home.set("slow", 4)  # Nobody can read what a client does that starts at once.
@@ -108,13 +111,14 @@ def pull_request(home):
                           "checks": [{"name": f"Part {n}", "result": result, "run": n} for n, result in enumerate(results, 1)]}
     checks("pass", "pending", "pending")
     home.login("claude")
+    home.window = WINDOW
     home.begin()
     home.plan(**{"Paint the door": [["shell", f"vapor land --merge https://github.com/acme/door/pull/7 --head {'a' * 40} --base main"], ["say", "Handed over."], ["wait"]]})
     me = home.screen()
     me.key("ctrl+f")
     home.start_session("Paint the door", "opus")
-    says(me, "Paint the door", "PR #7 checks 1/3", within=60)
-    me.sees("1 done")
+    says(me, "Paint the door", "acme/door#7 1/3 checks passed", within=60)
+    me.sees("1 landing")
     me.picture("checks")
     checks("pass", "pass", "pass")
     says(me, "Paint the door", "PR #7 merged", within=90)

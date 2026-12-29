@@ -195,6 +195,7 @@ struct Look {
 /// The sessions in view, each one in one of the lists.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct InView {
+    drafts: Vec<String>,
     detail: bool,
     /// Those whose last words are in view, too, in a tile or in the preview.
     sessions: Vec<String>,
@@ -210,7 +211,7 @@ impl InView {
     }
 
     const fn is_empty(&self) -> bool {
-        self.sessions.is_empty() && self.rows.is_empty()
+        self.sessions.is_empty() && self.rows.is_empty() && self.drafts.is_empty()
     }
 }
 
@@ -894,7 +895,10 @@ impl Screen {
             return &self.frame;
         }
         if self.panel.is_some() {
-            self.watch(InView::default());
+            self.watch(InView {
+                drafts: self.replies.protected_sessions(),
+                ..InView::default()
+            });
             let frame = self.panel_frame();
             let last = std::mem::replace(&mut self.frame, frame);
             self.replaced(last);
@@ -1785,6 +1789,7 @@ impl Screen {
             }
         }
         self.watch(InView {
+            drafts: self.replies.protected_sessions(),
             sessions,
             rows,
             detail: detail.is_some_and(|id| self.home.session(id).is_some()),
@@ -1802,11 +1807,14 @@ impl Screen {
         } else if self.look.wanted != wanted || self.look.due.is_none() {
             self.look.due = Some(self.ms + if self.look.sent.is_some() { LOOK } else { 0 });
         }
-        // [screen.fast] Do not debounce an explicit selection behind a hover.
-        let opening = wanted.detail
-            && wanted.selected() != self.look.sent.as_ref().and_then(InView::selected);
+        // [screen.fast] [sessions.open] A second reader can ask to archive during
+        // the hover delay. Report a selection or a draft starting or clearing at once.
+        let immediate = wanted.detail
+            && self.look.sent.as_ref().is_none_or(|sent| {
+                wanted.selected() != sent.selected() || wanted.drafts != sent.drafts
+            });
         self.look.wanted = wanted;
-        if opening {
+        if immediate {
             self.look.due = Some(self.ms);
         }
     }
@@ -1828,6 +1836,7 @@ impl Screen {
         self.look.sent = Some(look.clone());
         self.look.reset = false;
         let InView {
+            drafts,
             sessions,
             rows,
             detail,
@@ -1844,6 +1853,7 @@ impl Screen {
         // The words come with the feed, so nobody waits for this reply.
         self.asked_so_far += 1;
         let look = HomeRequest::Look {
+            drafts,
             sessions,
             rows,
             detail,
@@ -1907,7 +1917,7 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
-        if self.panel_input(&input, arrived) {
+        if (self.panel.is_some() || !self.replies.finished()) && self.panel_input(&input, arrived) {
             return;
         }
         self.after_letters(&input, arrived);
@@ -3013,6 +3023,17 @@ impl Screen {
             }
             HomeEvent::Change(_) if self.missed => return,
             HomeEvent::Change(mut change) => {
+                // [sessions.open] Drop the preview from the live turn before
+                // applying the final answer, which may arrive in the same event.
+                for session in change.sessions.iter().filter(|s| s.finished()) {
+                    if self
+                        .home
+                        .session(&session.id)
+                        .is_none_or(|s| !s.finished() || s.updated != session.updated)
+                    {
+                        self.home.recent.retain(|r| r.session != session.id);
+                    }
+                }
                 keep_previews(
                     &mut change.recent,
                     self.look.sent.as_ref().and_then(InView::selected),
@@ -3036,6 +3057,7 @@ impl Screen {
                 }
             }
         }
+        self.pin_finished();
         if self.home.update != previous {
             self.update_until =
                 (self.home.update != Update::Quiet).then_some(self.ms.saturating_add(10_000));
@@ -3062,11 +3084,14 @@ impl Screen {
         let Some(Asked { part, request }) = self.asked.remove(&number) else {
             return;
         };
+        if self.finished_reply(number, &reply) {
+            return;
+        }
         if let HomeRequest::View { edit, .. } = &request {
             self.view_reply(number, reply, edit.is_some());
             return;
         }
-        if let HomeRequest::Archive { session, seen } = request {
+        if let HomeRequest::ArchivePane { session, seen } = request {
             self.archive_reply(&session, seen, reply);
             return;
         }
