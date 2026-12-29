@@ -10,7 +10,7 @@ use super::*;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use vapor_os::private_file;
 use vapor_proto::home::Family;
@@ -1064,8 +1064,13 @@ fn keyed_thread(
 
 /// A failed write doesn't prevent the result itself from reaching the log.
 /// The recovery note closes that failure in the same transaction as its link.
-fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u64>, String> {
-    let mut retry = BTreeMap::new();
+fn recover_reports(
+    conn: &SqliteConn,
+    host: &str,
+    folder: &Path,
+    reports: &mut Reports,
+    seen: &mut HashSet<(String, String)>,
+) -> Result<(), String> {
     let rows = conn.query(
         &format!(
             "SELECT f.mission_id,f.seq,f.request_id FROM mission_log f
@@ -1099,7 +1104,10 @@ fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u
                 saved.insert(thread, link.get_u64(0));
             }
         }
-        for row in failures {
+        // Work backwards so the newest failure owns the single retry for
+        // its thread. Put successful notes back in the order of the log.
+        let first = reports.recovered.len();
+        for row in failures.iter().rev() {
             let seq = row.get_u64(1);
             let thread = if row.text(2).is_empty() {
                 // The log is ordered by sequence. Already recovered entries may
@@ -1113,23 +1121,22 @@ fn retries(conn: &SqliteConn, host: &str) -> Result<BTreeMap<(String, String), u
             };
             if let Some(thread) = thread
                 && saved.get(thread.as_str()).is_none_or(|&at| at < seq)
+                && seen.insert((id.to_owned(), thread.clone()))
+                && let Some(Report::Saved(text)) = report(conn, &folder.join(safe(id)), &thread)?
             {
-                retry.insert((id.to_owned(), thread), seq);
+                let note = report_note(text, Some(format!("forum-recovered/{seq}")));
+                reports.recovered.push((id.to_owned(), note));
             }
         }
+        reports.recovered[first..].reverse();
     }
-    Ok(retry)
+    Ok(())
 }
 
 fn reports(conn: &SqliteConn, host: &str, folder: &Path) -> Result<Reports, String> {
     let mut reports = Reports::default();
-    let mut seen = retries(conn, host)?;
-    for ((id, thread), seq) in &seen {
-        if let Some(Report::Saved(text)) = report(conn, &folder.join(safe(id)), thread)? {
-            let note = report_note(text, Some(format!("forum-recovered/{seq}")));
-            reports.recovered.push((id.clone(), note));
-        }
-    }
+    let mut seen = HashSet::new();
+    recover_reports(conn, host, folder, &mut reports, &mut seen)?;
     // The retry notes are complete. Keep the keys to avoid exporting a
     // thread twice when a new pass also mentions it.
     for run in conn.query(
@@ -1141,7 +1148,7 @@ fn reports(conn: &SqliteConn, host: &str, folder: &Path) -> Result<Reports, Stri
     )? {
         let mission = run.get_string(0);
         for thread in threads(run.text(1)) {
-            if seen.insert((mission.clone(), thread.to_owned()), 0).is_none()
+            if seen.insert((mission.clone(), thread.to_owned()))
                 && let Some(line) = report(conn, &folder.join(safe(&mission)), thread)?
             {
                 let note = match line {

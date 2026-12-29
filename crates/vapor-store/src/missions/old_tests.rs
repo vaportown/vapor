@@ -684,6 +684,39 @@ fn what_a_mission_wrote_in_forum_becomes_a_file_that_its_log_begins_with() {
 }
 
 #[test]
+fn recovered_reports_follow_the_failure_log_even_when_thread_ids_sort_differently() {
+    let dir = TestDir::new("forum-order");
+    let db = forum_reports("news", "Posted to thr-2-b, thr-1-a and thr-2-b.");
+    let folder = dir.join("news");
+    let import = || db.move_old_missions(HOST, Some(&dir), NOW).unwrap();
+    std::fs::write(&folder, "Occupied").unwrap();
+    import();
+    let blocked = get(&db, "news");
+    let failures: Vec<_> = blocked
+        .log
+        .iter()
+        .filter(|entry| entry.text.contains("couldn't be saved"))
+        .map(|entry| entry.seq)
+        .collect();
+    assert_eq!(failures.len(), 2);
+    std::fs::remove_file(&folder).unwrap();
+    import();
+    let restored = get(&db, "news");
+    let recovered = &restored.log[blocked.log.len()..];
+    assert_eq!(recovered.len(), 2);
+    for ((entry, seq), file) in recovered
+        .iter()
+        .zip(failures)
+        .zip(["thr-2-b.md", "thr-1-a.md"])
+    {
+        assert!(entry.text.contains(file));
+        assert_eq!(entry.key, Some(format!("forum-recovered/{seq}")));
+    }
+    import();
+    assert_eq!(get(&db, "news"), restored);
+}
+
+#[test]
 fn a_failed_forum_export_recovers_once_even_if_its_log_write_is_interrupted() {
     let dir = TestDir::new("forum-retry");
     let db = forum_reports("news", "Posted to thr-1-a. See thr-1-a.");
@@ -944,6 +977,16 @@ fn a_newer_forum_export_during_rollback_closes_all_failures_for_its_thread() {
         let after = get(&db, "news");
         assert_eq!(after.log.len(), before.log.len() + 1);
         assert!(after.log.last().unwrap().text.contains("thr-2-b.md"));
+        let last_failure = before
+            .log
+            .iter()
+            .rev()
+            .find(|e| e.text.contains("couldn't be saved"))
+            .unwrap();
+        assert_eq!(
+            after.log.last().unwrap().key,
+            Some(format!("forum-recovered/{}", last_failure.seq))
+        );
         std::fs::remove_file(folder.join("thr-2-b.md")).unwrap();
         import();
         assert_eq!(get(&db, "news"), after);
