@@ -458,7 +458,7 @@ fn uses(login: &Login, home: &Home) -> Option<String> {
         says.push_str(" once no session runs here");
     }
     if uses.files == Files::Separate {
-        says.push_str(". No session moves here or away.");
+        says.push_str(". Shared guidance is off. No session moves here or away.");
     }
     Some(says)
 }
@@ -496,28 +496,35 @@ fn shares(login: &Login, room: usize, cx: &Cx) -> Vec<Line> {
 fn question(step: &Step, login: &Login, home: &Home) -> String {
     match step {
         Step::Menu | Step::Add | Step::Settings => String::new(),
-        Step::Share => match first(login, home) {
-            Some(first) => format!(
-                "Use the instructions and tools of {first}? Vapor keeps what {} has of its own in \
-                 the folder before-sharing, and sessions can move here and away.",
-                name(login, &home.usage.logins)
-            ),
-            None => "Let sessions move here and away?".into(),
-        },
+        Step::Share => {
+            let mut question = match first(login, home) {
+                Some(first) => format!(
+                    "Use the instructions and tools of {first}? Vapor saves {}’s files in before-sharing.",
+                    name(login, &home.usage.logins)
+                ),
+                None => return "Allow shared guidance and automatic switches here?".into(),
+            };
+            if files(login) == Some(Files::Separate) {
+                question.push_str(" Shared guidance and automatic switches resume.");
+            }
+            question
+        }
         Step::Separate => {
-            let stays = "No session moves here or away then";
             let then = match sharers(login, home).as_slice() {
                 _ if files(login) == Some(Files::Shared) => {
-                    format!("{stays}, and it gets its own instructions and tools back.")
+                    " It gets its own instructions and tools back.".to_owned()
                 }
-                [] => format!("{stays}."),
-                [one] => format!("{stays}, and {one} gets its own instructions and tools back."),
+                [] => String::new(),
+                [one] => format!(" {one} gets its own instructions and tools back."),
                 more => {
                     let more = series(more);
-                    format!("{stays}, and {more} get their own instructions and tools back.")
+                    format!(" {more} get their own instructions and tools back.")
                 }
             };
-            format!("Keep {} separate? {then}", name(login, &home.usage.logins))
+            format!(
+                "Keep {} separate? Shared guidance and automatic switches stop here.{then}",
+                name(login, &home.usage.logins)
+            )
         }
         Step::Hold => "A hold keeps new sessions off this login.".into(),
         Step::Claim => {
