@@ -889,6 +889,12 @@ impl Field {
         top.min(all.len() - show)
     }
 
+    /// A tap on a row that `lines_in` drew.
+    pub(crate) fn tap_in(&mut self, list: &str, tap: &Tap, cell: u16, cx: &Cx) -> bool {
+        let place = tap.0.strip_prefix(list).and_then(|t| t.strip_prefix(' '));
+        place.is_some_and(|place| self.tap(&Tap(place.into()), cell, &Cx { rows: 1, ..*cx }))
+    }
+
     /// A copy to draw, with words at the cursor that aren't in the text yet.
     pub(crate) fn with(&self, words: &str) -> Self {
         let mut copy = Self {
@@ -963,6 +969,22 @@ impl Field {
             }
         };
         (top..top + show).map(line).collect()
+    }
+
+    /// The row of a field in a list under the prompt. Its taps begin with the name of the list,
+    /// so that the prompt's own field doesn't claim them.
+    pub(crate) fn lines_in(&self, list: &str, hint: &str, cx: &Cx) -> Vec<Line> {
+        let mut lines = self.lines(list, hint, &Cx { rows: 1, ..*cx });
+        for line in &mut lines {
+            let words = line.left.iter_mut().filter_map(|piece| match piece {
+                Piece::Text { tap, .. } => tap.as_mut(),
+                _ => None,
+            });
+            for tap in line.tap.iter_mut().chain(words) {
+                tap.0 = format!("{list} {}", tap.0);
+            }
+        }
+        lines
     }
 
     /// What to keep when Vapor restarts.

@@ -142,6 +142,9 @@ const SCREEN_SCROLLBACK: usize = 256;
 /// Prompt delivery waits, in steps of [`Pace::enter_delay`]: at most this long for typed text
 /// to be drawn.
 const PROMPT_DRAWN_STEPS: u32 = 20;
+/// A resumed Claude Code works for a moment to note what was cut off, and no turn runs. The final
+/// check waits, in steps of [`Pace::enter_delay`], at most this long for it to rest.
+const RESUMED_REST_STEPS: u32 = 20;
 
 /// How a prompt typed into a client fared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2430,6 +2433,14 @@ impl LivePty {
 
     fn screen_erased(&self) -> bool {
         self.screen.grid().iter().rev().flatten().all(|c| *c == ' ')
+    }
+
+    /// Whether a resumed Claude Code runs with nothing but its own work in the way of a prompt.
+    fn only_has_to_rest(&mut self) -> bool {
+        self.resumed.is_some()
+            && matches!(self.child.try_wait(), Ok(None))
+            && self.delivery_refusal(true, true).is_none()
+            && !shows_draft(to_vt_provider(self.provider), &self.screen)
     }
 
     fn editor_current(&self) -> bool {
@@ -8000,6 +8011,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut outcome = WalkOutcome::Exhausted;
                 let mut retargeted_at = None;
                 let mut looks_again = 0;
+                let mut rest_steps = 0;
                 let mut turn = None;
                 let mut walk_signed_out: HashSet<AccountId> = HashSet::new();
                 // The next login goes on with the conversation that runs now, however the person
@@ -8442,6 +8454,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                         RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
                             looks_again = 0;
+                            rest_steps = 0;
                             admitted_rep_progress = None;
                             rep_compromised = false;
                             let same = running
@@ -8761,6 +8774,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     } else {
                                         std::thread::sleep(delay);
                                     }
+                                    queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                                    continue;
+                                }
+                                Decision::Discard {
+                                    record_miss: true, ..
+                                } if rest_steps < RESUMED_REST_STEPS
+                                    && pending_pty
+                                        .as_mut()
+                                        .is_some_and(LivePty::only_has_to_rest) =>
+                                {
+                                    rest_steps += 1;
+                                    if let Some(rep) = pending_pty.as_mut() {
+                                        let step = self.config.pace.enter_delay;
+                                        rep.pump(&mut io::sink(), true, step, |_| false)?;
+                                        admitted_rep_progress = Some(rep.progress_seq);
+                                    }
+                                    // Both clients get the whole check again.
+                                    rep_compromised = false;
+                                    looks_again = 0;
                                     queue.push_front(RotationEffect::CheckOriginalBeforeStop);
                                     continue;
                                 }
@@ -15999,6 +16031,7 @@ mod tests {
         exited: Arc<AtomicBool>,
         pid: Option<u32>,
         on_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+        each_poll: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     impl std::fmt::Debug for FakeChild {
@@ -16023,6 +16056,9 @@ mod tests {
     impl Child for FakeChild {
         fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
             if let Some(poll) = self.on_poll.take() {
+                poll();
+            }
+            if let Some(poll) = &self.each_poll {
                 poll();
             }
             Ok(

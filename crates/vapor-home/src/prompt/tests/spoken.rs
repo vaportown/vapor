@@ -434,6 +434,8 @@ fn a_list_keeps_enter_while_the_last_words_come() {
         ("fix it", "space @fold enter", "Fix it. "),
         ("fix it", "space @fold enter si enter", "Fix it. "),
         ("fix it", "\\ enter", "Fix it.\n"),
+        ("fix it", "tab down enter", "Fix it."),
+        ("fix it", "space @so enter", "Fix it. "),
         ("", "tab down enter", "Fix it."),
         ("", "@so enter", "Fix it."),
         ("", "/mod enter", "Fix it."),
@@ -443,7 +445,11 @@ fn a_list_keeps_enter_while_the_last_words_come() {
     }
     // Here it starts what the heading said, with the last words in it.
     let usual = after("fix it", "enter").starts()[0].2.clone();
-    for keys in ["tab down enter", "space @so enter", "shift+tab enter"] {
+    for keys in [
+        "tab down enter enter",
+        "space @so enter enter",
+        "shift+tab enter",
+    ] {
         let mut typed = Try::empty();
         typed.paste("Fix it.");
         typed.press(keys);

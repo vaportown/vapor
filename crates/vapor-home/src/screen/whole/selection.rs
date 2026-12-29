@@ -333,11 +333,11 @@ fn a_long_draft_stays_while_it_gets_another_model() {
             "{cols}x{rows}\n{shown}"
         );
         assert!(
-            tap_words(screen.frame(), "keep").is_some(),
+            tap_words(screen.frame(), "choose").is_some(),
             "{cols}x{rows}\n{shown}"
         );
         press(screen, Code::Right, 3_000);
-        press(screen, Code::Tab, 4_000);
+        press(screen, Code::Enter, 4_000);
         assert_eq!(draft(screen), written, "{cols}x{rows}");
         assert_ne!(model(screen), first, "{cols}x{rows}\n{shown}");
         // The letters go on where they were, with the other model.
@@ -487,6 +487,56 @@ fn ctrl_c_copies_the_selection_then_clears_the_prompt_and_then_quits() {
     assert_eq!(copy(4_000), (0, 0, String::new()));
     assert_eq!(copy(5_000), (0, 0, String::new()));
     assert_eq!(copy(5_500), (0, 1, String::new()));
+}
+
+// [screen.select] [prompt.models]
+#[test]
+fn a_selection_ends_when_the_models_open_and_ctrl_c_closes_them_first() {
+    let mut screen = opened(sample::quiet(), true, 80, 30);
+    let screen = &mut screen;
+    screen.input(Input::Paste("fix the upload".into()), 1_000);
+    key(screen, Code::All, false, 2_000);
+    assert_eq!(marked(screen), "fix the upload");
+    press(screen, Code::Tab, 3_000);
+    assert!(text(screen).contains("MODELS"));
+    for (ms, left) in [(4_000, "fix the upload"), (5_000, "")] {
+        key(screen, Code::Char('c'), true, ms);
+        assert!(!text(screen).contains("MODELS"));
+        assert_eq!((copied(screen).len(), draft(screen)), (0, left.into()));
+        assert_eq!(marked(screen), "");
+    }
+}
+
+// [screen.select] [prompt.models]
+#[test]
+fn a_drag_over_the_draft_above_the_openrouter_search_selects_in_the_draft() {
+    let mut home = sample::quiet();
+    sample::name_models(&mut home);
+    let mut screen = opened(home, true, 80, 40);
+    let screen = &mut screen;
+    screen.input(Input::Paste("fix the upload".into()), 1_000);
+    press(screen, Code::Tab, 2_000);
+    let search = tap_words(screen.frame(), "Search OpenRouter").unwrap();
+    screen.input(search, 3_000);
+    screen.input(Input::Paste("quick coder".into()), 4_000);
+    for (words, back, ms) in [("quick", false, 5_000), ("the upload", true, 7_000)] {
+        let (from, to) = found(screen, words);
+        down(screen, from, ms);
+        drag(screen, to, ms + 200);
+        assert_eq!(marked(screen), words);
+        up(screen, to, ms + 300);
+        key(screen, Code::Copy, false, ms + 1_000);
+        assert_eq!(copied(screen), [words]);
+        // A press on the draft goes back to it.
+        assert_eq!(
+            !text(screen).contains("quick coder"),
+            back,
+            "{}",
+            text(screen)
+        );
+    }
+    screen.input(pressed('x'), 9_000);
+    assert_eq!(draft(screen), "fix x");
 }
 
 /// The middle of what a tap on `id` hits, if the screen shows it.

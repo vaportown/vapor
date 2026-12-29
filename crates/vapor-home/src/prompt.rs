@@ -3,8 +3,9 @@
 
 //! The prompt with its folder and keys, and the list of models that Tab opens.
 //!
-//! The heading above it always says what Enter will do. Enter starts the session in the background
-//! and leaves the person in the prompt, and a prompt that didn't start comes back.
+//! The heading above it always says what the next session runs. Enter starts it in the background
+//! and leaves the person in the prompt, and a prompt that didn't start comes back. In an open list,
+//! Enter only chooses.
 
 use crate::chooser::Chooser;
 use crate::cursor::{Field, Typed};
@@ -569,7 +570,7 @@ impl Prompt {
         at.map(|at| names.swap_remove(at))
     }
 
-    /// The choice with the highlighted name in it. That is what Enter starts.
+    /// The choice with the highlighted name in it. The heading shows it before Enter takes it.
     fn shown(&self, home: &Home) -> Pick {
         let mut pick = self.pick.clone();
         if let Some(name) = self.lit(home) {
@@ -590,13 +591,13 @@ impl Prompt {
     /// F2 goes on with the sentence. Like Space, it takes only a whole name or one that an arrow
     /// chose, so "@me" stays text. So do "folder" and the commands that open something, because
     /// somebody speaks now.
-    fn end_name(&mut self, home: &Home) {
+    fn end_name(&mut self, home: &Home, cx: &Cx) {
         let stays = |name: &Word| match name {
             Word::Command(command) => *command != Command::Mission,
             name => *name == Word::Folders,
         };
         if self.lit(home).is_some_and(|name| !stays(&name)) {
-            self.press_in_names(Key::plain(Code::Char(' ')), home);
+            self.press_in_names(Key::plain(Code::Char(' ')), home, cx);
         }
         self.drop_command(Command::Voice, home);
     }
@@ -1285,7 +1286,7 @@ impl Prompt {
         let back = self.voice.is_open() && self.voice.now().is_none();
         if (ready(home) || self.voice.is_open()) && !(enter && back) {
             if key == Key::plain(Code::F2) && self.voice.hears() && self.voice.now().is_none() {
-                self.end_name(home);
+                self.end_name(home, cx);
             }
             let (taken, changed) = self.let_voice(|voice, field| voice.key(key, field));
             if taken {
@@ -1308,7 +1309,7 @@ impl Prompt {
             return self.press_in_folders(key, home, cx);
         }
         let list = !matches!(self.under, Under::Nothing);
-        if let Some(did) = self.press_in_names(key, home) {
+        if let Some(did) = self.press_in_names(key, home, cx) {
             return did;
         }
         match key.code {
@@ -1324,8 +1325,12 @@ impl Prompt {
             {
                 return self.search_openrouter();
             }
+            // [prompt.models] Enter in the list only chooses, and the next one sends the draft.
+            Code::Enter if plain && matches!(self.under, Under::Models(_)) => {
+                self.keep_listed(home, cx);
+            }
             Code::Enter if plain && self.new_row() => self.typed(home),
-            // A choice in a list waits for the next prompt when nothing is written yet.
+            // A name that was chosen waits for the next prompt when nothing is written yet.
             Code::Enter if plain && !(list && self.blank()) && self.voice.wait() => {
                 self.under = Under::Nothing;
             }
@@ -1382,6 +1387,22 @@ impl Prompt {
             }
         }
         Did::Done
+    }
+
+    /// Closes the list of models with its choice. The list stays open while nothing is chosen
+    /// that could start.
+    fn keep_listed(&mut self, home: &Home, cx: &Cx) {
+        let choice = self.pick.choice(home);
+        let missing = self.pick.unselected(home) || picker::needs_connection(&choice, home);
+        if !missing && (self.blank() || !self.refused(home, cx)) {
+            self.under = Under::Nothing;
+        }
+    }
+
+    /// Whether the choice can't start. Then the prompt says why.
+    fn refused(&mut self, home: &Home, cx: &Cx) -> bool {
+        let why = picker::refusal(&self.pick, home, cx);
+        why.map(|why| self.say(Tone::Low, why, 0)).is_some()
     }
 
     /// A `\` before Enter begins a new row, as in the clients.
@@ -1453,7 +1474,7 @@ impl Prompt {
 
     /// Nothing when the names have no use for the key, or when they took it as a yes to the
     /// highlighted one and it does its own work too.
-    fn press_in_names(&mut self, key: Key, home: &Home) -> Option<Did> {
+    fn press_in_names(&mut self, key: Key, home: &Home, cx: &Cx) -> Option<Did> {
         let (mut names, lit) = self.names(home);
         let Under::Names { at, moved, .. } = &mut self.under else {
             return None;
@@ -1481,6 +1502,7 @@ impl Prompt {
             _ => {}
         }
         let (name, moved) = (names.swap_remove(lit?), *moved);
+        let command = self.word().starts_with('/');
         let letters = names::letters(self.word());
         let whole = match &name {
             Word::File(path) => path == letters,
@@ -1503,11 +1525,19 @@ impl Prompt {
                 return Some(self.choose(&name, home));
             }
             // The prompt already says which file.
-            (Word::File(_), Code::Enter) if whole => return None,
+            (Word::File(_), Code::Enter) if whole && !moved => return None,
             (Word::File(_) | Word::Command(_), Code::Enter) if plain => {
                 return Some(self.choose(&name, home));
             }
             (Word::File(_) | Word::Command(_), _) => return None,
+            // [prompt.names] Only an `@` name that is written out leaves Enter for the start.
+            (_, Code::Enter) if plain && (moved || !whole || command) => {
+                let did = self.choose(&name, home);
+                if matches!(self.under, Under::Nothing) && !self.blank() {
+                    self.refused(home, cx);
+                }
+                return Some(did);
+            }
             (_, Code::Enter) if plain => self.choose(&name, home),
             (_, Code::Tab) => self.choose(&name, home),
             (_, Code::Char('s')) if key.ctrl => self.choose(&name, home),
@@ -1538,18 +1568,20 @@ impl Prompt {
         Did::Done
     }
 
-    /// Ctrl+C closes the list of folders, then clears the text, then closes the models, and
-    /// then quits.
+    /// [prompt.models] Ctrl+C closes an open list first. Without one it clears the text, and
+    /// then it quits.
     fn clear(&mut self) -> Did {
         match mem::take(&mut self.under) {
             Under::Folders(_, models) => self.under = Under::back_to(models),
-            under if !self.field.is_empty() => {
+            Under::Models(_) => {}
+            // The word stays as text, as after Esc.
+            Under::Names { .. } => {
+                self.kept = names::typing(&self.field).map(|word| word.start);
+            }
+            _ if !self.field.is_empty() => {
                 self.field.take();
                 self.history.edited();
                 self.kept = None;
-                if let Under::Models(_) = under {
-                    self.under = under;
-                }
                 self.bring_back(0);
             }
             Under::Nothing => return Did::Pass,
@@ -1697,6 +1729,8 @@ impl Part for Prompt {
             let choice = self.pick.choice(home);
             let action = if self.pick.unselected(home) || picker::needs_connection(&choice, home) {
                 "review"
+            } else if choice.searches_openrouter() {
+                "search"
             } else if self.paid_choice(&choice, home).is_some() {
                 "finish"
             } else {
@@ -1708,35 +1742,47 @@ impl Part for Prompt {
         if let Some(foot) = self.paid_foot(home, cx) {
             return foot;
         }
-        // The name that is being typed goes away, so it is no prompt yet.
         let text = self.field.text();
-        let typing = matches!(self.under, Under::Names { .. });
+        let (typing, moved) = match self.under {
+            Under::Names { moved, .. } => (true, moved),
+            _ => (false, false),
+        };
         let open = !matches!(self.under, Under::Nothing);
-        let name = names::typing(&self.field).filter(|_| typing);
-        let name = name.unwrap_or(0..0);
-        let letters = names::letters(&text[name.clone()]);
-        let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
+        let typed = names::typing(&self.field).filter(|_| typing);
+        let typed = typed.unwrap_or(0..0);
+        let command = text[typed.clone()].starts_with('/');
+        let letters = names::letters(&text[typed.clone()]);
+        let lit = self.lit(home);
+        // [prompt.names] What `press_in_names` only takes. OpenRouter opens its search instead.
+        let takes = match &lit {
+            Some(Word::File(path)) => moved || path != letters,
+            Some(Word::Target(Target::Model(Family::OpenRouter))) => false,
+            Some(name) => *name == Word::Folders || moved || command || !name.is(letters),
+            None => matches!(self.under, Under::Folders(..)),
+        };
+        // A name goes away, so it is no prompt yet. A file and any other word stay in it.
+        let goes = match &lit {
+            Some(Word::File(_)) | None => 0..0,
+            Some(_) => typed,
+        };
+        let blank = text[..goes.start].trim().is_empty() && text[goes.end..].trim().is_empty();
         let pick = self.shown(home);
         let choice = pick.choice(home);
-        let enter = match self.lit(home) {
+        let enter = match &lit {
             Some(Word::Command(_)) => Enter::Run,
-            Some(Word::Folders) => Enter::Choose,
-            Some(Word::File(path)) if path != letters => Enter::Choose,
-            Some(Word::File(_)) => Enter::Start,
-            None if typing => Enter::Start,
-            _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
+            _ if takes => Enter::Choose,
             _ if !pick.unselected(home)
                 && choice.searches_openrouter()
                 && !picker::connections_only(&choice, home) =>
             {
                 Enter::Search
             }
+            _ if matches!(self.under, Under::Models(_)) => Enter::Choose,
             _ if open && (blank || self.paid_choice(&choice, home).is_some()) => Enter::Choose,
             _ => Enter::Start,
         };
         // The heading of the names says what Esc does.
         let open = open && !typing;
-        let searches = matches!(enter, Enter::Search);
         if let Some(news) = self.news_in_foot(home, cx) {
             let mut foot = news.foot();
             if self.said.is_some() {
@@ -1774,11 +1820,6 @@ impl Part for Prompt {
             }
             _ => ends::foot(&pick, home, cx, enter, open),
         };
-        // [prompt.models] Nobody has to start or clear a draft to give it another model.
-        // On the search, Tab opens it.
-        if matches!(self.under, Under::Models(_)) && !(blank || searches || pick.unselected(home)) {
-            foot.right.insert(0, ends::keep());
-        }
         // A `?` is a letter everywhere else in the prompt.
         if self.free() {
             if cx.tiles && (crate::sessions::has_open(home) || home.recently_closed > 0) {
@@ -1791,16 +1832,11 @@ impl Part for Prompt {
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        if let Some(review) = &self.review {
-            return review.lines(cx);
-        }
-        if let Under::OpenRouter(search, _) = &self.under {
-            return search.lines(cx);
-        }
         let me = self.me.as_deref();
         // The text cursor stands where the keys go, and in the list of models they move the
         // highlight.
         let typing = matches!(self.under, Under::Nothing | Under::Names { .. });
+        let typing = typing && self.review.is_none();
         let field = Cx {
             focused: cx.focused && typing,
             ..*cx
@@ -1808,6 +1844,19 @@ impl Part for Prompt {
         let spoken = self.voice.shown(&self.field);
         let shown = spoken.as_ref().unwrap_or(&self.field);
         let mut lines = shown.lines("prompt", HINT, &field);
+        let instead = match (&self.review, &self.under) {
+            (Some(review), _) => Some(review.lines(cx)),
+            (None, Under::OpenRouter(search, _)) => Some(search.lines(cx)),
+            _ => None,
+        };
+        if let Some(rows) = instead {
+            // [prompt.models] The draft stays in view above them.
+            if shown.is_empty() {
+                lines.clear();
+            }
+            lines.extend(rows);
+            return lines;
+        }
         let news = self.news(home, cx).map(|news| news.lines(cx));
         if !ready(home) {
             // Setup says everything else.
@@ -1881,11 +1930,7 @@ impl Part for Prompt {
         }
         match &self.under {
             Under::Nothing | Under::OpenRouter(..) => {}
-            Under::Models(models) => {
-                let text = !self.field.text().trim().is_empty()
-                    && self.paid_choice(&pick.choice(home), home).is_none();
-                lines.extend(models.lines(&pick, home, cx, text));
-            }
+            Under::Models(models) => lines.extend(models.lines(&pick, home, cx)),
             Under::Names { files, .. } => {
                 let names = self.names(home);
                 let commands = matches!(names.0.first(), Some(Word::Command(_)));
@@ -1965,9 +2010,13 @@ impl Part for Prompt {
                 }
                 Some(Hit::Undo) => return self.search_key(Key::plain(Code::Esc), home, cx),
                 Some(Hit::Start) => return self.key(Key::plain(Code::Enter), home, cx),
-                _ => {
-                    search.field.tap(tap, cell, cx);
+                _ if search.tap(tap, cell, cx) => {}
+                // A tap on the draft goes back to it.
+                _ if self.field.tap(tap, cell, cx) => {
+                    self.under = Under::Nothing;
+                    self.update_paid(home, Check::Preview);
                 }
+                _ => {}
             }
             return Did::Done;
         }
@@ -2060,6 +2109,8 @@ impl Part for Prompt {
                 }
                 let did = self.choose(word, home);
                 let check = if matches!(word, Word::Target(_) | Word::Again(_))
+                    // The search that opened belongs to no model yet.
+                    && !matches!(self.under, Under::OpenRouter(..))
                     && self.paid_choice(&self.pick.choice(home), home).is_some()
                 {
                     self.under = Under::Nothing;
@@ -2467,6 +2518,7 @@ mod tests {
     use vapor_proto::home::{Client, Effort, Family, LoginState, Refusal, Room};
 
     mod connections;
+    mod draft;
     mod flash;
     mod instead;
     mod limits;
@@ -2793,7 +2845,7 @@ mod tests {
     fn the_models_look_like_the_drawing_on_a_wide_pane() {
         let want = " ♨︎ Codex · Astra 6.3 · persistent                              coa 18% ~25h
  Fix the flaky upload test
- Models                               arrows · Enter start · Ctrl+S default
+ Models                              arrows · Enter choose · Ctrl+S default
  API or cloud · vapor connections add
  Claude       Opus 5.6   Sonnet  Fable                       cla 62% to reset
  Codex       [Astra 6.3] Sol     Terra                       coa 18% ~25h
@@ -2804,7 +2856,7 @@ mod tests {
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max  persistent                       U  Ultra off
  Recent       1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra persistent · coa             Tab keep · Esc undo · Enter start
+ gpt-6.3-astra persistent · coa                       Esc undo · Enter choose
 ";
         assert_eq!(drawing().drawn(80), want);
     }
@@ -2885,7 +2937,7 @@ mod tests {
     fn the_models_look_like_the_drawing_on_a_split_pane() {
         let want = " ♨︎ Codex · Astra 6.3 · persistent    coa 18% ~25h
  Fix the flaky upload test
- Models             arrows · ↵ start · ⌃S default
+ Models            arrows · ↵ choose · ⌃S default
  API or cloud · vapor connections add
  Claude  Opus 5.6  Sonnet  Fable   cla 62% to reset
  Codex  [Astra 6.3] Sol  Terra     coa 18% ~25h
@@ -2898,7 +2950,7 @@ mod tests {
  low  med  high  xhigh  max
  persistent  Ultra off
  Recent  1 Sol xhigh  2 Fable max  3 Terra low
- gpt-6.3-astra persistent · coa  Tab keep · ↵ start
+ gpt-6.3-astra persistent · coa      Esc · ↵ choose
 ";
         assert_eq!(drawing().drawn(54), want);
     }
@@ -2907,7 +2959,7 @@ mod tests {
     fn the_models_leave_room_for_a_thumb_on_a_phone() {
         let want = " ♨︎ Astra · persistent     coa 18%
  Fix the flaky upload test
- Models      ↵ start · ⌃S default
+ Models     ↵ choose · ⌃S default
  API or cloud
  vapor connections add
  Claude  Opus   Sonnet  Fable
@@ -2938,7 +2990,7 @@ mod tests {
  Recent  1 Sol xhigh  2 Fable max
 
  Make this the default
- coa            Tab keep · ↵ start
+ coa                      ↵ choose
 ";
         assert_eq!(drawing().drawn(36), want);
     }
@@ -3085,7 +3137,7 @@ Claude A   1 session                    resets Mon 7pm   71%
  @ Pick                                 arrows · Tab/Space apply · Esc text
 ▸@sol     Codex · Sol                                        coa 18% ~25h
  @sonnet  Claude · Sonnet                                    cla 62% to reset
- Sol max · coa                                                    Enter start
+ Sol max · coa                                                   Enter choose
 ";
         assert_eq!(t.drawn(80), want);
     }
@@ -3118,55 +3170,67 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("enter", "Opus max"),
             ("shift+tab enter", "Opus max Ultra"),
             ("shift+tab shift+tab enter", "Opus low"),
-            ("@me enter", "Opus medium"),
-            ("@l enter", "Opus low"),
-            ("@hi enter", "Opus high"),
-            ("@u enter", "Opus max Ultra"),
+            ("@me enter enter", "Opus medium"),
+            ("@l enter enter", "Opus low"),
+            ("@hi enter enter", "Opus high"),
+            ("@u enter enter", "Opus max Ultra"),
             ("@ultracode enter", "Opus max Ultra"),
-            ("@low space @u enter", "Opus max Ultra"),
-            ("@ultra space @x enter", "Opus xhigh Ultra"),
-            ("@ultra space @l enter", "Opus low"),
-            ("@astra space @persistent space @u enter", "Astra max Ultra"),
-            ("@astra space @ultra space @p enter", "Astra persistent"),
-            ("tab left enter", "Fable max"),
-            ("tab right enter", "Sonnet max"),
-            ("tab down enter", "Astra persistent"),
-            ("tab down shift+tab enter", "Astra max Ultra"),
+            ("@low space @u enter enter", "Opus max Ultra"),
+            ("@ultra space @x enter enter", "Opus xhigh Ultra"),
+            ("@ultra space @l enter enter", "Opus low"),
+            (
+                "@astra space @persistent space @u enter enter",
+                "Astra max Ultra",
+            ),
+            (
+                "@astra space @ultra space @p enter enter",
+                "Astra persistent",
+            ),
+            ("tab left enter enter", "Fable max"),
+            ("tab right enter enter", "Sonnet max"),
+            ("tab down enter enter", "Astra persistent"),
+            ("tab down shift+tab enter enter", "Astra max Ultra"),
             ("@ultra space @astra enter", "Astra max Ultra"),
             (
                 "@astra space @max space shift+tab enter",
                 "Astra persistent",
             ),
             ("@astra space @max enter", "Astra max"),
-            ("tab down right enter", "Sol max"),
-            ("tab right right right enter", "Fable max"),
-            ("tab right right right left enter", "Fable xhigh"),
-            ("tab right right right right space enter", "Fable max Ultra"),
-            ("tab u enter", "Opus max Ultra"),
-            ("@s enter", "Sol max"),
-            ("@n enter", "Neon xhigh"),
-            ("@a enter", "Astra persistent"),
-            ("@c enter", "Carbon high"),
+            ("tab down right enter enter", "Sol max"),
+            ("tab right right right enter enter", "Fable max"),
+            ("tab right right right left enter enter", "Fable xhigh"),
+            (
+                "tab right right right right space enter enter",
+                "Fable max Ultra",
+            ),
+            ("tab u enter enter", "Opus max Ultra"),
+            ("@s enter enter", "Sol max"),
+            ("@n enter enter", "Neon xhigh"),
+            ("@a enter enter", "Astra persistent"),
+            ("@c enter enter", "Carbon high"),
             ("@opencode enter", "Kimi"),
-            ("@f enter", "Fable max"),
-            ("@h enter", "Helium xhigh"),
-            ("@k enter", "Kimi"),
-            ("@t enter", "Terra max"),
-            ("@ enter", "Sol xhigh"),
-            ("tab 1 enter", "Sol xhigh"),
-            ("tab 2 enter", "Fable max"),
-            ("tab 3 enter", "Terra low"),
+            ("@f enter enter", "Fable max"),
+            ("@h enter enter", "Helium xhigh"),
+            ("@k enter enter", "Kimi"),
+            ("@t enter enter", "Terra max"),
+            ("@ enter enter", "Sol xhigh"),
+            ("tab 1 enter enter", "Sol xhigh"),
+            ("tab 2 enter enter", "Fable max"),
+            ("tab 3 enter enter", "Terra low"),
             ("tab tab enter", "Opus max"),
             ("tab down tab enter", "Astra persistent"),
             ("tab down esc enter", "Opus max"),
-            ("tab up enter", "Mission"),
-            ("@m enter", "Mission"),
-            ("@m down enter", "Mistral"),
+            ("tab up enter enter", "Mission"),
+            ("@m enter enter", "Mission"),
+            ("@m down enter enter", "Mistral"),
             ("@sol space @high space enter", "Sol high"),
             ("@codex enter", "Astra persistent"),
         ] {
             let mut t = Try::new();
-            t.press(words);
+            let last = words.len() - "enter".len();
+            t.press(&words[..last]);
+            assert!(t.sent.is_empty(), "{words} starts too early");
+            t.press(&words[last..]);
             let starts = t.starts();
             let [(_, prompt, choice)] = &starts[..] else {
                 panic!("{words} started {starts:?}");
@@ -3181,13 +3245,13 @@ Claude A   1 session                    resets Mon 7pm   71%
         let Try {
             prompt, home, cx, ..
         } = Try::new();
-        let open = keys("tab shift+tab @ up down left right space 1 2 3 u");
+        let open = keys("tab shift+tab @ up down left right space enter 1 2 3 u");
         let closed = keys("tab shift+tab @");
         let letters: Vec<_> = ('a'..='z').map(|c| Key::plain(Code::Char(c))).collect();
         let mut fewest = BTreeMap::new();
         let mut seen = HashSet::new();
         let mut ways = vec![prompt];
-        for presses in 1..=4 {
+        for presses in 1..=5 {
             for prompt in std::mem::take(&mut ways) {
                 let mut enter = prompt.clone();
                 if let Did::And(Then::Ask(HomeRequest::Start { prompt, choice, .. })) =
@@ -3196,7 +3260,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                 {
                     fewest.entry(names::words(&choice)).or_insert(presses);
                 }
-                if presses == 4 {
+                if presses == 5 {
                     continue;
                 }
                 let more = match prompt.under {
@@ -3216,13 +3280,14 @@ Claude A   1 session                    resets Mon 7pm   71%
         }
         for (presses, wanted) in [
             (1, "Opus max"),
-            (2, "Opus max Ultra, Sol xhigh"),
+            (2, "Opus max Ultra"),
+            (3, "Opus low, Sol max, Sol xhigh"),
             (
-                3,
-                "Opus low, Fable max, Sonnet max, Astra persistent, Sol max, Terra max, Carbon high, \
+                4,
+                "Opus medium, Fable max, Sonnet max, Astra persistent, Terra max, Carbon high, \
                  Neon xhigh, Helium xhigh, Kimi, Mission, Terra low",
             ),
-            (4, "Opus medium, Opus high, Mistral"),
+            (5, "Opus high, Mistral"),
         ] {
             for wanted in wanted.split(", ") {
                 assert_eq!(fewest.get(wanted), Some(&presses), "{wanted}");
@@ -3876,7 +3941,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let beside = t.beside(60);
         assert!(beside.contains("\nUses Claude A.\nNo login with 5.6 has room.\n"));
         let want = "✓ Started Opus 5.5 max. No login with 5.6 has room.  ↵ open";
-        assert_eq!(started(t, "enter"), want);
+        assert_eq!(started(t, "enter enter"), want);
 
         // They saved max for Sol, and the logins with room end at high.
         let sol = |t: &mut Try, efforts: &[Effort]| {
@@ -3944,7 +4009,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     fn a_mission_opens_its_chat_or_its_row() {
         let mut t = Try::new();
         t.home.missions = crate::sample::busy().missions;
-        t.press("@m enter");
+        t.press("@m enter enter");
         t.reply(HomeReply::Started { id: "m0".into() });
         assert_eq!(t.line(), "✓ Started a mission  ↵ open");
         t.home.missions[0].chat = None;
@@ -3970,7 +4035,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         // The next key brings the choice line back, and another model starts.
         t.press("tab up");
         assert!(t.line().starts_with("Codex · Terra"), "{}", t.line());
-        t.press("enter");
+        t.press("enter enter");
         assert_eq!(t.starts()[0].2, "Terra max");
 
         let opus = &mut t.home.models[0].models[1];
@@ -4138,10 +4203,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         // So does a low one while a list is open.
         t.cx.tall = false;
         t.press("tab");
-        assert_eq!(
-            t.foot(),
-            format!("{whole}  Tab keep · Esc undo · Enter start")
-        );
+        assert_eq!(t.foot(), format!("{whole}  Esc undo · Enter choose"));
     }
 
     #[test]
@@ -4595,7 +4657,7 @@ Claude A   1 session                    resets Mon 7pm   71%
     }
 
     #[test]
-    fn ctrl_c_clears_the_text_and_then_quits() {
+    fn ctrl_c_closes_the_lists_then_clears_the_text_and_then_quits() {
         let mut t = Try::new();
         t.cx.tall = true;
         t.press("tab down");
@@ -4603,9 +4665,10 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.press("ctrl+c"), Did::Done);
         assert!(matches!(t.prompt.under, Under::Models(_)) && t.text() == TEXT);
         assert_eq!(t.press("ctrl+c"), Did::Done);
-        assert!(matches!(t.prompt.under, Under::Models(_)) && t.text().is_empty());
+        assert!(matches!(t.prompt.under, Under::Nothing) && t.text() == TEXT);
+        assert!(t.line().starts_with("Codex · Astra"), "the choice stays");
         assert_eq!(t.press("ctrl+c"), Did::Done);
-        assert!(matches!(t.prompt.under, Under::Nothing));
+        assert!(t.text().is_empty());
         assert!(t.line().starts_with("Codex · Astra"), "the choice stays");
         assert_eq!(t.press("ctrl+c"), Did::Pass);
         t.press("ctrl+z");
