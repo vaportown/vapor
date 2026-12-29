@@ -399,25 +399,31 @@ fn a_stopped_turn_waits_at_its_limit_while_the_person_looks_after_an_agent() {
     let works = with_credits(CLAUDE_WORKING);
     let turn = ["Look for empty input.", "call", "result"];
     let stopped = [&turn[..], &["[Request interrupted by user]"]].concat();
+    let clear = ["<command-name>/clear</command-name>"];
     for hidden in elsewhere(CLAUDE_IDLE) {
-        let mut session = Paying::new();
-        session.records(2126, &turn);
-        assert!(session.escapes("", &works));
-        session.records(2126, &stopped);
-        assert!(!session.escapes("\x1b[B\x1b[B\r", &hidden), "{hidden:?}");
-        // Nobody can read the file at that moment.
-        fs::remove_file(&session.file).unwrap();
-        assert!(!session.escapes("", &hidden), "{hidden:?}");
-        // `/clear` begins a new file.
-        for after in [&stopped[..], &["<command-name>/clear</command-name>"]] {
-            session.records(2126, after);
+        for after in [&stopped[..], &clear] {
+            let mut session = Paying::new();
+            session.records(2126, &turn);
+            assert!(session.escapes("", &works));
+            session.records(2126, &stopped);
+            if after == clear {
+                // The session waits already when they type that. It begins a new file.
+                assert!(!session.escapes("", CLAUDE_IDLE));
+                assert!(!session.escapes("/clear\r", CLAUDE_IDLE));
+                session.records(2126, after);
+            }
+            assert!(!session.escapes("\x1b[B\x1b[B\r", &hidden), "{hidden:?}");
+            // Nobody can read the file at that moment.
+            fs::remove_file(&session.file).unwrap();
             assert!(!session.escapes("", &hidden), "{hidden:?}");
+            session.records(2126, after);
+            assert!(!session.escapes("", &hidden), "{after:?} {hidden:?}");
             assert!(session.client.paid.waits(), "{after:?} {hidden:?}");
             assert!(!session.escapes("\x1b[A\r", CLAUDE_IDLE), "{hidden:?}");
             assert!(session.client.paid.waits(), "{after:?} {hidden:?}");
+            session.records(2126, &[after, &["News.", "call", "result"]].concat());
+            assert!(session.escapes("", &works), "{after:?} {hidden:?}");
         }
-        session.records(2126, &[&stopped[..], &["News.", "call", "result"]].concat());
-        assert!(session.escapes("", &works), "{hidden:?}");
     }
 }
 

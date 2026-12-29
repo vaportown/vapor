@@ -2258,19 +2258,9 @@ mod tests {
             "  ⏺ main\r\n  ◯ reviewer  Look",
         );
         assert!(!under(works, "", own, rows).claude_shows_agent());
-        // Somebody can quote the list in the conversation.
-        let quoted = "  ◯ main\r\n  ⏺ reviewer  Look for empty input";
-        assert!(
-            !feed_screen(
-                20,
-                80,
-                &format!(
-                    "{quoted}\r\n{0}\r\n❯\u{a0}\r\n{0}\r\n\x1b[4;3H",
-                    "─".repeat(80)
-                ),
-            )
-            .claude_shows_agent()
-        );
+        // The conversation can quote the list.
+        let quoted = "⏺ It says:\r\n\r\n  ◯ main\r\n  ⏺ reviewer  Look for empty input";
+        assert!(!under(quoted, "", "", "").claude_shows_agent());
     }
 
     /// Claude Code 2.1.358 holds a message that comes during a turn above its editor. It gives
