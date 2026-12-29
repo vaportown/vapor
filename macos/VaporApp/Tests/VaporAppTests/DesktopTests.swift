@@ -296,28 +296,45 @@ final class DesktopTests: XCTestCase {
         }
     }
 
-    // [screen.tap] The letters after a composition move when it ends. So the click that ends it
-    // gives its text, and the next one goes to the program.
-    func testClickOnlyEndsAnOpenComposition() throws {
+    // [screen.tap] A click ends an open composition. The letters after it move then, so a click on
+    // them gives only its text. A click anywhere else acts at once, as in other Mac apps.
+    func testClickEndsAnOpenComposition() throws {
         let (canvas, engine, _) = try hiddenCanvas()
         defer { canvas.detach(); engine.close() }
         var sent = ""
         canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
         let noRange = NSRange(location: NSNotFound, length: 0)
-        try display(canvas)
-        // The second click is below the last row.
-        for row in [0, 500] as [CGFloat] {
+        // The cursor stands after `First`. The last click is below the last row.
+        for (col, row, reports) in [(4, 0, "\u{1b}[<0;5;1M\u{1b}[<0;5;1m"), (5, 0, ""), (8, 0, ""),
+                                    (8, 1, "\u{1b}[<0;9;2M\u{1b}[<0;9;2m"), (2, 500, "")] as [(CGFloat, CGFloat, String)] {
             canvas.setMarkedText("か🔎", selectedRange: NSRange(location: 1, length: 0), replacementRange: noRange)
-            canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 2, row))
+            try display(canvas)
+            canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, col, row))
             XCTAssertFalse(canvas.hasMarkedText())
-            canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 4))
-            canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 4))
-            XCTAssertEqual(sent, "か🔎")
+            canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, col, row))
+            XCTAssertEqual(sent, "か🔎" + reports, "\(col), \(row)")
             sent = ""
         }
-        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertEqual(sent, "\u{1b}[<0;3;1M\u{1b}[<0;3;1m")
+    }
+
+    // Pinyin shows a blank between two syllables, and gives its text without it.
+    func testInputMethodGivesItsOwnTextForAClick() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        let noRange = NSRange(location: NSNotFound, length: 0)
+        let handle = try XCTUnwrap(class_getInstanceMethod(NSTextInputContext.self, #selector(NSTextInputContext.handleEvent(_:))))
+        let insert: @convention(block) (NSTextInputContext, NSEvent) -> Bool = { context, _ in
+            context.client.insertText("nihao", replacementRange: noRange)
+            return false
+        }
+        let original = method_setImplementation(handle, imp_implementationWithBlock(insert))
+        defer { method_setImplementation(handle, original); canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        canvas.setMarkedText("ni hao", selectedRange: NSRange(location: 6, length: 0), replacementRange: noRange)
+        try display(canvas)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 8))
+        XCTAssertEqual(sent, "nihao")
+        XCTAssertFalse(canvas.hasMarkedText())
     }
 
     func testTextOfAnEndedCompositionGoesInOnce() throws {
@@ -335,7 +352,7 @@ final class DesktopTests: XCTestCase {
         canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
         try display(canvas)
         canvas.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: noRange)
-        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 8))
         XCTAssertEqual(discarded, 1)
         XCTAssertEqual(sent, "か")
         XCTAssertFalse(canvas.hasMarkedText())

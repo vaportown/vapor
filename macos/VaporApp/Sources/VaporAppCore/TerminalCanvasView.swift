@@ -968,9 +968,12 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         markedTextStorage.length > 0
     }
 
-    /// As in other Mac apps, a click keeps the text of an open composition. Says whether there was one.
-    private func commitMarkedText() -> Bool {
-        guard hasMarkedText() else { return false }
+    /// As in other Mac apps, a click keeps the text of an open composition.
+    private func endComposition(with click: NSEvent) {
+        guard hasMarkedText() else { return }
+        // An input method that knows clicks inserts its own text: Pinyin shows `ni hao`, and gives `nihao`.
+        _ = inputContext?.handleEvent(click)
+        guard hasMarkedText() else { return }
         let text = markedTextStorage.string
         // The text goes in once, even if the input method inserts it, too.
         let write = onWriteInput
@@ -978,7 +981,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         inputContext?.discardMarkedText()
         onWriteInput = write
         insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
-        return true
     }
 
     public func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
@@ -1059,8 +1061,13 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public override func mouseDown(with event: NSEvent) {
         endDrag()
         window?.makeFirstResponder(self)
-        // The letters after a composition move when it ends, so its text is all that this click gives.
-        guard !commitMarkedText(), let cell = clickedCell(event), isPainted(cell) else { return }
+        let cell = clickedCell(event)
+        // The letters after a composition move when it ends, so a click on them only ends it.
+        let moves = hasMarkedText() && cell.map {
+            $0.y == CGFloat(lastCursorCell.y) && $0.x >= CGFloat(lastCursorCell.x)
+        } ?? false
+        endComposition(with: event)
+        guard !moves, let cell, isPainted(cell) else { return }
         drag = event
         sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT)
     }
