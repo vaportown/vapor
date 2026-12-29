@@ -265,7 +265,7 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]] || ! git diff --quiet HEAD^1 HEAD -- \
             Cargo.toml .github/workflows/release-build.yml 'scripts/*install*' 'scripts/*release*' \
             scripts/trial scripts/test-rex-recovery.py 'scripts/*runtime*' \
-            'crates/*rex*' 'crates/*recovery*' 'crates/vapord/src/tasks*' \
+            'crates/*rex*' 'crates/*recovery*' 'crates/vapord/src/tasks*' crates/vapord/src/command.rs \
             crates/vapor-update crates/vapor-runtime 'crates/vapor/src/swap*' \
             crates/vapor-providers/src/interrupted.rs crates/vapor-core/src/followup.rs; then
             args+=(--recovery)
