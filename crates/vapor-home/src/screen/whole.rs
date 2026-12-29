@@ -3158,7 +3158,7 @@ fn tapping_the_request_count_closes_the_list_like_esc_and_highlights_the_request
         assert!(!screen.parts[Which::Sessions as usize].open());
         assert!(!screen.effects().iter().any(|effect| matches!(
             effect,
-            Effect::Ask(_, HomeRequest::Answer { .. } | HomeRequest::Open { .. })
+            Effect::Ask(_, HomeRequest::Answer { .. } | HomeRequest::OpenNeed { .. })
         )));
 
         // The same rows, including the gaps, as closing the list and moving up.

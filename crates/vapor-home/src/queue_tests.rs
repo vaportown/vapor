@@ -860,8 +860,8 @@ fn a_tap_takes_the_highlight_to_what_it_hit() {
     assert!(draw(&queue, &home, WIDE).contains("\n_"));
     let postgres = answer("store", Given::One("1".into()));
     assert_eq!(tap(&mut queue, &home, "Postgres"), postgres);
-    let open = ask(HomeRequest::Open {
-        session: "login-session".into(),
+    let open = ask(HomeRequest::OpenNeed {
+        need: "login".into(),
         from: None,
     });
     assert_eq!(tap(&mut queue, &home, "Open"), open);
@@ -1393,7 +1393,7 @@ fn notification_context_opens_the_reader_without_answering() {
         assert!(
             !sent
                 .iter()
-                .any(|r| matches!(r, HomeRequest::Answer { .. } | HomeRequest::Open { .. }))
+                .any(|r| matches!(r, HomeRequest::Answer { .. } | HomeRequest::OpenNeed { .. }))
         );
         screen.input(pressed(Code::Esc), 4_000);
         assert!(place(screen.frame(), "Read message").is_some(), "{cols}");
@@ -4470,8 +4470,8 @@ fn a_dialog_and_a_result_are_not_two_questions() {
         assert!(drawn.contains("▣ w1 · Build"), "{drawn}");
         assert!(stops(&home.needs[0]));
         assert!(!stops(&home.needs[1]));
-        let open = ask(HomeRequest::Open {
-            session: "dialog-session".into(),
+        let open = ask(HomeRequest::OpenNeed {
+            need: "dialog".into(),
             from: None,
         });
         assert_eq!(
@@ -4565,7 +4565,7 @@ fn a_mission_question_opens_its_own_details_without_starting_a_chat() {
         assert!(place(frame, "Check the weekly report.").is_some(), "{cols}");
         assert!(!asked(&mut screen).iter().any(|request| matches!(
             request,
-            HomeRequest::Open { .. } | HomeRequest::Answer { .. }
+            HomeRequest::OpenNeed { .. } | HomeRequest::Answer { .. }
         )));
     }
 }
@@ -4578,8 +4578,8 @@ fn a_workers_question_opens_the_session_that_asked() {
     }]);
     home.missions = sample::busy().missions;
     let mut queue = entered(&home);
-    let open = ask(HomeRequest::Open {
-        session: "store-session".into(),
+    let open = ask(HomeRequest::OpenNeed {
+        need: "store".into(),
         from: None,
     });
     assert_eq!(tap(&mut queue, &home, "Open"), open);

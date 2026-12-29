@@ -230,6 +230,53 @@ impl Grid {
         pen.dip(Look::default(), out);
     }
 
+    /// One row by itself, for somebody else to place. It starts in the first column of a row
+    /// whose cells are empty, with the terminal's own look, and leaves that look behind.
+    pub fn row(&self, y: u16) -> String {
+        let mut out = String::new();
+        let row = self.rows().nth(y.into()).unwrap_or_default();
+        let end = row.iter().rposition(|c| *c != BLANK).map_or(0, |x| x + 1);
+        let (mut look, mut at) = (Look::default(), Some(0));
+        for (x, cell) in row[..end].iter().enumerate() {
+            if cell.glyph == Glyph::Tail {
+                continue;
+            }
+            if at != Some(x) {
+                let _ = write!(out, "\x1b[{}G", x + 1);
+            }
+            if look != cell.look {
+                look = cell.look;
+                sgr(look, &mut out);
+            }
+            // As in `Pen::write`, only plain letters are trusted to move the cursor by one.
+            at = match &cell.glyph {
+                Glyph::One(c) => {
+                    out.push(*c);
+                    (c.is_ascii() || matches!(c, '─' | '━')).then_some(x + 1)
+                }
+                Glyph::Many(text) => {
+                    out.push_str(text);
+                    None
+                }
+                Glyph::Tail => None,
+            };
+        }
+        if look != Look::default() {
+            sgr(Look::default(), &mut out);
+        }
+        out
+    }
+
+    /// Repeats what stands before this cell up to the end of its row.
+    pub(crate) fn extend(&mut self, x: u16, y: u16) {
+        let row = usize::from(y) * usize::from(self.cols);
+        let (from, end) = (row + usize::from(x), row + usize::from(self.cols));
+        if x > 0 && from <= end && end <= self.cells.len() {
+            let last = self.cells[from - 1].clone();
+            self.cells[from..end].fill(last);
+        }
+    }
+
     /// The words on screen, without the spaces at the end of each row.
     pub fn text(&self) -> String {
         let mut out = String::new();

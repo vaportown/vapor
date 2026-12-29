@@ -9,6 +9,8 @@
 //! stand above its answers stands beside them. Where that isn't possible, it is read by itself,
 //! page by page. The answers stay above the request and count once every row was in view.
 
+pub mod below;
+
 use crate::controls::ChoiceRows;
 use crate::cursor::{Field, Typed};
 use crate::dictation::{Dictation, End, Taps};
@@ -115,6 +117,8 @@ pub struct Queue {
     misheard: bool,
     /// An answer that goes out by itself, because Enter was pressed before its last words came.
     wish: Option<HomeRequest>,
+    /// The items stand below the session that asks. Nothing else has a use for the keys there.
+    below: bool,
 }
 
 /// The place in an answer survives even if the next program cannot read the old feed.
@@ -1020,7 +1024,7 @@ impl Queue {
             let in_preview = |(width, rows)| whole(need, home, &beside(width, rows, cx)).2;
             if long > START + 1 && cx.beside.is_some_and(in_preview) {
                 shown.cut = true;
-            } else if long > SHORT || shown.height(home, cx) > cx.rows.into() {
+            } else if long > SHORT && !self.below || shown.height(home, cx) > cx.rows.into() {
                 shown.cut = self.spare == 0 || long > self.inline_rows();
                 shown.choices = choices(need, Some(long), home, cx);
                 if !shown.cut {
@@ -1056,6 +1060,10 @@ impl Queue {
             false if thumbs(cx) || cx.rows < LOW => 0,
             false => 2,
         };
+        if self.below {
+            // The line above these rows says what the first of them asks.
+            return at..count.min(at + 1 + few);
+        }
         // A large pane keeps rows for the queue, also while nothing stands on them.
         let free = cx.room.map_or(0, |room| {
             (usize::from(room) + self.spare).saturating_sub(rows)
@@ -1245,9 +1253,9 @@ impl Queue {
                 }
             }
             Choice::Open => {
-                if let Some(session) = &need.session {
-                    return ask(HomeRequest::Open {
-                        session: session.clone(),
+                if need.session.is_some() {
+                    return ask(HomeRequest::OpenNeed {
+                        need: need.id.clone(),
                         from: None,
                     });
                 }
@@ -1284,7 +1292,8 @@ impl Queue {
     /// The item goes behind all the others.
     fn put_off(&mut self, need: &Need, home: &Home, cx: &Cx) -> Then {
         let count = self.items(home, cx).len();
-        if count < 2 {
+        // Below a session, an item that waits by itself still gives back its rows.
+        if count < 2 && !self.below {
             return Then::Say("Nothing else needs you.".into());
         }
         self.later.retain(|(id, _)| *id != need.id);
@@ -1660,19 +1669,27 @@ impl Part for Queue {
             Some(Choice::ShowActions) => (format!("{all} lines"), "↵ show actions"),
             Some(Choice::Answer(n)) => {
                 let answer = &answers(need)[n];
-                let covers = answer.covers.iter().map(|covers| format!(": {covers}"));
+                let does = match &answer.covers {
+                    // The answer itself stands in the row below, in full.
+                    covers if self.below => covers.clone().unwrap_or_default(),
+                    Some(covers) => format!("{}: {covers}", answer.label),
+                    None => answer.label.clone(),
+                };
                 let enter = match answer.opens {
                     true => "↵ open",
                     false if ticks(need, n) => "↵ choose",
                     false => "↵ send",
                 };
-                (answer.label.clone() + &covers.collect::<String>(), enter)
+                (does, enter)
             }
             Some(Choice::Write) if self.writing => ("Your own words".into(), "↵ send · Esc back"),
             Some(Choice::Write) => ("Your own words".into(), "↵ write"),
             Some(Choice::Send) => {
                 let ticked = self.ticks(need).iter().map(|n| words(need, *n));
                 (ticked.collect::<Vec<_>>().join(", "), "↵ send")
+            }
+            Some(Choice::Later) if items.len() < 2 => {
+                ("One row until you answer".into(), "↵ later")
             }
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
             Some(Choice::Read) => ("Latest message".into(), "↵ read"),
@@ -1681,10 +1698,9 @@ impl Part for Queue {
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
         let least = does.width().min(TITLE);
-        let mut left = vec![
-            dim(called(need)).or(1, ""),
-            Token::title(Tone::Text, does, least),
-        ];
+        let kind = (!self.below).then(|| dim(called(need)).or(1, ""));
+        let mut left: Vec<_> = kind.into_iter().collect();
+        left.push(Token::title(Tone::Text, does, least));
         left.extend(login(need, home).map(|login| dim(&login.name).or(2, "")));
         let [speak, cancel, send] = KEYS.map(|(name, _)| name.to_owned());
         let right = match self.voice.now().filter(|_| self.hears(need)) {
@@ -2276,7 +2292,9 @@ impl Part for Queue {
             if self.spoken.as_ref() == Some(at) {
                 self.voice.stop(&mut field);
             }
-            if !at.1.starts_with("question-") {
+            // Without any words, a field below a session would only stand in the way.
+            let nothing = self.below && field.is_empty();
+            if !at.1.starts_with("question-") && !nothing {
                 self.finished
                     .push_front((std::mem::take(&mut self.from), field));
             }

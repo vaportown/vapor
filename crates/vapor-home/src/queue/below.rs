@@ -1,0 +1,660 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! What one session asks, in the last rows of its own terminal.
+//!
+//! An agent can ask through Vapor while its client goes on working, and the client draws nothing
+//! of it. Whoever opened the session would look for the question in vain. So Vapor keeps a few
+//! rows below the client and shows the item of the queue there, with the same answers, the same
+//! keys, and the same guards. An answer in one place settles the other.
+//!
+//! What somebody types goes to the client until they turn to these rows, with [`CHORD`], with a
+//! click, or with "Open" in the queue. A question that arrives takes no key.
+
+use super::{CLOSE_FINISHED, Choice, Queue, called, is, pills, sign, ticks, under, version, wait};
+use crate::fit::Token;
+use crate::keys::Input;
+use crate::layout::{self, Frame, Margins, Scroll};
+use crate::paint::Canvas;
+use crate::targets::{self, HOLD, Hit, Targets};
+use crate::theme::{Depth, Look, Theme};
+use crate::view::{Code, Cx, Did, Head, Key, Line, Part, Piece, Then, Tone, Which};
+use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
+
+/// Turns to the question, and back to the client. The client doesn't get this key while a
+/// question stands below it.
+pub const CHORD: Key = Key {
+    ctrl: true,
+    ..Key::plain(Code::Char('q'))
+};
+/// A terminal with fewer rows has none to spare.
+const LOWEST: u16 = 8;
+/// Somebody who answers gets this many rows, also when the client keeps only two.
+const ANSWERS: u16 = 8;
+/// How many seconds a message stays without a key.
+const READ: Secs = 5;
+/// A click on the line above the question.
+const TURN: &str = "turn-to-question";
+/// For what somebody types when no answer has words of its own.
+const SET: &str = "This question takes only the answers below.";
+
+/// The rows below one session.
+#[derive(Debug)]
+pub struct Below {
+    /// Only what this session asks.
+    home: Home,
+    queue: Queue,
+    theme: Theme,
+    utc_offset: i32,
+    now: Secs,
+    /// The whole terminal, with the rows of the client.
+    cols: u16,
+    rows: u16,
+    /// What somebody types comes here.
+    here: bool,
+    /// The versions that were put off here. By themselves, they have one row.
+    later: Vec<(String, String)>,
+    folded: bool,
+    frame: Frame,
+    targets: Targets,
+    scroll: Scroll,
+    height: u16,
+    /// When Enter came last, or a click.
+    pressed: Option<u64>,
+    tapped: Option<(u64, Hit)>,
+    /// Why nothing happened, and until when that stands here.
+    said: Option<(String, Secs)>,
+    /// The question went away under somebody's hands. Until then, their keys aren't for the
+    /// client either.
+    gone: u64,
+}
+
+impl Below {
+    #[must_use]
+    pub fn new(depth: Depth, utc_offset: i32) -> Self {
+        Self {
+            home: Home::empty(),
+            queue: Queue {
+                below: true,
+                ..Queue::default()
+            },
+            theme: Theme {
+                depth,
+                ..Theme::default()
+            },
+            utc_offset,
+            now: 0,
+            cols: 0,
+            rows: 0,
+            here: false,
+            later: Vec::new(),
+            folded: false,
+            frame: Frame::empty(0),
+            targets: Targets::default(),
+            scroll: Scroll::default(),
+            height: 0,
+            pressed: None,
+            tapped: None,
+            said: None,
+            gone: 0,
+        }
+    }
+
+    /// The size of the whole terminal.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        if (cols, rows) != (self.cols, self.rows) {
+            (self.cols, self.rows) = (cols, rows);
+            self.height = 0;
+            self.place(false);
+        }
+    }
+
+    /// The time of day, for the seconds that are left to answer.
+    pub fn tick(&mut self, now: Secs) {
+        if now != self.now {
+            self.now = now;
+            self.said.take_if(|(_, until)| *until <= now);
+            self.place(false);
+        }
+    }
+
+    /// What the session asks, in the order of the queue.
+    pub fn set(&mut self, needs: Vec<Need>, ms: u64) {
+        let needs: Vec<_> = needs.into_iter().map(own).collect();
+        if needs == self.home.needs {
+            return;
+        }
+        self.home.needs = needs;
+        let needs = &self.home.needs;
+        self.later.retain(|v| needs.iter().any(|need| is(need, v)));
+        let cx = self.cx();
+        self.queue.changed(&self.home, &cx);
+        self.height = 0;
+        if self.here && self.is_done() {
+            self.gone = ms + HOLD;
+            self.leave();
+        }
+        self.place(true);
+    }
+
+    /// The questions that stand here.
+    pub fn needs(&self) -> impl Iterator<Item = &Need> {
+        self.home.needs.iter().filter(|_| self.height > 0)
+    }
+
+    /// The rows that the client can't have. Without a question there are none.
+    pub const fn height(&self) -> u16 {
+        self.height
+    }
+
+    /// Whether what somebody types comes here.
+    pub const fn here(&self) -> bool {
+        self.here
+    }
+
+    /// Somebody turns to the first question, or another screen sends them to this one. The Enter
+    /// that they pressed there may still be down, so it doesn't count here.
+    pub fn take(&mut self, need: Option<&str>, ms: u64) {
+        let gone = |id| !self.home.needs.iter().any(|need| need.id == id);
+        if self.height == 0 || self.here && need.is_none() || need.is_some_and(gone) {
+            return;
+        }
+        self.here = true;
+        if need.is_some() {
+            self.pressed = Some(ms);
+            self.targets = Targets::default();
+        }
+        let cx = self.cx();
+        self.queue.come_to(need, &self.home, &cx);
+        self.scroll = Scroll::default();
+        self.place(need.is_some());
+    }
+
+    /// The client gets the keys again. A written answer stays where it is.
+    pub fn leave(&mut self) {
+        if std::mem::take(&mut self.here) {
+            self.queue.leave();
+            self.scroll = Scroll::default();
+        }
+        self.place(false);
+    }
+
+    /// Takes what somebody typed or clicked, with rows that count from the first one here. What
+    /// it returns is for the daemon.
+    pub fn input(&mut self, input: Input, ms: u64) -> Option<HomeRequest> {
+        if self.height == 0 {
+            return None;
+        }
+        match input {
+            Input::Key(key) if self.here => return self.key(key, ms),
+            Input::Key(CHORD) => self.take(None, ms),
+            Input::Paste(text) | Input::PasteStopped(text) if self.here => self.paste(&text),
+            Input::Tap { col, row } => return self.tap(col, row, ms),
+            Input::Wheel { by, .. } => {
+                (self.scroll.free, self.scroll.tapped) = (true, None);
+                let offset = &mut self.scroll.offset;
+                *offset = offset.saturating_add_signed(by.into());
+                self.place(false);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Whether these rows have a say in the next key, also when they have just gone.
+    pub fn listens(&self, ms: u64) -> bool {
+        self.height > 0 || ms < self.gone || self.is_again(ms)
+    }
+
+    /// Whether a key that comes after a question still belongs to it. A second Enter, or one
+    /// that is held down, would otherwise send what stands in the client's prompt.
+    pub fn drops(&mut self, key: Key, ms: u64) -> bool {
+        if self.here {
+            return false;
+        }
+        let enter = key.code == Code::Enter;
+        let again = enter && self.is_again(ms);
+        if again {
+            self.pressed = Some(ms);
+        }
+        again || ms < self.gone
+    }
+
+    /// What the daemon says to a request from here.
+    pub fn reply(&mut self, to: &HomeRequest, reply: HomeReply) {
+        if let (HomeRequest::Later { need }, HomeReply::Refused { .. }) = (to, &reply) {
+            self.later.retain(|(id, _)| id != need);
+        }
+        let cx = self.cx();
+        if let Did::And(Then::Say(words)) = self.queue.reply_to(to, reply, &self.home, &cx) {
+            self.say(words);
+        }
+        self.place(true);
+    }
+
+    /// The terminal has taken the rows. Only from here on can somebody have read them.
+    pub fn shown(&mut self, ms: u64) {
+        self.targets.shown(ms);
+    }
+
+    /// The rows from top to bottom, without anything that moves to another row.
+    pub fn print(&self) -> Vec<String> {
+        let mut canvas = Canvas::new(&self.frame, self.height, &self.theme);
+        let end = Margins::of(self.cols).across().end;
+        canvas.grid.extend(end, 0);
+        if let Some(cursor) = canvas.cursor {
+            let look = Look {
+                swap: true,
+                ..Look::default()
+            };
+            canvas.grid.light(cursor, look);
+        }
+        (0..self.height).map(|y| canvas.grid.row(y)).collect()
+    }
+
+    fn cx(&self) -> Cx {
+        Cx {
+            width: Margins::of(self.cols).width,
+            rows: self.most(),
+            focused: self.here,
+            now: self.now,
+            utc_offset: self.utc_offset,
+            pictures: false,
+            room: Some(0),
+            tall: false,
+            tiles: false,
+            beside: None,
+        }
+    }
+
+    /// The most rows that a question takes. The client keeps at least two.
+    fn most(&self) -> u16 {
+        let half = self.rows / 2;
+        if self.here {
+            half.max(ANSWERS.min(self.rows.saturating_sub(2)))
+        } else {
+            half
+        }
+    }
+
+    /// Everything here was put off, and nobody has come back to it.
+    fn is_folded(&self) -> bool {
+        let off = |need| self.later.iter().any(|v| is(need, v));
+        !self.here && self.queue.finished().is_none() && self.home.needs.iter().all(off)
+    }
+
+    /// Nothing is left that somebody hasn't answered or put off.
+    fn is_done(&self) -> bool {
+        let cx = self.cx();
+        let items = self.queue.items(&self.home, &cx);
+        let off = |need: &&Need| self.later.iter().any(|v| is(need, v));
+        self.queue.finished().is_none() && items.iter().all(off)
+    }
+
+    fn is_again(&self, ms: u64) -> bool {
+        self.pressed.is_some_and(|at| ms < at + HOLD)
+    }
+
+    fn say(&mut self, words: String) {
+        self.said = Some((words, self.now + READ));
+    }
+
+    /// Lays the rows out after any change, so that the guard always knows what stands there.
+    fn place(&mut self, by_daemon: bool) {
+        let folded = self.is_folded();
+        if std::mem::replace(&mut self.folded, folded) != folded {
+            self.height = 0;
+        }
+        let lines = self.lines();
+        if lines.is_empty() {
+            // Nobody can type into rows that aren't there.
+            if std::mem::take(&mut self.here) {
+                self.queue.leave();
+            }
+            self.height = 0;
+        } else {
+            // The client draws everything again when its size changes. So the rows only become
+            // more while somebody moves between the answers.
+            let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+            let most = self.rows.saturating_sub(2);
+            self.height = rows.min(self.most()).max(self.height).min(most);
+        }
+        let margins = Margins::of(self.cols);
+        let scroll = &mut self.scroll;
+        self.frame = layout::alone(Which::Queue, lines, margins, self.height, scroll);
+        self.targets.prepare(&self.frame, by_daemon);
+    }
+
+    fn lines(&self) -> Vec<Line> {
+        let cx = self.cx();
+        let items = self.queue.items(&self.home, &under(&cx));
+        let clear = items.is_empty() && self.queue.finished().is_none();
+        if self.rows < LOWEST || clear && self.said.is_none() {
+            return Vec::new();
+        }
+        let rule = self.rule(&cx);
+        if clear || self.is_folded() {
+            return vec![rule];
+        }
+        let mut lines = self.queue.lines(&self.home, &cx);
+        // The line has the words of the title.
+        lines.splice(..1.min(lines.len()), [rule]);
+        let has = |line: &Line| line.marked || line.cursor.is_some();
+        if self.here && !lines.iter().any(has) {
+            let lit = |piece: &Piece| matches!(piece, Piece::Text { tone: Tone::On, .. });
+            let on = lines.iter().position(|line| line.left.iter().any(lit));
+            if let Some(line) = lines.get_mut(on.unwrap_or(1)) {
+                line.marked = true;
+            }
+        }
+        lines
+    }
+
+    /// The line between the client and the question. It says what is asked, and what the keys do.
+    fn rule(&self, cx: &Cx) -> Line {
+        let dim = |text: &str| Token::new(Tone::Dim, text);
+        let turn = |does| vec![Token::new(Tone::Text, "Ctrl+Q"), dim(does).gap(" ")];
+        let (need, at, count) = self.queue.opened(&self.home, cx);
+        let sign = need.map_or_else(|| Piece::new(Tone::Text, "?"), sign);
+        let line = |head: Head| {
+            let mut rows = head.rows(cx.width, false, self.here);
+            rows.pop().unwrap_or_default()
+        };
+        if let Some((words, _)) = &self.said {
+            let words = Token::title(Tone::Text, words, 0);
+            return line(Head::about(sign, vec![words]).tap(TURN));
+        }
+        let tone = if self.here { Tone::Title } else { Tone::Text };
+        if let Some((from, _)) = self.queue.finished() {
+            let right = if self.here {
+                vec![dim("Esc close")]
+            } else {
+                turn("open")
+            };
+            let head = Head::about(sign, vec![Token::new(tone, from)]).right(right);
+            return line(head.tap(if self.here { CLOSE_FINISHED } else { TURN }));
+        }
+        let Some(need) = need else {
+            return line(Head::about(sign, Vec::new()));
+        };
+        let mut left = vec![Token::new(tone, called(need))];
+        if count > 1 {
+            left.push(dim(&format!("{} of {count}", at + 1)).or(2, ""));
+        }
+        if need.until.is_some() {
+            let (left_over, cells) = wait(need, self.now);
+            left.push(Token::of(left_over).cells(cells));
+        }
+        if !self.here {
+            if self.folded {
+                let first = need.text.lines().next().unwrap_or_default();
+                left.push(Token::title(Tone::Dim, first, 0).gap("  "));
+            }
+            return line(Head::about(sign, left).right(turn("answer")).tap(TURN));
+        }
+        let foot = self.queue.foot(&self.home, cx);
+        left.extend(foot.left);
+        let arrows = self.queue.arrows(&self.home, cx);
+        let mut right: Vec<_> = arrows.iter().map(|arrows| dim(arrows).or(3, "")).collect();
+        right.extend(foot.right);
+        if !self.queue.open() && !self.queue.writing {
+            right.push(dim("Esc back").or(4, ""));
+        }
+        line(Head::about(sign, left).right(right).tap(TURN))
+    }
+
+    fn key(&mut self, key: Key, ms: u64) -> Option<HomeRequest> {
+        // Ctrl+C is the way out of anything. The next one is for the client.
+        let out = key.ctrl && !key.alt && key.code == Code::Char('c');
+        if key == CHORD || out {
+            self.leave();
+            return None;
+        }
+        self.note_read(ms);
+        self.said = None;
+        let cx = self.cx();
+        let plain = key == Key::plain(key.code);
+        let space = key == Key::plain(Code::Char(' ')) && !self.queue.writing;
+        let key = if space && self.queue.is_on_tick(&self.home, &cx) {
+            Key::plain(Code::Enter)
+        } else {
+            key
+        };
+        let enter = key == Key::plain(Code::Enter);
+        let again = self.is_again(ms);
+        self.pressed = enter.then_some(ms);
+        let free = self.scroll.follow();
+        if enter && (again || !self.can_enter(free, ms)) {
+            self.place(false);
+            return None;
+        }
+        if plain && free && self.turns_page(key.code, &cx) {
+            self.place(false);
+            return None;
+        }
+        if key.letter().is_some() && !self.queue.writing {
+            // No answer begins with a space.
+            let takes = !space && self.queue.start_words(&self.home, &cx);
+            let later = matches!(key.code, Code::Char('l' | 'L'));
+            if !takes && !later {
+                // Somebody who reads page by page hasn't come to the answers.
+                if !space && self.queue.page.is_none() {
+                    self.say(SET.into());
+                }
+                self.place(false);
+                return None;
+            }
+        }
+        let did = self.queue.key(key, &self.home, &cx);
+        if did == Did::Pass && key.code == Code::Esc {
+            self.leave();
+            return None;
+        }
+        self.done(did)
+    }
+
+    /// The rows of a long request that somebody has had in view. Its answers count after that.
+    fn note_read(&mut self, ms: u64) {
+        for (_, key, nth) in self.targets.in_view(ms) {
+            self.queue.was_in_view(key, nth);
+        }
+    }
+
+    /// The row with the highlight is in view, and it hasn't come or changed by itself a moment
+    /// ago.
+    fn can_enter(&self, free: bool, ms: u64) -> bool {
+        let Some(at) = self.frame.target() else {
+            return false;
+        };
+        !(free && self.frame.rows[at].cut.hides()) && self.targets.steady(ms)
+    }
+
+    /// The wheel left the highlight behind. The arrows go on from what is in view.
+    fn turns_page(&mut self, code: Code, cx: &Cx) -> bool {
+        let down = matches!(code, Code::Down | Code::PageDown);
+        let moves = down || matches!(code, Code::Up | Code::PageUp);
+        if !moves || self.frame.pages.is_none() || self.frame.target().is_some() {
+            return false;
+        }
+        let queue = &mut self.queue;
+        let mut rows = self.targets.visible(Which::Queue);
+        let resume = |(name, nth)| queue.resume_page(name, nth, down, cx);
+        if down {
+            rows.rev().any(resume)
+        } else {
+            rows.any(resume)
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        (self.pressed, self.said) = (None, None);
+        self.scroll.follow();
+        let cx = self.cx();
+        let takes = self.queue.writing || self.queue.start_words(&self.home, &cx);
+        if !takes || self.queue.paste(text, &self.home, &cx) == Did::Pass {
+            self.say(SET.into());
+        }
+        self.place(false);
+    }
+
+    fn tap(&mut self, col: u16, row: u16, ms: u64) -> Option<HomeRequest> {
+        let hit = targets::hit(&self.frame, col, row);
+        self.note_read(ms);
+        self.pressed = Some(ms);
+        let Some(hit) = hit else {
+            self.take(None, ms);
+            return None;
+        };
+        let last = self.tapped.replace((ms, hit.clone()));
+        let again = last.is_some_and(|(at, last)| {
+            ms < at + HOLD && (last.row, &last.tap) == (hit.row, &hit.tap)
+        });
+        // The rows can come under a finger that is already on its way down.
+        if again || !self.targets.settled(hit.row, ms) {
+            return None;
+        }
+        let row = &self.frame.rows[hit.row];
+        let tap = if self.targets.has_read(hit.row, ms) {
+            Some(hit.tap)
+        } else {
+            row.tap.clone()
+        };
+        let Some(tap) = tap.filter(|tap| tap.0 != TURN && !self.folded) else {
+            self.take(None, ms);
+            return None;
+        };
+        let above = row.cut.above;
+        (self.scroll.free, self.scroll.tapped) = (true, None);
+        if let Some(above) = above {
+            self.scroll.offset = above;
+            self.place(false);
+            return None;
+        }
+        let item = row.key.clone();
+        let first = self.frame.rows.iter().find(|row| row.key == item);
+        let first = first.map_or(0, |row| usize::from(row.y));
+        self.scroll.tapped = Some((Which::Queue, item, first + self.scroll.offset));
+        self.said = None;
+        let was = std::mem::replace(&mut self.here, true);
+        let cx = self.cx();
+        let did = self.queue.tap_at(&tap, hit.cell, &self.home, &cx);
+        let request = self.done(did);
+        // One click is a whole answer. What somebody types next is for the client, as before.
+        if request.is_some() && !was {
+            self.leave();
+        }
+        request
+    }
+
+    fn done(&mut self, did: Did) -> Option<HomeRequest> {
+        let request = match did {
+            Did::And(then) | Did::Letter(Some(then)) => match then {
+                Then::Ask(request) => Some(request),
+                Then::Say(words) => {
+                    self.say(words);
+                    None
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(HomeRequest::Later { need }) = &request {
+            let need = self.home.needs.iter().find(|n| n.id == *need);
+            self.later.extend(need.map(version));
+        }
+        if request.is_some() && self.is_done() {
+            self.leave();
+        } else {
+            self.place(false);
+        }
+        request
+    }
+}
+
+/// The session stands right above, so its title and the way there say nothing here.
+fn own(need: Need) -> Need {
+    Need {
+        from: called(&need).into(),
+        client: None,
+        session: None,
+        mission: None,
+        ..need
+    }
+}
+
+impl Queue {
+    /// The item that is open, its place, and how many there are.
+    fn opened<'a>(&self, home: &'a Home, cx: &Cx) -> (Option<&'a Need>, usize, usize) {
+        let items = self.items(home, &under(cx));
+        let at = self.current(&items);
+        let need = items.get(at).copied();
+        (need.filter(|_| self.finished().is_none()), at, items.len())
+    }
+
+    /// Somebody turns to this item, or to the first one.
+    fn come_to(&mut self, id: Option<&str>, home: &Home, cx: &Cx) {
+        if self.finished().is_some() {
+            return;
+        }
+        let cx = &under(cx);
+        let items = self.items(home, cx);
+        let at = id.and_then(|id| items.iter().position(|need| need.id == id));
+        self.stand(at.unwrap_or(0), home, cx);
+    }
+
+    /// The highlight is on one of several answers that go together. Space ticks it, as in the
+    /// clients.
+    fn is_on_tick(&self, home: &Home, cx: &Cx) -> bool {
+        let Some(need) = self.opened(home, cx).0 else {
+            return false;
+        };
+        let cx = &under(cx);
+        let shown = self.shown(need, home, cx);
+        self.can_choose(&shown, cx)
+            && matches!(shown.choice(), Some(Choice::Answer(n)) if ticks(need, n))
+    }
+
+    /// Nothing else has a use for what somebody types, so it goes into the answer. Says whether
+    /// the question takes any words.
+    fn start_words(&mut self, home: &Home, cx: &Cx) -> bool {
+        if self.finished().is_some() {
+            return true;
+        }
+        let (Some(need), index, _) = self.opened(home, cx) else {
+            return false;
+        };
+        let cx = &under(cx);
+        let shown = self.shown(need, home, cx);
+        if !self.can_choose(&shown, cx) || !shown.choices.contains(&Choice::Write) {
+            return false;
+        }
+        if !self.is_at(need) {
+            self.stand(index, home, cx);
+        }
+        self.on = Some(Choice::Write);
+        self.writing |= need.reply == Reply::Text;
+        true
+    }
+
+    /// The arrows that lead from one choice to another, or to another question.
+    fn arrows(&self, home: &Home, cx: &Cx) -> Option<&'static str> {
+        let (need, _, count) = self.opened(home, cx);
+        let need = need?;
+        let cx = &under(cx);
+        let shown = self.shown(need, home, cx);
+        if shown.on.is_none() || self.edits(&shown) || !self.can_choose(&shown, cx) {
+            return None;
+        }
+        let rows = pills(need, &shown.choices, shown.on, self.ticks(need), cx);
+        match (shown.choices.len() > 1, rows.len() > 1 || count > 1) {
+            (true, true) => Some("←↑↓→"),
+            (true, false) => Some("←→"),
+            (false, true) => Some("↑↓"),
+            (false, false) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "below_tests.rs"]
+mod tests;

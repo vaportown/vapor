@@ -187,6 +187,22 @@ pub enum Depth {
     Full,
 }
 
+impl Depth {
+    /// What the terminal says about itself.
+    pub fn from_env() -> Self {
+        let var = |name: &str| std::env::var(name).unwrap_or_default();
+        if !var("NO_COLOR").is_empty() || var("TERM") == "dumb" {
+            Self::None
+        } else if var("TERM_PROGRAM") == "rex"
+            || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit")
+        {
+            Self::Full
+        } else {
+            Self::Few
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Paint {
     Rgb(Rgb),

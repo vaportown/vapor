@@ -1,0 +1,651 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+use super::*;
+use crate::keys::Parser;
+use proptest::prelude::*;
+use vapor_proto::home::{Answer, Client, Given, NeedKind, Refusal};
+use vapor_vt::VtScreen;
+
+const NOW: Secs = 1_797_962_400;
+
+/// A session with a card below it, and a clock.
+struct Pane {
+    below: Below,
+    keys: Parser,
+    ms: u64,
+    cols: u16,
+}
+
+impl Pane {
+    fn new(cols: u16, rows: u16, needs: Vec<Need>) -> Self {
+        let mut below = Below::new(Depth::Full, 0);
+        below.tick(NOW);
+        below.resize(cols, rows);
+        let mut pane = Self {
+            below,
+            keys: Parser::default(),
+            ms: 1_000,
+            cols,
+        };
+        pane.set(needs);
+        pane.wait();
+        pane
+    }
+
+    fn set(&mut self, needs: Vec<Need>) {
+        self.below.set(needs, self.ms);
+        self.below.shown(self.ms);
+    }
+
+    fn wait(&mut self) {
+        self.ms += HOLD;
+    }
+
+    /// Types this, with a pause after each key.
+    fn types(&mut self, bytes: &str) -> Vec<HomeRequest> {
+        let mut inputs = Vec::new();
+        self.keys.feed(bytes.as_bytes(), &mut inputs);
+        self.keys.settle(&mut inputs);
+        let mut asked = Vec::new();
+        for input in inputs {
+            asked.extend(self.below.input(input, self.ms));
+            self.below.shown(self.ms);
+            self.wait();
+        }
+        asked
+    }
+
+    /// The rows as a terminal shows them.
+    fn text(&self) -> String {
+        let rows = self.below.print();
+        let mut screen = VtScreen::new(rows.len().max(1), self.cols.into(), 0);
+        for (y, row) in rows.iter().enumerate() {
+            screen.feed(format!("\x1b[{};1H{row}", y + 1).as_bytes());
+        }
+        let lines = screen.visible_lines();
+        let lines: Vec<_> = lines.iter().map(|line| line.trim_end()).collect();
+        lines.join("\n")
+    }
+}
+
+fn answers(labels: &[&str]) -> Vec<Answer> {
+    let answers = labels.iter().enumerate().map(|(n, label)| Answer {
+        id: if *label == "Other…" {
+            "other".into()
+        } else {
+            n.to_string()
+        },
+        label: (*label).into(),
+        covers: None,
+        opens: false,
+    });
+    answers.collect()
+}
+
+fn need(id: &str, text: &str, reply: Reply) -> Need {
+    Need {
+        id: id.into(),
+        kind: NeedKind::Question,
+        from: "Tidy the shared folder".into(),
+        client: Some(Client::Codex),
+        session: Some("tidy".into()),
+        mission: None,
+        text: text.into(),
+        detail: None,
+        held: None,
+        care: false,
+        unchecked: false,
+        failed: false,
+        reply,
+        since: NOW - 120,
+        until: None,
+        seen: "1".into(),
+    }
+}
+
+/// As long as the question that somebody looked for in vain.
+fn folders() -> Need {
+    let text = "To make room for the next build, which folders may I remove? The archive has \
+                three months of old builds that nothing uses, and the test machine takes 32 GB. \
+                I can make both again in about an hour.";
+    let labels = [
+        "Remove builds older than 14 days",
+        "Delete the 32 GB test machine",
+        "Leave both alone",
+        "Other…",
+    ];
+    need(
+        "folders",
+        text,
+        Reply::Several {
+            answers: answers(&labels),
+        },
+    )
+}
+
+fn store() -> Need {
+    let labels = ["Redis", "Postgres", "Other…"];
+    let reply = Reply::One {
+        answers: answers(&labels),
+    };
+    need("store", "Which store should hold the counters?", reply)
+}
+
+fn text(words: &str) -> Need {
+    need("name", words, Reply::Text)
+}
+
+/// Any words, in order, without the line breaks.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn answer(id: &str, given: Given) -> HomeRequest {
+    HomeRequest::Answer {
+        need: id.into(),
+        seen: "1".into(),
+        given,
+    }
+}
+
+fn later(id: &str) -> HomeRequest {
+    HomeRequest::Later { need: id.into() }
+}
+
+const CTRL_Q: &str = "\x11";
+const RIGHT: &str = "\x1b[C";
+const DOWN: &str = "\x1b[B";
+const ESC: &str = "\x1b";
+
+#[test]
+fn the_whole_question_stands_below_its_session() {
+    for (cols, rows) in [
+        (360, 93),
+        (315, 87),
+        (156, 82),
+        (104, 39),
+        (99, 82),
+        (82, 24),
+        (40, 30),
+    ] {
+        let mut pane = Pane::new(cols, rows, vec![folders()]);
+        for here in [false, true] {
+            if here {
+                pane.types(CTRL_Q);
+            }
+            assert_eq!(pane.below.here(), here);
+            let text = pane.text();
+            let line = text.lines().next().unwrap();
+            assert_eq!(line.chars().count(), usize::from(cols), "{text}");
+            assert!(line.contains("? Question"), "{text}");
+            let hint = if here { "Esc back" } else { "Ctrl+Q answer" };
+            assert!(line.contains(hint), "{text}");
+            let words = flat(&text.replace('▸', " "));
+            assert!(words.contains(&flat(folders().text.as_str())), "{text}");
+            let choices = "· Remove builds older than 14 days · Delete the 32 GB test machine \
+                           · Leave both alone Other… Send Later";
+            assert!(words.ends_with(choices), "{text}");
+            assert!(pane.below.height() <= rows / 2);
+            assert!(!text.contains("Tidy the shared folder"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_low_terminal_keeps_its_rows() {
+    let mut pane = Pane::new(82, LOWEST - 1, vec![folders()]);
+    assert_eq!((pane.below.height(), pane.below.print().len()), (0, 0));
+    pane.types(CTRL_Q);
+    pane.below.take(Some("folders"), pane.ms);
+    assert!(!pane.below.here());
+
+    pane.below.resize(82, LOWEST);
+    assert_eq!(pane.below.height(), LOWEST / 2);
+    pane.types(CTRL_Q);
+    assert_eq!(pane.below.height(), LOWEST - 2);
+    // Nobody can go on in rows that are no more there.
+    pane.below.resize(82, LOWEST - 1);
+    assert!(!pane.below.here());
+}
+
+#[test]
+fn a_question_that_arrives_takes_no_key() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    assert_eq!(pane.types("y \r\x1b[B\r"), []);
+    assert!(!pane.below.here());
+    assert!(!pane.below.drops(Key::plain(Code::Enter), pane.ms));
+    pane.types(CTRL_Q);
+    assert_eq!(pane.types("\r"), [answer("store", Given::One("0".into()))]);
+    // The client has the keys again, but not an Enter that is still down.
+    assert!(!pane.below.here());
+    pane.ms -= 1;
+    assert!(pane.below.listens(pane.ms));
+    assert!(!pane.below.drops(Key::plain(Code::Char('y')), pane.ms));
+    assert!(pane.below.drops(Key::plain(Code::Enter), pane.ms));
+    pane.wait();
+    assert!(!pane.below.drops(Key::plain(Code::Enter), pane.ms));
+}
+
+#[test]
+fn several_answers_go_together() {
+    let mut pane = Pane::new(104, 39, vec![folders()]);
+    pane.types(CTRL_Q);
+    assert_eq!(pane.types("\r"), []);
+    assert_eq!(pane.types(&format!("{RIGHT} ")), []);
+    assert_eq!(pane.text().matches('✓').count(), 2, "{}", pane.text());
+    let send = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+    let both = Given::Several(vec!["0".into(), "1".into()]);
+    assert_eq!(pane.types(&send), [answer("folders", both)]);
+}
+
+#[test]
+fn an_answer_in_own_words_begins_with_its_first_letter() {
+    let own = |words: &str| Given::Text(words.into());
+    for (need, id) in [
+        (folders(), "folders"),
+        (store(), "store"),
+        (text("Which name?"), "name"),
+    ] {
+        let mut pane = Pane::new(104, 39, vec![need]);
+        pane.types(CTRL_Q);
+        // An L is a letter like any other here, although it puts off a question in the queue.
+        assert_eq!(pane.types("Leave it\r"), [answer(id, own("Leave it"))]);
+        let mut pasted = Pane::new(104, 39, vec![pane.below.home.needs[0].clone()]);
+        pasted.types(CTRL_Q);
+        pasted.types("\x1b[200~all of\nthem\x1b[201~");
+        assert_eq!(pasted.types("\r"), [answer(id, own("all of\nthem"))]);
+    }
+}
+
+#[test]
+fn a_question_without_own_words_says_so() {
+    let reply = Reply::One {
+        answers: answers(&["Yes", "No"]),
+    };
+    let mut pane = Pane::new(104, 39, vec![need("sure", "Go on?", reply)]);
+    pane.types(CTRL_Q);
+    let height = pane.below.height();
+    for words in ["y", "\x1b[200~yes\x1b[201~"] {
+        assert_eq!(pane.types(words), []);
+        assert!(pane.text().contains(SET), "{}", pane.text());
+        assert_eq!(pane.below.height(), height);
+        pane.below.tick(pane.below.now + READ);
+        assert!(!pane.text().contains(SET), "{}", pane.text());
+    }
+    assert_eq!(pane.types("l"), [later("sure")]);
+}
+
+#[test]
+fn a_question_put_off_leaves_one_row() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    let height = pane.below.height();
+    pane.types(CTRL_Q);
+    let to_later = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+    assert_eq!(pane.types(&to_later), [later("store")]);
+    assert_eq!((pane.below.here(), pane.below.height()), (false, 1));
+    let row = pane.text();
+    assert!(
+        row.contains("Which store should hold the counters?"),
+        "{row}"
+    );
+    assert!(row.contains("Ctrl+Q answer"), "{row}");
+    // It is all there for whoever comes back, and folds up again behind them.
+    pane.types(CTRL_Q);
+    assert_eq!((pane.below.here(), pane.below.height()), (true, height));
+    pane.types(ESC);
+    assert_eq!((pane.below.here(), pane.below.height()), (false, 1));
+    // Another question is news, and so is another version of this one.
+    pane.set(vec![store(), folders()]);
+    assert!(pane.below.height() > 1);
+    pane.set(vec![store()]);
+    assert_eq!(pane.below.height(), 1);
+    pane.set(vec![Need {
+        seen: "2".into(),
+        ..store()
+    }]);
+    assert_eq!(pane.below.height(), height);
+}
+
+#[test]
+fn a_daemon_that_puts_nothing_off_opens_it_again() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    let height = pane.below.height();
+    pane.types(CTRL_Q);
+    let asked = pane.types(&format!("{RIGHT}{RIGHT}{RIGHT}\r"));
+    let refused = |say: &str| HomeReply::Refused {
+        why: Refusal::Failed,
+        say: say.into(),
+    };
+    pane.below
+        .reply(&asked[0], refused("Vapor can't be reached."));
+    assert_eq!(pane.below.height(), height);
+    assert!(
+        pane.text().contains("Vapor can't be reached."),
+        "{}",
+        pane.text()
+    );
+
+    pane.types(CTRL_Q);
+    let asked = pane.types("\r");
+    pane.below
+        .reply(&asked[0], refused("The question has changed."));
+    assert!(
+        pane.text().contains("The question has changed."),
+        "{}",
+        pane.text()
+    );
+    pane.below.tick(NOW + READ);
+    assert!(pane.text().contains("Which store"), "{}", pane.text());
+}
+
+#[test]
+fn nothing_is_chosen_where_an_answer_needs_care() {
+    let care = Need {
+        care: true,
+        ..store()
+    };
+    let unchecked = Need {
+        unchecked: true,
+        ..store()
+    };
+    for need in [care, unchecked] {
+        let mut pane = Pane::new(104, 39, vec![need]);
+        pane.types(CTRL_Q);
+        assert_eq!(pane.types("\r\r"), []);
+        assert_eq!(pane.types(&format!("{RIGHT}\r")).len(), 1);
+    }
+}
+
+#[test]
+fn enter_answers_only_what_stood_there() {
+    // Somebody opened the question on another screen, and Enter is still down.
+    let mut pane = Pane::new(104, 39, vec![folders(), store()]);
+    pane.below.take(Some("store"), pane.ms);
+    pane.below.shown(pane.ms);
+    let enter = || Input::Key(Key::plain(Code::Enter));
+    for _ in 0..20 {
+        assert_eq!(pane.below.input(enter(), pane.ms), None);
+        pane.ms += HOLD / 4;
+    }
+    pane.wait();
+    let first = Some(answer("store", Given::One("0".into())));
+    assert_eq!(pane.below.input(enter(), pane.ms), first);
+
+    // Another question comes to the same place just before Enter.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    let next = Need {
+        id: "next".into(),
+        ..store()
+    };
+    pane.set(vec![next]);
+    pane.ms += HOLD - 1;
+    assert_eq!(pane.below.input(enter(), pane.ms), None);
+    pane.wait();
+    assert!(pane.below.input(enter(), pane.ms).is_some());
+
+    // One that is gone already gives the keys to nothing else.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.below.take(Some("folders"), pane.ms);
+    assert!(!pane.below.here());
+}
+
+#[test]
+fn one_enter_answers_one_question() {
+    let mut pane = Pane::new(
+        104,
+        39,
+        vec![
+            store(),
+            Need {
+                id: "next".into(),
+                ..store()
+            },
+        ],
+    );
+    pane.types(CTRL_Q);
+    let enter = || Input::Key(Key::plain(Code::Enter));
+    assert!(pane.below.input(enter(), pane.ms).is_some());
+    pane.below.shown(pane.ms);
+    assert_eq!(pane.below.input(enter(), pane.ms + HOLD / 2), None);
+    assert!(pane.below.here());
+}
+
+#[test]
+fn a_question_that_went_away_keeps_what_somebody_wrote() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.types("the ledger");
+    pane.set(Vec::new());
+    assert!(pane.below.here());
+    assert!(pane.text().contains("the ledger"), "{}", pane.text());
+    pane.types(ESC);
+    assert_eq!((pane.below.here(), pane.below.height()), (false, 0));
+
+    // Nothing was written yet, so nothing stays. A key on its way isn't for the client.
+    for begun in ["", "a\x7f"] {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        pane.types(begun);
+        pane.set(Vec::new());
+        assert_eq!((pane.below.here(), pane.below.height()), (false, 0));
+        assert!(pane.below.drops(Key::plain(Code::Char('x')), pane.ms));
+        pane.wait();
+        assert!(!pane.below.listens(pane.ms));
+    }
+}
+
+#[test]
+fn a_draft_waits_while_the_client_has_the_keys() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.types("the led");
+    pane.types(CTRL_Q);
+    assert!(!pane.below.here());
+    assert_eq!(pane.types("nothing of this"), []);
+    pane.types(CTRL_Q);
+    assert_eq!(
+        pane.types("ger\r"),
+        [answer("store", Given::Text("the ledger".into()))]
+    );
+}
+
+#[test]
+fn a_click_is_a_whole_answer() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    let text = pane.text();
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("Postgres"))
+        .unwrap();
+    let col = line.split("Postgres").next().unwrap().chars().count();
+    let (col, row) = (u16::try_from(col).unwrap() + 2, u16::try_from(row).unwrap());
+    let click = Input::Tap { col, row };
+    let sent = answer("store", Given::One("1".into()));
+    assert_eq!(pane.below.input(click.clone(), pane.ms), Some(sent));
+    assert!(!pane.below.here());
+
+    // The rows came under a finger on its way down.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.set(vec![Need {
+        id: "next".into(),
+        ..store()
+    }]);
+    assert_eq!(pane.below.input(click, pane.ms), None);
+    // The line itself brings somebody to the question.
+    pane.wait();
+    assert_eq!(
+        pane.below.input(Input::Tap { col: 4, row: 0 }, pane.ms),
+        None
+    );
+    assert!(pane.below.here());
+}
+
+#[test]
+fn a_question_cannot_draw_outside_its_rows() {
+    let hostile = "\x1b[2J\x1b]0;mine\x07\x1b[1;1Hup\r\n\u{9b}31m\u{202e}gone";
+    let mut need = text(hostile);
+    need.detail = Some(hostile.into());
+    let pane = Pane::new(104, 39, vec![need]);
+    for row in pane.below.print() {
+        let mut rest = row.as_str();
+        while let Some(at) = rest.find(|c: char| c.is_control()) {
+            rest = rest[at..]
+                .strip_prefix("\x1b[")
+                .expect("only its own colors and columns");
+            let end = rest
+                .find(|c: char| !matches!(c, '0'..='9' | ';' | ':'))
+                .unwrap();
+            assert!(
+                matches!(rest.as_bytes()[end], b'm' | b'G' | b'K'),
+                "{row:?}"
+            );
+            rest = &rest[end + 1..];
+        }
+        assert!(!row.contains('\u{202e}'), "{row:?}");
+    }
+}
+
+#[test]
+fn the_rows_can_belong_to_the_thread_that_reads_the_keys() {
+    fn can_move<T: Send>() {}
+    can_move::<Below>();
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Types(&'static str),
+    Tap(u16, u16),
+    Wheel(i16),
+    Size(u16, u16),
+    Needs(Vec<usize>),
+    Take(usize),
+    Leave,
+    Pause(u64),
+}
+
+fn samples() -> Vec<Need> {
+    let long = "Every step of a plan that nobody can read on one page. ".repeat(60);
+    let yes = Reply::One {
+        answers: answers(&["Yes", "No"]),
+    };
+    vec![
+        folders(),
+        store(),
+        text("Which name?"),
+        Need {
+            care: true,
+            ..need("care", "Spend 40 dollars?", yes.clone())
+        },
+        Need {
+            unchecked: true,
+            until: Some(NOW + 9),
+            ..need("unchecked", &long, yes)
+        },
+    ]
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let keys = [
+        CTRL_Q,
+        "\r",
+        ESC,
+        RIGHT,
+        DOWN,
+        "\x1b[A",
+        "\x1b[D",
+        "\x1b[5~",
+        "\x1b[6~",
+        "\t",
+        " ",
+        "a",
+        "l",
+        "\x7f",
+        "\x03",
+        "\x1b[113;5u",
+        "\x1b[200~two\nlines\x1b[201~",
+        "語",
+    ];
+    prop_oneof![
+        8 => prop::sample::select(keys.to_vec()).prop_map(Step::Types),
+        2 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Tap(col, row)),
+        1 => (-4..5i16).prop_map(Step::Wheel),
+        1 => (1..180u16, 1..60u16).prop_map(|(cols, rows)| Step::Size(cols, rows)),
+        1 => prop::sample::subsequence((0..5).collect::<Vec<_>>(), 0..=5).prop_map(Step::Needs),
+        1 => (0..5usize).prop_map(Step::Take),
+        1 => Just(Step::Leave),
+        2 => (0..2 * HOLD).prop_map(Step::Pause),
+    ]
+}
+
+proptest! {
+    /// Whatever happens, the client keeps rows, the keys go to something that is on screen, and
+    /// an answer is for a question that this session asks.
+    #[test]
+    fn any_input_leaves_a_whole_card(steps in prop::collection::vec(step(), 1..60)) {
+        let samples = samples();
+        let (mut cols, mut rows) = (104, 39);
+        let mut pane = Pane::new(cols, rows, samples.clone());
+        let mut asks: Vec<_> = samples.iter().map(|need| need.id.clone()).collect();
+        for step in steps {
+            let input = match step {
+                Step::Types(keys) => {
+                    let mut inputs = Vec::new();
+                    pane.keys.feed(keys.as_bytes(), &mut inputs);
+                    pane.keys.settle(&mut inputs);
+                    inputs.pop()
+                }
+                Step::Tap(col, row) => Some(Input::Tap { col, row }),
+                Step::Wheel(by) => Some(Input::Wheel { by, col: 3, row: 1 }),
+                Step::Size(to_cols, to_rows) => {
+                    (cols, rows) = (to_cols, to_rows);
+                    pane.cols = cols;
+                    pane.below.resize(cols, rows);
+                    None
+                }
+                Step::Needs(at) => {
+                    let needs: Vec<_> = at.iter().map(|at| samples[*at].clone()).collect();
+                    asks = needs.iter().map(|need| need.id.clone()).collect();
+                    pane.set(needs);
+                    None
+                }
+                Step::Take(at) => {
+                    pane.below.take(Some(&samples[at].id), pane.ms);
+                    None
+                }
+                Step::Leave => {
+                    pane.below.leave();
+                    None
+                }
+                Step::Pause(ms) => {
+                    pane.ms += ms;
+                    pane.below.tick(NOW + pane.ms / 1000);
+                    None
+                }
+            };
+            let asked = input.and_then(|input| pane.below.input(input, pane.ms));
+            match &asked {
+                None => {}
+                Some(HomeRequest::Answer { need, seen, .. }) => {
+                    prop_assert!(asks.contains(need) && seen == "1", "{asked:?}");
+                }
+                Some(HomeRequest::Later { need }) => prop_assert!(asks.contains(need)),
+                Some(_) => prop_assert!(false, "{asked:?}"),
+            }
+            let height = pane.below.height();
+            prop_assert!(height == 0 || rows >= LOWEST && height <= rows - 2);
+            prop_assert!(!pane.below.here() || height > 0);
+            prop_assert_eq!(pane.below.print().len(), usize::from(height));
+            prop_assert_eq!(pane.below.needs().count() > 0, height > 0 && !asks.is_empty());
+            for row in pane.below.print() {
+                let mut screen = VtScreen::new(2, cols.into(), 0);
+                screen.feed(format!("{row}\x1b[2;1H").as_bytes());
+                let lines = screen.visible_lines();
+                prop_assert!(lines[1].trim().is_empty(), "{cols}: {row:?}");
+            }
+            pane.below.shown(pane.ms);
+        }
+    }
+}

@@ -3281,7 +3281,7 @@ impl Screen {
     }
 
     fn ask(&mut self, part: Which, mut request: HomeRequest) {
-        if let HomeRequest::Open { from, .. } = &mut request {
+        if let HomeRequest::Open { from, .. } | HomeRequest::OpenNeed { from, .. } = &mut request {
             *from = from.take().or_else(|| self.block.clone());
         }
         if let HomeRequest::FindClosed { words } = &request {

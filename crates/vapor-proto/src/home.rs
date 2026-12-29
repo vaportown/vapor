@@ -1990,6 +1990,13 @@ pub enum HomeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// [`Self::Open`] for the session that asks this. The question stands below its client
+    /// ([`crate::below`]), and what the person types there goes to it first.
+    OpenNeed {
+        need: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+    },
     /// Close the idle session's pane without switching to Rex. [sessions.open]
     ArchivePane {
         session: String,
