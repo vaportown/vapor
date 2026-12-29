@@ -1050,6 +1050,7 @@ mod tests {
     use crate::columns::Height;
     use crate::view::Group;
     use proptest::prelude::*;
+    use std::collections::HashMap;
     use vapor_proto::home::Client;
 
     fn words(text: &str) -> Piece {
@@ -1537,6 +1538,20 @@ mod tests {
     /// The rows with their places, of a wall with the tiles `a` and `b` beside each other and
     /// `c` under them. There is room for 6 of their 8 rows.
     fn tiles(at: Option<&str>, scroll: &mut Scroll) -> Frame {
+        tiles_with(at, scroll, |key, rows| {
+            let row = |n| Line {
+                tap: (n == 0).then(|| Tap(format!("open {key}"))),
+                ..Line::new("", vec![words(&format!("{key}{n}"))])
+            };
+            (0..rows).map(row).collect()
+        })
+    }
+
+    fn tiles_with(
+        at: Option<&str>,
+        scroll: &mut Scroll,
+        tile: impl Fn(&str, u16) -> Vec<Line>,
+    ) -> Frame {
         let group = Group {
             name: Some(Line::new("name", vec![words("Group")])),
             items: ["a", "b", "c"].map(String::from).into(),
@@ -1544,13 +1559,6 @@ mod tests {
         };
         let wall = Wall::new(vec![group], 2, 6, Height::Three);
         let first = Margins::around(60, 10);
-        let tile = |key: &str, rows| {
-            let row = |n| Line {
-                tap: (n == 0).then(|| Tap(format!("open {key}"))),
-                ..Line::new("", vec![words(&format!("{key}{n}"))])
-            };
-            (0..rows).map(row).collect()
-        };
         let mut frame = Frame::empty(90);
         let above = [(first.over(2), "count"), (first, "find")];
         let above = above.map(|(margins, words)| (margins, lines("", &[words]).remove(0)));
@@ -1562,6 +1570,37 @@ mod tests {
             tile,
         );
         frame
+    }
+
+    // [screen.select]
+    #[test]
+    fn a_tile_that_is_cut_at_an_edge_keeps_the_rest_of_its_title() {
+        let title = "one two three four";
+        let mut hidden = [0, 0];
+        for offset in 0..6 {
+            let mut scroll = Scroll {
+                offset,
+                ..Scroll::default()
+            };
+            let frame = tiles_with(None, &mut scroll, |_, _| {
+                Line::flow("", Tone::Text, title, 7)
+            });
+            let mut rows: HashMap<&str, Vec<usize>> = HashMap::new();
+            for row in &frame.rows {
+                let Some(nth) = row.nth else { continue };
+                let all = rows.entry(&row.key).or_default();
+                all.push(nth);
+                for more in row.beyond.iter().filter_map(|row| row.nth) {
+                    hidden[usize::from(more > nth)] += 1;
+                    all.push(more);
+                }
+            }
+            for (key, mut all) in rows {
+                all.sort_unstable();
+                assert_eq!(all, [0, 1, 2], "{key}, {offset} rows down");
+            }
+        }
+        assert!(hidden[0] > 0 && hidden[1] > 0, "{hidden:?}");
     }
 
     // [screen.rows]

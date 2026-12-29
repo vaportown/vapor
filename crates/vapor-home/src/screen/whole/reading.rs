@@ -415,26 +415,19 @@ const LONG: &str = "The worker that holds the lock writes its number first, and 
 // [screen.select]
 #[test]
 fn a_line_that_is_cut_at_an_edge_goes_on_out_of_view() {
-    let mut home = sample::busy();
-    home.sessions
-        .iter_mut()
-        .for_each(|session| session.title = LONG.into());
-    // Three rows for each tile, whether they all fit or not.
-    let mut tiles = opened(home, true, 164, 48);
-    key(&mut tiles, Code::Char('f'), true, 1_000);
     let mut mission = opened(sample::busy(), true, 80, 48);
     tap(&mut mission, "mission m1", 1_000);
     let mut found = opened(sample::busy(), true, 80, 48);
     key(&mut found, Code::Char('f'), true, 1_000);
+    let answer = finished_with(80, &[LONG; 3].join(" "));
     let note = super::super::panels::tests::notes(80, LONG);
-    let (page, side, tile) = (Region::Main, Region::Side, Region::Tiles);
+    let (page, side) = (Region::Main, Region::Side);
     // Each of these puts its rows on the screen in its own way.
     for (name, mut screen, region, cols, rows) in [
-        ("tiles", tiles, tile, 164, 24),
         ("a column", mission, side, 80, 30),
         ("a list", found, page, 44, 30),
-        ("an answer", finished_with(80, LONG), page, 44, 12),
-        ("a view", note, page, 44, 8),
+        ("an answer", answer, page, 44, 12),
+        ("a view", note, page, 30, 8),
     ] {
         screen.resize(cols, rows);
         let mut frames = Vec::new();
