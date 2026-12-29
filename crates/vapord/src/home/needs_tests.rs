@@ -1313,10 +1313,13 @@ async fn sessions_cannot_change_the_computers_idle_behavior() {
 // [screen.foot] [screen.person-only]
 #[tokio::test]
 async fn both_idle_requests_follow_the_local_person_through_a_restart() {
+    use std::time::Duration;
+    use vapor_os::keep_awake::IdleInhibitor;
     use vapor_proto::home::WakeMode::{Automatic, Awake, Unlocked};
-    if !vapor_os::keep_awake::IdleInhibitor::DISPLAY {
+    if !IdleInhibitor::DISPLAY {
         return;
     }
+    let limit = Duration::from_secs(10);
     let home = tempfile::tempdir().unwrap();
     let service = || {
         let state = state().with_home_dir(home.path().into());
@@ -1329,7 +1332,17 @@ async fn both_idle_requests_follow_the_local_person_through_a_restart() {
         assert_eq!(status, StatusCode::OK);
         serde_json::from_slice::<HomeReply>(&reply).unwrap()
     };
+    // An update can replace the program in the same process. The Mac then keeps its request.
+    let mut left = IdleInhibitor::acquire().unwrap();
     let mut state = service();
+    let ended = async {
+        while left.is_held() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(limit, ended)
+        .await
+        .expect("no switch could turn it off");
     for (from, to) in [(Automatic, Awake), (Awake, Unlocked), (Unlocked, Automatic)] {
         assert_eq!(ask(&state, from, to).await, HomeReply::Done);
         assert_eq!(crate::home::read(&state).wake.mode, to);
@@ -1341,7 +1354,7 @@ async fn both_idle_requests_follow_the_local_person_through_a_restart() {
                 changes.changed().await.unwrap();
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(10), restored)
+        tokio::time::timeout(limit, restored)
             .await
             .unwrap_or_else(|_| panic!("{to:?} is gone after the restart"));
     }

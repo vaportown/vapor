@@ -3,7 +3,8 @@
 
 //! A request to the system not to sleep only because nobody touches the computer. The display
 //! may turn off unless requested separately. Closing a laptop's lid puts it to sleep as always. The system drops the
-//! request when the program that made it ends in any way.
+//! request when the program that made it ends in any way. On a Mac it goes on when another
+//! program takes over the same process: see [`IdleInhibitor::end_leftovers`].
 
 use std::io;
 
@@ -45,6 +46,15 @@ impl IdleInhibitor {
         return platform::Guard::with_display().map(Self);
         #[cfg(not(target_os = "macos"))]
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// Ends the requests of the program that ran in this process before, as after an update
+    /// that replaces the daemon in place. Call it before the first request.
+    pub fn end_leftovers() {
+        #[cfg(target_os = "macos")]
+        if crate::process::has_children(std::process::id()) {
+            platform::end_requests_of(std::process::id());
+        }
     }
 
     /// Returns only after the OS or its broker has accepted this request.
@@ -245,6 +255,18 @@ mod platform {
         command
     }
 
+    /// Ends the requests of [`command`] from this process and no others. Someone who starts
+    /// the daemon with `caffeinate` has a request of their own in it.
+    pub fn end_requests_of(pid: u32) {
+        let request = format!("/usr/bin/caffeinate -[a-z]+ -w {pid}");
+        let _ = Command::new("/usr/bin/pkill")
+            .args(["-P", &pid.to_string(), "-f", "-x", &request])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
     #[derive(Debug)]
     pub struct Guard(Child);
 
@@ -281,6 +303,7 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::io::{Read, Write};
         use std::time::Duration;
 
         #[test]
@@ -315,6 +338,41 @@ mod platform {
             let (ended, end) = std::sync::mpsc::channel();
             std::thread::spawn(move || ended.send(guard.0.wait().is_ok()));
             assert_eq!(end.recv_timeout(Duration::from_secs(30)), Ok(true));
+        }
+
+        #[test]
+        fn a_new_program_in_the_same_process_ends_only_the_request_of_the_one_before() {
+            // The shell becomes `cat`, as an update can replace the daemon. Someone started it
+            // with a `caffeinate` of their own, which stays.
+            let script = "/usr/bin/caffeinate -i -w $$ & exec /bin/cat";
+            let mut program = Command::new("/usr/bin/caffeinate")
+                .args(["-i", "/bin/sh", "-c", script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = program.id();
+            program.stdin.as_mut().unwrap().write_all(b"v").unwrap();
+            let answer = program.stdout.as_mut().unwrap();
+            answer.read_exact(&mut [0]).unwrap();
+            let settles_at = |requests| {
+                (0..3_000).any(|_| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let found = Command::new("/usr/bin/pgrep")
+                        .args(["-P", &pid.to_string(), "-x", "caffeinate"])
+                        .output()
+                        .unwrap();
+                    String::from_utf8(found.stdout).unwrap().lines().count() == requests
+                })
+            };
+            assert!(settles_at(2), "both go on in the next program");
+
+            let mut elsewhere = Guard::for_process(flag(Power::Any), pid).unwrap();
+            end_requests_of(pid);
+            assert!(settles_at(1));
+            assert!(elsewhere.is_held(), "another program started it");
+            drop(program.stdin.take());
+            assert!(program.wait().unwrap().success());
         }
     }
 }

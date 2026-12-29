@@ -196,6 +196,7 @@ const QUIET: u8 = 4;
 
 pub(crate) fn start(state: &DaemonState) {
     let state = state.clone();
+    IdleInhibitor::end_leftovers();
     // The first look asks the system for it.
     lock(&state.home_signal().manual.0).mode = fits(crate::settings::wake(&state), support());
     crate::spawn_background(async move {
