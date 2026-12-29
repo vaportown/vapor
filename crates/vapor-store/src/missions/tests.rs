@@ -865,6 +865,107 @@ fn worker_timeout_retains_a_fresh_claim_or_receipt_on_an_old_instruction() {
     }
 }
 
+// [missions.stop] [missions.recover]
+#[test]
+fn worker_timeout_receipt_outlasts_a_pause_and_inbox_cleanup() {
+    let db = store();
+    let (id, key) = waiting_instruction(&db);
+    assert_eq!(db.inbox_claim("wrapper", NOW).unwrap().unwrap().0, key);
+    db.set_mission(HOST, &id, MissionAct::Pause, NOW + 1)
+        .unwrap();
+    let sent = NOW + 2;
+    assert!(db.inbox_settle("wrapper", &key, "sent", sent).unwrap());
+
+    // Nobody reads the manager until an unrelated message prunes the receipt.
+    let now = sent + crate::landings::INBOX_KEEP_SECS + 1;
+    let other = crate::landings::InboxPut {
+        id: "msg/news",
+        session: "other",
+        wrapper_session: "other-wrapper",
+        text: "News.",
+        source: "msg",
+    };
+    assert!(db.inbox_put(&other, now).unwrap());
+    assert_eq!(
+        db.mission_delivery("worker", &key, now).unwrap(),
+        Delivery::Unconfirmed
+    );
+    let saved = db.managed_mission(&id).unwrap().unwrap();
+    assert_eq!(saved.mission.status, Status::Paused);
+    let manager: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+    let tell = &manager["workers"][0]["tell"];
+    assert_eq!(tell["key"], key);
+    assert_eq!(tell["delivered"], true);
+
+    db.set_mission(HOST, &id, MissionAct::Resume, now).unwrap();
+    let replay = crate::landings::InboxPut {
+        id: &key,
+        session: "worker",
+        wrapper_session: "wrapper",
+        text: "Check the download.",
+        source: "mission",
+    };
+    assert!(!db.inbox_put(&replay, now).unwrap());
+    assert_eq!(db.inbox_claim("wrapper", now).unwrap(), None);
+}
+
+// [missions.turn] A receipt for a replaced key or a previous session is stale.
+#[test]
+fn worker_timeout_receipt_leaves_a_different_assignment_alone() {
+    for replaced in [true, false] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+        let mut next = step(&db.mission_record(&id).unwrap().unwrap());
+        let session = if replaced { "worker" } else { "another" };
+        let next_key = if replaced {
+            format!("mission/{id}/2")
+        } else {
+            key.clone()
+        };
+        next.manager = serde_json::json!({
+            "workers": [{
+                "name": "w1", "session": session, "stage": "open", "owes": true,
+                "tell": {"key": next_key, "at": NOW, "text": "Read the log."}
+            }]
+        })
+        .to_string();
+        assert!(db.step_mission(HOST, &next, NOW).unwrap());
+        let before = db.managed_mission(&id).unwrap();
+        assert!(db.inbox_settle("wrapper", &key, "sent", NOW).unwrap());
+        assert_eq!(db.managed_mission(&id).unwrap(), before);
+    }
+}
+
+// [missions.turn] The inbox and the manager must commit the receipt together.
+#[test]
+fn worker_timeout_receipt_can_retry_after_an_interrupted_manager_write() {
+    let db = store();
+    let (id, key) = waiting_instruction(&db);
+    assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+    let before = db.managed_mission(&id).unwrap();
+    db.write_missions(|conn| {
+        conn.exec_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE UPDATE OF manager ON missions
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+    })
+    .unwrap();
+    assert!(db.inbox_settle("wrapper", &key, "sent", NOW).is_err());
+    assert_eq!(db.managed_mission(&id).unwrap(), before);
+    assert_eq!(
+        db.mission_delivery("worker", &key, NOW).unwrap(),
+        Delivery::Claimed
+    );
+    db.write_missions(|conn| conn.exec_batch("DROP TRIGGER interrupt"))
+        .unwrap();
+    assert!(db.inbox_settle("wrapper", &key, "sent", NOW).unwrap());
+    assert_eq!(
+        db.mission_delivery("worker", &key, NOW).unwrap(),
+        Delivery::Delivered
+    );
+}
+
 // [missions.recover] [missions.turn]
 #[test]
 fn worker_timeout_cannot_repeat_an_instruction_claimed_before_the_save() {

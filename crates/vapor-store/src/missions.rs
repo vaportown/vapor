@@ -2559,22 +2559,32 @@ pub(crate) fn tell_changed(conn: &SqliteConn, key: &str) -> Result<(), String> {
         return Ok(());
     };
     let rows = conn.query_cached(
-        "SELECT CAST(m.manager AS BLOB),i.session FROM missions m
+        "SELECT CAST(m.manager AS BLOB),i.session,i.state FROM missions m
          JOIN session_inbox i ON i.id=?2 AND i.source='mission' WHERE m.id=?1",
         &[id.into(), key.into()],
     )?;
     if let Some(row) = rows.first()
         && let Ok(manager) = serde_json::from_str::<serde_json::Value>(manager_text(row, 0))
-        && manager["workers"].as_array().is_some_and(|workers| {
-            workers
-                .iter()
-                .any(|worker| pending_tell(worker, row.text(1), key))
-        })
+        && let Some(workers) = manager["workers"].as_array()
+        && let Some(index) = workers
+            .iter()
+            .position(|worker| pending_tell(worker, row.text(1), key))
     {
-        conn.execute_cached(
-            "UPDATE missions SET revision=revision+1 WHERE id=?1",
-            &[id.into()],
-        )?;
+        if row.text(2) == "delivered" {
+            // [missions.recover] A pause can outlast inbox retention. Save
+            // the receipt with its instruction before cleanup can erase it.
+            let path = format!("$.workers[{index}].tell.delivered");
+            conn.execute_cached(
+                "UPDATE missions SET manager=json_set(manager,?2,json('true')),
+                 revision=revision+1 WHERE id=?1",
+                &[id.into(), path.into()],
+            )?;
+        } else {
+            conn.execute_cached(
+                "UPDATE missions SET revision=revision+1 WHERE id=?1",
+                &[id.into()],
+            )?;
+        }
     }
     Ok(())
 }
