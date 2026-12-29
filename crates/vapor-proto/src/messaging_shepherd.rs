@@ -76,7 +76,9 @@ pub enum MessageDeliveryMode {
     #[default]
     MainTurn,
     /// Deliver as a non-interrupting `/btw` side question when supported so the
-    /// recipient can answer without losing its active plan.
+    /// recipient can answer without losing its active plan. A Claude Code session
+    /// gets it as [`Self::UrgentInterrupt`] if it expires, and otherwise as
+    /// [`Self::MainTurn`].
     BtwSideChat,
     /// Deliver immediately even while the agent is actively working (still defers
     /// when a human is typing or an approval prompt is open).

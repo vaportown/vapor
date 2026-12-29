@@ -1909,6 +1909,11 @@ impl LivePty {
             Some(ScreenQuestion::Permission(
                 "Asking whether to copy this conversation from another account".into(),
             ))
+        } else if view.side_question
+            // The person can leave it open while nothing waits for it.
+            && (self.reported.as_ref()).is_some_and(ReportedStatuses::unnamed_dialog)
+        {
+            Some(ScreenQuestion::SideQuestion)
         } else if view.menu
             // A report that names the wait says more. Claude Code's "dialog open" doesn't.
             && (self.reported.as_ref())
@@ -4453,6 +4458,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Half a frame doesn't tell whether the question is gone.
             if active.screen.frame_complete() && active.screen.drawn_since_resize() {
                 router.asks.store(view.asks(), Ordering::Relaxed);
+                router.set_side_question(view.side_question);
             }
             let output = pending_output.take().map_or_else(
                 || {
@@ -4967,7 +4973,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 None => !warning,
             };
             let can_confirm_log = active.provider == ProviderKind::Codex
-                || (view.at_empty_prompt && failures.child_pid.is_some());
+                || ((view.at_empty_prompt || view.elsewhere) && failures.child_pid.is_some());
             let transcript_failure = if can_confirm_log
                 && untouched
                 && screen_limit.is_none()
@@ -4985,7 +4991,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && view.folder_question.is_none()
                 && view.account_copy.is_none()
                 && view.approval.is_none()
-                && !shows_draft(to_vt_provider(active.provider), &active.screen)
+                && !active.holds_draft(&view)
                 && !router.has_draft()
                 && router
                     .since_last_typed()
@@ -7040,6 +7046,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         supports_btw.store(cap, Ordering::Relaxed);
                     }
                 }
+                inbox.suit(active.provider);
                 let no_dialogs_or_block = inbox_no_dialogs_base && !followup.typing();
                 let (mut inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
@@ -10542,6 +10549,11 @@ struct ScreenView {
     account_copy: Option<AccountCopyQuestion>,
     /// The client waits at a menu or a form that no reader above can name.
     menu: bool,
+    /// Claude Code's answer to `/btw` stands in place of its editor until the person closes it.
+    side_question: bool,
+    /// Claude Code's editor is empty and writes to an open agent or to the person's team. What
+    /// Vapor types for the session may not go there.
+    elsewhere: bool,
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
@@ -10564,6 +10576,8 @@ impl Default for ScreenView {
             remembered: false,
             account_copy: None,
             menu: false,
+            side_question: false,
+            elsewhere: false,
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
@@ -10668,6 +10682,8 @@ impl ScreenView {
                 remembered: false,
                 account_copy: None,
                 menu: false,
+                side_question: false,
+                elsewhere: false,
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
@@ -10730,6 +10746,12 @@ impl ScreenView {
                 .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
                 .flatten(),
             menu: false,
+            side_question: pty.provider == ProviderKind::Claude
+                && vapor_vt::claude_side_question_open(&lines),
+            elsewhere: pty.provider == ProviderKind::Claude
+                && dialog.is_none()
+                && !at_work(classification)
+                && pty.screen.claude_writes_elsewhere(),
             at_empty_working_composer: editor.empty_while_working,
             network: network::frame(classification, &lines, cols),
             mode: mode::on_screen(pty.provider, &lines),
@@ -11202,14 +11224,16 @@ impl BeforeSwap {
                     active.native_dialog_progress == self.dialog_progress
                         && active.transcript_limit_frame()
                         && transcript_confirmed
-                        && (active.provider == ProviderKind::Codex || check_view.at_empty_prompt)
+                        && (active.provider == ProviderKind::Codex
+                            || check_view.at_empty_prompt
+                            || check_view.elsewhere)
                         && check_view.dialog.is_none()
                         && active.screen.drawn_since_resize()
                         && !at_work(check_view.classification)
                         && check_view.folder_question.is_none()
                         && check_view.account_copy.is_none()
                         && check_view.approval.is_none()
-                        && !shows_draft(to_vt_provider(active.provider), &active.screen)
+                        && !active.holds_draft(&check_view)
                         && !router.has_draft()
                 }
                 _ => {
@@ -13168,11 +13192,13 @@ mod tests {
     mod limit_record;
     mod look;
     mod matrix;
+    mod open_agent;
     mod renderer;
     mod reopen;
     mod replies;
     mod second_look;
     mod second_reading;
+    mod side_question;
     mod wish;
     mod worker;
 

@@ -114,15 +114,22 @@ pub(crate) async fn screen_pids(state: &DaemonState, waiting: &[u32], grace: Dur
 impl Looks {
     /// [sessions.open] An empty Rex prompt says nothing about a second editor.
     pub(super) fn working_in(&self, session: &str) -> bool {
+        self.any_view(|view| {
+            view.selected().is_some_and(|id| id == session)
+                || view.drafts.iter().any(|id| id == session)
+        })
+    }
+
+    pub(super) fn has_draft(&self, session: &str) -> bool {
+        self.any_view(|view| view.drafts.iter().any(|id| id == session))
+    }
+
+    fn any_view(&self, matches: impl Fn(&View) -> bool) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|look| {
-                let view = look.view.borrow();
-                view.selected().is_some_and(|id| id == session)
-                    || view.drafts.iter().any(|id| id == session)
-            })
+            .any(|look| matches(&look.view.borrow()))
     }
 
     pub(super) fn any(&self) -> bool {

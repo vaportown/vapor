@@ -1245,6 +1245,23 @@ fn client_prompt(
     });
 }
 
+// [queue.unsure] The answer to a side question can cover the prompt.
+#[tokio::test]
+async fn a_panel_keeps_its_close_key_without_asking_for_an_answer() {
+    let state = state();
+    session(&state, "q1").await;
+    let close = "Press Esc in this session to close its /btw panel. Its work waits until then.";
+    client_prompt(&state, "q1", AttentionKind::Question, close, 1);
+    let panel = read(&state).remove(0);
+    assert_eq!(panel.kind, NeedKind::CheckSession);
+    assert_eq!(panel.text, close);
+    assert_eq!(panel.reply, wire::Reply::Pane);
+    prompts(&state, "q1", None);
+    let resumed = crate::home::read(&state);
+    assert!(resumed.needs.is_empty());
+    assert!(!resumed.sessions[0].summary.contains("/btw"));
+}
+
 // [queue.changed] The same process can be waiting for a different request.
 #[tokio::test]
 async fn the_next_prompt_cannot_inherit_an_old_questions_choices() {
