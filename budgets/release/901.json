@@ -1,0 +1,49 @@
+{
+  "pr": 901,
+  "baseRun": 52621796421,
+  "run": 52621604965,
+  "baseCommit": "ead909dbef602cdade5bf5925944142cd0e00329",
+  "commit": "9b1a04aa49c9c09da44df6ddf40d49d102ac30bb",
+  "targets": {
+    "x86_64-unknown-linux-gnu": {
+      "runtimeBytes": [
+        24008824,
+        24025208
+      ],
+      "installedBytes": [
+        24289704,
+        24306088
+      ]
+    },
+    "aarch64-apple-darwin": {
+      "runtimeBytes": [
+        19007744,
+        19007808
+      ],
+      "installedBytes": [
+        19293856,
+        19293920
+      ]
+    },
+    "x86_64-unknown-linux-musl": {
+      "runtimeBytes": [
+        25354816,
+        25367104
+      ],
+      "installedBytes": [
+        25736440,
+        25748728
+      ]
+    },
+    "aarch64-unknown-linux-musl": {
+      "runtimeBytes": [
+        20750296,
+        20750296
+      ],
+      "installedBytes": [
+        21082232,
+        21082232
+      ]
+    }
+  }
+}
