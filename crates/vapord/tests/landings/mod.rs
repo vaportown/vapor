@@ -1892,6 +1892,79 @@ async fn a_queue_warning_tracks_a_queue_exit_on_the_same_poll_as_a_new_head() {
     }
 }
 
+async fn cancel_at_queue_exit(world: &mut World, id: &str, after: impl FnOnce(&mut Answers)) {
+    let (began, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    world.forge.set(|a| {
+        a.pr.as_mut().unwrap().in_merge_queue = false;
+        // The final read of the poll sees the exit before recall starts.
+        a.lookup_gate = Some((began.clone(), release.clone()));
+    });
+    world.now += 60;
+    let (state, now) = (world.state.clone(), world.now);
+    let tick = tokio::spawn(async move { state.landing_tick(now).await });
+    began.notified().await;
+    let (status, body) = world
+        .call("DELETE", &format!("/v1/landings/{id}"), None)
+        .await;
+    assert_eq!(status, 202, "{body}");
+    world.forge.set(after);
+    release.notify_one();
+    tick.await.unwrap().unwrap();
+}
+
+// [land.commit] A watcher can see a queue entry without owning a merge.
+// Cancellation must verify the outcome even without a saved receipt.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_without_a_receipt_keeps_the_final_read_on_cancel() {
+    for merged in [false, true] {
+        let mut world = World::new("watch-queue").await;
+        let record = world.session("w1").await;
+        let id = world.register("w1", false).await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().in_merge_queue = true);
+        world.tick().await;
+        let db = world.state.vapor_store().unwrap();
+        let before = db.landing(&id).unwrap().unwrap();
+        assert!(before.merge_sha.is_none());
+        assert!(
+            serde_json::from_str::<LandingState>(&before.state_json)
+                .unwrap()
+                .in_merge_queue
+        );
+        if merged {
+            world
+                .forge
+                .set(|a| a.pr.as_mut().unwrap().state = PrState::Merged);
+        }
+        cancel_at_queue_exit(&mut world, &id, |a| {
+            a.pr.as_mut().unwrap().in_merge_queue = !merged;
+        })
+        .await;
+        assert!(world.forge.merges().is_empty());
+        assert!(world.forge.recalls().is_empty());
+        let row = db.landing(&id).unwrap().unwrap();
+        if merged {
+            assert_eq!(world.phase(&record).0, LandingPhase::Merged);
+            assert_eq!(
+                world.claim("w1").await.unwrap().0,
+                format!("landing/{id}/merged")
+            );
+        } else {
+            assert!(row.next_poll.is_some() && row.cancel_requested.is_some());
+            assert!(
+                world
+                    .claim("w1")
+                    .await
+                    .unwrap()
+                    .0
+                    .starts_with("landing-queue/")
+            );
+        }
+    }
+}
+
 // [land.commit] Cancellation can preempt an in-flight poll. Recall reads
 // the forge again and may find a new entry or fail to get an answer.
 #[tokio::test(start_paused = true)]
@@ -1901,29 +1974,14 @@ async fn a_queue_warning_tracks_a_queue_exit_while_the_reader_cancels() {
         let old = world.inbox(&record)[0].id.clone();
         let prior = world.phase(&record).1;
         world.review("w1", SHA_A, "main").await;
-        let (began, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        world.forge.set(|a| {
-            a.pr.as_mut().unwrap().in_merge_queue = false;
-            // The final read of the poll sees the exit before recall starts.
-            a.lookup_gate = Some((began.clone(), release.clone()));
-        });
-        world.now += 60;
-        let (state, now) = (world.state.clone(), world.now);
-        let tick = tokio::spawn(async move { state.landing_tick(now).await });
-        began.notified().await;
-        let (status, body) = world
-            .call("DELETE", &format!("/v1/landings/{id}"), None)
-            .await;
-        assert_eq!(status, 202, "{body}");
-        world.forge.set(|a| {
+        cancel_at_queue_exit(&mut world, &id, |a| {
             if reentered {
                 a.pr.as_mut().unwrap().in_merge_queue = true;
             } else {
                 a.pr = Err("offline".into());
             }
-        });
-        release.notify_one();
-        tick.await.unwrap().unwrap();
+        })
+        .await;
         let row = world
             .state
             .vapor_store()

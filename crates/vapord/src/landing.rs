@@ -4036,8 +4036,12 @@ impl DaemonState {
         {
             self.clear_queue_warning(db, &row)?;
             if row.cancel_requested.is_some() {
+                // Without a receipt the saved queue bit is what makes
+                // cancellation verify the outcome, even after a restart.
+                if row.merge_sha.is_some() {
+                    self.save_queue_exit(db, &row, now).await?;
+                }
                 // Recall can observe another entry during this same tick.
-                self.save_queue_exit(db, &row, now).await?;
                 row = db.landing(id)?.ok_or("The watch ended.")?;
             }
         }
