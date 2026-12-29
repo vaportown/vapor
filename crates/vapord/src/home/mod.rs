@@ -14,6 +14,7 @@ pub(crate) mod actions;
 pub(crate) mod connections;
 pub(crate) mod disk;
 mod feed;
+pub(crate) mod finish;
 mod live;
 pub(crate) mod missions;
 pub(crate) mod models;
@@ -185,6 +186,7 @@ async fn act(
         return Json(reply.unwrap_or(HomeReply::Done)).into_response();
     }
     if let HomeRequest::Look {
+        drafts,
         sessions,
         rows,
         detail,
@@ -193,6 +195,7 @@ async fn act(
         // The words go only to the screen that asks.
         let screen = peer.map(|peer| peer.named_by(&headers));
         let view = recent::View {
+            drafts: drafts.clone(),
             detail: *detail,
             tiles: sessions.clone(),
             rows: rows.clone(),
@@ -241,6 +244,9 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             }
             _ => Err(projects::changed()),
         },
+        HomeRequest::ArchiveSession { session, updated } => {
+            finish::archive(state, &session, updated).await
+        }
         HomeRequest::Open { session, from } => match missions::chat(state, session).await {
             Ok(session) => actions::open(state, session, from).await,
             Err(no) => Err(no),

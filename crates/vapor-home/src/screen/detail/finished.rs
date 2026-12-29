@@ -1,0 +1,237 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! [sessions.open] The answer stays read-only even if another screen
+//! reopens the session. Both actions belong to the displayed revision.
+
+use super::*;
+use vapor_proto::home::MomentKind;
+
+#[derive(Default)]
+pub(super) struct Finished {
+    updated: Secs,
+    request: Option<u64>,
+    note: String,
+    stamp: Option<(u64, u16)>,
+    rows: Vec<String>,
+}
+
+impl Finished {
+    fn current(&self, session: &Session) -> bool {
+        session.finished() && session.updated == self.updated
+    }
+}
+
+impl Replies {
+    pub(in crate::screen) fn finished(&self) -> bool {
+        self.reader.as_ref().is_some_and(|r| r.finished.is_some())
+    }
+}
+
+impl Screen {
+    pub(in crate::screen) fn pin_finished(&mut self) {
+        let Some(session) = self.reading_session().and_then(|id| self.home.session(id)) else {
+            return;
+        };
+        if !session.finished() || self.replies.read_only() {
+            return;
+        }
+        let updated = session.updated;
+        self.replies.hush();
+        let reader = self.replies.reader.as_mut().unwrap();
+        reader.offer = None;
+        reader.query = None;
+        reader.next = None;
+        reader.offset = 0;
+        reader.cache = draw::Cache::default();
+        reader.changed = Some(Since::Pending);
+        reader.finished = Some(Finished {
+            updated,
+            ..Finished::default()
+        });
+    }
+
+    pub(super) fn finished_key(&mut self, key: Key, arrived: u64) {
+        let again = self.pressed_again(arrived);
+        let reader = self.replies.reader.as_mut().unwrap();
+        let page = reader.height.saturating_sub(1).max(1) as isize;
+        match key.code {
+            Code::Esc => self.leave_detail(),
+            Code::Up => reader.scroll(-1),
+            Code::Down => reader.scroll(1),
+            Code::PageUp => reader.scroll(-page),
+            Code::PageDown => reader.scroll(page),
+            Code::Home => reader.scroll(isize::MIN),
+            Code::End => reader.scroll(isize::MAX),
+            Code::Char('a' | 'r') if key.ctrl && !key.alt && !key.shift => {
+                let done = reader.finished.as_mut().unwrap();
+                if again
+                    || done.request.is_some()
+                    || self.away.is_some()
+                    || self.missed
+                    || !self.held.is_empty()
+                    || reader.changed.is_some_and(|since| !since.held(arrived))
+                    || !self
+                        .home
+                        .session(&reader.id)
+                        .is_some_and(|s| done.current(s))
+                {
+                    return;
+                }
+                let session = reader.id.clone();
+                let request = if key.code == Code::Char('a') {
+                    HomeRequest::ArchiveSession {
+                        session,
+                        updated: done.updated,
+                    }
+                } else {
+                    HomeRequest::Open {
+                        session,
+                        from: None,
+                    }
+                };
+                done.note.clear();
+                done.request = Some(self.asked_so_far + 1);
+                self.pressed = Some(arrived);
+                self.ask(Which::Sessions, request);
+            }
+            _ => {}
+        }
+    }
+
+    pub(in crate::screen) fn finished_reply(&mut self, number: u64, reply: &HomeReply) -> bool {
+        let Some(reader) = &mut self.replies.reader else {
+            return false;
+        };
+        let Some(done) = reader
+            .finished
+            .as_mut()
+            .filter(|d| d.request == Some(number))
+        else {
+            return false;
+        };
+        done.request = None;
+        reader.changed = Some(Since::Pending);
+        (self.by_daemon, self.stale) = (true, true);
+        match reply {
+            HomeReply::Done => self.leave_detail(),
+            HomeReply::Refused { say, .. } => done.note.clone_from(say),
+            _ => done.note = "Could not confirm the change. Check Sessions.".into(),
+        }
+        true
+    }
+
+    pub(super) fn draw_finished(&mut self) {
+        let margin = self.columns.conversation();
+        let region = if self.columns.side.is_some() {
+            Region::Side
+        } else {
+            Region::Main
+        };
+        let width = margin.width;
+        let reader = self.replies.reader.as_mut().unwrap();
+        let done = reader.finished.as_mut().unwrap();
+        let session = self.home.session(&reader.id).filter(|s| done.current(s));
+        let recent = session.and_then(|s| self.home.recent(&s.id));
+        let stamp = recent.map(|r| (r.seq, width));
+        if stamp != done.stamp {
+            done.stamp = stamp;
+            done.rows.clear();
+            if let Some(recent) = recent
+                && !recent.more
+                && let [answer] = recent.moments.as_slice()
+                && answer.kind == MomentKind::Said
+                && !answer.open
+                && !answer.text.trim().is_empty()
+            {
+                done.rows = wrap(&answer.text, usize::from(width.saturating_sub(1)), 0);
+            }
+        }
+        let mut head = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];
+        if let Some(s) = session {
+            head.push(Piece::new(Tone::Title, format!("  {}", s.title)));
+        }
+        let note = if session.is_none() {
+            "Session changed. Return to the list."
+        } else if self.away.is_some() || self.missed {
+            "Offline. Reconnecting…"
+        } else if done.request.is_some() {
+            "Waiting for Vapor…"
+        } else {
+            &done.note
+        };
+        let actions =
+            session.is_some() && self.away.is_none() && !self.missed && done.request.is_none();
+        let mut bottom = Vec::new();
+        if !note.is_empty() {
+            bottom.extend(
+                wrap(note, width.into(), 0)
+                    .into_iter()
+                    .take(2)
+                    .map(|text| Line::new("notice", vec![Piece::new(Tone::Caution, text)])),
+            );
+        }
+        if actions {
+            let archive = if width < 30 {
+                " Archive "
+            } else {
+                " Ctrl+A Archive "
+            };
+            let rex = if width < 30 {
+                " Rex "
+            } else if width < 40 {
+                " Ctrl+R Rex "
+            } else {
+                " Ctrl+R Reopen in Rex "
+            };
+            bottom.push(
+                Line::new("actions", vec![Piece::tap(Tone::Text, archive, "archive")])
+                    .right(vec![Piece::tap(Tone::Changed, rex, "rex")]),
+            );
+        }
+        let end = self.rows.saturating_sub(bottom.len() as u16);
+        reader.height = usize::from(end.saturating_sub(2));
+        reader.lines = done.rows.len();
+        reader.scroll(0);
+        let mut nav = Vec::new();
+        if reader.lines > reader.height {
+            nav.push(Piece::tap(Tone::Text, " ↑ ", "previous"));
+            if width >= 35 {
+                nav.push(Piece::new(
+                    Tone::Dim,
+                    format!("{} / {}", reader.offset + 1, reader.lines),
+                ));
+            }
+            nav.push(Piece::tap(Tone::Text, " ↓ ", "next"));
+        }
+        let headings = [
+            Line::new("session", head).right(vec![Piece::new(Tone::Good, "Done")]),
+            Line::new("pages", vec![Piece::new(Tone::Name, "Final answer")]).right(nav),
+        ];
+        let mut add = |y, line| self.frame.foot(region, margin, y, (Which::Sessions, line));
+        for (y, line) in (0..end).zip(headings) {
+            add(y, line);
+        }
+        let rows = &reader.finished.as_ref().unwrap().rows;
+        if rows.is_empty() && session.is_some() && end > 2 {
+            let label = if recent.is_some() {
+                "Final answer unavailable. Try reopening this session in Rex with Ctrl+R."
+            } else {
+                "Looking for the final answer. If it doesn't appear, try Ctrl+R to reopen in Rex."
+            };
+            for (y, text) in (2..end).zip(wrap(label, width.into(), 0)) {
+                add(y, Line::new("content", vec![Piece::new(Tone::Dim, text)]));
+            }
+        }
+        for (y, text) in (2..end).zip(rows.iter().skip(reader.offset)) {
+            add(
+                y,
+                Line::new("content", vec![Piece::new(Tone::Text, text.as_str())]),
+            );
+        }
+        for (y, line) in (end..self.rows).zip(bottom) {
+            add(y, line);
+        }
+        self.detail_visible(region, session.map(|s| s.id.clone()));
+    }
+}

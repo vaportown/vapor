@@ -13,6 +13,7 @@ use vapor_proto::home::{Client, Place, Refusal, Session, SessionInput};
 use vapor_proto::session_input::{self, Availability, InputKey, Phase, SendInput, Timing};
 
 mod draw;
+mod finished;
 
 #[derive(Default)]
 pub(super) struct Replies {
@@ -104,6 +105,7 @@ struct Reader {
     from_request: Option<(String, String)>,
     /// Sequence of the preview that preceded this selection.
     preview: Option<u64>,
+    finished: Option<finished::Finished>,
     page: Page,
     offset: usize,
     height: usize,
@@ -125,6 +127,10 @@ enum Page {
 }
 
 impl Reader {
+    fn read_only(&self) -> bool {
+        self.from_request.is_some() || self.finished.is_some()
+    }
+
     /// [queue.changed] A session can have several prompts at once.
     fn request<'a>(&self, home: &'a Home) -> Option<&'a Need> {
         let session = home.session(&self.id)?;
@@ -150,6 +156,9 @@ impl Reader {
     }
 
     fn timing(&self, session: &Session) -> Option<Timing> {
+        if self.read_only() || session.finished() {
+            return None;
+        }
         let offer = self.offer.as_ref()?;
         match session.state {
             SessionState::Working if !offer.idle => Some(Timing::Queue),
@@ -168,18 +177,33 @@ impl Reader {
 }
 
 impl Replies {
+    fn read_only(&self) -> bool {
+        self.reader.as_ref().is_some_and(Reader::read_only)
+    }
+
     pub(super) fn open(&self) -> bool {
         self.reader.is_some()
+    }
+
+    pub(super) fn protected_sessions(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .drafts
+            .iter()
+            .filter(|(_, draft)| !draft.field.is_empty() || draft.pending.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     pub(super) fn editing(&self) -> bool {
         self.reader
             .as_ref()
-            .is_some_and(|r| !self.drafts[&r.id].field.is_empty())
+            .is_some_and(|r| !r.read_only() && !self.drafts[&r.id].field.is_empty())
     }
 
     pub(super) fn wake_at(&self) -> Option<u64> {
-        self.reader.as_ref()?.next
+        self.reader.as_ref().filter(|r| r.finished.is_none())?.next
     }
 
     pub(super) fn shown(&mut self, ms: u64) {
@@ -214,6 +238,9 @@ impl Replies {
         let Some(reader) = &self.reader else {
             return false;
         };
+        if reader.read_only() {
+            return true;
+        }
         let draft = self.drafts.get_mut(&reader.id).unwrap();
         if draft.pending.is_some() {
             return true;
@@ -372,6 +399,13 @@ impl Screen {
         // transcript can arrive while the guards on new controls stay active.
         self.still_until = self.ms;
         self.move_to(Which::Sessions);
+        // A previous preview can share the full answer's sequence number.
+        // A fresh Look will return the complete message for this selection.
+        if self.home.session(&id).is_some_and(Session::finished)
+            && self.look.sent.as_ref().and_then(InView::selected) != Some(id.as_str())
+        {
+            self.home.recent.retain(|r| r.session != id);
+        }
         self.replies.drafts.entry(id.clone()).or_default();
         let selected = self.look.sent.as_ref().and_then(InView::selected);
         let preview = self
@@ -387,6 +421,7 @@ impl Screen {
             next: Some(0),
             ..Reader::default()
         });
+        self.pin_finished();
         self.pointer = None;
         self.stale = true;
         self.poll_detail();
@@ -398,8 +433,10 @@ impl Screen {
         };
         // A reply can finish while another session is open. Retire its
         // confirmation only when leaving the session that owns it.
-        if self.replies.drafts[&reader.id].field.is_empty()
-            && self.replies.drafts[&reader.id].pending.is_none()
+        let draft = &self.replies.drafts[&reader.id];
+        if draft.field.is_empty()
+            && draft.pending.is_none()
+            && (reader.from_request.is_none() || draft.note.is_empty())
         {
             self.replies.drafts.remove(&reader.id);
         }
@@ -445,6 +482,10 @@ impl Screen {
         if let Some(pending) = &draft.pending {
             let key = pending.key.clone();
             self.input_request(SessionInput::Check { key, cancel: false });
+        } else if reader.from_request.is_some() {
+            // [queue.changed] Keep checking a prior delivery, but never
+            // ask for a new reply target while reading a request.
+            reader.next = None;
         } else if self.home.session(&reader.id).is_some_and(can_receive) {
             let session = reader.id.clone();
             self.input_request(SessionInput::Read { session });
@@ -535,6 +576,9 @@ impl Screen {
     }
 
     fn detail_key(&mut self, key: Key, arrived: u64) {
+        if self.replies.finished() {
+            return self.finished_key(key, arrived);
+        }
         let plain = key == Key::plain(key.code);
         let speaking = self.replies.voice.is_open();
         self.replies.hear();
@@ -554,7 +598,8 @@ impl Screen {
             voice.stop(&mut draft.field);
             return;
         }
-        if draft.pending.is_none() && voice.key(key, &mut draft.field) {
+        let reading = reader.from_request.is_some();
+        if !reading && draft.pending.is_none() && voice.key(key, &mut draft.field) {
             return;
         }
         let page = reader.height.saturating_sub(1).max(1) as isize;
@@ -576,14 +621,28 @@ impl Screen {
             }
             Code::Char('g') if key.ctrl && !voice.is_open() => {
                 if let Some(tap) = reader.request(&self.home).map(queue::item) {
-                    let back = reader.from_request.is_some();
                     self.leave_detail();
                     self.pressed = Some(arrived);
-                    if !back {
+                    if !reading {
                         self.done(Which::Sessions, Did::And(Then::Tap(Which::Queue, tap)));
                     }
                 }
             }
+            Code::Tab => reader.select(match (reader.page, key.shift) {
+                (Page::Latest, false) | (Page::Activity, true) => Page::History,
+                (Page::History, false) | (Page::Latest, true) => Page::Activity,
+                _ => Page::Latest,
+            }),
+            Code::PageUp => reader.scroll(-page),
+            Code::PageDown => reader.scroll(page),
+            Code::Up | Code::Down
+                if reading || draft.field.is_empty() || draft.pending.is_some() =>
+            {
+                reader.scroll(if key.code == Code::Up { -1 } else { 1 })
+            }
+            Code::Home if reading => reader.scroll(isize::MIN),
+            Code::End if reading => reader.scroll(isize::MAX),
+            _ if reading => {}
             Code::Char('s') if key.ctrl => self.submit_reply(true, arrived),
             Code::Char('x') if key.ctrl => self.check_reply(true),
             // A missing receipt must never turn a repeated Enter into a retry.
@@ -602,16 +661,6 @@ impl Screen {
             }
             Code::Char('l') if key.ctrl => self.check_reply(false),
             Code::Enter if plain => self.submit_reply(false, arrived),
-            Code::Tab => reader.select(match (reader.page, key.shift) {
-                (Page::Latest, false) | (Page::Activity, true) => Page::History,
-                (Page::History, false) | (Page::Latest, true) => Page::Activity,
-                _ => Page::Latest,
-            }),
-            Code::PageUp => reader.scroll(-page),
-            Code::PageDown => reader.scroll(page),
-            Code::Up | Code::Down if draft.field.is_empty() || draft.pending.is_some() => {
-                reader.scroll(if key.code == Code::Up { -1 } else { 1 })
-            }
             _ => {
                 if draft.pending.is_none() && draft.field.key(key, &cx) == Typed::Changed {
                     draft.note.clear();
@@ -622,6 +671,11 @@ impl Screen {
 
     pub(super) fn detail_input(&mut self, input: &Input, arrived: u64) -> bool {
         match *input {
+            Input::Paste(_) | Input::PasteEnd | Input::PasteStopped(_)
+                if self.replies.read_only() =>
+            {
+                return true;
+            }
             Input::Key(key) => {
                 if self.paste_notice.is_some() && (key.code == Code::Enter || key.ctrl) {
                     return true;
@@ -656,6 +710,9 @@ impl Screen {
                     return false;
                 }
                 let Some(hit) = targets::hit(&self.frame, col, row) else {
+                    if self.replies.read_only() {
+                        return true;
+                    }
                     let margin = self.columns.conversation();
                     let in_main = col >= margin.from && col < margin.end() && row < self.rows;
                     if in_main && self.paste_notice.is_none() && !self.replies.voice.is_open() {
@@ -686,7 +743,7 @@ impl Screen {
                     }
                     return true;
                 }
-                if self.view_tap(&hit.tap.0) {
+                if !self.replies.finished() && self.view_tap(&hit.tap.0) {
                     return true;
                 }
                 let cx = self.reply_cx();
@@ -698,6 +755,10 @@ impl Screen {
                 let key = match hit.tap.0.as_str() {
                     "back" => Key::plain(Code::Esc),
                     "rex" => ctrl('r'),
+                    "archive" if reader.finished.is_some() => ctrl('a'),
+                    "previous" => Key::plain(Code::PageUp),
+                    "next" => Key::plain(Code::PageDown),
+                    _ if reader.finished.is_some() => return true,
                     "speak" => Key::plain(Code::F2),
                     "send" => Key::plain(Code::Enter),
                     "steer" => ctrl('s'),
@@ -705,8 +766,6 @@ impl Screen {
                     "check" => ctrl('l'),
                     "cancel" => ctrl('x'),
                     "new" => ctrl('n'),
-                    "previous" => Key::plain(Code::PageUp),
-                    "next" => Key::plain(Code::PageDown),
                     tab @ ("latest" | "history" | "activity") => {
                         reader.select(match tab {
                             "history" => Page::History,
@@ -716,7 +775,8 @@ impl Screen {
                         return true;
                     }
                     _ => {
-                        if !self.replies.voice.is_open()
+                        if !reader.read_only()
+                            && !self.replies.voice.is_open()
                             && self.replies.drafts[&reader.id].pending.is_none()
                         {
                             self.replies
@@ -739,6 +799,7 @@ impl Screen {
 
 fn can_receive(session: &Session) -> bool {
     matches!(session.state, SessionState::Working | SessionState::Done)
+        && !session.finished()
         && session.client != Client::OpenCode
         && !session.cut_off
 }

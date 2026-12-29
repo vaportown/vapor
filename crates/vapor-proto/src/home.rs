@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=12` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=13` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 12;
+pub const FORMAT: u32 = 13;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -592,7 +592,7 @@ pub enum SessionState {
     WaitingForUsage {
         until: Option<Secs>,
     },
-    /// The turn ended and the pane is open.
+    /// The turn ended. A finished session also has no open pane.
     Done,
     Closed,
 }
@@ -602,6 +602,8 @@ pub enum SessionState {
 pub enum SessionSection {
     NeedsYou,
     Done,
+    Idle,
+    Landing,
     Working,
     Closed,
 }
@@ -638,6 +640,8 @@ pub enum Role {
 pub enum TurnEnd {
     Checking,
     Input,
+    /// A pull request watch is keeping this session open.
+    Landing,
 }
 
 impl TurnEnd {
@@ -645,6 +649,7 @@ impl TurnEnd {
         match self {
             Self::Checking => "Checking whether to continue",
             Self::Input => "Waiting for your input",
+            Self::Landing => "Landing",
         }
     }
 }
@@ -695,12 +700,20 @@ pub struct Session {
 }
 
 impl Session {
+    /// A verified result kept in the list after its program and pane closed.
+    /// A live client can also be idle after a single turn.
+    pub const fn finished(&self) -> bool {
+        matches!(self.state, SessionState::Done) && matches!(self.place, Place::Nowhere)
+    }
+
     /// A prompt can be idle while Vapor checks whether the turn should continue.
     pub const fn section(&self) -> SessionSection {
         match (self.state, self.turn_end) {
             (SessionState::NeedsYou, _) => SessionSection::NeedsYou,
+            (SessionState::Done, _) if self.finished() => SessionSection::Done,
             (SessionState::Done, Some(TurnEnd::Checking)) => SessionSection::Working,
-            (SessionState::Done, _) => SessionSection::Done,
+            (SessionState::Done, Some(TurnEnd::Landing)) => SessionSection::Landing,
+            (SessionState::Done, Some(TurnEnd::Input) | None) => SessionSection::Idle,
             (SessionState::Working | SessionState::WaitingForUsage { .. }, _) => {
                 SessionSection::Working
             }
@@ -1954,6 +1967,11 @@ pub enum HomeRequest {
     AddLogin {
         client: Client,
     },
+    /// Move only the finished session that the person saw to Closed.
+    ArchiveSession {
+        session: String,
+        updated: Secs,
+    },
     /// Searches closed sessions. The screen already holds the open ones.
     FindClosed {
         words: String,
@@ -1975,6 +1993,9 @@ pub enum HomeRequest {
     /// The daemon forgets it with the feed, so a screen sends it again after each
     /// [`HomeEvent::All`]. An earlier daemon refuses it, which a screen needn't mention.
     Look {
+        /// Sessions with a local draft or submission. No draft text leaves the screen.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        drafts: Vec<String>,
         /// Only the first session gets the full text of its latest exchange.
         #[serde(default, skip_serializing_if = "is_false")]
         detail: bool,
@@ -2218,12 +2239,39 @@ mod tests {
         s.turn_end = Some(TurnEnd::Checking);
         assert_eq!(s.section(), SessionSection::Working);
         s.turn_end = Some(TurnEnd::Input);
-        assert_eq!(s.section(), SessionSection::Done);
+        assert_eq!(s.section(), SessionSection::Idle);
         s.state = SessionState::WaitingForUsage { until: None };
         assert_eq!(s.section(), SessionSection::Working);
         s.repository = None;
         s.title.clear();
         assert_eq!(s.list_key().1, "api");
+    }
+
+    // [sessions.count] [sessions.open] [sessions.live] The state on the wire
+    // describes a turn. The list also distinguishes a watch and a saved result.
+    #[test]
+    fn a_watch_and_a_saved_result_sort_separately_from_an_idle_prompt() {
+        let mut s = session("a", "Update the build");
+        s.state = SessionState::Done;
+        assert_eq!(s.section(), SessionSection::Idle);
+        assert!(!s.finished());
+        let idle = s.clone();
+        s.turn_end = Some(TurnEnd::Landing);
+        assert_eq!(s.section(), SessionSection::Landing);
+        assert!(idle.list_key() < s.list_key());
+        let landing = s.clone();
+        s.state = SessionState::Working;
+        assert!(landing.list_key() < s.list_key());
+        s.state = SessionState::NeedsYou;
+        assert_eq!(s.section(), SessionSection::NeedsYou);
+        let mut done = idle.clone();
+        done.place = Place::Nowhere;
+        assert!(done.finished());
+        assert_eq!(done.section(), SessionSection::Done);
+        assert!(s.list_key() < done.list_key() && done.list_key() < idle.list_key());
+        done.state = SessionState::Closed;
+        assert!(!done.finished());
+        assert_eq!(done.section(), SessionSection::Closed);
     }
 
     fn chapter(session: &str, number: u32, title: &str) -> Chapter {
@@ -2451,6 +2499,7 @@ mod tests {
         assert_eq!(
             look,
             HomeRequest::Look {
+                drafts: Vec::new(),
                 sessions,
                 rows,
                 detail: false

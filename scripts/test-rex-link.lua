@@ -65,7 +65,7 @@ local function start(panes, groups, sessions)
         window_id = server.tabs[block], label = "main", layers = { { blocks = { { block_id = block, label = block } } } },
       }
     end
-    return { windows = windows, active_window_id = server.active }
+    return { session_id = p.session_id, windows = windows, active_window_id = server.active }
   end
   answer["session.focus_block"] = function(p)
     server.active = server.tabs[p.block_id]
@@ -487,3 +487,96 @@ elapsed = 9
 check(false)
 os.clock = clock
 idle.stop()
+
+-- [sessions.open] Only an idle wrapper in another tab may go. A shell,
+-- an uncertain view, or somebody else in front leaves everything in place.
+local done = start({ work = installed, here = shell("$ ") })
+done.active = done.tabs.here
+local call, effect = rex.call, "close"
+rex.call = function(method, p)
+  local answer, why = call(method, p)
+  if effect == "changed" and method == "session.view" then done.changed() end
+  if effect == "wrong group" and method == "session.view" and done.did("block.close") then
+    return { session_id = "other", active_window_id = "other-tab", windows = { { window_id = "other-tab" } } }
+  end
+  if method == "block.close" then
+    assert(p.session_id == "g" and p.block_id == "work" and not p.force)
+    if effect == "timeout" then return nil, "code=timeout" end
+    if effect == "close" then done.panes.work = nil end
+  end
+  return answer, why
+end
+elapsed = 10
+os.clock = function() return elapsed end
+local stamp = done.ask({ run = "finish", clock = true }).done
+assert(stamp.at == elapsed and not done.did("block.close"))
+local finish = { run = "finish", group = "g", tab = done.tabs.work, block = "work", pid = 5, at = stamp.at }
+local function completes(expected, attempted)
+  local response = done.ask(finish)
+  assert((response.done and response.done.closed == true or false) == expected)
+  assert((done.did("block.close") ~= nil) == (attempted or expected))
+  for _, request in ipairs(done.calls) do
+    assert(request.method == "session.view" or request.method == "block.close" or
+           (request.method == "block.method" and request.p.method == "process"))
+  end
+end
+for _, pane in ipairs({
+  shell("$ "), ended, {}, { child = { name = "env", pid = 5 }, foreground = vapor.foreground },
+  { child = vapor.child }, { child = vapor.child, foreground = { pid = 7 } },
+  { child = { name = "vapord", argv0 = "/bin/vapord", pid = 5 }, foreground = vapor.foreground },
+}) do
+  done.panes.work = pane
+  completes(false)
+end
+done.panes.work = installed
+finish.pid = 6
+completes(false)
+finish.pid = 5
+done.timeout = "work"
+completes(false)
+done.timeout = nil
+done.silent = true
+completes(false)
+done.silent = nil
+for _, active_tab in ipairs({ done.tabs.work, "missing", "" }) do
+  done.active = active_tab
+  completes(false)
+end
+done.active = nil
+completes(false)
+done.active = done.tabs.here
+done.tabs.work = "moved"
+completes(false)
+done.tabs.work = finish.tab
+local view = call("session.view", { session_id = "g" })
+done.views = { g = view }
+view.session_id = "other"
+completes(false)
+view.session_id = "g"
+table.insert(view.windows, view.windows[1])
+completes(false)
+done.views = nil
+elapsed = 10.251
+completes(false)
+elapsed = 9
+completes(false)
+elapsed = 10
+done.changed()
+completes(false)
+done.pass()
+-- The layout can change while Rex reads the active tab.
+effect = "changed"
+completes(false)
+assert(done.did("session.view"))
+effect = "timeout"
+done.pass()
+completes(false, true)
+effect = "kept"
+completes(false, true)
+effect = "wrong group"
+completes(false, true)
+effect = "close"
+completes(true)
+completes(false)
+os.clock = clock
+done.stop()

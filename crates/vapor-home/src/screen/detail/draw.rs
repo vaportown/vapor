@@ -5,13 +5,14 @@ use super::*;
 use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
 use crate::view::Tap;
-use vapor_proto::home::{Moment, MomentKind};
+use vapor_proto::home::{Moment, MomentKind, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
 /// Wrap once per width and update. Each keystroke visits only the visible rows.
 #[derive(Default)]
 pub(super) struct Cache {
     stamp: Option<(u64, u64, Page, u16)>,
+    prompt: Option<(String, Option<String>)>,
     work: Vec<Card>,
     rows: Vec<(Tone, String)>,
 }
@@ -31,8 +32,8 @@ impl Cache {
             .extend(wrap(text, width, 0).into_iter().map(|s| (Tone::Text, s)));
     }
 
-    /// The request version is fixed for this reader. Changes elsewhere
-    /// on the screen mustn't rewrap a long message on every feed update.
+    /// The same request can gain a hint or an answer receipt. An update
+    /// in a different session mustn't rewrap this whole message.
     fn read_message(
         &mut self,
         session: &Session,
@@ -43,10 +44,14 @@ impl Cache {
     ) {
         let recent = home.recent(&session.id);
         let seq = recent.map_or(0, |r| r.seq);
-        let stamp = (u64::from(need.is_some()), seq, Page::Latest, width);
-        if self.stamp == Some(stamp) {
+        let stamp = (0, seq, Page::Latest, width);
+        let prompt = need.map(|n| (&n.text, &n.detail));
+        if self.stamp == Some(stamp)
+            && self.prompt.as_ref().map(|(text, detail)| (text, detail)) == prompt
+        {
             return;
         }
+        self.prompt = prompt.map(|(text, detail)| (text.clone(), detail.clone()));
         self.stamp = Some(stamp);
         self.rows.clear();
         let width = usize::from(width).saturating_sub(1);
@@ -79,6 +84,7 @@ impl Cache {
         let version = match page {
             Page::Latest
                 if matches!(session.state, SessionState::Working | SessionState::Done)
+                    && session.turn_end.is_none()
                     && recent
                         .is_some_and(|r| r.moments.iter().any(|m| m.kind == MomentKind::Said)) =>
             {
@@ -113,8 +119,12 @@ impl Cache {
                 let current = matches!(
                     session.state,
                     SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
-                );
-                if current {
+                ) || session.state == SessionState::Done
+                    && session.turn_end.is_some();
+                if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
+                {
+                    self.words("Pull requests", &session.summary, width);
+                } else if current && session.state != SessionState::Done {
                     if let Some(need) = tiles::need(session, home) {
                         self.words("Needs you", &need.text, width);
                         if let Some(detail) = &need.detail {
@@ -221,7 +231,8 @@ fn status(session: &Session) -> &'static str {
         SessionState::Working => "Working",
         SessionState::NeedsYou => "Needs you",
         SessionState::WaitingForUsage { .. } => "Waiting for usage",
-        SessionState::Done => "Done",
+        SessionState::Done if session.finished() => "Done",
+        SessionState::Done => session.turn_end.map_or("Idle", |end| end.label()),
         SessionState::Closed => "Closed",
     }
 }
@@ -241,7 +252,11 @@ impl Screen {
     }
 
     pub(in crate::screen) fn draw_detail(&mut self) {
-        let mut cx = self.reply_cx();
+        if self.replies.finished() {
+            return self.draw_finished();
+        }
+        let cx = self.reply_cx();
+        let input = self.reply_rows(cx);
         let margin = self.columns.conversation();
         let region = if self.columns.side.is_some() {
             Region::Side
@@ -250,10 +265,6 @@ impl Screen {
         };
         let reader = self.replies.reader.as_mut().unwrap();
         let session = self.home.session(&reader.id);
-        let question = reader.request(&self.home);
-        let draft = &self.replies.drafts[&reader.id];
-        cx.focused = draft.pending.is_none();
-        let voice = &self.replies.voice;
         let narrow = margin.width < 46;
         let mut header = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];
         let attachment = session.and_then(|s| crate::sessions::attachment(&self.home, &s.id));
@@ -298,6 +309,7 @@ impl Screen {
                 ..model
             });
             if reader.page == Page::Latest && reader.from_request.is_some() {
+                let question = reader.request(&self.home);
                 reader
                     .cache
                     .read_message(s, &self.home, question, reader.preview, cx.width);
@@ -309,6 +321,116 @@ impl Screen {
             head.push(Line::new("session", header));
             reader.cache = Cache::default();
         }
+        let bottom = self.rows.saturating_sub(input.len() as u16);
+        let top = bottom.min(head.len() as u16 + 1);
+        reader.height = usize::from(bottom - top);
+        reader.lines = reader.cache.rows.len();
+        reader.scroll(0);
+        let pages = [
+            (Page::Latest, "Latest", "latest"),
+            (Page::History, "History", "history"),
+            (Page::Activity, "Activity", "activity"),
+        ];
+        let compact = cx.width < 35;
+        let tabs = pages.map(|(page, label, tap)| {
+            let label = if compact && page == Page::Activity {
+                "Log"
+            } else {
+                label
+            };
+            let tone = if reader.page == page {
+                Tone::On
+            } else {
+                Tone::Dim
+            };
+            Piece::tap(
+                tone,
+                if compact {
+                    format!("{label} ")
+                } else {
+                    format!(" {label} ")
+                },
+                tap,
+            )
+        });
+        let mut navigation = Vec::new();
+        if reader.lines > reader.height {
+            navigation.push(Piece::tap(Tone::Text, " ↑ ", "previous"));
+            if !narrow {
+                navigation.push(Piece::new(
+                    Tone::Dim,
+                    format!(
+                        "{}–{} / {}",
+                        reader.offset + 1,
+                        (reader.offset + reader.height).min(reader.lines),
+                        reader.lines
+                    ),
+                ));
+            }
+            navigation.push(Piece::tap(Tone::Text, " ↓ ", "next"));
+        }
+        head.push(Line::new("pages", tabs.into()).right(navigation));
+        let mut add = |y, line| self.frame.foot(region, margin, y, (Which::Sessions, line));
+        for (y, line) in (0..top).zip(head) {
+            add(y, line);
+        }
+        for (y, (tone, text)) in (top..bottom).zip(reader.cache.rows.iter().skip(reader.offset)) {
+            add(y, words(*tone, text));
+        }
+        // The reply field stays mounted. Only use rows left after the conversation.
+        if let Some(card) = attachment {
+            let visible = reader
+                .lines
+                .saturating_sub(reader.offset)
+                .min(reader.height);
+            let free = reader.height - visible;
+            let room = crate::views::conversation_room(free);
+            let rows = crate::views::compact(card, margin.width.into(), room);
+            let start = bottom.saturating_sub(rows.len() as u16);
+            for (y, mut line) in (start..bottom).zip(rows) {
+                line.tap = Some(Tap(format!("{OPEN}{}", card.subject.key())));
+                line.key = format!("{OPEN}{}/{}", card.subject.key(), line.key);
+                add(y, line);
+            }
+        }
+        for (y, line) in (bottom..self.rows).zip(input) {
+            add(y, line);
+        }
+        self.detail_visible(region, session.map(|s| s.id.clone()));
+    }
+
+    /// [queue.changed] Reading the words behind a request never opens a reply field.
+    /// A separate draft belongs to the session and can outlive this request.
+    fn reply_rows(&self, mut cx: Cx) -> Vec<Line> {
+        let reader = self.replies.reader.as_ref().unwrap();
+        let narrow = cx.width < 46;
+        let available = self.away.is_none() && !self.missed;
+        let question = reader.request(&self.home);
+        let review = || {
+            Piece::tap(
+                Tone::On,
+                if narrow {
+                    " Review request "
+                } else {
+                    " Ctrl+G Review request "
+                },
+                "question",
+            )
+        };
+        if reader.from_request.is_some() {
+            if !available {
+                return vec![words(Tone::Caution, "Offline. Reconnecting…")];
+            }
+            return if question.is_some() {
+                vec![Line::new("buttons", Vec::new()).right(vec![review()])]
+            } else {
+                Vec::new()
+            };
+        }
+        let session = self.home.session(&reader.id);
+        let draft = &self.replies.drafts[&reader.id];
+        cx.focused = draft.pending.is_none();
+        let voice = &self.replies.voice;
         let field = voice.shown(&draft.field);
         let mut input =
             field
@@ -323,7 +445,6 @@ impl Screen {
             }
         }
         let timing = session.and_then(|s| reader.timing(s));
-        let available = self.away.is_none() && !self.missed;
         let notice = if self.paste_notice.is_some() {
             "Paste interrupted"
         } else if !available {
@@ -408,15 +529,7 @@ impl Screen {
                     ));
                 }
                 if available && question.is_some() {
-                    buttons.push(Piece::tap(
-                        Tone::On,
-                        if narrow {
-                            " Review request "
-                        } else {
-                            " Ctrl+G Review request "
-                        },
-                        "question",
-                    ));
+                    buttons.push(review());
                 } else if available && let Some(timing) = timing {
                     if session.is_some_and(|s| reader.steer(s)) {
                         buttons.push(Piece::tap(
@@ -468,89 +581,19 @@ impl Screen {
                 input.push(Line::new("buttons", label).right(buttons));
             }
         }
-        let bottom = self.rows.saturating_sub(input.len() as u16);
-        let top = bottom.min(head.len() as u16 + 1);
-        reader.height = usize::from(bottom - top);
-        reader.lines = reader.cache.rows.len();
-        reader.scroll(0);
-        let pages = [
-            (Page::Latest, "Latest", "latest"),
-            (Page::History, "History", "history"),
-            (Page::Activity, "Activity", "activity"),
-        ];
-        let compact = cx.width < 35;
-        let tabs = pages.map(|(page, label, tap)| {
-            let label = if compact && page == Page::Activity {
-                "Log"
-            } else {
-                label
-            };
-            let tone = if reader.page == page {
-                Tone::On
-            } else {
-                Tone::Dim
-            };
-            Piece::tap(
-                tone,
-                if compact {
-                    format!("{label} ")
-                } else {
-                    format!(" {label} ")
-                },
-                tap,
-            )
-        });
-        let mut navigation = Vec::new();
-        if reader.lines > reader.height {
-            navigation.push(Piece::tap(Tone::Text, " ↑ ", "previous"));
-            if !narrow {
-                navigation.push(Piece::new(
-                    Tone::Dim,
-                    format!(
-                        "{}–{} / {}",
-                        reader.offset + 1,
-                        (reader.offset + reader.height).min(reader.lines),
-                        reader.lines
-                    ),
-                ));
-            }
-            navigation.push(Piece::tap(Tone::Text, " ↓ ", "next"));
-        }
-        head.push(Line::new("pages", tabs.into()).right(navigation));
-        let mut add = |y, line| self.frame.foot(region, margin, y, (Which::Sessions, line));
-        for (y, line) in (0..top).zip(head) {
-            add(y, line);
-        }
-        for (y, (tone, text)) in (top..bottom).zip(reader.cache.rows.iter().skip(reader.offset)) {
-            add(y, words(*tone, text));
-        }
-        // The reply field stays mounted. Only use rows left after the conversation.
-        if let Some(card) = attachment {
-            let visible = reader
-                .lines
-                .saturating_sub(reader.offset)
-                .min(reader.height);
-            let free = reader.height - visible;
-            let room = crate::views::conversation_room(free);
-            let rows = crate::views::compact(card, margin.width.into(), room);
-            let start = bottom.saturating_sub(rows.len() as u16);
-            for (y, mut line) in (start..bottom).zip(rows) {
-                line.tap = Some(Tap(format!("{OPEN}{}", card.subject.key())));
-                line.key = format!("{OPEN}{}/{}", card.subject.key(), line.key);
-                add(y, line);
-            }
-        }
-        for (y, line) in (bottom..self.rows).zip(input) {
-            add(y, line);
-        }
+        input
+    }
+
+    pub(super) fn detail_visible(&mut self, region: Region, session: Option<String>) {
         if region == Region::Main {
             self.watch(InView {
-                sessions: session.into_iter().map(|s| s.id.clone()).collect(),
+                drafts: self.replies.protected_sessions(),
+                sessions: session.iter().cloned().collect(),
                 rows: Vec::new(),
                 detail: session.is_some(),
             });
         } else {
-            self.side.shown = session.map(|s| (Which::Sessions, s.id.clone()));
+            self.side.shown = session.map(|id| (Which::Sessions, id));
             self.shade();
         }
     }

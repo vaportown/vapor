@@ -1368,6 +1368,38 @@ fn notification_context_opens_the_reader_without_answering() {
     }
 }
 
+// [queue.unsure] Hints and delivery status can arrive without a replacement
+// prompt or any change in the transcript.
+#[test]
+fn notification_context_refreshes_the_same_request_as_the_client_reports_more() {
+    let mut home = dialog("The tests finished.");
+    let change = |home: &Home| {
+        FromDaemon::Event(HomeEvent::Change(Box::new(vapor_proto::home::HomeChange {
+            version: home.version,
+            needs: Some(home.needs.clone()),
+            ..Default::default()
+        })))
+    };
+    home.needs[0].text = "Choose a build.".into();
+    home.needs[0].detail = Some("Waiting for controls.".into());
+    let mut screen = at_the_queue(
+        (60, 24),
+        FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+    );
+    let (col, row) = place(screen.frame(), "Read message").unwrap();
+    screen.input(Input::Tap { col, row }, 3_000);
+    assert!(place(screen.frame(), "Waiting for controls.").is_some());
+    home.version += 1;
+    home.needs[0].detail = Some("Possible question · Debug or release?".into());
+    screen.daemon(change(&home), 4_000);
+    assert!(place(screen.frame(), "Possible question · Debug or release?").is_some());
+    home.version += 1;
+    home.needs[0].text = "Confirming your answer.".into();
+    screen.daemon(change(&home), 5_000);
+    assert!(place(screen.frame(), "Confirming your answer.").is_some());
+    assert!(place(screen.frame(), "Choose a build.").is_none());
+}
+
 // [sessions.open] [screen.widths] The first feed carries a preview.
 // Selecting the reader asks for the whole update, even on a narrow screen.
 #[test]
@@ -3183,6 +3215,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
         let sessions = vec!["s0".to_owned()];
         let rows = Vec::new();
         assert!(asked(&mut screen).contains(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false

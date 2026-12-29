@@ -2292,6 +2292,14 @@ impl Inbox {
         })
     }
 
+    /// The line and sender that hold the editor, including while the paste waits.
+    pub(crate) fn current_message(&self) -> Option<&InboxMessage> {
+        self.typing
+            .as_ref()
+            .map(|t| &t.message)
+            .or_else(|| self.waiting.front())
+    }
+
     pub(crate) fn next_is_btw(&self) -> bool {
         self.waiting.front().is_some_and(|message| {
             message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
@@ -6600,6 +6608,76 @@ mod tests {
             );
             inbox.offer(message(INBOX_ID, "Check lint failed."));
             assert_eq!(blind(&mut inbox, last), settled(INBOX_ID, expected));
+        }
+    }
+
+    // [queue.answer-once] Unread output cannot confirm delivery or allow another Enter.
+    #[test]
+    fn an_unread_working_frame_waits_for_a_receipt_without_a_second_enter() {
+        for next in [
+            "working",
+            "busy draft",
+            "idle",
+            "draft",
+            "dialog",
+            "typing",
+            "typed during work",
+            "late",
+            "expired",
+        ] {
+            let (mut inbox, start, entered) = inbox_entered();
+            let at = entered + Duration::from_millis(5);
+            let working = Observed {
+                working: true,
+                ..quiet(start, at)
+            };
+            let modes = TermModes::default();
+            assert_eq!(
+                inbox.tick_frame(working, &modes, false, &mut |_| unreachable!()),
+                InboxAction::Nothing
+            );
+            assert_eq!(
+                inbox.tick_frame(
+                    drafted(start, at + ENTER_DELAY),
+                    &modes,
+                    false,
+                    &mut |_| unreachable!()
+                ),
+                InboxAction::Nothing
+            );
+            let later = entered + ANSWER_GRACE;
+            let frame = match next {
+                "working" => Observed {
+                    working: true,
+                    ..quiet(start, later)
+                },
+                "busy draft" => turn(start, later),
+                "idle" => quiet(start, later),
+                "draft" => drafted(start, later),
+                "dialog" => Observed {
+                    clear_to_submit: false,
+                    ..quiet(start, later)
+                },
+                "typing" => Observed {
+                    last_typed_ms: Some(working.now_ms),
+                    ..quiet(start, later)
+                },
+                "typed during work" => Observed {
+                    working: true,
+                    last_typed_ms: Some(working.now_ms),
+                    ..quiet(start, later)
+                },
+                _ => quiet(start, entered + Duration::from_secs(90)),
+            };
+            let expected = match next {
+                "working" | "idle" => InboxSettle::SENT,
+                _ => INBOX_UNCONFIRMED,
+            };
+            assert_eq!(
+                inbox.tick_frame(frame, &modes, next != "expired", &mut |_| unreachable!()),
+                settled(INBOX_ID, expected),
+                "{next}"
+            );
         }
     }
 

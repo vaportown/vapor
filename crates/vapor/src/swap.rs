@@ -113,7 +113,9 @@ use crate::autopilot::{
     INBOX_PERSON_QUIET_MS, Inbox, InboxAction, Observed, Pace, ScreenQuestion, Status,
     StatusTracker, TermModes,
 };
-use crate::followup::{AutoFollowup, FollowupAction, FollowupFrame, TurnRead, TurnSnapshot};
+use crate::followup::{
+    AutoFollowup, FinishCheck, FollowupAction, FollowupFrame, TurnRead, TurnSnapshot,
+};
 use crate::host_tty::{self, RawModeGuard, TermSize};
 use crate::session_approval::{Policy as SessionPolicy, ReviewRoute, SessionApproval};
 use crate::shared::label;
@@ -133,6 +135,8 @@ pub type FollowupJudgeResult = Result<
     String,
 >;
 type FollowupJudgeFn = Arc<dyn Fn(&str) -> FollowupJudgeResult + Send + Sync>;
+type AnswerCallback = Box<dyn Fn(SessionId, vapor_proto::work::Answer) + Send + Sync>;
+type FinishCallback = Box<dyn Fn(SessionId, vapor_proto::work::Completion) + Send + Sync>;
 
 const SCREEN_SCROLLBACK: usize = 256;
 /// Prompt delivery waits, in steps of [`Pace::enter_delay`]: at most this long for typed text
@@ -3229,6 +3233,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     judge: Option<JudgeFn>,
     /// Decides post-turn follow-ups in place of the configured judges. For tests.
     followup_judge: Option<FollowupJudgeFn>,
+    on_answer: Option<AnswerCallback>,
+    on_finished: Option<FinishCallback>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_claude_signed_out: Option<ClaudeSignedOutCallback>,
     open_in: Option<OpenIn>,
@@ -3328,6 +3334,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             check_network: None,
             judge: None,
             followup_judge: None,
+            on_answer: None,
+            on_finished: None,
             on_claim_reset: None,
             on_claude_signed_out: None,
             open_in: None,
@@ -3462,6 +3470,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         F: Fn(&str) -> FollowupJudgeResult + Send + Sync + 'static,
     {
         self.followup_judge = Some(Arc::new(f));
+        self
+    }
+
+    /// Send local Work suggestions from a verified answer to the session's host.
+    #[must_use]
+    pub fn on_followup_answer(
+        mut self,
+        report: impl Fn(SessionId, vapor_proto::work::Answer) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_answer = Some(Box::new(report));
+        self
+    }
+
+    /// [sessions.open] Report a verified final reply to this session's host.
+    #[must_use]
+    pub fn on_finished_answer(
+        mut self,
+        callback: impl Fn(SessionId, vapor_proto::work::Completion) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_finished = Some(Box::new(callback));
         self
     }
 
@@ -4287,6 +4315,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             allow_live_followup,
         );
         let mut followup = AutoFollowup::new(true, turns.followups, history_ms, self.config.pace);
+        followup.capture_answers(self.on_answer.is_some());
+        followup.capture_finished(
+            self.on_finished.is_some() && !adopted && self.opens().is_none() && !self.config.worker,
+        );
         struct CancelOnDrop(Option<Arc<AtomicBool>>);
         impl CancelOnDrop {
             fn cancel(&mut self) {
@@ -6856,6 +6888,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 link.receive(&mut inbox);
             }
             let was_quiet = continuation.is_quiet();
+            // An inbox message may cancel a probe before this frame is reviewed.
+            let was_checking_route = network.checking_route();
             let network_owner = (active.started, input_at_detection, policy.revision);
             if let Some(check) = self.check_network.as_deref()
                 && (view.network != network::Frame::Other || network.pending())
@@ -6993,6 +7027,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && !at_work(view.classification)
                 && !tracker.is_working()
                 && typed_ago.is_none();
+            let allows_review = view.allows_review(was_checking_route || network.checking_route());
             let inbox_no_dialogs_base = !reserved
                 && !verifying_handoff
                 && !router.has_draft()
@@ -7049,26 +7084,61 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
                 };
                 let waiting_for_enter = inbox.needs_enter().is_some();
+                if no_dialogs_or_block
+                    && !inbox.typing()
+                    && let Some(message) = inbox.current_message()
+                {
+                    followup.yield_to_message(message);
+                }
                 if current && inbox_seen.at_empty_prompt {
                     tracker.unverified_draft(false);
                 }
                 match inbox.tick_frame(inbox_seen, &active.modes, current, &mut inbox_draft_shown) {
                     InboxAction::Type(bytes) => {
-                        match active.send_turn_while(&bytes, &router, input_at_detection, || {
-                            inbox.write_current(Instant::now(), unix_ms(SystemTime::now()))
-                        }) {
-                            Ok(true) => {
-                                inbox.written(Instant::now());
-                                if let Some(text) = inbox.needs_enter() {
-                                    followup.watch(text, router.typing().generation);
+                        // The next transcript may already be the reply to this message.
+                        // Inspect the last answer before the first byte goes in.
+                        if inbox.needs_enter().is_some()
+                            && let Some(message) = inbox.current_message()
+                            && followup.before_message(
+                                message,
+                                FollowupFrame {
+                                    seen,
+                                    policy,
+                                    selection_generation: router.typing().generation,
+                                    blocked: !no_dialogs_or_block || !allows_review,
+                                    idle_non_modal: no_dialogs_or_block && allows_review,
+                                    screen_settled: current,
+                                    screen_epoch: active.screen.screen_epoch(),
+                                },
+                                &mut || match failures.read_completed_turn(active.last_change) {
+                                    CompletedTurnRead::Found(turn) => TurnRead::Ready(turn.into()),
+                                    CompletedTurnRead::Pending => TurnRead::Pending,
+                                    _ => TurnRead::None,
+                                },
+                            )
+                        {
+                            inbox.withheld();
+                        } else {
+                            match active.send_turn_while(
+                                &bytes,
+                                &router,
+                                input_at_detection,
+                                || inbox.write_current(Instant::now(), unix_ms(SystemTime::now())),
+                            ) {
+                                Ok(true) => {
+                                    inbox.written(Instant::now());
+                                    if let Some(text) = inbox.needs_enter() {
+                                        followup.watch(text, router.typing().generation);
+                                    }
+                                    self.note_reply(&inbox);
                                 }
-                                self.note_reply(&inbox);
+                                Ok(false) => inbox.withheld(),
+                                Err(_) => inbox.write_failed(),
                             }
-                            Ok(false) => inbox.withheld(),
-                            Err(_) => inbox.write_failed(),
                         }
                     }
                     InboxAction::Settled { id, outcome } => {
+                        followup.message_settled(&id, outcome);
                         // Only the transition out of a live paste can raise this
                         // notice. Replaying its receipt must not put it back.
                         if waiting_for_enter
@@ -7095,11 +7165,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let followup_blocked = verifying_handoff
                     || tracker.hold_kind().is_some()
                     || rotation.phase() != RotationPhase::Running
-                    || view.approval.is_some()
-                    || view.account_copy.is_some()
-                    || view.folder_question.is_some()
-                    || view.model_change
-                    || view.dialog.is_some()
+                    || !allows_review
                     || active.blocked_handoff.is_some()
                     || active.readings.offers_paid_usage(&active.screen)
                     || router.has_draft()
@@ -7109,11 +7175,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     || continuation.typing()
                     || inbox.typing()
                     || (!followup.typing() && inbox.holding());
-                let idle_non_modal = view.approval.is_none()
-                    && view.folder_question.is_none()
-                    && view.account_copy.is_none()
-                    && !view.model_change
-                    && view.dialog.is_none()
+                let idle_non_modal = allows_review
                     && is_limit_state(view.classification).is_none()
                     && !active.readings.offers_paid_usage(&active.screen);
                 if let Some(recorder) = &mut recovery {
@@ -7166,17 +7228,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let screen_settled = active.editor_current();
                 let followup_typing = router.typing();
                 let mut read_turn = || match failures.read_completed_turn(active.last_change) {
-                    CompletedTurnRead::Found(turn) => TurnRead::Ready(TurnSnapshot {
-                        id: turn.id,
-                        at_ms: turn.at_ms,
-                        earlier_requests: turn.earlier_requests,
-                        user_prompt: turn.user_prompt,
-                        assistant_response: turn.assistant_response,
-                        recent_turns: turn.recent_turns,
-                        from_screen_tail: false,
-                        has_active_background: turn.has_active_background,
-                        has_pending_question: turn.has_pending_question,
-                    }),
+                    CompletedTurnRead::Found(turn) => TurnRead::Ready(turn.into()),
                     CompletedTurnRead::Pending => TurnRead::Pending,
                     CompletedTurnRead::NotCompleted => TurnRead::None,
                     CompletedTurnRead::NoTranscript => {
@@ -7211,16 +7263,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     vapor_core::followup::followup_floor(prompt, &floor_facts)
                 };
                 let mut followup_draft_shown = |text: &str| draft_shown(text);
+                let frame = FollowupFrame {
+                    seen,
+                    policy,
+                    selection_generation: followup_typing.generation,
+                    blocked: reserved || followup_blocked,
+                    idle_non_modal,
+                    screen_settled,
+                    screen_epoch: active.screen.screen_epoch(),
+                };
                 let action = followup.tick(
-                    FollowupFrame {
-                        seen,
-                        policy,
-                        selection_generation: followup_typing.generation,
-                        blocked: reserved || followup_blocked,
-                        idle_non_modal,
-                        screen_settled,
-                        screen_epoch: active.screen.screen_epoch(),
-                    },
+                    frame,
                     active.provider,
                     &context.facts.cwd,
                     context.followup_goal(),
@@ -7229,6 +7282,85 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     &mut check_floor,
                     &mut followup_draft_shown,
                 );
+                if let (Some(report), Some(answer)) = (&self.on_answer, followup.take_answer()) {
+                    report(self.config.session_id.clone(), answer);
+                }
+                // [sessions.open] The judge says only that this turn is done.
+                // The host checks durable work and ownership separately.
+                if let Some(report) = &self.on_finished
+                    && followup.checking_finish()
+                {
+                    let input = router.arrived();
+                    let recipient = inbox_link.and_then(|link| link.inbox_recipient.as_ref());
+                    let quiet = inbox_no_dialogs_base
+                        && inbox_child != 0
+                        && !awaiting_codex_launch
+                        && active.started == first_start
+                        && active.keeper.is_none()
+                        && active.redraw_restore.is_none()
+                        && active.turn_over()
+                        && active.native_activity() == SessionActivity::Idle
+                        && !at_work(view.classification)
+                        && !view.asks()
+                        && !view.working_question
+                        && !view.recap_card
+                        && !shows_draft(to_vt_provider(active.provider), &active.screen)
+                        && tracker.notice().is_none()
+                        && questions.is_quiet()
+                        && approver.is_quiet()
+                        && continuation.is_quiet()
+                        && inbox.is_quiet()
+                        && recipient.is_some_and(|r| r.quiet_for_finish())
+                        && pending_output.is_none()
+                        && pending_pty.is_none()
+                        && pending_handoff.is_none()
+                        && rotation.queued_prompts().is_empty()
+                        && park.is_none()
+                        && limit == LimitLatch::default()
+                        && limit_input.is_none()
+                        && active.editor_current()
+                        && followup_typing.current()
+                        && input.current();
+                    let activity = quiet.then_some((input.generation, active.absorbed_reads));
+                    let mut checked = frame;
+                    checked.seen.now = Instant::now();
+                    match followup.finish_check(checked, activity) {
+                        Some(FinishCheck::Start) => {
+                            if !idle_transcript.begin_finish(
+                                &mut failures,
+                                active.last_change,
+                                now,
+                                self.config.pace,
+                            ) {
+                                followup.transcript_changed(now);
+                            }
+                        }
+                        Some(FinishCheck::Verify(proof)) => {
+                            if let Some(link) = inbox_link
+                                && let Some(latest) =
+                                    idle_transcript.final_turn(&mut failures, active.last_change)
+                                && let Some(completion) = proof.candidate(&latest)
+                                && active.allows(&mut pending_output, |s| {
+                                    s.followup_turns
+                                        && s.approvals.max_auto_followups == turns.followups
+                                }) == Allowed::Yes
+                            {
+                                link.receive(&mut inbox);
+                                self.approval_control.if_current(policy, || {
+                                    if inbox.is_quiet()
+                                        && recipient.is_some_and(|r| r.quiet_for_finish())
+                                        && !router.has_draft()
+                                        && input.current()
+                                        && active.editor_current()
+                                    {
+                                        report(self.config.session_id.clone(), completion);
+                                    }
+                                });
+                            }
+                        }
+                        None => {}
+                    }
+                }
                 if !followup.judging() {
                     followup_cancel.cancel();
                 }
@@ -7337,7 +7469,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                         if inbox.holding() {
-                            followup.withheld();
+                            followup.inbox_preempted_paste(inbox.current_message());
                         } else {
                             let sent = self.approval_control.if_current(policy, || {
                                 active.send_turn_if(&bytes, || {
@@ -10456,6 +10588,18 @@ impl ScreenView {
             && tracker.hold_kind().is_none()
     }
 
+    // Codex can show an empty editor before it records the interrupted turn.
+    // Only network recovery can retry it. The last saved reply may be older.
+    fn allows_review(&self, checking_route: bool) -> bool {
+        !checking_route
+            && self.network == network::Frame::Other
+            && self.approval.is_none()
+            && self.folder_question.is_none()
+            && self.account_copy.is_none()
+            && !self.model_change
+            && self.dialog.is_none()
+    }
+
     fn person_question(&self) -> bool {
         self.dialog == Some(vapor_vt::ClientDialog::Question)
     }
@@ -11531,8 +11675,12 @@ impl FailureReader {
     /// complete scan without a writer permits falling back to the named log
     /// or to a screen-only switch.
     fn antigravity_conversation(&self) -> Result<Option<PathBuf>, AntigravityWriterError> {
+        self.antigravity_writer(self.antigravity_files()?)
+    }
+
+    fn antigravity_files(&self) -> Result<Vec<PathBuf>, AntigravityWriterError> {
         let Some(pid) = self.child_pid else {
-            return self.antigravity_writer(Vec::new());
+            return Ok(Vec::new());
         };
         let deadline = Instant::now() + Duration::from_millis(250);
         let folder = self.agy_brain.as_deref().and_then(Path::parent);
@@ -11541,10 +11689,7 @@ impl FailureReader {
             WriterScan::Incomplete => look(),
             scan => scan,
         };
-        self.antigravity_writer(
-            scan.into_files()
-                .ok_or(AntigravityWriterError::Unverified)?,
-        )
+        scan.into_files().ok_or(AntigravityWriterError::Unverified)
     }
 
     fn antigravity_writer(
@@ -13032,6 +13177,35 @@ mod tests {
     mod second_reading;
     mod wish;
     mod worker;
+
+    // [sessions.open] An old final answer can outlive a stalled Codex turn in the rollout.
+    #[test]
+    fn a_network_interruption_cannot_reuse_the_previous_answer() {
+        let editor = |network| ScreenView {
+            network,
+            at_empty_prompt: true,
+            ..ScreenView::default()
+        };
+        assert!(editor(network::Frame::Other).allows_review(false));
+        assert!(!editor(network::Frame::Interrupted).allows_review(false));
+        assert!(!editor(network::Frame::Waiting).allows_review(false));
+    }
+
+    // [settings.now] A routing failure can leave an empty editor with no
+    // interruption banner while the wrapper checks the service.
+    #[test]
+    fn a_route_check_cannot_reuse_the_previous_answer() {
+        let editor = ScreenView {
+            network: network::Frame::Other,
+            at_empty_prompt: true,
+            ..ScreenView::default()
+        };
+        let now = Instant::now();
+        let mut recovery = network::Recovery::default();
+        assert!(editor.allows_review(recovery.checking_route()));
+        recovery.check_route((now, 1, 1), "first".into(), now, 0);
+        assert!(!editor.allows_review(recovery.checking_route()));
+    }
 
     #[test]
     fn a_session_from_the_app_can_find_its_own_cli() {
@@ -15952,6 +16126,26 @@ mod tests {
         assert!(reader.active_path().is_none());
         reader.set_native_id(Some(current));
         assert_eq!(reader.active_path().as_deref(), Some(path.as_path()));
+
+        // [sessions.open] A named log alone can be a previous conversation.
+        let locks = profile.canonicalize().unwrap().join("presence");
+        let present = locks.join(format!("{current}.lock"));
+        let other = locks.join("11111111-2222-4333-8444-000000000003.lock");
+        assert!(reader.antigravity_finish(Vec::new()).is_none());
+        assert_eq!(
+            reader.antigravity_finish(vec![present.clone()]),
+            Some(path.clone())
+        );
+        assert_eq!(
+            reader.antigravity_finish(vec![path.clone()]),
+            Some(path.clone())
+        );
+        assert!(
+            reader
+                .antigravity_finish(vec![other.clone(), path.clone()])
+                .is_none()
+        );
+        assert!(reader.antigravity_finish(vec![present, other]).is_none());
 
         // The old ID can survive /new and switching sessions. A complete
         // writer scan names the live conversation even while both files exist.
