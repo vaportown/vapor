@@ -309,19 +309,20 @@ fn a_long_draft_stays_while_it_gets_another_model() {
         let screen = &mut screen;
         for n in 0..45 {
             // Short ones don't fold.
-            screen.input(Input::Paste(format!("\nrow {n:02}")), 1_000);
+            let line = if n == 0 { "" } else { "\n" };
+            screen.input(Input::Paste(format!("{line}row {n:02}")), 1_000);
         }
         let model = |screen: &Screen| screen.saved_parts()["prompt"]["pick"].clone();
         let (written, first) = (draft(screen), model(screen));
         press(screen, Code::Tab, 2_000);
         let shown = text(screen);
         assert!(
-            shown.contains("Models") && shown.contains("row 44"),
+            shown.contains("MODELS") && shown.contains("row 44"),
             "{cols}x{rows}\n{shown}"
         );
         assert!(
-            tap_words(screen.frame(), "keep").is_some() || cols == 40,
-            "{cols}\n{shown}"
+            tap_words(screen.frame(), "keep").is_some(),
+            "{cols}x{rows}\n{shown}"
         );
         press(screen, Code::Right, 3_000);
         press(screen, Code::Tab, 4_000);
@@ -354,7 +355,7 @@ fn a_press_that_moves_the_text_goes_on_from_its_letter() {
             let screen = &mut screen;
             screen.frame();
             screen.input(
-                Input::Paste("mix quartz lamps\nwith a green one".into()),
+                Input::Paste("with a green one\nmix quartz lamps".into()),
                 1_000,
             );
             press(screen, way, 2_000);
@@ -415,10 +416,8 @@ fn a_pointer_beyond_the_text_brings_the_next_rows_at_their_own_pace() {
     let top = |screen: &mut Screen| {
         let (row, cells) = rows(screen).remove(0);
         let line: String = cells.iter().collect();
-        let number = line
-            .trim()
-            .strip_prefix("row ")
-            .and_then(|n| n.parse::<u16>().ok());
+        let number = line.split_once("row ").map(|(_, number)| number.trim());
+        let number = number.and_then(|number| number.parse::<u16>().ok());
         (row.y, number.unwrap_or_else(|| panic!("{line}")))
     };
     let (from, _) = cells(screen, "row 59");
@@ -434,9 +433,7 @@ fn a_pointer_beyond_the_text_brings_the_next_rows_at_their_own_pace() {
     assert_eq!(screen.selection.wake_at(), Some(2_360));
     screen.settle(2_360);
     assert_eq!(top(screen), (y, first - 2));
-    // Further out, more of them come, until there are none.
-    drag(screen, (from.0, 0), 2_420);
-    assert!(top(screen).1 + 3 <= first - 2, "{:?}", top(screen));
+    // They come until there are none.
     let mut times = 0;
     while let Some(due) = screen.selection.wake_at() {
         screen.settle(due);
@@ -445,9 +442,16 @@ fn a_pointer_beyond_the_text_brings_the_next_rows_at_their_own_pace() {
         assert!(times < 60);
     }
     assert_eq!(top(screen), (y, 0));
-    up(screen, (from.0, 0), 9_000);
+    up(screen, (from.0, y - 1), 9_000);
     key(screen, Code::Copy, false, 9_500);
     assert_eq!(copied(screen), [format!("{}\nr", lines[..59].join("\n"))]);
+    // Further out, more of them come at once.
+    let (from, _) = cells(screen, "row 00");
+    down(screen, from, 12_000);
+    drag(screen, (from.0, 29), 12_300);
+    assert_eq!(top(screen), (y, 5));
+    screen.settle(12_360);
+    assert_eq!(top(screen), (y, 10));
 }
 
 // [screen.select]
