@@ -14,6 +14,8 @@
 //! terminal remembers one only. One that comes back from the alternate screen without its cursor,
 //! after the terminal got another size there, can find an old line of the last rows.
 
+#![allow(unexpected_cfgs)] // Kani sets cfg(kani) for the proof below.
+
 use std::io::Write as _;
 
 use crate::VtScreen;
@@ -88,13 +90,15 @@ struct Kept {
 /// No sequence of a client is this long.
 const LONGEST: usize = 128;
 
-/// How many rows a client has drawn below its cursor. They have to stay in view, too.
+/// How many rows below its cursor belong to a client's picture. They have to stay in view, too.
+/// The blank row after its last text is one of them. Claude Code's classic renderer ends there,
+/// and one row of its output would be lost if the terminal gave up that row.
 #[must_use]
 pub fn rows_below_cursor(screen: &VtScreen) -> u16 {
     let rows = screen.grid();
     let last = rows.iter().rposition(|row| row.iter().any(|&c| c != ' '));
-    let below = last.map_or(0, |last| last.saturating_sub(screen.cursor().0));
-    u16::try_from(below).unwrap_or(u16::MAX)
+    let end = last.map_or(0, |last| (last + 1).min(rows.len() - 1));
+    u16::try_from(end.saturating_sub(screen.cursor().0)).unwrap_or(u16::MAX)
 }
 
 /// What gives the whole terminal back when the program ends without its [`Dock`], which has
@@ -969,6 +973,33 @@ mod tests {
         }
     }
 
+    /// Claude Code's classic renderer ends each row with a line feed and goes back up to its
+    /// prompt. On a smaller terminal it draws its last rows again, from the top, and expects
+    /// the others in the scrollback. It counts the blank row after its text, too.
+    #[test]
+    fn a_client_that_draws_its_last_rows_again_misses_none_of_the_others() {
+        let ended = |rows: &[String]| rows.join("\r\n") + "\r\n\x1b[2C\x1b[3A";
+        for (drawn, below) in (1..25).flat_map(|drawn| (1..6).map(move |below| (drawn, below))) {
+            let text: Vec<String> = (1..=drawn).map(|row| format!("row {row}")).collect();
+            let mut client = VtScreen::new(usize::from(ALL), COLS, 99);
+            let mut terminal = client.clone();
+            let (mut dock, mut out) = (Dock::default(), Vec::new());
+            client.feed(ended(&text).as_bytes());
+            dock.pass(ended(&text).as_bytes(), &mut out);
+            let lines = vec!["below".to_owned(); below];
+            dock.keep(SIZE, rows_below_cursor(&client), &lines, false, &mut out);
+
+            let left = usize::from(ALL - dock.rows());
+            let erased = "\x1b[2K\x1b[1B".repeat(left);
+            let again = ended(&text[text.len().saturating_sub(left - 1)..]);
+            dock.pass(format!("\x1b[H{erased}\x1b[H{again}").as_bytes(), &mut out);
+            terminal.feed(&out);
+            let all = terminal.tail_text(99);
+            let rows: Vec<&str> = all.lines().filter(|row| row.starts_with("row")).collect();
+            assert_eq!(rows, text, "{below} rows below");
+        }
+    }
+
     #[test]
     fn a_program_that_ends_at_once_can_give_the_terminal_back() {
         for (output, lines) in [
@@ -1217,15 +1248,20 @@ mod tests {
             let mut out = Vec::new();
             dock.keep(SIZE, rows_below_cursor(&client), &lines(), false, &mut out);
             terminal.feed(&out);
-            client.resize(usize::from(LEFT), COLS);
             let left = usize::from(LEFT);
             prop_assert_eq!(&terminal.visible_lines()[left..], &lines()[..]);
             if alternate {
                 // The client draws all of this one again.
                 prop_assert_eq!(terminal.cursor(), (at.0.min(left) - 1, at.1 - 1));
             } else {
-                prop_assert_eq!(picture(&terminal, left), picture(&client, left));
-                prop_assert_eq!(terminal.scrollback_len(), client.scrollback_len());
+                // The cursor and the blank row after the text stay in view.
+                let gone = terminal.scrollback_len();
+                prop_assert_eq!(gone, at.0.max(rows + 1).saturating_sub(left));
+                let row = (at.0 - 1).saturating_sub(gone);
+                prop_assert_eq!(terminal.cursor(), (row, at.1 - 1));
+                let drawn: Vec<String> = (1..=rows).map(|row| format!("row {row}")).collect();
+                let all = terminal.tail_text(99);
+                prop_assert_eq!(all.lines().take(rows).collect::<Vec<_>>(), drawn);
             }
 
             let mut out = Vec::new();

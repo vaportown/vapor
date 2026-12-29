@@ -1,7 +1,7 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""Prove the trial's exit status without fetching Rex or starting any clients."""
+"""Prove the trial's exit status and its terminal without fetching Rex or starting any clients."""
 import contextlib
 import io
 from pathlib import Path
@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import run
+from terminal import Screen
 
 
 class TrialExit(unittest.TestCase):
@@ -58,6 +59,18 @@ class TrialExit(unittest.TestCase):
         code, result = self.trial(1)
         self.assertEqual(code, 0)
         self.assertTrue(result.startswith("FAIL"), result)
+
+
+class TrialTerminal(unittest.TestCase):
+    def test_only_the_rows_of_a_region_scroll(self):
+        screen = Screen(cols=6, rows=5)
+        screen.feed("\x1b[5;1Hbelow\x1b7\x1b[1;4r")
+        self.assertEqual((screen.x, screen.y), (0, 0))
+        screen.feed("\r\n".join(str(n) for n in range(1, 8)) + "\x1b[9B")
+        self.assertEqual(screen.text(), "4\n5\n6\n7\nbelow\n")
+        self.assertEqual(screen.y, 3)
+        screen.feed("\x1bD\x1b[r\x1b8!")
+        self.assertEqual(screen.text(), "5\n6\n7\n\nbelow!\n")
 
 
 if __name__ == "__main__":
