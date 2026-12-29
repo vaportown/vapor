@@ -1851,6 +1851,100 @@ async fn a_queue_warning_expires_even_when_auto_merge_stays_enabled() {
     assert_eq!(world.claim("w1").await, None);
 }
 
+// [land.commit] Withdrawal schedules recall before applying the new head.
+// The queue information from that poll remains valid if recall goes offline.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_tracks_a_queue_exit_on_the_same_poll_as_a_new_head() {
+    for queued in [false, true] {
+        let (mut world, record, id) = pending_queue_warning().await;
+        let prior = world.phase(&record).1;
+        assert!(prior.contains("Take it out of the queue"));
+        world.review("w1", SHA_A, "main").await;
+        world.forge.head(SHA_B, Bucket::Pending);
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().in_merge_queue = queued);
+        world.tick().await;
+        let db = world.state.vapor_store().unwrap();
+        let row = db.landing(&id).unwrap().unwrap();
+        assert!(!row.merge);
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        assert_eq!(row.merge_sha.as_deref(), Some(SHA_A));
+        assert_eq!(row.next_poll, Some(world.now));
+        assert_eq!(row.queue_warning.is_some(), queued);
+        assert_eq!(world.phase(&record).1 == prior, queued);
+        world.forge.set(|a| a.pr = Err("offline".into()));
+        world.tick().await;
+        let row = db.landing(&id).unwrap().unwrap();
+        assert_eq!(row.recall_failures, 1);
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        let saved = serde_json::from_str::<LandingState>(&row.state_json).unwrap();
+        assert_eq!(saved.in_merge_queue, queued);
+        assert_eq!(world.phase(&record).1 == prior, queued);
+        let (_, list) = world.call("GET", "/v1/landings", None).await;
+        assert_eq!(list.contains(&prior), queued, "{list}");
+        let (key, _) = world.claim("w1").await.unwrap();
+        if queued {
+            assert!(key.starts_with("landing-queue/"));
+        } else {
+            assert!(key.starts_with("landing-recall/") && key.contains("/review-"));
+        }
+    }
+}
+
+// [land.commit] Cancellation can preempt an in-flight poll. Recall reads
+// the forge again and may find a new entry or fail to get an answer.
+#[tokio::test(start_paused = true)]
+async fn a_queue_warning_tracks_a_queue_exit_while_the_reader_cancels() {
+    for reentered in [false, true] {
+        let (mut world, record, id) = pending_queue_warning().await;
+        let old = world.inbox(&record)[0].id.clone();
+        let prior = world.phase(&record).1;
+        world.review("w1", SHA_A, "main").await;
+        let (began, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        world.forge.set(|a| {
+            a.pr.as_mut().unwrap().in_merge_queue = false;
+            // The final read of the poll sees the exit before recall starts.
+            a.lookup_gate = Some((began.clone(), release.clone()));
+        });
+        world.now += 60;
+        let (state, now) = (world.state.clone(), world.now);
+        let tick = tokio::spawn(async move { state.landing_tick(now).await });
+        began.notified().await;
+        let (status, body) = world
+            .call("DELETE", &format!("/v1/landings/{id}"), None)
+            .await;
+        assert_eq!(status, 202, "{body}");
+        world.forge.set(|a| {
+            if reentered {
+                a.pr.as_mut().unwrap().in_merge_queue = true;
+            } else {
+                a.pr = Err("offline".into());
+            }
+        });
+        release.notify_one();
+        tick.await.unwrap().unwrap();
+        let row = world
+            .state
+            .vapor_store()
+            .unwrap()
+            .landing(&id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.merge_event.as_deref(), Some("ours"));
+        assert_eq!(row.queue_warning.is_some(), reentered);
+        assert_eq!(world.phase(&record).1 == prior, reentered);
+        let next = world.claim("w1").await;
+        if reentered {
+            let (new, _) = next.expect("fresh queue entry");
+            assert!(new.starts_with("landing-queue/"));
+            assert_ne!(new, old);
+        } else {
+            assert_eq!(next, None);
+        }
+    }
+}
+
 // [land.commit] A queue exit does not authorize cancelling somebody else's request.
 #[tokio::test]
 async fn a_queue_warning_expires_when_a_different_merge_request_takes_over() {

@@ -3659,19 +3659,8 @@ impl DaemonState {
                 None
             }
         };
-        // The queue exit is certain even when the next auto-merge read
-        // must wait. Keep the receipt and the retry count.
-        if matches!(check, Ok(RecallCheck::Retry(_)))
-            && let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json)
-            && state.in_merge_queue
-        {
-            state.in_merge_queue = false;
-            if base_detail(&state.detail) == MERGE_QUEUE_WARNING {
-                state.detail.clear();
-            }
-            self.publish_landing(row, &state).await;
-            self.save_landing(&db, row, &state, now, 0, &[])?;
-            self.landing_notes().bump_changed();
+        if matches!(check, Ok(RecallCheck::Retry(_))) {
+            self.save_queue_exit(&db, row, now).await?;
         }
         match check {
             Ok(RecallCheck::Finished(answer)) => return Ok(Some(answer)),
@@ -3717,6 +3706,29 @@ impl DaemonState {
         let key = format!("landing-recall/{}/{started}", row.id);
         self.warn_recall(&db, &row.id, &key, None, "Vapor could not confirm cancellation after 120 attempts. To stop the merge, open the pull request on GitHub and choose Disable auto-merge. If it is in a merge queue, remove it from the queue.")?;
         Ok(Some(Observation::Recall(MergeRecall::Failed)))
+    }
+
+    // A retry, cancellation, or changed review can preempt the normal poll
+    // update. Publish the known exit without losing the receipt or retry count.
+    async fn save_queue_exit(
+        &self,
+        db: &VaporStore,
+        row: &LandingRow,
+        now: u64,
+    ) -> Result<(), String> {
+        if let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json)
+            && state.in_merge_queue
+        {
+            state.merge = row.merge;
+            state.in_merge_queue = false;
+            if base_detail(&state.detail) == MERGE_QUEUE_WARNING {
+                state.detail.clear();
+            }
+            self.publish_landing(row, &state).await;
+            self.save_landing(db, row, &state, now, 0, &[])?;
+            self.landing_notes().bump_changed();
+        }
+        Ok(())
     }
 
     fn clear_queue_warning(&self, db: &VaporStore, row: &LandingRow) -> Result<(), String> {
@@ -4023,6 +4035,11 @@ impl DaemonState {
             && (!pr.in_merge_queue || pr.state == PrState::Merged)
         {
             self.clear_queue_warning(db, &row)?;
+            if row.cancel_requested.is_some() {
+                // Recall can observe another entry during this same tick.
+                self.save_queue_exit(db, &row, now).await?;
+                row = db.landing(id)?.ok_or("The watch ended.")?;
+            }
         }
         // [land.commit] A new head or destination needs a fresh request.
         // Persist the withdrawal before notifying or attempting a recall.
@@ -4046,6 +4063,9 @@ impl DaemonState {
             notes.bump_changed();
             if row.merge_sha.is_some() {
                 // A due watch with merging disabled goes through recall first.
+                if !pr.in_merge_queue {
+                    self.save_queue_exit(db, &row, now).await?;
+                }
                 return Ok(());
             }
         }
