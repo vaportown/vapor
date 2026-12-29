@@ -92,7 +92,10 @@ impl Light {
                 let end = width + size as u16;
                 // The incremental writer cannot repair a terminal that expands a
                 // multi-codepoint cluster. Leave the whole cluster on its original paper.
-                if letter.chars().nth(1).is_none() {
+                // Selected letters have a paper of their own, and the light goes around them.
+                let at = spot.x + width;
+                let selected = row.selected.iter().any(|cells| cells.contains(&at));
+                if letter.chars().nth(1).is_none() && !selected {
                     spans.push(width..end);
                 }
                 width = end;
@@ -142,7 +145,11 @@ impl Canvas {
         }
         // The text field that somebody types in has the cursor, and its sign on the first row.
         let typed = frame.rows.iter().position(|row| row.cursor.is_some());
-        canvas.cursor = typed.and_then(|i| Some((frame.rows[i].cursor?, frame.rows[i].y)));
+        canvas.cursor = typed.and_then(|i| {
+            let row = &frame.rows[i];
+            let shows = row.selected.is_none();
+            Some((row.cursor.filter(|_| shows)?, row.y))
+        });
         let field = typed.map(|i| {
             let mut rows = frame.rows.iter();
             let first =
@@ -187,8 +194,25 @@ impl Canvas {
                     canvas.lights.extend(Light::new(None, spot, row, paper));
                 }
             }
+            canvas.select(row, &papers.selection);
         }
         canvas
+    }
+
+    /// Selected cells keep their letters and get another ground, also behind a line's end.
+    fn select(&mut self, row: &Row, paper: &Paper) {
+        for x in row.selected.iter().flat_map(Clone::clone) {
+            let here = |spot: &&Spot| (spot.x..spot.x.saturating_add(spot.width)).contains(&x);
+            let tone = row
+                .spots
+                .iter()
+                .find(here)
+                .and_then(|spot| match spot.what {
+                    What::Words(_, tone) => Some(tone),
+                    _ => None,
+                });
+            self.grid.dress((x, row.y), paper.selected(tone));
+        }
     }
 
     /// Moves the sign of everything that works on to this step.
@@ -391,6 +415,7 @@ impl Canvas {
 /// What rows stand on.
 struct Papers {
     heading: Paper,
+    selection: Paper,
     /// Each ground as it is, under the pointer, and under the highlight.
     grounds: [[Paper; 3]; 3],
 }
@@ -400,6 +425,7 @@ impl Papers {
         let shades = |ground| [0.0, SHOWN, MARKED].map(|more| theme.ground(ground, more));
         Self {
             heading: theme.heading(),
+            selection: theme.selection(),
             grounds: [Ground::None, Ground::Soft, Ground::Alarm].map(shades),
         }
     }
@@ -1331,6 +1357,35 @@ mod tests {
                 assert_eq!(lit > 0, lights, "{theme:?}, {cue:?}");
             }
         }
+    }
+
+    // [screen.rows] [screen.select]
+    #[test]
+    fn a_light_goes_around_selected_letters() {
+        let words = "Landing · demo/site#8 2/3 checks passed";
+        let row = Line {
+            selected: Some(8..20),
+            ..Line::new("s", vec![Piece::new(Tone::Flow, words)])
+        };
+        let stack = Stack {
+            parts: vec![(Which::Sessions, vec![row])],
+            ..Stack::default()
+        };
+        let frame = stack.place(70, 6, &mut Scroll::default());
+        let mut selected = frame.rows.iter().filter_map(|row| row.selected.clone());
+        let selected = selected.next().unwrap();
+        let mut canvas = Canvas::new(&frame, 6, &moving());
+        let before = looks(&canvas.grid);
+        let mut lit = 0;
+        for step in 0..64 {
+            canvas.turn(step);
+            let cells = looks(&canvas.grid).into_iter().zip(&before);
+            for (i, _) in cells.enumerate().filter(|(_, (now, was))| now != *was) {
+                assert!(!selected.contains(&(i as u16 % frame.cols)), "step {step}");
+                lit += 1;
+            }
+        }
+        assert!(lit > 0, "the other words have their light");
     }
 
     /// The look of each cell.
