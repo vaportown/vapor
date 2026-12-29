@@ -167,19 +167,29 @@ async fn only_a_program_of_the_session_acts_in_its_name() {
     }
     assert!(from_session(&state, Some(me), "wrapper-2").is_err());
 
-    // A session next to this one, whose wrapper is another program.
-    let mut other = std::process::Command::new("cat")
+    // A session next to this one, whose wrapper is another program that runs a program of its own.
+    let mut other = std::process::Command::new("sh")
+        .args(["-c", "exec 3<&0; cat <&3 & echo $!; wait"])
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    // That program runs until this is dropped.
+    let _input = other.stdin.take();
+    let mut line = String::new();
+    let mut output = std::io::BufReader::new(other.stdout.take().unwrap());
+    std::io::BufRead::read_line(&mut output, &mut line).unwrap();
+    let inside = Peer::Process(line.trim().parse().unwrap());
     let state = daemon_with_a_session(other.id()).await;
     assert_eq!(wrapper(&state, "wrapper-1"), Some(other.id()));
+    assert!(from_session(&state, Some(inside), "wrapper-1").is_ok());
     assert!(from_session(&state, Some(me), "wrapper-1").is_err());
     assert!(from_session(&state, Some(held), "wrapper-1").is_err());
-    // Its wrapper ended, so nothing runs in it any more.
+    // Its wrapper ended. What it leaves running can't act for the session any more.
     other.kill().unwrap();
     other.wait().unwrap();
     assert_eq!(wrapper(&state, "wrapper-1"), None);
+    assert!(from_session(&state, Some(inside), "wrapper-1").is_err());
 }
 
 // A request names its process to spare the daemon a search. An agent can write any name.

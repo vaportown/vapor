@@ -375,7 +375,33 @@ fn the_manager_routes_reviews_to_workers_before_asking_the_person() {
         assert!(escalation.contains("only the person can"));
         assert!(escalation.contains("sign-in"));
         assert!(escalation.contains("new authority"));
+        // The person's list cuts a long text, and its last sentence with it.
+        assert!(escalation.contains("Put the question itself first"));
         assert!(!rules.contains("Ask only if delay would cause harm or"));
+    }
+}
+
+// A manager has no commands and can't read `vapor guide`, so what it needs to know stands here.
+#[test]
+fn a_printed_session_credential_is_no_question_for_the_person() {
+    let mut bench = Bench::new();
+    bench.log[2].kind = EntryKind::Problem;
+    bench.log[2].text = "My own Vapor session credentials stand in my transcript.".into();
+    let prompt = bench.prompt();
+    let (rules, files) = prompt.split_once("===== brief.md =====").unwrap();
+    assert!(files.contains(&bench.log[2].text));
+    let rule = (rules.lines())
+        .find(|line| line.contains("`VAPOR_SESSION_TOKEN`"))
+        .unwrap();
+    for words in [
+        "only in programs of that session",
+        "stop working when it ends",
+        "nobody has to revoke anything",
+        "without its value",
+        "the worker keeps working",
+        "only if the other credential reached a commit, an upload, or a message",
+    ] {
+        assert!(rule.contains(words), "{words:?} is missing in: {rule}");
     }
 }
 
