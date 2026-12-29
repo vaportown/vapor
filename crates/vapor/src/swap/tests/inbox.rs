@@ -514,6 +514,9 @@ fn check_working_side_question(cols: usize, body: &str) {
         vapor_vt::ProviderKind::Antigravity,
         &draft_screen
     ));
+    // With no message in hand, these words are the person's, and the session asks for no message.
+    let (_, state, poll) = make_seen(Duration::ZERO, false, false);
+    assert_eq!((state, poll), (SessionDeliveryState::HumanActive, false));
     let (seen2, _, _) = make_seen(pace.enter_delay, false, inbox.holding());
     let draft_shown = |screen: &VtScreen, text: &str| {
         matches!(

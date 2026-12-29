@@ -148,17 +148,19 @@ fn inbox_before_or_during_review_preserves_the_request_through_two_replies() {
     }
 }
 
-// Codex answers it in a side chat, so its conversation goes on from the answer under review.
+// Codex answers it in a side chat, so the same answer stays the last one in its conversation. The
+// review starts from there and waits for no reply.
 #[test]
-fn a_question_on_the_side_leaves_the_review_alone() {
+fn a_question_on_the_side_never_joins_the_request() {
     let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
     af.turn_seen = true;
     let mut f = base_frame(Instant::now(), 12_000);
     let source = original();
-    let (_, review) = judge(&mut af, &mut f, &source);
     let aside = question(vapor_proto::ProviderKind::Codex);
-    assert!(!af.before_message(&aside, f, &mut || TurnRead::Ready(source.clone())));
-    af.message_settled(&aside.id, InboxSettle::SENT);
+    interrupt(&mut af, &mut f, &source, &aside);
+    let (prompt, review) = judge(&mut af, &mut f, &source);
+    assert!(prompt.contains(REQUEST));
+    assert!(!prompt.contains(&aside.text));
     send(&review, "Close the draft.");
     let FollowupAction::Paste { line, .. } = step(&mut af, &mut f, &source) else {
         panic!("the review goes on");
