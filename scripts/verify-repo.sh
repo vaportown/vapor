@@ -76,6 +76,7 @@ after_timer = {
     "crates/vapor/src/swap.rs": wrapper,
     "crates/vapor/src/swap/tests/continuity.rs": wrapper,
     "crates/vapor/src/swap/tests/free_resets.rs": wrapper,
+    "crates/vapor/src/swap/tests/rows_below.rs": wrapper,
     "crates/vapor/src/home_link/tests.rs": wrapper,
     "crates/vapor-providers/src/claude_reset_tests.rs": providers,
     "crates/vapor-providers/src/claude_usage.rs": providers,
