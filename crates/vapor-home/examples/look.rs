@@ -51,7 +51,7 @@ const SPEAK: &str = "right right right f2";
 const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
+     [--frame N] [--state busy|view|proposal|widgets|activity|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
      [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
@@ -592,6 +592,8 @@ impl Shot {
             "activity" => (activity(), ""),
             "projects" => (projects(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
+            "eleven" => (sample::eleven(), ""),
+            "too-soon" => (sample::too_soon(), ""),
             "evening" => (sample::evening(), ""),
             "prompt" | "voice" | "voice-paused" | "voice-asks" | "voice-denied" => (people(), ""),
             "started" => (people(), "Fix the flaky upload test"),
@@ -685,7 +687,7 @@ impl Shot {
                 _ => WakeMode::Automatic,
             };
         }
-        if home.usage.curve.is_some() {
+        if home.usage.curve.is_some() || self.state == "too-soon" {
             use vapor_proto::home::{TokenRate, Trend};
             home.usage.rates = Some([
                 TokenRate {

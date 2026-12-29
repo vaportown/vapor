@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! Cld ~10p · Cdx ~Thu · Agy 96%
-//! alex@example.com · Claude Max 20x · 4 sessions · resets Mon 11pm
+//! alex@example.com · Claude Max 20x · 21% left · 4 sessions · resets Mon 11pm
 //! ```
 //!
 //! The heading has one rule for all clients. One that runs out before its reset says when. One
@@ -16,7 +16,7 @@
 
 use super::rows;
 use crate::fit::{self, Token};
-use crate::forecast::{self, about, clock, when};
+use crate::forecast::{self, clock, when};
 use crate::tiles;
 use crate::view::{Cx, Line, Tone};
 use vapor_proto::home::{ClientUse, Login, LoginState, Outlook, Usage};
@@ -56,29 +56,29 @@ impl Says {
         let word = |tone, word: &str| Self::new(tone, [(0, word.to_owned(), 0)]);
         match client.outlook {
             Outlook::Depleted { at, .. } if at > cx.now => {
-                let about = about(at, cx.now, cx.utc_offset);
-                let (long, at) = match about.strip_prefix("in ") {
-                    Some(minutes) => (format!("empty {about}"), minutes),
-                    None => (format!("empty ~{about}"), about.as_str()),
-                };
-                let short = half(at);
+                let [long, at] = rows::empties(at, cx);
+                let short = half(at.trim_start_matches('~')).to_owned();
                 let forms = [
                     (0, long, 15),
-                    (WORD, format!("~{at}"), 9),
+                    (WORD, at, 9),
                     (HALF, format!("~{short}"), 8),
-                    (HOUR, format!("~{}", without_hour(short)), 4),
+                    (HOUR, format!("~{}", without_hour(&short)), 4),
                 ];
                 Self::new(tone, forms)
             }
             Outlook::Empty {
                 resets: Some(at), ..
             } if at > cx.now => {
-                let at = when(at, cx.now, cx.utc_offset);
-                let short = half(&at);
+                let [long, short] = rows::returns(at, cx);
+                // A date alone doesn't say that the client is empty.
+                let short = match short.starts_with("back ") {
+                    true => half(&short).to_owned(),
+                    false => long.clone(),
+                };
                 let forms = [
-                    (0, format!("back {at}"), 13),
-                    (HALF, format!("back {short}"), 12),
-                    (HOUR, format!("back {}", without_hour(short)), 8),
+                    (0, long.clone(), 13),
+                    (HALF, half(&long).to_owned(), 12),
+                    (HOUR, short, 8),
                     (BACK, "0%".into(), 4),
                 ];
                 Self::new(Tone::Low, forms)
@@ -118,13 +118,13 @@ impl Says {
 }
 
 /// `Thu 10p` for `Thu 10pm`.
-fn half(time: &str) -> &str {
+pub(super) fn half(time: &str) -> &str {
     let short = time.strip_suffix('m');
     short.filter(|t| t.ends_with(['a', 'p'])).unwrap_or(time)
 }
 
 /// `Thu` for `Thu 10p`. Today has no name, so its hour stays, and `3 Sep` stays, too.
-fn without_hour(time: &str) -> &str {
+pub(super) fn without_hour(time: &str) -> &str {
     match time.split_once(' ') {
         Some((day, _)) if day.len() == 3 => day,
         _ => time,
@@ -188,8 +188,8 @@ pub(super) fn plan(login: &Login) -> String {
     }
 }
 
-/// What the row of these logins had to shorten. That is one login, or several empty ones that
-/// share a row.
+/// What the row of these logins had to shorten, and the number that its bar stands for. That is
+/// one login, or several empty ones that share a row.
 pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
     let resets = |login: &Login| rows::reset(login).filter(|at| *at > cx.now);
     if let [login] = logins {
@@ -210,11 +210,15 @@ pub(super) fn foot(logins: &[Login], cx: &Cx) -> Vec<Token> {
                 None => Token::new(Tone::Quiet, history),
             }
         });
+        // Without any of it left, the words about the reset say so.
+        let left = super::limit(login).filter(|limit| limit.left > 0);
+        let left = left.map_or_else(String::new, |limit| format!("{}% left", limit.left));
         return vec![
             address(login, Tone::Text),
             Token::new(Tone::Quiet, plan(login))
                 .or(20, login.client.name())
                 .or(30, ""),
+            Token::new(Tone::Text, left).or(55, ""),
             Token::new(Tone::Text, why(login, cx)).or(40, ""),
             Token::of(rows::session_label(login)).or(50, ""),
             rate.or(35, ""),
