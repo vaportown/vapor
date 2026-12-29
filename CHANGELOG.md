@@ -2,6 +2,19 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.20 (prerelease)
+
+- **Keep Claude Code working when another session asks it something.** Questions and replies from other sessions arrive as ordinary messages, also during a turn. Vapor used to type them as `/btw`. That opened a side panel, held the session until someone pressed Esc, and kept the question out of the conversation.
+- **See which key closes a side panel.** If you open `/btw` in Claude Code and work waits behind it, Needs you asks you to press Esc in that session.
+- **Read an agent's transcript without side effects.** While one is open in Claude Code, messages for the session wait until you return to the main conversation, so the agent gets none of them. With the cursor in that agent's editor, the session can also move to another login at a usage limit.
+- **Tell Landing, Idle, and Done apart.** Landing means that Vapor watches a pull request. An idle session keeps its pane open. Choose Done to read the last answer from the saved conversation. Ctrl+A archives it, and Ctrl+R reopens it in Rex.
+- **Find the steps that a reply left open.** When a reply lists unfinished steps, `vapor work` keeps up to six of them with the session. This covers Claude Code, Codex, Antigravity, and OpenCode. A suggestion grants no permission.
+- **Keep your request through an interruption.** With **Continue incomplete turns** on, a merge notice or a message from another session can interrupt the review of an answer. Vapor then checks your original request together with the replies.
+- **Close finished sessions in the background.** This starts off. Turn on **Close finished sessions** in Settings to close a background Rex pane after a completion review and a minute at an empty prompt. A draft, open work, or a pull request watch keeps the pane open.
+- **Get fewer questions about credentials.** A session's own credentials work only in its programs and only while it runs, so a mission's manager lets the worker go on. For any other credential, it asks you to replace it if others can read the value.
+- **Share one preference with all your logins.** With `vapor guidance`, a session reads one instruction per topic, and an instruction for its project wins over a global one. Run `vapor guidance --for LOGIN` to preview what a login reads. A login that you keep separate reads none.
+- **Allow a push once.** If you already allowed a session to push or to open a draft, `vapor land preference` tells it to go on without asking again. A stopping point that you saved comes first.
+
 ## 0.8.19 (prerelease)
 
 - **Ask where a project lives without switching folders.** In Home, “Where did I put the Orchard checkout?” keeps your current folder. “Fix the path parser in Orchard” can select a trusted Orchard checkout.
