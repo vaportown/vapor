@@ -320,23 +320,54 @@ fn a_daemon_that_puts_nothing_off_opens_it_again() {
     pane.below
         .reply(&asked[0], refused("Vapor can't be reached."));
     assert_eq!(pane.below.height(), height);
-    assert!(
-        pane.text().contains("Vapor can't be reached."),
-        "{}",
-        pane.text()
-    );
+    let has = |pane: &Pane, words: &str| {
+        let text = pane.text();
+        let first = text.lines().next().unwrap();
+        assert!(first.contains(words), "{text}");
+    };
+    has(&pane, "Vapor can't be reached.");
 
     pane.types(CTRL_Q);
     let asked = pane.types("\r");
     pane.below
         .reply(&asked[0], refused("The question has changed."));
-    assert!(
-        pane.text().contains("The question has changed."),
-        "{}",
-        pane.text()
-    );
-    pane.below.tick(NOW + READ);
-    assert!(pane.text().contains("Which store"), "{}", pane.text());
+    // Nobody may be looking when it comes. So the reason stays, and the keys beside it.
+    pane.below.tick(NOW + 60);
+    has(&pane, "The question has changed.");
+    has(&pane, "Ctrl+Q answer");
+    pane.types(CTRL_Q);
+    has(&pane, "The question has changed.");
+    has(&pane, "Esc back");
+    pane.types(RIGHT);
+    has(&pane, "? Question");
+    assert!(!pane.text().contains("has changed"), "{}", pane.text());
+
+    // Once the question is gone, its reason has a few seconds.
+    let asked = pane.types("\r");
+    pane.below
+        .reply(&asked[0], refused("Someone else answered."));
+    pane.set(Vec::new());
+    assert_eq!(pane.below.height(), 1);
+    has(&pane, "Someone else answered.");
+    pane.below.tick(NOW + 60 + READ);
+    assert_eq!(pane.below.height(), 0);
+}
+
+#[test]
+fn a_reason_gives_way_to_the_keys_in_a_narrow_window() {
+    for cols in [40, 60, 80, 104] {
+        let mut pane = Pane::new(cols, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        let asked = pane.types("\r");
+        let say = "Vapor didn't reply. Your answer may be lost.".into();
+        let why = Refusal::Failed;
+        pane.below.reply(&asked[0], HomeReply::Refused { why, say });
+        let text = pane.text();
+        let first = text.lines().next().unwrap();
+        assert!(first.contains("Ctrl+Q answer"), "{text}");
+        assert!(first.contains("Vapor didn't"), "{text}");
+        assert_eq!(first.contains("may be lost."), cols >= 80, "{text}");
+    }
 }
 
 #[test]

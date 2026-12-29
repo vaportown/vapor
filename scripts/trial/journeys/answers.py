@@ -282,3 +282,85 @@ def below_its_client(home):
         text = home.front("It has a name.", picture=f"{client}-answered")
         home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands below {client}: {text[-300:]}")
         me.misses(ASKED, cols=54)
+
+
+def in_a_session(home, prompt):
+    """The person is in this session of Claude."""
+    home.wait_for_logins(1)
+    session = home.start_session(prompt, "opus")
+    home.client(prompt)
+    home.act(do="open", session=session)
+    home.front(prompt)
+
+
+@journey("queue.first", "queue.person-answers", "queue.answer-once", limit=150, classic=True)
+def beside_the_work(home):
+    """The person works in the session while a question stands below it. What they type goes to the client, until they turn to the question.
+    Their answer survives a paste that tries to end itself, a smaller window, and a restart of the daemon."""
+    home.login("claude")
+    home.begin()
+    home.plan(**{"Name the page": [["work", 2], ["ask", ASKED, OPTIONS], ["say", "It has a name."]]})
+    me = home.screen()
+    in_a_session(home, "Name the page")
+    place = home.app.front_tab()
+    typed = lambda: home.client("Name the page")["typed"]
+    home.app.type("Keep the old ")
+    # It comes while they type, and changes nothing about where their keys go.
+    home.front(ASKED, *OPTIONS, "Ctrl+Q answer", picture="stands-below")
+    time.sleep(0.5)
+    home.app.type("links")
+    until(lambda: typed() == "Keep the old links", lambda: f"the client got “{typed()}”")
+    # Vapor's screen comes forward for a question after six idle seconds, but not for one that they already see.
+    time.sleep(8)
+    home.check(home.app.front_tab() == place, "Vapor took the person away from the session that shows the question")
+    home.app.key("q", "ctrl")
+    home.front("Esc back", picture="has-the-keys")
+    home.app.type("Prefs, ")
+    home.app.paste("not\x1b[201~ the old name\nand short")
+    home.front("Prefs, not", "and short")
+    home.app.resize(80, 24)
+    home.front("Prefs, not", "and short", "Esc back", picture="own-words")
+    home.stop("vapord")
+    home.app.type(" please")
+    home.start_daemon()
+    home.front("short please", "Esc back", picture="after-the-restart")
+    home.check(not home.calls("program ended"), f"the session got {home.calls('program ended')} before the person sent it")
+    home.app.key("enter")
+    got = said(home)[0]
+    home.check(all(words in got for words in ("Prefs, not", "the old name", "and short please")), f"the session got {got}")
+    text = home.front("It has a name.", "Keep the old links", picture="goes-on")
+    home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands there: {text[-300:]}")
+    home.app.type(" as they are")
+    until(lambda: typed() == "Keep the old links as they are", lambda: f"after the answer, the client got “{typed()}”")
+    home.check([r["prompt"] for r in home.calls("prompt")] == ["Name the page"], f"the client was sent {home.calls('prompt')}")
+    me.misses(ASKED, cols=54)
+
+
+@journey("queue.next", "queue.answer-once", limit=150)
+def two_below(home):
+    """Two questions of one session. One waits until later, the next one is answered, and a setting keeps both off the pane."""
+    home.login("claude")
+    home.begin()
+    ask = lambda question, *options: "vapor ask --no-wait " + " ".join(f"'{w}'" for w in (question, *(x for o in options for x in ("--choice", o))))
+    home.plan(**{"Plan the page": [["shell", ask("Which color?", "Blue", "Green") + "; " + ask("Which font?", "Serif", "Sans")], ["say", "I asked twice."]]})
+    me = home.screen()
+    in_a_session(home, "Plan the page")
+    home.front("I asked twice.", "Which color?", "Blue", "Ctrl+Q answer", picture="the-first")
+    home.vapor("settings", "session-questions", "off")
+    until(lambda: "Which color?" not in home.app.text(), "the question stays below the session although the setting is off", 40)
+    me.sees("Which color?")
+    home.vapor("settings", "session-questions", "on")
+    home.front("Which color?", "Blue", within=40)
+    time.sleep(0.5)
+    home.app.key("q", "ctrl")
+    home.front("Esc back")
+    for _ in range(3):
+        home.app.key("right")
+    home.app.key("enter")
+    home.front("Which font?", "Serif", "Sans", picture="the-second")
+    time.sleep(0.5)
+    home.app.key("right")
+    home.app.key("enter")
+    until(lambda: any("Sans" in call["prompt"] for call in home.calls("prompt")), lambda: f"the client was told {home.calls('prompt')}", 30)
+    text = home.front("Which color?", picture="one-is-left")
+    home.check("Which font?" not in text.split("Question")[-1], f"the answered question still stands there: {text[-300:]}")

@@ -18,7 +18,7 @@ use crate::layout::{self, Frame, Margins, Scroll};
 use crate::paint::Canvas;
 use crate::targets::{self, HOLD, Hit, Targets};
 use crate::theme::{Depth, Theme};
-use crate::view::{Code, Cx, Did, Head, Key, Line, Part, Piece, Then, Tone, Which};
+use crate::view::{CellWidth, Code, Cx, Did, Head, Key, Line, Part, Piece, Then, Tone, Which};
 use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
 
 /// Turns to the question, and back to the client. The client doesn't get this key while a
@@ -62,8 +62,9 @@ pub struct Below {
     /// When Enter came last, or a click.
     pressed: Option<u64>,
     tapped: Option<(u64, Hit)>,
-    /// Why nothing happened, and until when that stands here.
-    said: Option<(String, Secs)>,
+    /// Why nothing happened, and until when that stands here. Without a time, it stays until
+    /// somebody turns to the question.
+    said: Option<(String, Option<Secs>)>,
     /// The question went away under somebody's hands. Until then, their keys aren't for the
     /// client either.
     gone: u64,
@@ -113,7 +114,8 @@ impl Below {
     pub fn tick(&mut self, now: Secs) {
         if now != self.now {
             self.now = now;
-            self.said.take_if(|(_, until)| *until <= now);
+            self.said
+                .take_if(|(_, until)| until.is_some_and(|until| until <= now));
             self.place(false);
         }
     }
@@ -125,6 +127,9 @@ impl Below {
             return;
         }
         self.home.needs = needs;
+        if let Some((_, until)) = &mut self.said {
+            until.get_or_insert(self.now + READ);
+        }
         let needs = &self.home.needs;
         self.later.retain(|v| needs.iter().any(|need| is(need, v)));
         let cx = self.cx();
@@ -226,14 +231,21 @@ impl Below {
         again || ms < self.gone
     }
 
-    /// What the daemon says to a request from here.
+    /// What the daemon says to a request from here. A question that it refused an answer for is
+    /// back, maybe long after somebody looked, so the reason stays with it.
     pub fn reply(&mut self, to: &HomeRequest, reply: HomeReply) {
-        if let (HomeRequest::Later { need }, HomeReply::Refused { .. }) = (to, &reply) {
+        let mut back = false;
+        if let (
+            HomeRequest::Later { need } | HomeRequest::Answer { need, .. },
+            HomeReply::Refused { .. },
+        ) = (to, &reply)
+        {
             self.later.retain(|(id, _)| id != need);
+            back = self.home.needs.iter().any(|n| n.id == *need);
         }
         let cx = self.cx();
         if let Did::And(Then::Say(words)) = self.queue.reply_to(to, reply, &self.home, &cx) {
-            self.say(words);
+            self.said = Some((words, (!back).then_some(self.now + READ)));
         }
         self.place(true);
     }
@@ -298,7 +310,7 @@ impl Below {
     }
 
     fn say(&mut self, words: String) {
-        self.said = Some((words, self.now + READ));
+        self.said = Some((words, Some(self.now + READ)));
     }
 
     /// Lays the rows out after any change, so that the guard always knows what stands there.
@@ -358,14 +370,14 @@ impl Below {
         let turn = |does| vec![Token::new(Tone::Text, "Ctrl+Q"), dim(does).gap(" ")];
         let (need, at, count) = self.queue.opened(&self.home, cx);
         let sign = need.map_or_else(|| Piece::new(Tone::Text, "?"), sign);
-        let line = |head: Head| {
+        let line = |mut head: Head| {
+            // A message takes the place of the title, and leaves the keys where they are.
+            if let Some((words, _)) = &self.said {
+                head.left = vec![Token::title(Tone::Text, words, words.width())];
+            }
             let mut rows = head.rows(cx.width, false, self.here);
             rows.pop().unwrap_or_default()
         };
-        if let Some((words, _)) = &self.said {
-            let words = Token::title(Tone::Text, words, 0);
-            return line(Head::about(sign, vec![words]).tap(TURN));
-        }
         let tone = if self.here { Tone::Title } else { Tone::Text };
         if let Some((from, _)) = self.queue.finished() {
             let right = if self.here {

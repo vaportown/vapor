@@ -917,6 +917,7 @@ async fn read_record(
     let mut waiter = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
     let mut head = state.event_log().follow();
+    let mut closing = state.event_log().closing();
     loop {
         head.mark_unchanged();
         let read = {
@@ -982,8 +983,15 @@ async fn read_record(
             }
             return Json(value).into_response();
         }
-        match tokio::time::timeout_at(deadline, head.changed()).await {
-            Ok(Ok(())) => continue,
+        let change = async {
+            tokio::select! {
+                changed = head.changed() => changed.is_ok(),
+                // The next daemon starts after this one's last request.
+                _ = closing.wait_for(|closing| *closing) => true,
+            }
+        };
+        match tokio::time::timeout_at(deadline, change).await {
+            Ok(true) => continue,
             _ => return Json(value).into_response(),
         }
     }
@@ -1956,6 +1964,24 @@ mod tests {
             assert_eq!(db.needs_you_count().unwrap(), 0);
             assert!(db.inbox(&record).unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_waits_for_an_answer_does_not_hold_up_the_stop() {
+        let (state, _) = adopted("s1").await;
+        let row = open_ask(&state, "a").await;
+        let waiting = read_ask(&state, format!("/notifications/{}/answer?wait=60", row.id));
+        tokio::pin!(waiting);
+        while !state.notifications().ask_readers().contains(&row.id) {
+            tokio::select! {
+                _ = &mut waiting => panic!("still waiting for the person"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        state.event_log().close();
+        let reply = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+        // It asks the next daemon again.
+        assert_eq!(reply.expect("the stop ends it")["state"], "open");
     }
 
     // [queue.answer-once]

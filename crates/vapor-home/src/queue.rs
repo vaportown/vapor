@@ -2372,10 +2372,18 @@ impl Part for Queue {
             return Did::Done;
         };
         self.clear = None;
+        // Below its session, the sign in front of the words says enough.
+        let says = |from: &str| {
+            if self.below {
+                say.clone()
+            } else {
+                format!("{from}: {say}")
+            }
+        };
         // A refusal belongs to the version we sent, even if its ID has been reused.
         let say = if let Some(index) = sent {
+            let message = says(&self.sent[index].from);
             let sent = self.sent.remove(index);
-            let message = format!("{}: {say}", sent.from);
             if sent.awaiting_text_reply {
                 let ended = matches!(why, Refusal::Gone | Refusal::Changed);
                 // A field already taken out of the list stays with the old question.
@@ -2395,11 +2403,12 @@ impl Part for Queue {
             }
             message
         } else if let HomeRequest::Later { need } = to {
-            self.later.retain(|(id, _)| id != need);
-            match home.needs.iter().find(|n| n.id == *need) {
-                Some(n) => format!("{}: {say}", n.from),
+            let message = match home.needs.iter().find(|n| n.id == *need) {
+                Some(n) => says(&n.from),
                 None => say,
-            }
+            };
+            self.later.retain(|(id, _)| id != need);
+            message
         } else {
             say
         };

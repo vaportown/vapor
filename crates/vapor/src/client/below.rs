@@ -14,7 +14,7 @@ use vapor_proto::home::{FORMAT, HomeReply, Refusal};
 /// Without the daemon for this long, a question goes away. Its answer would reach nobody.
 const GONE: Duration = Duration::from_secs(20);
 const AGAIN: Duration = Duration::from_secs(1);
-const LOST: &str = "Vapor didn't answer. It may have your answer already.";
+const LOST: &str = "Vapor didn't reply. Your answer may be lost.";
 
 /// Why there is no reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +102,8 @@ impl Wrapper<'_> {
         }
     }
 
+    /// [queue.answer-once] Brings each answer to the daemon, also while that starts again. It
+    /// takes one only while the question is open, so a second try can't give it twice.
     async fn act(self, rows: &Rows, daemon: &impl Daemon) {
         let Some(mut requests) = rows.requests() else {
             return;
@@ -113,8 +115,14 @@ impl Wrapper<'_> {
                 instance: self.instance.into(),
                 request,
             };
-            let reply = daemon.post(ACT, json(&act)).await;
-            let reply = reply.and_then(|body| parse(&body));
+            let since = Instant::now();
+            let reply = loop {
+                let reply = daemon.post(ACT, json(&act)).await;
+                match reply.and_then(|body| parse(&body)) {
+                    Err(No::Yet) if since.elapsed() < GONE => sleep(AGAIN).await,
+                    reply => break reply,
+                }
+            };
             let lost = |_| HomeReply::Refused {
                 why: Refusal::Failed,
                 say: LOST.into(),
@@ -335,6 +343,29 @@ mod tests {
         assert!(rows.latest().lines.is_empty());
     }
 
+    /// [queue.answer-once] A daemon that has started again doesn't know the wrapper for a moment.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_waits_for_a_daemon_that_starts_again() {
+        let (rows, mut daemon) = link();
+        let _held = ask(&rows, &mut daemon).await;
+        rows.wait(PAUSE);
+        rows.sort(b"\x11", false);
+        rows.wait(PAUSE);
+        rows.sort(b"\r", false);
+        let (mut answer, _read) = daemon.answer(&rows).await;
+        let first = answer.body.clone();
+        for _ in 0..5 {
+            answer.fail(No::Yet);
+            answer = daemon.next().await;
+            assert_eq!((answer.path, &answer.body), (ACT, &first));
+            // Nobody has to do anything about it.
+            assert!(rows.latest().lines.is_empty());
+        }
+        answer.say(&HomeReply::Done);
+        daemon.hears_nothing().await;
+        assert!(rows.latest().lines.is_empty());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_answer_that_got_lost_can_be_given_again() {
         let (rows, mut daemon) = link();
@@ -344,15 +375,36 @@ mod tests {
             rows.sort(b"\x11", false);
             rows.wait(PAUSE);
             rows.sort(b"\r", false);
-            let (answer, read) = daemon.answer(&rows).await;
+            let (mut answer, read) = daemon.answer(&rows).await;
+            let since = Instant::now();
+            while since.elapsed() < GONE {
+                answer.fail(No::Yet);
+                answer = daemon.next().await;
+                assert_eq!(answer.path, ACT);
+            }
             answer.fail(No::Yet);
             // It stands there again, with the reason.
             draw(&rows).await;
-            rows.find("Vapor didn't answer");
+            rows.find("Vapor didn't reply. Your answer may be lost.");
             let again = daemon.next().await;
             assert_eq!((again.path, &again.body["shows"]), (READ, &json!(["q"])));
             held.extend([read, again]);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_daemon_of_another_version_is_asked_only_once() {
+        let (rows, mut daemon) = link();
+        let _held = ask(&rows, &mut daemon).await;
+        rows.wait(PAUSE);
+        rows.sort(b"\x11", false);
+        rows.wait(PAUSE);
+        rows.sort(b"\r", false);
+        let (answer, _read) = daemon.answer(&rows).await;
+        answer.fail(No::Ever);
+        draw(&rows).await;
+        rows.find("Vapor didn't reply. Your answer may be lost.");
+        assert_eq!(daemon.next().await.path, READ);
     }
 
     #[tokio::test]
