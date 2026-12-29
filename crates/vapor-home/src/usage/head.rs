@@ -136,17 +136,25 @@ fn set_up(usage: &Usage) -> impl Iterator<Item = &ClientUse> {
     clients.filter(|client| client.outlook != Outlook::NotSetUp)
 }
 
-/// The logins are all of one client, so the heading has the whole forecast.
-pub(super) fn says_all(usage: &Usage) -> bool {
-    set_up(usage).nth(1).is_none()
+/// A single client has room for the forecast in its heading. A third
+/// time would get cut off, so keep both returns together by the curve.
+pub(super) fn heading_and_caption(usage: &Usage, cx: &Cx) -> (Option<String>, String) {
+    let all = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
+    if set_up(usage).nth(1).is_some() {
+        return (None, all);
+    }
+    if let Some((pause, returns)) = all.split_once(", ")
+        && returns.contains(", ")
+    {
+        return (Some(pause.into()), returns.into());
+    }
+    (Some(all), String::new())
 }
 
-/// Every client that has logins, in a few words. Those of only one client have the whole
-/// forecast there.
+/// Every client that has logins, in a few words.
 pub(super) fn clients(usage: &Usage, cx: &Cx) -> Vec<Token> {
     let clients: Vec<_> = set_up(usage).collect();
-    if says_all(usage) {
-        let all = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
+    if let (Some(all), _) = heading_and_caption(usage, cx) {
         let main = all.split(", ").next().unwrap_or_default().to_owned();
         // An earlier daemon says nothing about single clients.
         let short = clients.first().map(|client| Says::of(client, usage, cx));

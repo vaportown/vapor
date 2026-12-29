@@ -8,14 +8,16 @@
 //! is none while the history is too short for a forecast, because it would be one dot.
 
 use super::{
-    DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, Walk, five_per_week, points, pool,
-    rise, speed,
+    DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, WEEK, Walk, five_per_week, points,
+    pool, rise, speed,
 };
-use vapor_proto::home::{Curve, Secs};
+use vapor_proto::home::{Curve, Refill, Secs};
 
 /// How far a curve of the week reaches from now.
 pub const WEEK_BACK: u64 = 5 * DAY;
 pub const WEEK_AHEAD: u64 = 104 * HOUR;
+/// How far the combined balance can show a refill after a pause.
+pub const ALL_AHEAD: u64 = WEEK;
 /// Five hours are gone too soon for a week, so their curve covers a day.
 pub const DAY_BACK: u64 = DAY;
 pub const DAY_AHEAD: u64 = 6 * HOUR;
@@ -40,6 +42,7 @@ pub fn week(meter: &Meter, now: u64) -> Option<Curve> {
     let (recent, usual) = (speed(RECENT)?, speed(USUAL)?);
     let since = now.saturating_sub(WEEK_BACK);
     Some(Curve {
+        refills: Vec::new(),
         read: last.at,
         step: HOUR,
         past: past(last.at, HOUR, since, |t| left_at(&points, t)),
@@ -62,6 +65,7 @@ pub fn day(meter: &Meter, now: u64) -> Option<Curve> {
     let speed = speed(meter, last.at, RECENT)? * five_per_week(&meter.readings);
     let since = now.saturating_sub(DAY_BACK);
     Some(Curve {
+        refills: Vec::new(),
         read: last.at,
         step: QUARTER,
         past: past(last.at, QUARTER, since, |t| left_at(&points, t)),
@@ -93,20 +97,35 @@ pub(super) fn all(meters: &[Meter], now: u64, walk: Option<&Walk>) -> Option<Cur
         return None;
     }
     let full: f64 = pool(meters, now).iter().map(|t| t.full).sum();
+    let mut refills = Vec::new();
     let ahead = walk.map_or_else(Vec::new, |walk| {
-        let end = walk.end[&None].min(now + WEEK_AHEAD);
-        let hours = (now + HOUR..=end).step_by(HOUR as usize);
+        let end = walk.end[&None].min(now + ALL_AHEAD);
+        let share = |left| tenths(left / full * 100.0);
+        for pair in walk.path.windows(2) {
+            let [(at, before), (next, after)] = [pair[0], pair[1]];
+            if at == next && at <= end {
+                let (before, after) = (share(before), share(after));
+                if after > before {
+                    refills.push(Refill { at, before, after });
+                }
+            }
+        }
+        // Include the final refill even when it falls between samples.
+        let hours = 1..=(end - now).div_ceil(HOUR);
         let left = |t: u64| {
             let next = walk.path.partition_point(|(at, _)| *at <= t);
             walk.path[..next].last().map_or(0.0, |(_, left)| *left)
         };
-        hours.map(|t| tenths(left(t) / full * 100.0)).collect()
+        hours
+            .map(|hour| share(left((now + hour * HOUR).min(end))))
+            .collect()
     });
     Some(Curve {
         read: now,
         step: HOUR,
         past: past(now, HOUR, now.saturating_sub(WEEK_BACK), left),
         ahead,
+        refills,
     })
 }
 

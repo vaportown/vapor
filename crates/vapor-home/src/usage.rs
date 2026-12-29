@@ -800,10 +800,13 @@ fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
 /// there is no curve that these words explain.
 fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
-    if cells == 0 || usage.curve.is_none() || head::says_all(usage) {
+    if cells == 0 || usage.curve.is_none() {
         return Vec::new();
     }
-    let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
+    let (_, says) = head::heading_and_caption(usage, cx);
+    if says.is_empty() {
+        return Vec::new();
+    }
     // The heading says the same of each client. A login that the forecast leaves out can have
     // some left.
     let counted = |login: &Login| {
@@ -897,8 +900,9 @@ fn has_curve(home: &Home) -> bool {
 /// The curve of all logins in this many rows, and the days under it. Until there is one, a few
 /// words say what is missing.
 fn drawn(home: &Home, (cells, high): (u16, usize), cx: &Cx) -> Vec<Line> {
+    let refill = forecast::separate_refill(&home.usage, cx.now).map(|(_, _, at)| at);
     let mut rows: Vec<_> = match &home.usage.curve {
-        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset)
+        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset, refill)
             .into_iter()
             .map(|piece| Line::new("", vec![piece]))
             .collect(),
@@ -931,6 +935,7 @@ fn padded(mut pieces: Vec<Piece>, cells: u16) -> Vec<Piece> {
 fn split(home: &Home, cx: &Cx) -> u16 {
     let least = match home.usage.rates {
         Some(_) => 36,
+        None if forecast::separate_refill(&home.usage, cx.now).is_some() => 36,
         None => SPLIT,
     };
     if cx.width >= least { WORDS } else { 0 }
@@ -1928,7 +1933,8 @@ impl Part for Usage {
         };
         let left: Vec<Vec<Piece>> = match &usage.curve {
             Some(curve) if high > 1 && cells >= CHART => {
-                let rows = curve::all(curve, (cells, 2), cx.utc_offset);
+                let refill = forecast::separate_refill(usage, cx.now).map(|(_, _, at)| at);
+                let rows = curve::all(curve, (cells, 2), cx.utc_offset, refill);
                 rows.into_iter().take(high).map(|row| vec![row]).collect()
             }
             Some(curve) => vec![curve::row(curve, cells)],

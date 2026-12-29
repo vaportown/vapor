@@ -180,6 +180,61 @@ fn roughly(secs: Secs) -> String {
     }
 }
 
+/// A login can take work before the combined balance rises. Show the time of
+/// the rise from the same forecast that draws it. [usage.line]
+pub(crate) fn separate_refill(usage: &Usage, now: Secs) -> Option<(Secs, Secs, Secs)> {
+    let (pause, back) = match usage.outlook {
+        Outlook::Depleted {
+            at,
+            resets: Some(back),
+            to_claim: 0,
+        } => (at, back),
+        Outlook::Empty {
+            resets: Some(back),
+            to_claim: 0,
+        } => (now, back),
+        _ => return None,
+    };
+    let curve = usage.curve.as_ref()?;
+    let refill = crate::curve::refills(curve).find(|r| r.at > pause)?.at;
+    (back > now.max(pause) && back < refill).then_some((pause, back, refill))
+}
+
+fn times((pause, back, refill): (Secs, Secs, Secs), now: Secs, utc_offset: i32) -> String {
+    // Rounding to the hour can put the return after the refill, or on a
+    // different day. Keep the minutes when adjacent times are close.
+    let close = back - pause < 3_600;
+    let time = |at, minutes| {
+        if minutes {
+            format!("~{}", clock(at, now, utc_offset))
+        } else {
+            estimate(at, now, utc_offset)
+        }
+    };
+    let pause = if pause <= now {
+        "Sessions paused".to_owned()
+    } else {
+        format!("Pause {}", time(pause, close))
+    };
+    let opens = time(back, close || refill - back < 3_600);
+    let what = if opens.len() <= 8 {
+        "login back"
+    } else {
+        "back"
+    };
+    let refill = clock(refill, now, utc_offset);
+    format!("{pause}, {what} {opens}, refill {refill}")
+}
+
+fn estimate(at: Secs, now: Secs, utc_offset: i32) -> String {
+    let at = about(at, now, utc_offset);
+    if at.starts_with("in ") {
+        at
+    } else {
+        format!("~{at}")
+    }
+}
+
 /// The time work resumes can be the end of a reserve, an hour before the reset.
 pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<String> {
     if let Outlook::Stale { read } = usage.outlook
@@ -219,6 +274,9 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
             }
             _ => {}
         }
+    }
+    if let Some(dates) = separate_refill(usage, now) {
+        return Some(times(dates, now, utc_offset));
     }
     let reserve_ends = |back, empty: bool| {
         usage.logins.iter().any(|login| {
@@ -281,9 +339,8 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
             resets,
             to_claim,
         } => {
-            let at = about(at, now, utc_offset);
-            let about = if at.starts_with("in ") { "" } else { "~" };
-            format!("Empty {about}{at}{}", then(resets, to_claim))
+            let at = estimate(at, now, utc_offset);
+            format!("Empty {at}{}", then(resets, to_claim))
         }
         Outlook::OnPace { resets } => format!("On pace, resets {}", when(resets)),
         Outlook::Spare {
@@ -328,6 +385,35 @@ mod tests {
         line(outlook, NOW, 0).unwrap()
     }
 
+    // [usage.line] Rounding an estimate to the next day must not put a
+    // later refill first. A manual reset keeps its action instead.
+    #[test]
+    fn a_login_returns_before_the_next_refill_even_near_midnight() {
+        use vapor_proto::home::Refill;
+        let mut usage = crate::sample::busy().usage;
+        let opens = NOW + 9 * HOUR - 15 * 60;
+        let outlook = |to_claim| Outlook::Depleted {
+            at: NOW + 8 * HOUR,
+            resets: Some(opens),
+            to_claim,
+        };
+        usage.outlook = outlook(0);
+        let curve = usage.curve.as_mut().unwrap();
+        curve.read = NOW;
+        curve.refills = vec![Refill {
+            at: opens + 300,
+            before: 0,
+            after: 900,
+        }];
+        let caption = |usage: &Usage| for_logins(usage, NOW, 0).unwrap();
+        assert_eq!(
+            caption(&usage),
+            "Pause ~11pm, login back ~11:45pm, refill 11:50pm"
+        );
+        usage.outlook = outlook(1);
+        assert_eq!(caption(&usage), "Empty ~11pm, 1 reset to claim");
+    }
+
     /// A login with only a week. This much is left of it now, and then after each hour, in
     /// tenths of a percent.
     fn login(week: &[u16], resets: Option<Secs>) -> Login {
@@ -336,6 +422,7 @@ mod tests {
         login.windows[0].left = (week[0] / 10) as u8;
         login.windows[0].resets = resets;
         login.week = Some(Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR,
             past: vec![week[0]],
@@ -423,6 +510,7 @@ mod tests {
 
         login.windows.push(window(FIVE_HOURS, 8, None));
         login.day = Some(Curve {
+            refills: Vec::new(),
             read: NOW,
             step: HOUR / 4,
             past: vec![120, 80],
@@ -497,6 +585,7 @@ mod tests {
             speed: Some(30),
             usual_speed: None,
             curve: Some(Curve {
+                refills: Vec::new(),
                 read: NOW,
                 step: HOUR,
                 past: vec![990, 960, 930, 900],
