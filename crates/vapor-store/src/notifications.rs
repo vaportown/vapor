@@ -186,7 +186,7 @@ fn by(conn: &SqliteConn, clause: &str, value: &str) -> Result<Option<Notificatio
     .transpose()
 }
 
-fn unresolved(conn: &SqliteConn, key: &str) -> Result<Option<NotificationRow>, String> {
+pub(crate) fn unresolved(conn: &SqliteConn, key: &str) -> Result<Option<NotificationRow>, String> {
     by(conn, "key = ?1 AND state <> 'resolved'", key)
 }
 
@@ -700,7 +700,20 @@ impl VaporStore {
         step: &Step,
         surface: Option<&str>,
     ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
-        self.write_tx(|conn| Self::notification_step_in(conn, w, id, step, surface))
+        self.notification_step_with_checks(w, id, step, surface, None)
+    }
+
+    /// [missions.turn] A later Field attempt can supersede a pass after
+    /// the daemon checked the files and before the person’s answer commits.
+    pub fn notification_step_with_checks(
+        &self,
+        w: Write<'_>,
+        id: &str,
+        step: &Step,
+        surface: Option<&str>,
+        fence: Option<&crate::verification::Fence>,
+    ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
+        self.write_tx(|conn| Self::notification_step_in(conn, w, id, step, surface, fence))
     }
 
     fn notification_step_in(
@@ -709,6 +722,7 @@ impl VaporStore {
         id: &str,
         step: &Step,
         surface: Option<&str>,
+        fence: Option<&crate::verification::Fence>,
     ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
         let digest = step.answer_digest(surface)?;
         if let Some(answer) = repeated(conn, &w, step.verb(), Some(id))? {
@@ -739,24 +753,37 @@ impl VaporStore {
         let Some(row) = by(conn, "id = ?1", id)? else {
             return Ok(Ok(None));
         };
-        // Settle the deadline in the same transaction even if the timer was
-        // suspended. A late person action receives the recorded disposition.
-        if matches!(step, Step::Answer { .. })
-            && row.life.resolution.is_none()
-            && row
+        // [queue.changed] Check the saved action in the same transaction,
+        // even if an older writer left it open or the timer was suspended.
+        if matches!(step, Step::Answer { .. }) && row.life.resolution.is_none() {
+            let expired = row
                 .content
                 .request
                 .as_ref()
                 .and_then(|r| r.expires)
-                .is_some_and(|expiry| expiry <= w.now)
-        {
-            let (expired, _) = step_in(conn, &w, row, &Step::Due)?
-                .map_err(|_| "due notification refused its deadline")?;
-            let reason = expired
-                .life
-                .resolution
-                .ok_or("notification deadline did not resolve")?;
-            return Ok(Err(Refusal::Resolved(reason)));
+                .is_some_and(|expiry| expiry <= w.now);
+            let close = if expired {
+                Some(Step::Due)
+            } else if row.stale_mission_result(conn)? {
+                Some(Step::Resolve(Reason::Cleared))
+            } else if row.content.need == Need::Review
+                && let Some(mission) = row.result_mission()
+                && !crate::missions::reviewable(conn, mission, fence)?
+            {
+                // A passing replay or a worker's answer can restore this result.
+                return Ok(Err(Refusal::Stale));
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                let (closed, _) = step_in(conn, &w, row, &close)?
+                    .map_err(|_| "the notification refused to close")?;
+                let reason = closed
+                    .life
+                    .resolution
+                    .ok_or("the notification stayed open")?;
+                return Ok(Err(Refusal::Resolved(reason)));
+            }
         }
         if matches!(step, Step::Answer { .. })
             && row.life.resolution.is_none()
@@ -1081,7 +1108,11 @@ impl VaporStore {
             let mut changed = 0;
             for row in open {
                 let from_reports = row.key.starts_with(&prefix);
-                let keep = current.as_ref().is_some_and(|(key, _)| *key == row.key);
+                // [queue.changed] An interrupted login switch can leave a
+                // record with the same key. Start a new request for its new owner.
+                let keep = current.as_ref().is_some_and(|(key, content)| {
+                    *key == row.key && content.refs.harness == row.content.refs.harness
+                });
                 if ended && row.has_question_deadline() {
                     continue;
                 }

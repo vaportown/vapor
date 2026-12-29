@@ -1619,6 +1619,13 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
         source: "landing",
         ..put
     };
+    let review = vapor_store::landings::InboxPut {
+        id: "landing-recall/l-1/review-1",
+        text: "Review the new commit.",
+        source: "landing-recall",
+        ..put
+    };
+    assert!(db.inbox_put(&review, bed.now()).unwrap());
     assert!(db.inbox_put(&merged, bed.now()).unwrap());
     let claims = || {
         let idle = vapor_proto::SessionDeliveryState::IdlePrompt;
@@ -1632,10 +1639,21 @@ fn text_that_waits_for_a_wrapper_waits_for_the_first_count() {
             message.text
         })
     };
+    let warning = || {
+        db.inbox(&session)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == review.id)
+            .unwrap()
+    };
     assert_eq!(claims(), None);
+    // The review and the merge must reach the planner together, even if the
+    // watch is gone by the time the count arrives.
+    assert_eq!(warning().state, "queued");
     bed.uses(&id, 499);
     assert_eq!(claims().as_deref(), Some(text));
     assert_eq!(claims().as_deref(), Some(merged.text));
+    assert_eq!(warning().outcome.as_deref(), Some("stale"));
 
     // The person can let the mission go on without a count.
     let news = |n: u32| {
@@ -4145,9 +4163,81 @@ fn a_mission_requires_the_latest_field_pass_across_a_restart() {
         Some(vapor_core::missions::StopOutcome::Finished)
     );
 
+    // [queue.changed] The last pass can expire while a result is on the person's screen.
+    let db = bed.db();
+    let watch = bed.start("Report uploads");
+    let observes_done = || {
+        use vapor_proto::watches::{Kind, Source, Test};
+        let source = Source {
+            kind: Kind::Mission,
+            target: id.clone(),
+            test: Test::Ready,
+            value: String::new(),
+            pointer: String::new(),
+            sha256: String::new(),
+        };
+        crate::missions::observe::sample(
+            &bed.desk.state,
+            &db,
+            &bed.mission(&watch).0,
+            &source,
+            None,
+            bed.now(),
+        )
+        .matched
+    };
+    assert_eq!(observes_done(), Some(true));
+    let result = db
+        .needs_you()
+        .unwrap()
+        .into_iter()
+        .find(|row| row.result_mission() == Some(id.as_str()))
+        .unwrap();
+    let answer = vapor_store::notifications::Step::Answer {
+        given: vapor_notify::Given {
+            action: "choose".into(),
+            value: Some("Archive".into()),
+            text: None,
+        },
+        seen: Some(result.life.updated),
+    };
+    let archive =
+        || crate::notifications_v2::person_step(&bed.desk.state, &db, &result, &answer).unwrap();
+    // A new attempt can begin between checking the files and taking the writer lock.
+    let earlier_pass = vapor_field::check_fence(&db, &mission.folder, &pins).unwrap();
+    assert!(db.mission_reviewable(&id, Some(&earlier_pass)).unwrap());
+    let latest = report(&bed, begin()).checks[0].attempts[0].number;
+    assert!(!db.mission_reviewable(&id, Some(&earlier_pass)).unwrap());
+    let observed = observes_done();
+    assert!(
+        matches!(archive(), Err(vapor_notify::Refusal::Stale)),
+        "peer saw {observed:?}"
+    );
+    assert_eq!(observed, Some(false));
+    report(
+        &bed,
+        Action::Finish {
+            id: topic.clone(),
+            number: latest,
+            outcome: CheckOutcome::Failed,
+            failed_case: Some("one upload".into()),
+        },
+    );
+    assert_eq!(observes_done(), Some(false));
+    assert!(matches!(archive(), Err(vapor_notify::Refusal::Stale)));
+    assert_eq!(bed.mission(&id).0.status, Status::Paused);
+    let repair = report(&bed, begin()).checks[0].attempts[0].number;
+    report(&bed, finish(repair));
+    assert!(!db.mission_reviewable(&id, Some(&earlier_pass)).unwrap());
+    assert_eq!(observes_done(), Some(true));
+    assert!(archive().unwrap().unwrap().applied);
+    assert_eq!(
+        db.mission_record(&id).unwrap().unwrap().status,
+        Status::Archived
+    );
+
     // [missions.stop] A later report must not copy a cached pass after
     // the worktree changes, even before the next display refresh.
-    let watch = bed.start("Report uploads");
     let report = Edit {
         plan: Some(vapor_proto::missions::Plan {
             report_at: Some(bed.now() + 1),

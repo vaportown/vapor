@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=14` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=16` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 14;
+pub const FORMAT: u32 = 16;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -964,16 +964,57 @@ pub enum LineKind {
 
 // ---- Needs you ----
 
+/// [queue.unsure] The generic status for a client prompt without its text.
+/// Older wrappers used the same words for menus and questions. Claude Code says only
+/// "input needed" or "permission prompt" when the text is too long for its report.
+pub fn client_prompt_hint(message: &str) -> Option<&'static str> {
+    use crate::{CLIENT_CHOICES, CLIENT_DIALOG, CLIENT_QUESTION};
+    match message.trim() {
+        "A question is waiting for you." | CLIENT_QUESTION => Some(CLIENT_QUESTION),
+        CLIENT_CHOICES => Some(CLIENT_CHOICES),
+        "" | "Waiting for your answer" | "Check the session for a request" | CLIENT_DIALOG => {
+            Some(CLIENT_DIALOG)
+        }
+        text if text.eq_ignore_ascii_case("dialog open") => Some(CLIENT_DIALOG),
+        text if text.eq_ignore_ascii_case("input needed") => Some(CLIENT_QUESTION),
+        text if text.eq_ignore_ascii_case("permission prompt") => Some(CLIENT_CHOICES),
+        _ => None,
+    }
+}
+
+/// [queue.unsure] Keep prompt hints out of session summaries, including saved headlines.
+pub fn session_message(message: &str) -> &str {
+    if client_prompt_hint(message).is_some() {
+        ""
+    } else {
+        message
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NeedKind {
     Question,
+    /// [queue.unsure] The client reported a prompt without a live answer form.
+    CheckSession,
     /// Leave to run a command or change a file.
     Permission,
     SignIn,
     Usage,
-    /// Finished work to look at, or an error.
+    /// [missions.stop] The manager recorded a final result for a stopped mission.
+    MissionResult,
+    /// Work to look at, a progress report, or an error.
     Review,
+}
+
+impl NeedKind {
+    /// A session waits for the person even when only its pane has the controls.
+    pub const fn waits_for_person(self) -> bool {
+        matches!(
+            self,
+            Self::Question | Self::CheckSession | Self::Permission | Self::SignIn
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1179,7 +1220,8 @@ pub enum Outlook {
     NoneUsable,
     /// A login is ready, and no usage has been read from it so far.
     NotRead,
-    /// At the recent speed, every login is empty at `at` and stays so until `resets`.
+    /// At the recent speed, sessions pause at `at`. The first login can take work
+    /// at `resets`, even if its weekly balance doesn't increase then.
     Depleted {
         at: Secs,
         resets: Option<Secs>,
@@ -1363,8 +1405,15 @@ pub enum Changed {
     SignedIn,
 }
 
-/// What was left over time, in tenths of a percent, and what a forecast leaves of it. The
-/// points are equally far apart, and between two of them a rise is a reset.
+/// The balance before and after a refill, in tenths of a percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Refill {
+    pub at: Secs,
+    pub before: u16,
+    pub after: u16,
+}
+
+/// What was left over time, in tenths of a percent, and what a forecast leaves of it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Curve {
     /// The time of the last reading. `past` ends there, and `ahead` goes on from there.
@@ -1374,6 +1423,10 @@ pub struct Curve {
     pub past: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ahead: Vec<u16>,
+    /// Jumps in the combined balance, including ones spent between samples.
+    /// A five-hour window opening adds nothing to this balance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refills: Vec<Refill>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1427,8 +1480,8 @@ pub struct ClientUse {
 
 // ---- The whole screen ----
 
-/// A manual request lasts until the local service exits. Automatic sleep
-/// prevention during work is independent of the person's choice.
+/// The person's choice lasts until they change it. The local service saves it and asks
+/// the system again after a restart. Automatic sleep prevention during work is separate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WakeMode {
@@ -2048,7 +2101,7 @@ pub enum HomeRequest {
     },
 }
 
-/// Why nothing happened. `HomeReply::Refused` carries the words to show.
+/// Why nothing happened, or not all of it. `HomeReply::Refused` carries the words to show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
@@ -2064,6 +2117,8 @@ pub enum Refusal {
     RemoteControl,
     /// Sessions still use this login. Asking again with `anyway` removes it.
     InUse,
+    /// It works, but Vapor can't save it for the next start.
+    Unsaved,
     Failed,
 }
 
@@ -2112,6 +2167,22 @@ pub enum HomeReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [usage.line] The screen can reconnect to a daemon that sends only samples.
+    #[test]
+    fn a_curve_without_refill_times_round_trips() {
+        let old = serde_json::json!({"read": 3600, "step": 3600, "past": [100], "ahead": [0, 900]});
+        let mut curve: Curve = serde_json::from_value(old.clone()).unwrap();
+        assert!(curve.refills.is_empty());
+        assert_eq!(serde_json::to_value(&curve).unwrap(), old);
+        curve.refills.push(Refill {
+            at: 8100,
+            before: 0,
+            after: 1000,
+        });
+        let value = serde_json::to_value(&curve).unwrap();
+        assert_eq!(serde_json::from_value::<Curve>(value).unwrap(), curve);
+    }
 
     // The daemon and the screen can be of two releases for a while.
     #[test]

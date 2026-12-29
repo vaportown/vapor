@@ -31,6 +31,10 @@ CREATE TABLE IF NOT EXISTS landings (
     -- First failure identifies the warning. Only failed attempts count.
     recall_started INTEGER DEFAULT NULL,
     recall_failures INTEGER NOT NULL DEFAULT 0,
+    -- One warning per uninterrupted stay in the merge queue. A restart
+    -- between assigning the ID and posting must reuse the same ID.
+    queue_warning TEXT,
+    queue_published INTEGER NOT NULL DEFAULT 0,
     -- What the landing reducer remembers between polls.
     state_json TEXT NOT NULL,
     created INTEGER NOT NULL,
@@ -53,6 +57,8 @@ CREATE TABLE IF NOT EXISTS landing_sessions (
     registered INTEGER NOT NULL,
     muted INTEGER NOT NULL DEFAULT 0,
     wants_merge INTEGER NOT NULL DEFAULT 0,
+    -- Review warnings through this withdrawal predate this registration or approval.
+    reviewed_through INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(landing_id, session)
 ) WITHOUT ROWID;
 -- The waiter gets first chance to acknowledge a line. A restart loses

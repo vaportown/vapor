@@ -423,6 +423,11 @@ fn the_counts_stay_when_there_is_no_room_for_the_words_beside_them() {
         for number in ["4", "3", "5"] {
             assert!(title.contains(number), "{title}");
         }
+        // [queue.unsure] A session can need the person without asking a question.
+        assert!(
+            title.contains("!4") || title.contains("4 need you"),
+            "{title}"
+        );
         assert!(title.width() <= usize::from(width), "{width}: {title}");
     }
 }

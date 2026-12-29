@@ -768,6 +768,10 @@ fn drive_loop<'a>(
         if restart && !parser.waiting() && !screen.paste_stopped() {
             let due = screen.restart_at();
             if ms >= due {
+                // The next screen doesn't know what somebody copied right before.
+                if let Some(text) = &copied {
+                    let _ = host.write(clipboard(text).as_bytes());
+                }
                 break Ended::Exit(Exit::Restart);
             }
             restart_due = Some(due);
@@ -791,6 +795,8 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
+        screen.shown(clock.ms());
+        feed.drawn(link, &mut screen);
         // Keep the frame terminator last in its write so Tty can recover an interrupted frame.
         if let Some(text) = copied
             && let Err(e) = host.write(clipboard(&text).as_bytes())
@@ -804,8 +810,6 @@ fn drive_loop<'a>(
         {
             break gone(e)?;
         }
-        screen.shown(clock.ms());
-        feed.drawn(link, &screen);
     };
     let mut last = painter.close();
     if let Some(clear) = rex_needs.update(&[]) {
@@ -1033,7 +1037,7 @@ impl Feed {
         true
     }
 
-    fn drawn(&mut self, link: &dyn Link, screen: &Screen) {
+    fn drawn(&mut self, link: &dyn Link, screen: &mut Screen) {
         // Changes deferred while the person types still count against the limit.
         if screen.wake_at().is_some() {
             return;
@@ -1044,6 +1048,7 @@ impl Feed {
         } else if self.seen == progress.drawn + BACKLOG {
             // Drain this opening before another one can fill the queue.
             drop(progress);
+            screen.missed_feed();
             self.open(link);
         }
     }
@@ -1211,7 +1216,17 @@ mod tests {
         let mut reader = feed.limit.reader();
         let mut screen = Screen::new(screen::parts(), None, None);
         screen.input(Input::Paste("typing".into()), 100);
-        for version in 1..=BACKLOG {
+        let mut home = sample::quiet();
+        let mut question = a_question().needs.remove(0);
+        question.text = "Which file?".into();
+        question.seen = "question-1".into();
+        question.session = None;
+        home.needs.push(question);
+        assert!(reader.admit());
+        first
+            .send(FromDaemon::Event(HomeEvent::All(Box::new(home))))
+            .unwrap();
+        for version in 2..=BACKLOG {
             assert!(reader.admit());
             first.send(change(version)).unwrap();
         }
@@ -1233,11 +1248,21 @@ mod tests {
         }
         assert!(replied);
         assert_eq!(feed.seen, BACKLOG);
-        feed.drawn(&link, &screen);
+        feed.drawn(&link, &mut screen);
         assert!(feeds.try_recv().is_err(), "changes still wait behind a key");
         screen.settle(1_000);
-        feed.drawn(&link, &screen);
+        let shows_question = |screen: &mut Screen| {
+            screen.frame().rows.iter().any(|row| row.spots.iter().any(|spot| {
+                matches!(&spot.what, crate::layout::What::Words(words, _) if words.as_str().contains("Which file?"))
+            }))
+        };
+        assert!(shows_question(&mut screen));
+        feed.drawn(&link, &mut screen);
         let new = feeds.try_recv().unwrap();
+        // [queue.changed] No new frame has arrived. The dropped updates could
+        // have withdrawn the question, so the screen must already redraw it.
+        assert!(screen.wake_at().is_some_and(|due| due <= 1_000));
+        assert!(!shows_question(&mut screen));
         assert!(!reader.admit(), "the previous feed is closed");
         assert!(!feed.accept(1));
         // A terminal that keeps up can read past the limit without another opening.
@@ -1249,7 +1274,7 @@ mod tests {
                 panic!("expected a feed event")
             };
             assert!(feed.accept(opened));
-            feed.drawn(&link, &screen);
+            feed.drawn(&link, &mut screen);
         }
         assert!(feeds.try_recv().is_err());
     }
@@ -1277,7 +1302,7 @@ mod tests {
             screen.settle(n * 1_000);
             screen.effects();
             screen.frame();
-            feed.drawn(&link, &screen);
+            feed.drawn(&link, &mut screen);
         }
     }
 
@@ -2507,6 +2532,21 @@ mod tests {
         let (ended, played) = play_until(&Options::default(), events, 9_000, &[]);
         assert_eq!(ended, Ended::Exit(Exit::Quit));
         assert!(played.written.contains(&whole), "{:?}", played.written);
+        // A new Vapor waits for the selection, and with the next letter it takes over. It doesn't
+        // know what was cut or copied.
+        for cut in ["\x18a", "\x03a"] {
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home.clone()))),
+                (1_000, Event::bytes(paste.as_str())),
+                (2_000, Event::bytes("\x01\x01")),
+                (3_000, Event::Daemon(1, FromDaemon::Restart)),
+                (4_000, Event::bytes(cut)),
+            ];
+            let (ended, played) = play_until(&Options::default(), events, 9_000, &[]);
+            assert_eq!(ended, Ended::Exit(Exit::Restart), "{cut:?}");
+            let copies = played.written.iter().filter(|w| w.contains("\x1b]52;"));
+            assert_eq!(copies.collect::<Vec<_>>(), [&whole], "{cut:?}");
+        }
     }
 
     // [screen.guard]
@@ -2714,6 +2754,41 @@ mod tests {
         assert_eq!(writes(true, &moves, true), 10);
         assert_eq!(writes(false, &moves, false), 0);
         assert_eq!(writes(true, &Options::default(), false), 0);
+    }
+
+    // [screen.rows] [screen.fast]
+    #[test]
+    fn the_light_behind_a_landing_goes_when_the_person_leaves() {
+        // Writes between the moment they leave, if they do, and ten seconds later.
+        let writes = |leaves: bool| {
+            let until = |end| {
+                let mut home = sample::busy();
+                home.needs.clear();
+                home.missions.clear();
+                home.live.clear();
+                for session in &mut home.sessions {
+                    session.state = vapor_proto::home::SessionState::Done;
+                    session.turn_end = Some(vapor_proto::home::TurnEnd::Landing);
+                }
+                let home = HomeEvent::All(Box::new(home));
+                let colors = "\x1b]10;rgb:ed/ed/ed\x1b\\\x1b]11;rgb:0a/0a/0a\x1b\\";
+                let mut events = vec![
+                    (50, Event::bytes(colors)),
+                    (100, Event::Daemon(1, FromDaemon::Event(home))),
+                ];
+                if leaves {
+                    events.push((5_000, Event::bytes("\x1b[O")));
+                }
+                let moves = Options {
+                    motion: true,
+                    ..Options::default()
+                };
+                play_with(&moves, events, end).written.len()
+            };
+            until(15_000) - until(4_999)
+        };
+        assert!(writes(false) > 20);
+        assert_eq!(writes(true), 1, "one write restores what was lit");
     }
 
     // [screen.fast]

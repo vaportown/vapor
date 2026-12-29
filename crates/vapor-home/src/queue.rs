@@ -24,14 +24,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use vapor_proto::home::{
     Answer, Given, Home, HomeReply, HomeRequest, Login, Moment, MomentKind, Need, NeedKind, Recent,
-    Refusal, Reply, Secs, Session, SessionState,
+    Refusal, Reply, Secs, Session, SessionSection, SessionState,
 };
 
 /// The daemon's name for an answer in the person's own words.
 const OTHER: &str = "other";
-/// A request with more rows than this shows only its first ones in the queue.
+/// A request with more rows than this opens its answers in the reader.
 const SHORT: usize = 6;
-/// So many of them, and a row that says how many follow.
+/// Where a side preview shows the rest, keep these rows and a count.
 const START: usize = 2;
 /// The sign before a title and the space after it. What belongs to the item stands under the
 /// title.
@@ -70,6 +70,8 @@ const MICROPHONE_TAP: &str = "microphone-settings";
 pub struct Queue {
     /// Shows every item.
     open: bool,
+    /// Extra room for the selected request, after its controls and the other items.
+    spare: usize,
     /// The item with the highlight and its version, and its place, in case it goes away.
     at: Option<(String, String)>,
     index: usize,
@@ -145,6 +147,8 @@ struct Sent {
 enum Choice {
     /// Reads the request by itself. It has so many rows.
     ShowAll(usize),
+    /// All the text fits, but answering takes a separate action.
+    ShowActions,
     /// The answer at this place.
     Answer(usize),
     /// An answer in their own words.
@@ -220,6 +224,13 @@ pub(crate) fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
 }
 
+// [queue.unsure] A poll can end before the client renews it for the same question.
+pub(crate) fn suspended_form(need: &Need) -> bool {
+    need.kind == NeedKind::CheckSession
+        && need.reply == Reply::Pane
+        && need.seen.starts_with("question-")
+}
+
 /// All rows of a request. A long line of a command breaks before `&&`, `||`, and `|` first, and
 /// goes on further in, so that nobody takes the rest of it for a line of its own.
 fn request(need: &Need, width: usize) -> Vec<Piece> {
@@ -283,8 +294,10 @@ fn choices(need: &Need, long: Option<usize>, home: &Home, cx: &Cx) -> Vec<Choice
     if long.is_none() && matches!(need.reply, Reply::Several { .. }) {
         choices.push(Choice::Send);
     }
-    if matches!(need.kind, NeedKind::Question | NeedKind::Permission)
-        && let Some(session) = need.session.as_deref().and_then(|id| home.session(id))
+    if matches!(
+        need.kind,
+        NeedKind::Question | NeedKind::CheckSession | NeedKind::Permission
+    ) && let Some(session) = need.session.as_deref().and_then(|id| home.session(id))
         && crate::sessions::readable(session)
         && (need.reply == Reply::Pane || {
             let turn = tiles::turn(session, home.recent(&session.id));
@@ -339,6 +352,7 @@ fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
             return format!("{tick}{}", words(need, n));
         }
         Choice::ShowAll(rows) => return format!("Show all ({rows} lines)"),
+        Choice::ShowActions => "Show actions",
         Choice::Write => "Other…",
         Choice::Send => "Send",
         Choice::Later => "Later",
@@ -477,9 +491,11 @@ pub(crate) fn sign(need: &Need) -> Piece {
         NeedKind::Permission if need.care => (Tone::NeedsYou, "!"),
         NeedKind::Permission => (Tone::Caution, "!"),
         NeedKind::Question => (Tone::Text, "?"),
+        NeedKind::CheckSession => (Tone::Caution, "▣"),
         NeedKind::SignIn => (Tone::Text, "◇"),
         NeedKind::Usage => (Tone::Text, "%"),
-        NeedKind::Review => (Tone::Good, "✓"),
+        NeedKind::Review if need.mission.is_some() => (Tone::Text, "•"),
+        NeedKind::Review | NeedKind::MissionResult => (Tone::Good, "✓"),
     };
     Piece::new(tone, sign)
 }
@@ -487,8 +503,7 @@ pub(crate) fn sign(need: &Need) -> Piece {
 /// Whether an agent waits for the answer. Finished work and an empty login are in the queue as
 /// well, and can come first there.
 pub(crate) const fn stops(need: &Need) -> bool {
-    use NeedKind::{Permission, Question, SignIn};
-    matches!(need.kind, Permission | Question | SignIn)
+    need.kind.waits_for_person()
 }
 
 /// Browser steps share the sign-in wire kind with older screens.
@@ -503,10 +518,13 @@ fn browser(need: &Need) -> bool {
 /// The same for the foot, which has more room.
 pub(crate) fn called(need: &Need) -> &'static str {
     match need.kind {
+        NeedKind::MissionResult if need.failed => "Mission failed",
+        NeedKind::MissionResult => "Mission result",
         _ if need.failed => "Problem",
         NeedKind::Permission if need.care => "High-risk permission",
         NeedKind::Permission => "Permission",
         NeedKind::Question => "Question",
+        NeedKind::CheckSession => "Session prompt",
         NeedKind::SignIn if browser(need) => "Browser",
         NeedKind::SignIn => "Sign-in",
         NeedKind::Usage => "Usage",
@@ -520,9 +538,11 @@ fn kinds(items: &[&Need], short: bool, most: usize) -> String {
     let all = [
         (NeedKind::Permission, false, "permission", "perm"),
         (NeedKind::Question, false, "question", "ask"),
+        (NeedKind::CheckSession, false, "prompt", "prompt"),
         (NeedKind::SignIn, false, "sign-in", "sign-in"),
         (NeedKind::SignIn, true, "browser step", "step"),
         (NeedKind::Usage, false, "usage", "usage"),
+        (NeedKind::MissionResult, false, "result", "result"),
         (NeedKind::Review, false, "to look at", "to look at"),
     ];
     let mut rest = items.len();
@@ -559,6 +579,17 @@ fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
 
 /// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
 fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
+    // [missions.chat] Keep the age of the report when its chat had a later turn.
+    if need.kind == NeedKind::MissionResult
+        && !need.failed
+        && let Some(id) = need.mission.as_deref()
+        && let Some(mission) = home.missions.iter().find(|m| m.id == id)
+        && let Some(chat) = mission.chat.as_deref().and_then(|id| home.session(id))
+        && chat.updated > need.since
+        && chat.section() == SessionSection::Idle
+    {
+        return [Token::new(Tone::Dim, "Chat idle").or(1, ""), Token::none()];
+    }
     let account = |client| tiles::account(client, login(need, home), cx);
     let nobody = || [Token::none(), Token::none()];
     need.client.map_or_else(nobody, account)
@@ -613,12 +644,22 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
     });
     let cut = cut.filter(|text| text.width() < need.from.width());
     if let Some(first) = cut.filter(|_| most > 1 && cx.beside.is_none())
-        && let Some(begin) = wrap(&need.from, first.width(), 0).into_iter().next()
+        && let Some(mut begin) = wrap(&need.from, first.width(), 0).into_iter().next()
         && let Some(rest) = need.from.strip_prefix(&*begin)
-        && let Some(rest) = tiles::start(rest.trim_start(), cx.width.into(), 1).pop()
     {
-        *first = begin;
-        lines.push(row(need, Piece::new(Tone::Title, rest)));
+        // [queue.first] The line break separates the worker, mission, or task.
+        let mut rest = rest.trim_start();
+        if need.session.is_some() && need.mission.is_some() {
+            if let Some(heading) = begin.strip_suffix(" ·") {
+                begin.truncate(heading.len());
+            } else {
+                rest = rest.strip_prefix("· ").unwrap_or(rest);
+            }
+        }
+        if let Some(rest) = tiles::start(rest, cx.width.into(), 1).pop() {
+            *first = begin;
+            lines.push(row(need, Piece::new(Tone::Title, rest)));
+        }
     }
     lines
 }
@@ -645,6 +686,16 @@ fn row(need: &Need, text: Piece) -> Line {
         indent: INDENT,
         ..Line::new(key(need), vec![text])
     }
+}
+
+/// Only an inline request can use spare rows. Reader pages have no row taps,
+/// and a count in place of the third row points to the side preview.
+pub(crate) fn can_grow(lines: &[Line]) -> bool {
+    lines
+        .iter()
+        .filter(|line| line.asks && line.tap.is_some() && !line.more)
+        .nth(START)
+        .is_some()
 }
 
 /// Why Vapor left it to the person.
@@ -715,9 +766,10 @@ pub(crate) fn beyond_preview(text: &str) -> bool {
 
 /// [queue.unsure] A client can report a dialog or a question without its text.
 fn missing_prompt(need: &Need) -> bool {
-    need.kind == NeedKind::Question
+    matches!(need.kind, NeedKind::Question | NeedKind::CheckSession)
         && need.session.is_some()
         && need.reply == Reply::Pane
+        && !need.seen.starts_with("permission-")
         && need.detail.is_none()
         && matches!(
             need.text.as_str(),
@@ -872,11 +924,13 @@ impl Queue {
         false
     }
 
-    /// Before the first feed, the answer can take more words but cannot go out.
+    /// Before a live form returns, the draft can take more words but cannot go out.
     fn waiting(&self, home: &Home) -> Option<&(String, String)> {
-        self.at
-            .as_ref()
-            .filter(|_| self.writing && home.needs.is_empty())
+        self.at.as_ref().filter(|at| {
+            self.writing
+                && (home.needs.is_empty()
+                    || home.needs.iter().any(|n| is(n, at) && suspended_form(n)))
+        })
     }
 
     fn waiting_field(&mut self, home: &Home) -> Option<&mut Field> {
@@ -946,6 +1000,10 @@ impl Queue {
             .map_or(&[], Vec::as_slice)
     }
 
+    fn inline_rows(&self) -> usize {
+        START + 1 + self.spare
+    }
+
     fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
         let width = usize::from(cx.width);
         let about = need.detail.iter().flat_map(|about| wrap(about, width, 0));
@@ -963,8 +1021,12 @@ impl Queue {
             if long > START + 1 && cx.beside.is_some_and(in_preview) {
                 shown.cut = true;
             } else if long > SHORT || shown.height(home, cx) > cx.rows.into() {
-                shown.cut = true;
+                shown.cut = self.spare == 0 || long > self.inline_rows();
                 shown.choices = choices(need, Some(long), home, cx);
+                if !shown.cut {
+                    // More room must never turn Enter on a report into Archive.
+                    shown.choices[0] = Choice::ShowActions;
+                }
             }
         }
         let free =
@@ -995,9 +1057,9 @@ impl Queue {
             false => 2,
         };
         // A large pane keeps rows for the queue, also while nothing stands on them.
-        let free = cx
-            .room
-            .map_or(0, |room| usize::from(room).saturating_sub(rows));
+        let free = cx.room.map_or(0, |room| {
+            (usize::from(room) + self.spare).saturating_sub(rows)
+        });
         let most = 1 + free.saturating_sub(cx.tall.into()).max(few);
         // The one after it stays in view, as long as there is one.
         let last = at + 1 + usize::from(most > 1);
@@ -1145,7 +1207,7 @@ impl Queue {
             return Did::And(Then::Say(self.first(shown, cx).1.into()));
         };
         match choice {
-            Choice::ShowAll(_) => {
+            Choice::ShowAll(_) | Choice::ShowActions => {
                 let all = Shown {
                     need,
                     text: shown.text.clone(),
@@ -1339,7 +1401,7 @@ impl Queue {
         let alone = matches!(shown.choices[0], Choice::ShowAll(_));
         let shows = match (shown.cut, alone) {
             (false, _) => all,
-            (true, true) => all.min(START + 1),
+            (true, true) => all.min(self.inline_rows()),
             (true, false) => START,
         };
         let text = shown.text[..shows].iter().cloned();
@@ -1421,6 +1483,10 @@ impl Queue {
 }
 
 impl Part for Queue {
+    fn set_spare_rows(&mut self, rows: usize) {
+        self.spare = rows;
+    }
+
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
         let cx = &under(cx);
         if let Some(at) = self.waiting(home) {
@@ -1428,6 +1494,11 @@ impl Part for Queue {
                 "waiting",
                 vec![Piece::new(Tone::Title, &self.from)],
             )];
+            if !home.needs.is_empty() {
+                for text in wrap("Waiting for the question to return.", cx.width.into(), 0) {
+                    lines.push(Line::new("waiting", vec![Piece::new(Tone::Dim, text)]));
+                }
+            }
             let empty = Field::default();
             let field = self.written.get(at).unwrap_or(&empty);
             lines.extend(field.lines(
@@ -1540,6 +1611,9 @@ impl Part for Queue {
             .or(1, kinds(true, all))
             .or(3, kinds(true, 2))
             .or(4, "");
+        if self.waiting(home).is_some() {
+            return Some(head.left(vec![count]).right(vec![kinds]));
+        }
         if let Some(now) = self.voice.now() {
             let head = head.left(self.voice.head(&now)).right(vec![kinds]);
             return Some(head.tap(KEYS[0].0));
@@ -1583,6 +1657,7 @@ impl Part for Queue {
         }
         let (does, enter) = match shown.choice() {
             Some(Choice::ShowAll(rows)) => (format!("{rows} lines"), "↵ show all"),
+            Some(Choice::ShowActions) => (format!("{all} lines"), "↵ show actions"),
             Some(Choice::Answer(n)) => {
                 let answer = &answers(need)[n];
                 let covers = answer.covers.iter().map(|covers| format!(": {covers}"));
@@ -1622,7 +1697,11 @@ impl Part for Queue {
                     enter: send,
                 };
                 let sends = self.voice.sends() || self.is_on_words(&shown, cx);
-                let does = if sends { "send" } else { "show all" };
+                let does = match shown.choice() {
+                    _ if sends => "send",
+                    Some(Choice::ShowActions) => "show actions",
+                    _ => "show all",
+                };
                 self.voice.keys(&now, "↵", does, taps)
             }
             None if self.writing && self.voice.hears() => {
@@ -2159,6 +2238,20 @@ impl Part for Queue {
     }
 
     fn changed(&mut self, home: &Home, cx: &Cx) {
+        // A pending Enter needs a live form too. Keep the last dictated words
+        // in this draft, even when they arrive after the client reconnects.
+        if self.spoken.is_some()
+            && home
+                .needs
+                .iter()
+                .any(|n| self.hears(n) && suspended_form(n))
+        {
+            if self.voice.sends() {
+                self.interrupt(Key::plain(Code::Esc));
+            } else {
+                self.stop();
+            }
+        }
         self.hear(home, &under(cx));
         // The highlight went on before the microphone was open.
         if !cx.focused {
@@ -2188,7 +2281,10 @@ impl Part for Queue {
         let same = selected.filter(|&index| self.is_at(items[index]));
         if self.writing
             && let Some(at) = &self.at
-            && !same.is_some_and(|i| choices(items[i], None, home, cx).contains(&Choice::Write))
+            && !same.is_some_and(|i| {
+                suspended_form(items[i])
+                    || choices(items[i], None, home, cx).contains(&Choice::Write)
+            })
         {
             self.writing = false;
             let mut field = self.written.remove(at).unwrap_or_default();

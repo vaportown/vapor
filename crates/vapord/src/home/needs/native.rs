@@ -10,6 +10,7 @@ use axum::{Extension, Json, extract::State, http::StatusCode};
 use std::{collections::BTreeMap, time::Duration};
 use tokio::sync::oneshot;
 use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL, Selection, WAIT_SECS};
+use vapor_proto::{AccountId, HostId, SessionId};
 use vapor_store::locks::Mutex;
 
 #[derive(Default)]
@@ -17,6 +18,8 @@ pub(super) struct Calls(Mutex<BTreeMap<String, Pending>>);
 
 struct Pending {
     pid: u32,
+    wrapper: SessionId,
+    login: Option<AccountId>,
     need: Need,
     field: Field,
     send: Option<oneshot::Sender<Vec<String>>>,
@@ -26,6 +29,17 @@ struct Pending {
 }
 
 impl Pending {
+    fn live(&self, task: &TaskRecord, host: &HostId) -> bool {
+        self.need.session.as_deref() == Some(&task.id)
+            && task.host_id.as_ref() == Some(host)
+            && task.pid == Some(self.pid)
+            && task.session_id.as_ref() == Some(&self.wrapper)
+            && task.account_id == self.login
+            && actions::ended(task).is_none()
+            && (self.send.as_ref().is_some_and(|s| !s.is_closed())
+                || self.receipt.as_ref().is_some_and(|s| !s.is_closed()))
+    }
+
     fn accepted(&self, given: Given) -> Option<Vec<String>> {
         let names = &self.field.labels;
         match given {
@@ -58,6 +72,30 @@ impl Pending {
         }
     }
 }
+impl Menus {
+    /// [sessions.open] Archive holds the task table exclusively. Check the
+    /// current owner under that lock without reading the table a second time.
+    pub(crate) fn has_native_request(&self, task: &TaskRecord, host: &HostId) -> bool {
+        self.native
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|call| call.live(task, host))
+    }
+
+    /// [queue.changed] The wrapper may still report idle while its client
+    /// holds a question open. Include requests awaiting a receipt.
+    pub(crate) fn native_sessions(&self, state: &DaemonState) -> Option<Vec<String>> {
+        self.native.with_current(state, |calls| {
+            calls
+                .values()
+                .filter_map(|call| call.need.session.clone())
+                .collect()
+        })
+    }
+}
+
 impl Calls {
     pub(super) fn forget(&self, session: &str) {
         self.0
@@ -66,17 +104,35 @@ impl Calls {
             .retain(|_, p| p.need.session.as_deref() != Some(session));
     }
 
-    pub(super) fn append(&self, needs: &mut Vec<Need>) {
-        let active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let mut index = 0;
-        for item in active.values() {
-            if item.later {
-                needs.push(item.need.clone());
-            } else {
-                needs.insert(index, item.need.clone());
-                index += 1;
+    // [queue.changed] Read the task table before locking the calls. Dropping a stale
+    // sender releases the hook even when its connection outlives its wrapper.
+    fn with_current<T>(
+        &self,
+        state: &DaemonState,
+        visit: impl FnOnce(&mut BTreeMap<String, Pending>) -> T,
+    ) -> Option<T> {
+        state.with_tasks(|tasks| {
+            let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|_, call| {
+                let task = call.need.session.as_deref().and_then(|id| tasks.by_id(id));
+                task.is_some_and(|task| call.live(task, state.host_id()))
+            });
+            visit(&mut active)
+        })
+    }
+
+    pub(super) fn append(&self, state: &DaemonState, needs: &mut Vec<Need>) {
+        self.with_current(state, |active| {
+            let mut index = 0;
+            for item in active.values() {
+                if item.later {
+                    needs.push(item.need.clone());
+                } else {
+                    needs.insert(index, item.need.clone());
+                    index += 1;
+                }
             }
-        }
+        });
     }
 
     pub(super) async fn answer(
@@ -110,41 +166,38 @@ impl Calls {
         seen: &str,
         value: Given,
     ) -> Result<Option<oneshot::Receiver<bool>>, No> {
-        let (session, pid) = {
-            let active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let call = active.get(id).ok_or_else(changed)?;
-            (call.need.session.clone().ok_or_else(changed)?, call.pid)
-        };
-        let task = state.get_task(&session).ok_or_else(changed)?;
-        if task.pid != Some(pid) || actions::ended(&task).is_some() {
-            return Err(changed());
-        }
-        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let call = active
-            .get_mut(id)
-            .filter(|p| p.need.seen == seen && p.pid == pid && p.send.is_some())
-            .ok_or_else(changed)?;
-        let answer = call.accepted(value).ok_or_else(changed)?;
-        call.send
-            .take()
-            .ok_or_else(changed)?
-            .send(answer)
-            .map_err(|_| changed())?;
-        if call.confirm {
-            let (tx, rx) = oneshot::channel();
-            call.receipt = Some(tx);
-            call.need.reply = wire::Reply::One { answers: vec![] };
-            call.need.text = "Waiting for OpenCode to confirm.".into();
-            Ok(Some(rx))
-        } else {
-            active.remove(id);
-            Ok(None)
-        }
+        self.with_current(state, |active| {
+            let call = active
+                .get_mut(id)
+                .filter(|p| p.need.seen == seen && p.send.is_some())
+                .ok_or_else(changed)?;
+            let answer = call.accepted(value).ok_or_else(changed)?;
+            call.send
+                .take()
+                .ok_or_else(changed)?
+                .send(answer)
+                .map_err(|_| changed())?;
+            if call.confirm {
+                let (tx, rx) = oneshot::channel();
+                call.receipt = Some(tx);
+                call.need.kind = NeedKind::CheckSession;
+                call.need.reply = wire::Reply::One { answers: vec![] };
+                call.need.text = "Waiting for OpenCode to confirm.".into();
+                Ok(Some(rx))
+            } else {
+                active.remove(id);
+                Ok(None)
+            }
+        })
+        .ok_or_else(changed)?
     }
     pub(super) fn later(&self, state: &DaemonState, id: &str) -> Reply {
-        let mut active = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        active.get_mut(id).ok_or_else(changed)?.later = true;
-        drop(active);
+        self.with_current(state, |active| {
+            active.get_mut(id)?.later = true;
+            Some(())
+        })
+        .flatten()
+        .ok_or_else(changed)?;
         touch(state);
         Ok(HomeReply::Done)
     }
@@ -305,7 +358,31 @@ async fn present(
         until: Some(since + WAIT_SECS),
     };
     let (send, rx) = oneshot::channel();
+    let pending = Pending {
+        pid,
+        wrapper: SessionId(session),
+        login: task.account_id,
+        need,
+        field,
+        send: Some(send),
+        confirm,
+        receipt: None,
+        later: false,
+    };
     {
+        // [missions.stop] [sessions.open] The report lock orders a new
+        // question with a mission result. Hold the task read lock through
+        // insertion so a pane close either sees this call or bars it.
+        let _report = state.report_lock();
+        let tasks = state
+            .admit_delivery(&task.id, None)
+            .ok_or(StatusCode::CONFLICT)?;
+        if !tasks
+            .by_id(&task.id)
+            .is_some_and(|current| pending.live(current, state.host_id()))
+        {
+            return Err(StatusCode::CONFLICT);
+        }
         let mut active = state
             .notifications()
             .menus
@@ -316,24 +393,13 @@ async fn present(
         if active.len() >= 64
             || active
                 .values()
-                .filter(|p| p.need.session == need.session)
+                .filter(|p| p.need.session == pending.need.session)
                 .count()
                 >= 8
         {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
-        active.insert(
-            id.clone(),
-            Pending {
-                pid,
-                need,
-                field,
-                send: Some(send),
-                confirm,
-                receipt: None,
-                later: false,
-            },
-        );
+        active.insert(id.clone(), pending);
     }
     let _wait = Waiting(state.clone(), id.clone(), false);
     touch(&state);

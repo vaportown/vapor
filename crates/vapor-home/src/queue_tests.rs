@@ -1184,7 +1184,7 @@ fn dialog(message: &str) -> Home {
     let mut home = script();
     home.usage.outlook = Outlook::NotRead;
     home.sessions[0].state = SessionState::NeedsYou;
-    home.needs[0].kind = NeedKind::Question;
+    home.needs[0].kind = NeedKind::CheckSession;
     home.needs[0].text = vapor_proto::CLIENT_DIALOG.into();
     home.needs[0].reply = Reply::Pane;
     home.needs[0].detail = None;
@@ -1288,6 +1288,18 @@ fn notification_context_can_point_out_a_decision_but_cannot_offer_an_answer() {
     home.recent[0].moments[0].text = message;
     home.needs[0].text = vapor_proto::CLIENT_QUESTION.into();
     assert!(preview(&home).contains("Possible question"));
+    // [queue.unsure] A menu can be a model picker. A question in
+    // the last update does not identify what the menu is for.
+    home.needs[0].text = vapor_proto::CLIENT_CHOICES.into();
+    let menu = preview(&home);
+    assert!(
+        menu.contains("review the choices") && menu.contains("Read message"),
+        "{menu}"
+    );
+    assert!(
+        !menu.contains("Possible question") && !menu.contains("Allow once"),
+        "{menu}"
+    );
     home.needs[0].text = "Run the checks again?".into();
     assert!(!preview(&home).contains("Possible question"));
     let mut older = home.recent[0].moments[0].clone();
@@ -1298,6 +1310,27 @@ fn notification_context_can_point_out_a_decision_but_cannot_offer_an_answer() {
     home.needs[0].reply = keys().reply;
     let verified = preview(&home);
     assert!(verified.contains("Run the checks again?") && !verified.contains("Possible question"));
+}
+
+// [queue.unsure] Losing an approval menu does not turn an earlier
+// question in the transcript into the reason the session needs attention.
+#[test]
+fn notification_context_keeps_a_suspended_permission_separate_from_a_question() {
+    let question = "Should I continue with the first option?";
+    let mut home = dialog(question);
+    home.needs[0].seen = "permission-instance-1".into();
+    let need = &home.needs[0];
+    let moment = &home.recent[0].moments[0];
+    assert_eq!(message(need, moment), [("Latest update", question)]);
+    let text = drawn(entered(&home).preview(&key(need), &home, &cx(60)));
+    assert!(
+        text.contains("Read message") && text.contains("Latest update"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Possible question") && !text.contains("Allow once"),
+        "{text}"
+    );
 }
 
 // [queue.person-answers] [queue.changed] [sessions.open]
@@ -1966,6 +1999,12 @@ fn an_error_does_not_look_like_finished_work() {
     };
     let row = |sign| format!(">{sign} Compare two libraries |Cdx · 4m");
     let foot = |kind| format!("{kind} · The session  ↵ open");
+    // [missions.stop] A progress report can name a mission that is running.
+    let progress = Need {
+        mission: Some("m-check".into()),
+        ..look.clone()
+    };
+    assert_eq!(told(progress).0, row("•"));
     assert_eq!(told(look), (row("✓"), foot("To look at")));
     assert_eq!(told(error), (row("✗"), foot("Problem")));
 }
@@ -4342,7 +4381,7 @@ fn mission_choices() -> Reply {
 
 fn finished_mission(result: &str) -> Need {
     Need {
-        kind: NeedKind::Review,
+        kind: NeedKind::MissionResult,
         client: None,
         session: None,
         mission: Some("m-done".into()),
@@ -4353,6 +4392,135 @@ fn finished_mission(result: &str) -> Need {
             mission_choices(),
         )
     }
+}
+
+// [missions.chat] [queue.first] [screen.widths] [screen.tap]
+#[test]
+fn a_finished_mission_distinguishes_a_later_idle_chat_from_the_result() {
+    let mut home = sample::busy();
+    let mission = &mut home.missions[0];
+    mission.state = vapor_proto::home::MissionState::Done;
+    mission.next_check = None;
+    let chat = mission.chat.clone().unwrap();
+    let mut result = finished_mission("The records match.");
+    result.mission = Some(mission.id.clone());
+    result.since = NOW - 13 * 3600;
+    home.needs = vec![result.clone()];
+    let pos = home.sessions.iter().position(|s| s.id == chat).unwrap();
+    let queue = entered(&home);
+    home.sessions[pos].updated = result.since;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+    home.sessions[pos].updated = NOW - 60;
+    for cols in [40, 60, 80, 122] {
+        let all = FromDaemon::Event(HomeEvent::All(Box::new(home.clone())));
+        let mut screen = at_the_queue((cols, 30), all);
+        let frame = screen.frame();
+        for words in ["Chat idle", "13h", "The records match."] {
+            assert!(
+                place(frame, words).is_some(),
+                "{cols}: {words} in {:?}",
+                on_screen(frame)
+            );
+        }
+        let (col, row) = place(frame, "Open mission").unwrap();
+        screen.input(Input::Tap { col, row }, 3_000);
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.target().unwrap()].key, home.missions[0].id);
+        assert!(!asked(&mut screen).iter().any(|request| matches!(
+            request,
+            HomeRequest::Open { .. } | HomeRequest::Answer { .. }
+        )));
+    }
+    home.sessions[pos].state = SessionState::Working;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+    home.sessions[pos].state = SessionState::Done;
+    home.missions[0].chat = None;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+}
+
+// [queue.unsure] [queue.changed] [screen.widths]
+#[test]
+fn a_dialog_and_a_result_are_not_two_questions() {
+    let dialog = Need {
+        kind: NeedKind::CheckSession,
+        mission: Some("m-build".into()),
+        ..need(
+            "dialog",
+            "w1 · Build · Test",
+            vapor_proto::CLIENT_DIALOG,
+            Reply::Pane,
+        )
+    };
+    let result = finished_mission("DNS verified.");
+    for width in [PHONE, 56, WIDE, 118] {
+        let mut home = home([dialog.clone(), result.clone()]);
+        let mut queue = entered(&home);
+        let heading_before = heading(&queue, &home, width);
+        assert!(
+            !heading_before.contains("ask") && !heading_before.contains("question"),
+            "{heading_before}"
+        );
+        if width >= WIDE {
+            assert!(
+                heading_before.contains("1 prompt · 1 result"),
+                "{heading_before}"
+            );
+        }
+        let drawn = draw(&queue, &home, width);
+        assert!(drawn.contains("▣ w1 · Build"), "{drawn}");
+        assert!(stops(&home.needs[0]));
+        assert!(!stops(&home.needs[1]));
+        let open = ask(HomeRequest::Open {
+            session: "dialog-session".into(),
+            from: None,
+        });
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &cx(width)),
+            open
+        );
+
+        // The same worker supplies a live form, then withdraws it.
+        home.needs[0] = Need {
+            id: dialog.id.clone(),
+            seen: "question-1".into(),
+            session: dialog.session.clone(),
+            mission: dialog.mission.clone(),
+            from: dialog.from.clone(),
+            ..store()
+        };
+        queue.changed(&home, &cx(width));
+        let live = draw(&queue, &home, width);
+        assert!(live.contains("? w1 · Build"), "{live}");
+        assert!(live.contains("Redis"), "{live}");
+        home.needs.remove(0);
+        queue.changed(&home, &cx(width));
+        let after = draw(&queue, &home, width);
+        assert!(
+            after.contains("✓ Verify DNS") && !after.contains("Redis"),
+            "{after}"
+        );
+    }
+}
+
+// [queue.first] [screen.widths]
+#[test]
+fn the_worker_and_mission_share_a_heading_before_the_task_wraps() {
+    let home = home([Need {
+        kind: NeedKind::CheckSession,
+        mission: Some("m-docs".into()),
+        ..need(
+            "dialog",
+            "w11 · Index the docs · Fix the release log",
+            vapor_proto::CLIENT_DIALOG,
+            Reply::Pane,
+        )
+    }]);
+    let queue = entered(&home);
+    let narrow = draw(&queue, &home, PHONE);
+    assert!(narrow.contains("▣ w11 · Index the docs |"), "{narrow}");
+    assert!(narrow.contains("Fix the release log"), "{narrow}");
+    let wide = draw(&queue, &home, WIDE);
+    assert!(wide.contains(&home.needs[0].from), "{wide}");
 }
 
 // [queue.first] [missions.list] [screen.tap] [screen.widths]
@@ -4437,6 +4605,97 @@ fn a_mission_question_cannot_open_a_missing_mission_or_send_an_answer_instead() 
     );
 }
 
+// [queue.first] [screen.widths] [queue.changed]
+#[test]
+fn the_selected_request_uses_spare_rows_above_usage() {
+    let mut home = sample::busy();
+    let report = (1..=8)
+        .map(|n| format!("Report line {n}\n"))
+        .collect::<String>();
+    let title = vapor_core::missions::stop::COMPLETION_TITLE;
+    home.needs = vec![
+        Need {
+            text: format!("{title}\n{report}"),
+            ..finished_mission("")
+        },
+        store(),
+    ];
+    home.missions[0].id = "m-done".into();
+    for cols in [40, 60, 80, 122, 180] {
+        let event = |home: Home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let mut screen = at_the_queue((cols, 52), event(home.clone()));
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Report line 8").is_some(), "{cols}");
+        assert!(in_queue(frame, "Open mission").is_some(), "{cols}");
+        assert!(in_queue(frame, "Show actions").is_some(), "{cols}");
+        assert!(in_queue(frame, "Archive").is_none(), "{cols}");
+        assert!(place(frame, "Usage").is_some(), "{cols}");
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        assert!(in_queue(screen.frame(), "Archive").is_some(), "{cols}");
+        assert_eq!(answered(&mut screen, pressed(Code::Esc), 3_500), NONE);
+        let mut changed = home.clone();
+        changed.version += 1;
+        changed.needs[0].seen = "2".into();
+        changed.needs[0].text = "Revised report".into();
+        screen.daemon(event(changed), 4_000);
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Report line").is_none());
+        assert!(in_queue(frame, "Revised report").is_some());
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_100), NONE);
+    }
+}
+
+// [queue.first] Expanding a request keeps the other visible requests on screen.
+#[test]
+fn a_tall_request_keeps_the_other_requests_in_view() {
+    let mut home = sample::busy();
+    home.needs = vec![keys()];
+    for n in 1..=6 {
+        let name = format!("Request {n}");
+        home.needs
+            .push(need(&name, &name, "Continue?", Reply::Pane));
+    }
+    for rows in [3, 100] {
+        home.needs[0].text = "Next line\n".repeat(rows);
+        let mut screen = at_the_queue(
+            (80, 80),
+            FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+        );
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Request 6").is_some(), "{rows}");
+        assert!(place(frame, "Usage").is_some());
+    }
+}
+
+// [queue.show-all] [screen.rows]
+#[test]
+fn a_long_request_reaches_usage_and_keeps_the_reader_for_overflow() {
+    let mut home = sample::busy();
+    let report = (1..=100).map(|n| format!("Step {n}\n")).collect::<String>();
+    home.needs = vec![Need {
+        text: report,
+        ..keys()
+    }];
+    let mut screen = at_the_queue((150, 76), FromDaemon::Event(HomeEvent::All(Box::new(home))));
+    for rows in [76, 48, 62] {
+        screen.resize(150, rows);
+        let frame = screen.frame();
+        let (_, last) = in_queue(frame, "Show all").unwrap();
+        let (_, usage) = place(frame, "Usage").unwrap();
+        assert!(
+            usage > last && usage - last <= 3,
+            "{rows}: {last} to {usage}"
+        );
+        assert!(in_queue(frame, "Step 10").is_some());
+        assert!(in_queue(frame, "Step 100").is_none());
+        assert!(in_queue(frame, "Allow once").is_none());
+    }
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+    assert!(in_queue(screen.frame(), "Allow once").is_some());
+    assert_eq!(answered(&mut screen, pressed(Code::PageDown), 3_500), NONE);
+    assert!(place(screen.frame(), "Step 1").is_none());
+}
+
 // [queue.show-all] [screen.widths]
 #[test]
 fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
@@ -4474,7 +4733,7 @@ fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
 fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
     let finished = finished_mission("DNS propagation verified.");
     let failed = Need {
-        kind: NeedKind::Review,
+        kind: NeedKind::MissionResult,
         client: None,
         session: None,
         mission: Some("m-fail".into()),
@@ -4733,6 +4992,166 @@ fn a_terminal_draft_never_becomes_a_saved_or_reusable_answer() {
         assert!(!draw(&queue, &screen, width).contains("Canary"));
         assert!(!queue.save().to_string().contains("Canary"));
     }
+}
+
+fn client_question() -> Need {
+    Need {
+        seen: "question-1".into(),
+        text: "Which file?".into(),
+        ..name()
+    }
+}
+
+fn suspended(need: &Need) -> Need {
+    Need {
+        kind: NeedKind::CheckSession,
+        text: "Open session".into(),
+        reply: Reply::Pane,
+        ..need.clone()
+    }
+}
+
+// [queue.unsure] [queue.changed] The wrapper can renew a poll after the last one ended.
+#[test]
+fn a_suspended_question_keeps_its_draft_only_until_withdrawal_or_replacement() {
+    let q = client_question();
+    let live = home([q.clone()]);
+    let away = home([suspended(&q)]);
+    let replacement = home([Need {
+        seen: "question-2".into(),
+        ..q.clone()
+    }]);
+    for width in [PHONE, WIDE] {
+        let cx = cx(width);
+        for next in [&live, &replacement, &home([])] {
+            let mut queue = entered(&live);
+            read(&mut queue, &live, &cx);
+            assert_eq!(queue.paste("Canary", &live, &cx), Did::Done);
+            queue.changed(&away, &cx);
+            queue.changed(&away, &cx);
+            let waiting = draw(&queue, &away, width);
+            assert!(waiting.contains("Canary") && waiting.contains("Waiting for"));
+            assert!(!waiting.contains("Which file?"));
+            assert!(!queue.save().to_string().contains("Canary"));
+            assert_eq!(queue.paste("2", &away, &cx), Did::Done);
+            assert_eq!(press_in(&mut queue, &away, &[Code::Enter], &cx), Did::Done);
+            queue.changed(next, &cx);
+            if next == &live {
+                read(&mut queue, &live, &cx);
+                assert!(draw(&queue, &live, width).contains("Canary2"));
+                assert_eq!(
+                    press_in(&mut queue, &live, &[Code::Enter], &cx),
+                    ask(said(&q, "Canary2"))
+                );
+            } else {
+                assert!(queue.written.is_empty());
+                queue.changed(&live, &cx);
+                assert!(!draw(&queue, &live, width).contains("Canary"));
+            }
+        }
+    }
+}
+
+// [queue.changed] Even an Enter waiting on the last dictated words expires with the form.
+#[test]
+fn a_suspended_question_cancels_a_pending_voice_send() {
+    let q = client_question();
+    let live = home([q.clone()]);
+    let away = home([suspended(&q)]);
+    for next in [&away, &live] {
+        let (mut queue, voice) = speaking(&live);
+        press(&mut queue, &live, &[Code::Enter]);
+        queue.changed(&away, &cx(WIDE));
+        assert_eq!(hear(&mut queue, next, &voice, &[WORDS, OVER]), None);
+        assert_eq!(answer_to(&queue, &q), "Settings and themes.");
+    }
+}
+
+// [queue.unsure] [queue.person-answers] A dropped feed cannot vouch for an active form.
+#[test]
+fn a_stale_feed_hides_the_client_form_until_a_new_snapshot() {
+    let q = client_question();
+    for cols in [40, 80, 120] {
+        let missed = vapor_proto::home::HomeChange {
+            version: 99,
+            ..Default::default()
+        };
+        let pause = vapor_proto::home::HomeChange {
+            version: 1,
+            needs: Some(vec![suspended(&q)]),
+            ..Default::default()
+        };
+        for loss in [
+            FromDaemon::Offline {
+                words: "Disconnected".into(),
+                stuck: false,
+            },
+            FromDaemon::Event(HomeEvent::Change(Box::new(missed))),
+            FromDaemon::Event(HomeEvent::Change(Box::new(pause))),
+            feed([suspended(&q)]),
+        ] {
+            let offline = matches!(loss, FromDaemon::Offline { .. });
+            let mut screen = at_the_queue((cols, 32), feed([q.clone()]));
+            screen.input(Input::Paste("Canary".into()), 3_000);
+            assert!(in_queue(screen.frame(), "Canary").is_some());
+            screen.daemon(loss, 3_100);
+            assert!(in_queue(screen.frame(), "Which file?").is_none());
+            assert!(in_queue(screen.frame(), "Canary").is_some());
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_200), NONE);
+            screen.input(Input::Paste("secret".into()), 3_300);
+            screen.input(pressed(Code::Char('x')), 3_400);
+            screen.settle(4_000);
+            if offline {
+                // The first delta on a new connection has no base, even with a matching number.
+                let delta = vapor_proto::home::HomeChange {
+                    version: 1,
+                    needs: Some(vec![q.clone()]),
+                    ..Default::default()
+                };
+                screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(delta))), 4_100);
+                assert!(screen.effects().contains(&Effect::Reopen));
+            }
+            assert!(in_queue(screen.frame(), "Which file?").is_none());
+            assert!(in_queue(screen.frame(), "Canarysecretx").is_some());
+            assert!(
+                !serde_json::to_string(&screen.save(None))
+                    .unwrap()
+                    .contains("secret")
+            );
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_000), NONE);
+            screen.daemon(feed([q.clone()]), 6_000);
+            assert!(in_queue(screen.frame(), "Canarysecretx").is_some());
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 7_000), ["name"]);
+        }
+    }
+}
+
+// [queue.changed] Permissions lose their controls. An explicit request keeps its own draft.
+#[test]
+fn a_stale_feed_separates_a_permission_from_a_durable_question() {
+    let mut screen = at_the_queue((80, 32), feed([name(), keys()]));
+    screen.input(Input::Paste("Keep me".into()), 3_000);
+    // Another session's suspended question waits for a pause in typing.
+    let other = Need {
+        id: "other".into(),
+        ..suspended(&client_question())
+    };
+    screen.daemon(feed([name(), keys(), other]), 3_100);
+    assert_eq!(screen.save(None).home.unwrap().needs.len(), 2);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Disconnected".into(),
+            stuck: true,
+        },
+        4_000,
+    );
+    assert!(in_queue(screen.frame(), "Keep me").is_some());
+    screen.input(pressed(Code::Down), 5_000);
+    assert!(in_queue(screen.frame(), "Allow once").is_none());
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 6_000), NONE);
+    screen.daemon(feed([name(), keys()]), 7_000);
+    screen.input(pressed(Code::Up), 8_000);
+    assert!(in_queue(screen.frame(), "Keep me").is_some());
 }
 
 // [queue.changed]

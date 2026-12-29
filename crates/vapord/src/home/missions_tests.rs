@@ -8,6 +8,7 @@ use serde_json::json;
 use tower::ServiceExt;
 use vapor_core::missions::{Folder, Full, Login, Outcome, Room, Seen, View};
 use vapor_proto::home::Client;
+use vapor_proto::home::NeedKind;
 use vapor_proto::missions::{Edit, FACET, ManagerAnswer, Reply as Said, Request, Schedule, facet};
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, EmitEventRequest, PoolEvent, ProviderKind,
@@ -616,6 +617,68 @@ async fn a_chat_that_wants_a_higher_limit_asks_the_person_and_changes_nothing() 
     }
     assert!(!refused(&ask(&state, "person", &set(Limit::Off)).await));
     assert_eq!(limit(), None);
+}
+
+// [missions.list] [missions.stop]
+#[tokio::test]
+async fn an_unconfirmed_result_is_not_done_on_the_screen_or_in_the_cli() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "pending").await;
+    let mut listed = state
+        .vapor_store()
+        .unwrap()
+        .list_missions(Some(&id), 0)
+        .unwrap()
+        .remove(0);
+    listed.mission.auto_stop = Some(Default::default());
+    listed.mission.done = true;
+    listed.mission.status_line = "All done.".into();
+    let (cli, _) = for_display(&listed, &[], &[]);
+    assert!(!cli.done);
+    let row = on_the_screen(&listed, &[], &[], str::to_string);
+    assert_ne!(row.state, MissionState::Done);
+    assert!(!row.status.contains("All done."));
+    assert_eq!(listed.mission.status_line, "All done.");
+}
+
+// [queue.first] [queue.unsure]
+#[tokio::test]
+async fn a_worker_dialog_identifies_its_mission_without_claiming_an_answer() {
+    use vapor_proto::{AttentionKind, SessionActivity, TaskAttention};
+    let (_home, state) = state();
+    let id = new_mission(&state, "dialog").await;
+    let title = state
+        .vapor_store()
+        .unwrap()
+        .mission_record(&id)
+        .unwrap()
+        .unwrap()
+        .title;
+    let (worker, _) = session(&state, "worker", Some((&id, Role::Worker))).await;
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("worker".into()),
+        activity: SessionActivity::NeedsYou,
+        attention: Some(TaskAttention {
+            kind: AttentionKind::Question,
+            message: "Check the session for a request".into(),
+            since_secs: 1,
+        }),
+        detail: None,
+    });
+    let home = crate::home::read(&state);
+    let need = home
+        .needs
+        .iter()
+        .find(|n| n.session.as_ref() == Some(&worker))
+        .unwrap();
+    assert_eq!(need.mission.as_ref(), Some(&id));
+    assert_eq!(need.kind, NeedKind::CheckSession);
+    assert!(need.from.contains(&title), "{}", need.from);
+    assert_eq!(need.reply, vapor_proto::home::Reply::Pane);
+    assert_eq!(
+        home.missions.iter().find(|m| m.id == id).unwrap().state,
+        MissionState::NeedsYou
+    );
 }
 
 #[tokio::test]
@@ -1547,7 +1610,7 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
 
     // Mission chat cannot turn auto-stop off or loosen its bounds, but can tighten max_checks
     // without losing the existing `until` deadline.
-    let (_, chat_token) = session(&state, "m-chat", Some((&id, Role::Chat))).await;
+    let (chat, chat_token) = session(&state, "m-chat", Some((&id, Role::Chat))).await;
     let loosen = Request::Edit {
         mission: Some(id.clone()),
         edit: Edit {
@@ -1632,11 +1695,14 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         .iter()
         .find(|n| n.mission.as_deref() == Some(id.as_str()))
         .expect("expected finish notice");
-    assert_eq!(notice.kind, NeedKind::Review);
+    assert_eq!(notice.kind, NeedKind::MissionResult);
     assert!(!notice.failed);
     assert_eq!(
         notice.text,
-        format!("Mission finished\n{records}TOKEN=[redacted] DNS propagation verified.")
+        format!(
+            "{}\n{records}TOKEN=[redacted] DNS propagation verified.",
+            vapor_core::missions::stop::COMPLETION_TITLE
+        )
     );
     let shown = read(&state, &[], &needs);
     let row = shown.iter().find(|m| m.id == id).unwrap();
@@ -1644,6 +1710,60 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
     assert_eq!(row.status, start_of(&records, WORDS));
     assert_eq!(row.next_check, None);
     assert!(!row.failed);
+
+    // [missions.chat] [queue.changed] A follow-up can be in flight while
+    // the saved report is open. The list and the command must agree.
+    let activity = |activity| {
+        state.emit_event(PoolEvent::SessionStatus {
+            session_id: SessionId("m-chat".into()),
+            activity,
+            attention: None,
+            detail: None,
+        })
+    };
+    activity(vapor_proto::SessionActivity::Working);
+    let busy = super::look(&state, Some(id.clone()), 0)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(busy.state, MissionState::Paused);
+    assert!(!busy.mission.done);
+    assert_eq!(busy.mission.status_line, "The chat is working.");
+    assert_eq!(busy.mission.check_at, None);
+    assert!(!crate::home::read(&state).needs.contains(notice));
+    assert!(db.mission_record(&id).unwrap().unwrap().done);
+    activity(vapor_proto::SessionActivity::Idle);
+    let idle = super::look(&state, Some(id.clone()), 0)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(idle.state, MissionState::Done);
+    assert!(idle.mission.done);
+    assert!(crate::home::read(&state).needs.contains(notice));
+    let mut missing = needs.clone();
+    crate::home::needs::with_missions(&mut missing, &[]);
+    assert!(!missing.contains(notice));
+
+    // [queue.changed] A question can outlive its row in Sessions.
+    for session in [format!("{id}-w1"), chat] {
+        let question = Need {
+            id: "waiting".into(),
+            kind: NeedKind::Question,
+            session: Some(session),
+            ..notice.clone()
+        };
+        let mut waiting = vec![notice.clone(), question.clone()];
+        let shown = read(&state, &[], &waiting);
+        assert_eq!(
+            shown.iter().find(|m| m.id == id).unwrap().state,
+            MissionState::Paused
+        );
+        crate::home::needs::with_missions(&mut waiting, &shown);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].id, question.id);
+    }
 
     // Answering "Archive" (option 0) archives the mission atomically.
     crate::home::needs::answer(
@@ -1659,6 +1779,11 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         Status::Archived
     );
     assert!(crate::home::needs::read(&state).is_empty());
+    // [queue.changed] The archive can commit between the queue and mission reads.
+    let mut previous = needs;
+    let archived = read(&state, &[], &previous);
+    crate::home::needs::with_missions(&mut previous, &archived);
+    assert!(previous.is_empty());
 
     // Bound-limit expiry ends as failed with a Problem notice and failed mission row.
     let req2 = Request::Create {
@@ -1750,7 +1875,7 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         .iter()
         .find(|n| n.mission.as_deref() == Some(id2.as_str()))
         .expect("expected failed notice");
-    assert_eq!(failed_notice.kind, NeedKind::Review);
+    assert_eq!(failed_notice.kind, NeedKind::MissionResult);
     assert!(failed_notice.failed);
     assert!(failed_notice.text.contains("Mission failed"));
     let shown = read(&state, &[], &needs);

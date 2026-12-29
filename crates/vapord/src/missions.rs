@@ -107,6 +107,31 @@ pub(crate) fn uncounted(state: &DaemonState, db: &VaporStore, session: &str) -> 
 }
 
 impl DaemonState {
+    /// [missions.stop] Observers and replies can arrive before the next manager pass.
+    pub(crate) fn mission_finished(
+        &self,
+        listed: &vapor_store::missions::Listed,
+    ) -> Result<bool, &'static str> {
+        let manager = Manager::decode(&listed.manager)?;
+        let waiting = self
+            .notifications()
+            .menus
+            .native_sessions(self)
+            .ok_or("Vapor couldn't read the session list.")?;
+        Ok(vapor_core::missions::finished_with_sessions(
+            &listed.mission,
+            &manager,
+            |id| {
+                if waiting.iter().any(|session| session == id) {
+                    return Some(vapor_proto::home::SessionState::NeedsYou);
+                }
+                self.get_task(id)
+                    .as_ref()
+                    .map(crate::home::sessions::mission_activity_of)
+            },
+        ))
+    }
+
     pub fn spawn_mission_supervisor(&self) -> tokio::task::JoinHandle<()> {
         crate::spawn_background(crate::home::used::keep(self.clone()));
         crate::spawn_background(keep::keep(self.clone()))

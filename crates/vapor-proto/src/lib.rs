@@ -880,6 +880,9 @@ pub const CLIENT_DIALOG: &str = "Vapor couldn’t read the prompt. Open the sess
 /// The client reports a question without its text or controls.
 pub const CLIENT_QUESTION: &str = "Open the session to read the question.";
 
+/// [queue.unsure] A menu is visible, but its choices may have nothing to do with permission.
+pub const CLIENT_CHOICES: &str = "Open the session to review the choices.";
+
 /// Wrapper status reported while walking candidate logins at a limit.
 pub const SWITCHING_LOGIN: &str = "Looking for a login with room";
 

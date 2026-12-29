@@ -21,14 +21,15 @@ use axum::{Extension, Json, Router};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use vapor_core::missions::{
-    Count, Manager, Stage, StopOutcome, Worker as Hired, for_a_model, model_for, shown,
+    Count, Manager, Stage, StopOutcome, Worker as Hired, finished_with_sessions, for_a_model,
+    model_for, shown,
 };
 use vapor_core::naming::title_from_intent;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::TaskState;
 use vapor_proto::home::{
-    Choice, Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, NeedKind,
-    Refusal, Role, Secs, Session, SessionState, Target,
+    Choice, Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, Refusal,
+    Role, Secs, Session, SessionState, Target,
 };
 use vapor_proto::missions::{
     self as wire, Act, Author, Entry, EntryKind, Limit, MissionRecord, Shown, Status, StopPolicy,
@@ -98,7 +99,10 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         .vapor_store()
         .map_err(|e| e.to_string())
         .and_then(|db| db.list_missions(None, LINES))
-        .unwrap_or_default();
+        .unwrap_or_else(|_| {
+            state.notifications().retry_read();
+            Vec::new()
+        });
     for listed in &mut missions {
         state.mission_memory().show_checks(&mut listed.mission);
     }
@@ -122,11 +126,51 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         .collect()
 }
 
+fn session_state(sessions: &[Session]) -> impl Fn(&str) -> Option<SessionState> + Copy {
+    |id| {
+        let session = sessions.iter().find(|s| s.id == id)?;
+        Some(super::sessions::mission_activity(
+            session.state,
+            session.turn_end,
+        ))
+    }
+}
+
 /// Only the list and the command see a pause. Keep the saved schedule and
 /// the person's choice intact for a version that can read this manager.
-fn for_display(listed: &Listed) -> (std::borrow::Cow<'_, MissionRecord>, Manager) {
+fn for_display<'a>(
+    listed: &'a Listed,
+    sessions: &[Session],
+    needs: &[Need],
+) -> (std::borrow::Cow<'a, MissionRecord>, Manager) {
     let mut mission = std::borrow::Cow::Borrowed(&listed.mission);
     let (manager, problem) = Manager::read(&listed.manager, 0);
+    // [missions.stop] A manager's provisional answer can precede the last worker.
+    if mission.done
+        && mission.auto_stop.is_some()
+        && mission.status != Status::Archived
+        && (!finished_with_sessions(&mission, &manager, session_state(sessions))
+            // [queue.changed] A declared question can outlive its session.
+            || needs.iter().any(|need| {
+                need.kind == vapor_proto::home::NeedKind::Question
+                    && need.mission.as_ref() == Some(&mission.id)
+                    && need.session.is_some()
+            }))
+        && mission
+            .checks
+            .as_ref()
+            .is_none_or(|checks| checks.problem.is_none())
+    {
+        let mission = mission.to_mut();
+        mission.done = false;
+        mission.status_line = match mission.chat.as_deref().and_then(session_state(sessions)) {
+            Some(SessionState::Working) => "The chat is working.",
+            Some(SessionState::NeedsYou) => "The chat needs your answer.",
+            Some(SessionState::WaitingForUsage { .. }) => "The chat is waiting for usage.",
+            _ => "Vapor hasn’t confirmed the result.",
+        }
+        .into();
+    }
     if let Some(problem) = problem {
         let mission = mission.to_mut();
         if mission.status != Status::Archived {
@@ -164,7 +208,7 @@ fn on_the_screen(
     needs: &[Need],
     title: impl Fn(&str) -> String,
 ) -> Mission {
-    let (record, manager) = for_display(listed);
+    let (record, manager) = for_display(listed, sessions, needs);
     let mission = record.as_ref();
     let line = |entry: &Entry| LogLine {
         at: entry.at,
@@ -181,7 +225,7 @@ fn on_the_screen(
         _ => (BRIEF, LINES),
     };
     let open = manager.workers.iter().filter(|w| w.holds_place());
-    let state = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
+    let state = session_state(sessions);
     let waiting = manager.workers.iter().filter_map(|worker| {
         let why = waits(worker, mission, &manager, state)?;
         // Its session gets the same title.
@@ -208,7 +252,8 @@ fn on_the_screen(
         every: mission.every_secs,
         auto_stop: mission.auto_stop,
         checks: mission.checks.clone(),
-        failed: manager.stop.outcome == Some(StopOutcome::Failed),
+        failed: mission.status == Status::Paused
+            && manager.stop.outcome == Some(StopOutcome::Failed),
     }
 }
 
@@ -220,9 +265,8 @@ fn state_of(
 ) -> MissionState {
     let asked = needs
         .iter()
-        .any(|n| n.kind == NeedKind::Question && n.mission.as_ref() == Some(&mission.id));
-    let state = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
-    shown(mission, manager, asked, state)
+        .any(|n| n.kind.waits_for_person() && n.mission.as_ref() == Some(&mission.id));
+    shown(mission, manager, asked, session_state(sessions))
 }
 
 /// What a worker waits for that isn't open, such as `waits for w1`.
@@ -1540,9 +1584,9 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 } else {
                     reader.mission_memory().show_checks(&mut listed.mission);
                 }
-                let (mission, manager) = for_display(&listed);
+                let (mission, manager) = for_display(&listed, &sessions, &needs);
                 let state = state_of(&mission, &manager, &sessions, &needs);
-                let doing = |id: &str| sessions.iter().find(|s| s.id == id).map(|s| s.state);
+                let doing = session_state(&sessions);
                 let workers = manager.workers.iter().map(|w| Worker {
                     waits: waits(w, &mission, &manager, doing),
                     state: w.session.as_deref().and_then(doing),

@@ -583,6 +583,13 @@ fn a_waiting_session_has_the_sign_and_the_name_of_its_request() {
             "permission",
         ),
         (NeedKind::Question, false, Tone::Text, "?", "question"),
+        (
+            NeedKind::CheckSession,
+            false,
+            Tone::Caution,
+            "▣",
+            "session prompt",
+        ),
         (NeedKind::SignIn, false, Tone::Text, "◇", "sign-in"),
     ] {
         let need = Need {

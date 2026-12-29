@@ -257,6 +257,28 @@ fn words_that_are_no_number_are_for_the_manager() {
     }
 }
 
+// [missions.limit] [queue.changed] Quoting a setting does not supersede an answer.
+#[test]
+fn a_worker_instruction_cannot_replace_a_limit_answer() {
+    for (decision, expected) in [
+        ("Told w1: Took the limit away.", 1_000),
+        (
+            "Wrote to the mission m-docs: Explain this. Set the limit to 500 fuel in seven days.",
+            1_000,
+        ),
+        (
+            "Changed the title. Set the limit to 500 fuel in seven days. Set auto-stop when done.",
+            500,
+        ),
+    ] {
+        let mut bed = Bed::full();
+        bed.choose(LIMIT, "Raise it to 1,000");
+        bed.write(Author::Person, EntryKind::Decision, decision);
+        bed.look();
+        assert_eq!(bed.mission.limit, Some(expected), "{decision}");
+    }
+}
+
 #[test]
 fn an_answer_never_undoes_what_the_person_decided_after_it() {
     let mut bed = Bed::full();
@@ -719,6 +741,30 @@ fn a_day_has_a_name_that_isnt_todays() {
 }
 
 proptest! {
+    // [missions.limit] [missions.stop] Policy edits can share a log entry.
+    #[test]
+    fn a_setting_can_share_a_decision_but_a_quotation_cannot_change_it(
+        fuel in proptest::option::of(1..=u32::MAX),
+        max_checks in proptest::option::of(1..=u32::MAX),
+        until in proptest::option::of(1..=u64::MAX),
+        off in any::<bool>(),
+    ) {
+        use vapor_proto::missions::{AutoStop, StopPolicy};
+        let limit = fuel.map_or(Limit::Off, Limit::Fuel).logged();
+        let stop = AutoStop::logged_policy((!off).then_some(StopPolicy { max_checks, until }));
+        let both = format!("Changed the title. {limit} {stop}");
+        let quote = format!("Told w1: Explain this change. {both}");
+        for (line, limits, stops) in [
+            (limit, true, false),
+            (stop, false, true),
+            (both, true, true),
+            (quote, false, false),
+        ] {
+            prop_assert_eq!(Limit::is_logged(&line), limits);
+            prop_assert_eq!(AutoStop::is_logged(&line), stops);
+        }
+    }
+
     #[test]
     fn the_limit_comes_back_from_the_words_of_its_choice(fuel in 1..=u32::MAX) {
         let mut entry = Entry {

@@ -366,6 +366,45 @@ pub struct Tell {
     /// The wrapper confirmed receipt of this key in this session.
     #[serde(default)]
     pub delivered: bool,
+    /// Instructions that arrived before the wrapper's last receipt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub later: String,
+}
+
+impl Tell {
+    // [missions.recover] An expired claim can settle while the old pane closes.
+    fn pending(&self, stage: &Stage, now: Secs) -> bool {
+        self.claimed
+            || (!self.delivered
+                && self.at.is_some_and(|at| {
+                    passed(now, at, TYPED) || matches!(stage, Stage::Ended { closing: true, .. })
+                }))
+    }
+
+    // The wrapper can acknowledge only the words it claimed.
+    fn append(&mut self, text: &str, pending: bool) -> &str {
+        let words = if pending {
+            &mut self.later
+        } else {
+            let old = std::mem::take(self);
+            if !old.delivered {
+                self.text = old.text;
+            }
+            &mut self.text
+        };
+        if !words.is_empty() {
+            words.push('\n');
+        }
+        words.push_str(text);
+        words
+    }
+
+    fn include_later(&mut self) {
+        if !self.later.is_empty() {
+            let later = std::mem::take(&mut self.later);
+            self.append(&later, false);
+        }
+    }
 }
 
 /// What the program does about the mission's chat. The mission carries on without it.
@@ -739,6 +778,9 @@ impl Worker {
     /// A session with no conversation starts with its saved brief if the
     /// person reopens it. Keep later instructions separate until we open it.
     fn keep_words(&mut self) {
+        if let Some(tell) = &mut self.tell {
+            tell.include_later();
+        }
         if self.ran {
             // Resume a delivered instruction in its conversation without repeating it.
             let told = self.tell.take().filter(|t| !t.delivered).map(|t| t.text);
@@ -812,6 +854,12 @@ impl Manager {
     /// A later decision can be context while an earlier report is still new.
     pub fn has_read(&self, mission: &MissionRecord, entry: &Entry) -> bool {
         entry.seq <= mission.read_to || self.read_ahead.contains(&entry.seq)
+    }
+
+    fn pending_entries(&self, read_to: u64, last_line: u64) -> u64 {
+        last_line
+            .saturating_sub(read_to)
+            .saturating_sub(self.read_ahead.len() as u64)
     }
 
     /// Login selection and the turn must agree on whether this is another repair.
@@ -1051,6 +1099,34 @@ pub fn finished(mission: &MissionRecord, manager: &Manager) -> bool {
         && mission.done
         && manager.stop.asked.is_none()
         && manager.stop.outcome == Some(StopOutcome::Finished)
+        && !manager.has_pending_work()
+}
+
+/// [missions.stop] [missions.chat] A session can start another turn before
+/// the manager sees it. A busy chat holds the result without undoing the stop.
+pub fn finished_with_sessions(
+    mission: &MissionRecord,
+    manager: &Manager,
+    session: impl Fn(&str) -> Option<SessionState>,
+) -> bool {
+    let busy = |id: &str| {
+        matches!(
+            session(id),
+            Some(
+                SessionState::Working
+                    | SessionState::NeedsYou
+                    | SessionState::WaitingForUsage { .. }
+            )
+        )
+    };
+    finished(mission, manager)
+        && !mission.chat.as_deref().is_some_and(busy)
+        && !manager.workers.iter().any(|w| {
+            // A reopen keeps the worker's session ID. The manager adopts
+            // that pane on its next pass, unless it is closing the old one.
+            matches!(w.stage, Stage::Open | Stage::Ended { closing: false, .. })
+                && w.session.as_deref().is_some_and(busy)
+        })
 }
 
 /// What the list shows. `asked` says whether a question of this mission is open.
@@ -1062,7 +1138,9 @@ pub fn shown(
 ) -> MissionState {
     match mission.status {
         Status::Paused if manager.stop.asked.is_some() => return MissionState::NeedsYou,
-        Status::Paused if finished(mission, manager) => return MissionState::Done,
+        Status::Paused if finished_with_sessions(mission, manager, &session) => {
+            return MissionState::Done;
+        }
         Status::Paused => return MissionState::Paused,
         Status::Archived => return MissionState::Archived,
         Status::Active => {}
@@ -1093,7 +1171,7 @@ pub fn shown(
         MissionState::WaitingForUsage {
             until: manager.pace.until,
         }
-    } else if mission.done {
+    } else if mission.done && mission.auto_stop.is_none() {
         MissionState::Done
     } else if let Some(full) = manager.limit.full {
         MissionState::WaitingForUsage {
@@ -1335,6 +1413,22 @@ impl<'a> View<'a> {
             );
         }
         let name = work.act(by, act)?;
+        // [missions.stop] A failed stop can already have unfinished work. Only a
+        // new assignment retires its Archive action. A repeated rule adds no line.
+        let assigned = match act {
+            Act::Start { .. } | Act::Tell { .. } | Act::Wait { .. } => true,
+            Act::Track { key, .. } => work
+                .step
+                .manager
+                .watches
+                .objectives
+                .get(key)
+                .is_some_and(watches::Objective::open),
+            _ => false,
+        };
+        if assigned && !work.step.lines.is_empty() {
+            work.retire_completion();
+        }
         let step = work.finish().ok_or(NO_CHANGE)?;
         Ok((step, name))
     }
@@ -1423,6 +1517,16 @@ impl<'a> View<'a> {
                     todo.push(Do::Settle { key, session });
                 }
                 Stage::Ended { closing: true, .. } => todo.push(match session {
+                    Some(session)
+                        if worker.tell.as_ref().is_some_and(|t| t.claimed)
+                            && self
+                                .seen
+                                .sessions
+                                .get(&session)
+                                .is_none_or(|s| matches!(s.doing, Doing::Closed(_))) =>
+                    {
+                        continue;
+                    }
                     Some(session) => Do::Close { session },
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
@@ -1538,9 +1642,19 @@ struct Work<'a> {
 
 impl<'a> Work<'a> {
     fn new(view: View<'a>) -> Self {
+        let mut step = unchanged(view);
+        // A command can arrive between the receipt and the next look.
+        for worker in &mut step.manager.workers {
+            if let Some(tell) = &mut worker.tell
+                && !tell.later.is_empty()
+                && !tell.pending(&worker.stage, view.now)
+            {
+                tell.include_later();
+            }
+        }
         Self {
             view,
-            step: unchanged(view),
+            step,
             wait: None,
         }
     }
@@ -1789,9 +1903,23 @@ impl<'a> Work<'a> {
             Stage::Ended { why, closing } => {
                 let gone = matches!(doing, None | Some(Doing::Closed(_)));
                 if *closing && gone && worker.session.is_some() {
-                    *closing = false;
+                    // Keep an archive busy until its last claim settles, even
+                    // when the pane has already closed.
                     if *why == Why::Again {
+                        if worker.tell.as_ref().is_some_and(|t| t.claimed) {
+                            return;
+                        }
+                        if worker.tell.is_some() {
+                            worker.keep_words();
+                        }
                         worker.stage = Stage::Queued;
+                        // Record the old pane's answer before a failed reopen
+                        // can mistake it for completion of the next prompt.
+                        if let Some(session) = session {
+                            self.report(i, session);
+                        }
+                    } else {
+                        *closing = false;
                     }
                 } else if !*closing && session.is_some_and(SeenSession::open) {
                     // Reopening an idle pane doesn't restart its old assignment.
@@ -1950,7 +2078,8 @@ impl<'a> Work<'a> {
                 worker.expect_result(self.view.mission.last_line);
             }
             _ => {
-                worker.keep_words();
+                // Keep the key until the old pane has closed. A late receipt
+                // can remove these words from the next prompt.
                 worker.stage = Stage::Ended {
                     why: Why::Again,
                     closing: true,
@@ -2078,6 +2207,11 @@ impl<'a> Work<'a> {
         if !self.step.manager.plan.judge && self.step.manager.look_at == Some(run_at) {
             self.step.manager.look_at = self.step.run_at;
         }
+        // [missions.stop] A final report waiting for the chat must not cost
+        // another scheduled check. Keep the next tick if the brief changes.
+        if self.chat_holds_result() {
+            return;
+        }
         if self.step.manager.plan.judge {
             let manager = &mut self.step.manager;
             if manager.turn.is_none() && !manager.wake.judging {
@@ -2103,7 +2237,9 @@ impl<'a> Work<'a> {
             if !worker.scheduled || worker.ended() {
                 continue;
             }
-            if !self.at_rest(i) {
+            // A follow-up can be waiting for the folder even after the
+            // previous result has been recorded.
+            if worker.tell.is_some() || !self.at_rest(i) {
                 let text = format!("{} isn't done yet, so Vapor skips this run.", worker.name);
                 self.vapor(EntryKind::Note, i, text);
                 return;
@@ -2159,9 +2295,7 @@ impl<'a> Work<'a> {
     /// Ends a worker and closes its pane, if it has one.
     fn end(&mut self, i: usize, why: Why) {
         let worker = &mut self.step.manager.workers[i];
-        if why == Why::Again {
-            worker.keep_words();
-        } else {
+        if why != Why::Again {
             worker.tell = None;
         }
         worker.owes = false;
@@ -2318,10 +2452,10 @@ impl<'a> Work<'a> {
         let waking: Vec<&Entry> = unread.clone().filter(|e| self.wakes(e)).collect();
         let due = (!self.step.manager.watches.quiet || self.step.manager.wake.judging)
             && self.step.manager.look_at.is_some_and(|at| at <= now);
-        let pending = mission
-            .last_line
-            .saturating_sub(mission.read_to)
-            .saturating_sub(self.view.manager.read_ahead.len() as u64);
+        let pending = self
+            .view
+            .manager
+            .pending_entries(mission.read_to, mission.last_line);
         if !due && waking.is_empty() {
             // All personal decisions are in the snapshot, even beyond the
             // first page. Permission receipts don't fill the backlog either.
@@ -2476,7 +2610,7 @@ impl<'a> Work<'a> {
         if !self.step.done || !self.active() {
             return false;
         }
-        if let Some(why) = self.supervision() {
+        if let Some(why) = self.step.manager.supervision() {
             self.step.done = false;
             self.step.manager.done = 0;
             self.step.status_line = why.into();
@@ -2544,7 +2678,10 @@ impl<'a> Work<'a> {
             .reviewed(&self.view.manager.watches);
         // A pending wait vetoes completion. Keep the chosen next review
         // instead of repeatedly calling the manager to check the same veto.
-        let held = answer.done.then(|| self.supervision()).flatten();
+        let held = answer
+            .done
+            .then(|| self.step.manager.supervision())
+            .flatten();
         let status = held.map_or(status, String::from);
         self.step.done = answer.done && held.is_none();
         let blocked = self.block_unverified_completion();
@@ -2669,17 +2806,15 @@ impl<'a> Work<'a> {
                     return Err("Text for a worker has 1 to 8,000 bytes.".into());
                 }
                 let worker = &mut self.step.manager.workers[i];
-                // Only unconfirmed words belong in a new instruction.
-                let text = match worker.tell.take().filter(|t| !t.delivered) {
-                    Some(old) => format!("{}\n{text}", old.text),
-                    None => text.to_owned(),
-                };
-                worker.tell = Some(Tell {
-                    text: text.clone(),
-                    ..Tell::default()
-                });
+                let tell = worker.tell.get_or_insert_default();
+                let words = tell.append(text, tell.pending(&worker.stage, self.view.now));
+                let text = format!("Told {}: {}", worker.name, head(words, HEADLINE));
                 match worker.stage {
-                    Stage::Opening { .. } | Stage::Open => {}
+                    Stage::Opening { .. }
+                    | Stage::Open
+                    | Stage::Ended {
+                        why: Why::Again, ..
+                    } => {}
                     Stage::Ended {
                         why: Why::Closed, ..
                     } if *by == Author::Manager => {
@@ -2687,10 +2822,7 @@ impl<'a> Work<'a> {
                             "The person closed {session}. Ask before its work starts again."
                         ));
                     }
-                    Stage::Queued
-                    | Stage::Ended {
-                        why: Why::Again, ..
-                    } => worker.keep_words(),
+                    Stage::Queued => worker.keep_words(),
                     Stage::Ended { closing, .. } => {
                         worker.keep_words();
                         worker.stage = if closing {
@@ -2704,7 +2836,6 @@ impl<'a> Work<'a> {
                     }
                 }
                 let session = worker.session.clone();
-                let text = format!("Told {}: {}", worker.name, head(&text, HEADLINE));
                 self.line(by.clone(), EntryKind::Decision, text, session);
             }
             Act::Stop { session } => {

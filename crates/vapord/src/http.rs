@@ -1180,7 +1180,7 @@ impl Known {
         if let Some(asks) = &mut task.attention {
             asks.message.clear();
         }
-        // It repeats the question, also after the person has answered.
+        // A saved headline can repeat the question even after the person answered.
         task.headline = vapor_core::activity::shorten_message(&task.headline);
         let resume = task.facets.get_mut(vapor_proto::RESUME_FACET);
         if let Some(resume) = resume.and_then(serde_json::Value::as_object_mut) {
@@ -2001,17 +2001,27 @@ mod tests {
             message: "Allow Bash: mysql --password=hunter2".into(),
             since_secs: 1,
         };
-        for (activity, attention) in [
-            (SessionActivity::NeedsYou, Some(asks)),
-            // The status line keeps the question.
-            (SessionActivity::Working, None),
+        let previous = asks.message.clone();
+        for (activity, attention, saved) in [
+            (SessionActivity::NeedsYou, Some(asks), None),
+            (SessionActivity::Working, None, None),
+            (SessionActivity::Working, None, Some(previous)),
         ] {
+            let includes_question = attention.is_some() || saved.is_some();
             state.emit_event(PoolEvent::SessionStatus {
                 session_id: session.clone(),
                 activity,
                 attention,
                 detail: None,
             });
+            // [queue.changed] Older daemons kept the prompt as a headline
+            // after work resumed. Its contents need the same protection.
+            if let Some(headline) = saved {
+                let mut old = state.get_task("one").unwrap();
+                assert!(old.attention.is_none());
+                old.headline = headline;
+                state.hold_tasks().upsert(old);
+            }
             for path in ["tasks", "tasks/one"] {
                 for (token, program) in [
                     ("", here),
@@ -2021,17 +2031,25 @@ mod tests {
                 ] {
                     let body = read(path, token, program).await;
                     assert_eq!(held(&body), [false; 3], "{body}");
-                    assert!(body.contains("Allow Bash: mysql"), "{body}");
+                    assert_eq!(
+                        body.contains("Allow Bash: mysql"),
+                        includes_question,
+                        "{body}"
+                    );
                 }
                 for (token, program) in [("person", elsewhere), (&*wrapper, here), (&*own, here)] {
                     let body = read(path, token, program).await;
-                    assert_eq!(held(&body), [true; 3], "{body}");
+                    assert_eq!(held(&body), [true, true, includes_question], "{body}");
                 }
             }
             // A search asks for no token.
             let found = read("search?q=database", "", here).await;
             assert_eq!(held(&found), [false; 3], "{found}");
-            assert!(found.contains("Allow Bash: mysql"), "{found}");
+            assert_eq!(
+                found.contains("Allow Bash: mysql"),
+                includes_question,
+                "{found}"
+            );
         }
     }
 

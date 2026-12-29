@@ -208,19 +208,31 @@ pub fn restart() -> Result<(), String> {
     systemctl_ok(&["restart", UNIT])
 }
 
+/// Ends the service. An open screen starts a missing service once, and that cancels a stop
+/// which still goes on. Several screens can be open.
+fn end() -> Result<(), String> {
+    let stop = || systemctl_ok(&["stop", UNIT]);
+    (0..4).fold(stop(), |ended, _| ended.or_else(|_| stop()))
+}
+
 pub fn stop() -> Result<(), String> {
-    systemctl_ok(&["stop", UNIT])?;
+    end()?;
     println!("Stopped `{UNIT}`.");
     Ok(())
 }
 
 pub fn uninstall(unit_path: &Path) -> Result<(), String> {
-    let _ = systemctl(&["disable", "--now", UNIT]);
-    if unit_path.exists() {
+    let _ = systemctl(&["disable", UNIT]);
+    // Without its file, an open screen can't start the service again. It ends in any case.
+    let removed = if unit_path.exists() {
         std::fs::remove_file(unit_path)
-            .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))?;
-    }
+            .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))
+    } else {
+        Ok(())
+    };
+    let _ = end();
     let _ = systemctl(&["daemon-reload"]);
+    removed?;
     println!("Uninstalled `{UNIT}` ({}).", unit_path.display());
     Ok(())
 }

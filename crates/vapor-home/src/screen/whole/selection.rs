@@ -42,11 +42,9 @@ fn fields() -> Vec<(&'static str, Screen)> {
 
     let mut home = sample::busy();
     home.needs.clear();
-    add(
-        "the search",
-        opened(home, true, 80, 40),
-        &[Input::Key(find)],
-    );
+    let find = [Input::Key(find)];
+    add("the search", opened(home.clone(), true, 80, 40), &find);
+    add("the search above tiles", opened(home, true, 164, 48), &find);
 
     let mut home = sample::quiet();
     let questions = sample::busy().needs.into_iter();
@@ -113,6 +111,10 @@ fn rows(screen: &mut Screen) -> Vec<(Row, Vec<char>)> {
     let rows = rows.filter(written);
     let rows = rows.map(|row| {
         let cells = shown.lines().nth(row.y.into()).unwrap_or_default().chars();
+        // Other columns can have the same words.
+        let own = row.margins.from..row.margins.end();
+        let cells = (0..).zip(cells);
+        let cells = cells.map(|(x, letter)| if own.contains(&x) { letter } else { ' ' });
         (row.clone(), cells.collect())
     });
     rows.collect()
@@ -221,6 +223,9 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
         assert_eq!(marked(screen), "", "{name}");
         says(screen, "Copied 10 letters");
         says(screen, TEXT);
+        key(screen, Code::Char('y'), true, 12_200);
+        says(screen, "the uploadthe upload");
+        key(screen, Code::Char('z'), true, 12_400);
 
         // A double click takes the word, and Cmd+C or a tap on the words below copies it, too.
         let (at, _) = cells(screen, "the");
@@ -239,7 +244,7 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
             _ => ("Ctrl+C copy", "Ctrl+X cut"),
         };
         // What was copied stands there until the next key.
-        key(screen, Code::Left, false, 13_600);
+        key(screen, Code::End, false, 13_600);
         select(screen, "the", 14_000);
         tap_key(screen, copy, 15_000);
         assert_eq!(copied(screen), ["the"], "{name}");
@@ -275,6 +280,13 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
         key(screen, Code::Char('z'), true, 19_200);
         says(screen, TEXT);
         assert_eq!(copied(screen), NONE, "{name}");
+
+        // Home and End, or Cmd with an arrow, go to the ends of the line.
+        for (ms, code, letter) in [(20_000, Code::Home, 'a'), (21_000, Code::End, 'z')] {
+            key(screen, code, false, ms);
+            screen.input(pressed(letter), ms + 100);
+        }
+        says(screen, &format!("a{TEXT}z"));
     }
 }
 
@@ -324,11 +336,11 @@ fn a_long_draft_stays_while_it_gets_another_model() {
             "{cols}x{rows}\n{shown}"
         );
         assert!(
-            tap_words(screen.frame(), "keep").is_some(),
+            tap_words(screen.frame(), "choose").is_some(),
             "{cols}x{rows}\n{shown}"
         );
         press(screen, Code::Right, 3_000);
-        press(screen, Code::Tab, 4_000);
+        press(screen, Code::Enter, 4_000);
         assert_eq!(draft(screen), written, "{cols}x{rows}");
         assert_ne!(model(screen), first, "{cols}x{rows}\n{shown}");
         // The letters go on where they were, with the other model.
@@ -480,6 +492,56 @@ fn ctrl_c_copies_the_selection_then_clears_the_prompt_and_then_quits() {
     assert_eq!(copy(5_500), (0, 1, String::new()));
 }
 
+// [screen.select] [prompt.models]
+#[test]
+fn a_selection_ends_when_the_models_open_and_ctrl_c_closes_them_first() {
+    let mut screen = opened(sample::quiet(), true, 80, 30);
+    let screen = &mut screen;
+    screen.input(Input::Paste("fix the upload".into()), 1_000);
+    key(screen, Code::All, false, 2_000);
+    assert_eq!(marked(screen), "fix the upload");
+    press(screen, Code::Tab, 3_000);
+    assert!(text(screen).contains("MODELS"));
+    for (ms, left) in [(4_000, "fix the upload"), (5_000, "")] {
+        key(screen, Code::Char('c'), true, ms);
+        assert!(!text(screen).contains("MODELS"));
+        assert_eq!((copied(screen).len(), draft(screen)), (0, left.into()));
+        assert_eq!(marked(screen), "");
+    }
+}
+
+// [screen.select] [prompt.models]
+#[test]
+fn a_drag_over_the_draft_above_the_openrouter_search_selects_in_the_draft() {
+    let mut home = sample::quiet();
+    sample::name_models(&mut home);
+    let mut screen = opened(home, true, 80, 40);
+    let screen = &mut screen;
+    screen.input(Input::Paste("fix the upload".into()), 1_000);
+    press(screen, Code::Tab, 2_000);
+    let search = tap_words(screen.frame(), "Search OpenRouter").unwrap();
+    screen.input(search, 3_000);
+    screen.input(Input::Paste("quick coder".into()), 4_000);
+    for (words, back, ms) in [("quick", false, 5_000), ("the upload", true, 7_000)] {
+        let (from, to) = found(screen, words);
+        down(screen, from, ms);
+        drag(screen, to, ms + 200);
+        assert_eq!(marked(screen), words);
+        up(screen, to, ms + 300);
+        key(screen, Code::Copy, false, ms + 1_000);
+        assert_eq!(copied(screen), [words]);
+        // A press on the draft goes back to it.
+        assert_eq!(
+            !text(screen).contains("quick coder"),
+            back,
+            "{}",
+            text(screen)
+        );
+    }
+    screen.input(pressed('x'), 9_000);
+    assert_eq!(draft(screen), "fix x");
+}
+
 /// The middle of what a tap on `id` hits, if the screen shows it.
 fn button(screen: &mut Screen, id: &str) -> Option<Cell> {
     screen.frame().rows.iter().find_map(|row| {
@@ -626,40 +688,117 @@ fn command_keys_on_a_list_leave_the_draft_alone() {
     }
 }
 
-// [screen.select] [queue.changed]
+/// This session runs somewhere else, or nowhere any more.
+fn move_session(screen: &mut Screen, id: &str, place: Place, ms: u64) {
+    let mut session = screen.home.session(id).unwrap().clone();
+    session.place = place;
+    let change = HomeChange {
+        version: screen.home.version + 1,
+        sessions: vec![session],
+        ..HomeChange::default()
+    };
+    screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(change))), ms);
+}
+
+// [screen.select] [screen.tap] [queue.changed] [sessions.open]
 #[test]
-fn no_key_reaches_the_draft_that_the_reader_of_a_request_hides() {
-    let home = sample::busy();
-    let asks = |need: &&Need| need.session.as_deref() == Some("s2");
-    let version = queue::version(home.needs.iter().find(asks).unwrap());
-    let mut screen = opened(home, true, 60, 22);
-    let screen = &mut screen;
-    screen.frame();
-    screen.read_session("s2".into());
-    screen.input(Input::Paste("Keep this draft".into()), 1_000);
-    press(screen, Code::Esc, 2_000);
-    screen.read_from("s2".into(), Some(version));
-    let before = text(screen);
-    assert!(!before.contains("Keep this draft"), "{before}");
-    let ctrl = |letter| (Code::Char(letter), true);
-    let command = [Code::All, Code::Copy, Code::Cut, Code::Undo, Code::Erase];
-    let keys = "aaxkuwyz".chars().map(ctrl);
-    let keys = keys.chain(command.map(|code| (code, false)));
-    for (ms, (code, held)) in (3..).map(|n| n * 1_000).zip(keys) {
-        key(screen, code, held, ms);
-        assert_eq!(copied(screen), NONE, "{code:?}");
-        assert_eq!(text(screen), before, "{code:?}");
+fn nothing_reaches_the_draft_that_a_reader_hides() {
+    const DRAFT: &str = "Keep this draft";
+    for (ended, cols) in [(false, 60), (false, 120), (true, 60), (true, 120)] {
+        let id = if ended { "s0" } else { "s2" };
+        let mut screen = if ended {
+            replies::pinned(true, cols)
+        } else {
+            opened(sample::busy(), true, cols, 23)
+        };
+        let screen = &mut screen;
+        screen.frame();
+        screen.read_session(id.into());
+        screen.input(Input::Paste(DRAFT.into()), 1_000);
+        // The cursor stands in front, so a stray click beside the text would move it.
+        let back = Key {
+            shift: true,
+            ..Key::plain(Code::Home)
+        };
+        screen.input(Input::Key(back), 1_100);
+        let field = screen.replies.field().unwrap();
+        assert_eq!((field.selected(), field.at()), (Some(DRAFT), 0));
+        let place = screen.home.session(id).unwrap().place.clone();
+        if ended {
+            // The session ends while its reply is open.
+            move_session(screen, id, Place::Nowhere, 2_000);
+        } else {
+            let asks = |need: &&Need| need.session.as_deref() == Some(id);
+            let version = queue::version(screen.home.needs.iter().find(asks).unwrap());
+            screen.read_from(id.into(), Some(version));
+        }
+        let before = text(screen);
+        for hidden in [DRAFT, "selected"] {
+            assert!(!before.contains(hidden), "{ended} {cols}\n{before}");
+        }
+
+        // Ctrl+A archives a session that has ended.
+        let held = if ended { "xkuwyz" } else { "aaxkuwyz" };
+        let held = held.chars().map(|letter| (Code::Char(letter), true));
+        let plain = [
+            Code::All,
+            Code::Copy,
+            Code::Cut,
+            Code::Undo,
+            Code::Erase,
+            Code::Backspace,
+            Code::Char('x'),
+        ];
+        let keys = held.chain(plain.map(|code| (code, false)));
+        let mut acts: Vec<Vec<Input>> = keys
+            .map(|(code, ctrl)| {
+                let key = Key {
+                    ctrl,
+                    ..Key::plain(code)
+                };
+                vec![Input::Key(key)]
+            })
+            .collect();
+        acts.push(vec![Input::Paste("more ".into())]);
+        // A click and a drag wherever nothing stands that a tap opens.
+        let across = screen.columns.conversation();
+        for col in [across.from, across.end() - 1] {
+            for row in 0..screen.rows {
+                if targets::hit(screen.frame(), col, row).is_none() {
+                    let to = (across.from + across.end()) / 2;
+                    acts.push(vec![Input::Press { col, row }, Input::Release { col, row }]);
+                    acts.push(vec![
+                        Input::Press { col, row },
+                        Input::Drag { col: to, row },
+                        Input::Release { col: to, row },
+                    ]);
+                }
+            }
+        }
+        let mut ms = 3_000;
+        for act in acts {
+            ms += 1_000;
+            for input in &act {
+                screen.input(input.clone(), ms);
+            }
+            assert_eq!(copied(screen), NONE, "{ended} {cols} {act:?}");
+            assert_eq!(text(screen), before, "{ended} {cols} {act:?}");
+        }
+
+        if ended {
+            move_session(screen, id, place, ms + 1_000);
+        }
+        press(screen, Code::Esc, ms + 2_000);
+        screen.read_session(id.into());
+        let field = screen.replies.field().unwrap();
+        assert_eq!((field.text(), field.at()), (DRAFT, 0), "{ended} {cols}");
     }
-    press(screen, Code::Esc, 30_000);
-    screen.read_session("s2".into());
-    let draft = text(screen);
-    assert!(draft.contains("Keep this draft"), "{draft}");
 }
 
 // [screen.select] [prompt.choice]
 #[test]
 fn a_selection_leaves_what_enter_starts_and_where_in_view() {
-    for cols in [40, 48, 60, 80, 120] {
+    for cols in [36, 40, 48, 60, 80, 92, 96, 120] {
         for rows in [8, 24, 40] {
             let mut screen = opened(sample::quiet(), true, cols, rows);
             let screen = &mut screen;
@@ -668,7 +807,7 @@ fn a_selection_leaves_what_enter_starts_and_where_in_view() {
             key(screen, Code::All, false, 11_000);
             let after = text(screen);
             // The smallest panes show the folder again when the selection ends.
-            let room = |word| word != "/src" || cols > 48;
+            let room = |word| word != "/src" || cols >= 48;
             for word in ["Opus", "/src", "start"] {
                 assert!(
                     after.contains(word) || !before.contains(word) || !room(word),
@@ -681,6 +820,93 @@ fn a_selection_leaves_what_enter_starts_and_where_in_view() {
             }
         }
     }
+}
+
+// [sessions.options] [screen.select]
+#[test]
+fn a_closed_request_comes_back_with_its_limits_by_a_key_and_by_a_paste() {
+    const REQUEST: &str = "Fix the upload";
+    let closed_in = |home| {
+        let mut screen = opened(home, true, 80, 40);
+        let field = serde_json::json!({ "text": REQUEST, "at": REQUEST.len() });
+        let saved = serde_json::json!({ "field": field, "from": "old" });
+        screen.parts[Which::Prompt as usize].restore(saved);
+        screen
+    };
+    let closed = || closed_in(sample::quiet());
+    let marks = |screen: &Screen| screen.saved_parts()["prompt"]["field"]["of"].to_string();
+    let was = marks(&closed());
+    assert!(was.contains("old"), "{was}");
+    let ways = || {
+        let y = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('y'))
+        };
+        let text = || REQUEST.to_owned();
+        [
+            Input::Key(y),
+            Input::Paste(text()),
+            Input::PasteStopped(text()),
+        ]
+    };
+    for (code, ctrl) in [
+        (Code::Char('c'), true),
+        (Code::Copy, false),
+        (Code::Char('x'), true),
+        (Code::Cut, false),
+        (Code::Char('k'), true),
+    ] {
+        for (over, way) in [false, true]
+            .into_iter()
+            .flat_map(|o| ways().map(|w| (o, w)))
+        {
+            let name = format!("{code:?}, over the old one {over}, {way:?}");
+            let mut screen = closed();
+            let screen = &mut screen;
+            key(screen, Code::All, false, 1_000);
+            key(screen, code, ctrl, 2_000);
+            assert_eq!(copied(screen), [REQUEST], "{name}");
+            if draft(screen) == REQUEST {
+                key(screen, Code::All, false, 3_000);
+                if !over {
+                    key(screen, Code::Backspace, false, 4_000);
+                    assert_eq!(draft(screen), "", "{name}");
+                }
+            }
+            screen.input(way, 5_000);
+            assert_eq!(draft(screen), REQUEST, "{name}");
+            assert_eq!(marks(screen), was, "{name}");
+        }
+    }
+    // Ctrl+U leaves the clipboard alone, so the same words come from elsewhere. Ctrl+Y knows them.
+    for way in ways() {
+        let mut screen = closed();
+        let screen = &mut screen;
+        key(screen, Code::Char('u'), true, 1_000);
+        assert_eq!((draft(screen), copied(screen).len()), ("".into(), 0));
+        let same = matches!(way, Input::Key(_));
+        screen.input(way, 2_000);
+        assert_eq!(draft(screen), REQUEST);
+        assert_eq!(marks(screen) == was, same, "{}", marks(screen));
+    }
+    // A paste also ends the question about a new default.
+    let mut screen = closed_in(sample::connections());
+    let screen = &mut screen;
+    for (code, ctrl, ms) in [
+        (Code::All, false, 1_000),
+        (Code::Copy, false, 2_000),
+        (Code::Backspace, false, 3_000),
+        (Code::Tab, false, 4_000),
+        (Code::Down, false, 5_000),
+        (Code::Char('s'), true, 6_000),
+    ] {
+        key(screen, code, ctrl, ms);
+    }
+    assert_eq!(draft(screen), "");
+    assert!(text(screen).contains("Save default"), "{}", text(screen));
+    screen.input(Input::Paste(REQUEST.into()), 7_000);
+    assert!(!text(screen).contains("Save default"), "{}", text(screen));
+    assert_eq!((draft(screen), marks(screen)), (REQUEST.into(), was));
 }
 
 // [screen.restart] [screen.select]

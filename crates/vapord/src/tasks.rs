@@ -173,6 +173,21 @@ fn continued_on(task: &mut TaskRecord, account: &AccountId) {
     }
 }
 
+/// [queue.changed] A replacement wrapper can register on the same login
+/// before the daemon notices the old process exited. Its prompt ended too.
+fn register_again(task: &mut TaskRecord, account: &AccountId, pid: Option<u32>) {
+    continued_on(task, account);
+    if task.pid != pid
+        && task.attention.is_some()
+        && matches!(task.state, TaskState::Working | TaskState::Waiting)
+    {
+        task.state = TaskState::Working;
+        task.attention = None;
+        task.headline = format!("Running on {}", account.0);
+    }
+    task.pid = pid;
+}
+
 /// [usage.line] A login can change before the first look at its transcript.
 /// Keep the last conversations so their tokens and mission fuel count too.
 pub(crate) const EARLIER: &str = "vapor.earlier_sessions";
@@ -471,7 +486,7 @@ impl TaskStore {
             return None;
         }
 
-        // Repeating a registration for the current login preserves newer activity.
+        // Repeating a registration from the same wrapper and login preserves newer activity.
         let registering_again = task.session_id.as_ref() == Some(&req.session_id);
         if registering_again && task.uses_connection() {
             refresh_connection(task, &req.account_id, req.native_session_id.as_deref());
@@ -481,10 +496,12 @@ impl TaskStore {
         let before = state_of(task);
         let previous = registration(task);
         let same_login = registering_again && task.account_id.as_ref() == Some(&req.account_id);
+        let pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         if registering_again {
-            continued_on(task, &req.account_id);
+            register_again(task, &req.account_id, pid);
         } else {
             task.account_id = Some(req.account_id.clone());
+            task.pid = pid;
         }
         if let Some(ran) = launch {
             task.facets.remove(STAND_IN);
@@ -493,7 +510,6 @@ impl TaskStore {
         } else if !same_login {
             task.facets.remove(Launched::FACET);
         }
-        task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
         // Only registration proves the wrapper started in the new pane.
         task.facets.remove(RETRY);
@@ -632,8 +648,8 @@ impl TaskStore {
             let before = state_of(task);
             let previous = registration(task);
             task.title = title;
-            task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
-            continued_on(task, &req.account_id);
+            let pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
+            register_again(task, &req.account_id, pid);
             task.provider = req.provider;
             note_conversation(
                 task,
@@ -810,6 +826,18 @@ impl TaskStore {
     /// `SessionStatus`, `SessionEnded`) to any matching task (by `session_id`), returning the
     /// updated `TaskRecord` if changed.
     pub fn apply_pool_event(&mut self, event: &PoolEvent, now_secs: u64) -> Option<TaskRecord> {
+        self.apply_pool_event_with_prompt_change(event, now_secs)
+            .map(|(task, _)| task)
+    }
+
+    /// [queue.changed] Report a replacement within the same kind of prompt.
+    /// A new start time alone can be another report of the same prompt.
+    pub(crate) fn apply_pool_event_with_prompt_change(
+        &mut self,
+        event: &PoolEvent,
+        now_secs: u64,
+    ) -> Option<(TaskRecord, bool)> {
+        let mut replaced = false;
         match event {
             PoolEvent::LeaseAcquired(lease) => {
                 let task = self
@@ -911,6 +939,11 @@ impl TaskStore {
                     (None, Some(detail)) => detail.clone(),
                     (None, None) => match state {
                         TaskState::Idle => "Ready".to_string(),
+                        // [queue.changed] A prompt ends even when the client
+                        // doesn't name the activity that follows it.
+                        TaskState::Working if task.attention.is_some() => {
+                            vapor_proto::LiveActivity::Working.label().into()
+                        }
                         _ => task.headline.clone(),
                     },
                 };
@@ -930,6 +963,11 @@ impl TaskStore {
                 {
                     return None;
                 }
+                replaced = task
+                    .attention
+                    .as_ref()
+                    .zip(attention.as_ref())
+                    .is_some_and(|(old, new)| old.kind == new.kind && old.message != new.message);
                 let before = state_of(task);
                 task.state = state;
                 task.attention = attention;
@@ -960,6 +998,7 @@ impl TaskStore {
             }
             _ => None,
         }
+        .map(|task| (task, replaced))
     }
 }
 
@@ -1809,6 +1848,7 @@ mod tests {
             .expect("working");
         assert_eq!(working.state, TaskState::Working);
         assert_eq!(working.attention, None, "answering clears needs you");
+        assert_eq!(working.headline, "Working");
 
         let idle = store
             .apply_pool_event(&status(SessionActivity::Idle, None, None), 220)

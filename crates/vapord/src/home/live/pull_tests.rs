@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::home::sessions::tests::task;
-use crate::landing::{Forge, ForgeFuture, MergeFailure, MergeFuture};
+use crate::landing::{Forge, ForgeFuture, HeadAndChecks, MergeFailure, MergeFuture};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use vapor_core::RoutingPolicy;
@@ -89,7 +89,7 @@ impl Forge for OnePull {
         _: &'a str,
         _: &'a str,
         _: u64,
-    ) -> ForgeFuture<'a, (PrView, CommitChecks)> {
+    ) -> ForgeFuture<'a, HeadAndChecks> {
         let (pull, buckets) = self.0.lock().unwrap().clone();
         let check = |(number, bucket)| Check {
             name: format!("Check {number}"),
@@ -103,7 +103,7 @@ impl Forge for OnePull {
             required: checks.iter().map(|check| check.name.clone()).collect(),
             checks,
         };
-        Box::pin(async { Ok((pull, checks)) })
+        Box::pin(async { Ok((pull, Ok(checks))) })
     }
 
     fn run_head<'a>(&'a self, _: &'a str, _: u64) -> ForgeFuture<'a, String> {
