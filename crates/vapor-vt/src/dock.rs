@@ -1150,6 +1150,24 @@ mod tests {
         }
     }
 
+    /// It joins the rows again that it wrapped, so old lines come closer to the cursor.
+    #[test]
+    fn no_line_stays_behind_when_the_terminal_gets_wider() {
+        let mut seen = Seen::new();
+        seen.client("> typed\r\na long footer\x1b[2A");
+        seen.keep_below(SIZE, 2, &["X", "Y"]);
+        seen.screen = VtScreen::new(usize::from(ALL), 30, 0);
+        seen.screen
+            .feed(b"> typed\r\na long footer\r\nX\r\nY\x1b[3A");
+        seen.keep_below((ALL, 30), 2, &["c"]);
+        let all = seen.screen.visible_lines().join("\n");
+        assert!(
+            all.starts_with("> typed\n") && all.ends_with("\nc"),
+            "{all}"
+        );
+        assert!(!all.contains(['X', 'Y']), "{all}");
+    }
+
     /// The client is on the other screen while the terminal gets another height.
     #[test]
     fn a_visit_to_the_other_screen_costs_the_client_nothing() {
