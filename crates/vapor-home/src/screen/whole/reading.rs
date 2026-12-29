@@ -14,6 +14,15 @@ use vapor_proto::home::MomentKind;
 /// The end of a session's title, which a list also shows when it shortens the title.
 const TITLE: &str = "upload test";
 
+/// The message behind the first request.
+fn message(cols: u16, rows: u16) -> Screen {
+    let mut screen = opened(sample::busy(), true, cols, rows);
+    let need = &screen.home.needs[0];
+    let (session, version) = (need.session.clone(), queue::version(need));
+    screen.read_from(session.unwrap(), Some(version));
+    screen
+}
+
 /// Each kind of place where a person reads, and words that stand on one row there. A new one
 /// belongs in this list.
 fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
@@ -27,11 +36,7 @@ fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
     press(&mut keys, Code::Char('?'), 1_000);
     let mut updates = opened(updates::day(), true, 240, 43);
     updates::say(&mut updates, "s1", "First update", 1_000);
-    let mut message = busy(80);
-    let need = &message.home.needs[0];
-    let (session, version) = (need.session.clone(), queue::version(need));
-    message.read_from(session.unwrap(), Some(version));
-    let connect = opened(sample::first_run(), true, 80, 40);
+    let connect = opened(sample::first_run(), false, 80, 40);
     let mut found = busy(80);
     key(&mut found, Code::Char('f'), true, 1_000);
     let (page, side, tile) = (Region::Main, Region::Side, Region::Tiles);
@@ -45,7 +50,7 @@ fn places() -> Vec<(&'static str, Screen, Region, &'static str)> {
             "holds the lock",
         ),
         ("an answer", finished_screen(80), page, "First sentence"),
-        ("a message", message, page, "staging --dry-run"),
+        ("a message", message(80, 48), page, "staging --dry-run"),
         ("a mission", mission(80), side, "places read the"),
         ("one beside others", mission(164), side, "places read the"),
         ("a request", busy(80), page, "staging --dry-run"),
@@ -113,9 +118,13 @@ fn click(screen: &mut Screen, at: Cell, ms: u64) {
 }
 
 /// What the screen asks for, and what it shows.
-fn state(screen: &mut Screen) -> (String, String) {
+fn state(screen: &mut Screen) -> (Vec<String>, String) {
     let shown = text(screen);
-    (format!("{:?}", screen.effects()), shown)
+    let asks = |effect: &Effect| format!("{effect:?}");
+    let mut asked: Vec<_> = screen.effects().iter().map(asks).collect();
+    // A frame that comes earlier asks earlier for the words that it shows.
+    asked.sort();
+    (asked, shown)
 }
 
 // [screen.select]
@@ -330,7 +339,7 @@ fn no_row_moves_under_a_button_that_is_down() {
     screen.effects();
     up(&mut screen, at, 7_500);
     assert_eq!(opens(&mut screen), None);
-    assert_eq!(state(&mut screen).0, "[]");
+    assert_eq!(state(&mut screen).0, Vec::<String>::new());
 
     // Those rows were on their way when the person clicked, so it still opens the same session.
     for (released, opens_then) in [(2_100, Some("s0")), (2_500, None)] {
@@ -499,9 +508,6 @@ fn no_text_moves_when_the_words_about_a_copy_come_or_go() {
         let region = Columns::of(cols)
             .side
             .map_or(Region::Main, |_| Region::Side);
-        let mut message = pinned(true, cols);
-        press(&mut message, Code::Esc, 1_000);
-        message.read_from("s0".into(), Some(("expired".into(), "1".into())));
         // This status stands where the words about a copy come.
         let mut sent = pinned(true, cols);
         sent.input(Input::Paste("Reply".into()), 1_000);
@@ -509,11 +515,12 @@ fn no_text_moves_when_the_words_about_a_copy_come_or_go() {
         for (name, mut screen) in [
             ("idle", pinned(true, cols)),
             ("at work", pinned(false, cols)),
-            ("a request", message),
+            ("a request", message(cols, 23)),
             ("a reply on its way", sent),
         ] {
             let screen = &mut screen;
-            updates::say(screen, "s0", &lines.join("\n"), 5_000);
+            let id = screen.reading_session().unwrap().to_owned();
+            updates::say(screen, &id, &lines.join("\n"), 5_000);
             let (at, _) = cells(screen, region, "line 000");
             let (by, col, row) = (500, at.0, at.1);
             screen.input(Input::Wheel { by, col, row }, 9_000);
@@ -559,7 +566,7 @@ fn a_drag_across_a_field_copies_its_lines() {
         let mut screen = opened(sample::busy(), true, cols, 48);
         let screen = &mut screen;
         screen.input(Input::Paste(request.into()), 1_000);
-        let (_, from) = cells(screen, Region::Main, "NEEDS YOU");
+        let (_, from) = cells(screen, Region::Main, "Needs you");
         let (to, _) = cells(screen, Region::Main, "Fix the");
         assert!(from.1 >= to.1 + 3, "{cols}");
         select(screen, (from, to), 20_000);
@@ -639,7 +646,7 @@ fn a_drag_beyond_the_page_brings_the_next_rows_and_scrolling_keeps_it() {
 
 // [screen.select] [screen.tap]
 #[test]
-fn a_blank_line_of_an_answer_selects_and_a_click_there_still_goes_to_the_reply() {
+fn a_blank_line_of_an_answer_selects_and_a_click_below_it_still_goes_to_the_reply() {
     let mut screen = pinned(true, 80);
     let screen = &mut screen;
     let mut answer = sample::busy().recent.remove(0);
@@ -665,15 +672,17 @@ fn a_blank_line_of_an_answer_selects_and_a_click_there_still_goes_to_the_reply()
     let (from, _) = cells(screen, Region::Main, "First part.");
     let (_, to) = cells(screen, Region::Main, "Second part.");
     let blank = (from.0, from.1 + 1);
-    // Words take no click. The cursor stays in the reply.
-    click(screen, from, 10_000);
-    assert_eq!(place(screen), first);
+    // Words take no click, and no line between them does. The cursor stays in the reply.
+    for (at, ms) in [(from, 9_500), (blank, 10_000)] {
+        click(screen, at, ms);
+        assert_eq!(place(screen), first, "{at:?}");
+    }
     select(screen, (blank, to), 11_000);
     assert_eq!(copied(screen), ["Second part."]);
     assert_eq!(place(screen), first);
     select(screen, (from, to), 12_000);
     assert_eq!(copied(screen), ["First part.\n\nSecond part."]);
-    click(screen, blank, 13_000);
+    click(screen, (to.0, to.1 + 4), 13_000);
     assert_ne!(place(screen), first, "{}", text(screen));
     assert_eq!(copied(screen), NONE);
 }

@@ -46,7 +46,9 @@ impl Reading {
     /// The text under this cell. Nothing of it is selected yet.
     pub(super) fn new(frame: &Frame, cell: (u16, u16)) -> Option<Self> {
         let row = &frame.rows[frame.at(cell.0, cell.1)?];
-        if row.nth.is_none() && !row.spots.iter().any(is_text) {
+        // A row of buttons is no text. Neither is an empty one that doesn't scroll with any.
+        let buttons = row.spots.iter().any(|spot| spot.tap.is_some());
+        if (buttons || row.nth.is_none()) && !row.spots.iter().any(is_text) {
             return None;
         }
         let mut reading = Self {
