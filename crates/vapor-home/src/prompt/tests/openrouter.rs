@@ -119,7 +119,7 @@ fn openrouter_search_filters_the_catalog_and_keeps_the_draft_until_enter() {
         t.refuse("Try again.");
         assert_eq!(t.text(), TEXT);
         assert!(t.head().contains("lab/coder-pro"));
-        t.press("tab up enter");
+        t.press("tab up enter enter");
         assert!(
             matches!(t.sent.last(), Some(HomeRequest::Start { choice, .. })
             if choice.openrouter_model.is_none() && choice.target != Target::Model(Family::OpenRouter))
@@ -310,32 +310,5 @@ fn openrouter_on_a_fresh_screen_accepts_a_tap_then_returns_to_the_prompt() {
         assert!(screen.effects().iter().any(|e| matches!(e,
             Effect::Ask(_, HomeRequest::Start { prompt, choice, .. })
                 if prompt == work && choice.openrouter_model.as_ref().unwrap().as_str() == "lab/coder-pro")));
-    }
-}
-
-// [prompt.models] The last row says what Tab does, and on this row it opens the search.
-#[test]
-fn tab_keep_stands_only_where_tab_keeps_the_choice() {
-    for width in [36, 54, 80, 120] {
-        let mut t = Try::new();
-        t.cx.width = Margins::of(width).width;
-        crate::sample::name_models(&mut t.home);
-        let answer = Arc::default();
-        t.prompt.openrouter.pending = Arc::downgrade(&answer);
-        t.press("tab");
-        let keeps = |t: &Try| t.foot().contains("keep");
-        assert!(keeps(&t), "{}", t.foot());
-        // Down to the models that it stands behind, and then along them.
-        for (key, stop) in [("down", "Kimi K3"), ("right", "Search OpenRouter")] {
-            for _ in 0..12 {
-                if !t.head().contains(stop) {
-                    t.press(key);
-                }
-            }
-            assert!(t.head().contains(stop), "{}", t.drawn(width));
-        }
-        assert!(!keeps(&t), "{}", t.foot());
-        t.press("tab");
-        assert!(matches!(t.prompt.under, Under::OpenRouter(..)));
     }
 }

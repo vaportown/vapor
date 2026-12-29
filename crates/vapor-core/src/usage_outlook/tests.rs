@@ -4,6 +4,7 @@
 use super::*;
 use proptest::prelude::*;
 use std::slice::from_ref;
+use vapor_proto::home::Refill;
 
 /// Thursday, 17 December 2026, 3pm UTC.
 const NOW: u64 = 1_797_519_600;
@@ -276,7 +277,7 @@ fn an_unrepresentable_period_never_invents_another_reset() {
 
     let current = login(NOW + HOUR);
     let mut tank = Tank::new(&current, NOW).unwrap();
-    tank.refill(NOW + HOUR, &mut None);
+    assert_eq!(tank.refill(NOW + HOUR, &mut None), Some((NOW + HOUR, 90.0)));
     assert_eq!(tank.reset, None);
     tank.slides = true;
     tank.take(100.0, NOW + HOUR);
@@ -375,7 +376,8 @@ fn a_saved_reset_can_end_a_wait_only_while_the_credit_is_valid() {
         depleted(NOW + HOUR, eligible),
     );
     let curve = curve(from_ref(&login), NOW, false).unwrap();
-    assert_eq!(&curve.ahead[..3], &[0, 0, 990]);
+    assert_eq!(&curve.ahead[..3], &[0, 1_000, 990]);
+    assert_eq!(curve.refills[0].at, eligible);
     login.credits = vec![eligible];
     check(
         "expires at eligibility",
@@ -467,6 +469,90 @@ fn a_week_that_has_not_started_has_no_reset() {
         "nothing used and nothing scheduled",
         &[login("Codex A", 100.0, dec(24, 15), 0.0)],
         Outlook::TooSoon { left: 100 },
+    );
+}
+
+// [usage.forecast] A five-hour window can reopen with less than one tenth of a
+// percent left. The next increase in the combined balance is days later.
+#[test]
+fn the_curve_reaches_the_refill_after_a_short_opening() {
+    let make = |id, left, reset, speed| {
+        History {
+            age: 0,
+            hours: 3,
+            ..History::new(left, reset, speed)
+        }
+        .of(id)
+    };
+    let a = Meter {
+        size: 32.0,
+        ..make("A", 80.5, NOW + 6 * DAY, 3.5)
+    };
+    let b = with_five(make("B", 25.7, NOW + WEEK, 0.0), 100.0, NOW + HOUR);
+    let forecast = forecast(&[a, b], NOW, false, true);
+    assert_eq!(forecast.all, depleted(NOW + 23 * HOUR, NOW + 28 * HOUR));
+    let curve = forecast.curve.unwrap();
+    assert_eq!(curve.past.last(), Some(&788));
+    assert!(curve.ahead[22..104].iter().all(|&left| left == 0));
+    assert_eq!(curve.ahead.get(143), Some(&970));
+    assert_eq!(
+        curve.refills[0],
+        Refill {
+            at: NOW + 6 * DAY,
+            before: 0,
+            after: 970
+        }
+    );
+}
+
+// [usage.forecast] A smaller login can refill and run out between two samples.
+#[test]
+fn a_refill_spent_in_half_an_hour_stays_on_the_curve() {
+    let a = Meter {
+        size: 10.0,
+        ..History {
+            age: 0,
+            hours: 3,
+            ..History::new(10.0, NOW + 6 * DAY, 20.0)
+        }
+        .of("A")
+    };
+    let opens = NOW + 75 * MINUTE;
+    let b = login("B", 0.0, opens, 0.0);
+    let forecast = forecast(&[a, b], NOW, false, true);
+    assert_eq!(forecast.all, depleted(NOW + 30 * MINUTE, opens));
+    let curve = forecast.curve.unwrap();
+    assert_eq!(curve.ahead[..2], [0, 0]);
+    assert_eq!(
+        curve.refills[0],
+        Refill {
+            at: opens,
+            before: 0,
+            after: 91
+        }
+    );
+}
+
+// [usage.forecast] The last scheduled refill can fall between two hourly samples.
+#[test]
+fn the_curve_includes_the_last_reset_between_hours() {
+    let reset = NOW + 5 * HOUR + 10 * MINUTE;
+    let only = History {
+        age: 0,
+        hours: 3,
+        ..History::new(1.0, reset, 1.0)
+    };
+    let forecast = forecast(&[only.of("A")], NOW, false, true);
+    assert_eq!(forecast.all, depleted(NOW + HOUR, reset));
+    let curve = forecast.curve.unwrap();
+    assert_eq!(curve.ahead, [0, 0, 0, 0, 0, 1_000]);
+    assert_eq!(
+        curve.refills,
+        [Refill {
+            at: reset,
+            before: 0,
+            after: 1_000
+        }]
     );
 }
 
@@ -641,7 +727,8 @@ fn sessions_stop_at_the_reserve_and_resume_in_the_last_hour() {
     );
     // Start the curve halfway through the hour so it samples the released 10% before reset.
     let curve = curve(&[work], noon + HOUR / 2, true).unwrap();
-    assert_eq!(curve.ahead, [100, 100, 90]);
+    assert_eq!(curve.ahead, [100, 100, 90, 1_000]);
+    assert_eq!(curve.refills[0].at, reset);
 }
 
 #[test]
@@ -1063,6 +1150,12 @@ proptest! {
         }
         for left in curve.past.iter().chain(&curve.ahead) {
             prop_assert!(*left <= 1_000);
+        }
+        let mut last = curve.read;
+        for rise in &curve.refills {
+            prop_assert!((last..=NOW + WEEK).contains(&rise.at));
+            prop_assert!(rise.before < rise.after && rise.after <= 1_000);
+            last = rise.at;
         }
         let now = logins.iter().map(|(left, ..)| f64::from(*left)).sum::<f64>();
         let now = (now / logins.len() as f64 * 10.0).round();

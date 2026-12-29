@@ -1068,6 +1068,7 @@ fn home_observations_hide_request_and_reply_content_and_skip_live_queries() {
     };
     for (why, expected) in [
         (Refusal::Failed, ResultCode::Error),
+        (Refusal::Unsaved, ResultCode::Error),
         (Refusal::Gone, ResultCode::Blocked),
     ] {
         assert_eq!(

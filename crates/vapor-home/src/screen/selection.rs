@@ -910,7 +910,12 @@ impl Screen {
     fn lend(&mut self) {
         let own = &mut self.selection;
         let (cut, clip) = (std::mem::take(&mut own.cut), std::mem::take(&mut own.clip));
-        self.fields().for_each(|field| field.lend(&cut, &clip));
+        self.parts
+            .iter_mut()
+            .for_each(|part| part.lend(&cut, &clip));
+        if let Some(field) = self.replies.field() {
+            field.lend(&cut, &clip);
+        }
         (self.selection.cut, self.selection.clip) = (cut, clip);
     }
 }

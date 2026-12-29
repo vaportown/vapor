@@ -165,7 +165,7 @@ def mission(home):
     screen.type("Keep the suite green")
     screen.key("tab")
     screen.tap("Mission")
-    screen.key("enter")
+    screen.key("tab", "enter")
     screen.sees("1 active", "Keep the suite green")
     worker = home.client("Fix the screen test", 200)["pid"]
     for way in (me.update, me.go_back, me.update):

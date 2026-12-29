@@ -121,7 +121,7 @@ pub(crate) enum Reach {
 
 /// What was cut or copied last, with its folded pastes. All fields share one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Cut {
+pub struct Cut {
     bit: Bit,
     /// The closed sessions that words outside of it still came from. Of those it has only a piece.
     rest: Vec<String>,
@@ -453,9 +453,10 @@ impl Field {
         (self.cut, self.clip) = (cut.clone(), clip.clone());
     }
 
-    /// Words of a closed request come back through the clipboard.
+    /// Whether a paste is a closed request that was cut or copied here, or a part of one that goes
+    /// back among its other words. Then it is the same as with Ctrl+Y.
     pub(crate) fn comes_back(&self, text: &str) -> bool {
-        !self.clip.bit.of.is_empty() && self.clean(text) == self.clip.bit.text
+        self.clean(text) == self.clip.bit.text && !self.brought(&self.clip).is_empty()
     }
 
     /// Ctrl+A was the last key, and there is more than the line that it went to the start of.
@@ -487,11 +488,16 @@ impl Field {
         text.is_empty() || self.change(self.here(), Bit::plain(text), false)
     }
 
-    /// The same with pasted text, which is folded when it is long. What was cut or copied here can
-    /// come back through the clipboard, and then it is the same as with Ctrl+Y.
+    /// The same with pasted text, which is folded when it is long.
     pub fn paste(&mut self, text: &str) -> bool {
-        let text = self.clean(text);
-        let of = if text == self.clip.bit.text {
+        self.paste_rest(text, self.comes_back(text))
+    }
+
+    /// The same with what somebody left of a paste. `back` is what [`Field::comes_back`] says about
+    /// all of it.
+    pub(crate) fn paste_rest(&mut self, rest: &str, back: bool) -> bool {
+        let text = self.clean(rest);
+        let of = if back {
             self.brought(&self.clip)
         } else {
             Vec::new()
@@ -893,6 +899,12 @@ impl Field {
         top.min(all.len() - show)
     }
 
+    /// A tap on a row that `lines_in` drew.
+    pub(crate) fn tap_in(&mut self, list: &str, tap: &Tap, cell: u16, cx: &Cx) -> bool {
+        let place = tap.0.strip_prefix(list).and_then(|t| t.strip_prefix(' '));
+        place.is_some_and(|place| self.tap(&Tap(place.into()), cell, &Cx { rows: 1, ..*cx }))
+    }
+
     /// A copy to draw, with words at the cursor that aren't in the text yet.
     pub(crate) fn with(&self, words: &str) -> Self {
         let mut copy = Self {
@@ -974,6 +986,22 @@ impl Field {
             }
         };
         (top..top + show).map(line).collect()
+    }
+
+    /// The row of a field in a list under the prompt. Its taps begin with the name of the list,
+    /// so that the prompt's own field doesn't claim them.
+    pub(crate) fn lines_in(&self, list: &str, hint: &str, cx: &Cx) -> Vec<Line> {
+        let mut lines = self.lines(list, hint, &Cx { rows: 1, ..*cx });
+        for line in &mut lines {
+            let words = line.left.iter_mut().filter_map(|piece| match piece {
+                Piece::Text { tap, .. } => tap.as_mut(),
+                _ => None,
+            });
+            for tap in line.tap.iter_mut().chain(words) {
+                tap.0 = format!("{list} {}", tap.0);
+            }
+        }
+        lines
     }
 
     /// What to keep when Vapor restarts.

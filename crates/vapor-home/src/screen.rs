@@ -3272,9 +3272,7 @@ impl Screen {
                 HomeReply::Refused { say, .. } => say,
                 HomeReply::Done => match to {
                     WakeMode::Automatic => "Vapor keeps this computer awake during work.".into(),
-                    WakeMode::Awake => {
-                        "Awake until the service restarts. The display can sleep.".into()
-                    }
+                    WakeMode::Awake => "Awake until you turn it off. The display can sleep.".into(),
                     WakeMode::Unlocked => {
                         "The display stays on while idle. Your Mac can lock for other reasons."
                             .into()

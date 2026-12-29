@@ -91,7 +91,7 @@ With no rule or default, `vapor codex` uses a login unless your administrator re
 
 At a limit, a subscription can switch logins. It never switches to a connection. A connection stays on its selected source. The payer label is a reminder. Only your provider or gateway can confirm billing.
 
-[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Tab again keeps the choice. Esc in the picker restores the previous one. With a draft, Enter starts the session. Press Ctrl+S to [remember your choice](docs/connections.md#remember-a-connection-for-one-client). Review the payer and confirm without sending.
+[Set up Codex, Claude Code, or Antigravity](docs/connections.md) with flags, a gateway, cloud credentials, or an administrator’s configuration. On Home, press Tab and choose the connection by name. Enter keeps the choice and leaves your draft in the prompt. Esc in the picker restores the previous one. Press Enter again to start the session. Press Ctrl+S to [remember your choice](docs/connections.md#remember-a-connection-for-one-client). Review the payer and confirm without sending.
 
 **Ask your agent**
 
@@ -130,7 +130,7 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 
 ### Choose a model and folder
 
-Press Tab for models, Shift+Tab for effort, and Up for earlier prompts. After you choose a model, keep typing or press Tab to return to your draft. Each session keeps its own model, including in Antigravity.
+Press Tab for models, Shift+Tab for effort, and Up for earlier prompts. After you choose a model, press Enter or keep typing to return to your draft. Each session keeps its own model, including in Antigravity.
 
 Run `vapor` in your project folder. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. Check the heading before sending. For a subscription, it shows the model, effort, and login. When that login has no room, Vapor can suggest another. For a connection, check the model and payer label. Press Tab to choose between them.
 

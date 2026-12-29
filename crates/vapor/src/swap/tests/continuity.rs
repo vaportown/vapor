@@ -626,7 +626,7 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
             PromptDelivery::Refused(TypedTextRefused::Control).blocked("fixture", false);
         assert!(matches!(
             pty.pending_question(&view, false),
-            Some(ScreenQuestion::Answer)
+            Some(ScreenQuestion::Answer(_))
         ));
         assert!(!view.at_empty_prompt && !view.at_empty_working_composer);
         assert!(!pty.ready_for_swap().unwrap());
@@ -657,7 +657,7 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
         assert!(poll(&mut pty, 0).is_none());
         assert!(matches!(poll(&mut pty, 3), Some(PoolEvent::SessionStatus {
             activity: SessionActivity::NeedsYou, attention: Some(why), ..
-        }) if why.kind == AttentionKind::Question && why.message == ScreenQuestion::Answer.message()));
+        }) if why.kind == AttentionKind::Question && why.message == vapor_proto::CLIENT_QUESTION));
         pty.draw(b"\x1b[?2026h\x1b[2J\x1b[H");
         assert!(poll(&mut pty, 4).is_none());
         pty.draw(b"\x1b[?2026l");
@@ -665,7 +665,7 @@ fn a_question_for_the_person_keeps_the_keyboard_until_it_clears() {
         assert!(poll(&mut pty, 5).is_none());
         assert!(matches!(poll(&mut pty, 8), Some(PoolEvent::SessionStatus {
             activity: SessionActivity::NeedsYou, attention: Some(why), ..
-        }) if why.message != ScreenQuestion::Answer.message()));
+        }) if why.message != vapor_proto::CLIENT_QUESTION));
         assert!(pty.blocked_handoff.is_some());
         pty.blocked_handoff = None;
         assert!(matches!(
@@ -1133,7 +1133,7 @@ fn a_person_who_types_first_loses_no_message_that_waits() {
 /// The ten minutes are for a client that doesn't take the message, not for a long turn.
 #[test]
 fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
-    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+    use vapor_vt::samples::{CLAUDE_COMMAND_APPROVAL, CLAUDE_IDLE, CLAUDE_WORKING};
     let (mut pty, _tx, written, pace) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
     let mut reader = FailureReader::new(&pty, "/work");
@@ -1158,10 +1158,248 @@ fn a_message_waits_for_the_end_of_a_turn_that_takes_hours() {
     for minute in 0..=180 {
         assert!(tick(&mut pty, minute * 60) == keeper::Update::Waiting);
     }
+    assert!(pty.blocked_handoff.is_none());
+    // A question can cover the editor for longer. Vapor says that a message waits, and keeps it.
+    pty.draw(CLAUDE_COMMAND_APPROVAL.as_bytes());
+    assert!(tick(&mut pty, 190 * 60) == keeper::Update::Notice);
+    pty.draw(CLAUDE_WORKING.as_bytes());
+    assert!(tick(&mut pty, 191 * 60) == keeper::Update::Waiting);
     assert!(written.text().is_empty());
     pty.draw(CLAUDE_IDLE.as_bytes());
-    tick(&mut pty, 180 * 60 + 1);
+    tick(&mut pty, 191 * 60 + 1);
     assert!(written.text().starts_with(&text), "{}", written.text());
+}
+
+/// A resumed Claude Code works for a moment to note what was cut off, and no turn runs. Vapor's
+/// text can stand in the editor meanwhile, without its Enter.
+#[test]
+fn a_client_that_is_busy_for_a_moment_has_not_taken_the_text_in_its_editor() {
+    use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_WORKING};
+    let text = "Resume the guide check";
+    let with_text = |frame: &str| frame.replace("❯ ", &format!("❯ {text}"));
+    for kind in [
+        keeper::Kind::Handoff,
+        keeper::Kind::Queued,
+        keeper::Kind::Own,
+    ] {
+        let (mut pty, _tx, written, pace) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut reader = FailureReader::new(&pty, "/work");
+        let mut config = RunnerConfig::new(pty.provider, "/work");
+        config.pace = pace;
+        let now = Instant::now();
+        let mut keep = keeper::Keeper::new(kind, text, 0, now);
+        keep.wrote(Some(pty.last_change), false, now);
+        pty.keeper = Some(Box::new(keep));
+        let mut tick = |pty: &mut LivePty, seconds| {
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(pty),
+                now + Duration::from_secs(seconds),
+            )
+            .unwrap()
+        };
+        let accepted = keeper::Update::Accepted(kind);
+        // Its own login's turn can go on by itself, and then nothing is left to send.
+        if kind == keeper::Kind::Own {
+            pty.draw(CLAUDE_WORKING.as_bytes());
+            assert!(tick(&mut pty, 0) == accepted);
+            continue;
+        }
+        // The client can draw the text late. A long turn is no reason for a notice either.
+        for (minute, frame) in [CLAUDE_WORKING.to_owned(), with_text(CLAUDE_WORKING)]
+            .iter()
+            .cycle()
+            .take(30)
+            .enumerate()
+        {
+            pty.draw(frame.as_bytes());
+            assert!(tick(&mut pty, minute as u64 * 60) == keeper::Update::Waiting);
+            assert!(pty.blocked_handoff.is_none());
+        }
+        assert!(written.text().is_empty());
+        pty.draw(with_text(CLAUDE_IDLE).as_bytes());
+        assert!(tick(&mut pty, 1_801) == keeper::Update::Enter(kind));
+        assert_eq!(written.text(), "\r");
+        // Work above the text says nothing about that Enter.
+        pty.draw(with_text(CLAUDE_WORKING).as_bytes());
+        assert!(tick(&mut pty, 1_802) == keeper::Update::Waiting);
+        pty.draw(CLAUDE_WORKING.as_bytes());
+        assert!(tick(&mut pty, 1_803) == accepted);
+        assert!(pty.keeper.is_none());
+        assert_eq!(written.text(), "\r");
+        // A client can lose the text as well. Vapor says so after ten minutes, and the next turn
+        // ends its watch.
+        let mut keep = keeper::Keeper::new(kind, text, 0, now);
+        keep.wrote(Some(pty.last_change), false, now);
+        pty.keeper = Some(Box::new(keep));
+        pty.draw(CLAUDE_IDLE.as_bytes());
+        assert!(tick(&mut pty, 1_804) == keeper::Update::Notice);
+        pty.draw(with_text(CLAUDE_WORKING).as_bytes());
+        assert!(tick(&mut pty, 1_805) == keeper::Update::Waiting);
+        pty.draw(CLAUDE_WORKING.as_bytes());
+        assert!(tick(&mut pty, 1_806) == accepted);
+        assert_eq!(written.text(), "\r");
+    }
+}
+
+/// The same moment just before the switch, once the next login's client has shown its editor. The
+/// conversation still goes on there, unless more than that stands in the way.
+// [limit.switch]
+#[test]
+fn a_resumed_client_that_is_busy_for_a_moment_takes_over_once_it_rests() {
+    use WalkOutcome::{Committed, Exhausted, Withdrawn};
+    use vapor_vt::samples::{
+        CLAUDE_COMMAND_APPROVAL, CLAUDE_IDLE, CLAUDE_LIMIT_MENU, CLAUDE_WORKING,
+    };
+    let says =
+        |state: &str, frame: &str| format!("\x1b]7501;state={state}:app=claude-code\x07{frame}");
+    let (works, rests) = (says("working", CLAUDE_WORKING), says("idle", CLAUDE_IDLE));
+    let brief = format!("{works}{rests}");
+    let long = [&*works; 12];
+    let asks = says("blocked", CLAUDE_COMMAND_APPROVAL);
+    let draft = says("idle", &CLAUDE_IDLE.replace("❯ ", "❯ A draft"));
+    // One frame can arrive in two reads.
+    let (opens, closes) = ("\x1b[?2026h", format!("{works}\x1b[?2026l"));
+    const KEY: &str = "x";
+    const EXIT: &str = "exit";
+    for (name, frames, expected) in [
+        ("one read", vec![&*brief], Committed),
+        ("several looks", [&long[..], &[&*rests]].concat(), Committed),
+        ("two reads", vec![opens, &*closes, &*rests], Committed),
+        ("no rest", vec![&*works], Exhausted),
+        ("an exit", vec![&*works, EXIT], Exhausted),
+        ("a question", vec![&*works, &*asks], Exhausted),
+        ("a draft", vec![&*works, &*draft], Exhausted),
+        ("a limit", vec![&*works, CLAUDE_LIMIT_MENU], Exhausted),
+        // The person goes on in the client that has reached its limit.
+        ("a key", vec![&*works, &*works, KEY], Withdrawn),
+        ("a new conversation", vec![&*brief], Exhausted),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("original");
+        fs::write(&log, "limit").unwrap();
+        let mark = stage::capture_watermark(&log).unwrap();
+        let login = |id| claude_account(id, dir.path(), AccountReadiness::Ready);
+        let (mut active, _tx, _, pace) = idle_handoff_client();
+        active.account = login("claude:a");
+        active.draw(CLAUDE_LIMIT_MENU.as_bytes());
+        let (mut rep, tx, _, _) = idle_handoff_client();
+        rep.account = login("claude:b");
+        rep.resumed =
+            (name != "a new conversation").then(|| "11111111-2222-3333-4444-555555555555".into());
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        let (polls, exited) = (Arc::new(AtomicUsize::new(0)), Arc::<AtomicBool>::default());
+        let (seen, input, ends) = (
+            Arc::clone(&polls),
+            Arc::clone(&router.input),
+            Arc::clone(&exited),
+        );
+        let frames: Vec<_> = frames.into_iter().map(str::to_owned).collect();
+        rep.child = Box::new(FakeChild {
+            each_poll: Some(Arc::new(move || {
+                match frames.get(seen.fetch_add(1, Ordering::Relaxed)) {
+                    Some(key) if key == KEY => {
+                        let _ = input.observe(key.as_bytes());
+                    }
+                    Some(exit) if exit == EXIT => ends.store(true, Ordering::Relaxed),
+                    Some(frame) => tx.send(PtyEvent::Output(frame.clone().into())).unwrap(),
+                    None => {}
+                }
+            })),
+            exited,
+            ..FakeChild::default()
+        });
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.path().to_string_lossy());
+        config.handoff_dir = dir.path().join("handoffs");
+        config.pace = pace;
+        let lease = |key, account: &AccountRecord| vapor_proto::Lease {
+            token: LeaseToken(key),
+            session_id: config.session_id.clone(),
+            host_id: vapor_proto::HostId("fixture".into()),
+            account_id: account.id.clone(),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1,
+            expires_at_secs: 300,
+        };
+        let mut rotation = InPlaceRotation::new(Some(lease(1, &active.account)));
+        let _ = rotation.step(RotationInput::LimitDetected {
+            now_secs: 2,
+            watermark: Some(mark.clone()),
+            reason: "limit".into(),
+        });
+        let _ = rotation.step(RotationInput::ReplacementLeased {
+            now_secs: 3,
+            lease: lease(2, &rep.account),
+            handoff: vapor_proto::HandoffBundle {
+                handoff_id: "fixture".into(),
+                session_id: config.session_id.clone(),
+                cwd: config.cwd.clone(),
+                source_provider: ProviderKind::Claude,
+                target_provider: ProviderKind::Claude,
+                source_account: active.account.id.clone(),
+                target_account: rep.account.id.clone(),
+                active_prompt: None,
+                recent_turns: vec![],
+                last_final_answer_index: None,
+                background_note: None,
+                redacted_screen_tail: String::new(),
+                staged_transcript_path: None,
+                watermark: Some(mark),
+                continuation_prompt: String::new(),
+            },
+        });
+        let (effects, _) = rotation.step(RotationInput::ReplacementAdmitted { now_secs: 4 });
+        let failures = FailureReader::new(&active, &config.cwd);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        let mut tracker = StatusTracker::new(
+            runner.config.session_id.clone(),
+            Instant::now(),
+            runner.config.pace,
+        );
+        let began = Instant::now();
+        let (outcome, ..) = runner
+            .drive_rotation_effects(
+                effects,
+                &LeaseHeartbeat::default(),
+                &mut rotation,
+                &mut active,
+                &mut Some(rep),
+                &mut Vec::new(),
+                &mut None,
+                &mut tracker,
+                &mut Vec::new(),
+                &router,
+                WalkEvidence {
+                    launch_request: None,
+                    waiting: &[],
+                    agy_snapshot: None,
+                    forward: None,
+                    checkpoint: None,
+                    source: stage::HandoffSource {
+                        path: None,
+                        action: stage::HandoffAction::Resume,
+                        previous: None,
+                    },
+                    warning: false,
+                    failure_id: None,
+                    reader: &failures,
+                    use_reserve: false,
+                    anew: false,
+                    input_at_detection: router.input_generation(),
+                },
+            )
+            .unwrap();
+        assert!(outcome == expected, "{name}");
+        // Only a client that goes on working is worth the whole wait.
+        let (polls, waited) = (polls.load(Ordering::Relaxed), began.elapsed());
+        assert_eq!(polls > 30, name == "no rest", "{name}: {polls} polls");
+        assert!(polls <= 30 || waited >= pace.enter_delay * 20, "{waited:?}");
+    }
 }
 
 #[test]

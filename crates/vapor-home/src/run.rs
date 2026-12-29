@@ -768,6 +768,10 @@ fn drive_loop<'a>(
         if restart && !parser.waiting() && !screen.paste_stopped() {
             let due = screen.restart_at();
             if ms >= due {
+                // The next screen doesn't know what somebody copied right before.
+                if let Some(text) = &copied {
+                    let _ = host.write(clipboard(text).as_bytes());
+                }
                 break Ended::Exit(Exit::Restart);
             }
             restart_due = Some(due);
@@ -2528,6 +2532,21 @@ mod tests {
         let (ended, played) = play_until(&Options::default(), events, 9_000, &[]);
         assert_eq!(ended, Ended::Exit(Exit::Quit));
         assert!(played.written.contains(&whole), "{:?}", played.written);
+        // A new Vapor waits for the selection, and with the next letter it takes over. It doesn't
+        // know what was cut or copied.
+        for cut in ["\x18a", "\x03a"] {
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home.clone()))),
+                (1_000, Event::bytes(paste.as_str())),
+                (2_000, Event::bytes("\x01\x01")),
+                (3_000, Event::Daemon(1, FromDaemon::Restart)),
+                (4_000, Event::bytes(cut)),
+            ];
+            let (ended, played) = play_until(&Options::default(), events, 9_000, &[]);
+            assert_eq!(ended, Ended::Exit(Exit::Restart), "{cut:?}");
+            let copies = played.written.iter().filter(|w| w.contains("\x1b]52;"));
+            assert_eq!(copies.collect::<Vec<_>>(), [&whole], "{cut:?}");
+        }
     }
 
     // [screen.guard]

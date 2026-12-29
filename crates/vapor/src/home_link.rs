@@ -647,7 +647,7 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
     };
     let code = match reply {
         HomeReply::Refused {
-            why: Refusal::Failed,
+            why: Refusal::Failed | Refusal::Unsaved,
             ..
         } => ResultCode::Error,
         HomeReply::Refused { .. } | HomeReply::Draft { .. } => ResultCode::Blocked,

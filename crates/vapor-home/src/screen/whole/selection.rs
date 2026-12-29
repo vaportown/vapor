@@ -223,6 +223,9 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
         assert_eq!(marked(screen), "", "{name}");
         says(screen, "Copied 10 letters");
         says(screen, TEXT);
+        key(screen, Code::Char('y'), true, 12_200);
+        says(screen, "the uploadthe upload");
+        key(screen, Code::Char('z'), true, 12_400);
 
         // A double click takes the word, and Cmd+C or a tap on the words below copies it, too.
         let (at, _) = cells(screen, "the");
@@ -333,11 +336,11 @@ fn a_long_draft_stays_while_it_gets_another_model() {
             "{cols}x{rows}\n{shown}"
         );
         assert!(
-            tap_words(screen.frame(), "keep").is_some(),
+            tap_words(screen.frame(), "choose").is_some(),
             "{cols}x{rows}\n{shown}"
         );
         press(screen, Code::Right, 3_000);
-        press(screen, Code::Tab, 4_000);
+        press(screen, Code::Enter, 4_000);
         assert_eq!(draft(screen), written, "{cols}x{rows}");
         assert_ne!(model(screen), first, "{cols}x{rows}\n{shown}");
         // The letters go on where they were, with the other model.
@@ -515,6 +518,56 @@ fn ctrl_c_copies_the_selection_then_clears_the_prompt_and_then_quits() {
     assert_eq!(copy(4_000), (0, 0, String::new()));
     assert_eq!(copy(5_000), (0, 0, String::new()));
     assert_eq!(copy(5_500), (0, 1, String::new()));
+}
+
+// [screen.select] [prompt.models]
+#[test]
+fn a_selection_ends_when_the_models_open_and_ctrl_c_closes_them_first() {
+    let mut screen = opened(sample::quiet(), true, 80, 30);
+    let screen = &mut screen;
+    screen.input(Input::Paste("fix the upload".into()), 1_000);
+    key(screen, Code::All, false, 2_000);
+    assert_eq!(marked(screen), "fix the upload");
+    press(screen, Code::Tab, 3_000);
+    assert!(text(screen).contains("MODELS"));
+    for (ms, left) in [(4_000, "fix the upload"), (5_000, "")] {
+        key(screen, Code::Char('c'), true, ms);
+        assert!(!text(screen).contains("MODELS"));
+        assert_eq!((copied(screen).len(), draft(screen)), (0, left.into()));
+        assert_eq!(marked(screen), "");
+    }
+}
+
+// [screen.select] [prompt.models]
+#[test]
+fn a_drag_over_the_draft_above_the_openrouter_search_selects_in_the_draft() {
+    let mut home = sample::quiet();
+    sample::name_models(&mut home);
+    let mut screen = opened(home, true, 80, 40);
+    let screen = &mut screen;
+    screen.input(Input::Paste("fix the upload".into()), 1_000);
+    press(screen, Code::Tab, 2_000);
+    let search = tap_words(screen.frame(), "Search OpenRouter").unwrap();
+    screen.input(search, 3_000);
+    screen.input(Input::Paste("quick coder".into()), 4_000);
+    for (words, back, ms) in [("quick", false, 5_000), ("the upload", true, 7_000)] {
+        let (from, to) = found(screen, words);
+        down(screen, from, ms);
+        drag(screen, to, ms + 200);
+        assert_eq!(marked(screen), words);
+        up(screen, to, ms + 300);
+        key(screen, Code::Copy, false, ms + 1_000);
+        assert_eq!(copied(screen), [words]);
+        // A press on the draft goes back to it.
+        assert_eq!(
+            !text(screen).contains("quick coder"),
+            back,
+            "{}",
+            text(screen)
+        );
+    }
+    screen.input(pressed('x'), 9_000);
+    assert_eq!(draft(screen), "fix x");
 }
 
 /// The middle of what a tap on `id` hits, if the screen shows it.
@@ -807,13 +860,14 @@ fn a_selection_leaves_what_enter_starts_and_where_in_view() {
 #[test]
 fn a_closed_request_comes_back_with_its_limits_by_a_key_and_by_a_paste() {
     const REQUEST: &str = "Fix the upload";
-    let closed = || {
-        let mut screen = opened(sample::quiet(), true, 80, 40);
+    let closed_in = |home| {
+        let mut screen = opened(home, true, 80, 40);
         let field = serde_json::json!({ "text": REQUEST, "at": REQUEST.len() });
         let saved = serde_json::json!({ "field": field, "from": "old" });
         screen.parts[Which::Prompt as usize].restore(saved);
         screen
     };
+    let closed = || closed_in(sample::quiet());
     let marks = |screen: &Screen| screen.saved_parts()["prompt"]["field"]["of"].to_string();
     let was = marks(&closed());
     assert!(was.contains("old"), "{was}");
@@ -869,6 +923,24 @@ fn a_closed_request_comes_back_with_its_limits_by_a_key_and_by_a_paste() {
         assert_eq!(draft(screen), REQUEST);
         assert_eq!(marks(screen) == was, same, "{}", marks(screen));
     }
+    // A paste also ends the question about a new default.
+    let mut screen = closed_in(sample::connections());
+    let screen = &mut screen;
+    for (code, ctrl, ms) in [
+        (Code::All, false, 1_000),
+        (Code::Copy, false, 2_000),
+        (Code::Backspace, false, 3_000),
+        (Code::Tab, false, 4_000),
+        (Code::Down, false, 5_000),
+        (Code::Char('s'), true, 6_000),
+    ] {
+        key(screen, code, ctrl, ms);
+    }
+    assert_eq!(draft(screen), "");
+    assert!(text(screen).contains("Save default"), "{}", text(screen));
+    screen.input(Input::Paste(REQUEST.into()), 7_000);
+    assert!(!text(screen).contains("Save default"), "{}", text(screen));
+    assert_eq!((draft(screen), marks(screen)), (REQUEST.into(), was));
 }
 
 // [screen.restart] [screen.select]
