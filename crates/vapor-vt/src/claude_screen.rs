@@ -567,6 +567,16 @@ impl ClaudeLimitNotice {
 }
 
 impl crate::VtScreen {
+    /// A refusal can arrive with a pasted draft. Keep that draft in the
+    /// editor without classifying the screen as ready for a login switch.
+    #[must_use]
+    pub fn claude_draft_at_limit(&self) -> bool {
+        self.frame_complete()
+            && self.drawn_since_resize()
+            && composer(&rows(self))
+                .is_some_and(|editor| !editor.empty && editor.limit_notice.is_some())
+    }
+
     /// Read the notice separately from keyboard state. A menu offering credits
     /// does not mean Claude will continue on paid usage.
     #[must_use]

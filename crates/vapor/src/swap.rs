@@ -1857,6 +1857,17 @@ impl LivePty {
         }
     }
 
+    /// When supervision reports work, only a foreground turn can release
+    /// a refused handoff or confirm submission of an inbox prompt.
+    fn work_is_foreground(&self, view: &ScreenView) -> bool {
+        self.provider != ProviderKind::Claude
+            || at_work(view.classification)
+            || self
+                .reported
+                .as_ref()
+                .is_none_or(ReportedStatuses::foreground_working)
+    }
+
     fn supervision_status(&mut self, view: &ScreenView) -> Option<Status> {
         let reported = self.reported.as_ref().map(ReportedStatuses::current);
         if let Some(blocked) = &self.blocked_handoff {
@@ -1869,6 +1880,7 @@ impl LivePty {
                 && self.screen.frame_complete()
                 && self.screen.drawn_since_resize()
                 && working
+                && self.work_is_foreground(view)
                 && view.dialog.is_none()
                 && is_limit_state(view.classification).is_none()
                 && !offers_paid_usage(&self.screen)
@@ -1897,17 +1909,17 @@ impl LivePty {
         approver: &Approver,
         inbox: &Inbox,
     ) -> SessionDeliveryState {
+        if self.provider == ProviderKind::Claude
+            && inbox.typing()
+            && self.screen.claude_draft_at_limit()
+        {
+            return SessionDeliveryState::HumanActive;
+        }
         if tracker.is_idle() {
             SessionDeliveryState::IdlePrompt
         } else if !tracker.is_working() {
             SessionDeliveryState::HumanActive
-        } else if self.provider != ProviderKind::Claude
-            || at_work(view.classification)
-            || !self
-                .reported
-                .as_ref()
-                .is_some_and(ReportedStatuses::background_only)
-        {
+        } else if self.work_is_foreground(view) {
             SessionDeliveryState::ActivelyWorking
         } else if self.refused.get()
             || self.paid.waits()
@@ -1916,6 +1928,10 @@ impl LivePty {
             || view.working_question
             || approver.engaged()
             || inbox.bound_to_prompt()
+            || !self
+                .reported
+                .as_ref()
+                .is_some_and(ReportedStatuses::background_only)
         {
             SessionDeliveryState::HumanActive
         } else {
@@ -2862,8 +2878,9 @@ fn compute_inbox_readiness(
         at_empty_prompt: (view_at_empty_prompt || view_at_empty_working_composer)
             && frame_complete
             && available,
-        working: view_at_empty_working_composer
-            || activity == SessionDeliveryState::ActivelyWorking,
+        working: available
+            && (view_at_empty_working_composer
+                || activity == SessionDeliveryState::ActivelyWorking),
         clear_to_submit: no_dialogs_or_block && available,
         ..seen
     };

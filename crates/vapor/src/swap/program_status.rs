@@ -190,6 +190,12 @@ impl ReportedStatuses {
         self.records.iter().filter(beside).count() as u32
     }
 
+    pub(super) fn foreground_working(&self) -> bool {
+        self.records.iter().any(|record| {
+            record.id.is_none() && record.claude_state == Some(ProgramStatus::Working)
+        })
+    }
+
     /// Claude Code explicitly finished its turn and only named jobs are working.
     /// A missing or evicted report is not evidence that the turn finished.
     pub(super) fn background_only(&self) -> bool {

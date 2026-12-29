@@ -240,10 +240,66 @@ fn a_wrapped_codex_side_question_requires_the_whole_draft() {
 }
 
 #[test]
+fn a_background_update_cannot_release_a_refused_handoff() {
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    pty.draw(b"\x1b]7501;state=done:app=claude-code\x07");
+    pty.blocked_handoff = PromptDelivery::Refused(TypedTextRefused::Control).blocked("test", false);
+    let since = pty.blocked_handoff.as_ref().unwrap().since;
+    pty.draw(b"\x1b]7501;state=working:app=claude-code:id=b6kwclo75\x07");
+    pty.last_output = since + Duration::from_secs(1);
+    let view = ScreenView::read(&pty);
+    assert!(view.at_empty_prompt);
+    assert_eq!(
+        pty.supervision_status(&view).unwrap().activity,
+        SessionActivity::NeedsYou
+    );
+    assert!(pty.blocked_handoff.is_some());
+    pty.draw(b"\x1b]7501;state=working:app=claude-code\x07");
+    pty.last_output = since + Duration::from_secs(2);
+    let view = ScreenView::read(&pty);
+    assert_eq!(
+        pty.supervision_status(&view).unwrap().activity,
+        SessionActivity::Working
+    );
+    assert!(pty.blocked_handoff.is_none());
+    assert!(written.text().is_empty());
+}
+
+#[test]
 fn a_monitor_can_wake_a_finished_turn_beside_another_job_once() {
+    check_monitor_receipt(
+        vapor_vt::samples::CLAUDE_IDLE,
+        Some("state=working:app=claude-code"),
+        vapor_proto::InboxSettle::SENT,
+    );
+}
+
+#[test]
+fn a_foreign_report_cannot_confirm_a_monitor_wake() {
+    for report in [
+        "state=working:app=other:id=unrelated",
+        "state=idle:app=other",
+    ] {
+        check_monitor_receipt(
+            vapor_vt::samples::CLAUDE_IDLE,
+            Some(report),
+            crate::autopilot::INBOX_UNCONFIRMED,
+        );
+    }
+}
+
+#[test]
+fn a_refusal_that_arrives_with_the_monitor_draft_prevents_enter() {
+    check_monitor_receipt(
+        vapor_vt::samples::CLAUDE_LIMIT_WAIT,
+        None,
+        vapor_proto::InboxSettle::LEFT_IN_EDITOR,
+    );
+}
+
+fn check_monitor_receipt(editor: &str, after_enter: Option<&str>, outcome: &'static str) {
     use vapor_core::messaging::{DeliveryDecision, can_deliver};
-    use vapor_proto::{InboxSettle, MessageDeliveryMode};
-    use vapor_vt::samples::CLAUDE_IDLE;
+    use vapor_proto::MessageDeliveryMode;
 
     let (mut pty, _reader, _writer, pace) = idle_handoff_client();
     let start = Instant::now();
@@ -351,24 +407,30 @@ fn a_monitor_can_wake_a_finished_turn_beside_another_job_once() {
     );
     inbox.written(start + pace.idle_settle);
     let enter = pace.idle_settle + pace.enter_delay;
-    pty.draw(CLAUDE_IDLE.replace("❯ ", &format!("❯ {line}")).as_bytes());
+    pty.draw(editor.replace("❯ ", &format!("❯ {line}")).as_bytes());
+    if let Some(response) = after_enter {
+        assert_eq!(
+            tick(&mut pty, &mut inbox, enter),
+            InboxAction::Type(b"\r".to_vec())
+        );
+        inbox.written(start + enter);
+        // The same background job cannot confirm that the client took Enter.
+        assert_eq!(tick(&mut pty, &mut inbox, enter), InboxAction::Nothing);
+        report(&mut pty, response);
+    }
+    let receipt = InboxAction::Settled {
+        id: wake.id.clone(),
+        outcome,
+    };
     assert_eq!(
         tick(&mut pty, &mut inbox, enter),
-        InboxAction::Type(b"\r".to_vec())
+        receipt,
+        "{after_enter:?}"
     );
-    inbox.written(start + enter);
-    // The same background job cannot confirm that the client took Enter.
-    assert_eq!(tick(&mut pty, &mut inbox, enter), InboxAction::Nothing);
-    report(&mut pty, "state=working:app=claude-code");
-    let sent = InboxAction::Settled {
-        id: wake.id.clone(),
-        outcome: InboxSettle::SENT,
-    };
-    assert_eq!(tick(&mut pty, &mut inbox, enter), sent);
     let mut reconnected = Inbox::new(pace);
     reconnected.goes_on(Some(&inbox.outcomes()));
     reconnected.offer(wake);
-    assert_eq!(tick(&mut pty, &mut reconnected, enter), sent);
+    assert_eq!(tick(&mut pty, &mut reconnected, enter), receipt);
 }
 
 #[test]
