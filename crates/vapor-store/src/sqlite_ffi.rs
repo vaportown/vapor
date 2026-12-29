@@ -139,6 +139,8 @@ pub struct SqliteConn(Connection);
 #[cfg(test)]
 thread_local! {
     pub(crate) static QUERY_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// SQLite's own count of the steps its queries took, also over rows it skipped.
+    pub(crate) static QUERY_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Configures SQLite once per process, before its first connection, in a fixed order.
@@ -511,5 +513,11 @@ fn rows_of(stmt: &mut rusqlite::Statement<'_>, params: &[SqlVal]) -> Result<Vec<
                 .map(SqlRow)
         })
         .map_err(text)?;
-    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(text)
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(text)?;
+    #[cfg(test)]
+    {
+        let steps = stmt.reset_status(rusqlite::StatementStatus::VmStep);
+        QUERY_STEPS.set(QUERY_STEPS.get() + u64::from(steps.unsigned_abs()));
+    }
+    Ok(rows)
 }
