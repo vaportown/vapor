@@ -364,3 +364,48 @@ def two_below(home):
     until(lambda: any("Sans" in call["prompt"] for call in home.calls("prompt")), lambda: f"the client was told {home.calls('prompt')}", 30)
     text = home.front("Which color?", picture="one-is-left")
     home.check("Which font?" not in text.split("Question")[-1], f"the answered question still stands there: {text[-300:]}")
+
+
+@journey("queue.answer-once", limit=150)
+def moves_with_its_session(home):
+    """An update arrives while a question stands below a session at rest. The session moves to the new program once nobody is answering there,
+    and in it the question stands below the same client and takes its answer."""
+    home.login("claude")
+    home.begin()
+    # This stands in for the next release: the same program, which says when it takes a session over.
+    ready, moved, program = home.x / "ready", home.x / "moved", home.x / "next-release"
+    program.write_text(f"""#!/bin/sh
+if [ "$1" = __handover-check ]; then [ -e {ready} ] || exit 1; else echo $$ >> {moved}; fi
+exec {home.bin}/vapor "$@"
+""")
+    program.chmod(0o755)
+    home.plan(**{"Name the page": [["ask", ASKED, OPTIONS, ["--no-wait"]], ["say", "I asked for a name."], ["wait"]]})
+    home.wait_for_logins(1)
+    tab = home.screen("by-hand", command=("env", f"VAPOR_HANDOVER_PROGRAM={program}", "vapor", "claude"))
+    until(home.clients, lambda: f"no client starts: {tab.text()[-300:]}", 40)
+    time.sleep(1)
+    tab.type("Name the page")
+    tab.key("enter")
+    client = home.client("Name the page")["pid"]
+    tab.sees("I asked for a name.", ASKED, *OPTIONS, "Ctrl+Q answer")
+    tab.key("ctrl+q")
+    tab.type("Pref")
+    tab.sees("Pref", "Esc back")
+    ready.touch()
+    time.sleep(5)
+    home.check(not moved.exists(), "the session moved while the person was writing an answer")
+    tab.key(*["backspace"] * 4, "escape")
+    until(moved.exists, lambda: f"the session doesn't move: {tab.text()[-300:]}", 30)
+    tab.sees(ASKED, *OPTIONS, "Ctrl+Q answer")
+    tab.picture("after-the-update")
+    home.check(home.client("Name the page")["pid"] == client, "the client didn't come along")
+    tab.type("Keep the links")
+    until(lambda: home.client("Name the page")["typed"] == "Keep the links", lambda: f"the client got “{home.client('Name the page')['typed']}”")
+    tab.key(*["backspace"] * len("Keep the links"), "ctrl+q")
+    tab.sees("Esc back")
+    tab.key("right", "enter")
+    told = until(lambda: [call["prompt"] for call in home.calls("prompt")][1:], "the session doesn't hear of its answer", 45)
+    home.check(len(told) == 1 and "Preferences" in told[0], f"the session was told {told}")
+    tab.misses("Ctrl+Q answer")
+    tab.picture("answered")
+    home.check(len(moved.read_text().split()) == 1, f"the session moved more than once: {moved.read_text()}")
