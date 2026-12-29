@@ -423,8 +423,8 @@ pub enum LineFate {
     /// True as the landing stands, and the newest such line of its landing: type it.
     Type,
     /// The step that sent it is not stored yet, an unsettled poll cannot confirm a
-    /// queued retry result, or a check that asked for action runs again. Leave it
-    /// queued for a later ask.
+    /// queued retry result, or it is about a check that asked for action and no check
+    /// asks at the moment. Leave it queued for a later ask.
     Wait,
     /// True, and a newer true line of the same landing says more. Never typed.
     Superseded,
@@ -458,10 +458,10 @@ pub enum LandingNow<'a> {
 /// lines that are true, only the newest is typed: a merge says more than a
 /// refused merge before it, and a failure after the merge says more than the
 /// merge. A failure on the merged commit is the exception: the merge does not
-/// say it, so both are typed. A check that asks for action is another: no other
-/// line says that, so the newest request is typed beside the newest of the rest.
-/// While no check asks, a request waits, since a check that asks once more sends
-/// nothing new.
+/// say it, so both are typed. A check that asks for action and a held workflow are
+/// two more: no other line says either, so each is typed beside the newest of the
+/// rest. While no check asks, a request waits, since a check that asks once more
+/// sends nothing new.
 ///
 /// A line the stored state does not record as sent comes from a step that is
 /// still being stored, or from one the daemon lost by stopping before it stored
@@ -576,13 +576,14 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                 && matches!(Line::parse(key), Some(Line::Merged | Line::AdvisoryFailed))
         })
     });
-    let (mut request, mut other) = (false, false);
+    let (mut request, mut hold, mut other) = (false, false, false);
     for (at, fate) in fates.iter_mut().enumerate().rev() {
         if *fate != LineFate::Type {
             continue;
         }
         let newer = match Line::parse(keys[at]) {
             Some(Line::CheckAction { .. }) => &mut request,
+            Some(Line::WorkflowAction { .. }) => &mut hold,
             _ => &mut other,
         };
         if *newer && kept != Some(at) && merge_line != Some(at) {
@@ -4008,6 +4009,53 @@ mod tests {
         let refused = format!("merge_failed/{A}");
         assert_eq!(
             judge_lines(&[&refused, &request], LandingNow::Stored(&s)),
+            [Type, Type]
+        );
+    }
+
+    // [land.commit] While GitHub works out whether a branch merges, a poll can miss the
+    // conflict and report the held workflow instead. Neither line is sent twice.
+    #[test]
+    fn a_held_workflow_hides_no_other_line() {
+        use LineFate::Type;
+        let fork = |conflicting, held| PrView {
+            conflicting,
+            action_required: Some(held),
+            ..open(A)
+        };
+        let conflict = format!("conflicting/{A}");
+        let workflow = format!("workflow_action/{A}");
+        let mut s = new();
+        let mut told = Vec::new();
+        for (now, conflicting) in [(1_010, true), (1_030, false), (1_050, true)] {
+            told.extend(go(&mut s, poll(fork(conflicting, true), &[], &[]), now));
+        }
+        assert_eq!(
+            told,
+            [
+                notify(&conflict, NotifyKind::Conflicting),
+                notify(&workflow, NotifyKind::WorkflowAction)
+            ]
+        );
+        assert_eq!(s.detail, CONFLICTING);
+        for queued in [[&conflict, &workflow], [&workflow, &conflict]] {
+            let queued = queued.map(String::as_str);
+            assert_eq!(judge_lines(&queued, LandingNow::Stored(&s)), [Type, Type]);
+        }
+
+        // The forge refused the merge before.
+        let mut s = new();
+        let build = [check("build", Bucket::Pass)];
+        for at in 0..u64::from(MERGE_ATTEMPTS) {
+            let passing = poll(fork(false, false), &build, &["build"]);
+            go(&mut s, passing, 1_010 + at * 40);
+            let refused = Observation::MergeFailed { sha: A.into() };
+            go(&mut s, refused, 1_020 + at * 40);
+        }
+        go(&mut s, poll(fork(false, true), &build, &["build"]), 1_200);
+        let refused = format!("merge_failed/{A}");
+        assert_eq!(
+            judge_lines(&[&refused, &workflow], LandingNow::Stored(&s)),
             [Type, Type]
         );
     }

@@ -390,8 +390,9 @@ proptest! {
     /// may stop after it queued a step's lines and before it stored the step. Every
     /// line typed is true of the landing when it is typed, a landing that merged
     /// tells the session so, and a failure that stays true on the final head is
-    /// typed in the end. A check that asks for action and a workflow that GitHub holds
-    /// are no news when they come back, so no line about them is dropped before that.
+    /// typed in the end. A check that asks for action once more is no news, so the line
+    /// about it is dropped only when its commit, its base, or the watch is over. The line
+    /// about a held workflow is also dropped when the hold ends or a check fails.
     #[test]
     fn a_line_is_typed_only_while_it_is_true_and_a_merge_always_reaches_the_session(
         run in prop::collection::vec(
@@ -416,14 +417,16 @@ proptest! {
             let waiting: Vec<&str> = queued.iter().map(String::as_str).collect();
             let fates = judge_lines(&waiting, LandingNow::Stored(state));
             // One line, or a failure on the merged commit and the merge. One request for
-            // action can come beside it.
-            let (requests, picked): (Vec<&str>, Vec<&str>) = waiting
-                .iter()
-                .zip(&fates)
-                .filter(|(_, f)| **f == LineFate::Type)
-                .map(|(k, _)| *k)
-                .partition(|k| matches!(Line::parse(k), Some(Line::CheckAction { .. })));
-            prop_assert!(requests.len() <= 1, "{:?}", requests);
+            // action and one held workflow can come beside it.
+            let (mut requests, mut holds, mut picked) = (Vec::new(), Vec::new(), Vec::new());
+            for (key, _) in waiting.iter().zip(&fates).filter(|(_, f)| **f == LineFate::Type) {
+                match Line::parse(key) {
+                    Some(Line::CheckAction { .. }) => requests.push(*key),
+                    Some(Line::WorkflowAction { .. }) => holds.push(*key),
+                    _ => picked.push(*key),
+                }
+            }
+            prop_assert!(requests.len() <= 1 && holds.len() <= 1, "{:?} {:?}", requests, holds);
             prop_assert!(
                 picked.len() <= 1
                     || (picked.len() == 2
@@ -483,7 +486,16 @@ proptest! {
                         typed.push((*key).to_owned());
                         done.push((*key).to_owned());
                     }
-                    LineFate::Superseded => done.push((*key).to_owned()),
+                    LineFate::Superseded => {
+                        // A line gives way only to one that is typed in its place.
+                        let typed = match Line::parse(key) {
+                            Some(Line::CheckAction { .. }) => &requests,
+                            Some(Line::WorkflowAction { .. }) => &holds,
+                            _ => &picked,
+                        };
+                        prop_assert!(!typed.is_empty(), "{} gave way to nothing", key);
+                        done.push((*key).to_owned());
+                    }
                     LineFate::Stale => {
                         let on_head = |sha: &str| sha == state.head_sha;
                         let watched = matches!(

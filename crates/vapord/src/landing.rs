@@ -2179,7 +2179,7 @@ fn check_action_line(who: &str, many: bool, label: &str, state: &LandingState) -
             state.pr
         )
     };
-    // Without a host, `gh` looks for the repository on github.com.
+    // Without a host, `gh` can look for the repository on github.com.
     let host = ghe_host_for_url(&state.url).ok().flatten();
     let host = host.map_or_else(String::new, |host| format!("{host}/"));
     let full = line(&format!(" -R {host}{}", state.repo));
@@ -2356,9 +2356,9 @@ fn review_needed(row: &LandingRow, record: &str, key: &str) -> bool {
 ///
 /// Each landing's queued lines are judged by [`judge_lines`] against the landing
 /// as it is stored now: a line that is no longer true, or that a newer true line
-/// of its landing supersedes, is settled untyped, and a line whose step is not
-/// stored yet waits. Of what is left, the oldest is typed, and a message from any
-/// other sender keeps its place.
+/// of its landing supersedes, is settled untyped, and a line that has to wait
+/// ([`LineFate::Wait`]) stays queued. Of what is left, the oldest is typed, and a
+/// message from any other sender keeps its place.
 ///
 /// A line is written for the landing as it stands. A merged line is written
 /// from the landing, so it names the repository even when it was queued by an
@@ -5688,7 +5688,7 @@ mod tests {
                 && two.contains(" Run `gh pr checks 7` to find them. "),
             "{two}"
         );
-        // Without the host, `gh` looks for the repository on github.com.
+        // Without the host, `gh` can look for the repository on github.com.
         state.repo = "acme/door".into();
         state.url = "https://github.acme.example/acme/door/pull/7".into();
         state.asks = vec![asks("DCO")];
