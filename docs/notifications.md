@@ -1,4 +1,32 @@
-# Answer a question from another terminal
+# Answer an agent’s question
+
+An agent can ask you something with `vapor ask` and wait for your answer. You can answer in the pane where it works, under **Needs you** in Vapor, or from another terminal. Vapor takes the first answer and closes the question everywhere.
+
+## Answer in the session that asks
+
+The question stands in the last rows of the pane, below Claude Code, Codex, Antigravity, or OpenCode. This also works outside Rex and over SSH.
+
+```text
+── ? Question ───────────────────────────────────────────────── Ctrl+Q answer ──
+     What should the settings page be called?
+     Settings    Preferences    Options    Other…    Later
+```
+
+1. Press Ctrl+Q. Until then, everything you type goes to the client.
+2. Choose an answer with the arrow keys, or type your own words where **Other…** is offered. A draft in the client stays as it is.
+3. Press Enter to send the answer, or Esc to return to the client without answering.
+
+You can click an answer instead if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
+
+In Vapor, **Open** on a question brings its session forward with the question ready for your answer.
+
+These rows hold questions that agents send to Vapor, including those that Claude Code and Antigravity ask with their own question tools. If the client shows a prompt itself, Vapor adds no second copy. A pane with fewer than eight rows has no room, so its question waits under **Needs you** alone. To keep all questions out of your panes, run this command.
+
+```sh
+vapor settings session-questions off
+```
+
+## Answer from another terminal
 
 Run `vapor` in Rex to open the screen and answer questions under **Needs you**. On macOS, [Vapor.app](mac-app.md) also delivers macOS Notification Center alerts for **Needs you** items and opens the matching session or mission in Rex when clicked. From a terminal outside every session, use these commands to count and list unanswered requests on this host.
 

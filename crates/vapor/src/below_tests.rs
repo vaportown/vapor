@@ -125,6 +125,7 @@ pub(crate) fn answered(request: Option<HomeRequest>) -> Option<Given> {
     }
 }
 
+// [queue.person-answers]
 #[test]
 fn a_question_takes_no_key_by_itself() {
     let rows = folders();
@@ -145,6 +146,7 @@ fn a_question_takes_no_key_by_itself() {
     assert!(requests.try_recv().is_err());
 }
 
+// [queue.person-answers]
 #[test]
 fn the_chord_turns_to_the_question_and_escape_goes_back() {
     for chord in CHORDS {
@@ -163,6 +165,7 @@ fn the_chord_turns_to_the_question_and_escape_goes_back() {
     }
 }
 
+// [queue.answer-once]
 #[test]
 fn an_answer_goes_out_once_and_the_client_hears_none_of_its_keys() {
     let rows = folders();
@@ -272,6 +275,7 @@ fn a_paste_without_an_end_does_not_keep_the_keys_forever() {
     assert_eq!(rows.read(b"typed"), "typed");
 }
 
+// [queue.person-answers]
 #[test]
 fn a_click_on_an_answer_sends_it_and_leaves_the_keys_with_the_client() {
     let rows = folders();
@@ -322,6 +326,7 @@ fn a_button_that_went_down_before_the_question_came_goes_up_for_the_client() {
     assert_eq!(rows.read(b"\x1b[<0;5;23m"), up);
 }
 
+// [queue.first]
 #[test]
 fn home_hears_of_a_question_only_once_the_terminal_shows_it() {
     let rows = Rows::default();

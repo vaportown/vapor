@@ -158,6 +158,7 @@ const RIGHT: &str = "\x1b[C";
 const DOWN: &str = "\x1b[B";
 const ESC: &str = "\x1b";
 
+// [queue.first]
 #[test]
 fn the_whole_question_stands_below_its_session() {
     for (cols, rows) in [
@@ -209,6 +210,7 @@ fn a_low_terminal_keeps_its_rows() {
     assert!(!pane.below.here());
 }
 
+// [queue.person-answers]
 #[test]
 fn a_question_that_arrives_takes_no_key() {
     let mut pane = Pane::new(104, 39, vec![store()]);
@@ -276,6 +278,7 @@ fn a_question_without_own_words_says_so() {
     assert_eq!(pane.types("l"), [later("sure")]);
 }
 
+// [queue.next]
 #[test]
 fn a_question_put_off_leaves_one_row() {
     let mut pane = Pane::new(104, 39, vec![store()]);
@@ -370,6 +373,7 @@ fn a_reason_gives_way_to_the_keys_in_a_narrow_window() {
     }
 }
 
+// [queue.person-answers]
 #[test]
 fn nothing_is_chosen_where_an_answer_needs_care() {
     let care = Need {
@@ -388,6 +392,7 @@ fn nothing_is_chosen_where_an_answer_needs_care() {
     }
 }
 
+// [screen.guard]
 #[test]
 fn enter_answers_only_what_stood_there() {
     // Somebody opened the question on another screen, and Enter is still down.

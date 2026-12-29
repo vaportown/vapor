@@ -297,6 +297,7 @@ mod tests {
         assert_eq!(pane.arrives(), "");
     }
 
+    // [queue.first]
     #[test]
     fn a_question_has_the_last_rows_until_it_is_answered() {
         let mut pane = Pane::new();
@@ -390,6 +391,7 @@ mod tests {
         }
     }
 
+    // [queue.person-answers]
     #[test]
     fn an_answer_needs_a_question_that_the_terminal_has() {
         // The other one has as many rows, or more of them.
