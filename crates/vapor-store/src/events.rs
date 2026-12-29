@@ -932,9 +932,12 @@ impl VaporStore {
         let through = self.write_tx(|conn| {
             let head = head(conn)?;
             let previous = pruned_through(conn)?;
+            // Without the index named, SQLite looks for MAX(seq) from the newest event
+            // back, and reads every event that is too new to go.
             let aged = conn
                 .query(
-                    "SELECT MAX(seq) FROM events WHERE received < ?1",
+                    "SELECT MAX(seq) FROM events INDEXED BY events_received \
+                     WHERE received < ?1",
                     &[int(now_ms.saturating_sub(policy.max_age_ms))],
                 )?
                 .first()
@@ -1331,6 +1334,10 @@ mod tests {
         let steps = steps.into_inner();
         assert!(steps.len() == 5 && steps[0] > PRUNE_BATCH, "{steps:?}");
         assert!(
+            steps[0] < PRUNE_BATCH * 10,
+            "the first batch read the ids after it: {steps:?}"
+        );
+        assert!(
             steps.iter().all(|n| *n <= steps[0] * 11 / 10),
             "a later batch stepped over the ids before it: {steps:?}"
         );
@@ -1462,6 +1469,36 @@ mod tests {
             ("claude:c".to_owned(), is("harness.released", Some(""))),
         ]);
         assert_eq!(newest.unwrap(), expected);
+    }
+
+    #[test]
+    fn retention_looks_for_old_events_without_reading_the_ones_it_keeps() {
+        // Every event is too new to go, so a longer log takes no more steps.
+        let steps = |events: u64| {
+            let store = VaporStore::open_in_memory("h").unwrap();
+            let appends: Vec<Append> = (0..events)
+                .map(|n| {
+                    Append::built_in(
+                        draft("harness.usage.observed", "a", n),
+                        "h",
+                        Origin::INTERNAL,
+                        Timestamp::from_millis(1_000),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            store.append_events(&appends, None).unwrap();
+            let policy = Retention {
+                max_age_ms: 500,
+                max_rows: events,
+            };
+            QUERY_STEPS.set(0);
+            assert_eq!(store.prune_events(policy, 1_500).unwrap(), 0);
+            QUERY_STEPS.replace(0)
+        };
+        let (short, long) = (steps(50), steps(500));
+        assert!(short > 0);
+        assert_eq!(short, long, "retention read the events it keeps");
     }
 
     // Retention keeps the newest `updated` row of each subject below its watermark,
