@@ -112,7 +112,8 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     private var scrollAccumulatorY: CGFloat = 0
     private var pressedMouseButtons: Set<Int> = []
     private var drawnFrame: UInt64?
-    private var pendingClick: (cell: CGPoint, row: [String], modifiers: NSEvent.ModifierFlags)?
+    /// The latest event of a left press, set until the program has the release.
+    private var drag: NSEvent?
     private var lastGridCols: UInt16 = 0
     private var lastGridRows: UInt16 = 0
     private var lastCursorCell: (x: UInt16, y: UInt16) = (0, 0)
@@ -153,6 +154,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     public func attach(engine: GhosttyTerminalEngine) {
         resetPointer()
+        drag = nil
         self.engine = engine
         imageCache.removeAll(keepingCapacity: false)
         let metricsChanged = refreshMetricsIfNeeded()
@@ -190,6 +192,12 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     // MARK: - View Lifecycle & Appearance
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        // The rest of the drag would arrive in the coordinates of the old window.
+        endDrag()
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -243,7 +251,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public override func resignFirstResponder() -> Bool {
-        pendingClick = nil
         let resigned = super.resignFirstResponder()
         if resigned, !movingBetweenHosts, let bytes = engine?.encodeFocus(gained: false), !bytes.isEmpty {
             onWriteInput?(bytes)
@@ -341,11 +348,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                                 defaultFg: defaultFg,
                                 colors: colors
                             )
-                            // Background animation can repaint other rows during a click.
-                            if let click = pendingClick, Int(click.cell.y) == rowIndex,
-                               !rowCellsArray.elementsEqual(click.row, by: { $0.text == $1 }) {
-                                pendingClick = nil
-                            }
                             rowDataList.append((rowY: rowIndex, cells: rowCellsArray))
                         }
                     }
@@ -779,7 +781,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     func previewLayout() {
         guard engine != nil, !hasMarkedText() else { return }
-        pendingClick = nil
         onWriteInput?(Data([0x0f]))
     }
 
@@ -969,7 +970,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     // MARK: - Mouse & Scroll Input
 
     private func resetPointer() {
-        pendingClick = nil
         drawnFrame = nil
         pressedMouseButtons.removeAll()
         scrollAccumulatorY = 0
@@ -984,33 +984,40 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         return CGPoint(x: x, y: y)
     }
 
+    /// Whether the last paint shows the current text of this row. A press means the text that the
+    /// person sees. Other rows don't matter, so an animation there can't swallow the press.
+    private func isPainted(row: Int) -> Bool {
+        guard let engine, let drawnFrame, let painted = engine.displayedRow(row, frame: drawnFrame) else { return false }
+        let latest = engine.drawFrame(imageCache: &imageCache) { _, _, _, _, _, _, _, _, _, _, _ in }
+        return latest.flatMap { engine.displayedRow(row, frame: $0) } == painted
+    }
+
     public override func mouseDown(with event: NSEvent) {
-        pendingClick = nil
+        endDrag()
         window?.makeFirstResponder(self)
-        guard let frame = drawnFrame, let cell = clickedCell(event),
-              let row = engine?.displayedRow(Int(cell.y), frame: frame) else { return }
-        // vapor-home treats a press as a tap. Hold it until the click completes.
-        pendingClick = (cell, row, event.modifierFlags)
+        guard let cell = clickedCell(event), isPainted(row: Int(cell.y)) else { return }
+        drag = event
+        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT)
+    }
+
+    // AppKit sends a drag here until its release, also when the pointer is outside of the view. The
+    // encoder then reports the nearest cell of the grid, and it skips motion within a cell.
+    public override func mouseDragged(with event: NSEvent) {
+        guard drag != nil else { return }
+        drag = event
+        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_MOTION, button: GHOSTTY_MOUSE_BUTTON_LEFT)
     }
 
     public override func mouseUp(with event: NSEvent) {
-        guard let click = pendingClick else { return }
-        pendingClick = nil
-        guard let engine, click.cell == clickedCell(event), let frame = drawnFrame,
-              engine.displayedRow(Int(click.cell.y), frame: frame) == click.row else { return }
-        let press = engine.encodeMouse(
-            action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT,
-            mods: ghosttyModsFrom(click.modifiers), positionPx: pixelPosition(for: event),
-            paddingPx: CGPoint(x: contentPadding.x * metrics.scaleFactor, y: contentPadding.y * metrics.scaleFactor),
-            anyButtonPressed: true, matchingFrame: frame
-        )
-        guard !press.isEmpty else { return }
-        onWriteInput?(press)
-        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_LEFT)
+        guard drag != nil else { return }
+        drag = event
+        endDrag()
     }
 
-    public override func mouseDragged(with event: NSEvent) {
-        if pendingClick?.cell != clickedCell(event) { pendingClick = nil }
+    private func endDrag() {
+        guard let last = drag else { return }
+        drag = nil
+        sendMouseEvent(last, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_LEFT)
     }
 
     public override func mouseMoved(with event: NSEvent) {
@@ -1029,7 +1036,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public override func scrollWheel(with event: NSEvent) {
-        pendingClick = nil
         guard let engine else { return }
         let steps: Int
         if event.hasPreciseScrollingDeltas {
@@ -1079,7 +1085,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             mods: ghosttyModsFrom(event.modifierFlags),
             positionPx: posPx,
             paddingPx: padPx,
-            anyButtonPressed: !pressedMouseButtons.isEmpty
+            anyButtonPressed: drag != nil || !pressedMouseButtons.isEmpty
         )
         if !bytes.isEmpty {
             onWriteInput?(bytes)

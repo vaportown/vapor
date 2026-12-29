@@ -645,12 +645,11 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         mods: GhosttyMods,
         positionPx: CGPoint,
         paddingPx: CGPoint = .zero,
-        anyButtonPressed: Bool,
-        matchingFrame: UInt64? = nil
+        anyButtonPressed: Bool
     ) -> Data {
         lock.lock()
         defer { lock.unlock() }
-        guard !isClosed, matchingFrame == nil || matchingFrame == revision,
+        guard !isClosed,
               let term = terminal,
               let encoder = mouseEncoder,
               let event = mouseEvent

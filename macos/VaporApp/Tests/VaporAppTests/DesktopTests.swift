@@ -51,10 +51,25 @@ final class DesktopTests: XCTestCase {
                         styleMask: .borderless, backing: .buffered, defer: false)
     }
 
-    private func mouse(_ type: NSEvent.EventType, in view: NSView, x: CGFloat = 25) throws -> NSEvent {
-        let point = view.convert(NSPoint(x: x, y: 14), to: nil)
-        return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                                               timestamp: 0, windowNumber: view.window!.windowNumber,
+    /// A canvas in a window that is never ordered in, with the input modes of `vapor --here`.
+    private func hiddenCanvas() throws -> (canvas: TerminalCanvasView, engine: GhosttyTerminalEngine, window: NSWindow) {
+        let window = hiddenWindow()
+        let canvas = TerminalCanvasView()
+        window.contentView = canvas
+        let engine = try GhosttyTerminalEngine(cols: 60, rows: 30, cellWidthPx: 16, cellHeightPx: 34, isDark: false)
+        canvas.attach(engine: engine)
+        engine.writeVT(Data("\u{1b}[?1000h\u{1b}[?1003h\u{1b}[?1006h\u{1b}[>1uFirst".utf8))
+        return (canvas, engine, window)
+    }
+
+    /// The pointer in the middle of a cell. Columns and rows start at zero, and the grid doesn't limit them.
+    private func mouse(_ type: NSEvent.EventType, in view: TerminalCanvasView, _ col: CGFloat = 2, _ row: CGFloat = 0,
+                       modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        let local = NSPoint(x: view.contentPadding.x + (col + 0.5) * view.metrics.widthPt,
+                            y: view.contentPadding.y + (row + 0.5) * view.metrics.heightPt)
+        return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: view.convert(local, to: nil),
+                                               modifierFlags: modifiers, timestamp: 0,
+                                               windowNumber: view.window!.windowNumber,
                                                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
     }
 
@@ -112,58 +127,134 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(frames.holdFallbackTimer)
     }
 
-    // [screen.tap] Vapor acts on the first press byte. Send it only for a completed click.
-    func testTapCancelsOnMoveResizeNewFrameOrWindowChange() throws {
-        let small = hiddenWindow()
-        let large = hiddenWindow()
-        let canvas = TerminalCanvasView()
-        small.contentView = canvas
-        let engine = try GhosttyTerminalEngine(cols: 60, rows: 30, cellWidthPx: 16, cellHeightPx: 34, isDark: false)
+    // The program selects text from these bytes, so it needs the press before the pointer moves.
+    func testDragSendsThePressEachNewCellAndTheRelease() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
         defer { canvas.detach(); engine.close() }
-        canvas.attach(engine: engine)
-        engine.writeVT(Data("\u{1b}[?1003h\u{1b}[?1006hFirst".utf8))
-        var bytes = Data()
-        canvas.onWriteInput = { bytes.append($0) }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
         try display(canvas)
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, x: 100))
-        XCTAssertTrue(bytes.isEmpty)
+        XCTAssertEqual(sent, "\u{1b}[<0;3;1M")
+        sent = ""
+        for (col, row) in [(2.4, 0), (3, 0), (3.4, 0.4), (5, 0), (5, 4)] as [(CGFloat, CGFloat)] {
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, col, row))
+        }
+        XCTAssertEqual(sent, "\u{1b}[<32;4;1M\u{1b}[<32;6;1M\u{1b}[<32;6;5M")
+        sent = ""
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 5, 4))
+        XCTAssertEqual(sent, "\u{1b}[<0;6;5m")
+
+        sent = ""
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, modifiers: .shift))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 3, modifiers: .shift))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 3, modifiers: .shift))
+        XCTAssertEqual(sent, "\u{1b}[<4;3;1M\u{1b}[<36;4;1M\u{1b}[<4;4;1m")
+    }
+
+    // The program scrolls while the pointer is past an edge, so it needs the nearest cell and the release.
+    func testDragPastEveryEdgeStaysInTheGridUntilTheRelease() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        try display(canvas)
+        let (cols, rows) = (engine.currentGeometry.cols, engine.currentGeometry.rows)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 2, 2))
+        for (col, row, cell) in [(-20, 2, "1;3"), (2, -20, "3;1"), (500, 2, "\(cols);3"),
+                                 (2, 500, "3;\(rows)")] as [(CGFloat, CGFloat, String)] {
+            sent = ""
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, col, row))
+            XCTAssertEqual(sent, "\u{1b}[<32;\(cell)M")
+        }
+        sent = ""
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 500, 500))
+        XCTAssertEqual(sent, "\u{1b}[<0;\(cols);\(rows)m")
+    }
+
+    // A press without its release would leave the program selecting text with no button held.
+    func testEveryPressGetsExactlyOneRelease() throws {
+        let (canvas, engine, small) = try hiddenCanvas()
+        let large = hiddenWindow()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        try display(canvas)
+        // AppKit keeps the press that only activates the window.
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 4))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 4))
+        XCTAssertEqual(sent, "")
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
-        engine.writeVT(Data("\rSecond".utf8))
         canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
-        try display(canvas)
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
+        XCTAssertEqual(sent, "\u{1b}[<0;3;1M\u{1b}[<0;3;1m")
+
+        // The next press ends a drag whose release never arrived.
+        sent = ""
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 4))
+        XCTAssertEqual(sent, "\u{1b}[<0;3;1M\u{1b}[<0;3;1m\u{1b}[<0;5;1M")
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 4))
+
+        // A drag outlives a resize. The grid that the program has by then limits it.
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
         small.setContentSize(PopoverSizePreset.wide.size)
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
+        sent = ""
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 500))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 500))
+        let cols = engine.currentGeometry.cols
+        XCTAssertGreaterThan(cols, 92)
+        XCTAssertEqual(sent, "\u{1b}[<32;\(cols);1M\u{1b}[<0;\(cols);1m")
+
+        // Between the menu bar and the window, the program lives on but the drag can't.
         try display(canvas)
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 6))
+        sent = ""
         small.contentView = nil
         large.contentView = canvas
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
+        XCTAssertEqual(sent, "\u{1b}[<0;7;1m")
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 8))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 8))
+        XCTAssertEqual(sent, "\u{1b}[<0;7;1m")
+
+        // A program that starts during a drag never got the press.
         try display(canvas)
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        let (other, next, _) = try hiddenCanvas()
+        defer { other.detach(); next.close() }
+        canvas.attach(engine: next)
+        sent = ""
         canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        let sent = bytes
-        XCTAssertEqual(String(decoding: sent, as: UTF8.self), "\u{1b}[<0;3;1M\u{1b}[<0;3;1m")
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertEqual(bytes, sent)
-        // [screen.tap] An animated sign on a different row must not swallow this click.
-        bytes.removeAll()
-        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        XCTAssertEqual(sent, "")
+    }
+
+    // [screen.tap] A press counts for the row that was on screen when you made it.
+    func testPressWaitsForTheRowUnderItToBeOnScreen() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        func click() throws {
+            sent = ""
+            canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 3))
+            canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 3))
+        }
+        let complete = "\u{1b}[<0;3;1M\u{1b}[<32;4;1M\u{1b}[<0;4;1m"
+        try click()
+        XCTAssertEqual(sent, "", "Nothing is on screen yet")
+        try display(canvas)
+        engine.writeVT(Data("\rSecond".utf8))
+        try click()
+        XCTAssertEqual(sent, "", "The screen shows the previous text of this row")
+        try display(canvas)
+        try click()
+        XCTAssertEqual(sent, complete)
+        // [screen.tap] An animated sign on a different row must not swallow this press.
         engine.writeVT(Data("\u{1b}[2;1H⡱".utf8))
-        try display(canvas)
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertEqual(bytes, sent)
-        bytes.removeAll()
-        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
-        engine.writeVT(Data("\u{1b}[1;1HThird".utf8))
-        try display(canvas)
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
+        try click()
+        XCTAssertEqual(sent, complete)
     }
 
     func testPreeditSelectionUsesUTF16AndEndsOnCommit() throws {
