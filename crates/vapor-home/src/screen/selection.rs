@@ -120,6 +120,12 @@ impl Selection {
         self.press.is_some_and(|press| press.down)
     }
 
+    /// The button is down, and what it selects is highlighted already.
+    pub(super) fn is_growing(&self) -> bool {
+        self.press
+            .is_some_and(|press| press.down && press.selects())
+    }
+
     /// Whether a quick click waits that is about the frame before the one shown at this time.
     pub(super) fn waits_since(&self, shown: u64, ms: u64) -> bool {
         let quick = |press: Press| press.at < shown && ms < press.at + HOLD;
@@ -250,7 +256,7 @@ impl Screen {
                     self.stale |= self.field().is_some_and(|field| field.release(true));
                 }
                 if let Some(cell) = wheel
-                    && matches!(self.selection.press, Some(press) if press.down && press.selects())
+                    && self.selection.is_growing()
                 {
                     self.busy(ms, arrived);
                     self.follow(cell);
@@ -325,7 +331,7 @@ impl Screen {
         let last = self.selection.press.take().filter(|last| {
             let near = last.cell.1 == cell.1 && last.cell.0.abs_diff(cell.0) <= 1;
             // A drag was no click.
-            near && !last.drags && arrived < last.at + HOLD && self.paste_notice.is_none()
+            near && !last.drags && arrived < last.at + HOLD
         });
         let Some(mut waiting) = waiting else {
             return self.press_field(cell, last, ms, arrived);

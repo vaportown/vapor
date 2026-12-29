@@ -177,7 +177,9 @@ impl World {
                     }
                 }
                 let was = letters_of(&lit(&mut self.screen));
-                let reads = self.screen.selection.reads();
+                // Until the hand has gone far enough for a drag, an older highlight is there.
+                let selection = &self.screen.selection;
+                let reads = selection.reads() && selection.is_growing();
                 up(&mut self.screen, cells[cells.len() - 1], self.ms + 40);
                 self.ms += 50;
                 self.asks();
@@ -219,6 +221,24 @@ impl World {
     }
 }
 
+fn live(place: usize, acts: impl IntoIterator<Item = Act>) {
+    let screen = match place {
+        0 => pinned(false, 80),
+        1 => pinned(true, 240),
+        2 => opened(sample::busy(), true, 40, 24),
+        _ => opened(sample::busy(), true, 164, 48),
+    };
+    let mut world = World {
+        screen,
+        ms: 10_000,
+        seq: 1_000,
+        kept: None,
+    };
+    for act in acts {
+        world.act(act);
+    }
+}
+
 fn walk(cases: u32) {
     let config = ProptestConfig {
         cases,
@@ -227,17 +247,17 @@ fn walk(cases: u32) {
         ..ProptestConfig::default()
     };
     proptest!(config, |(place in 0..4_usize, acts in acts())| {
-        let screen = match place {
-            0 => pinned(false, 80),
-            1 => pinned(true, 240),
-            2 => opened(sample::busy(), true, 40, 24),
-            _ => opened(sample::busy(), true, 164, 48),
-        };
-        let mut world = World { screen, ms: 10_000, seq: 1_000, kept: None };
-        for act in acts {
-            world.act(act);
-        }
+        live(place, acts);
     });
+}
+
+// [screen.select] A short, quick drag right after another selects when the button goes up. Until
+// then the older highlight is there.
+#[test]
+fn a_short_drag_after_another_copies_its_own_letters() {
+    let first = Act::Drag(vec![(56, 23), (56, 22)], 20, None);
+    let second = Act::Drag(vec![(2, 0), (5, 0)], 110, None);
+    live(1, [first, second]);
 }
 
 // [screen.select]
