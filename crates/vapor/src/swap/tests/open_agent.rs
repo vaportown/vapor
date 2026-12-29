@@ -217,6 +217,17 @@ impl Paying {
     }
 }
 
+// [limit.wait] Without the words about credits, a turn costs nothing extra and gets no Escape.
+#[test]
+fn a_turn_that_the_login_includes_goes_on() {
+    let shown = [CLAUDE_WORKING.into(), with_draft(CLAUDE_WORKING)];
+    for frame in shown.into_iter().chain(elsewhere(CLAUDE_WORKING)) {
+        let mut session = Paying::new();
+        session.records(2126, &["Look for empty input.", "call", "result"]);
+        assert!(!session.escapes("", &frame), "{frame:?}");
+    }
+}
+
 // [limit.wait] Escape stops the agent whose transcript is open. The conversation's own turn goes on
 // with paid credits behind it, and Vapor stops that one once the person is back.
 #[test]
@@ -337,10 +348,10 @@ fn a_stopped_turn_waits_at_its_limit_while_the_person_looks_after_an_agent() {
         assert!(session.escapes("", &works));
         session.records(2126, &stopped);
         assert!(!session.escapes("\x1b[B\x1b[B\r", &hidden), "{hidden:?}");
-        assert!(!session.escapes("", &hidden), "{hidden:?}");
-        assert!(session.client.paid.waits(), "{hidden:?}");
         // Nobody can read the file at that moment.
         fs::remove_file(&session.file).unwrap();
+        assert!(!session.escapes("", &hidden), "{hidden:?}");
+        session.records(2126, &stopped);
         assert!(!session.escapes("", &hidden), "{hidden:?}");
         assert!(session.client.paid.waits(), "{hidden:?}");
         assert!(!session.escapes("\x1b[A\r", CLAUDE_IDLE), "{hidden:?}");

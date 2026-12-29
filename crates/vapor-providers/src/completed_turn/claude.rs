@@ -917,7 +917,7 @@ pub(super) mod tests {
             (false, [&step[..], &ended, &notes].concat()),
             (false, [&step[..], &[refusal()], &notes[2..]].concat()),
             (false, [&step[..], &[server_error()]].concat()),
-            (false, [&step[..], &[stopped.clone()]].concat()),
+            (false, [&step[..], std::slice::from_ref(&stopped)].concat()),
             (false, vec![says(Value::Null), stopped]),
             // The client goes on by itself, or with what the person sent.
             (true, [&ended[..], &[request(NOTICE)]].concat()),
