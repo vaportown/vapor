@@ -1,53 +1,57 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Every reading keeps its column while values change. Short panes use the
-//! same order and spell out the session count on each row.
+//! A bar shows what is left of a login, and a few words say what comes next for it. Its speed
+//! and its open sessions stand at the right edge. Every column keeps its place while values
+//! change. Short panes use the same order and spell out the session count on each row.
 //!
 //! ```text
-//!     Login        Left Forecast Resets   Rate Sessions
-//! Cld ale  ━━╾────  21% ~1h 40m  Mon 11p 12%/h        4
-//!     kim  ━━━━━━━ 100% next     Mon 1p               0
-//!     2×0  ───────   0% empty    Thu 9a               0
+//! Login                              Rate Sessions
+//! Cld ale ━━╾───── empty ~4pm       12%/h        4
+//!     kim ━━━━━━━━ next up                       0
+//!     2×0 ──────── back Thu 9am                  0
 //! ```
 
+use super::head::{half, without_hour};
 use super::{back, five_hours, is_usable, late, limit, rate, short_limit, unread_limit, week};
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, Limit};
-use crate::view::{Cx, Line, Piece, Tone};
+use crate::view::{Cx, Line, Piece, Stick, Tone};
 use vapor_proto::home::{Client, ClientUse, Login, LoginState, Secs};
 
 /// Under this share, the five hours have a row of their own.
 const SHORT: u8 = 15;
-const DAY: Secs = 24 * 3_600;
+const WEEK: Secs = 7 * 24 * 3_600;
+/// The cells for the words about a login.
+const LONG: u8 = 15;
 
-// Keep the count and the reason a login can't take work as long as possible.
-const MINUTES: u8 = 1;
-const HALF: u8 = 3;
-const SHORT_ID: u8 = 11;
-const RATE: u8 = 12;
-const RESET: u8 = 15;
-const ID: u8 = 18;
-const CLIENT: u8 = 19;
-const BRIEF: u8 = 20;
-const COUNT_ONLY: u8 = 21;
-const COUNT: u8 = 22;
-// After a column drops out, the bar can use its cells again.
-const BAR: [(u8, u16); 14] = [
-    (2, 14),
-    (4, 12),
-    (5, 10),
-    (6, 8),
-    (7, 6),
-    (8, 4),
-    (9, 3),
-    (10, 2),
-    (RATE, 6),
-    (13, 4),
-    (14, 3),
-    (RESET, 8),
-    (16, 4),
-    (17, 0),
+// What has the lowest rank gives way first. The count and the reason why a login can't take
+// work stay as long as possible.
+/// `empty ~Sat 11am` becomes `~Sat 11am`.
+const STATUS: u8 = 4;
+const RATE: u8 = 7;
+const CLIENT: u8 = 11;
+/// What is left as a number takes the place of the bar and the status.
+const BRIEF: u8 = 15;
+const COUNT_ONLY: u8 = 16;
+const COUNT: u8 = 17;
+/// The cells of the bar, from 12 on. When something else gives way, it can use those again.
+const BAR: [(u8, u16); 15] = [
+    (1, 10),
+    (2, 8),
+    (3, 6),
+    (STATUS, 10),
+    (5, 8),
+    (6, 6),
+    (RATE, 10),
+    (8, 8),
+    (9, 6),
+    (10, 4),
+    (CLIENT, 6),
+    (12, 4),
+    (13, 3),
+    (14, 2),
+    (BRIEF, 0),
 ];
 
 /// The client's name in this many cells: in full, in six, or in three.
@@ -65,20 +69,20 @@ pub(crate) const fn client(client: Client, cells: usize) -> &'static str {
     }
 }
 
-/// The cells of the client's name in a list of this width.
-const fn tag(width: u16) -> usize {
+/// The cells of the client's icon, or of its name, in a list of this width.
+const fn tag(width: u16, cx: &Cx) -> u16 {
     match width {
-        56.. => 6,
+        31.. if cx.pictures => 2,
         31.. => 3,
         _ => 0,
     }
 }
 
 /// Cells before what stands under a login, so that it begins where the three letters do.
-pub(super) const fn indent(width: u16) -> u16 {
-    match tag(width) {
+pub(super) const fn indent(width: u16, cx: &Cx) -> u16 {
+    match tag(width, cx) {
         0 => 0,
-        cells => cells as u16 + 1,
+        cells => cells + 1,
     }
 }
 
@@ -130,13 +134,12 @@ pub(super) fn count(group: &[Login], now: Secs) -> usize {
     }
 }
 
-/// A stopped login gives its reason in the forecast column. The count belongs
-/// to the login even when its latest reading is stale or it can't take work.
+/// Why work can't go to a login, in at most eight cells, or how old its reading is.
 fn reason(login: &Login, now: Secs) -> Option<(String, Tone)> {
     let (word, tone) = match login.state {
         LoginState::SignedOut => ("sign in", Tone::Low),
         LoginState::OnHold { .. } => ("on hold", Tone::Caution),
-        LoginState::Parked => ("waits", Tone::Quiet),
+        LoginState::Parked => ("standby", Tone::Quiet),
         LoginState::Kept => ("missions", Tone::Quiet),
         LoginState::Empty if short_limit(login).is_some() => ("5h limit", Tone::Caution),
         LoginState::Empty if unread_limit(login) => ("at limit", Tone::Caution),
@@ -148,6 +151,135 @@ fn reason(login: &Login, now: Secs) -> Option<(String, Tone)> {
         }
     };
     Some((word.into(), tone))
+}
+
+/// What comes next for a login. The words need at most 15 cells, and the short ones nine.
+#[derive(Debug)]
+struct Status {
+    tone: Tone,
+    long: String,
+    short: String,
+}
+
+impl Status {
+    fn new(tone: Tone, [long, short]: [String; 2]) -> Self {
+        Self { tone, long, short }
+    }
+
+    fn none() -> Self {
+        Self::new(Tone::Dim, Default::default())
+    }
+
+    /// When these logins are empty, how far they last, when the first one is back, or why
+    /// they can't take work. A login that nothing uses and nothing stops has no words.
+    fn of(group: &[Login], clients: &[ClientUse], cx: &Cx) -> Self {
+        let Some(login) = group.first() else {
+            return Self::none();
+        };
+        let resets = group.iter().filter_map(reset).min();
+        if login.state == LoginState::Empty
+            && let Some(at) = resets.filter(|at| *at > cx.now)
+        {
+            return Self::new(Tone::Text, returns(at, cx));
+        }
+        if let Some((short, tone)) = reason(login, cx.now) {
+            let long = match login.state {
+                LoginState::Kept => format!("for {short}"),
+                LoginState::Ready => format!("read {}", short.replace("old", "ago")),
+                _ => short.clone(),
+            };
+            return Self::new(tone, [long, short]);
+        }
+        let same = |words: &str| [words.to_owned(), words.to_owned()];
+        let works = login.sessions > 0 || login.speed.is_some_and(|speed| speed > 0);
+        match limit(login).map(|window| forecast::limit(login, window, cx.now).lasts) {
+            // The last reading says so before the client itself does.
+            Some(Lasts::Empty(Some(at))) => Self::new(Tone::Text, returns(at, cx)),
+            Some(Lasts::Empty(None)) => Self::new(Tone::Low, same("empty")),
+            Some(Lasts::Until(at)) if works => Self::new(Tone::Text, empties(at, cx)),
+            Some(Lasts::PastReset) if works => Self::new(Tone::Quiet, reaches(resets, cx)),
+            _ if is_next(login, clients) => Self::new(Tone::Text, same("next up")),
+            _ => Self::none(),
+        }
+    }
+
+    /// The same for the five hours of a login. Their reset is so close that it needs no day.
+    fn of_five(five: &Limit<'_>, cx: &Cx) -> Self {
+        if let Lasts::Until(at) = five.lasts {
+            return Self::new(Tone::Text, empties(at, cx));
+        }
+        let resets = five.window.resets.filter(|at| *at > cx.now);
+        resets.map_or_else(Self::none, |at| {
+            let at = forecast::clock(at, cx.now, cx.utc_offset);
+            let at = at.rsplit(' ').next().unwrap_or_default();
+            Self::new(Tone::Quiet, [format!("resets {at}"), at.to_owned()])
+        })
+    }
+
+    /// Without a bar, the reading takes the place of these words.
+    fn token(self, brief: Piece) -> Token {
+        Token::new(self.tone, self.long)
+            .cells(LONG.into())
+            .or(STATUS, self.short)
+            .cells(9)
+            .or_piece(BRIEF, brief)
+            .or(COUNT_ONLY, "")
+    }
+}
+
+/// An estimated time, to the hour: `Sat 11am`, `4pm`, `in 44m`, or `3 Jan`.
+fn roughly(at: Secs, cx: &Cx) -> String {
+    match at.saturating_sub(cx.now) {
+        WEEK.. => forecast::day(at, cx.utc_offset),
+        _ => forecast::about(at, cx.now, cx.utc_offset),
+    }
+}
+
+/// `empty ~Sat 11am` and `~Sat 11am`, or `empty in 44m` and `~44m`.
+pub(super) fn empties(at: Secs, cx: &Cx) -> [String; 2] {
+    let at = roughly(at, cx);
+    match at.strip_prefix("in ") {
+        Some(minutes) => [format!("empty {at}"), format!("~{minutes}")],
+        None => [format!("empty ~{at}"), format!("~{at}")],
+    }
+}
+
+/// `back Mon 7pm` and `back Mon`, or `back 7:30pm` and `back 8pm` within the day.
+pub(super) fn returns(at: Secs, cx: &Cx) -> [String; 2] {
+    let day = |at| forecast::day(at, cx.utc_offset);
+    let exact = format!("back {}", forecast::when(at, cx.now, cx.utc_offset));
+    let long = match exact.len() > LONG.into() {
+        true => half(&exact).to_owned(),
+        false => exact,
+    };
+    let about = roughly(at, cx);
+    let short = match about.strip_prefix("in ") {
+        Some(minutes) => format!("back {minutes}"),
+        // A date says enough.
+        None if about == day(at) => about,
+        // Shortly before midnight, the nearest hour belongs to the next day.
+        None if day(at) == day(cx.now) => {
+            format!("back {}", about.rsplit(' ').next().unwrap_or(&about))
+        }
+        // The same day as in the long form.
+        None => {
+            let time = forecast::when(at, cx.now, cx.utc_offset);
+            format!("back {}", without_hour(&time))
+        }
+    };
+    [long, short]
+}
+
+/// `lasts to Sun`: the login reaches its reset at this speed.
+fn reaches(resets: Option<Secs>, cx: &Cx) -> [String; 2] {
+    let long = resets.filter(|at| *at > cx.now).map(|at| {
+        let at = roughly(at, cx);
+        match at.starts_with("in ") {
+            true => format!("resets {at}"),
+            false => format!("lasts to {}", without_hour(&at)),
+        }
+    });
+    [long.unwrap_or_else(|| "lasts".into()), "lasts".into()]
 }
 
 pub(super) fn speed(login: &Login, now: Secs) -> Option<String> {
@@ -213,65 +345,12 @@ fn bar(left: u8, tone: Tone) -> Token {
         cells => Piece::Bar { left, cells, tone },
     };
     BAR.into_iter()
-        .fold(Token::of(piece(16)), |bar, (rank, cells)| {
+        .fold(Token::of(piece(12)), |bar, (rank, cells)| {
             bar.or_piece(rank, piece(cells))
         })
 }
 
-fn percent(left: Option<u8>) -> Token {
-    let words = left.map_or_else(String::new, |left| format!("{left}%"));
-    Token::new(Tone::Text, words).cells(4).ends()
-}
-
-fn forecast(login: &Login, clients: &[ClientUse], now: Secs) -> (String, Tone) {
-    if let Some(why) = reason(login, now) {
-        return why;
-    }
-    if (login.sessions > 0 || login.speed.is_some_and(|s| s > 0))
-        && let Some(window) = limit(login)
-        && let Some(time) = forecast::limit(login, window, now).lasts.estimate(now)
-    {
-        return time;
-    }
-    if is_next(login, clients) {
-        ("next".into(), Tone::Text)
-    } else {
-        (String::new(), Tone::Dim)
-    }
-}
-
-fn resets(at: Option<Secs>, tone: Tone, cx: &Cx) -> Token {
-    let resets = at.filter(|at| *at > cx.now);
-    let form = |form: fn(Secs, &Cx) -> String| resets.map_or_else(String::new, |at| form(at, cx));
-    Token::new(tone, form(exact))
-        .cells(11)
-        .or(MINUTES, form(rounded))
-        .cells(8)
-        .or(HALF, form(short))
-        .cells(7)
-        .or(RESET, "")
-}
-
-/// `Sat 6:42pm`, or `10:42pm` within a day.
-fn exact(at: Secs, cx: &Cx) -> String {
-    forecast::clock(at, cx.now, cx.utc_offset)
-}
-
-/// The same to the hour when it is more than a day away: `Sat 7pm`.
-fn rounded(at: Secs, cx: &Cx) -> String {
-    match at - cx.now {
-        DAY.. => forecast::when(at, cx.now, cx.utc_offset),
-        _ => exact(at, cx),
-    }
-}
-
-fn short(at: Secs, cx: &Cx) -> String {
-    let words = rounded(at, cx);
-    // No month ends with this letter.
-    words.strip_suffix('m').map_or(words.clone(), str::to_owned)
-}
-
-fn rate_cell(value: String, tone: Tone) -> Token {
+fn rate_cell(tone: Tone, value: impl Into<String>) -> Token {
     Token::new(tone, value).cells(5).ends().or(RATE, "")
 }
 
@@ -287,28 +366,20 @@ fn sessions(group: &[Login], columns: bool) -> Token {
     .or(COUNT, "")
 }
 
-fn headings() -> Vec<Token> {
-    let label = |name: &str| Token::new(Tone::Dim, name);
-    vec![
-        Token::none(),
-        // Keep one space after the code when the bar shrinks to two cells.
-        // Once Rate gives way, the full heading fits again.
-        label("Login")
-            .or(SHORT_ID, "ID")
-            .cells(4)
-            .or(RATE, "Login")
-            .or(ID, "ID"),
-        Token::none().gap(""),
-        label("Left").or(BRIEF, ""),
-        label("Forecast").or(BRIEF, "Status").or(COUNT_ONLY, ""),
-        label("Resets").or(RESET, ""),
-        rate_cell("Rate".into(), Tone::Dim),
-        label("Sessions").or(COUNT, ""),
-    ]
+/// Both ends of a row in one, because the curve can stand at the right of it.
+fn joined(mut left: Vec<Piece>, right: Vec<Piece>, width: u16) -> Line {
+    if !right.is_empty() {
+        let used: usize = left.iter().chain(&right).map(Piece::width).sum();
+        let rest = usize::from(width).saturating_sub(used);
+        left.push(Piece::new(Tone::Dim, " ".repeat(rest)));
+        left.extend(right);
+    }
+    Line::new("", left)
 }
 
-/// Fit the headings with the readings. A column and its label give way together.
-/// Without a spare row, spell out the count on every login instead.
+/// Fit the headings with the readings. A column and its label give way together, and the one
+/// for the rates has no label while there are none. The bar and the words beside it need no
+/// label. Without a spare row, spell out the count on every login instead.
 pub(super) fn list(
     groups: &[&[Login]],
     clients: &[ClientUse],
@@ -316,10 +387,14 @@ pub(super) fn list(
     columns: bool,
     cx: &Cx,
 ) -> (Option<Line>, Vec<(usize, Line)>) {
-    let cells = tag(width);
+    let cells = usize::from(tag(width, cx));
     let mut rows = Vec::new();
     if columns {
-        rows.push((headings(), Vec::new()));
+        let mut logins = groups.iter().copied().flatten();
+        let rates = logins.any(|login| speed(login, cx.now).is_some());
+        let sessions = Token::new(Tone::Dim, "Sessions").or(COUNT, "");
+        let rate = rate_cell(Tone::Dim, if rates { "Rate" } else { "" });
+        rows.push((Vec::new(), vec![rate, sessions]));
     }
     let mut of = Vec::new();
     for (n, group) in groups.iter().enumerate() {
@@ -327,81 +402,61 @@ pub(super) fn list(
             continue;
         };
         let before = n.checked_sub(1).map(|before| groups[before][0].client);
-        let name = match before {
-            _ if cells == 0 => "",
-            Some(before) if before == login.client => "",
-            _ => client(login.client, cells),
+        let client = match before {
+            _ if cells == 0 => Token::none(),
+            Some(before) if before == login.client => Token::none(),
+            _ if cx.pictures => crate::tiles::client_mark(login.client),
+            _ => Token::new(Tone::Quiet, client(login.client, cells)),
         };
-        let (letters, at) = if others.is_empty() {
-            (crate::ends::code(login), reset(login))
-        } else {
-            (
-                format!("{}×0", group.len()),
-                group.iter().filter_map(back).min(),
-            )
+        let letters = match others {
+            [] => crate::ends::code(login),
+            _ => format!("{}×0", group.len()),
         };
         let left = limit(login).map(|limit| limit.left);
         // A held or signed-out login can have a full bar but cannot take work.
         let color = left
             .filter(|_| is_usable(login) || is_empty(login))
             .map_or(Tone::Dim, Tone::Remaining);
-        let gauge = |left, tone| {
-            let bar = bar(left, tone);
-            // The Login heading leaves two cells after a three-letter code.
-            if columns { bar.gap("") } else { bar }
-        };
         // Fit the actual codes and counts. A group such as 10×0 and a
         // three-digit count both need more space than an ordinary row.
-        let (word, tone) = forecast(login, clients, cx.now);
         rows.push((
             vec![
-                if cx.pictures && !name.is_empty() {
-                    crate::tiles::client_mark(login.client).cells(cells)
-                } else {
-                    Token::new(Tone::Quiet, name).cells(cells)
-                }
-                .or(CLIENT, ""),
+                client.cells(cells).or(CLIENT, ""),
                 Token::new(Tone::Text, letters).cells(3),
-                left.map_or_else(|| Token::none().gap(""), |left| gauge(left, color)),
-                percent(left).or(BRIEF, ""),
-                Token::new(tone, word)
-                    .cells(8)
-                    .or_piece(BRIEF, brief_reading(login, cx.now))
-                    .or(COUNT_ONLY, ""),
-                resets(at, reset_tone(login), cx),
-                rate_cell(speed(login, cx.now).unwrap_or_default(), Tone::Quiet),
+                left.map_or_else(Token::none, |left| bar(left, color)),
+                Status::of(group, clients, cx).token(brief_reading(login, cx.now)),
+            ],
+            vec![
+                rate_cell(Tone::Quiet, speed(login, cx.now).unwrap_or_default()),
                 sessions(group, columns),
             ],
-            Vec::new(),
         ));
         of.push(n);
         let Some(five) = tight(login, cx.now).filter(|_| others.is_empty()) else {
             continue;
         };
         let left = five.window.left;
-        let (word, tone) = five
-            .lasts
-            .estimate(cx.now)
-            .unwrap_or((String::new(), Tone::Dim));
         rows.push((
             vec![
                 Token::none(),
                 Token::new(Tone::Quiet, "↳5h"),
-                gauge(left, Tone::Remaining(left)),
-                percent(Some(left)).or(BRIEF, ""),
-                Token::new(tone, word)
-                    .or_piece(BRIEF, Piece::new(Tone::Text, format!("{left}%")))
-                    .or(COUNT_ONLY, ""),
-                resets(five.window.resets, Tone::Quiet, cx),
+                bar(left, Tone::Remaining(left)),
+                Status::of_five(&five, cx).token(Piece::new(Tone::Text, format!("{left}%"))),
             ],
             Vec::new(),
         ));
         of.push(n);
     }
-    let mut fitted = fit::table(rows, width).into_iter();
-    let header = if columns { fitted.next() } else { None }.map(|line| Line {
-        stick: crate::view::Stick::Heading,
-        ..line
+    // One cell between the two ends is enough, as between any other two columns.
+    let mut rows = fit::table(rows, width + 1).into_iter();
+    let header = if columns { rows.next() } else { None }.map(|line| {
+        // Nothing else stands at the left, so this begins above the clients.
+        let label = vec![Piece::new(Tone::Dim, "Login")];
+        Line {
+            stick: Stick::Heading,
+            ..joined(label, line.right, width)
+        }
     });
-    (header, of.into_iter().zip(fitted).collect())
+    let rows = rows.map(|line| joined(line.left, line.right, width));
+    (header, of.into_iter().zip(rows).collect())
 }

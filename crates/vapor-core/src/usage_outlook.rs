@@ -27,7 +27,7 @@ pub const USUAL: u64 = 48 * HOUR;
 /// say when a five-hour limit fills.
 pub const RECENT: u64 = 3 * HOUR;
 /// A shorter history than this gives no forecast.
-const ENOUGH: u64 = 3 * HOUR;
+pub const ENOUGH: u64 = 3 * HOUR;
 /// Vapor reads each login every few minutes, so a reading this old is late.
 pub const LATE: u64 = 10 * 60;
 /// Four sessions on one login can use a tenth of its week in an hour. A reading older than

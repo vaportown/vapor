@@ -473,6 +473,33 @@ fn a_line_that_is_cut_at_an_edge_goes_on_out_of_view() {
     }
 }
 
+// [sessions.options] [screen.select]
+#[test]
+fn words_copied_from_the_screen_replace_a_closed_request_on_the_clipboard() {
+    const REQUEST: &str = "Fix the upload";
+    const WORDS: &str = "staging --dry-run";
+    let marks = |screen: &Screen| screen.saved_parts()["prompt"]["field"]["of"].to_string();
+    for copies in [false, true] {
+        let mut screen = opened(sample::busy(), true, 80, 48);
+        let screen = &mut screen;
+        let field = serde_json::json!({ "text": REQUEST, "at": REQUEST.len() });
+        let saved = serde_json::json!({ "field": field, "from": "old" });
+        screen.parts[Which::Prompt as usize].restore(saved);
+        key(screen, Code::All, false, 1_000);
+        key(screen, Code::Cut, false, 2_000);
+        assert_eq!(copied(screen), [REQUEST]);
+        if copies {
+            let (from, to) = cells(screen, Region::Main, WORDS);
+            select(screen, (from, to), 10_000);
+            assert_eq!(copied(screen), [WORDS]);
+        }
+        // The same words then come from somewhere else, and they are a new request.
+        screen.input(Input::Paste(REQUEST.into()), 20_000);
+        assert_eq!(draft(screen), REQUEST);
+        assert_eq!(marks(screen).contains("old"), !copies, "{}", marks(screen));
+    }
+}
+
 // [screen.select]
 #[test]
 fn the_number_in_a_chart_is_text_too() {

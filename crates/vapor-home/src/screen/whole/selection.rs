@@ -803,6 +803,74 @@ fn a_selection_leaves_what_enter_starts_and_where_in_view() {
     }
 }
 
+// [sessions.options] [screen.select]
+#[test]
+fn a_closed_request_comes_back_with_its_limits_by_a_key_and_by_a_paste() {
+    const REQUEST: &str = "Fix the upload";
+    let closed = || {
+        let mut screen = opened(sample::quiet(), true, 80, 40);
+        let field = serde_json::json!({ "text": REQUEST, "at": REQUEST.len() });
+        let saved = serde_json::json!({ "field": field, "from": "old" });
+        screen.parts[Which::Prompt as usize].restore(saved);
+        screen
+    };
+    let marks = |screen: &Screen| screen.saved_parts()["prompt"]["field"]["of"].to_string();
+    let was = marks(&closed());
+    assert!(was.contains("old"), "{was}");
+    let ways = || {
+        let y = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('y'))
+        };
+        let text = || REQUEST.to_owned();
+        [
+            Input::Key(y),
+            Input::Paste(text()),
+            Input::PasteStopped(text()),
+        ]
+    };
+    for (code, ctrl) in [
+        (Code::Char('c'), true),
+        (Code::Copy, false),
+        (Code::Char('x'), true),
+        (Code::Cut, false),
+        (Code::Char('k'), true),
+    ] {
+        for (over, way) in [false, true]
+            .into_iter()
+            .flat_map(|o| ways().map(|w| (o, w)))
+        {
+            let name = format!("{code:?}, over the old one {over}, {way:?}");
+            let mut screen = closed();
+            let screen = &mut screen;
+            key(screen, Code::All, false, 1_000);
+            key(screen, code, ctrl, 2_000);
+            assert_eq!(copied(screen), [REQUEST], "{name}");
+            if draft(screen) == REQUEST {
+                key(screen, Code::All, false, 3_000);
+                if !over {
+                    key(screen, Code::Backspace, false, 4_000);
+                    assert_eq!(draft(screen), "", "{name}");
+                }
+            }
+            screen.input(way, 5_000);
+            assert_eq!(draft(screen), REQUEST, "{name}");
+            assert_eq!(marks(screen), was, "{name}");
+        }
+    }
+    // Ctrl+U leaves the clipboard alone, so the same words come from elsewhere. Ctrl+Y knows them.
+    for way in ways() {
+        let mut screen = closed();
+        let screen = &mut screen;
+        key(screen, Code::Char('u'), true, 1_000);
+        assert_eq!((draft(screen), copied(screen).len()), ("".into(), 0));
+        let same = matches!(way, Input::Key(_));
+        screen.input(way, 2_000);
+        assert_eq!(draft(screen), REQUEST);
+        assert_eq!(marks(screen) == was, same, "{}", marks(screen));
+    }
+}
+
 // [screen.restart] [screen.select]
 #[test]
 fn a_new_vapor_waits_for_a_selection_and_for_what_was_cut() {

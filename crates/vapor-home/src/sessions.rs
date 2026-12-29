@@ -253,12 +253,12 @@ impl Sessions {
         let mut tokens = Vec::new();
         let mut compact = String::new();
         let request = if needs == 1 { "needs you" } else { "need you" };
-        let working_tone = if active { Tone::Flow } else { Tone::Dim };
+        let working_tone = if active { Tone::Working } else { Tone::Dim };
         for (count, word, mark, tone) in [
             (needs, request, "!", Tone::Caution),
             (done, "done", "✓", Tone::Good),
             (idle, "idle", "○", Tone::Dim),
-            (landing, "landing", "↗", Tone::Flow),
+            (landing, "landing", "↗", Tone::Working),
             (working, "working", "●", working_tone),
         ] {
             if count == 0 {

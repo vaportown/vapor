@@ -125,6 +125,65 @@ pub fn evening() -> Home {
     home
 }
 
+/// Eleven logins that share a lot of work. More of them run out than reset over the next days.
+pub fn eleven() -> Home {
+    use Client::{Antigravity, Claude, Codex};
+    use LoginState::{Empty, Parked, Ready};
+    let mut home = with_logins([
+        (Claude, "alex", Ready, 62, (3, 11), (71, 150), 14, 9),
+        (Claude, "kim", Ready, 38, (5, 16), (44, 95), 21, 6),
+        (Claude, "sam", Ready, 9, (4, 23), (80, 210), 11, 2),
+        (Claude, "lee", Ready, 100, (6, 13), (100, 0), 0, 0),
+        (Claude, "max", Empty, 0, (1, 19), (100, 0), 0, 0),
+        (Claude, "zoe", Empty, 0, (3, 7), (100, 0), 0, 0),
+        (Codex, "ana", Ready, 80, (4, 5), (61, 140), 8, 12),
+        (Codex, "ben", Ready, 47, (2, 10), (92, 230), 4, 1),
+        (Codex, "joe", Ready, 71, (5, 22), (100, 0), 0, 0),
+        (Antigravity, "mia", Ready, 96, (6, 19), (90, 130), 4, 1),
+        (Antigravity, "noa", Parked, 87, (6, 9), (100, 0), 0, 0),
+    ]);
+    let usage = &mut home.usage;
+    usage.clients[0].outlook = Outlook::Depleted {
+        at: on(2, 22),
+        resets: Some(on(3, 7)),
+        to_claim: 0,
+    };
+    usage.clients[0].next = Some("claude-lee".into());
+    usage.clients[1].outlook = Outlook::Spare {
+        percent: 31,
+        expires: on(4, 5),
+        several: false,
+    };
+    usage.clients[1].next = Some("codex-joe".into());
+    usage.clients[2].left = Some(96);
+    usage.outlook = Outlook::Depleted {
+        at: on(3, 3),
+        resets: Some(on(3, 7)),
+        to_claim: 0,
+    };
+    usage.curve = Some(all_at(&usage.logins, 12));
+    home
+}
+
+/// The same logins an hour after Vapor began to read them. No speed is known, and no forecast.
+pub fn too_soon() -> Home {
+    let mut home = eleven();
+    let usage = &mut home.usage;
+    usage.curve = None;
+    usage.outlook = Outlook::TooSoon { left: 53 };
+    for client in &mut usage.clients {
+        let left = client.left.unwrap_or_default();
+        client.outlook = Outlook::TooSoon { left };
+    }
+    for login in &mut usage.logins {
+        (login.speed, login.usual_speed) = (None, None);
+        for curve in [&mut login.week, &mut login.day].into_iter().flatten() {
+            curve.ahead.clear();
+        }
+    }
+    home
+}
+
 /// The busy day on these logins, each named by an address.
 fn with_logins(rows: impl IntoIterator<Item = Made>) -> Home {
     let mut home = busy();
@@ -1174,6 +1233,11 @@ fn day_of(left: u8, resets: Secs) -> Curve {
 
 /// All logins together. They are empty when the forecast says so, and each reset adds one.
 fn all_of(logins: &[Login]) -> Curve {
+    all_at(logins, 8)
+}
+
+/// The same when the logins lose this many tenths of a percent an hour.
+fn all_at(logins: &[Login], speed: u16) -> Curve {
     let usable = logins.iter().filter(|l| l.state != LoginState::SignedOut);
     let weeks: Vec<_> = usable
         .filter_map(|login| Some((login.week.as_ref()?, login.windows[0].resets?)))
@@ -1186,7 +1250,7 @@ fn all_of(logins: &[Login]) -> Curve {
         let full = weeks
             .iter()
             .filter(|(_, resets)| (at - HOUR..at).contains(resets));
-        *rest = rest.saturating_sub(8) + full.count() as u16 * (1_000 / count);
+        *rest = rest.saturating_sub(speed) + full.count() as u16 * (1_000 / count);
         Some(*rest)
     });
     Curve {

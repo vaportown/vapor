@@ -57,8 +57,8 @@ pub struct Field {
     last: Last,
     /// What Ctrl+Y puts back.
     cut: Cut,
-    /// What the cuts in a row took for the clipboard.
-    clip: String,
+    /// What Vapor put on the clipboard last. It may come back from there as a paste.
+    clip: Cut,
     /// Set by a cut until somebody asks. True sends that to the clipboard, too.
     fresh: Option<bool>,
     /// The column that Up and Down aim for.
@@ -94,8 +94,8 @@ enum Last {
     Other,
     /// Ctrl+A, which takes everything when it comes again.
     LineStart,
-    /// Cuts in a row add up.
-    Cut,
+    /// Cuts in a row add up. True when one of them went to the clipboard.
+    Cut(bool),
 }
 
 /// How far a key moves the cursor.
@@ -443,14 +443,19 @@ impl Field {
     }
 
     /// What was cut since the last look, and what of it goes to the clipboard.
-    pub(crate) fn take_cut(&mut self) -> Option<(Cut, Option<String>)> {
+    pub(crate) fn take_cut(&mut self) -> Option<(Cut, Option<Cut>)> {
         let clipboard = self.fresh.take()?;
         Some((self.cut.clone(), clipboard.then(|| self.clip.clone())))
     }
 
-    /// Gives the field what another one cut, for Ctrl+Y.
-    pub(crate) fn lend(&mut self, cut: &Cut) {
-        self.cut = cut.clone();
+    /// Gives the field what another one cut, for Ctrl+Y, and what went to the clipboard.
+    pub(crate) fn lend(&mut self, cut: &Cut, clip: &Cut) {
+        (self.cut, self.clip) = (cut.clone(), clip.clone());
+    }
+
+    /// Words of a closed request come back through the clipboard.
+    pub(crate) fn comes_back(&self, text: &str) -> bool {
+        !self.clip.bit.of.is_empty() && self.clean(text) == self.clip.bit.text
     }
 
     /// Ctrl+A was the last key, and there is more than the line that it went to the start of.
@@ -462,6 +467,12 @@ impl Field {
     #[cfg(test)]
     pub(crate) fn redoes(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// Whether Ctrl+Y puts back words of a closed request without their mark.
+    #[cfg(test)]
+    pub(crate) fn unmarks(&self) -> bool {
+        self.redo.is_empty() && self.brought(&self.cut).len() < self.cut.bit.of.len()
     }
 
     /// Another number after each change that isn't an undo.
@@ -480,8 +491,8 @@ impl Field {
     /// come back through the clipboard, and then it is the same as with Ctrl+Y.
     pub fn paste(&mut self, text: &str) -> bool {
         let text = self.clean(text);
-        let of = if text == self.cut.bit.text {
-            self.brought()
+        let of = if text == self.clip.bit.text {
+            self.brought(&self.clip)
         } else {
             Vec::new()
         };
@@ -1065,13 +1076,19 @@ impl Field {
         let leftward = part.start < self.at && self.selection().is_none();
         let mut gone = self.part(part.clone());
         self.change(part, Bit::default(), false);
-        if last != Last::Cut {
+        let outside = self.sessions(0..self.all.text.len());
+        let outside: Vec<_> = outside.map(str::to_owned).collect();
+        let goes_on = last == Last::Cut(true);
+        if !matches!(last, Last::Cut(_)) {
             self.cut = Cut::default();
-            self.clip.clear();
         }
-        // Each of these goes on to the right, whatever other keys cut on the left meanwhile.
         if clipboard {
-            self.clip.push_str(&gone.text);
+            if !goes_on {
+                self.clip = Cut::default();
+            }
+            // Each of these goes on to the right, whatever other keys cut on the left meanwhile.
+            self.clip.bit.add(gone.clone());
+            self.clip.rest = outside.clone();
         }
         if leftward {
             gone.add(mem::take(&mut self.cut.bit));
@@ -1080,11 +1097,8 @@ impl Field {
             self.cut.bit.add(gone);
         }
         // Together they may have taken all of a request.
-        self.cut.rest = self
-            .sessions(0..self.all.text.len())
-            .map(str::to_owned)
-            .collect();
-        (self.last, self.fresh) = (Last::Cut, Some(clipboard));
+        self.cut.rest = outside;
+        (self.last, self.fresh) = (Last::Cut(goes_on || clipboard), Some(clipboard));
         Typed::Changed
     }
 
@@ -1104,33 +1118,30 @@ impl Field {
             // Each line end is a space then, so every letter keeps its place.
             (bit.text, bit.folds) = (self.clean(&bit.text), Vec::new());
         }
-        bit.of = self.brought();
+        bit.of = self.brought(&self.cut);
         if bit.text.is_empty() || !self.change(self.here(), bit, false) {
             return Typed::Moved;
         }
         Typed::Changed
     }
 
-    /// The marks that the last cut brings to the cursor. A whole request brings them along, also
-    /// to other words. A piece of one doesn't, unless other words of the request are still there.
-    fn brought(&self) -> Vec<Origin> {
-        let (here, text) = (self.here(), &self.all.text);
-        let alone = is_blank(&text[..here.start]) && is_blank(&text[here.end..]);
+    /// The marks that a cut brings along. A whole request has them wherever it goes. A piece of one
+    /// has them only among other words of that request, so that a file name out of it doesn't give
+    /// its limits to another one.
+    fn brought(&self, cut: &Cut) -> Vec<Origin> {
         let comes = |of: &&Origin| {
-            let mut here = self.sessions(0..text.len());
-            alone || !self.cut.rest.contains(&of.session) || here.any(|one| one == of.session)
+            let mut here = self.sessions(0..self.all.text.len());
+            !cut.rest.contains(&of.session) || here.any(|one| one == of.session)
         };
-        self.cut.bit.of.iter().filter(comes).cloned().collect()
+        cut.bit.of.iter().filter(comes).cloned().collect()
     }
 
-    /// Changes a part the way an editor does, which doesn't tell what became of each letter. So a
-    /// closed request stays the same one there, also when all of its words are others.
+    /// Changes a part the way an editor does, which doesn't tell what became of each letter. So
+    /// what stands in the place of a closed request's words belongs to that request, too.
     fn rework(&mut self, part: Range<usize>, text: &str) -> bool {
         let mut new = Bit::plain(text);
-        let mut around = [0..part.start, part.end..self.all.text.len()].into_iter();
-        let goes_on = around.any(|part| self.sessions(part).next().is_some());
         let session = self.sessions(part.clone()).next();
-        if let Some(session) = session.filter(|_| !goes_on && !is_blank(text)) {
+        if let Some(session) = session.filter(|_| !is_blank(text)) {
             new.of.push(Origin {
                 session: session.to_owned(),
                 part: 0..text.len(),
@@ -1848,7 +1859,7 @@ mod tests {
         assert!(field.is_empty());
         let (cut, clipboard) = field.take_cut().unwrap();
         assert_eq!(cut.text(), "first line\nsecond line\nthird line");
-        assert_eq!(clipboard.as_deref(), Some(cut.text()));
+        assert_eq!(clipboard.as_ref(), Some(&cut));
         assert_eq!(field.take_cut(), None, "it comes once");
         field.key(ctrl('y'), &CX);
         assert_eq!(shown(&field), "first line\nsecond line\nthird line|");
@@ -1887,7 +1898,7 @@ mod tests {
                 (cut, clipboard) = (now, copied.or(clipboard));
             }
             assert_eq!(
-                (cut.text(), clipboard.as_deref()),
+                (cut.text(), clipboard.as_ref().map(Cut::text)),
                 (all, Some(on_it)),
                 "{keys}"
             );
@@ -1901,7 +1912,7 @@ mod tests {
         for want in ["one", "one\n", "one\ntwo"] {
             field.key(ctrl('k'), &CX);
             let (cut, clipboard) = field.take_cut().unwrap();
-            assert_eq!((cut.text(), clipboard.as_deref()), (want, Some(want)));
+            assert_eq!((cut.text(), clipboard.as_ref()), (want, Some(&cut)));
         }
         field.key(plain(Code::End), &CX);
         field.key(ctrl('e'), &CX);
@@ -1950,13 +1961,13 @@ mod tests {
         let (cut, _) = field.take_cut().unwrap();
         for before in ["", "And "] {
             let mut other = with(before);
-            other.lend(&cut);
+            other.lend(&cut, &cut);
             other.key(ctrl('y'), &CX);
             assert_eq!(other.text(), format!("{before}{whole}"));
             assert_eq!(drawn(&other, 60, 9).0, [format!("{before}{}", rows[0])]);
         }
         let mut search = Field::one_line();
-        search.lend(&cut);
+        search.lend(&cut, &cut);
         search.key(ctrl('y'), &CX);
         assert_eq!(search.text(), whole.replace('\n', " "));
         assert!(search.all.folds.is_empty());
@@ -2259,34 +2270,82 @@ mod tests {
         }
     }
 
+    /// A request from the closed session `old`.
+    fn closed(marked: &str) -> Field {
+        let mut field = like(marked);
+        field.belongs_to(Some("old".into()));
+        field
+    }
+
     // [sessions.options] [screen.select]
     #[test]
-    fn a_piece_of_a_closed_request_brings_its_limits_only_to_an_empty_field() {
-        let closed = |marked: &str| {
-            let mut field = like(marked);
-            field.belongs_to(Some("old".into()));
-            field
-        };
+    fn a_piece_of_a_closed_request_brings_its_limits_only_back_to_that_request() {
         // What is copied, what stands in the other field, and whether it has the limits then.
         for (copied, other, has) in [
             ("[Fix it|]", "Now ", true),
+            ("[Fix it|]", "", true),
             ("Fix [it|]", "Now ", false),
-            ("Fix [it|]", "  ", true),
-            ("Fix [it|]", "", true),
+            ("Fix [it|]", "  ", false),
+            ("Fix [it|]", "", false),
         ] {
-            let mut field = Field::default();
-            field.insert(other);
-            field.lend(&closed(copied).copy().unwrap());
-            field.put_back();
-            assert_eq!(field.session().is_some(), has, "{copied} {other:?}");
+            for paste in [false, true] {
+                let cut = closed(copied).copy().unwrap();
+                let mut field = Field::default();
+                field.insert(other);
+                field.lend(&cut, &cut);
+                if paste {
+                    field.paste(cut.text());
+                } else {
+                    field.put_back();
+                }
+                assert_eq!(field.text(), format!("{other}{}", cut.text()));
+                assert_eq!(field.session().is_some(), has, "{copied} {other:?} {paste}");
+                // Beside other words of the request, it is one of them again.
+                let mut field = closed("Fix |");
+                field.lend(&cut, &cut);
+                if paste {
+                    field.paste(cut.text());
+                } else {
+                    field.put_back();
+                }
+                assert_eq!(field.all.of[0].part, 0..field.text().len(), "{copied}");
+            }
         }
-        // A word that somebody wrote in an editor is their own as soon as the others are gone.
-        let mut field = closed("Fix it|");
-        assert!(field.set("Fix now"));
-        assert_eq!(field.session(), Some("old"));
-        (field.from, field.at) = (Some(0), "Fix ".len());
-        field.cut_selection();
-        assert_eq!((field.text(), field.session()), ("now", None));
+    }
+
+    // [sessions.options]
+    #[test]
+    fn what_an_editor_puts_in_the_place_of_a_closed_request_belongs_to_it() {
+        // The request, what the editor makes of it, and which words have the limits then.
+        for (request, written, own) in [
+            ("Fix the upload", "Look at logs", "Look at logs"),
+            // Whatever letters the two share by chance, and wherever.
+            ("Fix the upload.", "Look at the logs.", "Look at the logs."),
+            ("Fix the upload", "Find the login", "Find the login"),
+            ("Fix the upload", "Open the thread", "Open the thread"),
+            ("Fix it", "Fix now", "Fix now"),
+            ("Fix it", "Mend it", "Mend it"),
+            ("Fix it", "Fix it now", "Fix it"),
+            ("Fix it", "Now fix it", ""),
+        ] {
+            let mut field = closed(&format!("{request}|"));
+            assert!(field.set(written));
+            assert_eq!(field.text(), written);
+            let own = if own.is_empty() { written } else { own };
+            let start = written.find(own).unwrap();
+            let [marked] = &field.all.of[..] else {
+                panic!("{request:?} {written:?}: {:?}", field.all.of);
+            };
+            let own = start..start + own.len();
+            assert_eq!(marked.part, own, "{request:?} {written:?}");
+        }
+        // Words that somebody wrote beside it stay their own.
+        for (written, own) in [("Then Fix it", 5..11), ("Now Mend it", 4..11)] {
+            let mut field = closed("|Fix it");
+            field.insert("Now ");
+            assert!(field.set(written));
+            assert_eq!(field.all.of[0].part, own, "{written}");
+        }
     }
 
     /// Also when only some of the letters came from a closed session, and others from another one.
@@ -2668,7 +2727,7 @@ mod tests {
             field.key(ctrl('x'), &CX);
             let (cut, clipboard) = field.take_cut().unwrap();
             prop_assert_eq!(cut.text(), &whole.text[part.clone()]);
-            prop_assert_eq!(clipboard.as_deref(), Some(cut.text()));
+            prop_assert_eq!(clipboard.as_ref(), Some(&cut));
             let rest = field.all.clone();
             prop_assert_eq!(rest.text.len() + cut.text().len(), whole.text.len());
             field.key(ctrl('y'), &CX);

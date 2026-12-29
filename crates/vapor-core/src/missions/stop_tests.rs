@@ -211,6 +211,8 @@ fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
     );
     assert_eq!(bed.notices.len(), 1);
     assert_eq!(bed.notices[0].key, LIFECYCLE);
+    assert!(bed.notices[0].title.contains("paused"));
+    assert!(bed.notices[0].title.contains("manager"));
     assert!(!bed.notices[0].failed);
     assert_eq!(bed.notices[0].choices, vec![ARCHIVE, KEEP_PAUSED]);
     assert!(bed.notices[0].body.contains("propagated and verified"));
@@ -220,6 +222,104 @@ fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
     assert_eq!(bed.mission.status, Status::Paused);
     assert_eq!(bed.mission.check_at, None);
     assert_eq!(bed.manager.turn, None);
+}
+
+// [missions.stop] [missions.chat] The chat may be acting on the person's
+// follow-up when the manager sends its final report.
+#[test]
+fn a_busy_chat_holds_the_report_across_a_restart() {
+    for doing in [
+        Doing::Working,
+        Doing::Asking,
+        Doing::WaitingForUsage,
+        Doing::Opening,
+    ] {
+        let mut bed = Bed::new(StopPolicy::default());
+        bed.wait(120);
+        bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = doing.clone();
+        bed.answer_turn("Verified.", true, DAY, vec![]);
+        assert_eq!(bed.mission.status, Status::Active);
+        assert!(bed.manager.stop.outcome.is_none());
+        assert!(bed.notices.is_empty());
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+        bed.mission.every_secs = Some(60);
+        bed.mission.run_at = Some(bed.now + 30);
+        // Judged schedules can put the next review at the same time as the tick.
+        bed.manager.plan.judge = doing == Doing::Working;
+        bed.manager.look_at = bed.mission.run_at;
+        bed.wait(30);
+        assert!(bed.manager.turn.is_none());
+        assert!(bed.manager.workers.is_empty());
+        assert!(bed.notices.is_empty());
+        bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Idle { since: bed.now };
+        bed.look();
+        assert!(finished(&bed.mission, &bed.manager));
+        assert_eq!(bed.notices.len(), 1);
+        assert_eq!(bed.notices[0].body, "Verified.");
+        assert_eq!(bed.manager.turns, 1);
+    }
+}
+
+// [missions.stop] Waiting for input in the chat cannot extend a deadline.
+#[test]
+fn a_busy_chat_respects_the_deadline() {
+    let mut bed = Bed::new(StopPolicy {
+        until: Some(T0 + HOUR),
+        max_checks: None,
+    });
+    bed.wait(120);
+    bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Asking;
+    bed.answer_turn("Verified.", true, DAY, vec![]);
+    assert_eq!(bed.mission.check_at, Some(T0 + HOUR));
+    bed.now = T0 + HOUR;
+    bed.look();
+    bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Idle { since: bed.now };
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert!(!bed.mission.done);
+    assert!(bed.notices.is_empty());
+    assert_eq!(bed.asks.len(), 1);
+    assert_eq!(bed.asks[0].key, STOP_LIMIT);
+}
+
+// [missions.turn] A follow-up can change the outcome before the chat goes idle.
+#[test]
+fn a_problem_from_the_chat_prevents_the_earlier_report_from_returning() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.wait(120);
+    bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Working;
+    bed.answer_turn("Verified.", true, DAY, vec![]);
+    bed.push_entry(
+        Author::Chat,
+        EntryKind::Problem,
+        "A record is missing.",
+        None,
+    );
+    bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Idle { since: bed.now };
+    bed.wait(31);
+    assert!(bed.notices.is_empty());
+    assert!(bed.manager.turn.is_some());
+    assert!(!bed.mission.done);
+}
+
+// [missions.stop] [missions.chat] A message to the manager is distinct
+// from asking the chat to explain the report.
+#[test]
+fn an_unread_message_from_the_person_retires_the_result_without_resuming() {
+    let mut bed = Bed::new(StopPolicy::default());
+    bed.wait(120);
+    bed.answer_turn("Verified.", true, DAY, vec![]);
+    bed.push_entry(
+        Author::Person,
+        EntryKind::Message,
+        "Check the other site.",
+        None,
+    );
+    bed.look();
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert!(!bed.mission.done);
+    assert!(bed.notices.is_empty());
+    assert!(bed.manager.turn.is_none());
 }
 
 // [queue.first] [missions.turn]
@@ -416,7 +516,18 @@ fn a_worker_that_resumes_after_a_stop_retires_the_result_before_any_report() {
                 (id == active).then_some(state)
             })
         };
-        assert_eq!(display("m-dns-chat"), MissionState::Done);
+        // [missions.chat] Talking about the report holds it for review without
+        // undoing the saved stop. A worker starting a turn retires it below.
+        assert_eq!(display("m-dns-chat"), MissionState::Paused);
+        assert_eq!(display("unrelated"), MissionState::Done);
+        for idle in [SessionState::Done, SessionState::Closed] {
+            assert_eq!(
+                shown(&bed.mission, &bed.manager, false, |id| {
+                    (id == "m-dns-chat").then_some(idle)
+                }),
+                MissionState::Done
+            );
+        }
         assert_eq!(display("m-dns-w1"), MissionState::Paused);
         let mut ended = bed.manager.clone();
         // A closing pane can report activity until the wrapper exits. A

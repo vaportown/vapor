@@ -60,7 +60,8 @@ pub enum Tone {
     Working,
     /// A session at work, with its client's pattern and recent output.
     Spin(crate::motion::Spinner),
-    /// Text about active work, lit one letter at a time.
+    /// Words about work that goes on after a turn, such as a landing. Green, and a gray light
+    /// passes behind them from time to time. No light ever changes the words.
     Flow,
     /// The count that lights once when a request arrives.
     Pulse,
@@ -715,6 +716,9 @@ pub trait Part {
     /// The rows to draw, or none when there is nothing to say. Runs for each frame, so it
     /// must be quick and must not change anything.
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line>;
+
+    /// Extra rows for the selected request after measuring the lists in their usual places.
+    fn set_spare_rows(&mut self, _rows: usize) {}
 
     /// The heading above these rows, or none when there is nothing to say. A part can have a
     /// heading and no rows, such as sessions in a very low pane. The heading has the highlight

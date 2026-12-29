@@ -692,7 +692,13 @@ impl Screen {
         let mut lines = if self.folded(which) {
             Vec::new()
         } else if compact {
-            let rows = if self.rows >= 28 { 3 } else { 1 };
+            let rows = match cx.room {
+                // Sessions and missions have their own columns, so the chart only leaves the
+                // queue its rows.
+                Some(room) if self.has_tiles() => room.clamp(1, 3),
+                _ if self.rows >= 28 => 3,
+                _ => 1,
+            };
             part.compact(&self.home, &Cx { rows, ..*cx })
         } else {
             part.lines(&self.home, cx)
@@ -955,7 +961,11 @@ impl Screen {
                 ..Scroll::default()
             };
         }
+        self.parts[Which::Queue as usize].set_spare_rows(0);
         let mut stack = self.stack(None);
+        if matches!(open, None | Some(Which::Queue)) && !self.board && !self.home.needs.is_empty() {
+            self.grow_request(&mut stack);
+        }
         // A late refusal brings back the answer without taking rows from
         // the prompt. A list the person opened still gets the whole column.
         let returned = open == Some(Which::Queue)
@@ -1047,6 +1057,29 @@ impl Screen {
         let ticked = std::mem::take(&mut self.ticked);
         self.prepare();
         self.ticked = ticked;
+    }
+
+    /// [queue.first] Spend empty space above Usage on the request. Inline grids draw into
+    /// that same space after the stack, so keep a heading and a few rows for each.
+    fn grow_request(&mut self, stack: &mut Stack) {
+        let queue = Which::Queue as usize;
+        if !queue::can_grow(&stack.parts[queue - 1].1) {
+            return;
+        }
+        let mut used = stack.measure(Which::Queue, None);
+        if !self.has_tiles() && self.in_grid(Which::Sessions) {
+            for which in [Which::Sessions, Which::Missions] {
+                if self.on_page(which) && self.shows(which) {
+                    used +=
+                        usize::from(self.head_rows()) + if self.folded(which) { 0 } else { SOME };
+                }
+            }
+        }
+        let spare = usize::from(self.high()).saturating_sub(used);
+        if spare > 0 {
+            self.parts[queue].set_spare_rows(spare);
+            stack.parts[queue - 1].1 = self.lines(Which::Queue);
+        }
     }
 
     /// Use shorter forms below the list before moving it up into the spare rows. Rows without
@@ -1552,7 +1585,10 @@ impl Screen {
                 _ => count(lines) + layout::gap(lines, tall) * usize::from(blank),
             };
             let above = usize::from(blank && heading(head) == 0);
-            let prompt = above + count(head) + count(board);
+            // The empty row after the board stays, so that the next part doesn't read as more
+            // of it.
+            let after = usize::from(tall && !blank && count(board) > 0);
+            let prompt = above + count(head) + count(board) + after;
             let lists: usize = parts[1..].iter().map(|(_, lines)| size(lines)).sum();
             let all = rows.saturating_sub(lists);
             let left = all.saturating_sub(prompt + size(&parts[0].1));

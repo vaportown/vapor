@@ -2,6 +2,19 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.21 (prerelease)
+
+- **See how long your logins last together.** The color-coded usage chart is back at almost every window size. It stands beside the logins where the panel is wide enough, above them in a narrower one, and in one row of a low window. Open the panel to see every login. The chart then takes the rows that they leave.
+- **Read what comes next for each login.** Its row can say `empty ~Sat 11am`, `lasts to Sun`, `back Mon 7pm`, or `next up`. These words replace the percentage, the forecast, and the reset. Select a login to see its percentage in the last row of the screen.
+- **Keep your rates and forecast when you update.** 0.8.19 started each login’s readings again, so the rates, the forecast, and the chart were blank for about three hours. Vapor now keeps the readings from before an update.
+- **Keep a login’s rate when its five hours are full.** Claude can leave a full five-hour limit out of its report. Vapor took that for a change of plan and measured the login’s rate from the beginning. Now it keeps measuring.
+- **Tell an open dialog from a question.** Some clients report an open dialog and don’t say what it asks. Needs you marks it with `▣` as a session prompt, no longer as a question or a permission request. Choose **Open** to answer it in the session.
+- **Answer only what is still open.** When a session closes, changes its login, or loses its connection, the buttons of its question or permission request disappear. A request that returns with the connection brings no second alert.
+- **Archive a mission by its latest result.** When a worker resumes, or its task changes after the mission reported a result, that result leaves Needs you. **Archive** refuses a result that is out of date.
+- **Let the mission chat finish first.** A mission with `--until-done`, `--until`, or `--max-checks` pauses when the manager marks the brief complete. If the mission chat is working or asks you something, Vapor waits for it before it pauses the mission and posts the result. The result now says “Mission paused. The manager marked the brief complete.” A message that you send the manager with `vapor mission log` withdraws an earlier result. The mission stays paused until you resume it.
+- **See more of a request in Needs you.** The highlighted request uses the free rows above Usage. If a long request fits there, **Show actions** opens its answers. If it doesn’t, **Show all** opens the whole text.
+- **Hear the current state of a pull request.** While a session works, its pull request can pass another review, leave the merge queue, or merge. At its next prompt, the session hears the latest result once. Vapor could ask for a review that was already done, or tell you to take a pull request out of a queue that it had left.
+
 ## 0.8.20 (prerelease)
 
 - **Keep Claude Code working when another session asks it something.** Questions and replies from other sessions arrive as ordinary messages, also during a turn. Claude Code can move a running command to the background to read one sooner. The command keeps running. Vapor used to type these messages as `/btw`. That opened a side panel, held back everything after the current turn until someone pressed Esc, and kept the question out of the conversation.
