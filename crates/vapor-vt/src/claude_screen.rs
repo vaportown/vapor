@@ -12,6 +12,9 @@
 //! cursor shape. A reader that had them could check a little more. Each place where such a check
 //! is missing says so, and why the reading is still safe.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use crate::rows::{
     above_title_rule, contains_ci, eq_norm_compact_rows, eq_norm_hint_rows, eq_norm_words,
     eq_norm_words_iter, hint_clauses, indent, is_blank, is_decorative, is_dialog_hint,
@@ -581,7 +584,9 @@ impl crate::VtScreen {
         })
     }
 
-    /// Whether Claude has said that it pays with credits, and waits at an empty editor.
+    /// Whether Claude has said that it pays with credits, and waits at an empty editor. A turn can
+    /// run out of sight behind the transcript of an agent, or while the list of agents has the
+    /// keys.
     #[must_use]
     pub fn claude_rests_on_credits(&self) -> bool {
         self.frame_complete()
@@ -593,16 +598,49 @@ impl crate::VtScreen {
             })
     }
 
-    /// Whether the editor is empty and writes to somebody else than the conversation: to the agent
-    /// whose transcript is open, or to the person's team. Nothing for the conversation may be typed
-    /// there, also when a limit has stopped the session.
+    /// Whether the editor is empty, and what is typed goes to somebody else than the conversation:
+    /// to the agent whose transcript is open, to the person's team, or into the list of agents
+    /// under the editor. Nothing for the conversation may be typed there, also when a limit has
+    /// stopped the session.
     #[must_use]
     pub fn claude_writes_elsewhere(&self) -> bool {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return false;
+        }
         let lines = self.visible_lines();
+        match own_words(self, &lines).map(|(row, at)| &lines[row][at..]) {
+            Some(words) if pointed_agent(self, &lines).is_some() => !begin_like(words, &COMES_BACK),
+            Some(words) => begin_like(words, &ELSEWHERE),
+            None => {
+                pointed_agent(self, &lines).is_some()
+                    && composer_bounds(&lines)
+                        .is_some_and(|(top, bottom, _)| holds_nothing(&lines[top + 1..bottom]))
+            }
+        }
+    }
+
+    /// Whether the keys go to the list of agents under the editor, whatever stands in that. Enter
+    /// opens the marked agent, or the conversation itself.
+    #[must_use]
+    pub fn claude_lists_agents(&self) -> bool {
         self.frame_complete()
             && self.drawn_since_resize()
-            && own_words(self, &lines)
-                .is_some_and(|(row, at)| begin_like(&lines[row][at..], &ELSEWHERE))
+            && pointed_agent(self, &self.visible_lines()).is_some()
+    }
+
+    /// Whether the screen shows the transcript of an agent, or the chat of the person's team, and not
+    /// the conversation. Escape stops that agent there, and never the conversation's own turn.
+    #[must_use]
+    pub fn claude_shows_agent(&self) -> bool {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return false;
+        }
+        // A draft hides the hint in the editor. In the list under it, the conversation has an empty
+        // mark then. A long list or a low window can leave out the open agent and its filled one.
+        let lines = self.visible_lines();
+        own_words(self, &lines).is_some_and(|(row, at)| begin_like(&lines[row][at..], &ELSEWHERE))
+            || listed_agents(&lines)
+                .is_some_and(|agents| listed_agent(&lines[agents.start]) == Some(("◯", "main")))
     }
 
     /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
@@ -1003,21 +1041,89 @@ fn begin_like(words: &str, hints: &[&str]) -> bool {
 /// Where the client's own words begin in an empty editor: the row, and the byte in it. They are an
 /// example, after a turn its suggestion for the next prompt, or during one its hint about messages
 /// that it holds. It draws them in dim ink on one row, which it cuts off at the edge, and keeps the
-/// cursor on the first letter. The cursor that it draws itself shows that letter in reverse video
-/// and without dim ink. Typed or pasted text takes their place. Tab and the right arrow take them
-/// over, and then they have ordinary ink. Dictated words are dim until they are final, but the
-/// cursor stands behind them.
+/// cursor on the first letter, unless that is in the list of agents under the editor. The cursor
+/// that it draws itself shows that letter in reverse video and without dim ink. Typed or pasted
+/// text takes their place. Tab and the right arrow take them over, and then they have ordinary ink.
+/// Dictated words are dim until they are final, but the cursor stands behind them.
 fn own_words(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize, usize)> {
     let (row, col) = screen.cursor();
     let (top, bottom, _) = composer_bounds(lines)?;
-    let (at, first) = lines.get(row)?.char_indices().nth(col)?;
+    let first = if row == top + 1 {
+        col
+    } else {
+        pointed_agent(screen, lines)?;
+        let mark = |c: &char| c.is_whitespace() || matches!(c, '❯' | '>');
+        lines[top + 1].chars().take_while(mark).count()
+    };
+    words_from(screen, lines, top + 1..bottom, first)
+}
+
+/// Whether the `editor`'s rows show only the prompt mark.
+fn holds_nothing(editor: &[String]) -> bool {
+    editor.split_first().is_some_and(|(prompt, more)| {
+        matches!(prompt.trim(), "❯" | ">") && more.iter().all(|row| is_blank(row))
+    })
+}
+
+/// The mark and the first word of a row in the list of agents under the editor. The cursor can point
+/// at it. The mark is filled for the transcript on the screen.
+fn listed_agent(row: &str) -> Option<(&str, &str)> {
+    let mut words = row.split_whitespace().skip_while(|word| *word == "❯");
+    let mark = words.next().filter(|mark| ["◯", "⏺", "●"].contains(mark))?;
+    Some((mark, words.next()?))
+}
+
+/// The rows under the editor that list the agents at work, below an empty one. The conversation is
+/// always the first of them, as `main`, and in a low window it can be the only one. The client draws
+/// a person's own status line, which can look the same, right under the editor.
+fn listed_agents(lines: &[String]) -> Option<Range<usize>> {
+    let (_, bottom, last) = composer_bounds(lines)?;
+    let agent = |row: usize| listed_agent(&lines[row]);
+    let main = (bottom + 2..=last).rfind(|&row| {
+        is_blank(&lines[row - 1]) && agent(row).is_some_and(|(_, name)| name == "main")
+    })?;
+    let end = (main..=last)
+        .take_while(|&row| agent(row).is_some())
+        .last()?;
+    Some(main..end + 1)
+}
+
+/// The row of that list with the cursor, which has the keys then. `↓` leads there from the editor,
+/// and Enter opens an agent or the conversation without leaving the list.
+fn pointed_agent(screen: &crate::VtScreen, lines: &[String]) -> Option<usize> {
+    let (row, col) = screen.cursor();
+    let points = |line: &String| is_pointer_row(line) && indent(line) == col;
+    let listed = listed_agents(lines)?.contains(&row);
+    (listed && lines.get(row).is_some_and(points)).then_some(row)
+}
+
+/// The screen without that list. Each agent shows its task there, which can say anything, and its
+/// pointer belongs to no menu. This goes by the text alone, whatever has the keys.
+pub(crate) fn without_agents(lines: &[String]) -> Cow<'_, [String]> {
+    let Some(agents) = listed_agents(lines) else {
+        return Cow::Borrowed(lines);
+    };
+    let mut lines = lines.to_vec();
+    lines[agents].fill(String::new());
+    Cow::Owned(lines)
+}
+
+/// Whether the words of the client stand from `col` on in the first of the `editor`'s rows, and
+/// nothing in the others.
+fn words_from(
+    screen: &crate::VtScreen,
+    lines: &[String],
+    editor: Range<usize>,
+    col: usize,
+) -> Option<(usize, usize)> {
+    let row = editor.start;
+    let (at, first) = lines[row].char_indices().nth(col)?;
     let mark = &lines[row][..at];
-    (row == top + 1
-        && matches!(mark.trim(), "❯" | ">")
+    (matches!(mark.trim(), "❯" | ">")
         && mark.ends_with(char::is_whitespace)
         && first != ' '
         && (screen.dim_from(row, col) || screen.dim_from(row, col + 1))
-        && lines[row + 1..bottom].iter().all(|line| is_blank(line)))
+        && lines[editor].iter().skip(1).all(|line| is_blank(line)))
     .then_some((row, at))
 }
 
@@ -1026,17 +1132,28 @@ fn own_words(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize, usize
 /// comes back, and the hint of an editor that writes to somebody else. Once a limit has stopped the
 /// session, nothing is lost in that one either, and [`crate::VtScreen::claude_writes_elsewhere`]
 /// tells it apart.
+///
+/// The cursor can be in the list of agents under the editor. Its mark there belongs to no menu. At
+/// a limit, or with an agent's hint in the editor, the screen reads as it does with the cursor in
+/// the editor. Without either, the mark stays: the editor of the conversation is empty then and
+/// doesn't get the keys, and the client doesn't show whether its turn runs.
 pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
     let mut lines = screen.visible_lines();
-    if let Some((row, at)) = own_words(screen, &lines) {
-        let words = &lines[row][at..];
-        let limited = || {
-            composer_bounds(&lines)
-                .is_some_and(|(top, bottom, _)| live_notice(&lines, top, bottom).is_some())
-        };
-        if !begin_like(words, &COMES_BACK) && (!begin_like(words, &ELSEWHERE) || limited()) {
-            lines[row].truncate(at);
-        }
+    let listed = pointed_agent(screen, &lines);
+    let words = own_words(screen, &lines);
+    let says = |hints: &[&str]| words.is_some_and(|(row, at)| begin_like(&lines[row][at..], hints));
+    let (comes_back, elsewhere) = (says(&COMES_BACK), says(&ELSEWHERE));
+    let limited = (elsewhere || listed.is_some())
+        && composer_bounds(&lines)
+            .is_some_and(|(top, bottom, _)| live_notice(&lines, top, bottom).is_some());
+    if let Some((row, at)) = words
+        && !comes_back
+        && (limited || !elsewhere)
+    {
+        lines[row].truncate(at);
+    }
+    if let Some(row) = listed.filter(|_| limited || elsewhere) {
+        lines[row] = lines[row].replacen(POINTERS, " ", 1);
     }
     lines
 }

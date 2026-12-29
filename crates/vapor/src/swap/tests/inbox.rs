@@ -788,18 +788,36 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     let router = InputRouter::new(Arc::clone(&pty.writer));
     assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.typing()));
 
-    // The empty editor of an open agent leaves Enter to Vapor, too. A draft there doesn't.
-    for (words, free) in [
-        ("Look again.", false),
-        ("\x1b[2mMessage @reviewer…\x1b[22m", true),
+    // The empty editor of an open agent leaves Enter to Vapor, too. A draft there doesn't, and in
+    // the list of agents, Enter opens one of them.
+    let frame = vapor_vt::samples::CLAUDE_IDLE;
+    let draft = format!("{frame}\x1b[4;3HLook again.\x1b[4;3H");
+    let hint = format!("{frame}\x1b[4;3H\x1b[2mMessage @reviewer…\x1b[22m\x1b[4;3H");
+    let list = format!("{hint}\x1b[9;1H  ◯ main\r\n❯ ⏺ reviewer  Look for empty input\r");
+    let main = format!("{frame}\x1b[9;1H  ⏺ main\r\n❯ ◯ reviewer  Look for empty input\r");
+    for (drawn, elsewhere, free) in [
+        (&draft, false, false),
+        (&list, true, false),
+        (&main, true, false),
+        (&hint, true, true),
     ] {
-        let frame = vapor_vt::samples::CLAUDE_IDLE;
-        pty.draw(format!("{frame}\x1b[4;3H{words}\x1b[4;3H").as_bytes());
-        let view = ScreenView::read(&pty);
-        assert_eq!(menu.offer_reserve(&view, &pty, router.typing()), free);
+        pty.draw(drawn.as_bytes());
+        let mut view = ScreenView::read(&pty);
+        assert_eq!(view.elsewhere, elsewhere, "{drawn:?}");
+        // The limit is only in the client's record, or Vapor stopped a paid turn at it.
+        let stopped = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
+        for state in [stopped, view.classification] {
+            view.classification = state;
+            menu.offered = None;
+            let offered = menu.offer_reserve(&view, &pty, router.typing());
+            assert_eq!(offered, free, "{state:?} {drawn:?}");
+        }
     }
     router.forward(b"\r");
     assert!(menu.reserve_enter(&ScreenView::read(&pty), &pty, router.typing()));
+    // They went into the list after the offer.
+    pty.draw(list.as_bytes());
+    assert!(!menu.reserve_enter(&ScreenView::read(&pty), &pty, router.typing()));
 }
 
 #[test]

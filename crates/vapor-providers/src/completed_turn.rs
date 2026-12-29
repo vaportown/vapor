@@ -457,6 +457,21 @@ impl TurnTail {
                 .any(crate::claude::BackgroundWork::is_agent)
     }
 
+    /// Whether Claude's last turn broke off, at a refusal or another failure or because somebody
+    /// stopped it, and nothing has followed.
+    pub fn broke_off(&self) -> bool {
+        self.provider == ProviderKind::Claude && claude::broke_off(&self.records)
+    }
+
+    /// Whether Claude's turn runs, by the client's own record, where the screen doesn't show it.
+    /// The record can't always tell, such as after a request without an answer, or after a last
+    /// answer in a turn that the client hasn't closed. With it comes the time of the row that this
+    /// goes by. Until a newer one, nothing has begun or ended.
+    pub fn turn_runs(&self) -> Option<(Option<bool>, u64)> {
+        let claude = self.provider == ProviderKind::Claude;
+        claude.then(|| claude::turn_runs(&self.records)).flatten()
+    }
+
     /// When Claude's newest answer began, by its own clock, and the model that gives it.
     /// Nothing while a tool works for it.
     pub fn answer_without_tool(&self) -> Option<(u64, String)> {
