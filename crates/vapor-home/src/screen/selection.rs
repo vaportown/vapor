@@ -26,12 +26,16 @@ const MOST: i32 = 5;
 const SLIP: u64 = 150;
 /// Events of the daemon wait this long for the next step of somebody who holds the button.
 const GRIP: u64 = 5_000;
+/// This long after a highlight went away by itself, Ctrl+C and Esc still mean it.
+const LOST: u64 = 2_000;
 
 #[derive(Debug, Default)]
 pub(super) struct Selection {
     /// What any field cut or copied last. Ctrl+Y puts it into each of them.
     cut: cursor::Cut,
     press: Option<Press>,
+    /// Where the last step of a drag went.
+    at: Option<(u16, u16)>,
     /// What stands under the press, as long as the click waits for the button to go up.
     waiting: Option<Waiting>,
     /// The press was on empty space, so the cursor stands at the end of the text instead of
@@ -42,6 +46,8 @@ pub(super) struct Selection {
     taken: Option<(String, bool)>,
     /// What is selected of a text to read.
     reading: Option<Reading>,
+    /// When other words took the place of what was selected.
+    lost: Option<u64>,
     /// When the words about a selection were tapped last.
     tapped: Option<u64>,
 }
@@ -296,10 +302,13 @@ impl Screen {
         if self.is_foot(cell) && self.selection.taps_again(arrived) {
             return;
         }
+        self.selection.at = None;
         let waiting = self.waiting_at(cell, arrived);
         let last = self.selection.press.take().filter(|last| {
             let near = last.cell.1 == cell.1 && last.cell.0.abs_diff(cell.0) <= 1;
-            near && arrived < last.at + HOLD && self.paste_notice.is_none()
+            // A drag was no click.
+            let click = !last.drags || last.clicks > 1;
+            near && click && arrived < last.at + HOLD && self.paste_notice.is_none()
         });
         let Some(waiting) = waiting else {
             return self.press_field(cell, last, ms, arrived);
@@ -391,20 +400,20 @@ impl Screen {
     fn aim(&self, (col, row): (u16, u16), arrived: u64) -> Option<(Target, bool)> {
         let (frame, targets) = self.seen(arrived);
         let hit = targets::hit(frame, col, row)?;
-        let settled = targets.settled(hit.row, arrived);
+        let settled = targets.settled(hit.row, arrived) && targets.has_read(hit.row, arrived);
         let key = frame.rows[hit.row].key.clone();
         Some(((hit.which, key, hit.tap), settled))
     }
 
     /// What a click in this cell waits for. A field takes it at once, and so does empty space.
     fn waiting_at(&self, cell: (u16, u16), arrived: u64) -> Option<Waiting> {
-        // The next press closes the notice about a paste.
-        if self.paste_notice.is_some() {
-            return None;
-        }
         let (frame, _) = self.seen(arrived);
         let (col, y) = cell;
         let hit = targets::hit(frame, col, y);
+        // The next press closes the notice about a paste. On a button, the release does.
+        if self.paste_notice.is_some() && hit.is_none() {
+            return None;
+        }
         if matches!(&hit, Some(hit) if Field::row_of(&hit.tap).is_some()) {
             return None;
         }
@@ -446,10 +455,16 @@ impl Screen {
             return;
         }
         let first = !std::mem::replace(&mut press.drags, true);
-        if first && press.on == On::Words {
+        let words = press.on == On::Words;
+        // Rows can move under a pointer that rests. It still means the letter that it was on.
+        let rests = self.selection.at.replace(cell) == Some(cell);
+        if first && words {
             self.start_reading(ms, arrived);
         } else {
             self.busy(ms, arrived);
+            if rests && words {
+                return;
+            }
         }
         self.follow(cell);
     }
@@ -469,8 +484,10 @@ impl Screen {
         for field in self.fields() {
             field.let_go();
         }
+        // The press was on what the person saw. That can be the frame before this one.
         let waiting = self.selection.waiting.as_mut();
-        self.selection.reading = waiting.and_then(|waiting| waiting.reading.take());
+        let reading = waiting.and_then(|waiting| waiting.reading.take());
+        self.selection.reading = reading.and_then(|reading| reading.into(&self.frame));
         self.stale = true;
     }
 
@@ -549,6 +566,10 @@ impl Screen {
         let more = &mut nothing.drain(..).peekable();
         self.take(Input::Tap { col, row }, ms, arrived, more);
         self.stale |= self.field().is_some_and(|field| field.release(true));
+        // What this click brought there gets a first click of its own.
+        if waiting.target.is_some() {
+            self.selection.press = None;
+        }
     }
 
     /// In a field, a click opens a folded paste.
@@ -576,19 +597,21 @@ impl Screen {
     /// Another frame has the same text. What is selected of it stays, unless other words came.
     /// Says whether it ended. The last row is still about it then.
     pub(super) fn reread(&mut self) -> bool {
-        let drags = self.selection.drags_on();
         let frame = &mut self.frame;
-        let waiting = self.selection.waiting.as_mut();
-        if let Some(reading) = waiting.and_then(|waiting| waiting.reading.as_mut()) {
-            reading.see(frame);
+        if let Some(waiting) = &mut self.selection.waiting {
+            let reading = waiting.reading.take();
+            waiting.reading = reading.and_then(|reading| reading.into(frame));
         }
-        let gone = |reading: &mut Reading| !drags && !reading.stays(frame);
-        let ended = self.selection.reading.take_if(gone).is_some();
-        if let Some(reading) = &mut self.selection.reading {
-            reading.see(frame);
+        let Some(reading) = self.selection.reading.take() else {
+            return false;
+        };
+        self.selection.reading = reading.into(frame);
+        if let Some(reading) = &self.selection.reading {
             reading.show(frame);
+            return false;
         }
-        ended
+        self.selection.lost = Some(self.ms);
+        true
     }
 
     /// Selects the text to read up to this cell. Beyond the rows in view, the next ones come.
@@ -642,7 +665,10 @@ impl Screen {
         let stays = key.code == Code::Copy;
         let copies = stays || key.code == Code::Char('c') && key.ctrl && !key.alt;
         let ours = copies || key == Key::plain(Code::Esc);
-        if !ours || self.selection.reading.is_none() || self.speaks() {
+        // A key that was on its way when the highlight went must not clear or close anything.
+        let lost = self.selection.lost.take();
+        let lost = lost.is_some_and(|at| arrived < at + LOST);
+        if !ours || self.selection.reading.is_none() && !lost || self.speaks() {
             return false;
         }
         (self.ms, self.last_key) = (ms, arrived);

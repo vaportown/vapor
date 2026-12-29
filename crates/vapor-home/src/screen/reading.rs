@@ -18,6 +18,29 @@ use std::iter::repeat_n;
 /// A letter of the text: the number of its row, and where in the words of the row it begins.
 type Place = (usize, usize);
 
+/// A row that was in view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Said {
+    words: String,
+    join: Join,
+    /// Where the words at the right end of the row begin. They are no part of a text that goes
+    /// on in the next row.
+    left: usize,
+}
+
+impl Said {
+    fn of(row: &Row) -> Self {
+        let words = words(row);
+        let left = row.right.map(|right| letter(&words, right - row.start));
+        let left = left.unwrap_or(words.len());
+        Self {
+            join: row.join,
+            left,
+            words,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Reading {
     region: Region,
@@ -28,7 +51,7 @@ pub(super) struct Reading {
     /// Rows without a number stand still. They belong together when they are under each other.
     still: Option<Range<u16>>,
     /// The words of every row that was in view since the press.
-    rows: BTreeMap<usize, (String, Join)>,
+    rows: BTreeMap<usize, Said>,
     grain: Grain,
     /// What the press took. A drag goes on from there.
     held: Range<Place>,
@@ -94,37 +117,97 @@ impl Reading {
     }
 
     /// Takes in the rows that are in view now.
-    pub(super) fn see(&mut self, frame: &Frame) {
+    fn see(&mut self, frame: &Frame) {
         let rows: Vec<_> = self
             .in_view(frame)
-            .map(|(nth, row)| (nth, (words(row), row.join)))
+            .map(|(nth, row)| (nth, Said::of(row)))
             .collect();
         self.rows.extend(rows);
         // A row can have fewer words than before.
         let fit = |(nth, at): Place| {
-            let words = self.rows.get(&nth).map_or("", |(words, _)| words);
+            let words = self.rows.get(&nth).map_or("", |said| &said.words);
             (nth, words.floor_char_boundary(at))
         };
         self.held = fit(self.held.start)..fit(self.held.end);
         self.part = fit(self.part.start)..fit(self.part.end);
     }
 
-    /// Whether the selected words are where they were.
-    pub(super) fn stays(&self, frame: &Frame) -> bool {
-        let mut rows = self.in_view(frame).peekable();
-        rows.peek().is_some()
-            && rows.all(|(nth, row)| {
-                !(self.part.start.0..=self.part.end.0).contains(&nth)
-                    || self
-                        .rows
-                        .get(&nth)
-                        .is_some_and(|(said, join)| *join == row.join && *said == words(row))
-            })
+    /// The same in this frame, unless the selected words are gone, or those under the press.
+    pub(super) fn into(mut self, frame: &Frame) -> Option<Self> {
+        if !self.follows(frame) {
+            return None;
+        }
+        self.see(frame);
+        Some(self)
+    }
+
+    /// Follows the selected words to where they are now, or those that the press was on. Says
+    /// whether they are still there. Other words of their rows may have changed.
+    fn follows(&mut self, frame: &Frame) -> bool {
+        let now: BTreeMap<_, _> = self
+            .in_view(frame)
+            .map(|(nth, row)| (nth, Said::of(row)))
+            .collect();
+        if now.is_empty() {
+            return false;
+        }
+        let most = if self.still.is_some() {
+            0
+        } else {
+            (self.rows.len() + now.len()) as isize
+        };
+        let by = (0..=most)
+            .flat_map(|by| [by, -by])
+            .find(|by| self.fits(&now, *by));
+        let Some(by) = by else {
+            return false;
+        };
+        if by != 0 {
+            let moved = |nth: usize| nth.saturating_add_signed(by);
+            let rows = std::mem::take(&mut self.rows).into_iter();
+            self.rows = rows
+                .filter_map(|(nth, said)| Some((nth.checked_add_signed(by)?, said)))
+                .collect();
+            for part in [&mut self.held, &mut self.part] {
+                (part.start.0, part.end.0) = (moved(part.start.0), moved(part.end.0));
+            }
+        }
+        true
+    }
+
+    fn fits(&self, now: &BTreeMap<usize, Said>, by: isize) -> bool {
+        // Before the first step of a drag, this is about the row under the press.
+        let whole = self.part.is_empty();
+        let (from, to) = match whole {
+            true => (self.held.start.0, self.held.start.0),
+            false => (self.part.start.0, self.part.end.0),
+        };
+        let (mut seen, mut words) = (false, false);
+        for (nth, was) in self.rows.range(from..=to) {
+            let Some(at) = nth.checked_add_signed(by) else {
+                return false;
+            };
+            let Some(is) = now.get(&at) else {
+                continue;
+            };
+            let part = match whole {
+                true => 0..was.left,
+                false => self.selected(*nth, was),
+            };
+            let same = is.words.get(part.clone()) == Some(&was.words[part.clone()]);
+            if !same || *nth > from && is.join != was.join {
+                return false;
+            }
+            seen = true;
+            words |= !was.words[part].trim().is_empty();
+        }
+        // Out of view, nobody can tell.
+        words || by == 0 && (whole || !seen || self.text().is_empty())
     }
 
     /// The place under this cell, and how many rows beyond the first or the last one it is.
     pub(super) fn under(&self, frame: &Frame, (col, y): (u16, u16)) -> Option<(Place, i32)> {
-        let end = |nth| (nth, self.rows.get(&nth).map_or(0, |(words, _)| words.len()));
+        let end = |nth| (nth, self.rows.get(&nth).map_or(0, |said| said.words.len()));
         let mut above = None;
         for (nth, row) in self.in_view(frame) {
             if row.y == y {
@@ -148,7 +231,7 @@ impl Reading {
 
     /// The rows around this one, as long as each of them goes on from the one above it.
     fn run(&self, nth: usize, goes_on: impl Fn(Join) -> bool) -> (usize, usize) {
-        let on = |nth: &usize| self.rows.get(nth).is_some_and(|(_, join)| goes_on(*join));
+        let on = |nth: &usize| self.rows.get(nth).is_some_and(|said| goes_on(said.join));
         let mut first = nth;
         while on(&first) && first > 0 && self.rows.contains_key(&(first - 1)) {
             first -= 1;
@@ -158,9 +241,10 @@ impl Reading {
 
     /// The letter, the word, or the line at this place.
     fn taken(&self, (nth, at): Place) -> Range<Place> {
-        let Some((here, _)) = self.rows.get(&nth) else {
+        let Some(Said { words: here, .. }) = self.rows.get(&nth) else {
             return (nth, at)..(nth, at);
         };
+        let at = here.floor_char_boundary(at);
         match self.grain {
             Grain::Letter => {
                 let letter = letters(&here[at..]).next().map_or("", |(letter, _)| letter);
@@ -168,14 +252,14 @@ impl Reading {
             }
             Grain::Line => {
                 let (first, last) = self.run(nth, |join| join != Join::Line);
-                (first, 0)..(last, self.rows[&last].0.len())
+                (first, 0)..(last, self.rows[&last].words.len())
             }
             Grain::Word => {
                 // A long path goes on in the next row.
                 let (first, last) = self.run(nth, |join| join == Join::Word);
                 let mut whole = String::new();
                 let mut starts = Vec::new();
-                for (n, (words, join)) in self.rows.range(first..=last) {
+                for (n, Said { words, join, .. }) in self.rows.range(first..=last) {
                     let skip = if *n == first { 0 } else { hang(words, *join) };
                     starts.push((whole.len(), *n, skip));
                     whole.push_str(&words[skip..]);
@@ -200,8 +284,12 @@ impl Reading {
         self.part = self.held.clone();
     }
 
-    /// Selects from the press up to this place.
+    /// Selects from the press up to this place. Back where the press was, nothing is selected.
     pub(super) fn reach(&mut self, to: Place) {
+        if self.grain == Grain::Letter && to == self.held.start {
+            self.part = to..to;
+            return;
+        }
         let (from, to) = span(&self.held, &self.taken(to));
         self.part = from.min(to)..from.max(to);
     }
@@ -224,23 +312,30 @@ impl Reading {
         if !self.selects() || !(from..=to).contains(&nth) {
             return None;
         }
-        let (words, join) = self.rows.get(&nth)?;
-        let part = self.selected(nth, words, *join);
-        let cell = |at: usize| row.start.saturating_add(words[..at].width() as u16);
+        let said = self.rows.get(&nth)?;
+        let part = self.selected(nth, said);
+        let cell = |at: usize| row.start.saturating_add(said.words[..at].width() as u16);
         // The end of a line, or the space there, is one cell. So an empty line shows, too.
-        let next = self.rows.get(&(nth + 1)).map(|(_, join)| *join);
-        let ends = nth < to && next != Some(Join::Word);
+        let next = self.rows.get(&(nth + 1)).map(|said| said.join);
+        let ends = nth < to && next != Some(Join::Word) && part.end == said.words.len();
         let end = cell(part.end).saturating_add(ends.into());
         let cells = cell(part.start)..end.min(row.margins.end());
         (!cells.is_empty()).then_some(cells)
     }
 
     /// The selected letters of one of the rows between the ends.
-    fn selected(&self, nth: usize, words: &str, join: Join) -> Range<usize> {
+    fn selected(&self, nth: usize, said: &Said) -> Range<usize> {
         let Range { start, end } = &self.part;
         let from = if nth == start.0 { start.1 } else { 0 };
-        let to = if nth == end.0 { end.1 } else { words.len() };
-        from.max(hang(words, join)).min(to)..to
+        let next = self.rows.get(&(nth + 1));
+        let to = if nth == end.0 {
+            end.1
+        } else if next.is_some_and(|next| next.join != Join::Line) {
+            said.left
+        } else {
+            said.words.len()
+        };
+        from.max(hang(&said.words, said.join)).min(to)..to
     }
 
     /// The selected text. Without a row that was never in view, there is none.
@@ -248,15 +343,15 @@ impl Reading {
         let (from, to) = (self.part.start.0, self.part.end.0);
         let mut text = String::new();
         for nth in from..=to {
-            let Some((words, join)) = self.rows.get(&nth) else {
+            let Some(said) = self.rows.get(&nth) else {
                 return String::new();
             };
-            if nth > from && *join != Join::Word {
+            if nth > from && said.join != Join::Word {
                 // Blanks at the end of a row are a matter of its column.
                 text.truncate(text.trim_end_matches(' ').len());
-                text.push(if *join == Join::Line { '\n' } else { ' ' });
+                text.push(if said.join == Join::Line { '\n' } else { ' ' });
             }
-            text.push_str(&words[self.selected(nth, words, *join)]);
+            text.push_str(&said.words[self.selected(nth, said)]);
         }
         // Blank rows around the words are a matter of the layout. The first line keeps its indent.
         let text = text.trim_end();

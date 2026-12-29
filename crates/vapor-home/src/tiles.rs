@@ -188,7 +188,7 @@ pub(crate) fn label(
         top.metadata = view::Metadata::Gap;
     }
     let mut rows = vec![top];
-    rows.extend(rest.map(row));
+    rows.extend(rest.map(|rest| row(rest).joined(Join::Space)));
     rows
 }
 

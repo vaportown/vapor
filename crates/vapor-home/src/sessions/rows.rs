@@ -301,7 +301,10 @@ impl Sessions {
             let (first, continuation) = title.title(Tone::Title, width, next);
             row.left.splice(at..=at, first);
             *spare -= usize::from(continuation.is_some());
-            (row, continuation.map(tiles::row))
+            (
+                row,
+                continuation.map(|rest| tiles::row(rest).joined(Join::Space)),
+            )
         };
         sessions.iter().zip(rows).map(fit).collect()
     }

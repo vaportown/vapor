@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vapor_proto::home::MomentKind;
 
+mod changes;
+
 /// The end of a session's title, which a list also shows when it shortens the title.
 const TITLE: &str = "upload test";
 

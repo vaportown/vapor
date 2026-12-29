@@ -540,7 +540,7 @@ impl Screen {
             self.side.feed.wake_at(),
             self.idle.wake_at(),
             self.update_until,
-            self.words_due,
+            self.words_due.map(|due| due.max(self.still_until)),
             self.look.due,
             self.letters.wake_at(),
             self.selection.wake_at(),
@@ -2982,7 +2982,7 @@ impl Screen {
         }
         self.poll_detail();
         self.try_show_need();
-        if self.words_due.is_some_and(|due| ms >= due) {
+        if ms >= self.still_until && self.words_due.is_some_and(|due| ms >= due) {
             (self.by_daemon, self.stale) = (true, true);
         }
     }

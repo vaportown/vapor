@@ -132,6 +132,8 @@ pub struct Row {
     pub metadata: Metadata,
     /// The column where the row's `left` starts.
     pub start: u16,
+    /// The column where its `right` starts, if it has one.
+    pub right: Option<u16>,
     /// The column of the text cursor.
     pub cursor: Option<u16>,
     /// The columns of selected text. In the row with the cursor, it stands in for the cursor.
@@ -594,6 +596,7 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         Metadata::Word(_) => Metadata::Fixed,
         other => other,
     };
+    let begins = right.first().map(|spot| spot.x);
     left.append(&mut right);
     let start = start as u16;
     // The text cursor can stand after the last letter.
@@ -607,6 +610,7 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         spots: left,
         metadata,
         start,
+        right: begins,
         cursor: line.cursor.map(|c| start.saturating_add(c).min(last)),
         selected: line.selected.map(|cells| {
             let at = |cell: u16| start.saturating_add(cell).min(margins.end());
