@@ -16,9 +16,12 @@ use crate::fit::Token;
 use crate::keys::Input;
 use crate::layout::{self, Frame, Margins, Scroll};
 use crate::paint::Canvas;
+use crate::screen::selection::{Selection, puts_back, text_rows};
 use crate::targets::{self, HOLD, Hit, Targets};
 use crate::theme::{Depth, Theme};
-use crate::view::{CellWidth, Code, Cx, Did, Head, Key, Line, Part, Piece, Then, Tone, Which};
+use crate::view::{
+    CellWidth, Code, Cx, Did, Foot, Form, Head, Key, Line, Part, Piece, Then, Tone, Which,
+};
 use vapor_proto::below::is_part_of_form;
 use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
 
@@ -73,6 +76,7 @@ pub struct Below {
     /// The question went away under somebody's hands. Until then, what they write on isn't for
     /// the client, and not for another question.
     gone: u64,
+    selection: Selection,
 }
 
 impl Below {
@@ -104,12 +108,14 @@ impl Below {
             said: None,
             next: None,
             gone: 0,
+            selection: Selection::default(),
         }
     }
 
     /// The size of the whole terminal.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         if (cols, rows) != (self.cols, self.rows) {
+            self.selection.end(self.queue.field());
             (self.cols, self.rows) = (cols, rows);
             self.height = 0;
             self.place(false);
@@ -209,11 +215,22 @@ impl Below {
 
     /// The client gets the keys again. A written answer stays where it is.
     pub fn leave(&mut self) {
+        self.turn_away();
+        self.place(false);
+    }
+
+    fn turn_away(&mut self) {
         if std::mem::take(&mut self.here) {
+            // Nobody sees any more what is selected here.
+            let field = self.queue.field();
+            self.selection.end(field);
+            self.selection.moves_on();
+            if let Some(field) = self.queue.field() {
+                field.let_go();
+            }
             self.queue.leave();
             self.scroll = Scroll::default();
         }
-        self.place(false);
     }
 
     /// Takes what somebody typed or clicked, with rows that count from the first one here. What
@@ -227,11 +244,34 @@ impl Below {
         if self.height == 0 {
             return None;
         }
+        let request = match input {
+            Input::Press { col, row } => self.press((col, row), ms),
+            Input::Drag { col, row } => {
+                if self.selection.drags((col, row), ms) {
+                    self.reach((col, row), ms);
+                }
+                None
+            }
+            Input::Release { .. } => self.lift(true),
+            // Without its button, the pointer only looks around. Nobody saw it go up.
+            Input::Point { .. } => self.lift(false),
+            input => {
+                self.selection.end(self.queue.field());
+                self.selection.moves_on();
+                self.go_on(input, ms)
+            }
+        };
+        if self.selection.note_cut(self.queue.field()) {
+            self.place(false);
+        }
+        request
+    }
+
+    fn go_on(&mut self, input: Input, ms: u64) -> Option<HomeRequest> {
         match input {
             Input::Key(key) if self.here => return self.key(key, ms),
             Input::Key(CHORD) => self.take(None, ms),
             Input::Paste(text) | Input::PasteStopped(text) => self.paste(&text, ms),
-            Input::Press { col, row } => return self.tap(col, row, ms),
             Input::Wheel { by, .. } => {
                 (self.scroll.free, self.scroll.tapped) = (true, None);
                 let offset = &mut self.scroll.offset;
@@ -239,6 +279,36 @@ impl Below {
                 self.place(false);
             }
             _ => {}
+        }
+        None
+    }
+
+    /// What somebody has copied or cut since the last look, for the clipboard.
+    pub fn copied(&mut self) -> Option<String> {
+        self.selection.copied()
+    }
+
+    /// The pointer rests beyond the text with its button down, so more of the text comes. Says
+    /// whether any did.
+    pub fn pull(&mut self, ms: u64) -> bool {
+        let cell = self.selection.pulls(ms);
+        cell.is_some_and(|cell| self.reach(cell, ms))
+    }
+
+    /// Selects up to this cell.
+    fn reach(&mut self, cell: (u16, u16), ms: u64) -> bool {
+        let rows = text_rows(&self.frame);
+        let field = self.queue.field();
+        let more = self.selection.reach(cell, ms, &rows, field);
+        if more {
+            self.place(false);
+        }
+        more
+    }
+
+    fn lift(&mut self, saw: bool) -> Option<HomeRequest> {
+        if self.selection.lift(saw, self.queue.field()) {
+            self.place(false);
         }
         None
     }
@@ -378,9 +448,7 @@ impl Below {
         let lines = self.lines();
         if lines.is_empty() {
             // Nobody can type into rows that aren't there.
-            if std::mem::take(&mut self.here) {
-                self.queue.leave();
-            }
+            self.turn_away();
             self.height = 0;
         } else {
             // The client draws everything again when its size changes. So the rows only become
@@ -395,7 +463,7 @@ impl Below {
         self.targets.prepare(&self.frame, by_daemon);
     }
 
-    fn lines(&self) -> Vec<Line> {
+    fn lines(&mut self) -> Vec<Line> {
         let cx = self.cx();
         let items = self.queue.items(&self.home, &under(&cx));
         let clear = items.is_empty() && self.queue.finished().is_none();
@@ -403,7 +471,9 @@ impl Below {
         if self.rows < LOWEST || clear && self.said.is_none() && !waits {
             return Vec::new();
         }
-        let rule = self.rule(&cx);
+        let field = self.queue.field().filter(|_| self.here && !waits);
+        let selected = field.and_then(|field| self.selection.foot(field));
+        let rule = self.rule(&cx, selected.unwrap_or_default());
         if clear || waits || self.is_folded() {
             return vec![rule];
         }
@@ -422,7 +492,8 @@ impl Below {
     }
 
     /// The line between the client and the question. It says what is asked, and what the keys do.
-    fn rule(&self, cx: &Cx) -> Line {
+    /// While something is `selected`, those are about that.
+    fn rule(&self, cx: &Cx, selected: Foot) -> Line {
         let dim = |text: &str| Token::new(Tone::Dim, text);
         let turn = |does| vec![Token::new(Tone::Text, "Ctrl+Q"), dim(does).gap(" ")];
         let (need, at, count) = self.queue.opened(&self.home, cx);
@@ -441,12 +512,16 @@ impl Below {
             return line(Head::about(sign, vec![Token::new(tone, "Question")]));
         }
         if let Some((from, _)) = self.queue.finished() {
-            let right = if self.here {
+            let right = if !self.here {
+                turn("open")
+            } else if selected.right.is_empty() {
                 vec![dim("Esc close")]
             } else {
-                turn("open")
+                selected.right
             };
-            let head = Head::about(sign, vec![Token::new(tone, from)]).right(right);
+            let mut left = vec![Token::new(tone, from)];
+            left.extend(selected.left);
+            let head = Head::about(sign, left).right(right);
             return line(head.tap(if self.here { CLOSE_FINISHED } else { TURN }));
         }
         let Some(need) = need else {
@@ -468,17 +543,28 @@ impl Below {
             return line(Head::about(sign, left).right(turn("answer")).tap(TURN));
         }
         let foot = self.queue.foot(&self.home, cx);
-        left.extend(foot.left);
-        let arrows = self.queue.arrows(&self.home, cx);
-        let mut right: Vec<_> = arrows.iter().map(|arrows| dim(arrows).or(3, "")).collect();
-        right.extend(foot.right);
-        if !self.queue.open() && !self.queue.writing {
-            right.push(dim("Esc back").or(4, ""));
+        left.extend(if selected.left.is_empty() {
+            foot.left
+        } else {
+            selected.left
+        });
+        let mut right = selected.right;
+        if right.is_empty() {
+            let arrows = self.queue.arrows(&self.home, cx);
+            right.extend(arrows.iter().map(|arrows| dim(arrows).or(3, "")));
+            right.extend(foot.right);
+            if !self.queue.open() && !self.queue.writing {
+                right.push(dim("Esc back").or(4, ""));
+            }
         }
         line(Head::about(sign, left).right(right).tap(TURN))
     }
 
     fn key(&mut self, key: Key, ms: u64) -> Option<HomeRequest> {
+        if self.next.is_none() && self.selection.key(key, self.queue.field()) {
+            self.place(false);
+            return None;
+        }
         // Ctrl+C is the way out of anything. The next one is for the client.
         let out = key.ctrl && !key.alt && key.code == Code::Char('c');
         if key == CHORD || out || self.next.is_some() && key.code == Code::Esc {
@@ -522,6 +608,9 @@ impl Below {
                 self.place(false);
                 return None;
             }
+        }
+        if puts_back(&Input::Key(key)) {
+            self.selection.lend(&mut self.queue);
         }
         let did = self.queue.key(key, &self.home, &cx);
         if did == Did::Pass && key.code == Code::Esc {
@@ -576,13 +665,32 @@ impl Below {
         self.scroll.follow();
         let cx = self.cx();
         let takes = self.queue.writing || self.queue.start_words(&self.home, &cx);
+        self.selection.lend(&mut self.queue);
         if !takes || self.queue.paste(text, &self.home, &cx) == Did::Pass {
             self.say(SET.into());
         }
         self.place(false);
     }
 
-    fn tap(&mut self, col: u16, row: u16, ms: u64) -> Option<HomeRequest> {
+    /// A press does at once what a click does there. When that puts the cursor into the text, a
+    /// drag goes on from there, and the next press takes the word.
+    fn press(&mut self, cell: (u16, u16), ms: u64) -> Option<HomeRequest> {
+        self.lift(false);
+        self.selection.moves_on();
+        let again = self.here && self.selection.presses_again(cell, ms);
+        if again && self.selection.grab(ms, self.queue.field()) {
+            self.place(false);
+            return None;
+        }
+        self.selection.begin();
+        let request = self.tap(cell, ms);
+        if self.queue.field().is_some_and(|field| field.is_held()) {
+            self.selection.hold(cell, ms, &self.frame);
+        }
+        request
+    }
+
+    fn tap(&mut self, (col, row): (u16, u16), ms: u64) -> Option<HomeRequest> {
         let hit = targets::hit(&self.frame, col, row);
         self.note_read(ms);
         self.pressed = Some(ms);
@@ -590,12 +698,27 @@ impl Below {
             self.take(None, ms);
             return None;
         };
+        let on_rule = self.frame.rows[hit.row].form == Form::Rule;
+        if on_rule && self.selection.taps_again(ms) {
+            return None;
+        }
         let last = self.tapped.replace((ms, hit.clone()));
         let again = last.is_some_and(|(at, last)| {
             ms < at + HOLD && (last.row, &last.tap) == (hit.row, &hit.tap)
         });
         // The rows can come under a finger that is already on its way down.
         if again || !self.targets.settled(hit.row, ms) {
+            return None;
+        }
+        if let Some(key) = self.selection.key_of(&hit.tap.0, ms) {
+            let field = self.queue.field();
+            let selected = field.is_some_and(|field| field.selected().is_some());
+            // Whoever taps a word that went away meanwhile must not close anything with Esc.
+            if selected || key.code != Code::Esc {
+                self.key(key, ms);
+            }
+            // For what stands there next, this was a tap and no key.
+            self.pressed = Some(ms);
             return None;
         }
         let row = &self.frame.rows[hit.row];

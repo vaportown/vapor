@@ -36,7 +36,7 @@ mod letters;
 mod panels;
 mod preview;
 mod sections;
-mod selection;
+pub(crate) mod selection;
 mod tabs;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].

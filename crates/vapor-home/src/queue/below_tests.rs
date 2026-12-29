@@ -69,16 +69,73 @@ impl Pane {
         lines.join("\n")
     }
 
-    /// A click on this text.
-    fn click(&self, on: &str) -> Input {
+    /// The first cell of this text.
+    fn find(&self, words: &str) -> (u16, u16) {
         let text = self.text();
         let found = text.lines().zip(0..).find_map(|(line, row)| {
-            let at = line.find(on)?;
+            let at = line.find(words)?;
             Some((line[..at].chars().count(), row))
         });
-        let (col, row) = found.unwrap_or_else(|| panic!("{on:?} is not in {text}"));
-        let col = u16::try_from(col).unwrap() + 2;
-        Input::Press { col, row }
+        let (col, row) = found.unwrap_or_else(|| panic!("{words:?} is not in {text}"));
+        (u16::try_from(col).unwrap(), row)
+    }
+
+    /// A click on this text.
+    fn click(&self, on: &str) -> Input {
+        let (col, row) = self.find(on);
+        Input::Press { col: col + 2, row }
+    }
+
+    /// The pointer does this so many milliseconds after the last time. It answers nothing.
+    fn points(&mut self, input: Input, later: u64) {
+        self.ms += later;
+        assert_eq!(self.below.input(input, self.ms), None);
+        self.below.shown(self.ms);
+    }
+
+    fn down(&mut self, (col, row): (u16, u16), later: u64) {
+        self.points(Input::Press { col, row }, later);
+    }
+
+    fn drag(&mut self, (col, row): (u16, u16), later: u64) {
+        self.points(Input::Drag { col, row }, later);
+    }
+
+    fn up(&mut self, (col, row): (u16, u16), later: u64) {
+        self.points(Input::Release { col, row }, later);
+    }
+
+    /// From the first to the last cell of these words, as a hand does it.
+    fn select(&mut self, words: &str) {
+        let (col, row) = self.find(words);
+        let to = (col + words.chars().count() as u16 - 1, row);
+        self.down((col, row), HOLD);
+        self.drag(to, 200);
+        self.up(to, 50);
+        assert_eq!(self.marked(), words, "{}", self.text());
+    }
+
+    /// Clicks these words in the line above the question.
+    fn tap(&mut self, words: &str, later: u64) {
+        let (col, row) = self.find(words);
+        assert_eq!(row, 0, "{}", self.text());
+        self.down((col + 1, row), later);
+        self.up((col + 1, row), 80);
+    }
+
+    /// The selected letters, with a bar between two rows.
+    fn marked(&self) -> String {
+        let text = self.text();
+        let rows = self.below.frame.rows.iter().filter_map(|row| {
+            let cells: Vec<_> = text.lines().nth(row.y.into())?.chars().collect();
+            let cell = |x: u16| cells.get(usize::from(x)).copied().unwrap_or(' ');
+            Some(row.selected.clone()?.map(cell).collect::<String>())
+        });
+        rows.collect::<Vec<_>>().join("|")
+    }
+
+    fn copied(&mut self) -> String {
+        self.below.copied().unwrap_or_default()
     }
 
     /// Whether the keys come here, and how many rows stand here.
@@ -802,10 +859,185 @@ fn the_rows_can_belong_to_the_thread_that_reads_the_keys() {
     can_move::<Below>();
 }
 
+/// Somebody has written this below the question.
+fn wrote(cols: u16, words: &str) -> Pane {
+    let mut pane = Pane::new(cols, 40, vec![text("What should it be called?")]);
+    pane.types(CTRL_Q);
+    pane.types(words);
+    pane
+}
+
+// [screen.select]
+#[test]
+fn own_words_are_selected_copied_and_cut_as_in_every_field() {
+    for cols in [156, 99, 60] {
+        let mut pane = wrote(cols, "fix the upload");
+        assert_eq!(pane.marked(), "");
+        // The line above says how much it is, and what the keys do with it.
+        pane.select("the upload");
+        for words in ["10 letters", "copy", "cut"] {
+            assert!(pane.text().contains(words), "{cols}: {}", pane.text());
+        }
+        // Ctrl+C copies instead of leaving, once.
+        pane.types("\x03");
+        assert_eq!(pane.copied(), "the upload");
+        assert_eq!(pane.copied(), "");
+        assert_eq!(pane.marked(), "");
+        assert!(pane.below.here());
+        assert!(pane.text().contains("Copied 10 letters"), "{}", pane.text());
+
+        // A second click takes the word, and a third one the line. Cmd+C leaves them selected.
+        let word = pane.find("the");
+        for (later, marked) in [(HOLD, ""), (150, "the"), (150, "fix the upload")] {
+            pane.down(word, later);
+            pane.up(word, 60);
+            assert_eq!(pane.marked(), marked);
+        }
+        pane.types("\x1b[99;9u");
+        assert_eq!(pane.copied(), "fix the upload");
+        assert_eq!(pane.marked(), "fix the upload");
+        pane.down(word, 2 * HOLD);
+        pane.up(word, 60);
+        pane.types("\x1b[99;9u");
+        assert_eq!((pane.copied(), pane.marked()), ("".into(), "".into()));
+        assert!(pane.below.here());
+
+        // The keys select from the cursor on. What is cut comes back where the cursor is.
+        pane.types("\x1b[1;2C\x1b[1;2C\x1b[1;2C\x1b[1;2C");
+        assert_eq!(pane.marked(), "the ");
+        pane.types("\x18");
+        assert_eq!(pane.copied(), "the ");
+        assert!(pane.text().contains("fix upload"), "{}", pane.text());
+        assert!(pane.text().contains("put back"), "{}", pane.text());
+        pane.types("\x19");
+        let sent = pane.types("\r");
+        assert_eq!(sent, [answer("name", Given::Text("fix the upload".into()))]);
+        assert_eq!(pane.copied(), "");
+    }
+}
+
+// [screen.select] [screen.tap]
+#[test]
+fn the_words_about_a_selection_do_what_their_keys_do() {
+    let mut pane = wrote(104, "fix the upload");
+    pane.select("the ");
+    pane.tap("copy", HOLD);
+    assert_eq!(
+        (pane.copied(), pane.marked()),
+        ("the ".into(), "the ".into())
+    );
+    // Whoever taps twice means the first word that stood there.
+    pane.tap("cut", HOLD);
+    assert_eq!(pane.copied(), "the ");
+    let back = pane.find("put back");
+    pane.down(back, 100);
+    pane.up(back, 50);
+    assert!(pane.text().contains("fix upload"), "{}", pane.text());
+    pane.tap("put back", HOLD);
+    assert!(pane.text().contains("fix the upload"), "{}", pane.text());
+
+    pane.select("upload");
+    pane.tap("deselect", HOLD);
+    assert_eq!(pane.marked(), "");
+    // Where the words were, a late tap closes nothing.
+    assert!(pane.below.here() && pane.below.busy());
+    assert!(pane.text().contains("fix the upload"));
+}
+
+// [screen.select] [queue.person-answers]
+#[test]
+fn escape_and_the_way_back_to_the_client_end_a_selection_first() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.types("a third one");
+    pane.select("third");
+    pane.types(ESC);
+    assert_eq!(pane.marked(), "");
+    assert!(pane.below.queue.writing);
+    // From here on it goes back as it does without a selection.
+    pane.types(ESC);
+    assert!(!pane.below.queue.writing && pane.below.here());
+
+    let mut pane = wrote(104, "fix the upload");
+    pane.select("upload");
+    pane.types(CTRL_Q);
+    assert!(!pane.below.here());
+    assert_eq!(pane.marked(), "");
+    // The client has the keys, so a drag over the words takes nothing by itself.
+    let (col, row) = pane.find("fix");
+    pane.drag((col, row), HOLD);
+    pane.drag((col + 4, row), 100);
+    assert_eq!((pane.marked(), pane.below.here()), ("".into(), false));
+    pane.types(CTRL_Q);
+    assert_eq!(pane.marked(), "");
+    assert_eq!(
+        pane.types("!\r"),
+        [answer("name", Given::Text("fix the upload!".into()))]
+    );
+}
+
+// [screen.select] [queue.answer-once]
+#[test]
+fn words_whose_question_is_gone_can_be_copied() {
+    let mut pane = wrote(104, "fix the upload");
+    pane.set(Vec::new());
+    pane.wait();
+    assert!(pane.text().contains("Esc close"), "{}", pane.text());
+    pane.types("\x01\x01");
+    assert_eq!(pane.marked(), "fix the upload");
+    pane.types("\x03");
+    assert_eq!(pane.copied(), "fix the upload");
+    assert!(pane.below.here());
+    assert!(pane.text().contains("Copied 14 letters"), "{}", pane.text());
+    pane.select("upload");
+    pane.types(ESC);
+    assert!(pane.text().contains("fix the upload"), "{}", pane.text());
+    pane.types(ESC);
+    assert!(!pane.text().contains("fix the upload"), "{}", pane.text());
+}
+
+// [screen.select]
+#[test]
+fn a_pointer_beyond_own_words_brings_the_rows_that_come_next() {
+    let mut pane = wrote(104, "");
+    let lines: Vec<String> = (0..20).map(|n| format!("row {n:02}")).collect();
+    // A longer paste would be folded.
+    for part in lines.chunks(5) {
+        let more = if part[0] == lines[0] { "" } else { "\n" };
+        pane.types(&format!("\x1b[200~{more}{}\x1b[201~", part.join("\n")));
+    }
+    let last = pane.find("row 19");
+    pane.down(last, HOLD);
+    let first = |pane: &Pane| {
+        let text = pane.text();
+        let at = text.find("row ").unwrap_or_else(|| panic!("{text}")) + 4;
+        text[at..at + 2].parse::<u16>().unwrap()
+    };
+    let top = first(&pane);
+    assert!(top > 5, "{}", pane.text());
+    // One more row at once, and then one at a time.
+    pane.drag((last.0, 1), 300);
+    assert_eq!(first(&pane), top - 1);
+    assert!(!pane.below.pull(pane.ms + 10));
+    let mut times = 1;
+    while pane.below.pull(pane.ms + 60) {
+        pane.ms += 60;
+        pane.below.shown(pane.ms);
+        times += 1;
+        assert!(times < 60);
+    }
+    assert_eq!((first(&pane), times), (0, top));
+    pane.up((last.0, 1), 100);
+    pane.types("\x03");
+    assert_eq!(pane.copied(), format!("{}\nr", lines[..19].join("\n")));
+}
+
 #[derive(Debug, Clone)]
 enum Step {
     Types(&'static str),
     Tap(u16, u16),
+    Drag(u16, u16),
+    Lift(u16, u16),
     Wheel(i16),
     Size(u16, u16),
     Needs(Vec<usize>),
@@ -857,10 +1089,18 @@ fn step() -> impl Strategy<Value = Step> {
         "\x1b[113;5u",
         "\x1b[200~two\nlines\x1b[201~",
         "語",
+        // What selects, cuts, and puts back.
+        "\x01",
+        "\x18",
+        "\x19",
+        "\x1b[1;2D",
+        "\x1b[1;2A",
     ];
     prop_oneof![
         8 => prop::sample::select(keys.to_vec()).prop_map(Step::Types),
         2 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Tap(col, row)),
+        2 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Drag(col, row)),
+        1 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Lift(col, row)),
         1 => (-4..5i16).prop_map(Step::Wheel),
         1 => (1..180u16, 1..60u16).prop_map(|(cols, rows)| Step::Size(cols, rows)),
         1 => prop::sample::subsequence((0..7).collect::<Vec<_>>(), 0..=7).prop_map(Step::Needs),
@@ -888,6 +1128,8 @@ proptest! {
                     inputs.pop()
                 }
                 Step::Tap(col, row) => Some(Input::Press { col, row }),
+                Step::Drag(col, row) => Some(Input::Drag { col, row }),
+                Step::Lift(col, row) => Some(Input::Release { col, row }),
                 Step::Wheel(by) => Some(Input::Wheel { by, col: 3, row: 1 }),
                 Step::Size(to_cols, to_rows) => {
                     (cols, rows) = (to_cols, to_rows);
@@ -911,6 +1153,7 @@ proptest! {
                 }
                 Step::Pause(ms) => {
                     pane.ms += ms;
+                    pane.below.pull(pane.ms);
                     pane.below.tick(NOW + pane.ms / 1000, pane.ms);
                     None
                 }
@@ -926,6 +1169,7 @@ proptest! {
                 }
                 Some(_) => prop_assert!(false, "{asked:?}"),
             }
+            prop_assert!(pane.below.copied().is_none_or(|text| !text.is_empty()));
             let height = pane.below.height();
             prop_assert!(height == 0 || rows >= LOWEST && height <= rows - 2);
             prop_assert!(!pane.below.here() || height > 0);

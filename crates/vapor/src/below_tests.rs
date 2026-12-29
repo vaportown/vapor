@@ -425,6 +425,61 @@ fn the_pointer_belongs_to_the_side_where_its_button_went_down() {
     assert_eq!(read(format!("\x1b[<65;{col};{row}M")), "");
 }
 
+// [screen.select]
+#[test]
+fn a_drag_over_own_words_goes_on_above_the_question() {
+    let rows = folders();
+    rows.read(b"\x11");
+    rows.wait(PAUSE);
+    assert_eq!(rows.types("fix the upload"), "");
+    rows.wait(PAUSE);
+    let (col, row) = rows.find("upload");
+    for part in [
+        format!("\x1b[<0;{col};{row}M"),
+        // Up here stands the client, and it must not hear of the button.
+        format!("\x1b[<32;{col};2M"),
+        format!("\x1b[<0;{col};2m"),
+    ] {
+        assert_eq!(rows.read(part.as_bytes()), "", "{part:?}");
+        rows.wait(200);
+    }
+    // The first Ctrl+C copies, and only the second one goes back to the client.
+    assert_eq!(rows.read(b"\x03"), "");
+    assert_eq!(rows.copied().as_deref(), Some("fix the u"));
+    assert_eq!(rows.copied(), None);
+    assert!(rows.here());
+    assert_eq!(rows.read(b"\x03"), "");
+    assert!(!rows.here());
+    assert_eq!(rows.read(b"\x03"), "\x03");
+}
+
+// [screen.select]
+#[test]
+fn a_selection_beyond_the_rows_in_view_goes_on_while_the_pointer_rests() {
+    let rows = folders();
+    rows.read(b"\x11");
+    rows.wait(PAUSE);
+    rows.read(b"\x1b[200~1\n2\n3\n4\n5\n6\n7\n8 the end\x1b[201~");
+    rows.wait(PAUSE);
+    let (col, row) = rows.find("8 the end");
+    rows.read(format!("\x1b[<0;{col};{row}M").as_bytes());
+    rows.wait(200);
+    rows.read(format!("\x1b[<32;{col};2M").as_bytes());
+    // The clock on the wall hasn't moved, and the rows come nevertheless.
+    let mut drawn = 0;
+    for _ in 0..20 {
+        rows.wait(60);
+        let before = rows.latest().version;
+        rows.tick(NOW);
+        drawn += u32::from(rows.latest().version > before);
+        rows.draw();
+    }
+    assert!((1..=7).contains(&drawn), "{drawn}");
+    rows.find("1");
+    assert_eq!(rows.read(b"\x03"), "");
+    assert_eq!(rows.copied().as_deref(), Some("1\n2\n3\n4\n5\n6\n7\n8"));
+}
+
 #[test]
 fn a_button_that_went_down_on_an_answer_never_goes_up_for_the_client() {
     let rows = folders();

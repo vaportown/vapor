@@ -164,13 +164,16 @@ impl Rows {
         }
     }
 
-    /// The time of day, for what is left to answer.
+    /// The time of day, for what is left to answer. A selection beyond the text in view goes on
+    /// more often than that.
     pub(crate) fn tick(&self, now: u64) {
         let mut state = self.state();
+        let ms = self.ms();
+        let more = state.card.pull(ms);
+        state.version += u64::from(more);
         if state.now != now {
             state.now = now;
             let stood = state.card.height() > 0;
-            let ms = self.ms();
             state.card.tick(now, ms);
             let mut changed = stood || state.card.height() > 0;
             if state.parser.pasting() && ms > state.fed + PASTE {
@@ -190,6 +193,11 @@ impl Rows {
             lines: state.card.print(),
             keys: state.card.here(),
         })
+    }
+
+    /// What somebody has copied or cut in the card since the last look, for the clipboard.
+    pub(crate) fn copied(&self) -> Option<String> {
+        self.state().card.copied()
     }
 
     /// The terminal shows this version of the card below so many rows of the client, or none.
@@ -419,7 +427,8 @@ impl State {
             }
             Side::Client => rest.extend_from_slice(part),
             Side::Card => {
-                let row = row.saturating_sub(above);
+                // A drag can go on above the card, and the button can go up there.
+                let row = row.saturating_sub(above).max(1);
                 let col = at.col.saturating_sub(1) / width + 1;
                 let at = Pointer { row, col, ..at }.write();
                 Parser::default().feed(at.as_bytes(), inputs);

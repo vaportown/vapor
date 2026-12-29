@@ -9,6 +9,8 @@
 
 use super::*;
 use crate::below::{Card, Rows};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use vapor_vt::{Dock, rows_below_cursor};
 
 /// How long the client has to finish a frame before its terminal gets more or fewer rows.
@@ -24,6 +26,8 @@ pub(super) struct Docked<W: Write> {
     /// The latest card, and the version of the one that the terminal has.
     card: Card,
     drawn: u64,
+    /// What somebody copied in the card, for the clipboard of their terminal.
+    copied: Option<String>,
     /// The whole terminal, and how many rows the card had when it was laid out there.
     laid: Option<(TermSize, usize)>,
     /// Since when that has been out of date.
@@ -53,6 +57,7 @@ impl<W: Write> Docked<W> {
             rows,
             card: Card::default(),
             drawn: 0,
+            copied: None,
             laid: None,
             late: None,
             silent: None,
@@ -112,6 +117,7 @@ impl<W: Write> Docked<W> {
     fn look(&mut self) {
         if let Some(card) = self.rows.card(self.card.version) {
             self.card = card;
+            self.copied = self.rows.copied().or(self.copied.take());
         }
     }
 
@@ -177,6 +183,14 @@ impl<W: Write> Write for Docked<W> {
             let Card { lines, keys, .. } = &self.card;
             self.dock.draw(lines, *keys, &mut self.bytes);
             self.drawn = self.card.version;
+        }
+        // In the middle of a sequence of the client, the terminal would take it for a part of
+        // that.
+        if self.dock.between()
+            && let Some(text) = self.copied.take()
+        {
+            let copy = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text));
+            self.bytes.extend_from_slice(copy.as_bytes());
         }
         self.send()?;
         self.host.flush()?;
@@ -449,6 +463,36 @@ mod tests {
             let given = answered(requests.try_recv().ok());
             assert_eq!(given, Some(Given::One("1".into())));
         }
+    }
+
+    // [screen.select]
+    #[test]
+    fn a_copy_goes_to_the_clipboard_between_two_sequences_of_the_client() {
+        // "a third one", as the terminal gets it.
+        const COPY: &str = "\x1b]52;c;YSB0aGlyZCBvbmU=\x1b\\";
+        let mut pane = Pane::new();
+        pane.draw("client");
+        pane.asks("q", FOLDERS);
+        pane.turn(0);
+        pane.key(b"\x11");
+        pane.draw("");
+        pane.key(b"a third one");
+        pane.draw("");
+        pane.key(b"\x01\x01");
+        assert!(!pane.draw("").contains("52;c"));
+        pane.draw("\x1b]0;half a ti");
+        pane.key(b"\x03");
+        assert!(!pane.draw("t").contains("52;c"));
+        // The client's own copies pass as they are, and this one goes out once.
+        let own = "\x1b]52;c;b3du\x07";
+        let sent = pane.draw(&format!("le\x07{own}"));
+        assert_eq!(
+            (sent.matches(COPY).count(), sent.matches(own).count()),
+            (1, 1)
+        );
+        assert_eq!(sent.matches("52;c").count(), 2);
+        assert!(!pane.draw("more").contains("52;c"));
+        assert_eq!(pane.shows(), ["q"]);
     }
 
     #[test]
