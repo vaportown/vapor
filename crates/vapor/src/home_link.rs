@@ -631,7 +631,7 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
             action: wire::DiskAction::Watch { .. } | wire::DiskAction::Pause,
         } => Feature::HomeSettings,
         HomeRequest::View { edit: Some(_), .. } => Feature::HomeView,
-        HomeRequest::Open { .. } | HomeRequest::OpenNeed { .. } => Feature::HomeOpen,
+        HomeRequest::Open { .. } => Feature::HomeOpen,
         HomeRequest::ArchivePane { .. }
         | HomeRequest::Input { .. }
         | HomeRequest::View { .. }

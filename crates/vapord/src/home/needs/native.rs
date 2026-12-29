@@ -104,12 +104,6 @@ impl Menus {
 }
 
 impl Calls {
-    /// The session that asks this.
-    pub(super) fn asker(&self, id: &str) -> Option<String> {
-        let calls = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        calls.get(id)?.need.session.clone()
-    }
-
     /// Whether this can be answered below the client of `session`. One that is gone can, because
     /// the answer says so.
     pub(super) fn below(&self, id: &str, session: &str) -> bool {

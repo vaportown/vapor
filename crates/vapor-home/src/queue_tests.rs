@@ -860,9 +860,10 @@ fn a_tap_takes_the_highlight_to_what_it_hit() {
     assert!(draw(&queue, &home, WIDE).contains("\n_"));
     let postgres = answer("store", Given::One("1".into()));
     assert_eq!(tap(&mut queue, &home, "Postgres"), postgres);
-    let open = ask(HomeRequest::OpenNeed {
-        need: "login".into(),
+    let open = ask(HomeRequest::Open {
+        session: "login-session".into(),
         from: None,
+        need: Some("login".into()),
     });
     assert_eq!(tap(&mut queue, &home, "Open"), open);
 }
@@ -1393,7 +1394,7 @@ fn notification_context_opens_the_reader_without_answering() {
         assert!(
             !sent
                 .iter()
-                .any(|r| matches!(r, HomeRequest::Answer { .. } | HomeRequest::OpenNeed { .. }))
+                .any(|r| matches!(r, HomeRequest::Answer { .. } | HomeRequest::Open { .. }))
         );
         screen.input(pressed(Code::Esc), 4_000);
         assert!(place(screen.frame(), "Read message").is_some(), "{cols}");
@@ -4470,9 +4471,10 @@ fn a_dialog_and_a_result_are_not_two_questions() {
         assert!(drawn.contains("▣ w1 · Build"), "{drawn}");
         assert!(stops(&home.needs[0]));
         assert!(!stops(&home.needs[1]));
-        let open = ask(HomeRequest::OpenNeed {
-            need: "dialog".into(),
+        let open = ask(HomeRequest::Open {
+            session: "dialog-session".into(),
             from: None,
+            need: Some("dialog".into()),
         });
         assert_eq!(
             press_in(&mut queue, &home, &[Code::Enter], &cx(width)),
@@ -4565,7 +4567,7 @@ fn a_mission_question_opens_its_own_details_without_starting_a_chat() {
         assert!(place(frame, "Check the weekly report.").is_some(), "{cols}");
         assert!(!asked(&mut screen).iter().any(|request| matches!(
             request,
-            HomeRequest::OpenNeed { .. } | HomeRequest::Answer { .. }
+            HomeRequest::Open { .. } | HomeRequest::Answer { .. }
         )));
     }
 }
@@ -4578,11 +4580,44 @@ fn a_workers_question_opens_the_session_that_asked() {
     }]);
     home.missions = sample::busy().missions;
     let mut queue = entered(&home);
-    let open = ask(HomeRequest::OpenNeed {
-        need: "store".into(),
+    let open = ask(HomeRequest::Open {
+        session: "store-session".into(),
         from: None,
+        need: Some("store".into()),
     });
     assert_eq!(tap(&mut queue, &home, "Open"), open);
+}
+
+// [sessions.open]
+#[test]
+fn an_ended_session_without_a_conversation_starts_again_from_its_question() {
+    let mut home = sample::busy();
+    let choice = home.choices.default.clone();
+    home.needs = vec![store()];
+    let all = FromDaemon::Event(HomeEvent::All(Box::new(home)));
+    let mut screen = at_the_queue((80, 30), all);
+    let (col, row) = place(screen.frame(), "Open").unwrap();
+    screen.input(Input::Tap { col, row }, 3_000);
+    let opens = screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(number, HomeRequest::Open { need, .. }) => Some((number, need)),
+            _ => None,
+        });
+    let (number, need) = opens.unwrap();
+    assert_eq!(need.as_deref(), Some("store"));
+    let prompt = "Add rate limits".into();
+    let draft = HomeReply::Draft { prompt, choice };
+    screen.daemon(FromDaemon::Reply(number, draft), 4_000);
+    screen.frame();
+    screen.input(pressed(Code::Enter), 5_000);
+    // It keeps the permissions of the session that ended.
+    let sent = asked(&mut screen);
+    assert!(
+        matches!(&sent[..], [HomeRequest::Start { from: Some(id), .. }] if id == "store-session"),
+        "{sent:?}"
+    );
 }
 
 #[test]

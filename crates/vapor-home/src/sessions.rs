@@ -157,6 +157,7 @@ fn open(home: &Home, id: &str) -> Did {
         _ => Did::And(Then::Ask(HomeRequest::Open {
             session: id.into(),
             from: None,
+            need: None,
         })),
     }
 }

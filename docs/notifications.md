@@ -18,7 +18,7 @@ The question stands in the last rows of the pane, below Claude Code, Codex, Anti
 
 You can click an answer instead if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
 
-In Vapor, **Open** on a question brings its session forward with the question ready for your answer.
+In Vapor, **Open** on a question brings its session forward with the question ready for your answer. If that conversation went on in another session, **Open** shows that one, and you answer the question in Vapor.
 
 These rows hold questions that agents send to Vapor, including those that Claude Code and Antigravity ask with their own question tools. If the client shows a prompt itself, Vapor adds no second copy. A pane with fewer than eight rows has no room, so its question waits under **Needs you** alone. To keep all questions out of your panes, run this command.
 

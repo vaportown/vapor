@@ -17,7 +17,7 @@ use tokio::time::{advance, timeout};
 use tower::ServiceExt;
 use vapor_events::Timestamp;
 use vapor_proto::below::{ACT, READ};
-use vapor_proto::home::Given;
+use vapor_proto::home::{Given, Refusal};
 use vapor_proto::{
     AccountId, AdoptSessionRequest, AttentionKind, ProviderKind, SessionId, TaskState,
 };
@@ -549,13 +549,10 @@ async fn a_wrapper_can_do_nothing_but_answer_the_questions_of_its_session() {
         HomeRequest::Later {
             need: quiet.clone(),
         },
-        HomeRequest::OpenNeed {
-            need: own,
-            from: None,
-        },
         HomeRequest::Open {
             session: one.id.clone(),
             from: None,
+            need: Some(own),
         },
         HomeRequest::Set {
             to: [(Setting::SessionQuestions, false)].into(),
@@ -783,44 +780,29 @@ async fn the_setting_empties_and_fills_the_rows_of_a_held_request() {
     assert_eq!(held.await, asks);
 }
 
-// [queue.changed]
+// [queue.first]
 #[tokio::test(start_paused = true)]
-async fn opening_a_question_that_nobody_can_show_says_why() {
+async fn only_a_session_that_comes_forward_hears_what_the_person_came_for() {
     let state = state();
     let one = Session::new(&state, "s1").await;
-    let own = ask(&state, "Which store?", Some(&one.id), 1, CHOICE);
-    let nobodys = ask(&state, "Which machine?", None, 2, TEXT);
-    let opens = async |need: &str| {
-        let request = HomeRequest::OpenNeed {
-            need: need.into(),
-            from: None,
-        };
-        match carry_out(&state, request).await {
-            HomeReply::Refused { why, say } => (why, say),
-            other => panic!("{other:?}"),
-        }
-    };
-    let gone = (Refusal::Gone, "It was taken back.".into());
-    assert_eq!(opens("missing").await, gone);
-    let changed = (Refusal::Changed, "It changed. Read it again.".into());
-    assert_eq!(opens("native-missing").await, changed);
-    let nobody = (Refusal::Failed, "No session asked this.".into());
-    assert_eq!(opens(&nobodys).await, nobody);
-    // No Rex answers in this test.
-    assert_eq!(opens(&own).await.0, Refusal::Rex);
-    // A question with a deadline outlives its session. This session has no conversation to go
-    // on with, so Home gets its request back.
+    // A question with a deadline outlives its session.
     let mut timed = content("Deploy?", Some(&one.id), TEXT);
     timed.request.as_mut().unwrap().expires = Some(Timestamp::from_secs(4_102_444_800));
-    let timed = record(&state, timed, 3);
+    let request = HomeRequest::Open {
+        session: one.id.clone(),
+        from: None,
+        need: Some(record(&state, timed, 1)),
+    };
+    // No Rex answers in this test.
+    let reply = carry_out(&state, request.clone()).await;
+    let why = Refusal::Rex;
+    let refused = matches!(&reply, HomeReply::Refused { why: is, .. } if *is == why);
+    assert!(refused, "{reply:?}");
+    // Without a conversation to go on with, Home gets the session's request back.
     let mut task = state.get_task(&one.id).unwrap();
     task.state = TaskState::Exited;
     task.prompt = "Build the store".into();
     state.hold_tasks().upsert(task);
-    let request = HomeRequest::OpenNeed {
-        need: timed,
-        from: None,
-    };
     let reply = carry_out(&state, request).await;
     assert!(matches!(reply, HomeReply::Draft { .. }), "{reply:?}");
     assert!(state.notifications().menus.below.lock().opened.is_empty());
@@ -846,9 +828,10 @@ async fn opening_a_question_brings_its_session_forward_and_names_the_question() 
     let mut hint = one.hint().await;
     let version = one.read(None, None).await.version;
     for need in needs {
-        let request = HomeRequest::OpenNeed {
-            need: need.id.clone(),
+        let request = HomeRequest::Open {
+            session: one.id.clone(),
             from: Some("b-1".into()),
+            need: Some(need.id.clone()),
         };
         let held = one.read(Some(version), Some(&need.id));
         let (told, reply) = tokio::join!(held, carry_out(&state, request));
@@ -857,6 +840,15 @@ async fn opening_a_question_brings_its_session_forward_and_names_the_question() 
         assert!(hint.has_changed().unwrap());
         hint.mark_unchanged();
     }
+    // Somebody who opens the session for another reason types to the agent.
+    let request = HomeRequest::Open {
+        session: one.id.clone(),
+        from: Some("b-1".into()),
+        need: None,
+    };
+    assert_eq!(carry_out(&state, request).await, HomeReply::Done);
+    assert!(!hint.has_changed().unwrap());
+    assert_eq!(one.read(None, None).await.opened, None);
 }
 
 // [missions.chat]

@@ -8,10 +8,7 @@
 //! may use these routes, because a program inside it could answer its own question.
 
 use super::menus::wrapper;
-use super::{
-    Need, NeedKind, No, Refusal, Reply, changed, failed, find, in_order, kind, need, reply, touch,
-    wire,
-};
+use super::{Need, NeedKind, Reply, failed, in_order, kind, need, reply, touch, wire};
 use crate::events_v2::HostRule;
 use crate::home::{actions, carry_out, missions};
 use crate::http::Peer;
@@ -213,19 +210,18 @@ pub(crate) async fn act(
     }
 }
 
-/// Opens the session that asks this, and tells its wrapper that the person came to answer.
-pub(crate) async fn open(state: &DaemonState, need: String, from: Option<String>) -> Reply {
-    let session = if need.starts_with("native-") {
-        let native = &state.notifications().menus.native;
-        native.asker(&need).ok_or_else(changed)?
-    } else {
-        let refs = find(state, need.clone()).await?.content.refs;
-        let none = || No::new(Refusal::Failed, "No session asked this.");
-        refs.session.ok_or_else(none)?
-    };
+/// Opens a session. If the person comes to answer this question, the session's wrapper hears it.
+pub(crate) async fn open(
+    state: &DaemonState,
+    session: String,
+    from: Option<String>,
+    need: Option<String>,
+) -> Reply {
     let chat = missions::chat(state, session.clone()).await?;
     let opened = actions::open(state, chat, from).await?;
-    if opened == HomeReply::Done {
+    if let Some(need) = need
+        && opened == HomeReply::Done
+    {
         tell_wrapper(state, &session, need);
     }
     Ok(opened)

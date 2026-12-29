@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=17` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=16` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 17;
+pub const FORMAT: u32 = 16;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -1989,13 +1989,10 @@ pub enum HomeRequest {
         /// The Rex block that shows this screen, so Rex switches the right window.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
-    },
-    /// [`Self::Open`] for the session that asks this. The question stands below its client
-    /// ([`crate::below`]), and what the person types there goes to it first.
-    OpenNeed {
-        need: String,
+        /// The question of this session that the person came to answer. It stands below the
+        /// client ([`crate::below`]), and what they type there goes to it first.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        from: Option<String>,
+        need: Option<String>,
     },
     /// Close the idle session's pane without switching to Rex. [sessions.open]
     ArchivePane {

@@ -1615,7 +1615,8 @@ fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
             part.tap(line.tap.as_ref().unwrap(), &home, &pane),
             Did::And(Then::Ask(HomeRequest::Open {
                 session: "work-3".into(),
-                from: None
+                from: None,
+                need: None,
             }))
         );
         part.tap(&login, &home, &pane);
@@ -2836,7 +2837,8 @@ fn a_second_tap_folds_a_login_and_a_tap_on_a_pill_does_what_it_says() {
         open,
         HomeRequest::Open {
             session,
-            from: None
+            from: None,
+            need: None,
         }
     );
 }

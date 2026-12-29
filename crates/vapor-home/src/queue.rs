@@ -1253,10 +1253,11 @@ impl Queue {
                 }
             }
             Choice::Open => {
-                if need.session.is_some() {
-                    return ask(HomeRequest::OpenNeed {
-                        need: need.id.clone(),
+                if let Some(session) = &need.session {
+                    return ask(HomeRequest::Open {
+                        session: session.clone(),
                         from: None,
+                        need: Some(need.id.clone()),
                     });
                 }
                 if let Some(id) = &need.mission {

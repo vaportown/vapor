@@ -2215,6 +2215,7 @@ impl Part for Usage {
                 return Did::And(Then::Ask(HomeRequest::Open {
                     session: of.into(),
                     from: None,
+                    need: None,
                 }));
             }
             crate::controls::SETTINGS if !home.settings.rows.is_empty() => {

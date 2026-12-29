@@ -315,6 +315,7 @@ impl Ask {
             Self::Open(session) => HomeRequest::Open {
                 session: session.clone(),
                 from: None,
+                need: None,
             },
         }
     }
@@ -3351,6 +3352,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let open = HomeRequest::Open {
             session: "old".into(),
             from: None,
+            need: None,
         };
         t.prompt.reply_to(&open, draft(), &t.home, &t.cx);
         assert_eq!(t.text(), "Check @opus");
@@ -3374,6 +3376,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         let open = HomeRequest::Open {
             session: "old".into(),
             from: None,
+            need: None,
         };
         let draft = HomeReply::Draft {
             prompt: "Fix".into(),
@@ -3443,7 +3446,7 @@ Claude A   1 session                    resets Mon 7pm   71%
                 owners.extend(owner.map(|owner| (letter, owner)));
                 match action {
                     0 | 1 => {
-                        let open = HomeRequest::Open { session: word.clone(), from: None };
+                        let open = HomeRequest::Open { session: word.clone(), from: None, need: None };
                         let choice = Choice {
                             openrouter_model: None,
                             target: Target::Model(Family::Sol),
@@ -3556,7 +3559,8 @@ Claude A   1 session                    resets Mon 7pm   71%
             t.sent.last(),
             Some(&HomeRequest::Open {
                 session: "s1".into(),
-                from: None
+                from: None,
+                need: None,
             })
         );
         // The choice is the default again.

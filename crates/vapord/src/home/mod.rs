@@ -248,11 +248,11 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
         HomeRequest::ArchiveSession { session, updated } => {
             finish::archive(state, &session, updated).await
         }
-        HomeRequest::Open { session, from } => match missions::chat(state, session).await {
-            Ok(session) => actions::open(state, session, from).await,
-            Err(no) => Err(no),
-        },
-        HomeRequest::OpenNeed { need, from } => needs::open(state, need, from).await,
+        HomeRequest::Open {
+            session,
+            from,
+            need,
+        } => needs::open(state, session, from, need).await,
         HomeRequest::ArchivePane { session, seen } => {
             sessions::archive(state, &session, seen).await
         }
