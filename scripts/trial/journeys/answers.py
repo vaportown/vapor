@@ -159,6 +159,8 @@ def longer_than_its_pane(home):
     me.tap("Show all")
     me.sees("Review all 81 lines", "rm -f build/part-01.o")
     # The answers stand above the first page, but none counts before the last page was on the screen.
+    me.tap("Allow once")
+    me.sees("Read these rows first.")
     while "81/81" not in (page := me.text()):
         me.key("down")
         until(lambda: me.text() != page, "the next page doesn't come")

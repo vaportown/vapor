@@ -183,15 +183,21 @@ def mission(home):
 
 
 def counted(me):
-    """For each login: tenths of a percent an hour, now and usually, and how many points its curve has behind it."""
-    return {login["id"].split(":")[0]: (login.get("speed"), login.get("usual_speed"), len((login.get("week") or {}).get("past", [])))
-            for login in me.feed()["usage"]["logins"]}
+    """What Vapor knows about each client's login once this daemon has read it: tenths of a percent an hour, now and usually, the points of its
+    curve, and the hour in which the client is empty. Before that reading a daemon that saved no start counts everything."""
+    asked = int(time.time())
+    me.home.act(do="login", id="claude:ana-example", act="read_again")  # It waits for a pass over every login.
+    usage = until(lambda: (now := me.feed()["usage"]) and all(login.get("read", 0) >= asked for login in now["logins"]) and now, "a login isn't read again")
+    empty = {client["client"]: client["outlook"].get("at") for client in usage["clients"] if client["outlook"]["is"] == "depleted"}
+    return {login["client"]: (login.get("speed"), login.get("usual_speed"), len((login.get("week") or {}).get("past", [])),
+                              empty.get(login["client"]) and round(empty[login["client"]] / 3600)) for login in usage["logins"]}
 
 
-@journey("usage.login", "usage.line", limit=290)
+@journey("usage.login", "usage.line", "usage.forecast", limit=290)
 def usage(home):
-    """The rates, the forecasts, and the curves of the logins stay through the update, the way back, and a second update. The earlier version
-    counted the readings of Codex only from its own start on, as 0.8.19 did after its update, and showed nothing for that login."""
+    """The rates, the forecasts, and the curves of the logins are there after the update, and again after the way back and a second update.
+    The earlier version counts the readings of Codex only from its own start on, as 0.8.19 did after its update, and shows no rate and no curve
+    for that login. After the way back it does so for every login."""
     home.approvals("off")
     home.window = (80, 50)
     resets, used, week = 100, 60, 7 * 86400
@@ -219,32 +225,31 @@ def usage(home):
     file.write_text(json.dumps(pool))
     home.vapor("daemon", "start")
     me.runs(me.old)
-    before = until(lambda: (seen := counted(me))["claude"][2] and seen, lambda: f"0.8.20 has no curve for Claude: {counted(me)}", 60)
-
-    def whole():
-        """What is known about each login, once every one has a curve."""
-        seen = counted(me)
-        return seen if all(points for _, _, points in seen.values()) else None
+    before = counted(me)
     home.say("in 0.8.20:", before)
-    home.check(before["codex"] == (None, None, 0), f"0.8.20 has something for Codex: {before['codex']}")
+    whole = before["claude"]
+    home.check(all(whole) and whole[2] > 60, f"0.8.20 knows too little about Claude: {whole}")
+    home.check(before["codex"][:3] == (None, None, 0), f"0.8.20 has something for Codex: {before['codex']}")
     screen = me.open()
     screen.picture("before")
     screen.end()
     for time_ in ("first", "second"):
         screen = me.update()
-        began = time.monotonic()
-        after = until(whole, lambda: f"something is missing after the {time_} update: {counted(me)}", 60)
-        home.say(f"after the {time_} update, {time.monotonic() - began:.0f} s later:", after)
-        for client, (speed, usual, points) in after.items():
-            home.check(speed and usual and points > 10, f"after the {time_} update {client} has {(speed, usual, points)}")
-        home.check(abs(after["claude"][1] - before["claude"][1]) <= 1, f"Claude's usual rate was {before['claude'][1]} and is {after['claude'][1]}")
-        screen.sees("empty ~")
+        after = counted(me)
+        home.say(f"after the {time_} update:", after)
+        for client, seen in after.items():  # The two logins have the same readings.
+            home.check(all(seen) and all(abs(a - b) <= 1 for a, b in zip(seen, whole)), f"after the {time_} update {client} has {seen} and not {whole}")
+        until(lambda: screen.text().count("empty ~") == 2, lambda: f"the heading doesn't say when each client is empty: {screen.text()[-300:]}")
         screen.picture(f"closed-{time_}")
         screen.tap("USAGE")
-        screen.sees("Rate", "%/h", "empty ~")
+        until(lambda: sum("empty ~" in row and "%/h" in row for row in screen.rows()) == 2,
+              lambda: f"a login's row doesn't have its rate or doesn't say when it is empty: {screen.text()[-600:]}")
         screen.picture(f"opened-{time_}")
         screen.key("esc")
         screen.end()
         if time_ == "first":
             me.go_back()
+            back = counted(me)
+            home.say("back in 0.8.20:", back)
+            home.check(all(one[:3] == (None, None, 0) for one in back.values()), f"0.8.20 still counts earlier readings, so the second update proves nothing: {back}")
     me.all_well()

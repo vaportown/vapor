@@ -145,7 +145,7 @@ def stays(home):
     home.begin()
     home.vapor("settings", "switch-logins", "off")
     me = home.screen()
-    me.sees("Claude · Opus", "5h limit")
+    me.sees("· Opus ·", "back at")
     me.picture("stays")
     me.type("Fix the upload")
     me.key("enter")

@@ -59,8 +59,7 @@ def shared(home):
     ana, ben, note = two(home, ask=True)
     me = home.screen()
     me.sees("has its own instructions", within=60)
-    if "Show all" in me.text():
-        me.tap("Show all")
+    me.tap("Show actions")  # The question is long, so its answers wait for one more tap.
     me.sees("Use them Keep Later")
     me.picture("asks")
     home.check((ben / "CLAUDE.md").read_text() == WORK_RULES, "the instructions changed before the person said so")

@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: MIT
 
 """What the logins have left, in which order Vapor uses them, and what a person can do with one."""
-import json, sqlite3, time
+import json, re, sqlite3, time
 
-from home import comes
+from home import comes, until
 from journeys import journey
 
 DAY = 86400
@@ -72,8 +72,8 @@ def history(home, *logins):
 
 @journey("usage.line", "usage.forecast", limit=120)
 def one_week(home):
-    """The panel with a week behind it: the login lasts until its reset, or it runs out before."""
-    for name, resets, used, words in (("lasts", 30, 60, "lasts to"), ("runs-out", 120, 75, "empty ~")):
+    """The panel with a week behind it: the login lasts until its reset, or it runs out before. The heading and the login's row both say so."""
+    for name, resets, used, words, heading in (("lasts", 30, 60, "lasts to", r"(\d+)% expires \w"), ("runs-out", 120, 75, "empty ~", r"Empty ~\w.*, back \w")):
         home.login("claude", week=used, week_resets=resets, five=20)
         if name == "lasts":
             home.begin()
@@ -85,6 +85,13 @@ def one_week(home):
         me = home.screen(name)
         me.sees(" ana ", words, "%/h")
         me.picture(name)
+
+        def line():
+            return next((row for row in me.rows() if "USAGE" in row), "")
+        said = until(lambda: re.search(heading, line()), lambda: f"the heading says: {line()}")
+        home.say(line().strip())
+        if name == "lasts":
+            home.check(0 < int(said[1]) <= 100 - used, f"it says {said[0]}, and only {100 - used}% are left")
         me.tap(ROW.format("ana"), row=-1, cols=54)
         me.sees(f"{100 - used}% left")
         me.end()
