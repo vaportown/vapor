@@ -33,7 +33,7 @@ Use `--external` for work in another project. Inside Vapor, `track` picks up the
 
 By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, new feedback from a reviewer, then inactivity.
 
-- **Session running.** Conflicts, failed checks, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw` in Codex or Antigravity. In other clients it waits for a main prompt too. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
+- **Session running.** Conflicts, failed checks, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw` in Codex or Antigravity. In Claude Code it waits for a main prompt too. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
 - **Session ended.** Check the recorded commit against the latest one on GitHub before you resume work. See `vapor prs --help` for how to list and acknowledge pending reminders.
 - **Upstream change merged.** Vapor triggers the registered follow-up once. For the parser example, check which version contains the fix, rerun the empty-input case, then decide whether to remove the workaround.
 
@@ -68,7 +68,7 @@ Put flags before `--` when the message begins with a dash, as in `vapor msg send
 
 | Mode | When to use it | When the message can arrive |
 | --- | --- | --- |
-| `btw` (default) | A question the other session can answer during a turn | During a turn, via `/btw` in Codex and Antigravity and as an ordinary message in Claude Code. In other clients it waits for a free main prompt. |
+| `btw` (default) | A question the other session can answer during a turn | During a turn, via `/btw` in Codex and Antigravity and as an ordinary message in Claude Code. |
 | `main` | A new instruction that should wait its turn | After the foreground turn finishes, even if background work continues. |
 | `urgent` | A blocker that requires attention during a turn | During foreground work when the person is free. |
 
@@ -80,7 +80,7 @@ If the host omits the deadline, the wrapper can limit only the time it holds a `
 
 ### Delivery readiness states
 
-The [delivery rules](../crates/vapor-core/src/messaging.rs) use the state the wrapper reports to `GET /v1/sessions/{id}/inbox`. Every mode waits while the person types, has a draft in the composer, or has an approval open. A prompt that Claude Code suggests in an empty composer isn’t a draft, and the message takes its place.
+The [delivery rules](../crates/vapor-core/src/messaging.rs) use the state the wrapper reports to `GET /v1/sessions/{id}/inbox`. Every mode waits while the person types, has a draft in the composer, or has an approval open. A prompt that Claude Code suggests in an empty composer isn’t a draft, and the message takes its place. While the transcript of one of its agents is open, Claude Code sends what you type to that agent. Messages for the session wait until you go back to the main conversation.
 
 | Reported state | Delivery |
 | --- | --- |

@@ -108,19 +108,53 @@ fn a_side_question_that_holds_its_session_says_how_to_close_it() {
 }
 
 // Claude Code offers `c` to copy the answer. The editor behind the panel stays empty, and a
-// message can go into it afterwards.
+// message can go into it afterwards. `f` needs an answer, and Claude Code drops what comes in one
+// read with the key that closes the panel.
 #[test]
 fn a_key_for_an_open_side_question_is_no_draft() {
     let (pty, _reader, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&pty.writer));
-    router.side_question.store(true, Ordering::Relaxed);
-    for key in ["c", "\t", "x", "\x1b"] {
+    router.set_side_question(true);
+    let keys = ["c", "\t", "x", "q", "f", "\n", "\x1b[200~a \r\x1b[201~"];
+    let with_the_key = ["\x1b/clear\r", "\r/clear\r", " /clear\r"];
+    for key in keys.into_iter().chain(with_the_key) {
         router.forward(key.as_bytes());
+        router.set_side_question(true);
         assert!(!router.has_draft(), "{key:?}");
     }
-    router.side_question.store(false, Ordering::Relaxed);
+    assert_eq!(router.conversation_resets(ProviderKind::Claude), 0);
+    router.set_side_question(false);
     router.forward(b"c");
     assert!(router.has_draft());
     // Every key reaches the client.
-    assert_eq!(written.text(), "c\tx\x1bc");
+    assert_eq!(written.text(), keys.concat() + &with_the_key.concat() + "c");
+}
+
+// Messages for the old conversation end with `/clear`, also when it comes before the client has
+// drawn its editor again.
+#[test]
+fn a_command_after_the_key_that_closes_a_side_question_counts() {
+    let long = ["\x1b[27u", "\x1b[99;5u", "\x1b[100;5u", "\x1b[27u/clear\r"];
+    let (pty, _reader, _, _) = idle_handoff_client();
+    for key in ["\x1b", "\r", " ", "\x03", "\x04"].into_iter().chain(long) {
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        router.set_side_question(true);
+        router.forward(b"c");
+        // The focus and the mouse are no keys.
+        router.forward(format!("\x1b[I{key}").as_bytes());
+        assert!(!router.has_draft(), "{key:?}");
+        // The answer goes on in a frame from before the key.
+        router.set_side_question(true);
+        router.forward(b"/clear\r");
+        assert_eq!(
+            router.conversation_resets(ProviderKind::Claude),
+            1,
+            "{key:?}"
+        );
+        // The next question takes keys again.
+        router.set_side_question(false);
+        router.set_side_question(true);
+        router.forward(b"c");
+        assert!(!router.has_draft(), "{key:?}");
+    }
 }

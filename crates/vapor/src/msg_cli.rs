@@ -13,8 +13,8 @@ const HELP: &str = "Ask another Vapor session on this host a question or send a 
 
 Delivery modes
   btw     Ask during a turn (default). Codex and Antigravity answer on the side with `/btw`.
-          Claude Code reads the message with its next tool result. Other clients get it
-          when the main prompt is free.
+          Claude Code reads the message with its next tool result, or as its next prompt
+          if the turn ends first.
   main    Wait until the foreground turn ends and the prompt is free.
   urgent  Flag a blocker during a turn. All modes wait while a person types or reviews a prompt.
 

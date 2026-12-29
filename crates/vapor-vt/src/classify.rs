@@ -1696,6 +1696,9 @@ mod tests {
             &[SUGGESTS][..],
             &[UNDER_ITS_CURSOR],
             &[SUGGESTS, UNDER_ITS_CURSOR],
+            // The pane loses the focus, and then its letter is all that the client draws again.
+            &[UNDER_ITS_CURSOR, "\x1b[4;3H\x1b[2mR\x1b[22m\x1b[3G"],
+            &[SUGGESTS, "\x1b[4;3H\x1b[7mR\x1b[27m\x1b[3G"],
             // One that is cut off at the edge.
             &["\x1b[4;3H\x1b[2mLook at the made-up configur…\x1b[m\x1b[3G"],
             // Drawn a second time, over another suggestion, and after a draft was deleted.
@@ -1777,6 +1780,53 @@ mod tests {
         assert_eq!(echo, Some(PromptEcho::Complete));
     }
 
+    /// Claude Code 2.1.358 with an agent's transcript open. What is typed there goes to the agent,
+    /// also after it has finished, and the conversation never gets it.
+    #[test]
+    fn an_editor_for_something_else_is_no_empty_editor() {
+        let claude = ProviderKind::ClaudeCode;
+        let task = "Look for empty input";
+        for words in [
+            "Message @general-purpose…",
+            "Message @reviewer, or…",
+            // A message that the client is about to put into the editor.
+            "Taking your message back…",
+        ] {
+            let (first, rest) = words.split_at(1);
+            let without_focus = format!("\x1b[2m{words}\x1b[22m");
+            let with_focus = format!("\x1b[7m{first}\x1b[27m\x1b[2m{rest}\x1b[22m");
+            let focus_lost = format!("{with_focus}\x1b[6;3H\x1b[2m{first}\x1b[22m");
+            let without_colour = format!("\x1b[7m{first}\x1b[27m{rest}");
+            for drawn in [&without_focus, &with_focus, &focus_lost, &without_colour] {
+                for (last, keys) in [
+                    ("⏺ Found no empty input.", ""),
+                    ("✶ Looking… (11s · ↓ 19 tokens)", " · esc to stop"),
+                ] {
+                    let screen = feed_screen(
+                        14,
+                        80,
+                        &format!(
+                            "❯ Look for an empty input.\r\n\r\n{last}\r\n\r\n{} {task} ─\r\n\
+                             ❯\u{a0}{drawn}\r\n{}\r\n  ⏵⏵ accept edits on (shift+tab to cycle)\
+                             {keys} · ↓ to manage\r\n\r\n  ◯ main\r\n  ⏺ general-purpose  \
+                             {task}   13s · ↑ 19 tokens\x1b[6;3H",
+                            "─".repeat(57),
+                            "─".repeat(80),
+                        ),
+                    );
+                    assert!(!has_empty_working_composer(claude, &screen), "{drawn:?}");
+                    let state = classify_claude_code(&screen);
+                    if keys.is_empty() {
+                        assert_eq!(state, ClaudeCodeState::Unknown, "{drawn:?}");
+                        assert!(shows_draft(claude, &screen), "{drawn:?}");
+                    } else {
+                        assert_eq!(state, ClaudeCodeState::Working, "{drawn:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// Claude Code 2.1.358 holds a message that comes during a turn above its editor. It gives
     /// it to the model with the next tool result, and its editor shows only a hint until then.
     #[test]
@@ -1814,7 +1864,13 @@ mod tests {
             let under_its_cursor = format!("\x1b[7mP\x1b[27m\x1b[2m{}\x1b[22m", &shown[1..]);
             let under_the_terminals = format!("\x1b[2m{shown}\x1b[22m");
             let without_colour = format!("\x1b[7mP\x1b[27m{}", &shown[1..]);
-            for drawn in [&under_its_cursor, &under_the_terminals, &without_colour] {
+            let focus_lost = format!("{under_its_cursor}\x1b[10;3H\x1b[2mP\x1b[22m");
+            for drawn in [
+                &under_its_cursor,
+                &under_the_terminals,
+                &focus_lost,
+                &without_colour,
+            ] {
                 let held = screen(cols, true, drawn);
                 assert_eq!(
                     classify_claude_code(&held),

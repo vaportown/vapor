@@ -972,12 +972,19 @@ fn placeholder(prompt: &str) -> bool {
             })
 }
 
+/// How the client's words begin in an editor that isn't free for the conversation. With an agent's
+/// transcript open, what is typed goes to that agent, also after it has finished. A message that
+/// the person takes back is about to come into the editor.
+const NOT_FREE: [&str; 2] = ["Message @", "Taking your message back"];
+
 /// The rows of the screen without the words that the client itself put into an empty editor: an
 /// example, after a turn its suggestion for the next prompt, or during one its hint about
 /// messages that it holds. It draws them in dim ink on one row, which it cuts off at the edge,
 /// and keeps the cursor on the first letter. The cursor that it draws itself shows that letter in
 /// reverse video and without dim ink. Typed or pasted text takes their place. Tab and the right
 /// arrow take them over, and then they have ordinary ink, as every draft has.
+///
+/// The words of [`NOT_FREE`] stay, so that nobody takes the editor for an empty one.
 pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
     let mut lines = screen.visible_lines();
     let (row, col) = screen.cursor();
@@ -992,6 +999,12 @@ pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
         && cells[col] != ' '
         && (screen.dim_from(row, col) || screen.dim_from(row, col + 1))
         && lines[row + 1..bottom].iter().all(|line| is_blank(line))
+        && !NOT_FREE.iter().any(|words| {
+            let start = cells[col..].iter().take(words.len());
+            start
+                .map(|c| norm_char(*c))
+                .eq(words.chars().map(norm_char))
+        })
     {
         lines[row] = mark;
     }

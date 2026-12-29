@@ -21,8 +21,9 @@ use crate::rows::{above_title_rule, eq_norm_str, is_blank, is_frame_rule, is_hin
 /// Whether `lines`, the whole of a terminal, end in Claude Code's panel for a side question.
 ///
 /// The last rule that starts at the left edge is the panel's. The question stands right under it,
-/// after the ones before it, and the last key closes the panel. Everything that an answer draws
-/// is indented, and a conversation that quotes a panel has the editor or another dialog under it.
+/// after the ones before it, and the last key closes the panel. From the seventh question on, a
+/// count of those that have no room comes first. Everything that an answer draws is indented, and
+/// a conversation that quotes a panel has the editor or another dialog under it.
 #[must_use]
 pub fn claude_side_question_open(lines: &[String]) -> bool {
     let lines = above_title_rule(lines);
@@ -47,11 +48,18 @@ pub fn claude_side_question_open(lines: &[String]) -> bool {
             .any(|glyph| is_frame_rule(row.trim_end(), *glyph))
     });
     rule.is_some_and(|rule| {
+        let below = &lines[rule + 1..];
+        let first = usize::from(counts_earlier(&below[0]));
         lines[rule].starts_with('▔')
-            && lines[rule + 1]
-                .strip_prefix("  /btw")
+            && (below.get(first))
+                .and_then(|row| row.strip_prefix("  /btw"))
                 .is_some_and(|question| question.is_empty() || question.starts_with(' '))
     })
+}
+
+/// Whether `row` is the panel's `(+12 earlier /btw)`.
+fn counts_earlier(row: &str) -> bool {
+    row.trim_end().ends_with(" earlier /btw)")
 }
 
 #[cfg(test)]
@@ -105,6 +113,16 @@ mod tests {
                 "  · f to fork · x to clear",
                 "  history · esc to",
                 "  close",
+            ],
+            // Five earlier questions have room. A count stands for the others.
+            vec![
+                "  (+12 earlier /btw)",
+                "  /btw Which input failed first?",
+                "  /btw Which input failed next?",
+                "",
+                "    The empty one.",
+                "",
+                "  tab to browse · c to copy · f to fork · x to clear history · esc to close",
             ],
             // The answer has a rule of its own.
             vec![
@@ -179,6 +197,15 @@ mod tests {
             rows(&[RULE, "  Usage: 40 percent of /btw", "", "  esc to close"]),
             rows(&[RULE, "  /btw What failed?", "", "  Press esc to close"]),
             rows(&["▔▔▔▔", "  /btw What failed?", "", "  esc to close"]),
+            rows(&[RULE, "  (+1 earlier /btw)", "", "  esc to close"]),
+            rows(&[RULE, "  (+1 earlier /btw)", "  esc to close"]),
+            rows(&[
+                RULE,
+                "  (+1 more)",
+                "  /btw What failed?",
+                "",
+                "  esc to close",
+            ]),
             rows(&[RULE]),
             rows(&["  esc to close"]),
             rows(&[]),

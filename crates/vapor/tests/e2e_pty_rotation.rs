@@ -7892,6 +7892,7 @@ test -z "$text"
 
     /// Claude Code answers `/btw` in a panel that nobody closes for a sender. It holds an ordinary
     /// message above its editor until the next tool result, and a hint takes the message's place.
+    /// A client that stalls gets no second Enter, which could send the message and stop the turn.
     fn real_pty_inbox_types_a_question_for_claude_code_into_its_turn() {
         let dir = unique_temp_dir("inbox-claude-turn");
         let mut message = InboxMessage::simple("msg/status/1", "[from build] Which checks passed?");
@@ -7928,6 +7929,9 @@ test -z "$text"
              [ \"$text\" = '{expected}' ] || exit 2\n\
              cat '{draft}'\n\
              {READ_ENTER}\n\
+             sleep 0.9\n\
+             cat '{draft}'\n\
+             sleep 0.1\n\
              cat '{held}'\n\
              stty raw -echo min 0 time 12\n\
              {READ_TEXT}\n\
@@ -7981,9 +7985,9 @@ test -z "$text"
              {first}\n\
              {second}\n\
              [ \"$first$second\" = 631b ] || exit 2\n\
-             stty raw -echo min 0 time 40\n\
-             cat '{idle}'\n\
+             stty raw -echo min 0 time 90\n\
              printf '{done}'\n\
+             cat '{idle}'\n\
              {READ_TEXT}\n\
              [ \"$text\" = '{INBOX_E2E_TYPED}' ] || exit 3\n\
              cat '{draft}'\n\

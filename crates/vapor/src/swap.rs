@@ -4426,7 +4426,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Half a frame doesn't tell whether the question is gone.
             if active.screen.frame_complete() && active.screen.drawn_since_resize() {
                 router.asks.store(view.asks(), Ordering::Relaxed);
-                (router.side_question).store(view.side_question, Ordering::Relaxed);
+                router.set_side_question(view.side_question);
             }
             let output = pending_output.take().map_or_else(
                 || {
