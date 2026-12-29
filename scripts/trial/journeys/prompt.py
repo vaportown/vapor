@@ -25,6 +25,9 @@ def models(home):
         me.tap(name)
         me.sees(f"· {name}")
         me.tap("low")
+        me.key("enter")  # It only chooses, and the prompt stays for the next one.
+        me.misses("MODELS")
+        me.sees(prompt, f"· {name} · low")
         me.key("enter")
         me.sees(f"Started {name}")
         new = home.client(prompt)

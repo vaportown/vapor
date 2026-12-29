@@ -790,7 +790,13 @@ impl Stack {
 
         // Whatever stands under the prompt, the highlight stays in view.
         let kept = highlight(&list).map_or(0, |_| list.len().min(4));
-        top.truncate(rows.saturating_sub(kept).max(rows.min(2)));
+        let most = rows.saturating_sub(kept).max(rows.min(2));
+        // So does the row that somebody types in. The one above it goes first.
+        while top.len() > most {
+            let last = top.len() - 1;
+            let typed = last > 0 && top[last].1.cursor.is_some();
+            top.remove(last - usize::from(typed));
+        }
         let above = top.len();
         let Viewport { list, thumb, pages } = view(list, rows - above, self.open, scroll);
         let whole = top.into_iter().map(|row| (row, Cut::default()));

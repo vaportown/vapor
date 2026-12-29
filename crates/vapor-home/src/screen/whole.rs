@@ -961,8 +961,10 @@ fn a_fresh_screen_can_start_without_adding_a_login_and_follows_a_moved_choice() 
                 .iter()
                 .all(|e| !matches!(e, Effect::Ask(_, HomeRequest::Start { .. })))
         );
+        let chosen = press(&mut screen, Code::Enter, 3_100);
+        assert!(chosen.iter().all(|e| !matches!(e, Effect::Ask(..))));
         assert_eq!(draft(&screen), "Check the build");
-        let effects = press(&mut screen, Code::Enter, 3_100);
+        let effects = press(&mut screen, Code::Enter, 3_600);
         assert!(
             effects.iter().any(
                 |e| matches!(e, Effect::Ask(_, HomeRequest::Start{choice,..})
@@ -4358,9 +4360,7 @@ fn a_short_picker_keeps_the_destination_the_cost_warning_and_the_way_back_in_vie
             let chosen = text(&mut screen);
             let client = if cols == 40 { "Cdx" } else { "Codex" };
             assert!(chosen.lines().next().unwrap().contains(client), "{chosen}");
-            for words in [
-                "payments", "Payments", "Pinned", "start", "keep", "Esc undo",
-            ] {
+            for words in ["payments", "Payments", "Pinned", "choose", "Esc undo"] {
                 assert!(chosen.contains(words), "{cols} missing {words}\n{chosen}");
             }
             press(&mut screen, Code::Esc, 4_000);
@@ -4479,9 +4479,7 @@ fn remembering_a_connection_stays_in_view_when_the_list_scrolls_and_waits_for_a_
             press(&mut screen, Code::Down, 1_500 + 500 * n);
         }
         let shown = text(&mut screen);
-        for words in [
-            "search", "Research", "Ctrl+S", "default", "start", "keep", "Esc",
-        ] {
+        for words in ["search", "Research", "Ctrl+S", "default", "choose", "Esc"] {
             assert!(shown.contains(words), "{cols} missing {words}\n{shown}");
         }
         home.choices.connections.reverse();

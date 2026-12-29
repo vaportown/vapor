@@ -147,6 +147,10 @@ impl Search {
         }
     }
 
+    pub(crate) fn tap(&mut self, tap: &Tap, cell: u16, cx: &Cx) -> bool {
+        self.field.tap_in("search", tap, cell, cx)
+    }
+
     pub(crate) fn foot(&self, cx: &Cx) -> Foot {
         let mut keys = vec![Token::new(Tone::Dim, "Esc back").tap(Hit::Undo.tap())];
         if self.failed() || self.chosen().is_some() {
@@ -169,7 +173,7 @@ impl Search {
         } else {
             "Find a model or try effort:high"
         };
-        let mut lines = self.field.lines("search", hint, &Cx { rows: 1, ..*cx });
+        let mut lines = self.field.lines_in("search", hint, cx);
         let width = usize::from(cx.width);
         if !self.ready {
             lines.push(Line::new(
