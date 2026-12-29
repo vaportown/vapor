@@ -680,6 +680,49 @@ fn a_highlight_that_moves_to_a_folded_session_puts_every_tile_in_place_at_once()
     walk(1, Just((here, day(0, [0, 1, 0, 0]), acts, false)));
 }
 
+// [screen.select] [screen.fast]
+#[test]
+fn the_words_about_a_selection_go_with_its_text() {
+    let here = Here {
+        clients: [Client::Claude, Client::Codex, Client::Antigravity]
+            .map(|client| (client, Found::NotInstalled))
+            .into(),
+        ..computer(false)
+    };
+    let day = |counts| Day {
+        home: 0,
+        words: Vec::new(),
+        counts,
+    };
+    let (quiet, busy) = (day([0; 4]), day([0, 0, 0, 5]));
+    for (first, then) in [
+        // Another day has other words in this place.
+        (&busy, vec![Act::Day(quiet.clone()), Act::Wait(400)]),
+        (
+            &quiet,
+            vec![Act::Day(busy.clone()), Act::Wait(262), Act::Wait(138)],
+        ),
+        // Another press leaves them until the button goes up.
+        (
+            &quiet,
+            vec![Act::Wait(500), Act::Press(0, 0), Act::Release(0, 0)],
+        ),
+        (
+            &quiet,
+            vec![
+                Act::Wait(500),
+                Act::Press(0, 0),
+                Act::Wait(500),
+                Act::Point(0, 5),
+            ],
+        ),
+    ] {
+        let mut acts = vec![Act::Press(0, 0), Act::Release(0, 2)];
+        acts.extend(then);
+        walk(1, Just((here.clone(), first.clone(), acts, false)));
+    }
+}
+
 /// What setup finds, the first day, what happens then, and whether there are pictures.
 type Way = (Here, Day, Vec<Act>, bool);
 

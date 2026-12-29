@@ -888,9 +888,19 @@ impl Screen {
         if std::mem::take(&mut self.ticked) && !self.stale {
             (self.by_daemon, self.stale) = (true, true);
         }
-        if !std::mem::take(&mut self.stale) {
-            return &self.frame;
+        if std::mem::take(&mut self.stale) {
+            let by_daemon = self.by_daemon;
+            if self.lay_out() {
+                self.by_daemon = by_daemon;
+                self.lay_out();
+            }
         }
+        &self.frame
+    }
+
+    /// Says whether what was selected of a text to read isn't there any more. Only the new rows
+    /// show that, and the words about it stand among them, so they need to be laid out once more.
+    fn lay_out(&mut self) -> bool {
         for part in &mut self.parts {
             if part.misheard() {
                 self.unread = Some(Since::Pending);
@@ -904,8 +914,7 @@ impl Screen {
         if self.replies.open() && self.panel.is_none() && self.columns.side.is_none() {
             let last = std::mem::replace(&mut self.frame, Frame::empty(self.cols));
             self.draw_detail();
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         if self.panel.is_some() {
             self.watch(InView {
@@ -914,13 +923,11 @@ impl Screen {
             });
             let frame = self.panel_frame();
             let last = std::mem::replace(&mut self.frame, frame);
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         if let Some(last) = self.prepare_help() {
             self.foot();
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         let open = self.open_part();
         if open != self.open {
@@ -981,9 +988,9 @@ impl Screen {
         // Keep the live fields of the compared rows current while reviewing them.
         self.want();
         self.render_layout(&last);
-        self.replaced(last);
+        let ended = self.replaced(last);
         if self.reviewing() {
-            return &self.frame;
+            return ended;
         }
         if let Some(tap) = self.parts[Which::Prompt as usize].flashes(&self.home) {
             let mut rows = self.frame.rows.iter();
@@ -995,18 +1002,19 @@ impl Screen {
             let flash = spot.map(|(from, cells)| Effect::Flash(from, cells));
             self.effects.extend(flash);
         }
-        &self.frame
+        ended
     }
 
     /// The frame is laid out in the place of the last one. If the person saw that one, a tap can
-    /// be about it.
-    fn replaced(&mut self, last: Frame) {
-        self.reread();
+    /// be about it. Says whether what was selected is gone with it.
+    fn replaced(&mut self, last: Frame) -> bool {
+        let ended = self.reread();
         let targets = self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
         if self.shown_at.take().is_some() {
             self.before = Some((last, targets));
         }
+        ended
     }
 
     /// The frame before this one, if the person hadn't seen this one yet at that time.

@@ -177,7 +177,7 @@ impl Reader {
 }
 
 impl Replies {
-    fn read_only(&self) -> bool {
+    pub(super) fn read_only(&self) -> bool {
         self.reader.as_ref().is_some_and(Reader::read_only)
     }
 

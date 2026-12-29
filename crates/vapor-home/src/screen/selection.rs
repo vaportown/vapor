@@ -5,16 +5,17 @@
 //! to read. It works the same in every part, and a part only gives out its field in
 //! [`Part::field`].
 //!
-//! A press on a field or a button reaches the part at once, as a whole click. When that puts the
-//! text cursor under the pointer, the field holds the place, and a drag goes on from there.
+//! In a field, a press puts the text cursor under the pointer at once. The field holds the place,
+//! and a drag goes on from there. Empty space can be for a field, so it takes a press at once, too.
 //!
-//! Anywhere else, a press can begin a drag over the words, so the click counts when the button
-//! goes up.
+//! Anywhere else, a press changes nothing. The click counts when the button goes up, so a drag can
+//! select the words, and whoever slides off a button has changed their mind.
 
-use super::reading::{Reading, Target};
+use super::reading::{self, Reading};
 use super::*;
 use crate::cursor::{self, Field, Reach};
 use crate::select::Grain;
+use crate::view::Tap;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// How often a pointer that rests beyond the text brings the next rows of it.
@@ -31,27 +32,38 @@ pub(super) struct Selection {
     /// What any field cut or copied last. Ctrl+Y puts it into each of them.
     cut: cursor::Cut,
     press: Option<Press>,
+    /// What stands under the press, as long as the click waits for the button to go up.
+    waiting: Option<Waiting>,
     /// The press was on empty space, so the cursor stands at the end of the text instead of
     /// under the pointer.
     beside: bool,
     /// What the last copy or cut took, until the person goes on, and whether Ctrl+Y brings it back
     /// to where it was.
     taken: Option<(String, bool)>,
-    /// The text to read under the press, and what is selected of it.
+    /// What is selected of a text to read.
     reading: Option<Reading>,
     /// When the words about a selection were tapped last.
     tapped: Option<u64>,
 }
 
-/// The left button went down in a field, or on text to read.
+/// What a press was on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum On {
+    /// A text field, or empty space that is for one.
+    Field,
+    /// Text to read. A click there can open the row.
+    Words,
+    Button,
+}
+
+/// The left button went down.
 #[derive(Debug, Clone, Copy)]
 struct Press {
     at: u64,
     cell: (u16, u16),
     clicks: u8,
     down: bool,
-    /// It was on text to read.
-    reads: bool,
+    on: On,
     /// The pointer went on, so this is not a click.
     drags: bool,
     /// How many rows further down the text stands since the part took the click, which can close
@@ -61,20 +73,43 @@ struct Press {
     pull: Option<((u16, u16), u64)>,
 }
 
+/// What a click hits: the item that the row belongs to, and what a tap there does.
+type Target = (Which, String, Tap);
+
+/// What stands under a press that waits for the button to go up.
+#[derive(Debug)]
+struct Waiting {
+    target: Option<Target>,
+    /// The person had the time to see what stood there.
+    settled: bool,
+    /// The words there, unless that is a button. Nothing of them is selected yet.
+    reading: Option<Reading>,
+}
+
 impl Selection {
     pub(super) fn wake_at(&self) -> Option<u64> {
         Some(self.press?.pull?.1)
     }
 
-    /// Whether a click waits for the button to go up.
+    /// What the click is on that waits for the button to go up.
     #[cfg(test)]
-    pub(super) fn waits(&self) -> bool {
-        self.press.is_some_and(|press| press.reads && press.down)
+    pub(super) fn waits(&self) -> Option<On> {
+        self.waiting.as_ref().and(self.press).map(|press| press.on)
+    }
+
+    fn is_down(&self) -> bool {
+        self.press.is_some_and(|press| press.down)
+    }
+
+    /// Somebody drags over a text to read.
+    fn drags_on(&self) -> bool {
+        self.press
+            .is_some_and(|press| press.on == On::Words && press.down && press.drags)
     }
 
     /// The button is down, or somebody has just copied or cut.
     pub(super) fn goes_on(&self) -> bool {
-        self.taken.is_some() || self.press.is_some_and(|press| press.down)
+        self.taken.is_some() || self.is_down()
     }
 
     /// What was copied or cut a moment ago. When nobody saw the button go up, nothing was, and
@@ -83,8 +118,7 @@ impl Selection {
         if let Some((words, _)) = &self.taken {
             return Some(words.clone());
         }
-        let up = self.press.is_some_and(|press| !press.down);
-        let text = self.read().filter(|_| up)?;
+        let text = self.read().filter(|_| !self.drags_on())?;
         Some(format!("{} selected", amount(&text)))
     }
 
@@ -157,7 +191,7 @@ impl Screen {
             Input::Release { col, row } => {
                 // The steps before it can be missing.
                 self.drag((col, row), ms, arrived);
-                self.lift(true, ms, arrived);
+                self.lift(true, (col, row), ms, arrived);
             }
             Input::Key(key) if self.reading_key(key, ms, arrived) => {}
             input => {
@@ -167,9 +201,10 @@ impl Screen {
                 };
                 match input {
                     // Without its button, the pointer only looks around. Nobody saw it go up.
-                    Input::Point { .. } => self.lift(false, ms, arrived),
-                    // What is selected of a text scrolls with it.
-                    Input::Wheel { .. } if self.selection.reading.is_some() => {}
+                    Input::Point { col, row } => self.lift(false, (col, row), ms, arrived),
+                    // What is selected of a text scrolls with it, and a drag goes on.
+                    Input::Wheel { .. }
+                        if self.selection.reading.is_some() || self.selection.is_down() => {}
                     Input::Focus(_)
                     | Input::Ink(_)
                     | Input::Paper(_)
@@ -192,13 +227,10 @@ impl Screen {
                     self.stale |= self.field().is_some_and(|field| field.release(true));
                 }
                 if let Some(cell) = wheel
-                    && let Some(press) = self.selection.press
-                    && press.reads
-                    && press.down
-                    && press.drags
+                    && matches!(self.selection.press, Some(press) if press.down && press.drags)
                 {
                     self.busy(ms, arrived);
-                    self.read_to(cell);
+                    self.follow(cell);
                 }
             }
         }
@@ -255,57 +287,55 @@ impl Screen {
 
     /// No row moves under a button that is down, nor right after it went up.
     fn keep_still(&mut self) {
-        let down = self.selection.press.is_some_and(|press| press.down);
-        self.still_until = self.ms + if down { GRIP } else { HOLD };
+        self.still_until = self.ms + if self.selection.is_down() { GRIP } else { HOLD };
     }
 
-    /// In a field and on a button, a press does at once what a click does there.
+    /// Only a field takes a press at once. Anywhere else, the click waits for the button to go up.
     fn press(&mut self, cell: (u16, u16), ms: u64, arrived: u64) {
-        self.lift(false, ms, arrived);
+        self.lift(false, cell, ms, arrived);
         if self.is_foot(cell) && self.selection.taps_again(arrived) {
             return;
         }
-        let aim = self.aim(cell, arrived);
-        let reading = self.reading_at(cell, arrived);
-        // These words are about what is selected.
-        if !aim.is_some_and(|((_, _, tap), _)| matches!(tap.0.as_str(), COPY | DROP)) {
-            self.stop_reading();
-            // Without them, the text could move under a button that is down.
-            if reading.is_none() {
-                self.selection.taken = None;
-            }
-        }
+        let waiting = self.waiting_at(cell, arrived);
         let last = self.selection.press.take().filter(|last| {
             let near = last.cell.1 == cell.1 && last.cell.0.abs_diff(cell.0) <= 1;
             near && arrived < last.at + HOLD && self.paste_notice.is_none()
         });
-        if let Some(reading) = reading {
-            // On a row that a click opens, each click is the first one.
-            let again = last.filter(|last| last.reads && reading.target.is_none());
-            let clicks = again.map_or(1, |last| last.clicks.saturating_add(1));
-            self.selection.press = Some(Press {
-                at: arrived,
-                cell,
-                clicks,
-                down: true,
-                reads: true,
-                drags: clicks > 1,
-                moved: 0,
-                pull: None,
-            });
-            self.selection.reading = Some(reading);
-            self.ms = ms;
-            self.keep_still();
-            if clicks > 1 {
-                self.start_reading(ms, arrived);
-                if let Some(reading) = &mut self.selection.reading {
-                    reading.grab(Grain::of_clicks(clicks));
-                    reading.show(&mut self.frame);
-                }
+        let Some(waiting) = waiting else {
+            return self.press_field(cell, last, ms, arrived);
+        };
+        let words = waiting.reading.is_some();
+        let on = if words { On::Words } else { On::Button };
+        // Where a click does something, each one is the first.
+        let again = last.filter(|last| words && last.on == on && waiting.target.is_none());
+        let clicks = again.map_or(1, |last| last.clicks.saturating_add(1));
+        self.selection.press = Some(Press {
+            at: arrived,
+            cell,
+            clicks,
+            down: true,
+            on,
+            drags: clicks > 1,
+            moved: 0,
+            pull: None,
+        });
+        self.selection.waiting = Some(waiting);
+        self.ms = ms;
+        self.keep_still();
+        if clicks > 1 {
+            self.start_reading(ms, arrived);
+            if let Some(reading) = &mut self.selection.reading {
+                reading.grab(Grain::of_clicks(clicks));
+                reading.show(&mut self.frame);
             }
-            return;
         }
-        if let Some(last) = last.filter(|last| !last.reads) {
+    }
+
+    /// The field takes this as a whole click, and holds the place for a drag.
+    fn press_field(&mut self, cell: (u16, u16), last: Option<Press>, ms: u64, arrived: u64) {
+        self.clicks_elsewhere(self.aim(cell, arrived).as_ref().map(|(target, _)| target));
+        self.selection.taken = None;
+        if let Some(last) = last.filter(|last| last.on == On::Field) {
             self.busy(ms, arrived);
             let clicks = last.clicks.saturating_add(1);
             // Empty space has no word.
@@ -343,7 +373,7 @@ impl Screen {
             cell,
             clicks: 1,
             down: true,
-            reads: false,
+            on: On::Field,
             drags: false,
             moved: if self.selection.beside { 0 } else { moved },
             pull: None,
@@ -366,33 +396,49 @@ impl Screen {
         Some(((hit.which, key, hit.tap), settled))
     }
 
-    /// The text to read under a press. A field is not, nor is a button, nor empty space.
-    fn reading_at(&self, cell: (u16, u16), arrived: u64) -> Option<Reading> {
-        let (frame, _) = self.seen(arrived);
-        let hit = targets::hit(frame, cell.0, cell.1);
-        let at_once = hit.is_some_and(|hit| {
-            let whole = frame.rows[hit.row].tap.as_ref() == Some(&hit.tap);
-            !whole || Field::row_of(&hit.tap).is_some()
-        });
-        if at_once || self.paste_notice.is_some() {
+    /// What a click in this cell waits for. A field takes it at once, and so does empty space.
+    fn waiting_at(&self, cell: (u16, u16), arrived: u64) -> Option<Waiting> {
+        // The next press closes the notice about a paste.
+        if self.paste_notice.is_some() {
             return None;
         }
-        let mut reading = Reading::new(frame, cell)?;
-        if let Some((target, settled)) = self.aim(cell, arrived) {
-            (reading.target, reading.settled) = (Some(target), settled);
+        let (frame, _) = self.seen(arrived);
+        let (col, y) = cell;
+        let hit = targets::hit(frame, col, y);
+        if matches!(&hit, Some(hit) if Field::row_of(&hit.tap).is_some()) {
+            return None;
         }
-        Some(reading)
+        let button =
+            matches!(&hit, Some(hit) if frame.rows[hit.row].tap.as_ref() != Some(&hit.tap));
+        // The space beside the words below a reply belongs to the reply, as the rows above do.
+        let row = frame.at(col, y).map(|at| &frame.rows[at]);
+        let composer = self.replies.open() && !self.replies.read_only();
+        let beside =
+            composer && row.is_some_and(|row| row.key == "buttons" && !reading::is_word(row, col));
+        let reading = (!button && !beside).then(|| Reading::new(frame, cell));
+        let reading = reading.flatten();
+        if hit.is_none() && reading.is_none() {
+            return None;
+        }
+        let aim = self.aim(cell, arrived);
+        let settled = aim.as_ref().is_none_or(|(_, settled)| *settled);
+        Some(Waiting {
+            target: aim.map(|(target, _)| target),
+            settled,
+            reading,
+        })
     }
 
     fn drag(&mut self, cell: (u16, u16), ms: u64, arrived: u64) {
-        let Some(press) = self.selection.press.as_mut().filter(|press| press.down) else {
+        let press = self.selection.press.as_mut();
+        let Some(press) = press.filter(|press| press.down && press.on != On::Button) else {
             return;
         };
         let (across, down) = (press.cell.0.abs_diff(cell.0), press.cell.1.abs_diff(cell.1));
         let late = arrived >= press.at + SLIP;
-        let begins = if press.reads {
+        let begins = if press.on == On::Words {
             // A click that slips has to open the row and must not copy a few letters of it.
-            let opens = matches!(&self.selection.reading, Some(r) if r.target.is_some());
+            let opens = matches!(&self.selection.waiting, Some(w) if w.target.is_some());
             down > 1 || across > 3 || late && (down > 0 || across > u16::from(opens))
         } else {
             down > 0 || across > 1 || late && across > 0
@@ -401,47 +447,59 @@ impl Screen {
             return;
         }
         let first = !std::mem::replace(&mut press.drags, true);
-        if !press.reads {
-            self.busy(ms, arrived);
-            self.reach(cell);
-            return;
-        }
-        if first {
+        if first && press.on == On::Words {
             self.start_reading(ms, arrived);
         } else {
             self.busy(ms, arrived);
         }
-        self.read_to(cell);
+        self.follow(cell);
     }
 
-    /// From here on, something of the text to read is selected, and nothing else is.
+    /// Selects up to where the pointer is.
+    fn follow(&mut self, cell: (u16, u16)) {
+        match self.selection.press.map(|press| press.on) {
+            Some(On::Field) => self.reach(cell),
+            Some(On::Words) => self.read_to(cell),
+            _ => {}
+        }
+    }
+
+    /// From here on, something of the text under the press is selected, and nothing else is.
     fn start_reading(&mut self, ms: u64, arrived: u64) {
         self.busy(ms, arrived);
         for field in self.fields() {
             field.let_go();
         }
+        let waiting = self.selection.waiting.as_mut();
+        self.selection.reading = waiting.and_then(|waiting| waiting.reading.take());
         self.stale = true;
     }
 
     /// Nothing of a text to read is selected any more. The frame stays the same otherwise, so a
-    /// click that comes with this press still finds what the person saw.
+    /// click that comes next still finds what the person saw, and lays out the rest.
     fn stop_reading(&mut self) {
-        // While a press waits, the marks in the frame are those of a field.
-        if self.selection.reads() {
+        if self.selection.reading.take().is_some() {
             self.frame.rows.iter_mut().for_each(|r| r.selected = None);
         }
-        self.selection.reading = None;
     }
 
-    /// The button went up. When somebody `saw` that, it was a click, or the end of a drag.
-    fn lift(&mut self, saw: bool, ms: u64, arrived: u64) {
+    /// A click ends what is selected of a text to read, unless it is on the words about that.
+    fn clicks_elsewhere(&mut self, target: Option<&Target>) {
+        if !target.is_some_and(|(_, _, tap)| matches!(tap.0.as_str(), COPY | DROP)) {
+            self.stop_reading();
+        }
+    }
+
+    /// The button went up, and the pointer is here. When somebody `saw` that, it was a click, or
+    /// the end of a drag.
+    fn lift(&mut self, saw: bool, cell: (u16, u16), ms: u64, arrived: u64) {
         let Some(press) = self.selection.press.filter(|press| press.down) else {
             return;
         };
         if saw {
             self.busy(ms, arrived);
         }
-        if !press.reads {
+        if press.on == On::Field {
             return self.let_up(saw);
         }
         self.selection.press = Some(Press {
@@ -449,6 +507,7 @@ impl Screen {
             pull: None,
             ..press
         });
+        let waiting = self.selection.waiting.take();
         self.ms = ms;
         self.keep_still();
         if press.drags {
@@ -462,28 +521,35 @@ impl Screen {
             }
             return;
         }
-        let Some(reading) = self.selection.reading.take() else {
+        let Some(waiting) = waiting else {
             return;
         };
-        // After a click on words that open nothing, a second one still finds the same word.
-        if reading.target.is_some() {
-            self.selection.taken = None;
-        }
+        // A hand slips on a row. Whoever slides off a button has changed their mind.
+        let (col, row) = if press.on == On::Button {
+            cell
+        } else {
+            press.cell
+        };
         // A row that came under the pointer meanwhile is not what the person aimed at. A frame
         // that was on its way can have moved it, and a quick click still finds it.
         let quick = arrived < press.at + HOLD;
-        let same = |at| self.aim(press.cell, at).map(|(target, _)| target) == reading.target;
+        let same = |at| self.aim((col, row), at).map(|(target, _)| target) == waiting.target;
         let there = same(arrived);
-        if there && (saw || quick) || quick && same(press.at) {
-            // Holding the button down gives nobody the time to read what the press was on.
-            let late = there && reading.settled;
-            let arrived = if late { arrived } else { press.at };
-            let (col, row) = press.cell;
-            let mut nothing = Vec::new();
-            let more = &mut nothing.drain(..).peekable();
-            self.take(Input::Tap { col, row }, ms, arrived, more);
-            self.stale |= self.field().is_some_and(|field| field.release(true));
+        if !(there && (saw || quick) || quick && same(press.at)) {
+            return;
         }
+        self.clicks_elsewhere(waiting.target.as_ref());
+        // After a click on words that open nothing, a second one still finds the same word.
+        if waiting.target.is_some() {
+            self.selection.taken = None;
+        }
+        // Holding the button down gives nobody the time to read what the press was on.
+        let late = there && waiting.settled;
+        let arrived = if late { arrived } else { press.at };
+        let mut nothing = Vec::new();
+        let more = &mut nothing.drain(..).peekable();
+        self.take(Input::Tap { col, row }, ms, arrived, more);
+        self.stale |= self.field().is_some_and(|field| field.release(true));
     }
 
     /// In a field, a click opens a folded paste.
@@ -505,21 +571,25 @@ impl Screen {
     pub(super) fn end_press(&mut self) {
         self.stop_reading();
         self.let_up(false);
-        self.selection.press = None;
+        (self.selection.press, self.selection.waiting) = (None, None);
     }
 
     /// Another frame has the same text. What is selected of it stays, unless other words came.
-    pub(super) fn reread(&mut self) {
-        let down = self.selection.press.filter(|press| press.down);
+    /// Says whether it ended. The last row is still about it then.
+    pub(super) fn reread(&mut self) -> bool {
+        let drags = self.selection.drags_on();
         let frame = &mut self.frame;
-        let gone = |reading: &mut Reading| down.is_none() && !reading.stays(frame);
-        self.selection.reading.take_if(gone);
+        let waiting = self.selection.waiting.as_mut();
+        if let Some(reading) = waiting.and_then(|waiting| waiting.reading.as_mut()) {
+            reading.see(frame);
+        }
+        let gone = |reading: &mut Reading| !drags && !reading.stays(frame);
+        let ended = self.selection.reading.take_if(gone).is_some();
         if let Some(reading) = &mut self.selection.reading {
             reading.see(frame);
-            if down.is_none_or(|press| press.drags) {
-                reading.show(frame);
-            }
+            reading.show(frame);
         }
+        ended
     }
 
     /// Selects the text to read up to this cell. Beyond the rows in view, the next ones come.
@@ -573,8 +643,7 @@ impl Screen {
         let stays = key.code == Code::Copy;
         let copies = stays || key.code == Code::Char('c') && key.ctrl && !key.alt;
         let ours = copies || key == Key::plain(Code::Esc);
-        let selects = self.selection.press.is_none_or(|press| press.drags);
-        if !ours || !selects || self.selection.reading.is_none() || self.speaks() {
+        if !ours || self.selection.reading.is_none() || self.speaks() {
             return false;
         }
         (self.ms, self.last_key) = (ms, arrived);
@@ -641,11 +710,7 @@ impl Screen {
         {
             self.catch_up();
             self.keep_still();
-            if press.reads {
-                self.read_to(cell);
-            } else {
-                self.reach(cell);
-            }
+            self.follow(cell);
         }
     }
 

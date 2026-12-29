@@ -379,7 +379,7 @@ fn a_press_that_moves_the_text_goes_on_from_its_letter() {
 
 // [screen.select]
 #[test]
-fn a_pointer_that_slips_selects_nothing_and_a_wheel_ends_the_press() {
+fn a_pointer_that_slips_selects_nothing_and_the_wheel_ends_no_drag() {
     for (name, mut screen) in fields() {
         let screen = &mut screen;
         screen.input(Input::Paste("fix the upload".into()), 10_000);
@@ -403,8 +403,41 @@ fn a_pointer_that_slips_selects_nothing_and_a_wheel_ends_the_press() {
         screen.input(Input::Wheel { by: 1, col, row }, 14_100);
         screen.input(Input::Wheel { by: -1, col, row }, 14_200);
         drag(screen, (at.0 + 4, at.1), 14_400);
+        assert_eq!(marked(screen), "xuplo", "{name}");
+        up(screen, (at.0 + 4, at.1), 14_500);
+        // A second click in the same place would mean another word by now.
+        let (at, _) = cells(screen, "fix");
+        for ms in [16_000, 16_200] {
+            down(screen, at, ms);
+            up(screen, at, ms + 50);
+            screen.input(Input::Wheel { by: 0, col, row }, ms + 100);
+        }
         assert_eq!(marked(screen), "", "{name}");
     }
+
+    // The queue scrolls under a pointer that rests, and the selection goes on to where it is.
+    let mut home = sample::busy();
+    let mut asked = home.needs.into_iter();
+    let question = asked.find(|need| need.reply == Reply::Text).unwrap();
+    let copy = |n| Need {
+        id: format!("n{n}"),
+        ..question.clone()
+    };
+    home.needs = (0..20).map(copy).collect();
+    let mut screen = opened(home, true, 80, 24);
+    let screen = &mut screen;
+    press(screen, Code::Down, 1_000);
+    screen.input(Input::Paste("one\ntwo\nthree\nfour".into()), 1_500);
+    let (at, _) = cells(screen, "one");
+    let (_, (col, row)) = cells(screen, "two");
+    down(screen, at, 2_000);
+    drag(screen, (col, row), 2_200);
+    assert_eq!(cells(screen, "three").0.1, row + 1);
+    screen.input(Input::Wheel { by: 1, col, row }, 2_300);
+    assert_eq!(cells(screen, "three").0.1, row);
+    up(screen, (col, row), 2_600);
+    key(screen, Code::Copy, false, 4_000);
+    assert_eq!(copied(screen), ["one\ntwo\nthr"]);
 }
 
 // [screen.select]

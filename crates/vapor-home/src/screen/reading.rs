@@ -11,22 +11,15 @@
 use super::*;
 use crate::layout::{Row, Spot, What};
 use crate::select::{Grain, span, word_at};
-use crate::view::{CellWidth, Join, Tap, letters};
+use crate::view::{CellWidth, Join, letters};
 use std::collections::BTreeMap;
 use std::iter::repeat_n;
 
 /// A letter of the text: the number of its row, and where in the words of the row it begins.
 type Place = (usize, usize);
 
-/// What a click hits: the item that the row belongs to, and what a tap there does.
-pub(super) type Target = (Which, String, Tap);
-
 #[derive(Debug)]
 pub(super) struct Reading {
-    /// What a click would hit at the place of the press.
-    pub(super) target: Option<Target>,
-    /// The person had the time to see what stood there.
-    pub(super) settled: bool,
     region: Region,
     /// Where its column begins.
     from: u16,
@@ -52,8 +45,6 @@ impl Reading {
             return None;
         }
         let mut reading = Self {
-            target: None,
-            settled: true,
             region: row.region,
             from: row.margins.from,
             tile: (row.region == Region::Tiles).then(|| (row.which, row.key.clone())),
@@ -281,6 +272,12 @@ fn hang(words: &str, join: Join) -> usize {
         Join::Line => 0,
         Join::Space | Join::Word => words.len() - words.trim_start_matches(' ').len(),
     }
+}
+
+/// Whether this cell of the row belongs to its words. The others are buttons and empty space.
+pub(super) fn is_word(row: &Row, col: u16) -> bool {
+    let mut spots = row.spots.iter().filter(|spot| is_text(spot));
+    spots.any(|spot| (spot.x..spot.x.saturating_add(spot.width)).contains(&col))
 }
 
 /// Words that are no button. A sign between two buttons is none either.

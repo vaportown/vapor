@@ -7,6 +7,8 @@ use super::columns::tap;
 use super::replies::{finished_screen, finished_with, pinned};
 use super::selection::{Cell, NONE, copied, down, drag, key, up};
 use super::*;
+use crate::cursor::Field;
+use crate::screen::selection::On;
 use crate::view::{CellWidth, letters};
 use std::ops::Range;
 use vapor_proto::home::MomentKind;
@@ -170,8 +172,10 @@ fn every_text_to_read_selects_and_copies_in_the_same_way() {
         key(screen, Code::Copy, false, 25_000);
         assert_eq!(copied(screen), [words], "{name}");
         assert_eq!(lit(screen), words, "{name}");
-        // Any other press lets go of it.
+        // Another press leaves it, too, and a click ends it.
         down(screen, from, 26_000);
+        assert_eq!(lit(screen), words, "{name}");
+        up(screen, from, 26_100);
         assert_eq!(lit(screen), "", "{name}");
     }
 }
@@ -283,30 +287,164 @@ fn screen_rows(frame: &Frame) -> u16 {
     frame.rows.iter().map(|row| row.y + 1).max().unwrap_or(0)
 }
 
+/// A cell where a click hits nothing.
+fn nowhere(screen: &mut Screen) -> Cell {
+    let frame = screen.frame();
+    let mut all = (0..screen_rows(frame)).flat_map(|y| (0..frame.cols).map(move |x| (x, y)));
+    all.find(|(x, y)| targets::hit(frame, *x, *y).is_none())
+        .unwrap()
+}
+
 // [screen.tap] [screen.select]
 #[test]
-fn a_click_on_a_row_does_the_same_once_the_button_goes_up() {
-    let mut rows = 0;
+fn a_click_does_the_same_once_the_button_goes_up() {
+    let (mut rows, mut buttons) = (0, 0);
     for (cols, high) in [(40, 24), (80, 48), (164, 48)] {
         let made = || opened(sample::busy(), true, cols, high);
         for at in hits(&mut made()) {
             let (col, row) = at;
             let (mut tapped, mut clicked) = (made(), made());
-            tapped.input(Input::Tap { col, row }, 2_000);
+            let nowhere = nowhere(&mut clicked);
             down(&mut clicked, at, 2_000);
-            // A redraw comes in between, and the hand isn't still.
-            let waits = clicked.selection.waits();
-            rows += usize::from(waits);
-            clicked.frame();
-            clicked.settle(2_020);
-            drag(&mut clicked, (col + 1, row), 2_040);
-            up(&mut clicked, (col + 1, row), 2_080);
-            tapped.settle(2_080);
-            let name = format!("{cols}x{high} at {at:?}, waits: {waits}");
+            let on = clicked.selection.waits();
+            if on.is_none() {
+                tapped.input(Input::Tap { col, row }, 2_000);
+            }
+            // A redraw comes in between.
+            for screen in [&mut tapped, &mut clicked] {
+                screen.frame();
+                screen.settle(2_020);
+            }
+            if on.is_some() {
+                tapped.input(Input::Tap { col, row }, 2_080);
+            }
+            // A hand isn't still. Whoever slides off a button can come back.
+            let (over, end) = match on {
+                Some(On::Button) => (nowhere, at),
+                _ => ((col + 1, row), (col + 1, row)),
+            };
+            drag(&mut clicked, over, 2_040);
+            up(&mut clicked, end, 2_080);
+            rows += usize::from(on == Some(On::Words));
+            buttons += usize::from(on == Some(On::Button));
+            let name = format!("{cols}x{high} at {at:?}, on {on:?}");
             assert_eq!(state(&mut clicked), state(&mut tapped), "{name}");
         }
     }
     assert!(rows > 20, "only {rows} rows waited for the button");
+    assert!(buttons > 20, "only {buttons} buttons waited for it");
+}
+
+// [screen.tap] [screen.select]
+#[test]
+fn a_press_changes_nothing_until_the_button_goes_up_in_the_same_place() {
+    let mut buttons = 0;
+    for (cols, high) in [(40, 24), (80, 48), (164, 48)] {
+        for in_field in [false, true] {
+            let mut screen = opened(sample::busy(), true, cols, high);
+            let screen = &mut screen;
+            // What is selected already stays, too, and so do the words about it.
+            if in_field {
+                screen.input(Input::Paste("Fix the upload".into()), 1_000);
+                key(screen, Code::All, false, 2_000);
+            } else {
+                let words = cells(screen, Region::Main, "Rotate the");
+                select(screen, words, 2_000);
+                assert_eq!(copied(screen), ["Rotate the"]);
+            }
+            assert_ne!(lit(screen), "");
+            let nowhere = nowhere(screen);
+            let hits = hits(screen);
+            let mut ms = 3_000;
+            for (n, at) in hits.iter().enumerate() {
+                for to in [nowhere, hits[(n + 1) % hits.len()]] {
+                    ms += 1_000;
+                    let before = (state(screen), lit(screen));
+                    let name = format!("{cols}x{high} from {at:?} to {to:?}");
+                    let frame = screen.frame();
+                    let row = targets::hit(frame, at.0, at.1).map(|hit| hit.row);
+                    let field = row.and_then(|row| frame.rows[row].tap.as_ref());
+                    if field.and_then(Field::row_of).is_some() {
+                        continue;
+                    }
+                    down(screen, *at, ms);
+                    let on = screen.selection.waits();
+                    assert!(on.is_some(), "{name}");
+                    assert_eq!((state(screen), lit(screen)), before, "{name}");
+                    if on == Some(On::Button) {
+                        drag(screen, to, ms + 100);
+                        up(screen, to, ms + 200);
+                        buttons += 1;
+                    } else {
+                        // A drag from here selects. This one goes on for long, and nobody saw
+                        // the end of it.
+                        let (col, row) = nowhere;
+                        screen.input(Input::Point { col, row }, ms + 500);
+                    }
+                    assert_eq!((state(screen), lit(screen)), before, "{name}");
+                    let kept = screen.frame().clone();
+                    screen.stale = true;
+                    assert_eq!(&kept, screen.frame(), "{name}");
+                }
+            }
+        }
+    }
+    assert!(buttons > 80, "only {buttons} buttons waited for it");
+}
+
+// [screen.tap]
+#[test]
+fn whoever_slides_off_an_answer_has_not_given_it() {
+    let asks = |screen: &mut Screen| {
+        let effects = screen.effects().into_iter();
+        let asked = effects.filter_map(|effect| match effect {
+            Effect::Ask(_, HomeRequest::Answer { given, .. }) => Some(given),
+            _ => None,
+        });
+        asked.collect::<Vec<_>>()
+    };
+    let allow = [Given::One("allow_once".into())];
+    for cols in [40, 80, 164] {
+        let made = || {
+            let mut screen = opened(sample::busy(), true, cols, 48);
+            let (at, last) = cells(&mut screen, Region::Main, "Allow once");
+            let (other, _) = cells(&mut screen, Region::Main, "Reject");
+            asks(&mut screen);
+            (screen, at, last, other)
+        };
+        let (mut screen, at, last, _) = made();
+        down(&mut screen, at, 10_000);
+        screen.settle(10_500);
+        assert_eq!(asks(&mut screen), [], "{cols}");
+        drag(&mut screen, last, 10_600);
+        up(&mut screen, last, 10_700);
+        assert_eq!(asks(&mut screen), allow, "{cols}");
+
+        for to in [(0, 0), made().3, (at.0, at.1 + 3)] {
+            let (mut screen, at, ..) = made();
+            down(&mut screen, at, 10_000);
+            drag(&mut screen, to, 10_100);
+            up(&mut screen, to, 10_200);
+            assert_eq!(asks(&mut screen), [], "{cols} to {to:?}");
+            // The steps on the way can be missing.
+            down(&mut screen, at, 11_000);
+            up(&mut screen, to, 11_100);
+            assert_eq!(asks(&mut screen), [], "{cols} to {to:?}");
+        }
+
+        // When the end of a click is lost, the pointer has to be on the button soon after it.
+        for (to, moved, given) in [
+            (at, 10_200, &allow[..]),
+            ((0, 0), 10_200, &[]),
+            (at, 10_500, &[]),
+        ] {
+            let (mut screen, at, ..) = made();
+            down(&mut screen, at, 10_000);
+            let (col, row) = to;
+            screen.input(Input::Point { col, row }, moved);
+            assert_eq!(asks(&mut screen), given, "{cols} to {to:?} at {moved}");
+        }
+    }
 }
 
 // [screen.tap] [screen.guard] [screen.select]
@@ -560,19 +698,22 @@ fn no_text_moves_when_the_words_about_a_copy_come_or_go() {
 // [screen.select] [screen.widths]
 #[test]
 fn a_drag_across_a_field_copies_its_lines() {
-    let request = "Fix the upload test, which fails about once a day.\n\nKeep the old names, so \
-                   that nothing else has to change for it.";
+    let answer = "It has one thing on it.\n\nKeep the old name, so that nobody's link breaks.";
+    let mut home = sample::busy();
+    home.needs.retain(|need| need.reply == Reply::Text);
+    home.needs.truncate(1);
     for cols in [40, 80, 164] {
-        let mut screen = opened(sample::busy(), true, cols, 48);
+        let mut screen = opened(home.clone(), true, cols, 48);
         let screen = &mut screen;
-        screen.input(Input::Paste(request.into()), 1_000);
-        let (_, from) = cells(screen, Region::Main, "Needs you");
-        let (to, _) = cells(screen, Region::Main, "Fix the");
-        assert!(from.1 >= to.1 + 3, "{cols}");
+        press(screen, Code::Down, 1_000);
+        screen.input(Input::Paste(answer.into()), 2_000);
+        let (from, _) = cells(screen, Region::Main, "Name the new");
+        let (_, to) = cells(screen, Region::Main, "link breaks.");
+        assert!(to.1 >= from.1 + 4, "{cols}\n{}", text(screen));
         select(screen, (from, to), 20_000);
         let copied = copied(screen);
-        let lines = format!("{request}\n");
-        assert!(copied[0].starts_with(&lines), "{cols}: {copied:?}");
+        let lines = format!("\n{answer}");
+        assert!(copied[0].ends_with(&lines), "{cols}: {copied:?}");
     }
 }
 
