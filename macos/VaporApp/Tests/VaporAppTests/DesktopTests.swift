@@ -599,6 +599,104 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), "upload")
     }
 
+    // [screen.select] [screen.tap] Words to read, a double click, and a button that is slid off.
+    func testTheRealScreenTellsAClickFromASelection() throws {
+        guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_TERMINAL"] ?? "").isEmpty else {
+            return
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let program = folder.appendingPathComponent("program")
+        let source = #"""
+        #!/bin/sh
+        set -eu
+        cd "$(dirname "$0")"
+        unset VAPOR_HOME_TEST_SAVED
+        export VAPOR_HOME_TEST_ROLE="busy"
+        exec "$VAPOR_MAC_TEST_TERMINAL" --exact the_program_in_the_terminal --nocapture
+        """#
+        try Data(source.utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: program.path)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { program.path }, openRexHandler: { false })
+        let owner = VaporPopoverController(daemonClient: client)
+        defer { owner.teardownTerminalNow(waitForExit: true) }
+        let terminal = owner.terminalView
+        terminal.pasteboard = pasteboard
+        let host = VaporPresentation(screen: owner, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        host.showPopover()
+        let engine = try XCTUnwrap(owner.engine)
+        awaitText("Rotate the signing keys", in: engine)
+        awaitText("Settings", in: engine)
+
+        func place(_ words: String) throws -> (CGFloat, CGFloat) {
+            let lines = engine.plainTextLines()
+            let row = try XCTUnwrap(lines.lastIndex { $0.contains(words) },
+                                    "No '\(words)' in:\n" + lines.joined(separator: "\n"))
+            let found = try XCTUnwrap(lines[row].range(of: words))
+            return (CGFloat(lines[row].distance(from: lines[row].startIndex, to: found.lowerBound)), CGFloat(row))
+        }
+        // A visible window paints each frame. A press counts on what it shows.
+        func drag(_ from: (CGFloat, CGFloat), _ to: (CGFloat, CGFloat)) throws {
+            try display(owner.view)
+            terminal.mouseDown(with: try mouse(.leftMouseDown, in: terminal, from.0, from.1))
+            if from != to {
+                terminal.mouseDragged(with: try mouse(.leftMouseDragged, in: terminal, to.0, to.1))
+            }
+            terminal.mouseUp(with: try mouse(.leftMouseUp, in: terminal, to.0, to.1))
+        }
+        func copied(_ words: String, file: StaticString = #filePath, line: UInt = #line) {
+            let deadline = Date().addingTimeInterval(5)
+            while pasteboard.string(forType: .string) != words, Date() < deadline {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertEqual(pasteboard.string(forType: .string), words, file: file, line: line)
+        }
+        func shows(_ words: String) -> Bool { engine.plainTextLines().contains { $0.contains(words) } }
+        func wait(_ seconds: TimeInterval) {
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+        }
+        terminal.insertText("Fix the flaky upload", replacementRange: NSRange(location: NSNotFound, length: 0))
+        awaitText("Fix the flaky upload", in: engine)
+
+        // Words of a row that opens something. The drag copies them, and nothing opens.
+        let title = try place("Rotate the signing keys")
+        try drag((title.0 + 7, title.1), (title.0 + 17, title.1))
+        copied("the signing")
+        awaitText("Copied 11 letters", in: engine)
+        XCTAssertTrue(shows("SESSIONS"))
+
+        // A double click takes a word of the prompt, and Command-C copies it.
+        let word = try place("flaky")
+        for _ in 0..<2 { try drag((word.0 + 1, word.1), (word.0 + 1, word.1)) }
+        awaitText("5 letters", in: engine)
+        XCTAssertTrue(terminal.performKeyEquivalent(with: try key("c", code: 0x08, in: terminal)))
+        copied("flaky")
+
+        // A button acts when the pointer is still on it at the end.
+        wait(0.6)
+        let button = try place("Settings")
+        try drag((button.0 + 2, button.1), (button.0 + 2, button.1 - 6))
+        wait(0.6)
+        XCTAssertTrue(shows("SESSIONS"), engine.plainTextLines().joined(separator: "\n"))
+        let again = try place("Settings")
+        try drag((again.0 + 2, again.1), (again.0 + 2, again.1))
+        let deadline = Date().addingTimeInterval(5)
+        while shows("SESSIONS"), Date() < deadline { wait(0.01) }
+        XCTAssertFalse(shows("SESSIONS"), engine.plainTextLines().joined(separator: "\n"))
+    }
+
     private func awaitText(_ text: String, in engine: GhosttyTerminalEngine,
                            file: StaticString = #filePath, line: UInt = #line) {
         let deadline = Date().addingTimeInterval(5)
