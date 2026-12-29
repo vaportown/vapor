@@ -24,6 +24,10 @@ use crate::notifications_v2::{self as records, now};
 use crate::state::DaemonState;
 use menus::{Delivery, Shown};
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use vapor_core::approval::needs_care;
 use vapor_events::Timestamp;
 use vapor_notify::machine::MAX_SNOOZE_MS;
@@ -45,6 +49,21 @@ const REJECT: &str = "reject_once";
 const CHANGED: &str = "It changed. Open the session.";
 const CLOSED: &str = "The session is closed.";
 const UNSURE: &str = "Vapor couldn't tell whether your answer arrived. Open the session.";
+
+/// [queue.unsure] The blocking job can register a poll after the HTTP
+/// call was cancelled. Only the handler that owns its cleanup can open it.
+#[derive(Clone, Debug, Default)]
+struct PollReady(Arc<AtomicBool>);
+
+impl PollReady {
+    fn open(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn is_open(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 /// The live menus, why Vapor left requests to the person, and the last list this daemon could
 /// show. The list is only for display. None of them survives a daemon restart.

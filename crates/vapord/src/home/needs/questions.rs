@@ -41,6 +41,7 @@ struct Live {
     form: Form,
     hint: Option<String>,
     last: Instant,
+    ready: PollReady,
     waiting: Option<oneshot::Sender<q::Answer>>,
     sent: Option<oneshot::Sender<bool>>,
 }
@@ -84,7 +85,7 @@ impl Questions {
         };
         // [queue.changed] A poll can time out before its renewal reaches us.
         // Retain only the version so the screen can keep a private draft.
-        if !(live.waiting.is_some() && live.last.elapsed() < HOLD
+        if !(live.ready.is_open() && live.waiting.is_some() && live.last.elapsed() < HOLD
             || live.sent.as_ref().is_some_and(|sent| !sent.is_closed()))
         {
             if shown {
@@ -146,6 +147,7 @@ impl Questions {
         session: &str,
         pid: u32,
         r: Report,
+        ready: PollReady,
     ) -> Result<(bool, Option<oneshot::Receiver<q::Answer>>), StatusCode> {
         let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
         table.retain(|_, l| l.last.elapsed() < HOLD + Duration::from_secs(10));
@@ -172,6 +174,7 @@ impl Questions {
                 }
                 if l.form == *form {
                     let reconnected = l.waiting.is_none();
+                    l.ready = ready;
                     l.waiting = Some(tx);
                     l.last = Instant::now();
                     return Ok((reconnected, Some(rx)));
@@ -203,6 +206,7 @@ impl Questions {
                 hint: None,
                 revision,
                 last: Instant::now(),
+                ready,
                 waiting: Some(tx),
                 sent: None,
             },
@@ -225,6 +229,7 @@ impl Questions {
                 Some(l.pid) == pid
                     && matches!(&l.binding, Binding::Shown(id) if id == request)
                     && l.seen() == seen
+                    && l.ready.is_open()
                     && l.sent.is_none()
                     && l.last.elapsed() < HOLD
             })
@@ -335,11 +340,17 @@ pub(crate) async fn report(
         return Err(StatusCode::BAD_REQUEST);
     }
     let reader = state.clone();
+    let ready = PollReady::default();
+    let pending = ready.clone();
     let (changed, wait, id) = crate::blocking::run(move || {
         let _report = reader.report_lock();
         let (id, pid) = menus::wrapper(&reader, &r.session_id, peer.map(|p| p.0.0))
             .ok_or(StatusCode::FORBIDDEN)?;
-        let (changed, wait) = reader.notifications().menus.questions.offer(&id, pid, r)?;
+        let (changed, wait) = reader
+            .notifications()
+            .menus
+            .questions
+            .offer(&id, pid, r, pending)?;
         drop(_report);
         let poll = wait.map(|rx| Poll {
             state: reader,
@@ -350,8 +361,13 @@ pub(crate) async fn report(
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
-    if changed {
+    if wait.is_some() {
+        ready.open();
+    }
+    if changed || wait.is_some() {
         touch(&state);
+    }
+    if changed {
         let preview = state
             .notifications()
             .menus
@@ -399,4 +415,48 @@ pub(crate) async fn report(
         None
     };
     Ok(Json(q::Reply { answer }))
+}
+
+// [queue.unsure] A worker can register the poll while the handler is
+// waiting for it, then the connection can close before the handler resumes.
+#[test]
+fn a_question_waits_for_its_call_to_take_ownership() {
+    let questions = Questions::default();
+    let mut row: Need = serde_json::from_value(json!({
+        "id":"one", "kind":"check_session", "from":"Build", "text":"Open session",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    let report: Report = serde_json::from_value(json!({
+        "session_id":"s1", "instance":"0123456789abcdef0123456789abcdef",
+        "form":{"id":1, "original":"Which file?", "input":{"choices":["A","B"]}}
+    }))
+    .unwrap();
+    let ready = PollReady::default();
+    let (_, first) = questions
+        .offer("s1", 7, report.clone(), ready.clone())
+        .unwrap();
+    questions.show("s1", Some(7), &mut row);
+    assert_eq!(row.kind, NeedKind::CheckSession);
+    assert_eq!(row.reply, wire::Reply::Pane);
+    ready.open();
+    questions.show("s1", Some(7), &mut row);
+    assert_eq!(row.kind, NeedKind::Question);
+
+    // A screen can have the version of a form that the same wrapper renews.
+    let next = PollReady::default();
+    let (_, second) = questions.offer("s1", 7, report, next.clone()).unwrap();
+    let send = || {
+        questions.send(
+            "s1",
+            Some(7),
+            &row.id,
+            &row.seen,
+            Given::One("pick-1".into()),
+        )
+    };
+    assert_eq!(send().unwrap_err(), changed());
+    next.open();
+    assert!(send().is_ok());
+    drop((first, second));
 }
