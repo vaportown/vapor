@@ -281,17 +281,9 @@ fn need(
         describe_interruptions(state, &mut need.text);
     }
     // [queue.unsure] A dialog can be a menu, a question, or another prompt.
-    // Older wrappers send the same fallback text for questions and menus.
     let form = question(row);
     let permission = prompt(row);
-    let generic = content.body.is_none()
-        || matches!(
-            need.text.trim(),
-            "Waiting for your answer"
-                | "A question is waiting for you."
-                | "Check the session for a request"
-                | "dialog open"
-        );
+    let generic = content.body.is_none() || wire::session_message(&need.text).is_empty();
     if form.is_some() || (permission.is_some() && generic) {
         need.kind = NeedKind::CheckSession;
         if generic {

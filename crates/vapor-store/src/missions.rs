@@ -22,6 +22,10 @@ use vapor_notify::{
 };
 use vapor_proto::TaskRecord;
 use vapor_proto::home::{MissionAct, Secs};
+use vapor_proto::missions::edit_log::{
+    CHANGED_FOLDER, CHANGED_MODELS, CHANGED_SCHEDULE, CHANGED_TITLE, CHANGED_WORKER_LIMIT,
+    CLEARED_CHECKS, REPLACED_PLAN, REQUIRED_CHECKS,
+};
 use vapor_proto::missions::{
     ANSWER, Author, AutoStop, Bound, Edit, Entry, EntryKind, LIFECYCLE, Limit, MissionRecord,
     NO_ANSWER, Schedule, Shepherd, Status, StopPolicy,
@@ -516,7 +520,31 @@ fn unread(conn: &SqliteConn, mission: &MissionRecord, through: u64) -> Result<Ve
 
 /// Adds an entry and returns its number. An entry whose key is already there is left alone.
 fn append(conn: &SqliteConn, id: &str, new: &NewEntry, now: Secs) -> Result<u64, String> {
-    append_with_key(conn, id, new, new.key.clone(), now)
+    append_with_key(conn, id, new, new.key.clone(), now).map(|(seq, _)| seq)
+}
+
+// [missions.stop] Reports outside the manager's turn can arrive after its
+// final decision. Replaying an entry it already read changes nothing.
+fn append_report(
+    conn: &SqliteConn,
+    host: &str,
+    id: &str,
+    new: &NewEntry,
+    key: Option<String>,
+    now: Secs,
+) -> Result<u64, String> {
+    let (seq, added) = append_with_key(conn, id, new, key, now)?;
+    if added
+        && matches!(new.author, Author::Worker | Author::Chat | Author::Vapor)
+        && matches!(new.kind, EntryKind::Problem | EntryKind::Result)
+        && conn.execute_cached(
+            "UPDATE missions SET done=0,status_line='' WHERE id=?1 AND status='paused' AND done=1",
+            &[id.into()],
+        )? == 1
+    {
+        withdraw_result(conn, host, id, now)?;
+    }
+    Ok(seq)
 }
 
 fn open_work_message(work: u64) -> String {
@@ -591,7 +619,7 @@ fn append_with_key(
     new: &NewEntry,
     key: Option<String>,
     now: Secs,
-) -> Result<u64, String> {
+) -> Result<(u64, bool), String> {
     if new.text.trim().is_empty() || new.text.len() > MAX_TEXT {
         return Err("A log entry has 1 to 65,536 bytes of text.".into());
     }
@@ -603,7 +631,7 @@ fn append_with_key(
             )?
             .first()
     {
-        return Ok(row.get_u64(0));
+        return Ok((row.get_u64(0), false));
     }
     let seq = conn
         .query_cached(
@@ -630,7 +658,7 @@ fn append_with_key(
              updated=CASE WHEN status='archived' THEN updated ELSE max(updated,?2) END WHERE id=?1",
         &[id.into(), now.into()],
     )?;
-    Ok(seq)
+    Ok((seq, true))
 }
 
 fn note(conn: &SqliteConn, id: &str, text: &str, now: Secs) -> Result<(), String> {
@@ -646,7 +674,14 @@ fn note(conn: &SqliteConn, id: &str, text: &str, now: Secs) -> Result<(), String
 
 /// Writes a message into the log of another mission, or says in the sender's own log that
 /// nobody is there to read it.
-fn send(conn: &SqliteConn, from: &str, to: &str, text: &str, now: Secs) -> Result<(), String> {
+fn send(
+    conn: &SqliteConn,
+    host: &str,
+    from: &str,
+    to: &str,
+    text: &str,
+    now: Secs,
+) -> Result<(), String> {
     // An unknown status in the destination must not roll back the sender's turn.
     let open = to != from
         && matches!(
@@ -667,7 +702,7 @@ fn send(conn: &SqliteConn, from: &str, to: &str, text: &str, now: Secs) -> Resul
         session: None,
         key: None,
     };
-    append(conn, id, &new, now).map(drop)
+    append_report(conn, host, id, &new, None, now).map(drop)
 }
 
 /// The next time after `now` that keeps the schedule's rhythm. Several missed times make one.
@@ -743,10 +778,21 @@ fn withdraw_result(conn: &SqliteConn, host: &str, id: &str, now: Secs) -> Result
 
 /// What to compare with the manager's saved assignments during recovery.
 pub enum StopHistory<'a> {
-    /// Report numbers beyond the manager's read position.
+    /// Report and auto-stop edit numbers beyond the manager's read position.
     Finished(&'a [u64]),
     /// Decisions logged after the failure.
     Failed(&'a [String]),
+}
+
+// Older edits have no separate scope marker. In edit_in the plan, checks,
+// title, and folder precede other settings. Ignore quoted edits in a task.
+fn scope_change(decision: &str) -> bool {
+    let mut changes = decision.split_inclusive(". ").map(str::trim_end);
+    let Some(change) = changes.find(|s| *s != CHANGED_TITLE) else {
+        return false;
+    };
+    matches!(change, REPLACED_PLAN | CLEARED_CHECKS | CHANGED_FOLDER)
+        || (change.starts_with(REQUIRED_CHECKS) && change.ends_with(")."))
 }
 
 // [queue.changed] A failed stop can have unfinished work. Anchor the check
@@ -755,13 +801,11 @@ fn work_after_failure(
     conn: &SqliteConn,
     id: &str,
     body: Option<&str>,
-    revisions_since_brief: u64,
     assigned: impl FnOnce(&[String]) -> bool,
 ) -> Result<bool, String> {
     let Some(body) = body else { return Ok(false) };
     let stops = conn.query_cached(
-        "SELECT seq,(SELECT max(seq) FROM mission_log WHERE mission_id=?1)
-         FROM mission_log WHERE mission_id=?1 AND author='vapor'
+        "SELECT seq FROM mission_log WHERE mission_id=?1 AND author='vapor'
            AND kind='problem' AND session_id IS NULL AND text=?2 ORDER BY seq DESC LIMIT 1",
         &[id.into(), body.into()],
     )?;
@@ -769,11 +813,6 @@ fn work_after_failure(
         return Ok(false);
     };
     let seq = stop.get_u64(0);
-    // Each line advances the revision at least once. More lines than
-    // revisions since the last scope change put that change after the stop.
-    if stop.get_u64(1).saturating_sub(seq) > revisions_since_brief {
-        return Ok(true);
-    }
     let mut decisions = Vec::new();
     let mut messages = std::collections::BTreeSet::new();
     for row in conn.query_cached(
@@ -782,12 +821,16 @@ fn work_after_failure(
            OR (author='person' AND kind='note') OR (author='vapor' AND kind='message'))",
         &[id.into(), seq.into()],
     )? {
-        if row.text(1) == "brief" {
-            return Ok(true);
-        } else if row.text(0) == "vapor" {
-            messages.insert(row.get_string(2));
-        } else {
-            decisions.push(row.get_string(2));
+        let (author, kind, text) = (row.text(0), row.text(1), row.text(2));
+        match kind {
+            "brief" => return Ok(true),
+            "decision" if scope_change(text) || (author == "person" && AutoStop::is_logged(text)) => {
+                return Ok(true);
+            }
+            "message" => {
+                messages.insert(text.to_owned());
+            }
+            _ => decisions.push(text.to_owned()),
         }
     }
     if !messages.is_empty() {
@@ -1159,7 +1202,7 @@ pub(crate) fn settled(
         session: content.refs.session.clone(),
         key: Some(question.id.clone()),
     };
-    append(conn, id, &new, now_secs).map(drop)
+    append_report(conn, host, id, &new, new.key.clone(), now_secs).map(drop)
 }
 
 /// Who ended a question, and how the log says it. Absent when somebody took it back, because
@@ -1238,7 +1281,7 @@ impl VaporStore {
 
     /// [queue.changed] Older daemons could leave a result open after an edit
     /// or queue work on a stopped mission. The manager checks assignments
-    /// and which reports past its cursor it already read.
+    /// and which entries past its cursor it already read.
     pub fn reconcile_mission_results(
         &self,
         host: &str,
@@ -1246,7 +1289,7 @@ impl VaporStore {
         pending: impl Fn(&str, StopHistory<'_>) -> bool,
     ) -> Result<(), String> {
         self.write_missions(|conn| {
-            // A paused manager never turns the page. Check every report past
+            // A paused manager never turns the page. Check every report and reset past
             // its cursor, even when the person already dismissed the notice.
             for row in conn.query_cached(
                 "SELECT id,CAST(manager AS BLOB),read_to FROM missions
@@ -1254,16 +1297,19 @@ impl VaporStore {
                 &[],
             )? {
                 let id = row.text(0);
-                let reports: Vec<_> = conn
+                let changes: Vec<_> = conn
                     .query_cached(
-                        "SELECT seq FROM mission_log WHERE mission_id=?1 AND seq>?2
-                         AND author IN ('worker','chat','vapor') AND kind IN ('problem','result')",
+                        "SELECT seq, CASE WHEN kind='decision' THEN text END
+                         FROM mission_log WHERE mission_id=?1 AND seq>?2 AND (
+                           (author IN ('worker','chat','vapor') AND kind IN ('problem','result'))
+                           OR (author='person' AND kind='decision' AND request_id IS NULL))",
                         &[id.into(), row.get_u64(2).into()],
                     )?
                     .iter()
+                    .filter(|r| r.0[1].as_str().is_none_or(AutoStop::is_logged))
                     .map(|r| r.get_u64(0))
                     .collect();
-                if pending(manager_text(&row, 1), StopHistory::Finished(&reports))
+                if pending(manager_text(&row, 1), StopHistory::Finished(&changes))
                     || crate::work::mission_has_open_work(conn, id)?
                 {
                     conn.execute_cached(
@@ -1273,22 +1319,27 @@ impl VaporStore {
                 }
             }
             for row in conn.query_cached(
-                "SELECT n.key,CAST(m.manager AS BLOB),m.revision-m.brief_revision FROM notifications n
+                "SELECT n.key,CAST(m.manager AS BLOB) FROM notifications n
                  LEFT JOIN missions m ON n.mission=m.id WHERE n.state<>'resolved'
                  AND n.signal='manager' AND n.session IS NULL AND n.mission IS NOT NULL
                  AND n.need IN ('review','error')",
                 &[],
             )? {
-                let Some(result) = notifications::unresolved(conn, row.text(0))? else { continue };
-                let Some(id) = result.result_mission() else { continue };
+                let Some(result) = notifications::unresolved(conn, row.text(0))? else {
+                    continue;
+                };
+                let Some(id) = result.result_mission() else {
+                    continue;
+                };
                 if result.stale_mission_result(conn)?
                     || (result.content.need == Need::Error
                         && work_after_failure(
                             conn,
                             id,
                             result.content.body.as_deref(),
-                            row.get_u64(2),
-                            |decisions| pending(manager_text(&row, 1), StopHistory::Failed(decisions)),
+                            |decisions| {
+                                pending(manager_text(&row, 1), StopHistory::Failed(decisions))
+                            },
                         )?)
                 {
                     withdraw_result(conn, host, id, now)?;
@@ -1549,23 +1600,8 @@ impl VaporStore {
             ),
         };
         self.write_missions(|conn| {
-            let old = get(conn, id)?;
-            let seq = append_with_key(conn, id, new, key, now)?;
-            // [missions.stop] A session may report a problem after the final
-            // turn. A replay of a line the manager already read changes nothing.
-            if seq > old.last_line
-                && old.status == Status::Paused
-                && old.done
-                && matches!(new.author, Author::Worker | Author::Chat)
-                && matches!(new.kind, EntryKind::Problem | EntryKind::Result)
-            {
-                conn.execute_cached(
-                    "UPDATE missions SET done=0,status_line='' WHERE id=?1",
-                    &[id.into()],
-                )?;
-                withdraw_result(conn, &self.device.host, id, now)?;
-            }
-            Ok(seq)
+            get(conn, id)?;
+            append_report(conn, &self.device.host, id, new, key, now)
         })
     }
 
@@ -1750,7 +1786,7 @@ impl VaporStore {
                     object.insert("plan".into(), serde_json::json!(plan));
                     object.remove("pace");
                     object.remove("wake");
-                    changes.push("Replaced the mission plan.");
+                    changes.push(REPLACED_PLAN);
                 }
             } else if edit.schedule.is_some()
                 && (prior.judge && every.is_none() || prior.github_run.is_some() && every.is_some())
@@ -1805,31 +1841,31 @@ impl VaporStore {
         let changed_pins = pins.filter(|_| checks_changed);
         if let Some(pins) = changed_pins {
             check_words = if pins.is_empty() {
-                "Removed the required project checks.".into()
+                CLEARED_CHECKS.into()
             } else {
                 let ids = pins
                     .iter()
                     .map(|pin| pin.id.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("Required project checks ({ids}).")
+                format!("{REQUIRED_CHECKS}{ids}).")
             };
             changes.push(check_words.as_str());
         }
         if title != old.title {
-            changes.push("Changed the title.");
+            changes.push(CHANGED_TITLE);
         }
         if folder != old.folder {
-            changes.push("Changed the folder.");
+            changes.push(CHANGED_FOLDER);
         }
         if (every, run_at) != (old.every_secs, old.run_at) {
-            changes.push("Changed the schedule.");
+            changes.push(CHANGED_SCHEDULE);
         }
         if max_workers != old.max_workers {
-            changes.push("Changed the worker limit.");
+            changes.push(CHANGED_WORKER_LIMIT);
         }
         if models != &old.models {
-            changes.push("Changed the allowed models.");
+            changes.push(CHANGED_MODELS);
         }
         let words;
         if limit != old.limit {
@@ -2463,7 +2499,7 @@ impl VaporStore {
                 open_notice(conn, host, &step.id, notice, now)?;
             }
             for (to, text) in &step.messages {
-                send(conn, &step.id, to, text, now)?;
+                send(conn, host, &step.id, to, text, now)?;
             }
             if let Some(limit) = step.limit {
                 set_limit(conn, &step.id, limit.fuel())?;

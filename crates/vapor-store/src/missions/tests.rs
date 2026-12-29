@@ -1446,15 +1446,17 @@ fn a_question_outlives_the_session_that_asked_it() {
     assert!(open_questions(&db).is_empty());
 }
 
-// [queue.changed] A worker can post a question and go idle before the next click.
-#[test]
-fn an_older_success_cannot_archive_a_workers_unanswered_question() {
-    let db = store();
-    let (mission, result) = stop_for_review(&db, false);
+fn worker_question_after_success(
+    db: &VaporStore,
+    expires: Option<Secs>,
+) -> (MissionRecord, NotificationRow, NotificationRow) {
+    let (mission, result) = stop_for_review(db, false);
     let mut worker = session(&mission.id, Role::Worker, "m-w1");
     worker.state = TaskState::Idle;
     db.upsert_task(&worker).unwrap();
-    let mut content = question("db").content(&mission.id);
+    let mut question = question("db");
+    question.expires = expires;
+    let mut content = question.content(&mission.id);
     content.refs = Refs {
         session: Some(worker.id.clone()),
         ..Refs::default()
@@ -1468,6 +1470,14 @@ fn an_older_success_cannot_archive_a_workers_unanswered_question() {
     .unwrap()
     .unwrap();
     let ask = db.notification("ntf_worker").unwrap().unwrap();
+    (mission, result, ask)
+}
+
+// [queue.changed] A worker can post a question and go idle before the next click.
+#[test]
+fn an_older_success_cannot_archive_a_workers_unanswered_question() {
+    let db = store();
+    let (mission, result, ask) = worker_question_after_success(&db, None);
     let archive = Step::Answer {
         given: Given {
             action: "choose".into(),
@@ -1499,6 +1509,37 @@ fn an_older_success_cannot_archive_a_workers_unanswered_question() {
         db.mission_record(&mission.id).unwrap().unwrap().status,
         Status::Archived
     );
+}
+
+// [queue.changed] [missions.stop]
+#[test]
+fn an_expired_worker_question_retires_success_before_the_next_look() {
+    let db = store();
+    let (mission, result, ask) = worker_question_after_success(&db, Some(NOW + 8));
+    let expire = || db.notification_step(by_vapor(HOST, NOW + 8), &ask.id, &Step::Due);
+    db.write_missions(|c| {
+        c.exec_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON notifications WHEN old.need='review'
+             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+    })
+    .unwrap();
+    assert!(expire().is_err());
+    assert_eq!(db.notification(&ask.id).unwrap(), Some(ask.clone()));
+    assert_eq!(
+        db.mission_record(&mission.id).unwrap(),
+        Some(mission.clone())
+    );
+    db.write_missions(|c| c.exec_batch("DROP TRIGGER interrupt"))
+        .unwrap();
+    expire().unwrap().unwrap();
+    let expired = db.mission_log(&mission.id, 1).unwrap().remove(0);
+    assert_eq!(
+        (expired.author, expired.kind),
+        (Author::Vapor, EntryKind::Problem)
+    );
+    cannot_archive(&db, &mission.id, &result);
+    assert!(db.needs_you().unwrap().is_empty());
 }
 
 #[test]
@@ -1987,6 +2028,177 @@ fn startup_keeps_a_failure_after_a_title_change_or_a_completed_objective() {
     }
 }
 
+// [missions.stop] [queue.changed] Older daemons left the failure open across edits.
+#[test]
+fn startup_retires_a_failure_after_a_scope_change_followed_by_a_rename() {
+    for change in [
+        "folder",
+        "title and folder",
+        "plan",
+        "checks",
+        "clear checks",
+    ] {
+        let db = store();
+        let checks = Edit {
+            require_checks: Some(vec!["dns".into()]),
+            ..Edit::default()
+        };
+        if change == "clear checks" {
+            db.edit_mission_checks(&start(&db, "failed"), &checks, &pins(), NOW)
+                .unwrap();
+        }
+        let (m, result) = stop_for_review(&db, true);
+        let edit = |change: Edit| {
+            db.edit_mission(&m.id, &change, Author::Person, None, NOW)
+                .unwrap()
+        };
+        match change {
+            "folder" | "title and folder" => edit(Edit {
+                title: (change == "title and folder").then(|| "Moved".into()),
+                folder: Some("/src/new".into()),
+                ..Edit::default()
+            }),
+            "plan" => edit(Edit {
+                plan: Some(Plan {
+                    report_at: Some(NOW + 3600),
+                    ..Plan::default()
+                }),
+                ..Edit::default()
+            }),
+            "checks" => db.edit_mission_checks(&m, &checks, &pins(), NOW).unwrap(),
+            "clear checks" => db
+                .edit_mission_checks(
+                    &m,
+                    &Edit {
+                        require_checks: Some(vec![]),
+                        ..Edit::default()
+                    },
+                    &[],
+                    NOW,
+                )
+                .unwrap(),
+            _ => unreachable!(),
+        };
+        // Recreate the unresolved notice with its original log entry.
+        db.open_notification(
+            by_vapor(HOST, NOW),
+            "ntf_legacy",
+            &result.key,
+            result.content,
+        )
+        .unwrap()
+        .unwrap();
+        edit(Edit {
+            title: Some("Next release".into()),
+            ..Edit::default()
+        });
+        let old = db.needs_you().unwrap().pop().unwrap();
+        db.reconcile_mission_results(HOST, NOW, |_, _| false)
+            .unwrap();
+        assert!(db.needs_you().unwrap().is_empty(), "{change}");
+        cannot_archive(&db, &m.id, &old);
+    }
+}
+
+// [missions.stop] [missions.limit] One edit records all settings in one decision.
+#[test]
+fn one_edit_records_scope_and_both_limits() {
+    let db = store();
+    let m = start(&db, "combined");
+    let edit = Edit {
+        title: Some("Next release".into()),
+        require_checks: Some(vec!["dns".into()]),
+        max_workers: Some(2),
+        limit: Some(Limit::Fuel(800)),
+        auto_stop: Some(AutoStop::WhenDone {
+            max_checks: Some(Bound::Set(3)),
+            until: None,
+        }),
+        ..Edit::default()
+    };
+    db.edit_mission_checks(&m, &edit, &pins(), NOW).unwrap();
+    let decision = db.mission_log(&m.id, 1).unwrap().remove(0);
+    assert_eq!(decision.kind, EntryKind::Decision);
+    assert!(scope_change(&decision.text));
+    assert!(Limit::is_logged(&decision.text));
+    assert!(AutoStop::is_logged(&decision.text));
+}
+
+// [missions.stop] [queue.changed] Only a person's edit resets auto-stop.
+#[test]
+fn startup_retires_a_stop_after_a_person_changes_auto_stop() {
+    for failed in [true, false] {
+        for policy in [
+            None,
+            Some(StopPolicy {
+                max_checks: Some(2),
+                until: None,
+            }),
+        ] {
+            let db = store();
+            let m = start(&db, if failed { "failed" } else { "finished" });
+            let initial = AutoStop::when_done(StopPolicy::default());
+            db.edit_mission(
+                &m.id,
+                &Edit {
+                    auto_stop: Some(initial),
+                    ..Edit::default()
+                },
+                Author::Person,
+                None,
+                NOW,
+            )
+            .unwrap();
+            let (m, result) = stop_for_review(&db, failed);
+            let words = AutoStop::logged_policy(policy);
+            let add = |author, kind, text: &str| {
+                db.write_missions(|c| append(c, &m.id, &line(author, kind, text), NOW))
+                    .unwrap()
+            };
+            add(Author::Person, EntryKind::Note, &words);
+            add(
+                Author::Person,
+                EntryKind::Decision,
+                &format!("Told w1: {words}"),
+            );
+            add(
+                Author::Person,
+                EntryKind::Decision,
+                "Told w1: Check this. Changed the folder.",
+            );
+            add(Author::Chat, EntryKind::Decision, &words);
+            add(Author::Person, EntryKind::Decision, "Changed the title.");
+            let recover = |read_ahead| {
+                db.reconcile_mission_results(HOST, NOW, |_, history| match history {
+                    StopHistory::Finished(seqs) => seqs.iter().any(|&seq| Some(seq) != read_ahead),
+                    StopHistory::Failed(_) => false,
+                })
+                .unwrap()
+            };
+            recover(None);
+            assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+            // Older daemons changed the policy without touching done or the notice.
+            db.write_missions(|c| set_auto_stop(c, &m.id, policy))
+                .unwrap();
+            let seq = add(
+                Author::Person,
+                EntryKind::Decision,
+                &format!("Changed the title. {words}"),
+            );
+            if !failed {
+                recover(Some(seq));
+                assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&result));
+            }
+            recover(None);
+            assert!(
+                db.needs_you().unwrap().is_empty(),
+                "failed={failed}, policy={policy:?}"
+            );
+            cannot_archive(&db, &m.id, &result);
+        }
+    }
+}
+
 // [missions.stop] [work.request]
 #[test]
 fn startup_keeps_a_failure_for_a_review_with_open_work() {
@@ -2202,24 +2414,42 @@ fn resuming_and_pausing_before_the_next_look_retires_success() {
 // [missions.stop] [queue.changed]
 #[test]
 fn a_late_report_retires_the_result_but_a_replayed_entry_does_not() {
-    for author in [Author::Worker, Author::Chat] {
+    for (author, session, key) in [
+        (Author::Worker, Some("w1"), "next"),
+        (Author::Chat, Some("chat"), "next"),
+        (Author::Vapor, None, "no-chat"),
+    ] {
         for kind in [EntryKind::Problem, EntryKind::Result] {
             let db = store();
             let m = start(&db, "finished");
             let mut issue = line(author.clone(), kind, "Build failed.");
-            issue.session = Some(if author == Author::Chat { "chat" } else { "w1" }.into());
+            issue.session = session.map(str::to_owned);
             issue.key = Some("first".into());
             db.add_to_mission(&m.id, &issue, NOW).unwrap();
             let (stopped, old) = stop_for_review(&db, false);
             db.add_to_mission(&m.id, &issue, NOW + 1).unwrap();
             assert_eq!(db.mission_record(&m.id).unwrap().unwrap(), stopped);
             assert_eq!(db.needs_you().unwrap(), std::slice::from_ref(&old));
-            issue.key = Some("next".into());
+            issue.key = Some(key.into());
             db.add_to_mission(&m.id, &issue, NOW + 2).unwrap();
             assert!(db.needs_you().unwrap().is_empty());
             cannot_archive(&db, &m.id, &old);
         }
     }
+}
+
+// [queue.changed] [missions.stop]
+#[test]
+fn a_returned_message_retires_success_before_the_next_look() {
+    let db = store();
+    let (m, old) = stop_for_review(&db, false);
+    let mut notify = step(&m);
+    notify.done = true;
+    notify
+        .messages
+        .push(("missing".into(), "Build passed.".into()));
+    assert!(db.step_mission(HOST, &notify, NOW).unwrap());
+    cannot_archive(&db, &m.id, &old);
 }
 
 // [queue.changed] [missions.stop]

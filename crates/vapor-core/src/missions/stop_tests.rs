@@ -955,6 +955,39 @@ fn archiving_auto_stop_mission_comes_to_rest_clears_outcome_and_ignores_stale_ex
     assert_eq!(bed.view().look(), None);
 }
 
+// [missions.stop] Only an edit to the policy can clear its pending question.
+#[test]
+fn a_worker_instruction_cannot_dismiss_the_auto_stop_question() {
+    let mut bed = Bed::new(StopPolicy {
+        max_checks: Some(1),
+        until: None,
+    });
+    bed.wait(120);
+    bed.answer_turn("Waiting for the build.", false, 15 * MINUTE, vec![]);
+    assert_eq!(bed.asks[0].key, STOP_LIMIT);
+    for text in [
+        "Told w1: Turned auto-stop off.",
+        "w2 starts with Check the log. Set auto-stop when done.",
+    ] {
+        bed.push_entry(Author::Person, EntryKind::Decision, text, None);
+        bed.look();
+        assert_eq!(bed.asks.len(), 1, "{text}");
+        assert_eq!(bed.manager.stop.checks, 1);
+    }
+
+    bed.mission.auto_stop = Some(StopPolicy::default());
+    let edit = AutoStop::logged_policy(bed.mission.auto_stop);
+    bed.push_entry(
+        Author::Person,
+        EntryKind::Decision,
+        &format!("Changed the title. {edit}"),
+        None,
+    );
+    bed.look();
+    assert!(bed.asks.is_empty());
+    assert_eq!(bed.manager.stop.checks, 0);
+}
+
 #[test]
 fn chat_brief_and_tightening_edits_do_not_reset_check_counter() {
     let mut bed = Bed::new(StopPolicy {

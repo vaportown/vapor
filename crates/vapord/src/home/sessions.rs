@@ -1263,7 +1263,7 @@ fn said(task: &TaskRecord) -> &str {
         CallingTools,
         Compacting,
     ];
-    match &*task.headline {
+    match vapor_proto::home::session_message(&task.headline) {
         "Ready" => "",
         said if said.starts_with("Running on ") => "",
         // The live row names the next login as soon as there is one.

@@ -961,6 +961,23 @@ pub enum LineKind {
 
 // ---- Needs you ----
 
+/// [queue.unsure] Older wrappers use the same placeholder for menus and
+/// questions. Omit it from session summaries, including saved headlines.
+pub fn session_message(message: &str) -> &str {
+    let text = message.trim();
+    if matches!(
+        text,
+        "Waiting for your answer"
+            | "A question is waiting for you."
+            | "Check the session for a request"
+    ) || text.eq_ignore_ascii_case("dialog open")
+    {
+        ""
+    } else {
+        message
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NeedKind {

@@ -939,6 +939,11 @@ impl TaskStore {
                     (None, Some(detail)) => detail.clone(),
                     (None, None) => match state {
                         TaskState::Idle => "Ready".to_string(),
+                        // [queue.changed] A prompt ends even when the client
+                        // doesn't name the activity that follows it.
+                        TaskState::Working if task.attention.is_some() => {
+                            vapor_proto::LiveActivity::Working.label().into()
+                        }
                         _ => task.headline.clone(),
                     },
                 };
@@ -1843,6 +1848,7 @@ mod tests {
             .expect("working");
         assert_eq!(working.state, TaskState::Working);
         assert_eq!(working.attention, None, "answering clears needs you");
+        assert_eq!(working.headline, "Working");
 
         let idle = store
             .apply_pool_event(&status(SessionActivity::Idle, None, None), 220)

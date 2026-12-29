@@ -4107,6 +4107,27 @@ fn a_dialog_and_a_result_are_not_two_questions() {
     }
 }
 
+// [queue.first] [screen.widths]
+#[test]
+fn the_worker_and_mission_share_a_heading_before_the_task_wraps() {
+    let home = home([Need {
+        kind: NeedKind::CheckSession,
+        mission: Some("m-docs".into()),
+        ..need(
+            "dialog",
+            "w11 · Index the docs · Fix the release log",
+            "Open the session to review the prompt.",
+            Reply::Pane,
+        )
+    }]);
+    let queue = entered(&home);
+    let narrow = draw(&queue, &home, PHONE);
+    assert!(narrow.contains("▣ w11 · Index the docs |"), "{narrow}");
+    assert!(narrow.contains("Fix the release log"), "{narrow}");
+    let wide = draw(&queue, &home, WIDE);
+    assert!(wide.contains(&home.needs[0].from), "{wide}");
+}
+
 // [queue.first] [missions.list] [screen.tap] [screen.widths]
 #[test]
 fn a_mission_question_opens_its_own_details_without_starting_a_chat() {

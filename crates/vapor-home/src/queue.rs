@@ -617,12 +617,22 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
     });
     let cut = cut.filter(|text| text.width() < need.from.width());
     if let Some(first) = cut.filter(|_| most > 1 && cx.beside.is_none())
-        && let Some(begin) = wrap(&need.from, first.width(), 0).into_iter().next()
+        && let Some(mut begin) = wrap(&need.from, first.width(), 0).into_iter().next()
         && let Some(rest) = need.from.strip_prefix(&*begin)
-        && let Some(rest) = tiles::start(rest.trim_start(), cx.width.into(), 1).pop()
     {
-        *first = begin;
-        lines.push(row(need, Piece::new(Tone::Title, rest)));
+        // [queue.first] The line break separates the worker, mission, or task.
+        let mut rest = rest.trim_start();
+        if need.session.is_some() && need.mission.is_some() {
+            if let Some(heading) = begin.strip_suffix(" ·") {
+                begin.truncate(heading.len());
+            } else {
+                rest = rest.strip_prefix("· ").unwrap_or(rest);
+            }
+        }
+        if let Some(rest) = tiles::start(rest, cx.width.into(), 1).pop() {
+            *first = begin;
+            lines.push(row(need, Piece::new(Tone::Title, rest)));
+        }
     }
     lines
 }

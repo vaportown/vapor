@@ -180,6 +180,45 @@ fn labels(reply: &wire::Reply) -> Vec<&str> {
     }
 }
 
+// [queue.unsure] The session and its prompt can appear on separate screens.
+#[tokio::test]
+async fn session_summary_does_not_turn_a_dialog_into_a_question() {
+    let state = state();
+    session(&state, "s1").await;
+    for message in [
+        "Waiting for your answer",
+        "A question is waiting for you.",
+        "Check the session for a request",
+        "dialog open",
+        " Dialog Open ",
+    ] {
+        prompts(&state, "s1", Some(message));
+        let home = crate::home::read(&state);
+        assert_eq!(home.needs[0].kind, NeedKind::CheckSession);
+        assert_eq!(home.sessions[0].summary, "");
+        prompts(&state, "s1", None);
+        let resumed = crate::home::read(&state);
+        assert!(resumed.needs.is_empty());
+        assert_eq!(resumed.sessions[0].summary, "");
+    }
+}
+
+// [queue.changed] A working report can omit the next activity.
+#[tokio::test]
+async fn session_summary_drops_the_previous_prompt_when_work_resumes() {
+    let state = state();
+    session(&state, "s1").await;
+    prompts(&state, "s1", Some("Approve the build?"));
+    assert_eq!(
+        crate::home::read(&state).sessions[0].summary,
+        "Approve the build?"
+    );
+    prompts(&state, "s1", None);
+    let resumed = crate::home::read(&state);
+    assert!(resumed.needs.is_empty());
+    assert_eq!(resumed.sessions[0].summary, "");
+}
+
 #[tokio::test]
 async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     let state = state();
