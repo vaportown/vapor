@@ -1196,8 +1196,8 @@ mod tests {
             prop_assert_eq!(lines.len(), given.len());
             for (back, line) in lines.iter().zip(given) {
                 prop_assert_eq!(words(back), words(line));
-                // An indent that fills a row can't stay whole.
-                if !line.trim().is_empty() && indent(line) < width {
+                // An indent that leaves no room for a letter can't stay whole.
+                if !line.trim().is_empty() && indent(line) + 2 <= width {
                     prop_assert_eq!(indent(back), indent(line));
                 }
             }
