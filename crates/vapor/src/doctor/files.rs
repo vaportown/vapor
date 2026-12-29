@@ -4,16 +4,108 @@
 //! Which instructions and tools of a login differ from those of the person's first one.
 
 use super::Check;
+use std::io::ErrorKind;
 use std::path::Path;
 use vapor_core::usage_outlook::series;
+use vapor_os::private_file::file_identity;
 use vapor_proto::{AccountRecord, ProviderKind, Sharing};
 use vapor_providers::claude_auth::same_folder;
 use vapor_providers::sharing::{self, Own};
 
 /// `rows` are the logins of one client on this computer.
 pub(super) fn checks(rows: &[AccountRecord], home: &Path) -> Vec<Check> {
-    let checks = rows.iter().filter_map(|row| check(row, rows, home));
-    checks.flatten().collect()
+    let mut checks = readers(rows, home);
+    checks.extend(
+        rows.iter()
+            .filter_map(|row| check(row, rows, home))
+            .flatten(),
+    );
+    checks
+}
+
+const OVERRIDE: &str = "AGENTS.override.md";
+
+fn instructions(client: ProviderKind) -> &'static [&'static str] {
+    match client {
+        ProviderKind::Claude => &["CLAUDE.md"],
+        ProviderKind::Codex => &[OVERRIDE, "AGENTS.md"],
+        ProviderKind::Antigravity => &[],
+    }
+}
+
+// Vapor links the main instruction file before the first login has written one.
+// An absent override falls through. A broken override makes the source uncertain.
+fn absent(path: &Path, name: &str, row: &AccountRecord) -> bool {
+    let missing = |file: &Path| {
+        file.symlink_metadata()
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    };
+    if missing(path) {
+        return true;
+    }
+    name != OVERRIDE
+        && row.shared_with().is_some_and(|from| {
+            let from = Path::new(from);
+            let target = from.join(name);
+            from.is_dir() && path.read_link().is_ok_and(|link| link == target) && missing(&target)
+        })
+}
+
+/// [usage.same-files] Group the files on disk, even while a change waits for a session.
+/// Equal contents can be independent copies. A link can outlive a sharing choice.
+fn readers(rows: &[AccountRecord], home: &Path) -> Vec<Check> {
+    let mut checks = Vec::new();
+    let mut groups: Vec<((u64, u64), Vec<String>)> = Vec::new();
+    for row in rows {
+        let Some(folder) = sharing::folder(row, home) else {
+            continue;
+        };
+        for &name in instructions(row.provider) {
+            let path = folder.join(name);
+            let id = match path.metadata() {
+                Ok(meta) if meta.is_file() && meta.len() == 0 => continue,
+                Ok(meta) => file_identity(&meta),
+                Err(e) if e.kind() == ErrorKind::NotFound && absent(&path, name, row) => continue,
+                Err(_) => None,
+            };
+            let login = &row.id.0;
+            let Some(id) = id else {
+                checks.push(Check::warn(
+                    "logins",
+                    format!("Vapor couldn't identify {name} for {login}."),
+                    "Check that the file or its link leads to a regular file you can read.",
+                ));
+                break;
+            };
+            if rows.len() == 1 {
+                if name == OVERRIDE {
+                    checks.push(Check::fine("logins", format!("{login} uses {OVERRIDE}.")));
+                }
+                break;
+            }
+            let reader = format!("{login} ({name})");
+            if let Some((_, group)) = groups.iter_mut().find(|(key, _)| *key == id) {
+                group.push(reader);
+            } else {
+                groups.push((id, vec![reader]));
+            }
+            break;
+        }
+    }
+    let count = groups.len();
+    for (index, (_, group)) in groups.into_iter().enumerate() {
+        let logins = series(&group);
+        let verb = if group.len() == 1 { "uses" } else { "use" };
+        let says = if count > 1 {
+            format!("{logins} {verb} instruction file {} of {count}.", index + 1)
+        } else if group.len() > 1 {
+            format!("{logins} point to the same instruction file.")
+        } else {
+            format!("Vapor found an instruction file for {logins}.")
+        };
+        checks.push(Check::fine("logins", says));
+    }
+    checks
 }
 
 fn check(row: &AccountRecord, rows: &[AccountRecord], home: &Path) -> Option<Vec<Check>> {
@@ -27,7 +119,9 @@ fn check(row: &AccountRecord, rows: &[AccountRecord], home: &Path) -> Option<Vec
         } else {
             String::new()
         };
-        let says = format!("{id} is separate. No session moves there or away.{own}");
+        let says = format!(
+            "{id} is separate. Vapor skips automatic switches and shared guidance for this login.{own}"
+        );
         return Some(vec![Check::fine("logins", says)]);
     }
     let from = sharing::giver(row, rows, home)?;
@@ -55,6 +149,14 @@ fn check(row: &AccountRecord, rows: &[AccountRecord], home: &Path) -> Option<Vec
             return Some(vec![Check::fine("logins", says)]);
         }
         _ => {}
+    }
+    // The older comparison reads both sides. Never compare a regular file with a pipe.
+    if instructions(row.provider).iter().any(|name| {
+        [&folder, &from]
+            .iter()
+            .any(|root| root.join(name).metadata().is_ok_and(|m| !m.is_file()))
+    }) {
+        return None;
     }
     let has = sharing::own(row.provider, &folder, &from);
     if shares {
@@ -107,7 +209,7 @@ fn check(row: &AccountRecord, rows: &[AccountRecord], home: &Path) -> Option<Vec
         checks.push(Check::warn(
             "logins",
             format!("Files of {id} gave way to shared ones, and Vapor keeps them in {aside}."),
-            "Take out what you need, and delete that folder.",
+            "Keep that folder while you compare the saved files with the shared ones.",
         ));
     }
     Some(checks)
@@ -217,6 +319,65 @@ mod tests {
         ("skills/plan/SKILL.md", "First."),
     ];
 
+    // [usage.same-files]
+    #[test]
+    fn instruction_files_group_readers_by_identity_and_respect_codex_overrides() {
+        let rules = [("AGENTS.md", "Private text.")];
+        let mut bed = Bed::new(ProviderKind::Codex, &rules, &rules);
+        let home = bed.home.path();
+        for id in ["c", "d"] {
+            let mut row = bed.rows[1].clone();
+            row.id.0 = format!("codex:{id}");
+            row.config_dir = Some(home.join(id).to_str().unwrap().into());
+            bed.rows.push(row);
+            bed.write(id, &[]);
+        }
+        let source = bed.first().join("AGENTS.md");
+        fs::hard_link(&source, home.join("c/AGENTS.md")).unwrap();
+        vapor_os::update::symlink(&source, &home.join("d/AGENTS.override.md")).unwrap();
+        bed.write("work", &[("AGENTS.override.md", "")]);
+        let shown = bed.says();
+        let shared = shown.lines().find(|line| line.contains("codex:a")).unwrap();
+        for name in ["codex:c", "codex:d", "AGENTS.md", "AGENTS.override.md"] {
+            assert!(shared.contains(name), "{shown}");
+        }
+        assert!(!shared.contains("codex:b"));
+        assert!(shown.lines().any(|line| line.contains("codex:b")
+            && line.contains("AGENTS.md")
+            && !line.contains("override")));
+        assert!(!shown.contains("Private text") && !shown.contains('@'));
+        assert_eq!(
+            fs::read_link(home.join("d/AGENTS.override.md")).unwrap(),
+            source
+        );
+    }
+
+    // [usage.same-files]
+    #[test]
+    fn missing_instructions_are_quiet_and_bad_links_do_not_expose_their_target() {
+        let mut bed = Bed::new(ProviderKind::Codex, &[], &[]);
+        bed.share();
+        assert!(bed.says().is_empty());
+        bed.rows.truncate(1);
+        bed.write(".codex", &[("AGENTS.md", "Private.")]);
+        assert!(bed.says().is_empty());
+        let link = bed.first().join("AGENTS.override.md");
+        let target = bed.home.path().join("private-name");
+        vapor_os::update::symlink(&target, &link).unwrap();
+        for directory in [false, true] {
+            if directory {
+                fs::create_dir(&target).unwrap();
+            }
+            let shown = bed.says();
+            for expected in ["⚠", "codex:a", "AGENTS.override.md"] {
+                assert!(shown.contains(expected), "{shown}");
+            }
+            for private in ["private-name", "Private.", "AGENTS.md"] {
+                assert!(!shown.contains(private), "{shown}");
+            }
+        }
+    }
+
     #[test]
     fn a_login_with_other_files_is_named_with_what_differs() {
         let choose = "Open claude:b under Usage in Vapor, and choose Share or Keep separate.";
@@ -237,19 +398,18 @@ mod tests {
             let mut bed = Bed::new(ProviderKind::Claude, RULES, work);
             let shown = bed.says();
             assert!(shown.contains(says) && shown.contains(choose), "{shown}");
-            assert!(
-                !shown.contains("claude:a") && !shown.contains('@'),
-                "{shown}"
-            );
+            assert!(!shown.contains('@'), "{shown}");
             // The person decided that it stays like this.
             bed.decide(Sharing::Kept);
             let shown = bed.says();
             assert!(shown.contains(says) && !shown.contains(choose), "{shown}");
             bed.share();
-            assert_eq!(
-                bed.says(),
-                Bed::new(ProviderKind::Claude, RULES, RULES).says()
+            let linked = bed.says();
+            assert!(
+                !linked.contains(choose) && !linked.contains("⚠"),
+                "{linked}"
             );
+            assert_ne!(linked, Bed::new(ProviderKind::Claude, RULES, RULES).says());
         }
         let settings = r#"{"permissions": {"deny": ["Bash(rm:*)"]}}"#;
         let bed = Bed::new(ProviderKind::Claude, &[], &[("settings.json", settings)]);
@@ -264,11 +424,14 @@ mod tests {
     }
 
     #[test]
-    fn a_login_that_shares_is_named_only_for_what_it_has_alone() {
+    fn a_login_that_shares_lists_the_readers_and_only_warns_about_differences() {
         let mut bed = Bed::new(ProviderKind::Claude, RULES, &[("CLAUDE.md", "Work.")]);
         bed.share();
-        let nothing = bed.says();
-        assert!(!nothing.contains("claude:b"), "{nothing}");
+        let shared = bed.says();
+        assert!(
+            shared.contains("claude:b") && !shared.contains("⚠"),
+            "{shared}"
+        );
         let servers = r#"{"mcpServers": {"notes": {"env": {"KEY": "secret"}}}}"#;
         bed.write(
             "work",
@@ -286,7 +449,10 @@ mod tests {
         ] {
             assert!(shown.contains(says), "{shown}");
         }
-        assert!(!shown.contains("secret"), "{shown}");
+        assert!(
+            !shown.contains("secret") && !shown.contains("delete"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -313,6 +479,8 @@ mod tests {
         let says = "claude:b uses the instructions and tools in ~/.claude once no session runs \
                     there.";
         assert!(bed.says().contains(says), "{}", bed.says());
+        let together = |line: &str| line.contains("claude:a") && line.contains("claude:b");
+        assert!(!bed.says().lines().any(together));
         bed.share();
         bed.decide(Sharing::Kept);
         let back = "gets its own instructions and tools back once no session runs there.";
@@ -322,8 +490,11 @@ mod tests {
             bed.says()
         );
         bed.decide(Sharing::Separate);
-        let separate = format!("claude:b is separate. No session moves there or away. It {back}");
+        let separate = format!(
+            "claude:b is separate. Vapor skips automatic switches and shared guidance for this login. It {back}"
+        );
         assert!(bed.says().contains(&separate), "{}", bed.says());
+        assert!(bed.says().lines().any(together));
 
         bed.decide(Sharing::With(first.to_str().unwrap()));
         fs::rename(&first, bed.home.path().join("away")).unwrap();
