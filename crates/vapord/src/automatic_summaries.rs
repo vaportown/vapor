@@ -16,7 +16,9 @@ use axum::{
 };
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-use vapor_proto::chapters::{ChapterQuery, FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN};
+use vapor_proto::chapters::{
+    ChapterQuery, FAILED_TURN, INTERRUPTED_TURN, OVERSIZED_TURN, SummaryObservation,
+};
 use vapor_providers::mission_routing::SummaryCheck;
 use vapor_search::{SearchIndex, history};
 use vapor_store::{
@@ -638,7 +640,6 @@ async fn advance(
         earlier: None,
     };
     let (binding, sid) = chapters::binding(state, &q).await.ok()??;
-    use vapor_proto::chapters::SummaryObservation;
     let Some(wrapper) = binding.wrapper.as_deref() else {
         return Some(Progress::Done);
     };
@@ -718,16 +719,7 @@ async fn advance(
     {
         Ok(outcome) if n + 1 < rows.len() => (Progress::Next, outcome),
         Ok(outcome) => (Progress::CaughtUp, outcome),
-        Err("budget") => (Progress::Capacity, SummaryObservation::WaitingForFuel),
-        Err("price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED) => {
-            (Progress::Capacity, SummaryObservation::Unavailable)
-        }
-        Err("login" | "capacity" | "meter") => {
-            (Progress::Capacity, SummaryObservation::WaitingForCapacity)
-        }
-        Err("model") => (Progress::Capacity, SummaryObservation::WaitingForModel),
-        Err("source" | "predecessor") => return None,
-        Err(_) => (Progress::Done, SummaryObservation::Unavailable),
+        Err(reason) => after_failure(reason)?,
     };
     state
         .summary_checks()
@@ -736,6 +728,22 @@ async fn advance(
         crate::home::sessions::summarized(state, &w.record).await;
     }
     Some(progress)
+}
+
+// The turn keeps its place in the queue only for a reason named here.
+fn after_failure(reason: &str) -> Option<(Progress, SummaryObservation)> {
+    Some(match reason {
+        "budget" => (Progress::Capacity, SummaryObservation::WaitingForFuel),
+        "price" | QUOTE_UNAVAILABLE | QUOTE_EXCEEDED => {
+            (Progress::Capacity, SummaryObservation::Unavailable)
+        }
+        "login" | "capacity" | "credits" | "meter" => {
+            (Progress::Capacity, SummaryObservation::WaitingForCapacity)
+        }
+        "model" => (Progress::Capacity, SummaryObservation::WaitingForModel),
+        "source" | "predecessor" => return None,
+        _ => (Progress::Done, SummaryObservation::Unavailable),
+    })
 }
 
 // A failed price lookup must stay retryable. Only a definite above-cap
@@ -903,6 +911,23 @@ fn unfinished_private_or_inconsistent_metadata_cannot_enroll_a_turn() {
         outcome(&json!({"action":"suppress","status":"Failed"})),
         None
     );
+}
+
+#[test]
+fn a_turn_keeps_its_place_while_no_login_can_write() {
+    for reason in ["login", "capacity", "credits", "meter"] {
+        assert!(
+            matches!(
+                after_failure(reason),
+                Some((Progress::Capacity, SummaryObservation::WaitingForCapacity))
+            ),
+            "{reason}"
+        );
+    }
+    assert!(matches!(
+        after_failure("unqualified"),
+        Some((Progress::Done, SummaryObservation::Unavailable))
+    ));
 }
 
 #[test]
