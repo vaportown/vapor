@@ -3168,6 +3168,7 @@ impl Screen {
         if let Did::And(then) | Did::Letter(Some(then)) = did {
             match then {
                 Then::Detail(id) => self.read_session(id),
+                Then::ReadMessage { session, request } => self.read_from(session, Some(request)),
                 Then::Ask(request) => self.ask(part, request),
                 Then::Focus(which) => {
                     self.set_fold(which, false);

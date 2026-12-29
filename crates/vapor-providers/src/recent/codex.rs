@@ -4,7 +4,7 @@
 //! Codex writes a row for each item of a conversation when the item is complete.
 
 use super::{Shelf, came_back, doing, edited, printed, unified, unsuccessful, whole};
-use crate::codex::extract_text_content;
+use crate::codex::{extract_text_content, recent_answer};
 use crate::questions::available;
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
@@ -91,13 +91,27 @@ fn script(item: &Value) -> String {
 
 fn item(shelf: &mut Shelf, item: &Value) {
     let text = |key: &str| item[key].as_str().unwrap_or_default();
-    let content = |user| extract_text_content(&item["content"], user).unwrap_or_default();
+    let content = &item["content"];
     match text("type") {
-        "UserMessage" if available(item) => shelf.words(MomentKind::Asked, &content(true)),
-        "AgentMessage" if text("phase") == "commentary" => {
-            shelf.words(MomentKind::Update, &content(false));
+        "UserMessage" if available(item) => {
+            shelf.words(
+                MomentKind::Asked,
+                &extract_text_content(content, true).unwrap_or_default(),
+            );
         }
-        "AgentMessage" => shelf.words(MomentKind::Said, &content(false)),
+        "AgentMessage" => {
+            let kind = if text("phase") == "commentary" {
+                MomentKind::Update
+            } else {
+                MomentKind::Said
+            };
+            let words = if shelf.reading == super::Reading::Receipt {
+                extract_text_content(content, false)
+            } else {
+                recent_answer(content)
+            };
+            shelf.words(kind, &words.unwrap_or_default());
+        }
         "Reasoning" => {
             // Only the public summary on a completed item. The provider may
             // omit it entirely. Never fall back to raw or encrypted content.

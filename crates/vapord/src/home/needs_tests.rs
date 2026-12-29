@@ -952,12 +952,15 @@ async fn only_the_current_client_question_can_receive_a_choice() {
         activity: SessionActivity::NeedsYou,
         attention: Some(TaskAttention {
             kind: AttentionKind::Question,
-            message: "A question is waiting.".into(),
+            // An older wrapper reports the same words for an unidentified dialog.
+            message: "Waiting for your answer".into(),
             since_secs: 1,
         }),
         detail: None,
     });
     let initial = read(&state).remove(0);
+    assert_eq!(initial.reply, wire::Reply::Pane);
+    assert!(initial.text.contains("session"), "{}", initial.text);
     let path = "/v2/question/timed";
     let report = json!({"session_id":"q1", "instance":INSTANCE, "form":{
         "id":1,"original":"Which target?", "input":{"choices":["Desktop","Phone"]}

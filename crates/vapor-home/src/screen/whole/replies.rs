@@ -547,6 +547,141 @@ fn session_detail_takes_a_question_to_its_own_editor_without_answering() {
     assert!(text(&mut screen).contains("Follow up later"));
 }
 
+// [queue.changed] [sessions.open] Reading a notification must never turn
+// into composing a reply, even when the session starts taking input again.
+#[test]
+fn notification_context_keeps_the_session_draft_out_of_the_request_reader() {
+    for (idle, finished) in [(true, false), (false, false), (true, true)] {
+        let mut home = sample::busy();
+        let id = "s2";
+        let session = home.sessions.iter_mut().find(|s| s.id == id).unwrap();
+        session.client = Client::Codex;
+        session.state = SessionState::NeedsYou;
+        let need = home
+            .needs
+            .iter()
+            .find(|n| n.session.as_deref() == Some(id))
+            .unwrap();
+        let version = queue::version(need);
+        let mut screen = opened(home.clone(), true, 60, 22);
+        screen.frame();
+        screen.read_session(id.into());
+        screen.input(Input::Paste("Keep this draft".into()), 1_000);
+        press(&mut screen, Code::Esc, 2_000);
+        screen.read_from(id.into(), Some(version));
+        let reading = text(&mut screen);
+        screen.input(Input::Paste("unrelated paste".into()), 3_000);
+        press(&mut screen, Code::Char('x'), 3_100);
+
+        home.needs.clear();
+        home.version += 1;
+        let session = home.sessions.iter_mut().find(|s| s.id == id).unwrap();
+        session.state = if idle {
+            SessionState::Done
+        } else {
+            SessionState::Working
+        };
+        let pane = session.place.clone();
+        if finished {
+            session.place = Place::Nowhere;
+        }
+        screen.daemon(all(home.clone()), 5_000);
+        screen.settle(6_000);
+        for (n, action) in actions(screen.effects()) {
+            assert!(matches!(action, SessionInput::Read { .. }));
+            screen.daemon(
+                FromDaemon::Reply(
+                    n,
+                    HomeReply::Input {
+                        offer: Box::new(offered(id, idle)),
+                    },
+                ),
+                6_500,
+            );
+        }
+        let ended = text(&mut screen);
+        assert!(ended.contains("This request changed or ended."), "{ended}");
+        assert!(!ended.contains("Archive"), "{ended}");
+        assert!(actions(press(&mut screen, Code::Enter, 8_000)).is_empty());
+        assert!(actions(control(&mut screen, 's', 9_000)).is_empty());
+        assert!(
+            reading.contains("Review request") && !reading.contains("Keep this draft"),
+            "{reading}"
+        );
+        assert!(
+            !ended.contains("↵ Send") && !ended.contains("↵ Queue"),
+            "{ended}"
+        );
+        press(&mut screen, Code::Esc, 10_000);
+        if finished {
+            home.version += 1;
+            home.sessions.iter_mut().find(|s| s.id == id).unwrap().place = pane;
+            screen.daemon(all(home), 11_000);
+        }
+        screen.read_session(id.into());
+        let draft = text(&mut screen);
+        assert!(
+            draft.contains("Keep this draft") && !draft.contains("unrelated paste"),
+            "{draft}"
+        );
+    }
+}
+
+// [sessions.open] [queue.changed] An idle session can be archived from its
+// own detail. Its ended request cannot inherit that control or shortcut.
+#[test]
+fn notification_context_cannot_archive_the_idle_session() {
+    for cols in [40, 80, 120, 219] {
+        let mut screen = pinned(true, cols);
+        let tap = tap_words(screen.frame(), "Archive").unwrap();
+        press(&mut screen, Code::Esc, 1_000);
+        screen.read_from("s0".into(), Some(("expired".into(), "1".into())));
+        screen.settle(2_000);
+        assert!(tap_words(screen.frame(), "Archive").is_none());
+        screen.input(tap, 3_000);
+        let effects = screen.effects();
+        assert!(!effects.iter().any(|e| matches!(
+            e,
+            Effect::Ask(
+                _,
+                HomeRequest::ArchivePane { .. } | HomeRequest::Input { .. }
+            )
+        )));
+        assert_eq!(archive_key(&mut screen, 4_000), None);
+        assert_eq!(screen.reading_session(), Some("s0"));
+    }
+}
+
+// [sessions.open] Reading a new request doesn't cancel or repeat a delivery
+// that the person already submitted from the session.
+#[test]
+fn notification_context_keeps_checking_a_pending_reply() {
+    let mut screen = pinned(true, 60);
+    screen.input(Input::Paste("First draft".into()), 1_000);
+    let sent = actions(press(&mut screen, Code::Enter, 2_000));
+    let [(_, SessionInput::Send { input })] = &sent[..] else {
+        panic!("{sent:?}")
+    };
+    press(&mut screen, Code::Esc, 3_000);
+    screen.read_from("s0".into(), Some(("old request".into(), "1".into())));
+    screen.frame();
+    let checks = actions(screen.effects());
+    let [(n, SessionInput::Check { key, cancel: false })] = &checks[..] else {
+        panic!("{checks:?}")
+    };
+    assert_eq!(key.request_id, input.request_id);
+    receipt(&mut screen, *n, &key.request_id, Phase::Submitted, 4_000);
+    screen.settle(5_000);
+    assert!(actions(screen.effects()).is_empty());
+    press(&mut screen, Code::Esc, 6_000);
+    screen.read_session("s0".into());
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Submitted") && !shown.contains("First draft"),
+        "{shown}"
+    );
+}
+
 // [screen.guard] Closing a result does not approve the draft behind it.
 #[test]
 fn leaving_views_needs_a_fresh_enter_after_the_restored_draft_is_visible() {
