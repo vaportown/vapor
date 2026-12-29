@@ -885,6 +885,33 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         return nil
     }
 
+    /// Read one row as the program has it by now. The last rendered snapshot stays as it is.
+    func currentRow(_ row: Int) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed, let term = terminal, let y = UInt32(exactly: row) else { return nil }
+        var point = GhosttyPoint()
+        point.tag = GHOSTTY_POINT_TAG_VIEWPORT
+        var scalars = [UInt32](repeating: 0, count: 8)
+        var result: [String] = []
+        for x in 0..<geometry.cols {
+            point.value.coordinate = GhosttyPointCoordinate(x: x, y: y)
+            var cell = GhosttyGridRef()
+            guard ghostty_terminal_grid_ref(term, point, &cell) == GHOSTTY_SUCCESS else { return nil }
+            var count = 0
+            var read = ghostty_grid_ref_graphemes(&cell, &scalars, scalars.count, &count)
+            if read == GHOSTTY_OUT_OF_SPACE {
+                scalars = [UInt32](repeating: 0, count: count)
+                read = ghostty_grid_ref_graphemes(&cell, &scalars, scalars.count, &count)
+            }
+            guard read == GHOSTTY_SUCCESS else { return nil }
+            var text = ""
+            text.unicodeScalars.append(contentsOf: scalars[..<count].compactMap(Unicode.Scalar.init))
+            result.append(text)
+        }
+        return result
+    }
+
     // MARK: - Diagnostics & Testing Helpers
 
     public func plainTextLines() -> [String] {

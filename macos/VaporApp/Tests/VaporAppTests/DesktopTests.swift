@@ -251,10 +251,39 @@ final class DesktopTests: XCTestCase {
         try display(canvas)
         try click()
         XCTAssertEqual(sent, complete)
-        // [screen.tap] An animated sign on a different row must not swallow this press.
-        engine.writeVT(Data("\u{1b}[2;1H⡱".utf8))
-        try click()
-        XCTAssertEqual(sent, complete)
+        // [screen.tap] The sign of a running session must not swallow a press or the second one of a
+        // double click, on a different row or on this one.
+        for sign in ["\u{1b}[2;1H⡱", "\u{1b}[1;9H⡱", "\u{1b}[1;9H⡜"] {
+            engine.writeVT(Data(sign.utf8))
+            for _ in 0..<2 {
+                try click()
+                XCTAssertEqual(sent, complete)
+            }
+        }
+        for words in ["\u{1b}[1;9H2", "\u{1b}[1;9H仮", "\u{1b}[1;9He\u{301}", "\u{1b}[2K"] {
+            engine.writeVT(Data(words.utf8))
+            try click()
+            XCTAssertEqual(sent, "", "This row has different words by now")
+            try display(canvas)
+            try click()
+            XCTAssertEqual(sent, complete)
+        }
+    }
+
+    // A program that gets the click first would put the text where the person clicked.
+    func testClickFirstCommitsAnOpenComposition() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        try display(canvas)
+        canvas.setMarkedText("か🔎", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        XCTAssertFalse(canvas.hasMarkedText())
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 4))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 4))
+        XCTAssertEqual(sent, "か🔎\u{1b}[<0;3;1M\u{1b}[<32;5;1M\u{1b}[<0;5;1m")
     }
 
     func testPreeditSelectionUsesUTF16AndEndsOnCommit() throws {
@@ -365,6 +394,18 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(canvas.performKeyEquivalent(with: try key("v", code: 0x09, in: canvas)))
         XCTAssertEqual(sent, "pasted")
 
+        // On other layouts, too, the letter that Command gives counts. The key for a comma is W
+        // where only Command turns Dvorak into QWERTY.
+        sent = ""
+        actions = []
+        for (characters, code, plain) in [("v", 0x09, "\u{43c}"), ("v", 0x09, "k"), ("o", 0x1f, "\u{449}"),
+                                          ("w", 0x0d, ","), ("q", 0x0c, "'")] as [(String, UInt16, String)] {
+            XCTAssertTrue(canvas.performKeyEquivalent(with: try key(characters, code: code, in: canvas, withoutCommand: plain)))
+        }
+        XCTAssertFalse(canvas.performKeyEquivalent(with: try key(",", code: 0x2b, in: canvas, withoutCommand: "w")))
+        XCTAssertEqual(sent, "pastedpasted")
+        XCTAssertEqual(actions, ["rex", "close", "quit"])
+
         sent = ""
         for (characters, code, modifiers) in [
             ("s", 0x01, .command), ("a", 0x00, [.command, .shift]), ("c", 0x08, [.command, .shift]),
@@ -378,6 +419,8 @@ final class DesktopTests: XCTestCase {
         canvas.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0),
                              replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertFalse(canvas.performKeyEquivalent(with: selectAll))
+        XCTAssertFalse(canvas.performKeyEquivalent(with: try key("x", code: 0x07, in: canvas, withoutCommand: "q")))
+        XCTAssertEqual(actions, ["rex", "close", "quit"], "Command+X quit the app")
         XCTAssertTrue(canvas.hasMarkedText())
         canvas.unmarkText()
         window.makeFirstResponder(nil)
@@ -428,12 +471,70 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(pasteboard.string(forType: .html), "An editor would paste the older text")
     }
 
+    // [screen.select] The real screen gets the drag and puts the words on the pasteboard.
+    func testTextSelectedInTheRealScreenReachesThePasteboard() throws {
+        guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_TERMINAL"] ?? "").isEmpty else {
+            return
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let program = folder.appendingPathComponent("program")
+        let source = #"""
+        #!/bin/sh
+        set -eu
+        cd "$(dirname "$0")"
+        unset VAPOR_HOME_TEST_SAVED
+        export VAPOR_HOME_TEST_ROLE="work 0"
+        exec "$VAPOR_MAC_TEST_TERMINAL" --exact the_program_in_the_terminal --nocapture
+        """#
+        try Data(source.utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: program.path)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { program.path }, openRexHandler: { false })
+        let owner = VaporPopoverController(daemonClient: client)
+        defer { owner.teardownTerminalNow(waitForExit: true) }
+        let terminal = owner.terminalView
+        terminal.pasteboard = pasteboard
+        let host = VaporPresentation(screen: owner, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        host.showPopover()
+        let engine = try XCTUnwrap(owner.engine)
+        awaitText("Describe the work", in: engine)
+        terminal.insertText("Review the upload test", replacementRange: NSRange(location: NSNotFound, length: 0))
+        awaitText("Review the upload test", in: engine)
+
+        let lines = engine.plainTextLines()
+        let row = try XCTUnwrap(lines.firstIndex { $0.contains("Review the upload test") })
+        let word = try XCTUnwrap(lines[row].range(of: "upload"))
+        let first = CGFloat(lines[row].distance(from: lines[row].startIndex, to: word.lowerBound))
+        try display(owner.view)
+        terminal.mouseDown(with: try mouse(.leftMouseDown, in: terminal, first, CGFloat(row)))
+        terminal.mouseDragged(with: try mouse(.leftMouseDragged, in: terminal, first + 5, CGFloat(row)))
+        terminal.mouseUp(with: try mouse(.leftMouseUp, in: terminal, first + 5, CGFloat(row)))
+        awaitText("6 letters", in: engine)
+        XCTAssertTrue(terminal.performKeyEquivalent(with: try key("c", code: 0x08, in: terminal)))
+        let deadline = Date().addingTimeInterval(5)
+        while pasteboard.string(forType: .string) == nil, Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(pasteboard.string(forType: .string), "upload")
+    }
+
     private func awaitText(_ text: String, in engine: GhosttyTerminalEngine,
                            file: StaticString = #filePath, line: UInt = #line) {
         let deadline = Date().addingTimeInterval(5)
-        while !engine.plainTextLines().joined(separator: "\n").localizedCaseInsensitiveContains(text) {
+        while true {
+            let shown = engine.plainTextLines().joined(separator: "\n")
+            if shown.localizedCaseInsensitiveContains(text) { return }
             if Date() >= deadline {
-                XCTFail("Missing fixture output", file: file, line: line)
+                XCTFail("Expected '\(text)' in:\n\(shown)", file: file, line: line)
                 return
             }
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
