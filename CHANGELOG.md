@@ -2,6 +2,21 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.20 (prerelease)
+
+- **Keep Claude Code working when another session asks it something.** Questions and replies from other sessions arrive as ordinary messages, also during a turn. Claude Code can move a running command to the background to read one sooner. The command keeps running. Vapor used to type these messages as `/btw`. That opened a side panel, held back everything after the current turn until someone pressed Esc, and kept the question out of the conversation.
+- **See which key closes a side panel.** If you open `/btw` in Claude Code and work waits behind it, Needs you asks you to press Esc in that session. If a side panel is open when you update, press Esc there, and the session moves to 0.8.20.
+- **Read the question first in Needs you.** The question and its answers come before the agent's latest update. Choose **Read message** to read a long update in full, and press Esc to return. If Vapor can't read what a client asks, Needs you says so and can show a possible question from the agent's latest message.
+- **Read an agent's transcript without side effects.** While one is open in Claude Code, Vapor types no message for the session, so the agent gets none of them. Messages arrive when you return to the main conversation. A question or reply from another session expires after two minutes. With the cursor in that agent's editor, the session can also move to another login at a usage limit.
+- **Tell Landing, Idle, and Done apart.** A session whose turn ended is Idle, and its pane stays open. Earlier versions called it done. Landing means that Vapor watches a pull request for it. Done appears after **Close finished sessions** closes a pane. Open a Done session to read the last answer from the saved conversation. There, Ctrl+A archives it, and Ctrl+R reopens it in Rex.
+- **Archive an idle session without leaving Vapor.** Open an Idle session, then tap **Archive** or press Ctrl+A to close its Rex pane. A draft, a running command, or an open watch can keep the pane open. Reopen the session from Closed. OpenCode sessions don't offer this.
+- **Find the steps that a reply left open.** When a reply lists unfinished steps, `vapor work` can keep up to six of them with the session. This covers Claude Code, Codex, Antigravity, and OpenCode. A suggestion grants no permission.
+- **Keep your request through an interruption.** In Claude Code, Codex, and Antigravity, a merge notice or a message from another session can interrupt the review of an answer. With **Continue incomplete turns** on, Vapor then checks your original request together with the replies.
+- **Close finished sessions in the background.** This starts off. With **Close finished sessions** on, Vapor can close the background Rex pane of a new Claude Code, Codex, or Antigravity session that you started in Vapor. The final answer has to begin with a sentence such as “All requested work is complete.” A model reviews the exchange, and the prompt has to stay empty for a minute. A draft, open work, or a pull request watch keeps the pane open. This needs **Continue incomplete turns**, which is on unless you turned it off.
+- **Get fewer questions about credentials.** When a session's own credentials show up in a worker's output, the mission's manager lets the worker go on, because they work only in that session's programs and only while it runs. For any other credential, it asks you to replace it if others can read the value.
+- **Share one preference with all your logins.** With `vapor guidance`, a session reads one instruction per topic, and an instruction for its project wins over a global one. Run `vapor guidance --for LOGIN` to preview what a login reads. A login that you keep separate reads none.
+- **Say once that a session may push.** If you already allowed a session to push or to open a draft, `vapor land preference` tells it to go on without asking again. A stopping point that you saved comes first.
+
 ## 0.8.19 (prerelease)
 
 - **Ask where a project lives without switching folders.** In Home, “Where did I put the Orchard checkout?” keeps your current folder. “Fix the path parser in Orchard” can select a trusted Orchard checkout.
