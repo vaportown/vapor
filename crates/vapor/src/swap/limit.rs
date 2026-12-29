@@ -247,8 +247,8 @@ pub(super) fn set_aside_keys(
 }
 
 impl Park {
-    // Enter on a picker, including Claude's offer of paid usage, belongs to the client. In its list
-    // of agents, Enter opens one.
+    // Enter on a picker, including Claude's offer of paid usage and its list of agents, belongs to
+    // the client.
     fn can_offer(view: &ScreenView, active: &LivePty) -> bool {
         (matches!(
             view.classification,

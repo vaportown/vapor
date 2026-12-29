@@ -608,7 +608,8 @@ impl crate::VtScreen {
                 .is_some_and(|(row, at)| begin_like(&lines[row][at..], &ELSEWHERE))
     }
 
-    /// Whether the keys go to the list of agents under that editor. Enter opens an agent there.
+    /// Whether the keys go to the list of agents under that editor. Enter opens the marked agent, or
+    /// the conversation itself.
     #[must_use]
     pub fn claude_lists_agents(&self) -> bool {
         self.claude_writes_elsewhere() && words_above_list(self, &self.visible_lines()).is_some()
@@ -1023,7 +1024,7 @@ fn own_words(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize, usize
 }
 
 /// The same while the cursor points at a row of the list of agents under the editor. `↓` leads
-/// there from an empty editor, and Enter opens an agent without leaving the list.
+/// there from the editor, and Enter opens an agent without leaving the list.
 fn words_above_list(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize, usize)> {
     let (row, col) = screen.cursor();
     let (top, bottom, _) = composer_bounds(lines)?;
@@ -1057,18 +1058,27 @@ fn words_from(
 /// one it is. Two kinds stay, because nobody may type there for the conversation: a message that
 /// comes back, and the hint of an editor that writes to somebody else. Once a limit has stopped the
 /// session, nothing is lost in that one either, and [`crate::VtScreen::claude_writes_elsewhere`]
-/// tells it apart.
+/// tells it apart. The cursor can be in the list of agents then. Its mark there belongs to no menu.
 pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
     let mut lines = screen.visible_lines();
+    let limited = || {
+        composer_bounds(&lines)
+            .is_some_and(|(top, bottom, _)| live_notice(&lines, top, bottom).is_some())
+    };
+    let ours = |words: &str| {
+        !begin_like(words, &COMES_BACK) && (!begin_like(words, &ELSEWHERE) || limited())
+    };
     if let Some((row, at)) = own_words(screen, &lines) {
-        let words = &lines[row][at..];
-        let limited = || {
-            composer_bounds(&lines)
-                .is_some_and(|(top, bottom, _)| live_notice(&lines, top, bottom).is_some())
-        };
-        if !begin_like(words, &COMES_BACK) && (!begin_like(words, &ELSEWHERE) || limited()) {
+        if ours(&lines[row][at..]) {
             lines[row].truncate(at);
         }
+    } else if let Some((row, at)) = words_above_list(screen, &lines)
+        && begin_like(&lines[row][at..], &ELSEWHERE)
+        && limited()
+    {
+        let listed = screen.cursor().0;
+        lines[row].truncate(at);
+        lines[listed] = lines[listed].replacen(POINTERS, " ", 1);
     }
     lines
 }

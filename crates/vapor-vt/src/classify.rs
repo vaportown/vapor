@@ -1937,13 +1937,13 @@ mod tests {
 
     /// Claude Code 2.1.358 after `↓ ↓ Enter`: an agent is open, and the cursor stays in the list of
     /// agents under the editor. `dot` marks the open one, which the platform decides.
-    fn in_the_list(editor: &str, notice: &str, dot: char) -> VtScreen {
+    fn in_the_list(last: &str, editor: &str, notice: &str, dot: char) -> VtScreen {
         let task = "Look for empty input";
         feed_screen(
             16,
             80,
             &format!(
-                "❯ Look for an empty input.\r\n\r\n⏺ Found no empty input.\r\n\r\n{} {task} ─\r\n\
+                "❯ Look for an empty input.\r\n\r\n{last}\r\n\r\n{} {task} ─\r\n\
                  ❯\u{a0}{editor}\r\n{}\r\n{notice}  ↑/↓ to select\r\n\r\n  ◯ main\r\n❯ {dot} \
                  general-purpose  {task}   14s · ↑ 52 tokens\r",
                 "─".repeat(57),
@@ -1958,6 +1958,8 @@ mod tests {
     fn the_list_of_agents_can_have_the_keys() {
         const LIMIT: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
                              Continuing automatically at 2am · esc to cancel\r\n";
+        const CREDITS: &str = "  Now using usage credits\r\n";
+        const DONE: &str = "⏺ Found no empty input.";
         let claude = ProviderKind::ClaudeCode;
         let hint = |words: &str| format!("\x1b[2m{words}\x1b[22m");
         for words in [
@@ -1965,20 +1967,51 @@ mod tests {
             "Message @gen…",
             "Message the team in builds…",
         ] {
-            for (notice, dot) in [("", '⏺'), (LIMIT, '⏺'), (LIMIT, '●')] {
-                let mut screen = in_the_list(&hint(words), notice, dot);
-                assert!(screen.claude_writes_elsewhere(), "{words:?}");
-                assert!(screen.claude_lists_agents(), "{words:?}");
-                assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
-                assert!(!has_empty_working_composer(claude, &screen), "{words:?}");
-                let mut resized = screen.clone();
-                resized.resize(16, 79);
-                screen.feed(b"\x1b[?2026h");
-                for unsure in [resized, screen] {
-                    assert!(!unsure.claude_writes_elsewhere(), "{words:?}");
-                    assert!(!unsure.claude_lists_agents(), "{words:?}");
+            for (notice, says, state) in [
+                ("", None, ClaudeCodeState::Unknown),
+                (
+                    LIMIT,
+                    Some(ClaudeLimitNotice::Refusal),
+                    ClaudeCodeState::ClientResetWait,
+                ),
+                (
+                    CREDITS,
+                    Some(ClaudeLimitNotice::UsageCredits),
+                    ClaudeCodeState::Unknown,
+                ),
+            ] {
+                for dot in ['⏺', '●'] {
+                    let mut screen = in_the_list(DONE, &hint(words), notice, dot);
+                    assert_eq!(classify_claude_code(&screen), state, "{words:?} {notice:?}");
+                    assert_eq!(screen.claude_limit_notice(), says, "{words:?} {notice:?}");
+                    let pays = says.is_some_and(ClaudeLimitNotice::using_credits);
+                    assert_eq!(screen.claude_rests_on_credits(), pays, "{words:?}");
+                    // It isn't the conversation's editor all the same.
+                    assert!(screen.claude_writes_elsewhere(), "{words:?}");
+                    assert!(screen.claude_lists_agents(), "{words:?}");
+                    assert!(!shows_draft(claude, &screen), "{words:?} {notice:?}");
+                    let rows = crate::client_rows(claude, &screen);
+                    assert!(
+                        !crate::menu_waits(claude, &rows, 80),
+                        "{words:?} {notice:?}"
+                    );
+                    assert!(!has_empty_working_composer(claude, &screen), "{words:?}");
+                    let mut resized = screen.clone();
+                    resized.resize(16, 79);
+                    screen.feed(b"\x1b[?2026h");
+                    for unsure in [resized, screen] {
+                        assert_eq!(classify_claude_code(&unsure), ClaudeCodeState::Unknown);
+                        assert_eq!(unsure.claude_limit_notice(), None, "{words:?}");
+                        assert!(!unsure.claude_writes_elsewhere(), "{words:?}");
+                        assert!(!unsure.claude_lists_agents(), "{words:?}");
+                    }
                 }
             }
+            // The open agent works. Its turn is no reason to move.
+            let works = in_the_list("✶ Looking… (11s · ↓ 19 tokens)", &hint(words), LIMIT, '⏺');
+            assert_eq!(classify_claude_code(&works), ClaudeCodeState::Working);
+            assert_eq!(works.claude_limit_notice(), None, "{words:?}");
+            assert!(!has_empty_working_composer(claude, &works), "{words:?}");
         }
         // No agent is open, somebody's words stand in the editor, or they could be somebody's.
         let hint_and_more = format!("{} now", hint("Message @reviewer…"));
@@ -1992,12 +2025,14 @@ mod tests {
             &format!("{}\r\n  Look again.", hint("Message @reviewer…")),
             "Message @general-purpose…",
         ] {
-            let screen = in_the_list(editor, LIMIT, '⏺');
+            let screen = in_the_list(DONE, editor, LIMIT, '⏺');
+            assert_eq!(classify_claude_code(&screen), ClaudeCodeState::Unknown);
+            assert_eq!(screen.claude_limit_notice(), None, "{editor:?}");
             assert!(!screen.claude_writes_elsewhere(), "{editor:?}");
             assert!(!screen.claude_lists_agents(), "{editor:?}");
         }
         // The cursor tells who has the keys. In the editor, it is the open agent.
-        let open = in_the_list(&hint("Message @reviewer…"), LIMIT, '⏺');
+        let open = in_the_list(DONE, &hint("Message @reviewer…"), LIMIT, '⏺');
         for (moved, elsewhere) in [
             ("\x1b[1C", false),
             ("\x1b[2C", false),

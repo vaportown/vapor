@@ -14234,6 +14234,10 @@ perl -0777 -e '
         screen: &'a str,
         /// Without it, the file has no row about the refusal.
         recorded: bool,
+        /// What the client's session file says by then.
+        status: &'a str,
+        /// What the client does after that. `refuses` and `says STATUS` write its files.
+        then: &'a str,
         /// One more login takes what Vapor types, and reaches its own limit before its client
         /// writes anything.
         refused: bool,
@@ -14255,6 +14259,8 @@ perl -0777 -e '
                 folder: None,
                 screen: samples::CLAUDE_IDLE,
                 recorded: true,
+                status: "idle",
+                then: "",
                 refused: false,
                 between: None,
                 next: "claude:b",
@@ -14298,11 +14304,8 @@ perl -0777 -e '
             ] {
                 fs::write(dir.join(name), frame).unwrap();
             }
-            let refusal = if self.recorded {
-                r#"echo '{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{"model":"<synthetic>","content":"You have reached a usage limit."}}' >> "$log""#
-            } else {
-                ""
-            };
+            let refusal = if self.recorded { "refuses" } else { "" };
+            let (status, then) = (self.status, self.then);
             let [first, limited, last] = ["first", "limited", "last"].map(|name| dir.join(name));
             write_executable_script(
                 &first,
@@ -14313,11 +14316,13 @@ set -eu
 [ "$1" = "--session-id" ]
 id=$2
 log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
+refuses() {{ echo '{{"type":"assistant","timestamp":"'"$({STAMP})"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"; }}
+says() {{ echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{here}","status":"'"$1"'"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"; }}
 cat '{before}' > "$log"
-now=$({STAMP})
 {refusal}
-echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{here}","status":"idle"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+says {status}
 cat '{screen}'
+{then}
 IFS= read -r unexpected || :
 exit 8
 "#
@@ -14490,56 +14495,93 @@ cat handoffs/* >> received 2>/dev/null || :
         assert!(!given.contains(TAKEN_BACK), "{start}");
     }
 
-    // [limit.switch]
-    /// The person looks at the transcript of an agent when Claude Code 2.1.358 reaches its limit.
-    /// The empty editor writes to that agent then, and the session goes on elsewhere all the same.
-    /// The client says so below the editor, or, before 2.1.332, only in its record. `↓ ↓ Enter`
-    /// opens an agent and leaves the cursor in the list under the editor.
-    fn real_pty_claude_limit_moves_a_session_whose_agent_is_open() {
-        const NOTICE: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
-                              Continuing automatically at 2am · esc to cancel\r\n";
-        let history = claude_turn("Look for an empty input.", 1);
+    /// Claude Code 2.1.358 with the transcript of an agent open. `notice` stands below its editor,
+    /// and the cursor is there or, after `↓ ↓ Enter`, in the list of agents.
+    fn claude_open_agent(notice: &str, in_list: bool) -> String {
         const HINT: &str = "\x1b[2mMessage @general-purpose…\x1b[22m";
         const FOCUSED: &str = "\x1b[7mM\x1b[27m\x1b[2message @general-purpose…\x1b[22m";
-        const MODE: &str = "⏵⏵ accept edits on (shift+tab to cycle) · ↓ to manage";
-        for (label, hint, notice, keys, pointer, cursor, recorded) in [
-            (
-                "open-agent-notice",
-                FOCUSED,
-                NOTICE,
-                MODE,
-                ' ',
-                "\x1b[4;3H",
-                false,
-            ),
-            ("open-agent-record", HINT, "", MODE, ' ', "\x1b[4;3H", true),
-            (
-                "open-agent-list",
-                HINT,
-                NOTICE,
-                "↑/↓ to select",
-                '❯',
-                "\r",
-                true,
-            ),
+        let (hint, keys, pointer, cursor) = if in_list {
+            (HINT, "↑/↓ to select", '❯', "\r")
+        } else {
+            let mode = "⏵⏵ accept edits on (shift+tab to cycle) · ↓ to manage";
+            (FOCUSED, mode, ' ', "\x1b[4;3H")
+        };
+        let task = "Look for empty input";
+        format!(
+            "\x1b[2J\x1b[H⏺ Found no empty input.\r\n\r\n{} {task} ─\r\n❯\u{a0}{hint}\r\n{}\r\n\
+             {notice}  {keys}\r\n\r\n  ◯ main\r\n{pointer} \
+             ⏺ general-purpose  {task}   14s · ↑ 52 tokens{cursor}",
+            "─".repeat(57),
+            "─".repeat(80),
+        )
+    }
+
+    /// Its words under that editor when the conversation itself has reached the limit.
+    const CLAUDE_LIMIT_BELOW: &str = "  ⚠ Usage limit reached · limit resets 2am\r\n    \
+                                      Continuing automatically at 2am · esc to cancel\r\n";
+
+    // [limit.switch]
+    /// The person looks at the transcript of an agent when Claude Code reaches its limit. The empty
+    /// editor writes to that agent then, and the session goes on elsewhere all the same. The client
+    /// says so below the editor, or, before 2.1.332, only in its record. A command or another agent
+    /// can go on in the background.
+    fn real_pty_claude_limit_moves_a_session_whose_agent_is_open() {
+        const BESIDE: &str = "\x1b]7501;state=working:id=b403snbxt\x07";
+        let history = claude_turn("Look for an empty input.", 1);
+        for (label, notice, in_list, recorded, status) in [
+            ("notice", CLAUDE_LIMIT_BELOW, false, false, "idle"),
+            ("record", "", false, true, "idle"),
+            ("list", CLAUDE_LIMIT_BELOW, true, true, "idle"),
+            ("list-record", "", true, true, "idle"),
+            ("list-beside", CLAUDE_LIMIT_BELOW, true, true, "busy"),
         ] {
-            let task = "Look for empty input";
-            let screen = format!(
-                "\x1b[2J\x1b[H⏺ Found no empty input.\r\n\r\n{} {task} ─\r\n❯\u{a0}{hint}\r\n{}\r\n\
-                 {notice}  {keys}\r\n\r\n  ◯ main\r\n{pointer} \
-                 ⏺ general-purpose  {task}   14s · ↑ 52 tokens{cursor}",
-                "─".repeat(57),
-                "─".repeat(80),
-            );
+            let beside = if status == "busy" { BESIDE } else { "" };
+            let screen = claude_open_agent(notice, in_list) + beside;
             let session = AtLimit {
                 screen: &screen,
                 recorded,
+                status,
                 ..AtLimit::after(&history)
             };
-            let (given, limits) = session.run(label);
+            let (given, limits) = session.run(&format!("open-agent-{label}"));
             assert_eq!(given, CONTINUE_PROMPT, "{label}");
             assert_eq!(limits, ["claude:a"], "{label}");
         }
+    }
+
+    // [limit.switch]
+    /// Claude Code leaves the words about a limit on the screen when it asks its model again, here
+    /// because an agent has ended. The transcript of an agent hides that turn. The session stays
+    /// until the model refuses once more.
+    fn real_pty_claude_words_of_an_old_limit_move_no_session_at_work_behind_an_open_agent() {
+        const NEWS: &str = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n\
+                            </task-notification>";
+        let mut history = claude_turn("Look for an empty input.", 1);
+        history.push(
+            serde_json::json!({"type":"assistant","isApiErrorMessage":true,
+            "error":"rate_limit","apiError":"usage_limit_reached",
+            "message":{"model":"<synthetic>","content":"You have reached a usage limit."}}),
+        );
+        history.extend(
+            [("enqueue", NEWS), ("dequeue", "")].map(|(operation, content)| {
+                serde_json::json!({"type":"queue-operation","operation":operation,
+                "sessionId":"SESSION","content":content})
+            }),
+        );
+        history.extend(claude_turn(NEWS, 0));
+        let screen = claude_open_agent(CLAUDE_LIMIT_BELOW, false);
+        let session = AtLimit {
+            screen: &screen,
+            recorded: false,
+            status: "busy",
+            then: "sleep 3\n: > refused-again\nrefuses\nsays idle",
+            takes: "[ -e refused-again ] || exit 4\nstty -echo\ncat idle\n\
+                    IFS= read -r line || exit 3\nprintf '%s' \"$line\" > received\n",
+            ..AtLimit::after(&history)
+        };
+        let (given, limits) = session.run("open-agent-old-words");
+        assert_eq!(given, CONTINUE_PROMPT);
+        assert_eq!(limits, ["claude:a"]);
     }
 
     /// Claude Code 2.1.357 goes on with paid credits and says so above its editor. A tool of
@@ -18887,6 +18929,7 @@ exec perl -e '
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
         real_pty_claude_limit_moves_a_session_whose_agent_is_open,
+        real_pty_claude_words_of_an_old_limit_move_no_session_at_work_behind_an_open_agent,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
         real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex,

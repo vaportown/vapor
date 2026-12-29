@@ -54,6 +54,27 @@ fn only_a_draft_keeps_a_session_with_an_open_agent_at_its_limit() {
     }
 }
 
+// [limit.switch] An agent or a command of the session goes on after the refusal. It holds the
+// session for a moment, and then the refusal counts, also with the cursor in the list of agents.
+#[test]
+fn work_beside_an_open_agent_holds_its_session_at_the_limit_for_a_moment() {
+    let wait = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
+    for frame in open_agent(CLAUDE_LIMIT_WAIT) {
+        let (mut client, _reader, _written, _) = idle_handoff_client();
+        client.draw(frame.as_bytes());
+        client.draw(b"\x1b]7501;state=working:id=b403snbxt\x07");
+        let limited = |client: &LivePty| is_limit_state(ScreenView::read(client).classification);
+        assert!(limited(&client).is_none(), "{frame:?}");
+        outlast(&client);
+        let view = ScreenView::read(&client);
+        assert_eq!(view.classification, wait, "{frame:?}");
+        assert!(view.elsewhere && client.limit_activity_allows(wait));
+        // The person answers a question of that work first.
+        client.draw(b"\x1b]7501;state=blocked:id=worker/1:kind=permission\x07");
+        assert!(limited(&client).is_none(), "{frame:?}");
+    }
+}
+
 // [limit.wait] The session's own login has room again. The words that go on with the turn wait
 // until the main conversation is back, because the agent would get them.
 #[test]

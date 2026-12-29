@@ -457,6 +457,12 @@ impl TurnTail {
                 .any(crate::claude::BackgroundWork::is_agent)
     }
 
+    /// Whether Claude's last turn broke off, at a refusal or another failure or because somebody
+    /// stopped it, and nothing has followed.
+    pub fn broke_off(&self) -> bool {
+        self.provider == ProviderKind::Claude && claude::broke_off(&self.records)
+    }
+
     /// When Claude's newest answer began, by its own clock, and the model that gives it.
     /// Nothing while a tool works for it.
     pub fn answer_without_tool(&self) -> Option<(u64, String)> {

@@ -571,6 +571,7 @@ proptest! {
 
     /// Whatever stands above it, an editor that writes to an open agent or to the person's team
     /// never reads as the empty editor of the conversation. The cursor can be in the list of agents.
+    /// A session at its limit can go on elsewhere from both, unless the agent works.
     #[test]
     fn an_editor_for_an_agent_or_the_team_never_reads_as_the_conversations_own(
         above in rows(40),
@@ -598,8 +599,12 @@ proptest! {
         let lines = screen.visible_lines();
         prop_assert!(screen.claude_writes_elsewhere(), "{:#?}", lines);
         prop_assert_eq!(screen.claude_lists_agents(), listed, "{:#?}", lines);
-        let empty = ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox);
-        prop_assert_ne!(classify(claude, &screen), empty, "{:#?}", lines);
+        let ScreenClassification::ClaudeCode(state) = classify(claude, &screen) else {
+            unreachable!()
+        };
+        prop_assert_ne!(state, ClaudeCodeState::EmptyInputBox, "{:#?}", lines);
+        let limited = matches!(state, ClaudeCodeState::ClientResetWait | ClaudeCodeState::Working);
+        prop_assert!(limited || !below.contains("Usage limit"), "{:?}: {:#?}", state, lines);
         prop_assert!(!has_empty_working_composer(claude, &screen), "{:#?}", lines);
     }
 

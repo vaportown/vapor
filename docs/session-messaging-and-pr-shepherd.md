@@ -74,7 +74,7 @@ Put flags before `--` when the message begins with a dash, as in `vapor msg send
 
 For `btw` and `urgent`, the host wakes the recipient when it queues a message. The wrapper can type into the first free editor it recognizes during a turn. It checks the full draft before pressing Enter. Both modes expire two minutes after the host queues the message, even if a side question falls back to a main prompt. The inbox records the outcome as `expired`. Use `--mode main` for work that can wait longer.
 
-Claude Code holds a message that arrives during a turn. Its model reads the message with the next tool result, or as the next prompt if the turn ends first. Vapor leaves Claude Code's own `/btw` to you. That command answers in a panel that keeps the keyboard until you close it, and the conversation sees neither the question nor the answer.
+Claude Code holds a message that arrives during a turn. Its model reads the message with the next tool result, or as the next prompt if the turn ends first. Claude Code can move a running command to the background so that the model reads the message sooner. The command keeps running. Vapor leaves Claude Code's own `/btw` to you. That command answers in a panel that keeps the keyboard until you close it, and the conversation sees neither the question nor the answer.
 
 If the host omits the deadline, the wrapper can limit only the time it holds a `btw` or `urgent` message. The wrapper applies [updates](../README.md#update) at an idle prompt.
 

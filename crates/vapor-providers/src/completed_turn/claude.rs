@@ -24,6 +24,7 @@ use crate::interrupted::{
     CONTINUE_PROMPT, WINDOW_MS, claude_failed, claude_refused, claude_transient,
     claude_turn_failure, record_ms,
 };
+use crate::stage::STOPPED;
 
 /// A kept row, and its number in the file.
 type Kept = (u64, Arc<str>);
@@ -172,8 +173,7 @@ impl Fold {
 
     /// One part of an answer, or the client's own record of a failed request.
     fn message(&mut self, row: &Value, line: &str) {
-        let failed = claude_failed(row) || row["message"]["model"] == "<synthetic>";
-        let kept = if failed {
+        let kept = if by_client(row) {
             self.keep_whole(line)
         } else {
             self.keep(row, true)
@@ -369,6 +369,22 @@ pub(crate) fn answer_without_tool(rows: &str) -> Option<(u64, String)> {
         }
     }
     began.filter(|_| open.is_empty())
+}
+
+/// Whether the last turn broke off, at a failure or because somebody stopped it, and nothing has
+/// followed. `rows` are kept ones, where the client's notes on a turn that ended are gone.
+pub(super) fn broke_off(rows: &str) -> bool {
+    (rows.lines().rev())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["type"] != HELD_ROW)
+        .is_some_and(|row| {
+            by_client(&row) || request_text(&row).is_some_and(|text| text.starts_with(STOPPED))
+        })
+}
+
+/// Whether the client wrote this message itself, such as a refusal, and no model did.
+fn by_client(row: &Value) -> bool {
+    claude_failed(row) || row["message"]["model"] == "<synthetic>"
 }
 
 /// The calls in this row that ask the person something, if there are any.
@@ -802,6 +818,78 @@ pub(super) mod tests {
         for next in [&taken_back[0], &job[1], &job[2]] {
             let rows = [request("Build it."), server_error(), next.clone()];
             assert_eq!(claude_turn_failure(&text(&rows)), None, "{rows:?}");
+        }
+    }
+
+    /// A notice on the screen can be older than the turn that runs. The rows tell.
+    #[test]
+    fn a_turn_that_broke_off_is_the_last_word_until_something_follows_it() {
+        let notes = [
+            system("informational", "Set to continue at 6pm."),
+            system("turn_duration", ""),
+        ];
+        let news = [
+            queue("enqueue", NOTICE),
+            queue("dequeue", ""),
+            request(NOTICE),
+        ];
+        let says = |stop: Value| part("m", stop, json!({"type": "text", "text": "I look."}));
+        let step = [call("b", "Bash", json!({})), result("b", "ok", json!("ok"))];
+        let stopped = |what: &str| {
+            let text = format!("{STOPPED}{what}]");
+            let mut row = request("");
+            row["message"]["content"] = json!([{"type": "text", "text": text}]);
+            row
+        };
+        let first = [refusal()];
+        for (broke_off, after) in [
+            (true, vec![]),
+            (true, notes.to_vec()),
+            // The client asks again with the news, and the limit still stands.
+            (true, [&news[..], &[refusal()], &notes].concat()),
+            (true, [&news[..], &[server_error()]].concat()),
+            (
+                true,
+                [&news[..], &[says(Value::Null), stopped("")]].concat(),
+            ),
+            (
+                true,
+                [&news[..], &step, &[stopped(" for tool use")]].concat(),
+            ),
+            (false, [&notes[..], &news[..1]].concat()),
+            (false, news[..2].to_vec()),
+            (false, news.to_vec()),
+            (false, [&news[..], &[says(Value::Null)]].concat()),
+            (false, [&news[..], &step[..1]].concat()),
+            (false, [&news[..], &step].concat()),
+            (
+                false,
+                [&news[..], &[says(json!("end_turn"))], &notes[1..]].concat(),
+            ),
+            (false, [&[stopped("")], &news[..1]].concat()),
+            (false, vec![request("Go on.")]),
+        ] {
+            for agent_runs in [false, true] {
+                let started = json!({"agentId": "one", "status": "async_launched"});
+                let agent = [
+                    call("a", "Agent", json!({})),
+                    result("a", "started", started),
+                ];
+                let before = &agent[..if agent_runs { 2 } else { 0 }];
+                let rows = [&[request("Build it.")], before, &first, &after].concat();
+                let kept = compact(&text(&rows)).unwrap();
+                assert!(kept.contains(HELD_ROW) || !agent_runs, "{kept}");
+                assert_eq!(super::broke_off(&kept), broke_off, "{kept}");
+                let again = compact(&kept).unwrap();
+                assert_eq!(super::broke_off(&again), broke_off, "{again}");
+            }
+        }
+        for rows in [
+            &[][..],
+            &[request("Build it.")],
+            &[request("Build it."), answer("Built.")],
+        ] {
+            assert!(!super::broke_off(&compact(&text(rows)).unwrap_or_default()));
         }
     }
 
