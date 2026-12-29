@@ -124,6 +124,11 @@ impl ReportedStatuses {
             .all(|record| record.status.activity == SessionActivity::Idle || record.modal_dialog)
     }
 
+    /// Whether the client itself waits at a dialog that it doesn't name.
+    pub(super) fn unnamed_dialog(&self) -> bool {
+        self.records.iter().any(|record| record.modal_dialog)
+    }
+
     /// [`Self::allows_limit_dialog`] once the limit menu has outlasted the grace period:
     /// running work no longer holds the session, but a permission, question, sign-in, or
     /// other specific block still does.
@@ -200,7 +205,7 @@ impl ReportedStatuses {
         // [queue.unsure] Prefer a question with text to the generic dialog.
         // A background sign-in or permission has its own timing and cannot
         // replace that dialog. Preserve the stable order among equal requests.
-        let dialog = self.records.iter().any(|record| record.modal_dialog);
+        let dialog = self.unnamed_dialog();
         self.records
             .iter()
             .min_by_key(|record| {

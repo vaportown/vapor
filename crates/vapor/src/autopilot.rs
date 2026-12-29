@@ -1349,13 +1349,15 @@ fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
+    /// Claude Code waits until the person closes the answer to `/btw`.
+    SideQuestion,
     Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
     pub(crate) fn kind(&self) -> AttentionKind {
         match self {
-            Self::Answer => AttentionKind::Question,
+            Self::Answer | Self::SideQuestion => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
@@ -1364,6 +1366,9 @@ impl ScreenQuestion {
         match self {
             Self::Answer => vapor_proto::CLIENT_QUESTION,
             Self::Permission(message) => message,
+            Self::SideQuestion => {
+                "Press Esc in this session to close its /btw panel. Its work waits until then."
+            }
         }
     }
 }
@@ -1564,7 +1569,7 @@ impl StatusTracker {
             return;
         }
         self.set_hold(Some(Status::needs_you(question.kind(), question.message())));
-        self.panel_question = question == ScreenQuestion::Answer;
+        self.panel_question = question.kind() == AttentionKind::Question;
     }
 
     /// The hold's kind, if one is set.
@@ -2231,6 +2236,8 @@ pub struct Inbox {
     unconfirmed: Option<InboxWrite>,
     /// The Vapor before this one didn't say which messages it had.
     unsure: bool,
+    /// The client that takes the messages, once [`Self::suit`] has told.
+    client: Option<vapor_proto::ProviderKind>,
 }
 
 #[cfg(test)]
@@ -2251,6 +2258,7 @@ impl Inbox {
             typing: None,
             unconfirmed: None,
             unsure: false,
+            client: None,
         }
     }
 
@@ -2315,6 +2323,28 @@ impl Inbox {
                 && received(&t.message.text)
         }) {
             self.settle(sent.message.id, InboxSettle::SENT);
+        }
+    }
+
+    /// Puts every waiting message the way `client` takes it. The daemon has done so already, but
+    /// the session can go on with another client before the message is typed.
+    pub(crate) fn suit(&mut self, client: vapor_proto::ProviderKind) {
+        self.client = Some(client);
+        for message in &mut self.waiting {
+            let mode = vapor_core::messaging::mode_in_session(
+                &message.id,
+                message.delivery_mode,
+                Some(client),
+                client.supports_btw(),
+            );
+            if mode != message.delivery_mode {
+                let line = message.text.strip_prefix("/btw ");
+                let line = line.unwrap_or(&message.text);
+                let line = line.strip_prefix(INBOX_PREFIX).unwrap_or(line);
+                message.text =
+                    vapor_core::messaging::format_wrapper_prompt(INBOX_PREFIX, line, mode);
+                message.delivery_mode = mode;
+            }
         }
     }
 
@@ -2718,6 +2748,11 @@ impl Inbox {
                             && typing.enters < INBOX_ENTER_ATTEMPTS
                             && now < typing.settle_by
                         {
+                            // Claude Code can be slow instead. It holds a message for the turn
+                            // that runs, and another Enter can send that at once and stop the turn.
+                            if working && self.client == Some(vapor_proto::ProviderKind::Claude) {
+                                return InboxAction::Nothing;
+                            }
                             self.unconfirmed = Some(typing.enter(now));
                             return InboxAction::Type(b"\r".to_vec());
                         }
@@ -7187,6 +7222,57 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_turn_of_claude_code_gets_one_enter_for_a_message() {
+        use vapor_proto::ProviderKind::{Claude, Codex};
+        let start = Instant::now();
+        let seen = |after, working, at_empty_prompt| Observed {
+            working,
+            at_empty_prompt,
+            ..quiet(start, after)
+        };
+        let tick = |inbox: &mut Inbox, seen: Observed| {
+            let draft = !seen.at_empty_prompt;
+            inbox.tick(seen, &TermModes::default(), &mut |_| draft)
+        };
+        let entered = |client| {
+            let mut inbox = Inbox::new(Pace::default());
+            let mut msg = message("msg/live", "Status?");
+            msg.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt;
+            inbox.offer(msg);
+            inbox.suit(client);
+            let typed = tick(&mut inbox, seen(Duration::ZERO, true, true));
+            assert!(matches!(typed, InboxAction::Type(_)));
+            assert_eq!(tick(&mut inbox, seen(ENTER_DELAY, true, false)), enter());
+            inbox
+        };
+        // The draft is still there when the client had time to take it.
+        let late = ENTER_DELAY + ANSWER_GRACE;
+        assert_eq!(tick(&mut entered(Codex), seen(late, true, false)), enter());
+        let settle_by = ENTER_DELAY + Pace::default().echo_grace() + Duration::from_secs(60);
+        for (after, working, empty, then) in [
+            // A client that stalled takes it at last.
+            (late * 4, true, true, settled("msg/live", InboxSettle::SENT)),
+            // The turn ends first, and so does the reason to wait.
+            (late * 4, false, false, enter()),
+            (
+                settle_by,
+                true,
+                false,
+                settled("msg/live", InboxSettle::LEFT_IN_EDITOR),
+            ),
+        ] {
+            let mut inbox = entered(Claude);
+            for wait in [late, late * 3] {
+                assert_eq!(
+                    tick(&mut inbox, seen(wait, true, false)),
+                    InboxAction::Nothing
+                );
+            }
+            assert_eq!(tick(&mut inbox, seen(after, working, empty)), then);
         }
     }
 

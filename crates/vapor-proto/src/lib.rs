@@ -62,10 +62,11 @@ impl ProviderKind {
         }
     }
 
-    /// Returns whether harnesses for this provider support `/btw` side-chat delivery.
+    /// Whether Vapor asks a session of this client on the side with `/btw`. Claude Code has the
+    /// command, but its panel holds the keyboard until the person closes it.
     #[must_use]
     pub const fn supports_btw(self) -> bool {
-        matches!(self, Self::Claude | Self::Codex | Self::Antigravity)
+        matches!(self, Self::Codex | Self::Antigravity)
     }
 
     /// Returns whether harnesses for this provider can run concurrently on one host

@@ -69,6 +69,43 @@ def in_the_list(home):
     home.check(len(home.app.tree()) <= 5, f"Vapor made more than three groups: {[name for _, name, _ in home.app.tree()]}")
 
 
+@journey("sessions.open", "sessions.reopen", "sessions.rex-untouched", limit=150, new=True)
+def archive_from_detail(home):
+    """Archive an idle session without visiting its pane, then reopen its conversation."""
+    home.login("codex")
+    home.window = (60, 42)
+    home.plan(**{"Sort the photos": [["work", 900]]})
+    home.begin()
+    me = home.screen()
+    home.wait_for_logins(1)
+    home.start_session("Sort the photos", "sol")
+    finished = home.start_session("Name the page", "sol")
+    me.sees("1 idle", "1 working")
+    first = home.client("Name the page")
+    other = home.client("Sort the photos")
+
+    def panes():
+        return {block for _, _, tabs in home.app.tree() for _, _, blocks in tabs for block, _ in blocks}
+
+    before = panes()
+    target = next(t["rex_block"] for t in json.loads(home.ask("/v1/tasks")) if t["id"] == finished)
+    home.check(target in before, "Rex has no pane for the finished session")
+    me.tap("Name the page")
+    me.sees("Latest", "Open in Rex", "Idle", "Archive")
+    me.picture("detail")
+    me.tap("Archive")
+    me.sees("1 closed in the last 7 days", "1 working")
+    me.picture("closed")
+    home.check(home.app.front_tab() == me.tab, "Archive took focus away from Vapor")
+    home.check(panes() == before - {target}, "Archive must close only the finished session’s pane")
+    home.check(home.client("Sort the photos")["pid"] == other["pid"], "Archive changed the working session")
+    me.tap("1 closed")
+    me.sees("Closed", "Name the page")
+    me.tap("Name the page")
+    until(lambda: any(c["id"] == first["id"] and c["pid"] != first["pid"] for c in home.clients()),
+          "The closed conversation didn't reopen")
+
+
 def price(home, provider, release):
     """Ask Trail for the cost of the counts the stand-in reports for a summary."""
     trail = str(next(home.bin.glob("vapor-trail*")))

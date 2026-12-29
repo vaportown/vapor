@@ -180,15 +180,24 @@ impl RowState {
         };
     }
 
+    /// Cuts the row at a new width.
+    fn cut(&mut self, cols: usize) {
+        self.marks.retain(|(col, _)| *col < cols);
+        let Range { start, end } = self.dim();
+        self.set_dim(start..end.min(cols));
+    }
+
     /// Notes the ink of the letter that comes to `col`, and says whether a dim one stood there.
     fn ink(&mut self, row: &[char], col: usize, dim: bool) -> bool {
         let Range { start, end } = self.dim();
         let was = start <= col && col < end;
         if dim {
-            // Blank cells have no ink, so the part reaches over those before the letter.
-            let joins = start <= col && (col <= end || row[end..col].iter().all(|&c| c == ' '));
-            self.set_dim(if joins {
+            // Blank cells have no ink, so the part reaches over those next to the letter.
+            let blank = |cells: Range<usize>| row[cells].iter().all(|&c| c == ' ');
+            self.set_dim(if start <= col && (col <= end || blank(end..col)) {
                 start..end.max(col + 1)
+            } else if col < start && blank(col + 1..start) {
+                col..end
             } else {
                 col..col + 1
             });
@@ -340,7 +349,7 @@ impl VtScreen {
         if new_width {
             for (row, state) in self.grid.iter_mut().zip(&mut self.states) {
                 row.resize(cols, ' ');
-                state.marks.retain(|(col, _)| *col < cols);
+                state.cut(cols);
             }
             self.cols = cols;
         }
@@ -368,7 +377,7 @@ impl VtScreen {
         if let Some(hidden) = &mut self.hidden {
             for (row, state) in hidden.grid.iter_mut().zip(&mut hidden.states) {
                 row.resize(cols, ' ');
-                state.marks.retain(|(col, _)| *col < cols);
+                state.cut(cols);
             }
             hidden.grid.resize(rows, vec![' '; cols]);
             hidden.states.resize(rows, RowState::default());
@@ -1718,6 +1727,10 @@ mod kani_proofs {
             dim == (0, 1) && screen.states[0].dim == (0, 3),
             "a letter joins the part over a blank"
         );
+        kani::cover!(
+            dim == (2, 3) && screen.states[0].dim == (0, 3),
+            "a letter joins the part after it over a blank"
+        );
 
         assert!(screen.screen_epoch >= prev_epoch);
         assert_invariants(&screen, rows, cols, max_scrollback);
@@ -2409,6 +2422,35 @@ mod tests {
         let epoch = screen.screen_epoch();
         screen.feed(b"\x1b[8Gu");
         assert!(!screen.dim_from(0, 0) && screen.screen_epoch() > epoch);
+        // The first letter can get its dim ink last, as when a client's own cursor leaves it.
+        for (row, dim) in [
+            ("m\x1b[2made up", true),
+            ("m \x1b[2made up", true),
+            ("mm\x1b[2made up", false),
+        ] {
+            let mut screen = VtScreen::new(1, 20, 0);
+            screen.feed(format!("{row}\x1b[m").as_bytes());
+            assert!(!screen.dim_from(0, 0));
+            screen.feed(b"\x1b[1G\x1b[2mm\x1b[m");
+            assert_eq!(screen.dim_from(0, 0), dim, "{row:?}");
+        }
+    }
+
+    #[test]
+    fn a_narrower_terminal_cuts_the_part_in_dim_ink() {
+        for other in ["", "\x1b[?1049h"] {
+            for (cols, dim) in [(8, true), (6, true), (4, false)] {
+                let mut screen = VtScreen::new(1, 20, 0);
+                screen.feed(format!("made \x1b[2mup for this\x1b[m{other}").as_bytes());
+                screen.resize(1, cols);
+                if !other.is_empty() {
+                    screen.feed(b"\x1b[?1049l");
+                }
+                assert_eq!(screen.dim_from(0, 5.min(cols - 1)), dim, "{other:?} {cols}");
+                screen.feed(b"\x1b[4G\x1b[2me\x1b[m");
+                assert!(screen.dim_from(0, 3), "{other:?} {cols}");
+            }
+        }
     }
 
     // [queue.unsure] A copied pointer is ordinary text. Even an
