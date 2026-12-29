@@ -735,6 +735,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if sendEditingKey(event, mods: mods) { return true }
         if mods == [.command] {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "v":
@@ -763,6 +764,35 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             }
         }
         return super.performKeyEquivalent(with: event)
+    }
+
+    /// The program holds the text, so it gets the Command keys that select, copy, and edit it.
+    /// A Russian layout has the Latin letter only in `characters`. On "Dvorak - QWERTY ⌘", Command+X
+    /// is Q in `charactersIgnoringModifiers`, so this comes before the app's own keys.
+    private func sendEditingKey(_ event: NSEvent, mods: NSEvent.ModifierFlags) -> Bool {
+        guard let engine, !hasMarkedText(), mods == .command || mods == [.command, .shift] else { return false }
+        let key = macOSKeyCodeToGhosttyKey(event.keyCode)
+        var letter: UInt32 = 0
+        switch key {
+        case GHOSTTY_KEY_ARROW_UP, GHOSTTY_KEY_ARROW_DOWN, GHOSTTY_KEY_ARROW_LEFT, GHOSTTY_KEY_ARROW_RIGHT:
+            break
+        case GHOSTTY_KEY_BACKSPACE where mods == .command:
+            break
+        default:
+            let typed = event.characters?.lowercased() ?? ""
+            guard typed == "z" || (mods == .command && ["a", "c", "x"].contains(typed)) else { return false }
+            letter = typed.unicodeScalars.first?.value ?? 0
+        }
+        // `mods` has no Caps Lock, which would make each of these another key to the program.
+        let bytes = engine.encodeKey(
+            action: event.isARepeat ? GHOSTTY_KEY_ACTION_REPEAT : GHOSTTY_KEY_ACTION_PRESS,
+            key: key,
+            mods: ghosttyModsFrom(mods),
+            unshiftedCodepoint: letter
+        )
+        guard !bytes.isEmpty else { return false }
+        onWriteInput?(bytes)
+        return true
     }
 
     public func pasteFromClipboard() {

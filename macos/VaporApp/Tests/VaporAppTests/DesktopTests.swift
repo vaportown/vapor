@@ -289,11 +289,103 @@ final class DesktopTests: XCTestCase {
     }
 
     private func key(_ characters: String, code: UInt16, in view: NSView,
-                     modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+                     modifiers: NSEvent.ModifierFlags = .command, withoutCommand: String? = nil,
+                     isARepeat: Bool = false) throws -> NSEvent {
         try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                                       timestamp: 0, windowNumber: view.window!.windowNumber,
-                                      context: nil, characters: characters, charactersIgnoringModifiers: characters,
-                                      isARepeat: false, keyCode: code))
+                                      context: nil, characters: characters,
+                                      charactersIgnoringModifiers: withoutCommand ?? characters,
+                                      isARepeat: isARepeat, keyCode: code))
+    }
+
+    // The program edits its text with these keys. The window has no Edit menu to take them first.
+    func testCommandEditingKeysReachTheProgram() throws {
+        let (canvas, engine, window) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        window.makeFirstResponder(canvas)
+        // AppKit marks the arrows as function and keypad keys.
+        let arrow: NSEvent.ModifierFlags = [.command, .function, .numericPad]
+        let keys: [(characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags, bytes: String)] = [
+            ("a", 0x00, .command, "[97;9u"), ("c", 0x08, .command, "[99;9u"), ("x", 0x07, .command, "[120;9u"),
+            ("z", 0x06, .command, "[122;9u"), ("z", 0x06, [.command, .shift], "[122;10u"),
+            ("\u{7f}", 0x33, .command, "[127;9u"),
+            ("\u{f702}", 0x7b, arrow, "[1;9D"), ("\u{f702}", 0x7b, arrow.union(.shift), "[1;10D"),
+            ("\u{f703}", 0x7c, arrow, "[1;9C"), ("\u{f703}", 0x7c, arrow.union(.shift), "[1;10C"),
+            ("\u{f700}", 0x7e, arrow, "[1;9A"), ("\u{f700}", 0x7e, arrow.union(.shift), "[1;10A"),
+            ("\u{f701}", 0x7d, arrow, "[1;9B"), ("\u{f701}", 0x7d, arrow.union(.shift), "[1;10B"),
+        ]
+        for key in keys {
+            // Caps Lock changes the letter that AppKit reports, never the shortcut.
+            for lock in [[], .capsLock] as [NSEvent.ModifierFlags] {
+                let characters = lock.isEmpty ? key.characters : key.characters.uppercased()
+                for held in [false, true] {
+                    sent = ""
+                    XCTAssertTrue(canvas.performKeyEquivalent(with: try self.key(
+                        characters, code: key.code, in: canvas, modifiers: key.modifiers.union(lock), isARepeat: held)))
+                    XCTAssertEqual(sent, "\u{1b}" + key.bytes)
+                }
+            }
+        }
+
+        // The letter counts, not its place on the keyboard: A on a French layout, C on a Russian one,
+        // and X where only Command turns a Dvorak Q into it. The last must never quit the app.
+        canvas.onRequestQuit = { XCTFail("Command+X quit the app") }
+        for (characters, code, plain, bytes) in [("a", 0x0c, "a", "[97;9u"), ("c", 0x08, "\u{441}", "[99;9u"),
+                                                 ("x", 0x07, "q", "[120;9u")] as [(String, UInt16, String, String)] {
+            sent = ""
+            XCTAssertTrue(canvas.performKeyEquivalent(with: try key(characters, code: code, in: canvas, withoutCommand: plain)))
+            XCTAssertEqual(sent, "\u{1b}" + bytes)
+        }
+    }
+
+    func testOtherCommandKeysStayWithTheApp() throws {
+        let (canvas, engine, window) = try hiddenCanvas()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { canvas.detach(); engine.close(); pasteboard.releaseGlobally() }
+        canvas.pasteboard = pasteboard
+        var sent = ""
+        var actions: [String] = []
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        canvas.onRequestOpenInRex = { actions.append("rex") }
+        canvas.onRequestMove = { actions.append("move") }
+        canvas.onRequestClosePopover = { actions.append("close") }
+        canvas.onRequestQuit = { actions.append("quit") }
+        canvas.onRequestSizePreset = { actions.append("size \($0)") }
+        window.makeFirstResponder(canvas)
+        for (characters, code) in [("o", 0x1f), ("\r", 0x24), ("w", 0x0d), ("q", 0x0c), ("1", 0x12), ("2", 0x13)]
+            as [(String, UInt16)] {
+            XCTAssertTrue(canvas.performKeyEquivalent(with: try key(characters, code: code, in: canvas)))
+        }
+        XCTAssertEqual(actions, ["rex", "move", "close", "quit", "size 0", "size 1"])
+        XCTAssertEqual(sent, "")
+        pasteboard.clearContents()
+        pasteboard.setString("pasted", forType: .string)
+        XCTAssertTrue(canvas.performKeyEquivalent(with: try key("v", code: 0x09, in: canvas)))
+        XCTAssertEqual(sent, "pasted")
+
+        sent = ""
+        for (characters, code, modifiers) in [
+            ("s", 0x01, .command), ("a", 0x00, [.command, .shift]), ("c", 0x08, [.command, .shift]),
+            ("x", 0x07, [.command, .option]), ("z", 0x06, [.command, .control]), ("\u{7f}", 0x33, [.command, .shift]),
+            ("\u{f702}", 0x7b, [.command, .option]), ("\u{f702}", 0x7b, [.command, .control]), ("a", 0x00, .control),
+        ] as [(String, UInt16, NSEvent.ModifierFlags)] {
+            XCTAssertFalse(canvas.performKeyEquivalent(with: try key(characters, code: code, in: canvas, modifiers: modifiers)))
+        }
+        let selectAll = try key("a", code: 0x00, in: canvas)
+        // The program doesn't have the text of an open composition yet. Selecting around it would lose text.
+        canvas.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(canvas.performKeyEquivalent(with: selectAll))
+        XCTAssertTrue(canvas.hasMarkedText())
+        canvas.unmarkText()
+        window.makeFirstResponder(nil)
+        XCTAssertFalse(canvas.performKeyEquivalent(with: selectAll))
+        window.makeFirstResponder(canvas)
+        engine.writeVT(Data("\u{1b}[<u".utf8))
+        XCTAssertFalse(canvas.performKeyEquivalent(with: selectAll), "The program didn't ask for these keys")
+        XCTAssertEqual(sent, "")
     }
 
     // The child stands in for `vapor --here`, which copies with OSC 52.
