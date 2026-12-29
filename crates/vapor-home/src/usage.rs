@@ -1018,6 +1018,16 @@ fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
         None if high < CURVE.0 => 0,
         _ => split(home, cx),
     };
+    // When the two returns won't fit beside the chart, keep the caption
+    // together under it if the curve can spare the rows. [usage.line]
+    if words == 0 && cx.width >= WORDS && forecast::separate_refill(&home.usage, cx.now).is_some() {
+        let caption = dates(home, (cx.width, usize::MAX), cx);
+        if high >= CURVE.0 + caption.len() {
+            let mut rows = drawn(home, (cx.width, high - caption.len()), cx);
+            rows.extend(caption);
+            return rows;
+        }
+    }
     let most = high + 1;
     let mut says = dates(home, (words, most), cx);
     let rates = token_rates(home, (words, most - says.len()));

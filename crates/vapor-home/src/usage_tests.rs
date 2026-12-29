@@ -576,12 +576,25 @@ fn a_login_can_return_days_before_the_chart_rises() {
             );
         }
     };
-    for width in [37, 40, 48, 60, 76, 80, 92] {
+    for width in [27, 30, 35, 36, 40, 48, 60, 76, 80, 92] {
         check(&home, width);
     }
+    // The three times fit under a narrow chart only if two rows of the
+    // curve and its day labels can stay. Never push out a login.
+    let narrow = Cx { now, ..cx(27) };
+    for high in CURVE.0..=CURVE.1 {
+        let rows = above(high, &home, &narrow);
+        assert_eq!(rows.len(), high + 1);
+        assert!(curves(&rows) >= CURVE.0);
+        for event in ["Pause", "login back", "refill"] {
+            assert_eq!(text(&rows).contains(event), high >= CURVE.0 + 3);
+        }
+    }
     home.usage.rates = None;
+    check(&home, 27);
     check(&home, 40);
     home.usage.clients.truncate(1);
+    check(&home, 27);
     check(&home, 40);
 }
 
