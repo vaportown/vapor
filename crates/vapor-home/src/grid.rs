@@ -208,6 +208,14 @@ impl Grid {
         changed
     }
 
+    /// Gives this cell another look. Its letter stays the same.
+    pub(crate) fn dress(&mut self, at: (u16, u16), look: Look) {
+        let at = self.place(at);
+        if let Some(cell) = self.cells.get_mut(at) {
+            cell.look = look;
+        }
+    }
+
     /// Puts another paper behind this cell. Its letter, color, and weight stay the same.
     pub(crate) fn shade(&mut self, at: (u16, u16), paper: Option<Paint>) -> bool {
         let at = self.place(at);

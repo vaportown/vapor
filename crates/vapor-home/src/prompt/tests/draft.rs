@@ -305,13 +305,17 @@ fn a_command_that_was_pasted_with_the_draft_is_taken_first() {
             "Astra persistent",
         ),
     ] {
-        let mut t = Try::empty();
-        t.paste(pasted);
-        assert!(t.foot().ends_with("Enter choose"), "{pasted}: {}", t.foot());
-        t.press("enter");
-        waits(&t, left, pasted);
-        assert_eq!(t.prompt.field.at(), left.len(), "{pasted}");
-        starts_on(&mut t, wanted, pasted);
+        for (keys, behind) in [("", ""), ("left left", "st")] {
+            let mut t = Try::empty();
+            t.paste(pasted);
+            t.press(keys);
+            assert!(t.foot().ends_with("Enter choose"), "{pasted}: {}", t.foot());
+            t.press("enter");
+            waits(&t, left, pasted);
+            // The cursor stays at its letter.
+            assert_eq!(&t.text()[t.prompt.field.at()..], behind, "{pasted}");
+            starts_on(&mut t, wanted, pasted);
+        }
     }
     // Nobody can read a command in a folded paste, and it may be a manual.
     let manual = "/model picks the model.\n".repeat(20);
@@ -357,6 +361,22 @@ fn a_command_that_esc_made_text_goes_out_with_the_draft() {
     t.reply(HomeReply::Started { id: "s1".into() });
     t.press("/model space sonnet left right space there enter");
     assert_eq!(t.starts().len(), 1);
+}
+
+// [sessions.reopen] [prompt.names]
+#[test]
+fn a_request_that_comes_back_with_a_command_starts_with_one_enter() {
+    for command in ["/model sonet", "/model sonnet", "/effort high"] {
+        let mut t = Try::empty();
+        let request = format!("{command} {}", TEXT.trim());
+        t.give_back(&request, "old");
+        assert!(t.line().contains("Enter starts it again."), "{command}");
+        t.press("enter");
+        // It starts as it was, on the choice of that session.
+        let starts = t.starts().into_iter().map(|start| (start.1, start.2));
+        let starts: Vec<_> = starts.collect();
+        assert_eq!(starts, [(request, "Sol high".to_owned())]);
+    }
 }
 
 // [prompt.names] [prompt.start]

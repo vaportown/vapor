@@ -16,10 +16,13 @@
 //! - It scrolls. A part returns every row it has, and the loop keeps the marked one in view.
 //! - It sends a tap to the part that owns the row, after giving that part the highlight.
 //! - It ignores a second Enter, and a tap on a row that has only just appeared or moved.
+//! - It selects, copies, and cuts in the text field that a part gives out in [`Part::field`].
 //! - It cuts what doesn't fit and drops control characters, so any text is safe in a piece.
 
+use crate::cursor::{Cut, Field};
 use crate::curve::Slice;
 use crate::fit::{self, Token};
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, OurGroup, Secs, Session};
 
@@ -257,6 +260,9 @@ pub struct Line {
     pub marked: bool,
     /// Where the text cursor stands, in cells from the start of `left`.
     pub cursor: Option<u16>,
+    /// The selected cells, from the start of `left`. The row with the cursor has a range while
+    /// anything is selected, also an empty one, and then the cursor doesn't show.
+    pub selected: Option<Range<u16>>,
     /// Clicking anywhere on the row does this, unless a piece has its own tap.
     pub tap: Option<Tap>,
     /// Names the item that the row belongs to from one frame to the next, such as a session
@@ -502,6 +508,17 @@ pub enum Code {
     F2,
     F4,
     F12,
+    /// Cmd+C and Ctrl+Shift+C. The loop copies what is selected, so no part gets this one.
+    Copy,
+    /// Cmd+X and Ctrl+Shift+X.
+    Cut,
+    /// Cmd+A: select everything.
+    All,
+    /// Cmd+Z, and with Shift Cmd+Shift+Z. This one and the next mean what Ctrl+Z and Ctrl+U do in
+    /// a text input, and nothing outside of one.
+    Undo,
+    /// Cmd+Backspace: delete up to the start of the line.
+    Erase,
 }
 
 /// A key press. `Tab` with `shift` is Shift+Tab.
@@ -690,9 +707,24 @@ pub trait Part {
         false
     }
 
-    /// Clicking empty space that belongs to this part focuses its active text field, if any.
+    /// Clicking empty space that belongs to this part focuses its active text field, if any. A
+    /// drag goes on from there, see [`Field::tap_beside`].
     fn focus_input(&mut self, _home: &Home, _cx: &Cx) -> bool {
         false
+    }
+
+    /// The text field that has the text cursor while this part has the highlight, if there is
+    /// one. The loop drags in it, copies from it, and gives it what another field cut.
+    fn field(&mut self) -> Option<&mut Field> {
+        None
+    }
+
+    /// Gives that field what another one cut, and what went to the clipboard. Ctrl+Y or a paste
+    /// comes next.
+    fn lend(&mut self, cut: &Cut, clip: &Cut) {
+        if let Some(field) = self.field() {
+            field.lend(cut, clip);
+        }
     }
 
     fn paste(&mut self, _text: &str, _home: &Home, _cx: &Cx) -> Did {
@@ -907,10 +939,22 @@ pub trait CellWidth {
 
 impl CellWidth for str {
     fn width(&self) -> usize {
-        if self.is_ascii() {
-            return unicode_width::UnicodeWidthStr::width(self);
+        let (mut rest, mut all) = (self, 0);
+        loop {
+            // Most of a text takes a cell for each byte. Only the last of these letters can join
+            // what follows.
+            let plain = rest.bytes().take_while(|b| (b' '..=b'~').contains(b));
+            let plain = plain.count();
+            if plain == rest.len() {
+                return all + plain;
+            }
+            let apart = plain.saturating_sub(1);
+            let Some((letter, cells)) = letters(&rest[apart..]).next() else {
+                return all + plain;
+            };
+            all += apart + cells;
+            rest = &rest[apart + letter.len()..];
         }
-        letters(self).map(|(_, cells)| cells).sum()
     }
 }
 
@@ -1071,6 +1115,7 @@ mod tests {
         ) {
             let width = unicode_width::UnicodeWidthStr::width;
             let whole: Vec<_> = text.graphemes(true).map(|g| (g, width(g))).collect();
+            prop_assert_eq!(text.width(), whole.iter().map(|(_, cells)| cells).sum::<usize>());
             prop_assert_eq!(letters(&text).collect::<Vec<_>>(), whole);
         }
 

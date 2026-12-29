@@ -130,7 +130,7 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 
 ### Choose a model and folder
 
-Press Tab for models, Shift+Tab for effort, and Up for earlier prompts. Each session keeps its own model, including in Antigravity.
+Press Tab for models, Shift+Tab for effort, and Up for earlier prompts. After you choose a model, press Enter or keep typing to return to your draft. Each session keeps its own model, including in Antigravity.
 
 Run `vapor` in your project folder. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. Check the heading before sending. For a subscription, it shows the model, effort, and login. When that login has no room, Vapor can suggest another. For a connection, check the model and payer label. Press Tab to choose between them.
 
@@ -145,6 +145,8 @@ Type `@` to see available names. If the list includes Sol, max, and the folder `
 The same list finds files in that folder, and their paths stay in the prompt. A `/` at the start lists commands, such as `/model`, `/effort`, `/mission`, and `/resume`. If no model has the name you type after `/model`, Vapor says so and keeps your draft until you press Enter again. Any other word after `/` goes to the client, so `/review` works as it does there.
 
 On a Mac with macOS 26 or later, press F2 and speak. Space pauses, Esc takes back what you said, and Enter starts the session after your last word. A program on your Mac [turns the sound into words](docs/voice.md).
+
+Drag over your prompt, or hold Shift and press the arrow keys, to select text. Ctrl+C copies it, Ctrl+X cuts it, and Ctrl+Y puts back what you cut or copied last. Every text input works this way.
 
 Press `?` to see the keys. A click or a tap works too. [The guide](https://vapor.town/docs) lists the names.
 

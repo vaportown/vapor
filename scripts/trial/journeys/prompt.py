@@ -1,7 +1,8 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""The prompt and what it starts: the list of models, names, earlier prompts, a login without room, two Enters, and a restart of the screen."""
+"""The prompt and what it starts: the list of models, names, earlier prompts, selected text, a login without room, two Enters, and a restart
+of the screen."""
 import sys
 
 from home import choice, comes, until
@@ -41,6 +42,41 @@ def models(home):
         me.sees(f"❯ Write a {client} note")
     me.key("down", "down", "down")
     me.sees("Describe the work")
+
+
+@journey("screen.select", "prompt.models", limit=100, new=True)
+def select(home):
+    """What somebody selects, copies, or cuts is on the clipboard, and the draft stays while it gets another model."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.sees("Describe the work")
+    me.paste("Fix the upload\nThen run every test")
+    me.select("the upload")
+    me.sees("10 letters selected", "C copy")  # The column is narrow, so the key is ⌃C.
+    me.picture("selected")
+    me.key("ctrl+c")
+    me.copied("the upload")
+    me.sees("Copied 10 letters", "Fix the upload")
+    me.tap("run every test")
+    me.key("ctrl+a", "ctrl+k")
+    me.copied("Then run every test")
+    me.misses("run every test")
+    me.key("ctrl+y")
+    me.sees("Then run every test")
+    me.key("tab")
+    me.sees("MODELS", "choose")
+    me.tap("Sonnet")
+    me.key("enter")  # It only chooses.
+    me.misses("MODELS")
+    me.sees("· Sonnet", "Fix the upload", "Then run every test")
+    me.key("ctrl+a", "ctrl+a", "super+c")
+    me.copied("Fix the upload\nThen run every test")
+    me.picture("copied")
+    me.key("enter")
+    me.sees("Started Sonnet")
+    new = home.client("Fix the upload")
+    home.check(new["first"] == "Fix the upload\nThen run every test", f"the client got “{new['first']}”")
 
 
 @journey("prompt.names", limit=100)

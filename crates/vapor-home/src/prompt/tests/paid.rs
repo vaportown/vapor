@@ -206,6 +206,38 @@ fn paid_start_requires_the_visible_quote_at_the_time_of_the_key_or_tap() {
     }
 }
 
+// [screen.select] [screen.guard] [prompt.start]
+#[test]
+fn paid_action_stays_beside_its_price_while_text_is_selected() {
+    for cols in [40, 80, 120] {
+        let (mut screen, events) = open(cols, quote);
+        screen.input(enter(), 1_500);
+        learned(&mut screen, &events, 2_000);
+        screen.input(Input::Key(Key::plain(Code::All)), 2_600);
+        let text = draw(&mut screen);
+        assert!(
+            text.contains("start paid") && text.contains(MODEL),
+            "{text}"
+        );
+        assert!(!text.contains("selected"), "{text}");
+        let copy = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('c'))
+        };
+        screen.input(Input::Key(copy), 3_000);
+        assert!(
+            screen
+                .effects()
+                .iter()
+                .any(|e| matches!(e, Effect::Copy(text) if text == WORK))
+        );
+        let text = draw(&mut screen);
+        assert!(text.contains("start paid") && text.contains(WORK), "{text}");
+        screen.input(enter(), 3_900);
+        assert_eq!(starts(&mut screen).len(), 1, "{text}");
+    }
+}
+
 // [screen.guard] [screen.restart] [prompt.start]
 #[test]
 fn paid_start_preserves_the_key_but_never_saves_permission() {
@@ -709,4 +741,29 @@ fn paid_control_in_an_interrupted_paste_cannot_resolve_the_charge() {
     learned(&mut screen, &events, 6_000);
     assert!(draw(&mut screen).contains("Ctrl+R"));
     assert!(starts(&mut screen).is_empty());
+}
+
+// [screen.guard] [screen.select]
+#[test]
+fn quick_taps_on_put_back_pay_nothing() {
+    for cols in [40, 60, 80, 120, 219] {
+        let (mut screen, events) = open(cols, quote);
+        screen.input(enter(), 1_500);
+        learned(&mut screen, &events, 2_000);
+        screen.input(Input::Key(Key::plain(Code::All)), 2_600);
+        screen.input(Input::Key(Key::plain(Code::Cut)), 3_000);
+        draw(&mut screen);
+        screen.shown(3_005);
+        starts(&mut screen);
+        let Input::Tap { col, row } = tap(&mut screen, "put back") else {
+            unreachable!()
+        };
+        for ms in [4_000, 4_150, 4_300, 4_600] {
+            screen.input(Input::Press { col, row }, ms);
+            screen.input(Input::Release { col, row }, ms + 40);
+            let shown = draw(&mut screen);
+            screen.shown(ms + 45);
+            assert!(starts(&mut screen).is_empty(), "{cols}\n{shown}");
+        }
+    }
 }
