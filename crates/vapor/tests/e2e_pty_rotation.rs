@@ -10883,7 +10883,6 @@ perl -0777 -MIO::Select -e '
         let waiting = frame_file(&dir, "waiting", samples::CLAUDE_LIMIT_WAIT);
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         let menu = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let launched = dir.join("b-launched");
         let script_a = dir.join("mock_claude_a.sh");
         // Have all three frames in hand before offering the menu. Starting a new
         // process between Enter and the redraw let a retry see the old menu.
@@ -10918,48 +10917,62 @@ perl -0777 -e '
 "#
             ),
         );
-        // B is at its limit when first launched, and has room the next time.
-        let script_b = dir.join("mock_claude_b.sh");
+        // Vapor can retry B while A redraws the menu. Keep B full until the
+        // terminal shows that A accepted Enter on the wait choice.
+        let limited_b = dir.join("mock_claude_b_limited.sh");
         write_executable_script(
-            &script_b,
+            &limited_b,
+            &format!("#!/bin/sh\n{WATCHDOG}\ncat '{menu}'\nsleep 30\n"),
+        );
+        let ready_b = dir.join("mock_claude_b_ready.sh");
+        write_executable_script(
+            &ready_b,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\n\
-                 if [ ! -e '{launched}' ]; then : > '{launched}'; cat '{menu}'; sleep 30; fi\n\
                  stty -echo\ncat '{idle}'\nIFS= read -r line\n\
-                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\nexit 0\n",
-                launched = launched.display(),
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\nexit 0\n"
             ),
         );
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-park-1".to_string());
         config.pace = fast_pace();
-        // The limits Vapor saw lift after a second (no meter names a reset here).
+        // Neither login reports a reset time.
         config.pace.rewalk_unknown = Duration::from_millis(300);
         config.pace.rewalk_floor = Duration::from_millis(300);
         config.pace.rewalk_ceiling = Duration::from_millis(1500);
         config.handoff_dir = dir.join("handoffs");
-        let (a, b) = (
-            script_a.to_string_lossy().into_owned(),
-            script_b.to_string_lossy().into_owned(),
-        );
         let host_out = SharedBuf::default();
+        let shown = host_out.clone();
         let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
-                spec.program = if account.id.0 == "claude:a" {
-                    a.clone()
+                let script = if account.id.0 == "claude:a" {
+                    &script_a
+                } else if shown.as_string().contains("CHOSE_WAIT") {
+                    &ready_b
                 } else {
-                    b.clone()
+                    &limited_b
                 };
+                spec.program = script.to_string_lossy().into_owned();
                 spec
             })
             .run_with_writer(host_out.clone(), None)
             .expect("session should run");
         let captured = host_out.as_string();
+        let events = events.lock().unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                PoolEvent::SwitchAttemptRejected(attempt)
+                    if attempt.account_id.0 == "claude:b"
+                        && attempt.reason == vapor_proto::SwitchAttemptReason::Limited
+            )),
+            "B should have refused the first handoff: {events:?}"
+        );
         // It looked for a login several times, and that is one limit.
         assert_eq!(
-            missed(&events.lock().unwrap()),
+            missed(&events),
             [("claude:a", SwitchMissedWhy::NoRoom)],
             "captured:\n{captured}"
         );
