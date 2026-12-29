@@ -614,7 +614,7 @@ pub(super) fn matches_finish(
 ) -> bool {
     use sha2::{Digest, Sha256};
     let read = || {
-        let mut record = Place::at(state, session)?.find(state)?.for_detail();
+        let mut record = Place::at(state, session)?.find(state)?.for_receipt();
         read_detail(&mut record).ok()?;
         if record.beside() > 0 || record.doing().is_some() {
             return None;
@@ -712,10 +712,12 @@ impl Seen {
 
     fn find(&self, state: &DaemonState) -> Option<Record> {
         let record = self.place.as_ref()?.find(state)?;
-        Some(if self.detail.is_some() {
-            record.for_detail()
-        } else {
+        Some(if self.detail.is_none() {
             record
+        } else if self.finished.is_some() {
+            record.for_receipt()
+        } else {
+            record.for_detail()
         })
     }
 
@@ -774,14 +776,7 @@ impl Seen {
             });
         }
         let record = self.record.as_mut()?;
-        record.follow_rollout(|| {
-            let next = self.place.as_ref()?.find(state)?;
-            Some(if self.detail.is_some() {
-                next.for_detail()
-            } else {
-                next
-            })
-        });
+        record.follow_rollout(|| self.place.as_ref()?.find(state));
         let read = if self.detail.is_some() && !opened {
             read_detail(record)
         } else {

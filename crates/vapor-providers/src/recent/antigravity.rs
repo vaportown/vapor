@@ -21,7 +21,12 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
             shelf.words(MomentKind::Asked, text);
         }
         "PLANNER_RESPONSE" => {
-            shelf.words(MomentKind::Said, agy_written(row).unwrap_or_default());
+            let words = if shelf.reading == super::Reading::Receipt {
+                text
+            } else {
+                agy_written(row).unwrap_or_default()
+            };
+            shelf.words(MomentKind::Said, words);
             // The agent has the results of all calls that it made before.
             shelf.calls.stop();
             let calls = row["tool_calls"].as_array().into_iter().flatten();

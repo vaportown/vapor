@@ -105,7 +105,12 @@ fn item(shelf: &mut Shelf, item: &Value) {
             } else {
                 MomentKind::Said
             };
-            shelf.words(kind, &recent_answer(content).unwrap_or_default());
+            let words = if shelf.reading == super::Reading::Receipt {
+                extract_text_content(content, false)
+            } else {
+                recent_answer(content)
+            };
+            shelf.words(kind, &words.unwrap_or_default());
         }
         "Reasoning" => {
             // Only the public summary on a completed item. The provider may

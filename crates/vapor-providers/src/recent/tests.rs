@@ -150,6 +150,30 @@ fn notification_context_preserves_indented_examples_in_assistant_blocks() {
     }
 }
 
+// [sessions.open] Codex can resume the same conversation in a new file.
+#[test]
+fn a_new_rollout_keeps_the_full_reader_and_its_receipt_rules() {
+    let words = "x".repeat(TEXT + 1);
+    let item = json!({"type":"AgentMessage", "phase":"final_answer","content":[
+        {"type":"text","text":words},{"type":"text","text":"    Tests passed."}
+    ]});
+    let row = json!({"type":"event_msg","payload":{"type":"item_completed","item":item}});
+    for (receipt, ending) in [(false, "    Tests passed."), (true, "Tests passed.")] {
+        let mut first = Bench::new(ProviderKind::Codex);
+        let next = Bench::new(ProviderKind::Codex);
+        next.add(&lines(std::slice::from_ref(&row)));
+        first.record = if receipt {
+            first.record.for_receipt()
+        } else {
+            first.record.for_detail()
+        };
+        first.record.rollouts = Some(SystemTime::UNIX_EPOCH);
+        first.record.follow_rollout(|| Some(next.record));
+        first.read();
+        assert_eq!(first.record.moments()[0].text, format!("{words}\n{ending}"));
+    }
+}
+
 fn claude(home: &Path) -> Vec<Value> {
     let (parse, notes) = ("/work/app/src/parse.rs", home.join("notes.md"));
     let hunk = json!([{"oldStart": 1, "lines": [" same", "-old", "+new", "+more"]}]);

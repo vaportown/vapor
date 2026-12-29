@@ -1978,6 +1978,55 @@ async fn opencode_uses_only_the_active_profile_and_exact_conversation() {
     assert!(read().is_empty());
 }
 
+// [sessions.open] The client normalizes each block before reporting a
+// completion. The live transcript can show its indentation independently.
+#[tokio::test]
+async fn notification_context_preserves_the_clients_completion_receipt() {
+    use sha2::{Digest, Sha256};
+    let bed = Bed::new().await;
+    let blocks = json!([
+        {"type":"text","text":"All requested work is complete."},
+        {"type":"text","text":"    Tests passed."}
+    ]);
+    bed.append(
+        &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","content":blocks,"stop_reason":"end_turn"}}),
+    );
+    bed.put(talks("b", "codex", OTHER));
+    let path = format!(".codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-{OTHER}.jsonl");
+    for item in [
+        json!({"type":"UserMessage","content":[{"type":"text","text":"One"}]}),
+        json!({"type":"AgentMessage","phase":"final_answer","content":blocks}),
+    ] {
+        bed.append(
+            &path,
+            &json!({"type":"event_msg","payload":{"type":"item_completed","item":item}}),
+        );
+    }
+    let digest = |words: &str| <[u8; 32]>::from(Sha256::digest(words.as_bytes()));
+    for id in ["a", "b"] {
+        let state = bed.state.clone();
+        crate::blocking::run(move || {
+            let words = conversation(&state, id).unwrap();
+            let displayed = &words.last().unwrap().text;
+            assert_eq!(
+                displayed,
+                "All requested work is complete.\n    Tests passed."
+            );
+            let proof = digest("All requested work is complete.\nTests passed.");
+            assert!(matches_finish(&state, id, digest("One"), proof), "{id}");
+            assert!(!matches_finish(
+                &state,
+                id,
+                digest("One"),
+                digest(displayed)
+            ));
+        })
+        .await
+        .unwrap();
+    }
+}
+
 // [sessions.open]
 #[tokio::test(start_paused = true)]
 async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return() {
@@ -1990,8 +2039,13 @@ async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return()
         "Fixture text.\n".repeat(560)
     );
     let digest: [u8; 32] = Sha256::digest(reply.as_bytes()).into();
-    bed.append(&format!(".claude/projects/-work-api/{TALK}.jsonl"),
-        &json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":reply}]}}));
+    let (first, rest) = reply.split_once('\n').unwrap();
+    bed.append(
+        &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+        &json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"text","text":first},{"type":"text","text":format!("    {rest}")}
+        ]}}),
+    );
     let mut done = bed.state.get_task("a").unwrap();
     done.state = vapor_proto::TaskState::Idle;
     finish::mark(&mut done, 23, digest);
