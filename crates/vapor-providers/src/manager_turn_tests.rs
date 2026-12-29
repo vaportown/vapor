@@ -396,7 +396,7 @@ fn a_printed_session_credential_is_no_question_for_the_person() {
             assert!(rule.contains(words), "{words:?} is missing in: {rule}");
         }
     };
-    // These three belong to one session, and no other credential does.
+    // These three work only while their session runs.
     says(
         "`VAPOR_SESSION_TOKEN`",
         &[
@@ -409,11 +409,13 @@ fn a_printed_session_credential_is_no_question_for_the_person() {
     says(
         "`VAPOR_AUTH_TOKEN`",
         &[
-            "Treat any other credential there as valid",
-            "out of files and unpushed commits before it pushes",
-            "find out whether the value left this computer",
-            "Use `ask` if it did.",
-            "without its value, until the person reacts or the mission ends",
+            "Assume that any other credential there works",
+            "a test, example, or public key",
+            "out of unpushed commits before it pushes",
+            "own copy, such as a `.env` file, stays as it is",
+            "find out whether others can read the value",
+            "If they can, use `ask`",
+            "in each `status`, the last one included, until the person reacts. Leave its value out.",
             "The worker keeps working.",
         ],
     );

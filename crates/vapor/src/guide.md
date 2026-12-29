@@ -265,8 +265,9 @@ With **Approve routine permissions** on, Vapor answers the trust question for th
 ## When a credential shows up in your output
 
 - `VAPOR_SESSION_TOKEN`, `VAPOR_SESSION_CREDENTIAL`, and `VAPOR_SESSION_LINK_CREDENTIAL` belong to this session. They work only in programs that run in it, and stop working when it ends. A copy in a transcript, a log, or a terminal needs no revocation and no question. Go on with your work.
-- Treat any other credential as valid, including `VAPOR_AUTH_TOKEN`. Keep its value out of later output, and take it out of files and unpushed commits before you push. Name the credential in your last message, so the person can decide whether to replace it.
-- Find out whether that value left this computer, for example in a push, a CI log, an upload, or a message. If it did, report it at once. In a mission, use `vapor mission log --problem "TEXT"`. Elsewhere, use `vapor ask --no-wait "<question>"`.
+- Assume that any other credential works, including `VAPOR_AUTH_TOKEN`, unless you can show that it is a test, example, or public key. Keep its value out of later output and new commits, and take it out of unpushed ones before you push. Leave the person's own copy, such as a `.env` file, as it is. Name the credential in your last message, so the person can decide whether to replace it.
+- Find out whether others can read the value, for example in a pushed commit, a CI log, an upload, or a message. If they can, report it at once. In a mission, use `vapor mission log --problem "TEXT"`. Elsewhere, use `vapor ask --no-wait --expires-at <UTC timestamp> "<question>"`, so the question stays open after your session ends.
+- To look for the value without printing it, use a variable that holds it. `git grep --untracked -lF -e "${NAME:?}"` lists files. `git log --oneline -S "${NAME:?}" HEAD --not --remotes` lists unpushed commits, and `git log --oneline -S "${NAME:?}" --remotes` lists pushed ones.
 - To see which variables are set, print only their names with `awk 'BEGIN { for (name in ENVIRON) print name }'`.
 
 ## Vapor Browser
