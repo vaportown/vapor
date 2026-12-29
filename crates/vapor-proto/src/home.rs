@@ -3,7 +3,7 @@
 
 //! What Vapor's one screen shows, and what a person can ask it to do.
 //!
-//! `GET /v1/home/feed?format=14` answers with one JSON object per line: [`HomeEvent::All`]
+//! `GET /v1/home/feed?format=15` answers with one JSON object per line: [`HomeEvent::All`]
 //! first, then a [`HomeEvent::Change`] whenever something changes. A quiet feed sends
 //! nothing. `POST /v1/home/act` takes one [`HomeRequest`] and answers with a [`HomeReply`].
 //! Only the person's own token may use either route. A session never can.
@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 /// Raise this for an incompatible feed and in each release that changes the screen.
 /// Older screens rely on a 426 response to start the installed program.
-pub const FORMAT: u32 = 14;
+pub const FORMAT: u32 = 15;
 
 /// [queue.first] Minimum age of a request and of the last local input.
 pub const IDLE_MS: u64 = 6_000;
@@ -964,16 +964,54 @@ pub enum LineKind {
 
 // ---- Needs you ----
 
+/// [queue.unsure] The generic status for a client prompt without its text.
+/// Older wrappers used the same words for menus and questions.
+pub fn client_prompt_hint(message: &str) -> Option<&'static str> {
+    use crate::{CLIENT_CHOICES, CLIENT_DIALOG, CLIENT_QUESTION};
+    match message.trim() {
+        "A question is waiting for you." | CLIENT_QUESTION => Some(CLIENT_QUESTION),
+        CLIENT_CHOICES => Some(CLIENT_CHOICES),
+        "" | "Waiting for your answer" | "Check the session for a request" | CLIENT_DIALOG => {
+            Some(CLIENT_DIALOG)
+        }
+        text if text.eq_ignore_ascii_case("dialog open") => Some(CLIENT_DIALOG),
+        _ => None,
+    }
+}
+
+/// [queue.unsure] Keep prompt hints out of session summaries, including saved headlines.
+pub fn session_message(message: &str) -> &str {
+    if client_prompt_hint(message).is_some() {
+        ""
+    } else {
+        message
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NeedKind {
     Question,
+    /// [queue.unsure] The client reported a prompt without a live answer form.
+    CheckSession,
     /// Leave to run a command or change a file.
     Permission,
     SignIn,
     Usage,
-    /// Finished work to look at, or an error.
+    /// [missions.stop] The manager recorded a final result for a stopped mission.
+    MissionResult,
+    /// Work to look at, a progress report, or an error.
     Review,
+}
+
+impl NeedKind {
+    /// A session waits for the person even when only its pane has the controls.
+    pub const fn waits_for_person(self) -> bool {
+        matches!(
+            self,
+            Self::Question | Self::CheckSession | Self::Permission | Self::SignIn
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

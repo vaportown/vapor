@@ -83,9 +83,10 @@ const TEXT_REQUEST: &str = r#"{"answer": {"kind": "text"},
 /// one brings the records up to date.
 #[derive(Debug, Default)]
 pub(crate) struct NotificationNotes {
-    seen: StdMutex<HashMap<String, Option<(Need, String)>>>,
+    seen: StdMutex<HashMap<String, Option<Box<Content>>>>,
     retries: StdMutex<BTreeSet<String>>,
     missed_read: AtomicBool,
+    recovering_results: AtomicBool,
     retry_due: tokio::sync::Notify,
     // A long poll and the clock can find the same answer at once.
     ask_delivery: StdMutex<HashMap<String, usize>>,
@@ -93,6 +94,10 @@ pub(crate) struct NotificationNotes {
 }
 
 impl NotificationNotes {
+    pub(crate) fn awaiting_recovery(&self, row: &NotificationRow) -> bool {
+        self.recovering_results.load(Ordering::Acquire) && row.result_mission().is_some()
+    }
+
     fn ask_readers(&self) -> BTreeSet<String> {
         self.ask_delivery
             .lock()
@@ -176,6 +181,15 @@ fn body_text(message: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// [queue.changed] A delayed store write must not turn an old terminal
+/// report into a prompt for a different login or a newer request.
+pub(crate) fn current_prompt(task: &TaskRecord, content: &Content) -> bool {
+    task.account_id.as_ref().map(|a| &a.0) == content.refs.harness.as_ref()
+        && task.attention.as_ref().is_some_and(|a| {
+            need_of(a.kind) == content.need && body_text(&a.message) == content.body
+        })
+}
+
 /// The durable record holds a status message. The authenticated wrapper supplies
 /// any live choices to the person's screen separately.
 fn detected(task: &TaskRecord, need: Need, message: &str) -> Content {
@@ -226,12 +240,13 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
         .then(|| {
             task.attention
                 .as_ref()
-                .map(|a| (need_of(a.kind), a.message.clone()))
+                .map(|a| detected(task, need_of(a.kind), &a.message))
                 .or_else(|| {
                     state
                         .browser_message(task)
-                        .map(|m| (Need::Handoff, m.to_owned()))
+                        .map(|m| detected(task, Need::Handoff, m))
                 })
+                .map(Box::new)
         })
         .flatten();
     let notes = state.notifications();
@@ -245,18 +260,15 @@ pub(crate) fn session_changed(state: &DaemonState, task: &TaskRecord) {
         notes.retry_session(&task.id);
         return;
     };
-    let record = current.as_ref().map(|(need, message)| {
-        (
-            vapor_notify::pause_key(&task.id, *need),
-            detected(task, *need, message),
-        )
-    });
+    // [queue.changed] The login is part of the committed report. Repeating
+    // the same words on a new login must survive an interrupted withdrawal.
+    let key = current
+        .as_ref()
+        .map(|c| vapor_notify::pause_key(&task.id, c.need));
     if let Err(err) = db.sync_session_needs(
         write(state, None, "", Trust::Internal),
         &task.id,
-        record
-            .as_ref()
-            .map(|(key, content)| (key.as_str(), content.clone())),
+        key.as_deref().zip(current.as_deref().cloned()),
         ended,
     ) {
         notes.retry_session(&task.id);
@@ -294,7 +306,7 @@ pub(crate) fn refresh_session(state: &DaemonState, id: &str) {
     // Leave questions the person was asked through other channels alone.
     let notes = state.notifications();
     let seen = notes.seen.lock().unwrap_or_else(|e| e.into_inner());
-    if matches!(seen.get(id), Some(Some((Need::Handoff, _)))) {
+    if matches!(seen.get(id), Some(Some(c)) if c.need == Need::Handoff) {
         drop(seen);
         if let Ok(db) = state.vapor_store()
             && db
@@ -361,7 +373,36 @@ fn take_step(
     step: &Step,
     surface: Option<&str>,
 ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
-    let done = db.notification_step_receipt(w, &row.id, step, surface)?;
+    if state.notifications().awaiting_recovery(row) {
+        return Err("Vapor is checking this mission's result. Try again shortly.".into());
+    }
+    // [queue.changed] Order Archive with incoming reports until the store
+    // checks the pause and commits the answer in the same transaction.
+    let (reports, fence) = if matches!(step, Step::Answer { .. })
+        && row.life.resolution.is_none()
+        && row.content.need == Need::Review
+        && let Some(id) = row.result_mission()
+    {
+        let Some(mut listed) = db.list_missions(Some(id), 0)?.pop() else {
+            return Ok(Err(Refusal::Stale));
+        };
+        // Check the worktree before serializing with live client reports.
+        let fence = state.mission_memory().refresh_checks(
+            state,
+            db,
+            &mut listed.mission,
+            DaemonState::now_secs(),
+        );
+        let guard = state.report_lock();
+        if state.mission_finished(&listed) != Ok(true) {
+            return Ok(Err(Refusal::Stale));
+        }
+        (Some(guard), fence)
+    } else {
+        (None, None)
+    };
+    let done = db.notification_step_with_checks(w, &row.id, step, surface, fence.as_ref())?;
+    drop(reports);
     wake_readers(state, db);
     if let Ok(Some(receipt)) = &done {
         if row.life.resolution.is_none() {
@@ -452,6 +493,13 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     if changed > 0 {
         wake_readers(state, &db);
     }
+    if state
+        .notifications()
+        .recovering_results
+        .load(Ordering::Acquire)
+    {
+        recover_results(state, &db)?;
+    }
     Ok(changed)
 }
 
@@ -474,12 +522,42 @@ fn withdraw_ended(state: &DaemonState, db: &VaporStore) -> Result<usize, String>
 /// Brings every session's records up to date with the session table at start, and
 /// applies session-end rules to records whose session the table no longer holds.
 pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
+    // [queue.changed] A failed startup write leaves old results unverified.
+    // The clock retries while other questions remain available.
+    state
+        .notifications()
+        .recovering_results
+        .store(true, Ordering::Release);
     for task in &state.list_tasks() {
         session_changed(state, task);
     }
     let db = state.vapor_store().map_err(|e| e.to_string())?;
     withdraw_ended(state, &db)?;
-    wake_readers(state, &db);
+    recover_results(state, &db)
+}
+
+fn recover_results(state: &DaemonState, db: &VaporStore) -> Result<(), String> {
+    use vapor_store::missions::StopHistory;
+    db.reconcile_mission_results(
+        &state.host_id().0,
+        DaemonState::now_secs(),
+        |saved, history| {
+            vapor_core::missions::Manager::decode(saved).is_ok_and(|manager| match history {
+                StopHistory::Finished(reports) => {
+                    manager.has_pending_work()
+                        || reports.iter().any(|seq| !manager.read_ahead.contains(seq))
+                }
+                StopHistory::Failed(decisions) => decisions
+                    .iter()
+                    .any(|line| manager.has_pending_assignment(line)),
+            })
+        },
+    )?;
+    state
+        .notifications()
+        .recovering_results
+        .store(false, Ordering::Release);
+    wake_readers(state, db);
     Ok(())
 }
 
@@ -1247,12 +1325,17 @@ mod tests {
     }
 
     async fn adopt(state: DaemonState, session: &str) -> (DaemonState, String) {
-        let task = state
+        let task = register_terminal(&state, session, "claude:work").await;
+        (state, task.id)
+    }
+
+    async fn register_terminal(state: &DaemonState, session: &str, login: &str) -> TaskRecord {
+        state
             .adopt_session(AdoptSessionRequest {
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: SessionId(session.into()),
-                account_id: AccountId("claude:work".into()),
+                account_id: AccountId(login.into()),
                 provider: ProviderKind::Claude,
                 cwd: "/w".into(),
                 rex_session: None,
@@ -1260,8 +1343,7 @@ mod tests {
                 native_session_id: None,
             })
             .await
-            .unwrap();
-        (state, task.id)
+            .unwrap()
     }
 
     fn status(state: &DaemonState, session: &str, attention: Option<(AttentionKind, &str)>) {
@@ -1356,6 +1438,95 @@ mod tests {
                 ..ListQuery::default()
             })
             .unwrap()
+    }
+
+    // [queue.changed] A failed clear must not hide the next login's identical request.
+    #[tokio::test]
+    async fn a_retry_distinguishes_the_same_question_from_a_new_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new(Default::default(), Some(dir.path().join("pool.json")), None);
+        let (state, _) = adopt(state, "s1").await;
+        let prompt = Some((AttentionKind::Question, "Which file?"));
+        status(&state, "s1", prompt);
+        let old = needs::read(&state).remove(0);
+        let raw = vapor_store::sqlite_ffi::open_raw_for_tests(dir.path().join("vapor.db")).unwrap();
+        raw.execute_batch(
+            "CREATE TRIGGER fail_write BEFORE UPDATE ON notifications
+             BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END",
+        )
+        .unwrap();
+        register_terminal(&state, "s1", "claude:other").await;
+        status(&state, "s1", prompt);
+        assert!(needs::read(&state).is_empty());
+        raw.execute_batch("DROP TRIGGER fail_write").unwrap();
+        tick(&state, now()).unwrap();
+        let needs = needs::read(&state);
+        assert_eq!(needs.len(), 1);
+        assert_ne!(needs[0].id, old.id);
+        assert_eq!(needs[0].text, "Which file?");
+        assert_eq!(
+            rows(&state, false)[0].content.refs.harness.as_deref(),
+            Some("claude:other")
+        );
+    }
+
+    // [queue.changed] A registration can precede the switch report.
+    #[tokio::test]
+    async fn registration_of_a_terminal_session_retires_only_the_previous_logins_question() {
+        let (state, id) = adopted("s1").await;
+        status(&state, "s1", Some((AttentionKind::Question, "Which file?")));
+        let before = needs::read(&state);
+        assert_eq!(before.len(), 1);
+        register_terminal(&state, "s1", "claude:work").await;
+        assert_eq!(needs::read(&state), before);
+        let task = register_terminal(&state, "s1", "claude:other").await;
+        assert_eq!(task.id, id);
+        assert_eq!(task.state, TaskState::Working);
+        assert!(task.attention.is_none());
+        assert!(needs::read(&state).is_empty());
+        assert!(rows(&state, false).is_empty());
+        status(&state, "s1", Some((AttentionKind::Question, "Which file?")));
+        assert_ne!(needs::read(&state)[0].id, before[0].id);
+    }
+
+    // [queue.changed] A switch leaves a separate question from `vapor ask` open.
+    #[tokio::test]
+    async fn registration_of_a_worker_retires_only_the_previous_logins_prompt() {
+        let (state, id) = adopted("s1").await;
+        let mut worker = state.get_task(&id).unwrap();
+        worker.origin = vapor_proto::TaskOrigin::Dispatch;
+        state.hold_tasks().upsert(worker);
+        let register = async |login: &str| {
+            let request = vapor_proto::AttachTaskRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId("s1".into()),
+                account_id: AccountId(login.into()),
+                rex_block: None,
+                native_session_id: None,
+            };
+            state.attach_task(&id, request).await.unwrap().unwrap()
+        };
+        let ask = post_ask(
+            &state,
+            json!({"request_id":"a", "title":"Which branch?", "session":"s1"}),
+        )
+        .await;
+        let declared = needs::read(&state);
+        status(
+            &state,
+            "s1",
+            Some((AttentionKind::Permission, "Run tests?")),
+        );
+        let before = needs::read(&state);
+        assert_eq!(before.len(), 2);
+        register("claude:work").await;
+        assert_eq!(needs::read(&state), before);
+        let task = register("claude:other").await;
+        assert_eq!(task.state, TaskState::Working);
+        assert!(task.attention.is_none());
+        assert_eq!(needs::read(&state), declared);
+        assert_eq!(rows(&state, false), [ask]);
     }
 
     // [queue.next] A full page of newer questions used to hide the oldest one.
