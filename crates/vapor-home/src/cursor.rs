@@ -2302,6 +2302,32 @@ mod tests {
         }
     }
 
+    // [sessions.options] [screen.select]
+    #[test]
+    fn a_closed_request_that_was_cut_line_by_line_comes_back_whole() {
+        let mut field = closed("|Fix it\nand test it");
+        for (all, has) in [
+            ("Fix it", false),
+            ("Fix it\n", false),
+            ("Fix it\nand test it", true),
+        ] {
+            field.key(ctrl('k'), &CX);
+            let (cut, clip) = field.take_cut().unwrap();
+            let clip = clip.unwrap();
+            for paste in [false, true] {
+                let mut empty = Field::default();
+                empty.lend(&cut, &clip);
+                if paste {
+                    empty.paste(clip.text());
+                } else {
+                    empty.put_back();
+                }
+                assert_eq!(empty.text(), all);
+                assert_eq!(empty.session().is_some(), has, "{all:?} {paste}");
+            }
+        }
+    }
+
     // [sessions.options]
     #[test]
     fn what_an_editor_puts_in_the_place_of_a_closed_request_belongs_to_it() {
