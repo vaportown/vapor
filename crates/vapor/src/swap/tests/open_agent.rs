@@ -5,7 +5,7 @@
 //! that agent and not to the conversation.
 
 use super::*;
-use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_LIMIT_WAIT};
+use vapor_vt::samples::{CLAUDE_IDLE, CLAUDE_LIMIT_WAIT, CLAUDE_WORKING};
 
 /// `frame` with the hint of an open agent in its empty editor, without the terminal's focus and
 /// with it. After `↓ ↓ Enter`, the cursor is in the list of agents under the editor.
@@ -102,5 +102,42 @@ fn nothing_for_the_session_goes_to_an_open_agent() {
         assert!(client.can_continue(&ScreenView::read(&client)));
         assert!(go_on(&mut client), "{frame:?}");
         assert!(written.text().ends_with(&format!("{CONTINUE_PROMPT}\r")));
+    }
+}
+
+// [limit.wait] Escape stops the agent whose transcript is open. The conversation's own turn goes on
+// with paid credits behind it, and Vapor stops that one once the person is back.
+#[test]
+fn a_paid_turn_behind_an_open_agent_stops_on_the_return() {
+    let notice = "\r\n               Now using usage credits\r\n";
+    let paid = CLAUDE_WORKING.replacen("\r\n\r\n", notice, 1);
+    // A draft to the agent hides the hint in its editor.
+    let list = "\x1b[9;1H  ◯ main\r\n  ⏺ reviewer  Look for empty input";
+    let draft = format!("{paid}{list}\x1b[4;3HLook again.");
+    for agent in open_agent(&paid).into_iter().chain([draft]) {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let config = RunnerConfig::new(client.provider, &client.cwd);
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+        // The answer came after the last tool of the turn.
+        let id = "11111111-2222-4333-8444-000000000005";
+        let dir = tempfile::tempdir().unwrap();
+        let project = (dir.path().join("projects")).join(claude::slug_for_cwd(&client.cwd));
+        fs::create_dir_all(&project).unwrap();
+        let row = serde_json::json!({"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z",
+            "sessionId":id,"message":{"id":"msg_1","role":"assistant","model":"claude-opus-5-6",
+            "content":[{"type":"text","text":"The inputs are fine."}]}});
+        fs::write(project.join(format!("{id}.jsonl")), format!("{row}\n")).unwrap();
+        let mut reader = FailureReader::new(&client, &client.cwd);
+        reader.child_pid = None;
+        reader.native_id = Some(id.into());
+        reader.config_dir = Some(dir.path().to_owned());
+        for (frame, keys) in [(&agent, ""), (&paid, "\x1b")] {
+            client.draw(frame.as_bytes());
+            let view = ScreenView::read(&client);
+            assert!(at_work(view.classification), "{frame:?}");
+            runner.stop_paid_turn(&mut client, &view, &router, &mut reader);
+            assert_eq!(written.text(), keys, "{frame:?}");
+        }
     }
 }

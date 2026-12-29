@@ -2067,6 +2067,69 @@ mod tests {
         }
     }
 
+    /// Escape stops the agent whose transcript is open. A draft to it hides the hint in the editor,
+    /// and then only the list says that the conversation is not on the screen.
+    #[test]
+    fn the_list_of_agents_tells_which_transcript_is_open() {
+        let under = |last: &str, editor: &str, rows: &str| {
+            let rule = "─".repeat(80);
+            feed_screen(
+                20,
+                80,
+                &format!(
+                    "{last}\r\n\r\n{rule}\r\n❯\u{a0}{editor}\r\n{rule}\r\n  ⏵⏵ accept edits on\r\n\r\n\
+                     {rows}\x1b[4;3H"
+                ),
+            )
+        };
+        let works = "✶ Looking… (11s · ↓ 19 tokens)";
+        for (rows, open) in [
+            ("  ◯ main\r\n  ⏺ reviewer  Look for empty input", true),
+            ("  ◯ main\r\n  ● reviewer  Look for empty input", true),
+            // The keys go to the list.
+            ("❯ ◯ main\r\n  ⏺ reviewer  Look for empty input", true),
+            ("  ◯ main\r\n❯ ⏺ reviewer  Look for empty input", true),
+            // A long list, or a low window, shows only some of the agents.
+            ("  ◯ main             ↑ 7 more\r\n  ◯ reviewer  Look", true),
+            // The conversation is open.
+            ("  ⏺ main\r\n  ◯ reviewer  Look for empty input", false),
+            ("❯ ⏺ main\r\n  ◯ reviewer  Look for empty input", false),
+            ("  ● main\r\n❯ ◯ reviewer  Look for empty input", false),
+            // A status line of the person's own.
+            ("  ◯ main", false),
+            ("  ◯ main\r\n  3 files changed", false),
+            ("  ◯ maintenance\r\n  ● 3 files changed", false),
+            ("", false),
+        ] {
+            for editor in ["", "Look again."] {
+                let mut screen = under(works, editor, rows);
+                assert_eq!(screen.claude_shows_agent(), open, "{editor:?} {rows:?}");
+                let mut resized = screen.clone();
+                resized.resize(20, 79);
+                screen.feed(b"\x1b[?2026h");
+                for unsure in [resized, screen] {
+                    assert!(!unsure.claude_shows_agent(), "{editor:?} {rows:?}");
+                }
+            }
+        }
+        // The hint is enough where the list has no room.
+        let hint = "\x1b[2mMessage @reviewer…\x1b[22m";
+        assert!(under(works, hint, "").claude_shows_agent());
+        // Somebody can quote the list in the conversation.
+        let quoted = "  ◯ main\r\n  ⏺ reviewer  Look for empty input";
+        assert!(
+            !feed_screen(
+                20,
+                80,
+                &format!(
+                    "{quoted}\r\n{0}\r\n❯\u{a0}\r\n{0}\r\n\x1b[4;3H",
+                    "─".repeat(80)
+                ),
+            )
+            .claude_shows_agent()
+        );
+    }
+
     /// Claude Code 2.1.358 holds a message that comes during a turn above its editor. It gives
     /// it to the model with the next tool result, and its editor shows only a hint until then.
     #[test]

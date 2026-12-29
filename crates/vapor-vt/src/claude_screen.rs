@@ -615,6 +615,25 @@ impl crate::VtScreen {
         self.claude_writes_elsewhere() && words_above_list(self, &self.visible_lines()).is_some()
     }
 
+    /// Whether the screen shows the transcript of an agent, or the chat of the person's team, and not
+    /// the conversation. Escape stops that agent there, and never the conversation's own turn.
+    #[must_use]
+    pub fn claude_shows_agent(&self) -> bool {
+        if !self.frame_complete() || !self.drawn_since_resize() {
+            return false;
+        }
+        // A draft hides the hint in the editor. In the list under it, the conversation has an empty
+        // mark then. A long list or a low window can leave out the open agent and its filled one.
+        let lines = self.visible_lines();
+        self.claude_writes_elsewhere()
+            || composer_bounds(&lines).is_some_and(|(_, bottom, _)| {
+                lines[bottom + 1..].windows(2).any(|rows| {
+                    listed_agent(&rows[0]) == Some(("◯", "main"))
+                        && listed_agent(&rows[1]).is_some()
+                })
+            })
+    }
+
     /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
     /// back into the editor after the next prompt, and a menu can hide it there. So only an empty
     /// editor without the client's words says that it is gone. `None` when the screen doesn't tell.
@@ -1033,6 +1052,14 @@ fn words_above_list(screen: &crate::VtScreen, lines: &[String]) -> Option<(usize
     let pointed = lines.get(row).filter(|line| is_pointer_row(line))?;
     (row > bottom && indent(pointed) == col)
         .then(|| words_from(screen, lines, top + 1..bottom, first))?
+}
+
+/// The mark and the first word of a row in the list of agents under the editor. The cursor can point
+/// at it. The mark is filled for the transcript on the screen.
+fn listed_agent(row: &str) -> Option<(&str, &str)> {
+    let mut words = row.split_whitespace().skip_while(|word| *word == "❯");
+    let mark = words.next().filter(|mark| ["◯", "⏺", "●"].contains(mark))?;
+    Some((mark, words.next()?))
 }
 
 /// Whether the words of the client stand from `col` on in the first of the `editor`'s rows, and

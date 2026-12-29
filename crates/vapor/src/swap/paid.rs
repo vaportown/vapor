@@ -33,6 +33,8 @@ struct Look {
 pub(super) struct Paid {
     /// Whether the client works, and since when.
     state: Option<(bool, Instant)>,
+    /// Since when the transcript of an agent has hidden the conversation.
+    away: Option<(Instant, u64)>,
     enters: Enters,
     /// Who pressed Enter last since the client came to rest.
     by: By,
@@ -61,6 +63,15 @@ impl Paid {
         now: Instant,
         now_ms: u64,
     ) -> bool {
+        // What the conversation did behind a transcript counts from when that hid it. The Enters
+        // from there, and the one that led back, sent it nothing.
+        let (now, now_ms) = match self.away.take() {
+            Some(hidden) => {
+                self.enters.0 = look.enters.0;
+                hidden
+            }
+            None => (now, now_ms),
+        };
         if look.enters != self.enters {
             self.by = if look.enters.0 == self.enters.0 {
                 By::Vapor
@@ -92,6 +103,13 @@ impl Paid {
             self.limited |= look.limited || self.waits;
         }
         look.works && !self.agreed
+    }
+
+    /// The transcript of an agent hides the conversation. The Enter that opened it was no message.
+    fn hide(&mut self, now: Instant, now_ms: u64) {
+        if self.away.is_none() {
+            (self.away, self.by) = (Some((now, now_ms)), By::Client);
+        }
     }
 
     /// Whether the client rests because Vapor stopped its paid turn. It is at its limit then.
@@ -147,6 +165,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             return;
         }
         let screen = &active.screen;
+        let (now, now_ms) = (Instant::now(), unix_ms(SystemTime::now()));
+        // Escape stops the agent whose transcript is open. The turn can wait until the person is
+        // back.
+        if screen.claude_shows_agent() {
+            active.paid.hide(now, now_ms);
+            return;
+        }
         let works = at_work(view.classification);
         let limited = is_limit_state(view.classification).is_some();
         // A question, or a picture that nobody can read, is neither work nor rest.
@@ -169,7 +194,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             enters: (router.pressed(), active.enters_written.get()),
         };
         let settle = self.config.pace.idle_settle;
-        let (now, now_ms) = (Instant::now(), unix_ms(SystemTime::now()));
         let nobody_agreed = active.paid.look(look, pays, settle, now, now_ms);
         if !nobody_agreed || active.paid.next.is_some_and(|next| now < next) || !pays() {
             return;
@@ -250,6 +274,13 @@ mod tests {
         fn rests(&mut self, tenths: u64, limited: bool) {
             assert!(!self.look(tenths, false, limited));
         }
+
+        /// The person opens an agent with Enter, and its transcript hides the conversation.
+        fn opens_an_agent(&mut self, tenths: u64) {
+            self.enters.0 += 1;
+            let now = self.start + Duration::from_millis(tenths * 100);
+            self.paid.hide(now, tenths);
+        }
     }
 
     // [limit.wait]
@@ -292,6 +323,61 @@ mod tests {
         client.rests(30, false);
         client.enters.0 += 1;
         assert!(client.works(50));
+    }
+
+    // [limit.wait]
+    #[test]
+    fn no_key_for_an_open_agent_decides_who_pays() {
+        // The client begins a turn by itself, behind the transcript or once the person is back.
+        for (seen, back) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut client = Client::stopped();
+            client.rests(30, true);
+            if seen {
+                // The Enter came before the client drew the transcript.
+                client.enters.0 += 1;
+                client.rests(40, true);
+                client.enters.0 -= 1;
+            }
+            client.opens_an_agent(41);
+            assert!(client.paid.waits());
+            client.enters.0 += 2;
+            if back {
+                client.rests(60, true);
+                assert!(client.paid.waits());
+            }
+            assert!(client.works(80), "{seen} {back}");
+            // The answers that it has got since then are paid for.
+            assert_eq!(client.paid.since_ms, if back { 80 } else { 41 });
+            // The person agreed to pay for a turn, and it runs on.
+            client.paid.stopped = true;
+            client.rests(90, false);
+            client.rests(110, true);
+            client.enters.0 += 1;
+            assert!(!client.works(120));
+            client.opens_an_agent(130);
+            client.enters.0 += 2;
+            assert!(!client.works(160));
+        }
+    }
+
+    #[test]
+    fn what_follows_the_return_from_an_agent_counts_at_once() {
+        // The model refused the turn behind the transcript. The person is back and goes on.
+        let mut client = Client::stopped();
+        client.rests(30, true);
+        assert!(client.works(50));
+        client.opens_an_agent(60);
+        client.rests(90, true);
+        client.rests(91, true);
+        client.enters.0 += 1;
+        assert!(!client.works(95));
+        // Vapor went on right before they opened the agent.
+        let mut client = Client::stopped();
+        client.enters.1 += 1;
+        client.opens_an_agent(30);
+        client.opens_an_agent(50);
+        assert!(client.works(60));
+        assert_eq!((client.paid.again(), client.paid.since_ms), (1, 30));
     }
 
     #[test]

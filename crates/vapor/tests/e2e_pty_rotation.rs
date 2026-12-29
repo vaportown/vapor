@@ -14648,7 +14648,8 @@ cat handoffs/* >> received 2>/dev/null || :
 
     /// Claude Code 2.1.357 goes on with paid credits and says so above its editor. A tool of
     /// that turn ends, and the next answer is paid for. Escape stops that answer, and no key may
-    /// come before. Then the client reads one message, and the turn of that one goes on. `room`
+    /// come before. With an agent's transcript open, it would stop that agent. Then the client
+    /// reads one message, and the turn of that one goes on, also after a look at an agent. `room`
     /// says whether another login can take the session.
     fn paid_session(label: &str, room: bool) -> (vapor::SessionOutcome, String, Vec<PoolEvent>) {
         let dir = unique_temp_dir(label);
@@ -14672,6 +14673,13 @@ cat handoffs/* >> received 2>/dev/null || :
         };
         let works = "✽ Marinating… (8s · ↓ 20 tokens)";
         let works = screen("working", works, "esc to interrupt");
+        let agent = |turn: &str| {
+            let editor = "❯ \x1b[2mMessage @reviewer…\x1b[22m";
+            let list = "\r\n\r\n  ◯ main\r\n  ⏺ reviewer  Look for empty input\x1b[4;3H";
+            screen("working", turn, "? for shortcuts").replace("❯ ", editor) + list
+        };
+        let agent_works = frame_file(&dir, "agent-works", &agent("✶ Looking… (3s · ↓ 9 tokens)"));
+        let agent_done = frame_file(&dir, "agent-done", &agent("⏺ Found no empty input."));
         let works = frame_file(&dir, "works", &works);
         let stopped = "  ⎿  Interrupted · What should Claude do instead?";
         let stopped = screen("idle", stopped, "? for shortcuts");
@@ -14697,8 +14705,12 @@ stty -icanon -echo min 0 time 15
 cat '{works}'
 early=$(key)
 [ -z "$early" ] || {{ echo "A_KEY_BESIDE_THE_TOOL $early"; exit 5; }}
-stty min 1 time 0
+cat '{agent_works}'
 ends a
+early=$(key)
+[ -z "$early" ] || {{ echo "A_KEY_FOR_THE_AGENT $early"; exit 5; }}
+stty min 1 time 0
+cat '{works}'
 stop=$(key)
 [ "$stop" = 1b ] || {{ echo "NOT_STOPPED $stop"; exit 6; }}
 row user '{{"role":"user","content":[{{"type":"text","text":"[Request interrupted by user]"}}]}}'
@@ -14710,8 +14722,11 @@ says busy
 row user '{{"role":"user","content":"'"$line"'"}}'
 stty -icanon min 0 time 45
 cat '{works}'
-# An answer from after the start of this turn, and no key of the person for three seconds.
 sleep 0.5
+cat '{agent_done}'
+sleep 0.5
+cat '{works}'
+# An answer from after the start of this turn, and no key of the person for three seconds.
 answers b
 ends b
 again=$(key)
