@@ -127,7 +127,13 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
 }
 
 fn session_state(sessions: &[Session]) -> impl Fn(&str) -> Option<SessionState> + Copy {
-    |id| sessions.iter().find(|s| s.id == id).map(|s| s.state)
+    |id| {
+        let session = sessions.iter().find(|s| s.id == id)?;
+        Some(super::sessions::mission_activity(
+            session.state,
+            session.turn_end,
+        ))
+    }
 }
 
 /// Only the list and the command see a pause. Keep the saved schedule and
@@ -144,12 +150,11 @@ fn for_display<'a>(
         && mission.auto_stop.is_some()
         && mission.status != Status::Archived
         && (!finished_with_sessions(&mission, &manager, session_state(sessions))
-            // [queue.changed] A worker's declared question can outlive its session.
+            // [queue.changed] A declared question can outlive its session.
             || needs.iter().any(|need| {
                 need.kind == vapor_proto::home::NeedKind::Question
                     && need.mission.as_ref() == Some(&mission.id)
                     && need.session.is_some()
-                    && need.session != mission.chat
             }))
         && mission
             .checks
@@ -158,7 +163,13 @@ fn for_display<'a>(
     {
         let mission = mission.to_mut();
         mission.done = false;
-        mission.status_line = "Vapor hasn’t confirmed the result.".into();
+        mission.status_line = match mission.chat.as_deref().and_then(session_state(sessions)) {
+            Some(SessionState::Working) => "The chat is working.",
+            Some(SessionState::NeedsYou) => "The chat needs your answer.",
+            Some(SessionState::WaitingForUsage { .. }) => "The chat is waiting for usage.",
+            _ => "Vapor hasn’t confirmed the result.",
+        }
+        .into();
     }
     if let Some(problem) = problem {
         let mission = mission.to_mut();

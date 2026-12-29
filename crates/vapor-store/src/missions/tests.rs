@@ -1466,38 +1466,49 @@ fn a_question_outlives_the_session_that_asked_it() {
     assert!(open_questions(&db).is_empty());
 }
 
-fn worker_question_after_success(
+fn session_question_after_success(
     db: &VaporStore,
+    role: Role,
     expires: Option<Secs>,
 ) -> (MissionRecord, NotificationRow, NotificationRow) {
     let (mission, result) = stop_for_review(db, false);
-    let mut worker = session(&mission.id, Role::Worker, "m-w1");
-    worker.state = TaskState::Idle;
-    db.upsert_task(&worker).unwrap();
+    let mut task = session(&mission.id, role, "m-session");
+    task.state = TaskState::Idle;
+    db.upsert_task(&task).unwrap();
     let mut question = question("db");
     question.expires = expires;
     let mut content = question.content(&mission.id);
     content.refs = Refs {
-        session: Some(worker.id.clone()),
+        session: Some(task.id.clone()),
         ..Refs::default()
     };
     db.open_notification(
         by_vapor(HOST, NOW),
-        "ntf_worker",
-        "session/m-w1/ask/db",
+        "ntf_session",
+        "session/m-session/ask/db",
         content,
     )
     .unwrap()
     .unwrap();
-    let ask = db.notification("ntf_worker").unwrap().unwrap();
+    let ask = db.notification("ntf_session").unwrap().unwrap();
     (mission, result, ask)
 }
 
-// [queue.changed] A worker can post a question and go idle before the next click.
+// [queue.changed] A session can post a question and go idle before the next click.
 #[test]
 fn an_older_success_cannot_archive_a_workers_unanswered_question() {
+    archive_after_answer(Role::Worker);
+}
+
+// [missions.chat] [queue.changed]
+#[test]
+fn an_older_success_cannot_archive_the_chats_unanswered_question() {
+    archive_after_answer(Role::Chat);
+}
+
+fn archive_after_answer(role: Role) {
     let db = store();
-    let (mission, result, ask) = worker_question_after_success(&db, None);
+    let (mission, result, ask) = session_question_after_success(&db, role, None);
     let archive = Step::Answer {
         given: Given {
             action: "choose".into(),
@@ -1535,7 +1546,7 @@ fn an_older_success_cannot_archive_a_workers_unanswered_question() {
 #[test]
 fn an_expired_worker_question_retires_success_before_the_next_look() {
     let db = store();
-    let (mission, result, ask) = worker_question_after_success(&db, Some(NOW + 8));
+    let (mission, result, ask) = session_question_after_success(&db, Role::Worker, Some(NOW + 8));
     let expire = || db.notification_step(by_vapor(HOST, NOW + 8), &ask.id, &Step::Due);
     db.write_missions(|c| {
         c.exec_batch(

@@ -25,7 +25,7 @@ use vapor_core::naming::title_from_intent;
 use vapor_proto::dispatch::Launched;
 use vapor_proto::home::{
     Chapter, Client, Effort, Family, Group, HomeReply, Need, Place, Refusal, Role, SUMMARY_FUEL,
-    Secs, Session, SessionState,
+    Secs, Session, SessionState, TurnEnd,
 };
 use vapor_proto::missions::mission_of;
 use vapor_proto::settings::SummaryReaders;
@@ -713,13 +713,10 @@ impl Kept {
 
     /// The time on screen dates the state, so it can outlive a change of wrapper or pane.
     fn archive_revision(&self, task: &TaskRecord) -> Option<u64> {
-        use vapor_proto::home::TurnEnd;
         if state_of(task) != SessionState::Done
             || actions::ended(task).is_some()
             || client(task) == Client::OpenCode
-            || [TurnEnd::Checking, TurnEnd::Input]
-                .iter()
-                .any(|end| task.headline == end.label())
+            || turn_end(task).is_some()
             || mission_of(task).is_some()
             || task.id.starts_with("mission-")
             || crate::tasks::cut_off(task)
@@ -1237,8 +1234,26 @@ fn stand_in(task: &TaskRecord) -> Option<Started> {
     }
 }
 
+fn turn_end(task: &TaskRecord) -> Option<TurnEnd> {
+    [TurnEnd::Checking, TurnEnd::Input]
+        .into_iter()
+        .find(|end| task.headline == end.label())
+}
+
+/// [sessions.live] [missions.stop] The prompt is idle while Vapor checks
+/// whether to continue. The result must wait for that choice too.
+pub(crate) fn mission_activity(state: SessionState, end: Option<TurnEnd>) -> SessionState {
+    match (state, end) {
+        (SessionState::Done, Some(TurnEnd::Checking)) => SessionState::Working,
+        _ => state,
+    }
+}
+
+pub(crate) fn mission_activity_of(task: &TaskRecord) -> SessionState {
+    mission_activity(state_of(task), turn_end(task))
+}
+
 fn session(task: &TaskRecord, panes: &Panes) -> Session {
-    use vapor_proto::home::TurnEnd;
     let started = stand_in(task).or_else(|| started(task));
     let client = client_for(task, started.as_ref());
     let launch = task
@@ -1275,9 +1290,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         ultra,
         launch,
         cut_off: crate::tasks::cut_off(task),
-        turn_end: [TurnEnd::Checking, TurnEnd::Input]
-            .into_iter()
-            .find(|end| state == SessionState::Done && task.headline == end.label()),
+        turn_end: turn_end(task).filter(|_| state == SessionState::Done),
         uses_current_settings: state == SessionState::Closed && actions::missing_options(task),
         archive_revision: None,
         folder: task.cwd.clone(),
@@ -1580,7 +1593,6 @@ pub(crate) mod tests;
 // Read current recipients together, after releasing the task lock. A question,
 // a review of the turn, or a running client takes priority.
 fn mark_landings(state: &DaemonState, sessions: &mut [Session]) {
-    use vapor_proto::home::TurnEnd;
     let idle = |row: &Session| {
         row.state == SessionState::Done && !row.finished() && row.turn_end.is_none() && !row.cut_off
     };
