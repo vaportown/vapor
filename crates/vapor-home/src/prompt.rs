@@ -8,7 +8,7 @@
 //! Enter only chooses.
 
 use crate::chooser::Chooser;
-use crate::cursor::{Field, Typed};
+use crate::cursor::{Cut, Field, Typed};
 use crate::defaults::{self, Review};
 use crate::dictation::{self, Dictation, End, Later, Taps};
 use crate::ends::{self, Enter};
@@ -908,14 +908,24 @@ impl Prompt {
         }
         let (before, after) = self.field.sides();
         let (start, end) = (before.trim().is_empty(), after.trim().is_empty());
-        let (names, rest) = if self.field.comes_back(text) {
+        let back = self.field.comes_back(text);
+        let (names, rest) = if back {
             (Vec::new(), text)
         } else {
             names::split(text, home, start, end)
         };
-        let fits = self.field.paste(rest);
+        let fits = self.field.paste_rest(rest, back);
         self.history.edited();
         self.pasted(&names, fits, home)
+    }
+
+    /// Where typed and pasted text goes.
+    fn typed_in(&mut self) -> &mut Field {
+        match &mut self.under {
+            Under::Folders(folders, _) => folders.field(),
+            Under::OpenRouter(search, _) => &mut search.field,
+            Under::Models(_) | Under::Names { .. } | Under::Nothing => &mut self.field,
+        }
     }
 
     /// Text came in one piece, with these names at its ends.
@@ -1219,6 +1229,8 @@ impl Prompt {
     fn keep_choice(&mut self, home: &Home, check: Check) {
         self.pick
             .drafting(home, !self.field.is_empty() || self.voice.is_open());
+        // A start in a folder that Vapor picked can't carry the limits of a closed session.
+        while self.field.session().is_some() && self.pick.undo_project(home) {}
         // [prompt.choice] Once Enter is waiting for the last spoken words, the
         // folder that was visible must survive both those words and a refresh.
         if self.voice.sends() {
@@ -2188,14 +2200,13 @@ impl Part for Prompt {
     }
 
     fn field(&mut self) -> Option<&mut Field> {
-        if self.review.is_some() {
-            return None;
-        }
-        Some(match &mut self.under {
-            Under::Folders(folders, _) => folders.field(),
-            Under::OpenRouter(search, _) => &mut search.field,
-            Under::Models(_) | Under::Names { .. } | Under::Nothing => &mut self.field,
-        })
+        // The question about a default takes the keys.
+        self.review.is_none().then(|| self.typed_in())
+    }
+
+    fn lend(&mut self, cut: &Cut, clip: &Cut) {
+        // A paste ends that question.
+        self.typed_in().lend(cut, clip);
     }
 
     fn flashes(&mut self, home: &Home) -> Option<Tap> {
@@ -3628,6 +3639,28 @@ Claude A   1 session                    resets Mon 7pm   71%
                 assert_eq!(t.text(), request, "{paste}");
                 assert_eq!(t.prompt.field.session(), Some("old"), "{request} {paste}");
             }
+        }
+        // Other words with a name are another request, also when the rest is the same. So is a
+        // piece in an empty prompt.
+        for (request, keys, pasted, text) in [
+            ("Fix it", "ctrl+a ctrl+a ctrl+x", "@opus Fix it", "Fix it"),
+            ("Fix it", "ctrl+a ctrl+a ctrl+x", "Fix it @opus", "Fix it"),
+            (
+                "Fix it @opus",
+                "ctrl+a right right right right ctrl+k ctrl+u",
+                "it @opus",
+                "it",
+            ),
+        ] {
+            let mut t = Try::empty();
+            t.give_back(request, "old");
+            t.press(keys);
+            assert_eq!(t.text(), "", "{pasted}");
+            t.paste(pasted);
+            assert_eq!(t.text().trim(), text, "{pasted}");
+            assert_eq!(t.prompt.field.session(), None, "{pasted}");
+            let target = t.prompt.pick.choice(&t.home).target;
+            assert_eq!(target, Target::Model(Family::Opus), "{pasted}");
         }
         // In any other text, a name at the end still chooses, also when it was cut here.
         let mut t = Try::empty();

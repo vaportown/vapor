@@ -160,12 +160,6 @@ impl Screen {
         }
     }
 
-    /// The text field of each part and of the open reply.
-    fn fields(&mut self) -> impl Iterator<Item = &mut Field> {
-        let parts = self.parts.iter_mut().filter_map(|part| part.field());
-        parts.chain(self.replies.field())
-    }
-
     /// The text field with the cursor.
     fn field(&mut self) -> Option<&mut Field> {
         if self.replies.open() {
@@ -474,7 +468,12 @@ impl Screen {
     fn lend(&mut self) {
         let own = &mut self.selection;
         let (cut, clip) = (std::mem::take(&mut own.cut), std::mem::take(&mut own.clip));
-        self.fields().for_each(|field| field.lend(&cut, &clip));
+        self.parts
+            .iter_mut()
+            .for_each(|part| part.lend(&cut, &clip));
+        if let Some(field) = self.replies.field() {
+            field.lend(&cut, &clip);
+        }
         (self.selection.cut, self.selection.clip) = (cut, clip);
     }
 }

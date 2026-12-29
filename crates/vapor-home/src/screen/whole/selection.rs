@@ -223,6 +223,9 @@ fn every_field_selects_copies_cuts_and_puts_back_in_the_same_way() {
         assert_eq!(marked(screen), "", "{name}");
         says(screen, "Copied 10 letters");
         says(screen, TEXT);
+        key(screen, Code::Char('y'), true, 12_200);
+        says(screen, "the uploadthe upload");
+        key(screen, Code::Char('z'), true, 12_400);
 
         // A double click takes the word, and Cmd+C or a tap on the words below copies it, too.
         let (at, _) = cells(screen, "the");
@@ -823,13 +826,14 @@ fn a_selection_leaves_what_enter_starts_and_where_in_view() {
 #[test]
 fn a_closed_request_comes_back_with_its_limits_by_a_key_and_by_a_paste() {
     const REQUEST: &str = "Fix the upload";
-    let closed = || {
-        let mut screen = opened(sample::quiet(), true, 80, 40);
+    let closed_in = |home| {
+        let mut screen = opened(home, true, 80, 40);
         let field = serde_json::json!({ "text": REQUEST, "at": REQUEST.len() });
         let saved = serde_json::json!({ "field": field, "from": "old" });
         screen.parts[Which::Prompt as usize].restore(saved);
         screen
     };
+    let closed = || closed_in(sample::quiet());
     let marks = |screen: &Screen| screen.saved_parts()["prompt"]["field"]["of"].to_string();
     let was = marks(&closed());
     assert!(was.contains("old"), "{was}");
@@ -885,6 +889,24 @@ fn a_closed_request_comes_back_with_its_limits_by_a_key_and_by_a_paste() {
         assert_eq!(draft(screen), REQUEST);
         assert_eq!(marks(screen) == was, same, "{}", marks(screen));
     }
+    // A paste also ends the question about a new default.
+    let mut screen = closed_in(sample::connections());
+    let screen = &mut screen;
+    for (code, ctrl, ms) in [
+        (Code::All, false, 1_000),
+        (Code::Copy, false, 2_000),
+        (Code::Backspace, false, 3_000),
+        (Code::Tab, false, 4_000),
+        (Code::Down, false, 5_000),
+        (Code::Char('s'), true, 6_000),
+    ] {
+        key(screen, code, ctrl, ms);
+    }
+    assert_eq!(draft(screen), "");
+    assert!(text(screen).contains("Save default"), "{}", text(screen));
+    screen.input(Input::Paste(REQUEST.into()), 7_000);
+    assert!(!text(screen).contains("Save default"), "{}", text(screen));
+    assert_eq!((draft(screen), marks(screen)), (REQUEST.into(), was));
 }
 
 // [screen.restart] [screen.select]
