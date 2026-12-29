@@ -2179,7 +2179,10 @@ fn check_action_line(who: &str, many: bool, label: &str, state: &LandingState) -
             state.pr
         )
     };
-    let full = line(&format!(" -R {}", state.repo));
+    // Without a host, `gh` looks for the repository on github.com.
+    let host = ghe_host_for_url(&state.url).ok().flatten();
+    let host = host.map_or_else(String::new, |host| format!("{host}/"));
+    let full = line(&format!(" -R {host}{}", state.repo));
     if valid_repo(&state.repo) && full.chars().count() <= LINE_MAX {
         full
     } else {
@@ -2189,7 +2192,8 @@ fn check_action_line(who: &str, many: bool, label: &str, state: &LandingState) -
 
 /// The one line a session is sent, which the wrapper types after `Vapor: `. Every
 /// part is fixed text, a number, seven hex digits, a sanitized check name, the
-/// repository a landing took, or the path of a file this daemon wrote.
+/// repository a landing took, its GitHub Enterprise host, or the path of a file this
+/// daemon wrote.
 ///
 /// A pull request is named with its repository, `owner/name#84`. In the rare line
 /// that would pass [`LINE_MAX`] that way (a long repository, check name, and log
@@ -5683,6 +5687,15 @@ mod tests {
                 && two.contains(&format!(" pull request {repo}#7 "))
                 && two.contains(" Run `gh pr checks 7` to find them. "),
             "{two}"
+        );
+        // Without the host, `gh` looks for the repository on github.com.
+        state.repo = "acme/door".into();
+        state.url = "https://github.acme.example/acme/door/pull/7".into();
+        state.asks = vec![asks("DCO")];
+        let line = message(NotifyKind::CheckAction, &state, None);
+        assert!(
+            line.contains(" Run `gh pr checks 7 -R github.acme.example/acme/door` to find it. "),
+            "{line}"
         );
     }
 

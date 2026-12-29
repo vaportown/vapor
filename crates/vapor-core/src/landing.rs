@@ -422,8 +422,9 @@ impl<'a> Line<'a> {
 pub enum LineFate {
     /// True as the landing stands, and the newest such line of its landing: type it.
     Type,
-    /// The step that sent it is not stored yet, or an unsettled poll cannot
-    /// confirm a queued retry result. Leave it queued for a later ask.
+    /// The step that sent it is not stored yet, an unsettled poll cannot confirm a
+    /// queued retry result, or a check that asked for action runs again. Leave it
+    /// queued for a later ask.
     Wait,
     /// True, and a newer true line of the same landing says more. Never typed.
     Superseded,
@@ -459,6 +460,8 @@ pub enum LandingNow<'a> {
 /// merge. A failure on the merged commit is the exception: the merge does not
 /// say it, so both are typed. A check that asks for action is another: no other
 /// line says that, so the newest request is typed beside the newest of the rest.
+/// While no check asks, a request waits, since a check that asks once more sends
+/// nothing new.
 ///
 /// A line the stored state does not record as sent comes from a step that is
 /// still being stored, or from one the daemon lost by stopping before it stored
@@ -533,17 +536,20 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                                     state.phase,
                                     LandingPhase::Checking | LandingPhase::Merging
                                 )
-                                && state.detail.starts_with(WORKFLOW_ACTION)
+                                && state.workflow_held
                         }
                         Some(Line::CheckAction { sha }) => {
-                            on_head(sha)
+                            let watched = on_head(sha)
                                 && matches!(
                                     state.phase,
                                     LandingPhase::Checking
                                         | LandingPhase::Merging
                                         | LandingPhase::Failed
-                                )
-                                && !state.asks.is_empty()
+                                );
+                            if watched && state.asks.is_empty() {
+                                return LineFate::Wait;
+                            }
+                            watched
                         }
                         Some(Line::Conflicting { sha }) => {
                             on_head(sha)
@@ -3746,7 +3752,7 @@ mod tests {
     // [land.commit] A sign-off or an approval can make the check pass on the same commit.
     #[test]
     fn a_check_that_asks_for_action_is_named_once_and_holds_the_merge_until_it_passes() {
-        use LineFate::{Stale, Type};
+        use LineFate::{Type, Wait};
         let key = format!("check_action/{A}/1");
         for merge in [false, true] {
             let mut s = new();
@@ -3771,7 +3777,48 @@ mod tests {
             let effects = go(&mut s, poll(open(A), &passed, &["build"]), 40_020);
             assert_eq!(effects, if merge { vec![queue(A)] } else { vec![] });
             assert!(s.required_ready);
-            assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Stale]);
+            assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Wait]);
+        }
+    }
+
+    // [land.commit] A check can run again before a busy session reads the request, and a
+    // check that asks once more is no news.
+    #[test]
+    fn a_request_stays_queued_while_its_check_runs_again() {
+        use LineFate::{Stale, Type, Wait};
+        let key = format!("check_action/{A}/1");
+        let dco = |bucket| [status("DCO", bucket)];
+        let asks = poll(open(A), &dco(Bucket::ActionRequired), &["DCO"]);
+        for merge in [false, true] {
+            let mut s = new();
+            s.merge = merge;
+            assert_eq!(
+                go(&mut s, asks.clone(), 1_010),
+                [notify(&key, NotifyKind::CheckAction)]
+            );
+            let mut now = 1_010;
+            for bucket in [Bucket::Pending, Bucket::Pass] {
+                go(&mut s, poll(open(A), &dco(bucket), &["DCO"]), now + 20);
+                assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Wait]);
+                now += 40;
+                assert!(go(&mut s, asks.clone(), now).is_empty());
+                assert_eq!(judge_lines(&[&key], LandingNow::Stored(&s)), [Type]);
+            }
+            // A commit, a base, or a merge that comes meanwhile settles it.
+            let pending = dco(Bucket::Pending);
+            let moved = PrView {
+                base_ref: "release".into(),
+                ..open(A)
+            };
+            let merged = PrView {
+                state: PrState::Merged,
+                ..open(A)
+            };
+            for pr in [open(B), moved, merged] {
+                let mut later = s.clone();
+                go(&mut later, poll(pr, &pending, &["DCO"]), now + 20);
+                assert_eq!(judge_lines(&[&key], LandingNow::Stored(&later)), [Stale]);
+            }
         }
     }
 
@@ -3839,7 +3886,7 @@ mod tests {
     // what it can fix, and of the request once nothing else fails.
     #[test]
     fn a_conflict_or_a_failure_comes_before_a_check_that_asks_for_action() {
-        use LineFate::{Stale, Type};
+        use LineFate::{Type, Wait};
         let asks = status("Approval", Bucket::ActionRequired);
         let request = format!("check_action/{A}/1");
         let told = [notify(&request, NotifyKind::CheckAction)];
@@ -3894,7 +3941,7 @@ mod tests {
             };
             assert_eq!(
                 judge_lines(&[&request, key], LandingNow::Stored(&s)),
-                [Stale, Type]
+                [Wait, Type]
             );
         }
     }
@@ -3935,7 +3982,7 @@ mod tests {
         assert!(go(&mut s, poll(open(A), &passed, &[]), 1_070).is_empty());
         assert_eq!(
             judge_lines(&[retry, &request], LandingNow::Stored(&s)),
-            [Type, Stale]
+            [Type, Wait]
         );
         // The job runs again beside the request.
         let again = [lint(Bucket::Pending), asks.clone()];
@@ -3969,7 +4016,7 @@ mod tests {
     // hold a workflow of the same commit. Neither message stands in for the other.
     #[test]
     fn a_check_that_asks_for_action_and_a_held_workflow_have_their_own_messages() {
-        use LineFate::{Stale, Type};
+        use LineFate::{Stale, Type, Wait};
         let asks = [status("DCO", Bucket::ActionRequired)];
         let passed = [status("DCO", Bucket::Pass)];
         let request = format!("check_action/{A}/1");
@@ -3990,19 +4037,21 @@ mod tests {
         );
         assert_eq!(
             judge_lines(&[&request, &workflow], LandingNow::Stored(&s)),
-            [Stale, Type]
+            [Wait, Type]
         );
 
-        for held in [Some(false), None] {
+        for held in [Some(true), Some(false), None] {
             let mut s = new();
             go(&mut s, poll(fork(Some(true)), &[], &[]), 1_010);
             assert_eq!(
                 go(&mut s, poll(fork(held), &asks, &["DCO"]), 1_030),
                 [notify(&request, NotifyKind::CheckAction)]
             );
+            // The hold is no news later, so a session that was busy reads both.
+            let first = if held == Some(false) { Stale } else { Type };
             assert_eq!(
                 judge_lines(&[&workflow, &request], LandingNow::Stored(&s)),
-                [Stale, Type]
+                [first, Type]
             );
             let effects = go(&mut s, poll(fork(Some(false)), &passed, &["DCO"]), 1_050);
             assert_eq!(effects, [queue(A)]);

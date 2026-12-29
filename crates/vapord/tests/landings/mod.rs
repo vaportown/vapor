@@ -1074,6 +1074,28 @@ async fn a_check_that_asks_for_action_holds_the_merge_until_it_passes() {
     assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
 }
 
+// [land.commit] A check can run again before a busy session reads the request, and a check
+// that asks once more is no news.
+#[tokio::test]
+async fn a_request_for_action_waits_while_its_check_runs_again() {
+    let mut world = World::new("asks-again").await;
+    let _record = world.session("w1").await;
+    world.register("w1", false).await;
+    for bucket in [Bucket::ActionRequired, Bucket::Pending] {
+        world.forge.set(|a| a.checks = Ok(vec![app("DCO", bucket)]));
+        world.tick().await;
+    }
+    assert_eq!(world.claim("w1").await, None);
+    let asks = Bucket::ActionRequired;
+    world.forge.set(|a| a.checks = Ok(vec![app("DCO", asks)]));
+    world.tick().await;
+    let (_, text) = world.claim("w1").await.expect("DCO asks once more");
+    assert!(
+        text.starts_with("The check DCO asks for action on "),
+        "{text}"
+    );
+}
+
 // [land.commit] A maintainer can leave an approval open for days. A session that was busy
 // reads what asks for action and the log of what failed meanwhile.
 #[tokio::test]
