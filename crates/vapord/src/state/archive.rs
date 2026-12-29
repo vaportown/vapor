@@ -159,7 +159,7 @@ impl DaemonState {
         let tasks = self.inner.tasks.read().map_err(|_| {
             TaskControlError::Store(std::io::Error::other("task store lock poisoned"))
         })?;
-        if tasks.archiving_sessions.contains(id) {
+        if !tasks.accepts_work(id) {
             return Err(TaskControlError::Conflict(
                 "The session is closing. Check its current status before asking again.".into(),
             ));

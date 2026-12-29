@@ -8,7 +8,7 @@ from home import MAC, Miss, comes, until
 from journeys import journey
 from rex import TERMINAL, App
 
-LIST = 69  # In a window of 156 columns, the list of sessions ends here, and the preview begins.
+PROMPT = 54  # Sessions occupy one column to the right of the prompt at 120 by 40.
 
 
 def shell(home):
@@ -60,7 +60,7 @@ def tree(home):
 
 def listed(me, *words):
     """Where these words stand in the list, from the top. Those that aren't there are None."""
-    rows = [row[:LIST] for row in me.rows()]
+    rows = [row[PROMPT:] for row in me.rows()]
     return [next((n for n, row in enumerate(rows) if word in row), None) for word in words]
 
 
@@ -87,9 +87,10 @@ def begin(home, *clients):
     for client in clients:
         home.login(client)
     home.approvals("off")
+    home.window = (120, 40)
     home.begin()
     me = home.screen()
-    me.size(156, 60)
+    me.size(*home.window)
     me.sees("Describe the work")
     return me, Wrong()
 
@@ -117,7 +118,7 @@ def own_panes(home):
         home.picture(f"{client}-pane", home.app.text())
         wrong.tries(f"{client} is answered", me.tap, "Allow once")
         wrong.tries(f"{client} goes on", until, lambda: any(r["client"] == client and r["step"] == "say" for r in home.calls("step")), "nothing is said")
-        wrong.tries(f"{client} is done", me.sees, f"{len(places)} done")
+        wrong.tries(f"{client} is idle", me.sees, f"{len(places)} idle")
         me.picture(f"{client}-done")
         tree(home)
     order = listed(me, "Sort the shelves", "Weigh the parcels", "Water the beds")
@@ -125,6 +126,7 @@ def own_panes(home):
         wrong.append(f"the rows aren't in start order: {order}")
     for n, (client, (_, words)) in enumerate(sessions.items(), 1):
         opens(home, me, wrong, words, places[client], f"All of it is done, {client}.")
+        me.key("esc")  # Leave the reader so the grid shows the closed count.
         home.app.show(*places[client])
         types(home, "/exit")
         wrong.tries(f"{client} gives the shell back", ready, home.app)
@@ -177,16 +179,17 @@ def moved_panes(home):
     wrong.tries("it opens there", until, lambda: app.front_tab() == (garden, second) and app.pane()["block_id"] == pane,
                 lambda: f"{app.front_tab()} {app.front()[1]} is in front and not {(garden, second)} {pane}")
     home.picture("front", app.text())
+    me.key("esc")
     home.tell("Sort the shelves", "steps", steps=[["run", "ls shelves", "Look at them first"], ["say", "They are sorted."]])
     wrong.tries("it asks there", me.sees, "ls shelves", "Allow once")
     me.picture("asks")
     wrong.tries("it is answered there", me.tap, "Allow once")
-    stands("done there", "Garden", "1 done")
+    stands("idle there", "Garden", "1 idle")
     app.show(garden, second)
     types(home, "/exit")
     wrong.tries("it ends there", ready, app)
     types(home, "vapor claude 'Weigh the parcels'")
-    stands("the next one there", "Garden", "1 done", "Weigh the parcels")
+    stands("the next one there", "Garden", "1 idle", "Weigh the parcels")
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
 
 
@@ -199,7 +202,7 @@ def second_window(home):
     types(home, "vapor claude", other)
     until(home.clients, lambda: f"it doesn't start: {other.text()[-300:]!r}")
     types(home, "Water the beds", other)
-    wrong.tries("in the list", until, lambda: None not in listed(me, "Garden", "Water the beds", "1 done"), lambda: f"{listed(me, 'Garden', 'Water the beds', '1 done')}")
+    wrong.tries("in the list", until, lambda: None not in listed(me, "Garden", "Water the beds", "1 idle"), lambda: f"{listed(me, 'Garden', 'Water the beds', '1 idle')}")
     me.picture("list")
     opens(home, me, wrong, "Water the beds", place, "Done.")
     home.check(not wrong, f"{len(wrong)} are wrong: {'; '.join(wrong)}")
@@ -224,8 +227,11 @@ def another_terminal(home):
     wrong.tries("Rex shows it", home.front, "They are sorted.")
     if app.front_tab() == place:
         wrong.append("it runs in the terminal in which it was typed")
-    wrong.tries("in the list", until, lambda: None not in listed(me, "Sessions", "Sort the shelves", "1 done"),
-                lambda: f"{listed(me, 'Sessions', 'Sort the shelves', '1 done')}")
+    # The grid omits the default group badge. Check the group in Rex itself.
+    if not any(group == app.shown and name == "◎ Sessions" for group, name, _ in app.tree()):
+        wrong.append("the session is outside the Sessions group")
+    wrong.tries("in the list", until, lambda: None not in listed(me, "SESSIONS", "Sort the shelves", "1 idle"),
+                lambda: f"{listed(me, 'SESSIONS', 'Sort the shelves', '1 idle')}")
     me.picture("list")
     app.show(*place)
     wrong.tries("one line", until, lambda: "in Rex" in app.text(), lambda: f"the terminal says {app.text()[-300:]!r}")
@@ -287,7 +293,7 @@ def summary(home):
     types(home, "vapor claude")
     until(home.clients, lambda: f"it doesn't start: {home.app.text()[-300:]!r}")
     types(home, "Fix the upload")
-    wrong.tries("title", me.sees, "1 done", "Fix the upload")
+    wrong.tries("title", me.sees, "1 idle", "Fix the upload")
     me.picture("title")
     # When the login is taken at that moment, Vapor puts the summary off by a minute. On a busy Mac that happened twice in a row.
     summaries = comes(lambda: home.calls("summary"), 140)

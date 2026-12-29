@@ -24,8 +24,8 @@ pub struct TaskStore {
     tasks: BTreeMap<String, TaskRecord>,
     dirty: BTreeSet<String>,
     pub(crate) controlling_panes: BTreeSet<String>,
-    /// Archive has accepted these sessions for confirmed closure. A new question
-    /// must be admitted before that decision, or get an explicit conflict.
+    /// A confirmed archive or automatic finish has reserved these sessions.
+    /// New work must commit before the last snapshot or get a conflict.
     pub(crate) archiving_sessions: BTreeSet<String>,
 }
 
@@ -354,6 +354,14 @@ impl TaskStore {
 
     pub(crate) fn by_id(&self, id: &str) -> Option<&TaskRecord> {
         self.tasks.get(id)
+    }
+
+    /// Rex can close the pane before the wrapper reports its exit.
+    pub(crate) fn accepts_work(&self, id: &str) -> bool {
+        !self.archiving_sessions.contains(id)
+            && self
+                .by_id(id)
+                .is_some_and(|t| crate::home::actions::ended(t).is_none())
     }
 
     /// Matches the local wrapper and pane that a control request observed. A
@@ -712,6 +720,7 @@ impl TaskStore {
             note_conversation(task, task.provider, &account, Some(id));
             // Its pane went away because its program had ended. The person closed nothing.
             task.facets.remove(crate::home::actions::ENDED);
+            task.facets.remove(crate::home::finish::FACET);
         }
         task.state = TaskState::Failed;
         task.facets.remove(STATE_SINCE);

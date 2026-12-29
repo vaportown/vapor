@@ -421,11 +421,14 @@ pub fn connections() -> Home {
     home
 }
 
-/// All of it is on, and the person kept the list.
+/// The person kept the suggested choices.
 fn settings() -> Settings {
     let on = |setting| Row {
         setting,
-        on: !matches!(setting, Setting::QuestionHints | Setting::LocalSummaries),
+        on: !matches!(
+            setting,
+            Setting::QuestionHints | Setting::LocalSummaries | Setting::CloseFinished
+        ),
         note: None,
         fixed: None,
     };

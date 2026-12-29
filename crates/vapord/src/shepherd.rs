@@ -498,6 +498,23 @@ impl DaemonState {
         let db = self
             .vapor_store()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        // Tracking can also name a historical origin for revival. If it is
+        // live, order the write against its final snapshot.
+        let origin = record
+            .origin_session
+            .as_deref()
+            .and_then(|id| self.resolve_live_session(id));
+        let _delivery = origin
+            .as_ref()
+            .map(|(id, wrapper)| {
+                self.admit_delivery(id, Some(wrapper)).ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        "The session changed or is closing. Choose a running session.".to_owned(),
+                    )
+                })
+            })
+            .transpose()?;
         db.tracked_pr_upsert(&self.host_id().0, &record)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     }

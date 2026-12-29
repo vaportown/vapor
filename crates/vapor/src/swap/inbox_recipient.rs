@@ -33,6 +33,17 @@ struct SteeringFrame {
 }
 
 impl InboxWatch {
+    // [sessions.open] A host hint, reset, or reply entering the queue
+    // can precede the wrapper's next read.
+    pub(super) fn quiet_for_finish(&self) -> bool {
+        self.accepts_notices(self.current_reset_epoch())
+            && !self.notice_pending.load(Ordering::Acquire)
+            && self
+                .recipient
+                .lock()
+                .is_ok_and(|r| r.claim.is_none() && r.steering.is_none())
+    }
+
     // Host hints can arrive while the person is typing or between frames of
     // a redraw. Remember the hint until the poller can check the inbox.
     pub(crate) fn host_hint(&self) {

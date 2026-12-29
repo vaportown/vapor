@@ -2897,6 +2897,7 @@ fn a_long_request_is_answered_while_all_of_it_stands_beside_the_list() {
         let sessions = vec!["s0".to_owned()];
         let rows = Vec::new();
         assert!(asked(&mut screen).contains(&HomeRequest::Look {
+            drafts: Vec::new(),
             sessions,
             rows,
             detail: false

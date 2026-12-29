@@ -1908,3 +1908,133 @@ async fn session_column_reports_the_main_checkout_and_the_sessions_own_pull_requ
         assert_eq!(shown()["folder"], row.cwd);
     }
 }
+
+fn watch_two_pull_requests(state: &DaemonState) {
+    let db = state.vapor_store().unwrap();
+    for (id, pr, detail) in [("first", 7, ""), ("second", 8, "held by the hold label")] {
+        let mut watch = vapor_core::landing::LandingState::new("demo/client", pr, id, false, 20);
+        watch.detail = detail.to_owned();
+        db.landing_register(
+            &vapor_store::landings::NewLanding {
+                id,
+                host: &state.host_id().0,
+                repo: "demo/client",
+                pr,
+                url: id,
+                merge: false,
+                merge_method: "squash",
+                upgrade_merge: false,
+                preserve_merge: false,
+                phase: "checking",
+                state_json: &serde_json::to_string(&watch).unwrap(),
+                session: Some(("watcher", None)),
+            },
+            20,
+        )
+        .unwrap();
+    }
+}
+
+// [sessions.live] [sessions.rex-untouched] [sessions.open]
+#[test]
+fn a_watch_changes_the_list_priority_without_moving_rex_tabs_or_reusing_their_titles() {
+    use vapor_proto::home::TurnEnd;
+    let state = daemon();
+    let mut layout = layout();
+    layout.panes[1].group = "api".into();
+    layout.panes[1].order = 1;
+    let mut watcher = in_block("watcher", "b1");
+    watcher.state = TaskState::Idle;
+    let mut idle = in_block("zulu", "b3");
+    idle.state = TaskState::Idle;
+    put(&state, &watcher);
+    put(&state, &idle);
+    let listed = |layout: &Layout| {
+        let mut rows = open(&state, Some(layout)).1;
+        rows.sort_by(|a, b| a.list_key().cmp(&b.list_key()));
+        rows
+    };
+    assert_eq!(listed(&layout)[0].id, "watcher");
+    watch_two_pull_requests(&state);
+    let rows = listed(&layout);
+    assert_eq!(rows[0].id, "zulu");
+    assert!(matches!(rows[0].place, Place::Rex { order: 1, .. }));
+    assert_eq!(rows[1].id, "watcher");
+    assert!(matches!(rows[1].place, Place::Rex { order: 0, .. }));
+
+    // A live pane can have the same block ID as a finished session.
+    let mut done = in_block("earlier", "b3");
+    done.state = TaskState::Exited;
+    crate::home::finish::mark(&mut done, 20, [1; 32]);
+    put(&state, &done);
+    layout.panes[1].named = Some("[live] Other task".into());
+    let rows = listed(&layout);
+    assert!(rows[0].finished());
+    assert_eq!(rows[0].id, "earlier");
+    assert_eq!(rows[0].title, "earlier");
+    assert_eq!(rows[1].title, "[live] Other task");
+
+    // Archive keeps the close. A client exit alone can leave its tab visible.
+    let panes = Panes::of(Some(&layout));
+    done.facets.remove(crate::home::finish::FACET);
+    assert_eq!(panes.title(&done), "earlier");
+    done.facets.remove(actions::ENDED);
+    assert_eq!(panes.title(&done), "[live] Other task");
+
+    watcher.headline = TurnEnd::Input.label().into();
+    put(&state, &watcher);
+    let rows = listed(&layout);
+    assert!(
+        rows.iter()
+            .all(|row| row.turn_end != Some(TurnEnd::Landing))
+    );
+}
+
+// [sessions.live]
+#[test]
+fn a_landing_names_each_watch_and_yields_to_the_person() {
+    use vapor_proto::home::TurnEnd;
+    let state = daemon();
+    let mut owner = task("watcher");
+    owner.state = TaskState::Idle;
+    put(&state, &owner);
+    watch_two_pull_requests(&state);
+    let db = state.vapor_store().unwrap();
+    let row = || open(&state, None).1.remove(0);
+    let view = row();
+    assert_eq!(view.turn_end, Some(TurnEnd::Landing));
+    assert!(
+        view.summary.contains("demo/client#7") && view.summary.contains("#8 held"),
+        "{}",
+        view.summary
+    );
+    assert!(!view.finished());
+    owner.headline = TurnEnd::Input.label().into();
+    put(&state, &owner);
+    assert_eq!(row().turn_end, Some(TurnEnd::Input));
+    owner.state = TaskState::Working;
+    put(&state, &owner);
+    assert_eq!(row().turn_end, None);
+    owner.state = TaskState::Idle;
+    owner.headline.clear();
+    put(&state, &owner);
+    // The last recipient owns a pending withdrawal until the forge confirms it.
+    db.landing_leave("first", "watcher", 21).unwrap();
+    assert!(row().summary.contains("#7 cancelling"));
+    let settle = |id, phase, at| {
+        let saved = vapor_store::landings::LandingSave {
+            id,
+            phase,
+            head_sha: None,
+            merge_sha: None,
+            state_json: "{}",
+            next_poll: None,
+        };
+        assert!(db.landing_save(&saved, at).unwrap());
+    };
+    settle("first", "abandoned", 22);
+    assert!(!row().summary.contains("#7"));
+    assert!(row().summary.contains("#8 held"));
+    settle("second", "merged", 23);
+    assert_eq!(row().turn_end, None);
+}

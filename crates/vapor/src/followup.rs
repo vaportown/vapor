@@ -18,6 +18,10 @@
 //!   background subagents/shells.
 //! - Re-verifies the latest turn identity and fixed-code floor immediately before pasting.
 
+mod deferred;
+mod finished;
+pub(crate) use finished::FinishCheck;
+
 use std::collections::VecDeque;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -61,6 +65,22 @@ pub(crate) struct TurnSnapshot {
     pub from_screen_tail: bool,
     pub has_active_background: bool,
     pub has_pending_question: bool,
+}
+
+impl From<CompletedTurn> for TurnSnapshot {
+    fn from(turn: CompletedTurn) -> Self {
+        Self {
+            id: turn.id,
+            at_ms: turn.at_ms,
+            earlier_requests: turn.earlier_requests,
+            user_prompt: turn.user_prompt,
+            assistant_response: turn.assistant_response,
+            recent_turns: turn.recent_turns,
+            from_screen_tail: false,
+            has_active_background: turn.has_active_background,
+            has_pending_question: turn.has_pending_question,
+        }
+    }
 }
 
 impl TurnSnapshot {
@@ -192,6 +212,10 @@ struct Typed {
 struct PendingPaste {
     line: String,
     transcript: Option<[u8; 32]>,
+    // Only a last-moment inbox claim, before the first byte, can return
+    // the review to the inbox and release this attempt.
+    deferred: Option<Box<deferred::Deferred>>,
+    previous_ms: Option<u64>,
     selection_generation: u64,
     policy: Policy,
     paste_epoch: u64,
@@ -216,7 +240,12 @@ pub(crate) struct AutoFollowup {
     turn_seen: bool,
     /// Only a verdict for the same turn can ask for input. The judge's words
     /// stay private, and this flag gives no authority to type.
-    needs_input: bool,
+    needs_input: Option<[u8; 32]>,
+    answers: deferred::Answers,
+    finished: finished::Finished,
+    deferred: Option<Box<deferred::Deferred>>,
+    progress_lines: VecDeque<[u8; 32]>,
+    inbox_read_until: Option<Instant>,
     last_selection_generation: Option<u64>,
     human_typed_idle: bool,
     idle_since: Option<Instant>,
@@ -234,6 +263,7 @@ pub(crate) struct AutoFollowup {
 impl AutoFollowup {
     /// Vapor typed `line`, and it still needs its Enter.
     pub(crate) fn watch(&mut self, line: &str, selection_generation: u64) {
+        self.finished.cancel();
         self.typed = Some(Typed {
             line: line.to_owned(),
             selection_generation,
@@ -255,6 +285,7 @@ impl AutoFollowup {
             && self.pending_paste.is_none()
             && self.retry.is_none()
             && self.recap.is_none()
+            && self.deferred.is_none()
     }
 
     #[must_use]
@@ -280,7 +311,12 @@ impl AutoFollowup {
             evaluated: VecDeque::new(),
             last_followup_ms: None,
             turn_seen: false,
-            needs_input: false,
+            needs_input: None,
+            answers: deferred::Answers::default(),
+            finished: finished::Finished::default(),
+            deferred: None,
+            progress_lines: VecDeque::new(),
+            inbox_read_until: None,
             last_selection_generation: None,
             human_typed_idle: false,
             idle_since: None,
@@ -326,6 +362,7 @@ impl AutoFollowup {
     /// A transcript write can shorten an idle read delay. It cannot
     /// authorize input, change a retry deadline or revive a retired turn.
     pub(crate) fn transcript_changed(&mut self, now: Instant) {
+        self.finished.cancel();
         if let Some(PendingPaste {
             step:
                 PasteStep::Started {
@@ -345,16 +382,22 @@ impl AutoFollowup {
     /// What the screen can say while the client is at its prompt.
     pub(crate) fn turn_end(&self, now: Instant) -> Option<vapor_proto::home::TurnEnd> {
         use vapor_proto::home::TurnEnd;
+        if !self.enabled {
+            return None;
+        }
         // A new prompt has to settle before the review can start. Bound
         // that indication too, in case no complete transcript ever arrives.
         let settling = self.next_check.is_none()
             && self.idle_since.is_some_and(|since| {
                 now.saturating_duration_since(since) < self.pace.idle_settle * 2
             });
-        if self.judging() || self.retry.is_some() || self.typing() || settling && !self.needs_input
+        if self.judging()
+            || self.retry.is_some()
+            || self.typing()
+            || settling && self.needs_input.is_none()
         {
             Some(TurnEnd::Checking)
-        } else if self.needs_input {
+        } else if self.needs_input.is_some() {
             Some(TurnEnd::Input)
         } else {
             None
@@ -378,10 +421,13 @@ impl AutoFollowup {
     /// requires a fresh turn on the new client, while preserving the consecutive follow-up
     /// cap and already-evaluated turn IDs.
     pub(crate) fn client_replaced(&mut self, client_started_ms: u64, selection_generation: u64) {
+        self.finished.cancel();
         // The original prompt can fail before the next supervision tick. Anchor
         // intervention to the selection that actually admitted this replacement.
         self.last_selection_generation = Some(selection_generation);
-        self.needs_input = false;
+        self.needs_input = None;
+        self.deferred = None;
+        self.inbox_read_until = None;
         self.recap = None;
         self.review_evidence = None;
         self.retry = None;
@@ -430,7 +476,10 @@ impl AutoFollowup {
     /// and advance the client launch floor so turns finished while Approve was disabled are
     /// never evaluated retroactively when Approve is re-enabled.
     pub(crate) fn policy_changed(&mut self, now_ms: u64) {
-        self.needs_input = false;
+        self.finished.cancel();
+        self.needs_input = None;
+        self.deferred = None;
+        self.inbox_read_until = None;
         self.recap = None;
         self.review_evidence = None;
         self.retry = None;
@@ -513,6 +562,8 @@ impl AutoFollowup {
     }
 
     fn clear_review(&mut self) {
+        self.finished.cancel();
+        self.deferred = None;
         self.review_evidence = None;
         if let Some(pending) = self.pending_judge.take() {
             self.remember_evaluated(pending.turn_id);
@@ -601,7 +652,7 @@ impl AutoFollowup {
             && (self.typed.as_ref().zip(self.pending_paste.as_ref()))
                 .is_some_and(|(typed, paste)| typed.since.is_some() && typed.line == paste.line);
 
-        if !self.enabled {
+        if !self.enabled && !self.answers.enabled {
             return FollowupAction::Nothing;
         }
 
@@ -621,13 +672,15 @@ impl AutoFollowup {
             Some(_) => false,
         };
 
-        if !policy.enabled {
+        if !policy.enabled
+            && (!self.answers.enabled || !self.is_quiet() || self.needs_input.is_some())
+        {
             self.policy_changed(seen.now_ms);
             return FollowupAction::Nothing;
         }
 
-        if person_intervened || seen.working {
-            self.needs_input = false;
+        if person_intervened || (seen.working && self.deferred.is_none()) {
+            self.needs_input = None;
         }
         if person_intervened {
             self.clear_review();
@@ -850,7 +903,7 @@ impl AutoFollowup {
             }
             // A temporarily unavailable transcript is not proof of a new
             // turn. Keep the verdict for a short, bounded reread window.
-            let transcript = match read_turn() {
+            let latest = match read_turn() {
                 TurnRead::Pending => return FollowupAction::Nothing,
                 TurnRead::None => {
                     pending.recheck_at = Some(seen.now + self.pace.enter_delay);
@@ -861,11 +914,7 @@ impl AutoFollowup {
                         && !latest.has_active_background
                         && self.review_evidence == Some(latest.evidence()) =>
                 {
-                    if latest.from_screen_tail {
-                        None
-                    } else {
-                        self.review_evidence
-                    }
+                    latest
                 }
                 _ => {
                     self.clear_review();
@@ -873,12 +922,25 @@ impl AutoFollowup {
                 }
             };
             let verdict = pending.ready.take().expect("ready verdict");
+            let reviewed = self.review_evidence;
+            let transcript = (!latest.from_screen_tail).then_some(reviewed).flatten();
+            let direct = self.recap.is_none() && self.deferred.is_none();
+            let deferred = self.deferred.take();
             self.clear_review();
             self.next_check = Some(seen.now + self.pace.idle_recheck);
             let prompt = match verdict {
                 FollowupVerdict::Done { .. } => return FollowupAction::Nothing,
+                FollowupVerdict::Finished { rationale } => {
+                    if direct
+                        && self.verified(&latest)
+                        && vapor_core::completion::safe_reply(&rationale)
+                    {
+                        self.finished.review(frame, &latest);
+                    }
+                    return FollowupAction::Nothing;
+                }
                 FollowupVerdict::NeedsPerson { .. } => {
-                    self.needs_input = true;
+                    self.needs_input = reviewed;
                     return FollowupAction::Nothing;
                 }
                 FollowupVerdict::Followup { prompt, .. } => prompt,
@@ -893,12 +955,14 @@ impl AutoFollowup {
                 return FollowupAction::Nothing;
             };
             self.consecutive = self.consecutive.saturating_add(1);
-            self.last_followup_ms = Some(seen.now_ms);
+            let previous_ms = self.last_followup_ms.replace(seen.now_ms);
             self.human_typed_idle = false;
             self.watch(&line, selection_generation);
             self.pending_paste = Some(PendingPaste {
                 line: line.clone(),
                 transcript,
+                deferred,
+                previous_ms,
                 selection_generation,
                 policy,
                 paste_epoch: screen_epoch,
@@ -943,13 +1007,20 @@ impl AutoFollowup {
         if seen.now.duration_since(idle_since) < self.pace.idle_settle {
             return FollowupAction::Nothing;
         }
+        if self.expire_message(seen.now.duration_since(idle_since)) {
+            return FollowupAction::Nothing;
+        }
         if self.next_check.is_some_and(|at| seen.now < at) {
             return FollowupAction::Nothing;
         }
 
         let mut turn = match read_turn() {
-            TurnRead::Pending => return FollowupAction::Nothing,
+            TurnRead::Pending => {
+                self.finished.cancel();
+                return FollowupAction::Nothing;
+            }
             TurnRead::None => {
+                self.finished.cancel();
                 self.next_check = Some(seen.now + self.pace.idle_recheck);
                 return FollowupAction::Nothing;
             }
@@ -958,6 +1029,7 @@ impl AutoFollowup {
                 turn
             }
         };
+        self.finished.observe(&turn);
         if let Some((expected, _)) = &self.retry
             && (turn.id != *expected
                 || turn.has_active_background
@@ -971,7 +1043,12 @@ impl AutoFollowup {
             // Do not permanently mark evaluated; background agents may still be running.
             return FollowupAction::Nothing;
         }
-        if turn.from_screen_tail && self.recap.is_some() {
+        self.observe_answer(&turn);
+        // Local Work suggestions never grant permission to ask a model or type.
+        if !self.enabled || !policy.enabled {
+            return FollowupAction::Nothing;
+        }
+        if turn.from_screen_tail && (self.recap.is_some() || self.deferred.is_some()) {
             // The summary can reach the screen before its transcript. Only
             // the latter can bind the new turn to the exact handoff.
             return FollowupAction::Nothing;
@@ -1019,13 +1096,16 @@ impl AutoFollowup {
             return FollowupAction::Nothing;
         }
 
-        // News of a merge asks for nothing, so its answer leaves nothing open.
+        let evidence = turn.evidence();
+        if !self.resume_message(&mut turn, evidence) {
+            return FollowupAction::Nothing;
+        }
+        // A merge alone has no work of its own.
         if only_news(turn.user_prompt.as_deref(), &turn.earlier_requests) {
             self.clear_review();
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         }
-        let evidence = turn.evidence();
         if let Some(recap) = &self.recap {
             let Some(source) = recap.source.as_ref().filter(|source| {
                 turn.earlier_requests.is_empty()
@@ -1098,7 +1178,7 @@ impl AutoFollowup {
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         };
-        self.needs_input = false;
+        self.needs_input = None;
         self.review_evidence = Some(evidence);
         FollowupAction::StartJudge {
             turn_id: turn.id,
@@ -1121,6 +1201,8 @@ fn sample_judge() -> vapor_proto::ApprovalJudge {
 
 #[cfg(test)]
 mod tests {
+    mod deferred;
+    mod finished;
     use super::*;
     use vapor_core::approval::FloorFacts;
     use vapor_core::followup::followup_floor;

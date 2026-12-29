@@ -242,6 +242,9 @@ impl DaemonState {
             source: sender(key),
         };
         let db = self.vapor_store()?;
+        let Some(_delivery) = self.admit_delivery(record_id, Some(&wrapper)) else {
+            return Ok(Queued::NoSession);
+        };
         if put.source == "ask" {
             db.enqueue_ask_answer(&put, Self::now_secs())
         } else {
@@ -349,9 +352,13 @@ impl DaemonState {
             source: sender(key),
         };
         let db = self.vapor_store()?;
+        let Some(delivery) = self.admit_delivery(&record_id, Some(&wrapper)) else {
+            return Ok(Queued::NoSession);
+        };
         let added = db
             .inbox_put_with_meta(&put, Some(&meta), now)
             .map_err(io::Error::other)?;
+        drop(delivery);
         if added {
             if InboxMessage::is_live(key, meta.delivery_mode) {
                 self.approval_controls().wake_inbox(&record_id, &wrapper);

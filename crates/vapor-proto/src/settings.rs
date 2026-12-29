@@ -49,13 +49,15 @@ pub enum Setting {
     LocalSummaries,
     /// Default local Shepherd health and session-sweep mission.
     Shepherd,
+    /// Opt in to closing a finished session in a background Rex pane.
+    CloseFinished,
     /// Only in a Set request. An older screen sends SummarizeSessions
     /// even when it confirms the whole list. Both answer the same switch.
     SummarizeWithClaudeCodexAntigravity,
 }
 
 impl Setting {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::ClaimResets,
         Self::ApprovePermissions,
         Self::ContinueTurns,
@@ -67,6 +69,7 @@ impl Setting {
         Self::FocusNeeds,
         Self::Shepherd,
         Self::QuestionHints,
+        Self::CloseFinished,
     ];
 
     /// The ones that the first run shows: Vapor acts in the person's name, uses up their limits,
@@ -108,6 +111,7 @@ impl Setting {
             Self::QuestionHints => "question-hints",
             Self::LocalSummaries => "local-summaries",
             Self::Shepherd => "shepherd",
+            Self::CloseFinished => "close-finished",
             Self::SummarizeWithClaudeCodexAntigravity => "summarize-with-claude-codex-antigravity",
         }
     }
@@ -131,6 +135,7 @@ impl Setting {
             Self::QuestionHints => "Local question hints",
             Self::LocalSummaries => "Local session summaries",
             Self::Shepherd => "Run Vapor Shepherd",
+            Self::CloseFinished => "Close finished sessions",
         }
     }
 
@@ -157,6 +162,9 @@ impl Setting {
             }
             Self::LocalSummaries => {
                 "Write titles and chapters in local Ollama. Uses your local model first at zero plan cost."
+            }
+            Self::CloseFinished => {
+                "After one idle minute in a background Rex pane. Done shows the same reply from the saved conversation."
             }
             Self::Shepherd => {
                 "Checks health and lost work every 2h. Uses low effort on an available login."
@@ -344,6 +352,8 @@ pub struct Saved {
     /// Chosen local Ollama model tag (for example `muse-glimmer-1.5:30b`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_finished: Option<bool>,
     /// Before setup there may be no mission whose pause can record this choice.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shepherd_declined: bool,
@@ -379,6 +389,7 @@ impl Saved {
             switch_logins: Some(false),
             renew_sign_ins: Some(false),
             focus_needs: Some(false),
+            close_finished: Some(false),
             ..Self::default()
         }
     }
@@ -399,8 +410,9 @@ impl Saved {
             Setting::SwitchLogins => self.switch_logins,
             Setting::RenewSignIns => self.renew_sign_ins,
             Setting::FocusNeeds => self.focus_needs,
-            Setting::QuestionHints => return Some(self.question_hints.unwrap_or(false)),
-            Setting::LocalSummaries => return Some(self.local_summaries.unwrap_or(false)),
+            Setting::QuestionHints => self.question_hints,
+            Setting::CloseFinished => self.close_finished,
+            Setting::LocalSummaries => self.local_summaries,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -409,7 +421,10 @@ impl Saved {
                 return None;
             }
         };
-        Some(saved.unwrap_or(true))
+        Some(saved.unwrap_or(!matches!(
+            setting,
+            Setting::QuestionHints | Setting::LocalSummaries | Setting::CloseFinished
+        )))
     }
 
     /// Returns false for a setting that lives elsewhere.
@@ -422,6 +437,7 @@ impl Saved {
             Setting::FocusNeeds => &mut self.focus_needs,
             Setting::QuestionHints => &mut self.question_hints,
             Setting::LocalSummaries => &mut self.local_summaries,
+            Setting::CloseFinished => &mut self.close_finished,
             Setting::ApprovePermissions
             | Setting::SummarizeSessions
             | Setting::SummarizeWithClaudeCodexAntigravity
@@ -495,17 +511,36 @@ mod tests {
     }
 
     #[test]
-    fn local_model_switches_default_off() {
+    fn local_model_switches_and_closing_finished_sessions_default_off() {
         let none = Saved::read(None).unwrap();
         assert_eq!(none, Saved::read(Some("{}")).unwrap());
         assert_eq!(none.confirmed, None);
         for setting in Setting::ALL {
             assert_eq!(
                 none.is_on(setting) == Some(false),
-                matches!(setting, Setting::QuestionHints | Setting::LocalSummaries)
+                matches!(
+                    setting,
+                    Setting::QuestionHints | Setting::LocalSummaries | Setting::CloseFinished
+                )
             );
             assert_ne!(Saved::careful().is_on(setting), Some(true));
         }
+    }
+
+    // [sessions.open]
+    #[test]
+    fn closing_finished_sessions_needs_a_choice_even_after_setup() {
+        let setting = Setting::CloseFinished;
+        assert_eq!(Setting::named("close-finished"), Some(setting));
+        assert!(!Setting::FIRST_RUN.contains(&setting));
+        for file in [None, Some(r#"{"confirmed":7,"focus-needs":true}"#)] {
+            let mut saved = Saved::read(file).unwrap();
+            assert_eq!(saved.is_on(setting), Some(false));
+            assert!(saved.set(setting, true));
+            let text = serde_json::to_string(&saved).unwrap();
+            assert_eq!(Saved::read(Some(&text)).unwrap().is_on(setting), Some(true));
+        }
+        assert!(Saved::read(Some(r#"{"close-finished":"yes"}"#)).is_err());
     }
 
     #[test]

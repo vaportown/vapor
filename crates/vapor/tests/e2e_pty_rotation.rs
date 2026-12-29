@@ -10731,18 +10731,37 @@ perl -0777 -MIO::Select -e '
         let menu = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let launched = dir.join("b-launched");
         let script_a = dir.join("mock_claude_a.sh");
-        // A walks through the menu as Claude does: Down moves the pointer, Enter on the
-        // wait choice starts the client's own wait. Any other key fails the test.
+        // Have all three frames in hand before offering the menu. Starting a new
+        // process between Enter and the redraw let a retry see the old menu.
         write_executable_script(
             &script_a,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{first}'\n\
-                 key=$(dd bs=3 count=1 2>/dev/null)\n\
-                 [ \"$key\" = \"$(printf '\\033[B')\" ] || {{ printf 'BAD_KEY_1'; exit 5; }}\n\
-                 cat '{second}'\n\
-                 key=$(dd bs=1 count=1 2>/dev/null)\n\
-                 [ \"$key\" = \"$(printf '\\r')\" ] || {{ printf 'BAD_KEY_2'; exit 6; }}\n\
-                 printf '\\033]0;CHOSE_WAIT\\007'\ncat '{waiting}'\nsleep 30\n"
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo
+perl -0777 -e '
+    use strict;
+    $| = 1;
+    my ($first, $second, $waiting) = <>;
+    sub key {{
+        my ($want, $step) = @_;
+        for my $byte (split //, $want) {{
+            my $got;
+            unless (sysread(STDIN, $got, 1) && $got eq $byte) {{
+                print "BAD_KEY_$step";
+                exit(4 + $step);
+            }}
+        }}
+    }}
+    print $first;
+    key("\e[B", 1);
+    print $second;
+    key("\r", 2);
+    my $frame = $waiting . "\e]0;CHOSE_WAIT\a";
+    syswrite(STDOUT, $frame) == length($frame) or exit 7;
+    sleep 30;
+' '{first}' '{second}' '{waiting}'
+"#
             ),
         );
         // B is at its limit when first launched, and has room the next time.
