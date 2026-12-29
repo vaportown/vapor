@@ -67,9 +67,6 @@ pub struct Field {
     soft: Range<usize>,
     /// How often the text has changed, so that others can tell whether it did.
     changes: u64,
-    /// The closed session that the request here came from. Undo knows it, and so does what is cut
-    /// or copied. Another request in its place has none, even one with the same words.
-    pub(crate) of: Option<String>,
 }
 
 /// The rows that the person saw when they last did something in the field.
@@ -126,30 +123,65 @@ pub(crate) enum Reach {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Cut {
     bit: Bit,
-    of: Option<String>,
     /// It was a whole request, and not a piece of one.
     whole: bool,
 }
 
 impl Cut {
+    pub(crate) fn plain(text: impl Into<String>) -> Self {
+        Self {
+            bit: Bit::plain(text),
+            whole: false,
+        }
+    }
+
     pub(crate) fn text(&self) -> &str {
         &self.bit.text
     }
 }
 
-/// Text, and the parts of it that show as a label.
+/// The closed session that a request came from, and the words that came from there. Another
+/// request beside them or in their place has none, even one with the same words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Origin {
+    session: String,
+    part: Range<usize>,
+}
+
+impl Origin {
+    fn moved(self, by: usize) -> Self {
+        let part = self.part.start + by..self.part.end + by;
+        Self { part, ..self }
+    }
+
+    /// Both of them and what stands between. A request has one session, so of two the first wins.
+    fn both(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) if one.session == other.session => Some(Self {
+                part: one.part.start.min(other.part.start)..one.part.end.max(other.part.end),
+                ..one
+            }),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+/// Text, the parts of it that show as a label, and where it came from. Whoever cuts, copies, or
+/// saves the text takes the rest along.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Bit {
     text: String,
     #[serde(default)]
     folds: Vec<Range<usize>>,
+    #[serde(default)]
+    of: Option<Origin>,
 }
 
 impl Bit {
     fn plain(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            folds: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -160,7 +192,11 @@ impl Bit {
         if long || text.lines().count() >= FOLD_LINES {
             folds.push(0..text.len());
         }
-        Self { text, folds }
+        Self {
+            text,
+            folds,
+            of: None,
+        }
     }
 
     /// Puts another one after it.
@@ -169,6 +205,7 @@ impl Bit {
         let moved = next.folds.into_iter().map(|f| f.start + by..f.end + by);
         self.folds.extend(moved);
         self.text.push_str(&next.text);
+        self.of = Origin::both(self.of.take(), next.of.map(|of| of.moved(by)));
     }
 }
 
@@ -180,9 +217,9 @@ struct Step {
     new: Bit,
     before: usize,
     after: usize,
-    /// The closed session that the request came from before this step. While the step is undone,
-    /// the one after it.
-    of: Option<String>,
+    /// Where the request came from before this step. While the step is undone, where it came from
+    /// after it.
+    of: Option<Origin>,
     /// The next letter may join this step.
     typing: bool,
 }
@@ -310,6 +347,24 @@ impl Field {
         self.at
     }
 
+    /// The closed session that the request here came from.
+    pub(crate) fn session(&self) -> Option<&str> {
+        self.all.of.as_ref().map(|of| &*of.session)
+    }
+
+    pub(crate) const fn origin(&self) -> Option<&Origin> {
+        self.all.of.as_ref()
+    }
+
+    /// All of the text came from this session, unless the field knows which part of it did.
+    pub(crate) fn belongs_to(&mut self, session: Option<String>) {
+        if self.session() != session.as_deref() {
+            let part = 0..self.all.text.len();
+            let of = session.filter(|_| !is_blank(&self.all.text));
+            self.all.of = of.map(|session| Origin { session, part });
+        }
+    }
+
     /// Puts the cursor after the last letter.
     pub fn move_to_end(&mut self) {
         self.let_go();
@@ -359,7 +414,6 @@ impl Field {
         Some(Cut {
             whole: self.is_all(&part),
             bit: self.part(part),
-            of: self.of.clone(),
         })
     }
 
@@ -418,7 +472,12 @@ impl Field {
             let shown = rest <= FOLD_LETTERS && rest < text.len();
             folds.push(if shown { rest } else { 0 }..text.len());
         }
-        self.change(0..self.all.text.len(), Bit { text, folds }, false)
+        let bit = Bit {
+            text,
+            folds,
+            of: None,
+        };
+        self.change(0..self.all.text.len(), bit, false)
     }
 
     /// Makes the text read `text`. Folds outside the part that differs stay folded.
@@ -462,14 +521,15 @@ impl Field {
 
     /// Puts other words in place of a part while the person goes on. The cursor stays at its
     /// letter, and so does a drag.
-    pub(crate) fn mend(&mut self, part: Range<usize>, text: &str) -> bool {
+    pub(crate) fn mend(&mut self, part: Range<usize>, new: Cut) -> bool {
         let (at, from, held) = (self.at, self.from, self.held.clone());
-        if !self.change(part.clone(), Bit::plain(text), false) {
+        let len = new.text().len();
+        if !self.change(part.clone(), new.bit, false) {
             return false;
         }
         let moved = |at: usize| match at {
             at if at <= part.start => Some(at),
-            at if at >= part.end => Some(at - part.len() + text.len()),
+            at if at >= part.end => Some(at - part.len() + len),
             _ => None,
         };
         if let Some(at) = moved(at) {
@@ -482,10 +542,12 @@ impl Field {
         true
     }
 
-    /// Makes the text read `text` again, with the cursor where it was then.
-    pub(crate) fn go_back(&mut self, text: &str, at: usize) {
+    /// Makes the text read `text` again, with the cursor where it was then and with what
+    /// [`Field::origin`] gave.
+    pub(crate) fn go_back(&mut self, text: &str, at: usize, of: Option<Origin>) {
         if self.set(text) {
             self.at = self.settle(at);
+            self.all.of = of;
         }
     }
 
@@ -872,7 +934,8 @@ impl Field {
 
     /// What to keep when Vapor restarts.
     pub fn save(&self) -> serde_json::Value {
-        serde_json::json!({ "text": self.all.text, "folds": self.all.folds, "at": self.at })
+        let Bit { text, folds, of } = &self.all;
+        serde_json::json!({ "text": text, "folds": folds, "of": of, "at": self.at })
     }
 
     /// Takes back what [`Field::save`] gave. Anything else changes nothing.
@@ -894,6 +957,8 @@ impl Field {
         if !sound || clean != all.text {
             all = Bit::plain(clean);
         }
+        let words = |of: &Origin| all.text.get(of.part.clone()).is_some_and(|t| !is_blank(t));
+        all.of = all.of.take().filter(words);
         *self = Self {
             all,
             one_line: self.one_line,
@@ -954,7 +1019,7 @@ impl Field {
             return Typed::Moved;
         }
         let leftward = part.start < self.at && self.selection().is_none();
-        let (whole, of) = (self.is_all(&part), self.of.clone());
+        let whole = self.is_all(&part);
         let mut gone = self.part(part.clone());
         self.change(part, Bit::default(), false);
         if last != Last::Cut {
@@ -971,9 +1036,8 @@ impl Field {
         } else {
             self.cut.bit.add(gone);
         }
-        // The last of them can take spaces from a prompt that has no session any more.
-        self.cut.of = self.cut.of.take().or(of);
-        self.cut.whole = whole;
+        // Together they took all of it, also when the last of them took nothing but blanks.
+        self.cut.whole |= whole;
         (self.last, self.fresh) = (Last::Cut, Some(clipboard));
         Typed::Changed
     }
@@ -988,41 +1052,79 @@ impl Field {
     }
 
     /// Puts back what was cut last, as it was. Whoever puts a request back goes on with it, also
-    /// behind words that are no other request from a closed session.
+    /// beside other words. A piece of one brings nothing along to them, unless the rest is there.
     fn put_back(&mut self) -> Typed {
         let mut bit = self.cut.bit.clone();
         if self.one_line {
-            bit = Bit::plain(self.clean(&bit.text));
+            // Each line end is a space then, so every letter keeps its place.
+            (bit.text, bit.folds) = (self.clean(&bit.text), Vec::new());
         }
         let here = self.here();
-        let (alone, blank) = (self.is_all(&here), is_blank(&bit.text));
+        let around = [&self.all.text[..here.start], &self.all.text[here.end..]];
+        let request = self.cut.whole || around.into_iter().all(is_blank);
+        let session = self.session();
+        bit.of = bit.of.filter(|of| request || session == Some(&*of.session));
         if bit.text.is_empty() || !self.change(here, bit, false) {
             return Typed::Moved;
-        }
-        if !blank && (alone || self.cut.whole && self.of.is_none()) {
-            self.of.clone_from(&self.cut.of);
         }
         Typed::Changed
     }
 
-    /// Whether nothing but blanks stands around a part. What takes its place is another request
-    /// then.
+    /// Whether only blanks are left of the request without this part. Words that somebody wrote
+    /// beside those from a closed session don't count. What takes its place is another request.
     fn is_all(&self, part: &Range<usize>) -> bool {
         let text = &self.all.text;
-        is_blank(&text[..part.start]) && is_blank(&text[part.end..])
+        let own = self.origin().map_or(0..text.len(), |of| of.part.clone());
+        let inside = |at: usize| at.clamp(own.start, own.end);
+        is_blank(&text[own.start..inside(part.start)]) && is_blank(&text[inside(part.end)..own.end])
     }
 
-    /// Changes a part the way a person corrects a request, so it stays the same one.
-    fn rework(&mut self, part: Range<usize>, new: Bit) -> bool {
-        let of = self.of.clone();
-        let fits = self.change(part, new, false);
-        if !is_blank(&self.all.text) {
-            self.of = of;
+    /// Where the request came from once `len` other bytes stand in the place of a part. Whoever
+    /// corrects it goes on with the same one, as long as a word of it is left.
+    fn origin_after(&self, part: &Range<usize>, len: usize) -> Option<Origin> {
+        let Origin { session, part: own } = self.all.of.clone()?;
+        if self.is_all(part) {
+            return None;
         }
-        fits
+        let text = &self.all.text;
+        let moved = |at: usize| at.max(part.end) - part.len() + len;
+        let around = [&text[..own.start], &text[own.end..]];
+        let part = if around.into_iter().all(is_blank) {
+            // Nothing else is there, so whatever somebody adds belongs to it.
+            0..moved(text.len())
+        } else {
+            // What stands in the place of one of its letters belongs to it, and what somebody
+            // adds before or behind them doesn't.
+            let takes = !part.is_empty() && part.start == own.start;
+            let from = if own.start < part.start || takes {
+                own.start
+            } else {
+                moved(own.start)
+            };
+            let to = if own.end <= part.start {
+                own.end
+            } else {
+                moved(own.end)
+            };
+            from..to
+        };
+        Some(Origin { session, part })
     }
 
-    fn change(&mut self, part: Range<usize>, new: Bit, typing: bool) -> bool {
+    /// Changes a part the way a person corrects a request, so it stays the same one, also when
+    /// all of its words are others then.
+    fn rework(&mut self, part: Range<usize>, mut new: Bit) -> bool {
+        if self.is_all(&part) && !is_blank(&new.text) {
+            let words = 0..new.text.len();
+            new.of = self.origin().cloned();
+            new.of = new.of.map(|of| Origin { part: words, ..of });
+        }
+        self.change(part, new, false)
+    }
+
+    /// Puts something in the place of a part. A request that comes back brings its session along,
+    /// unless words from another one are there.
+    fn change(&mut self, part: Range<usize>, mut new: Bit, typing: bool) -> bool {
         if self.all.text.len() - part.len() + new.text.len() > MOST {
             return false;
         }
@@ -1030,11 +1132,11 @@ impl Field {
         self.changes += 1;
         self.last = Last::Other;
         self.let_go();
-        let of = self.of.clone();
-        if self.is_all(&part) {
-            self.of = None;
-        }
+        let of = self.all.of.clone();
+        let came = new.of.take().map(|of| of.moved(start));
+        let after = Origin::both(self.origin_after(&part, new.text.len()), came);
         let old = self.swap(part, &new);
+        self.all.of = after;
         self.at = self.settle(start + new.text.len());
         self.column = None;
         let step = Step {
@@ -1058,7 +1160,8 @@ impl Field {
         true
     }
 
-    /// Puts `new` in place of a part, and returns what stood there.
+    /// Puts `new` in place of a part, and returns what stood there. Both without where they came
+    /// from, which each step keeps for all of the text.
     fn swap(&mut self, part: Range<usize>, new: &Bit) -> Bit {
         let folds = &mut self.all.folds;
         let first = folds.partition_point(|f| f.end <= part.start);
@@ -1077,18 +1180,30 @@ impl Field {
         folds.extend(later);
         let text = self.all.text[part.clone()].to_owned();
         self.all.text.replace_range(part, &new.text);
-        Bit { text, folds: gone }
+        Bit {
+            text,
+            folds: gone,
+            of: None,
+        }
     }
 
-    /// A copy of a part, with its folds.
+    /// A copy of a part, with its folds and where it came from.
     fn part(&self, part: Range<usize>) -> Bit {
         let inside = |f: &&Range<usize>| part.start <= f.start && f.end <= part.end;
         let folds = self.all.folds.iter().filter(inside);
+        let from_part = |f: Range<usize>| f.start - part.start..f.end - part.start;
+        let of = self.origin().and_then(|of| {
+            let own = of.part.start.max(part.start)..of.part.end.min(part.end);
+            let words = self.all.text.get(own.clone()).filter(|t| !is_blank(t));
+            words.map(|_| Origin {
+                session: of.session.clone(),
+                part: from_part(own),
+            })
+        });
         Bit {
             text: self.all.text[part.clone()].to_owned(),
-            folds: folds
-                .map(|f| f.start - part.start..f.end - part.start)
-                .collect(),
+            folds: folds.cloned().map(from_part).collect(),
+            of,
         }
     }
 
@@ -1099,7 +1214,7 @@ impl Field {
         };
         self.column = None;
         self.swap(step.start..step.start + step.new.text.len(), &step.old);
-        mem::swap(&mut self.of, &mut step.of);
+        mem::swap(&mut self.all.of, &mut step.of);
         self.at = step.before;
         self.redo.push(step);
         // The next letter begins a step of its own.
@@ -1116,7 +1231,7 @@ impl Field {
         };
         self.column = None;
         self.swap(step.start..step.start + step.old.text.len(), &step.new);
-        mem::swap(&mut self.of, &mut step.of);
+        mem::swap(&mut self.all.of, &mut step.of);
         self.at = step.after;
         step.typing = false;
         self.undo.push_back(step);
@@ -1707,9 +1822,9 @@ mod tests {
         assert_eq!(field.selected(), Some("the test"));
         // Late words don't touch a selection elsewhere in the text.
         let mut field = like("say at a test, then [go|]");
-        assert!(field.mend(4..13, "Add a test"));
+        assert!(field.mend(4..13, Cut::plain("Add a test")));
         assert_eq!(shown(&field), "say Add a test, then [go|]");
-        assert!(field.mend(16..22, "so g"));
+        assert!(field.mend(16..22, Cut::plain("so g")));
         assert_eq!(shown(&field), "say Add a test, so go|");
     }
 
@@ -2101,19 +2216,36 @@ mod tests {
         assert_eq!(field.text(), "A draft");
     }
 
+    // [screen.restart]
+    #[test]
+    fn a_damaged_part_of_a_closed_request_loses_no_text() {
+        for (start, end) in [(0, 99), (0, 5), (3, 4), (4, 2), (3, 3)] {
+            let mut field = Field::default();
+            field.restore(serde_json::json!({
+                "text": "Fix é", "at": 2,
+                "of": { "session": "old", "part": { "start": start, "end": end } },
+            }));
+            assert_eq!((field.text(), field.at()), ("Fix é", 2));
+            assert_eq!(field.session(), None, "{start}..{end}");
+            // Then all of it counts.
+            field.belongs_to(Some("old".into()));
+            assert_eq!(field.origin().map(|of| of.part.clone()), Some(0..6));
+        }
+    }
+
     #[test]
     fn words_that_come_late_leave_the_cursor_at_its_letter() {
         let mut field = Field::default();
         field.insert("say at a test, then go");
         field.at = "say at a test, th".len();
-        assert!(field.mend(4..13, "Add a test"));
+        assert!(field.mend(4..13, Cut::plain("Add a test")));
         assert_eq!(field.text(), "say Add a test, then go");
         assert_eq!(field.at(), "say Add a test, th".len());
         field.at = 2;
-        assert!(field.mend(4..14, "Go"));
+        assert!(field.mend(4..14, Cut::plain("Go")));
         assert_eq!((field.text(), field.at()), ("say Go, then go", 2));
 
-        field.go_back("say at a test", 5);
+        field.go_back("say at a test", 5, None);
         assert_eq!((field.text(), field.at()), ("say at a test", 5));
         let undo = Key {
             ctrl: true,
@@ -2307,17 +2439,24 @@ mod tests {
         fn any_keys_keep_the_cursor_between_letters_and_undo_is_exact(
             actions in prop::collection::vec((0u8..34, 0usize..7), 1..60),
             width in 12u16..40,
+            closed in any::<bool>(),
         ) {
             const LETTERS: [&str; 7] = ["e", "\u{301}", "猫", "👩‍💻", "\n", " ", "🇳"];
             let cx = Cx { width, rows: 5, ..CX };
             let mut field = Field::default();
-            // The text before each step that undo knows.
+            // The text before each step that undo knows, and what of it came from where.
             let mut before = Vec::new();
+            if closed {
+                field.set(" Fix it\n");
+                field.belongs_to(Some("old".into()));
+                before.push((String::new(), None));
+            }
             for (action, n) in actions {
                 // Terminals send a letter of several code points one point at a time.
                 let typed = if action <= 5 { LETTERS[n] } else { "-" };
                 for c in typed.chars() {
                     let (text, known) = (field.text().to_owned(), field.undo.len());
+                    let of = field.origin().cloned();
                     match action {
                         0..=5 => { field.key(plain(Code::Char(c)), &cx); }
                         6 => { field.paste("a word, and\tmore\r\n"); }
@@ -2370,10 +2509,14 @@ mod tests {
                         }
                     }
                     if field.undo.len() > known {
-                        before.push(text);
+                        before.push((text, of));
                     } else if field.undo.len() < known {
-                        let earlier = before.pop();
-                        prop_assert_eq!(Some(field.text()), earlier.as_deref());
+                        let earlier = before.pop().unwrap();
+                        prop_assert_eq!((field.text(), field.origin()), (&*earlier.0, earlier.1.as_ref()));
+                    }
+                    if let Some(of) = field.origin() {
+                        let words = field.text().get(of.part.clone());
+                        prop_assert!(words.is_some_and(|words| !is_blank(words)), "{of:?}");
                     }
                     for place in [Some(field.at()), field.from].into_iter().flatten() {
                         prop_assert_eq!(field.settle(place), place);
@@ -2401,16 +2544,16 @@ mod tests {
                     prop_assert!(line.cursor.is_none() || shade.is_some() == field.selected().is_some());
                 }
             }
-            let end = field.text().to_owned();
+            let end = field.all.clone();
             let mut steps = 0;
             while field.key(ctrl('z'), &cx) == Typed::Changed {
                 steps += 1;
             }
-            prop_assert_eq!(field.text(), "");
+            prop_assert_eq!(&field.all, &Bit::default());
             for _ in 0..steps {
                 field.key(ctrl('y'), &cx);
             }
-            prop_assert_eq!(field.text(), end);
+            prop_assert_eq!(field.all, end);
         }
 
         // [screen.select]

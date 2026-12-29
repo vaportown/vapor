@@ -1044,7 +1044,7 @@ impl Prompt {
             return Did::Done;
         }
         let instead_of = self.pick.instead(home).map(|_| self.pick.wanted(home));
-        let from = self.field.of.clone();
+        let from = self.field.session().map(str::to_owned);
         let route = self
             .pick
             .route
@@ -1202,7 +1202,7 @@ impl Prompt {
         self.history.edited();
         self.pick = start.pick();
         self.keep_folder = true;
-        self.field.of.clone_from(&start.from);
+        self.field.belongs_to(start.from.clone());
         self.again = Some(start);
         self.started = None;
         self.say(Tone::Low, why, until);
@@ -1226,7 +1226,7 @@ impl Prompt {
             self.keep_folder = false;
             self.pick.suggest(None, home);
         } else if !self.keep_folder
-            && self.field.of.is_none()
+            && self.field.session().is_none()
             && self.pick.can_route(home)
             && matches!(self.under, Under::Nothing | Under::Models(_))
         {
@@ -2292,7 +2292,7 @@ impl Part for Prompt {
             && matches!(did, Did::And(Then::Focus(Which::Prompt)))
             && let HomeRequest::Open { session, .. } = to
         {
-            self.field.of = Some(session.clone());
+            self.field.belongs_to(Some(session.clone()));
         }
         did
     }
@@ -2414,7 +2414,7 @@ impl Part for Prompt {
         let kept = self.voice.kept(&self.field);
         let field = kept.as_ref().unwrap_or(&self.field);
         json!({
-            "from": field.of,
+            "from": field.session(),
             "field": field.save(),
             "history": self.history,
             "project_exclusions": self.history.exclusions(),
@@ -2438,7 +2438,7 @@ impl Part for Prompt {
             .restore_exclusions(&saved["project_exclusions"]);
         self.pick = read(&saved["pick"]);
         self.keep_folder = !self.field.is_empty();
-        self.field.of = read::<Option<String>>(&saved["from"]).filter(|_| !self.blank());
+        self.field.belongs_to(read(&saved["from"]));
         self.asks = pending(&saved).collect();
         self.unsent = read(&saved["unsent"]);
         self.again = read(&saved["again"]);
@@ -3294,7 +3294,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         /// Enter starts this text with the limits of this session, also after a restart.
         fn owns(mut self, text: &str, of: Option<&str>, name: &str) {
             assert_eq!(self.text(), text, "{name}");
-            assert_eq!(self.prompt.field.of.as_deref(), of, "{name}");
+            assert_eq!(self.prompt.field.session(), of, "{name}");
             self.restart(None);
             self.press("enter");
             assert!(
@@ -3327,6 +3327,67 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("ctrl+a ctrl+k Do ctrl+y", "DoFix", Some("old")),
             // A piece of it brings nothing along.
             ("shift+left ctrl+x ctrl+c Do ctrl+y", "Dox", None),
+            // What somebody writes beside it has none of them once it is gone again.
+            ("ctrl+a ctrl+k Look ctrl+y back back back", "Look", None),
+            (
+                "ctrl+a ctrl+k Look ctrl+a ctrl+y back back back",
+                "Look",
+                None,
+            ),
+            (
+                "ctrl+a ctrl+k Look ctrl+y es back back back back back",
+                "Look",
+                None,
+            ),
+            (
+                "ctrl+a ctrl+k Look ctrl+y ctrl+a ctrl+a ctrl+x ctrl+y back back back",
+                "Look",
+                None,
+            ),
+            (
+                "ctrl+a ctrl+k Look ctrl+y shift+left shift+left shift+left Do",
+                "LookDo",
+                None,
+            ),
+            // Nor has it when it is cut and comes back alone.
+            (
+                "ctrl+a ctrl+k Look ctrl+y ctrl+a shift+right shift+right shift+right \
+                 shift+right ctrl+k ctrl+e back back back ctrl+y",
+                "Look",
+                None,
+            ),
+            // As long as a word of it is there, they stay, also one that left and came back.
+            (
+                "ctrl+a ctrl+k Look ctrl+y back back back ctrl+z",
+                "LookFix",
+                Some("old"),
+            ),
+            (
+                "ctrl+a ctrl+k Look ctrl+y shift+left Do",
+                "LookFiDo",
+                Some("old"),
+            ),
+            (
+                "ctrl+a ctrl+k Look ctrl+y left left left ctrl+u",
+                "Fix",
+                Some("old"),
+            ),
+            (
+                "ctrl+a ctrl+k Look ctrl+y left shift+left shift+left ctrl+x ctrl+y right back",
+                "LookFi",
+                Some("old"),
+            ),
+            (
+                "ctrl+a ctrl+k ctrl+y Do ctrl+y left left left back back back back back",
+                "Fix",
+                Some("old"),
+            ),
+            // Cuts in a row are one, also when the last of them takes another word.
+            (
+                "ctrl+a ctrl+k Look space Do space ctrl+y ctrl+w ctrl+w ctrl+y",
+                "Look Do Fix",
+                Some("old"),
+            ),
         ] {
             let mut t = closed_request();
             t.press(keys);
@@ -3346,6 +3407,28 @@ Claude A   1 session                    resets Mon 7pm   71%
             t.press("ctrl+a ctrl+a ctrl+y");
             t.owns("Look", of, "cut before");
         }
+        // A restart and a start that failed don't mix up what came from where.
+        for failed in [false, true] {
+            let mut t = closed_request();
+            t.press("ctrl+a ctrl+k Look ctrl+y");
+            if failed {
+                t.press("enter");
+                t.refuse("No.");
+                t.sent.clear();
+            } else {
+                t.restart(None);
+            }
+            assert_eq!(t.text(), "LookFix");
+            t.press("back back back");
+            t.owns("Look", None, "later");
+        }
+        // Here the last cuts in a row find only blanks.
+        let mut t = Try::empty();
+        t.give_back("Fix\n  ", "old");
+        t.press("up home ctrl+k ctrl+k ctrl+k");
+        assert_eq!(t.text(), "");
+        t.press("ctrl+y");
+        assert_eq!(t.prompt.field.session(), Some("old"), "{:?}", t.text());
         // Behind words from a closed session it goes on as a part of them.
         let mut t = closed_request();
         t.press("ctrl+a ctrl+k");
@@ -3461,9 +3544,9 @@ Claude A   1 session                    resets Mon 7pm   71%
                 }
                 let text = t.text();
                 if text.trim().is_empty() {
-                    prop_assert_eq!(&t.prompt.field.of, &None);
+                    prop_assert_eq!(t.prompt.field.session(), None);
                 } else if let Some(owner) = owner(text) {
-                    prop_assert_eq!(&t.prompt.field.of, owner, "{}", text);
+                    prop_assert_eq!(t.prompt.field.session(), owner.as_deref(), "{}", text);
                 }
             }
         }

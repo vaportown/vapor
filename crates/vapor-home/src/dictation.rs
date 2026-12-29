@@ -19,7 +19,7 @@
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::cursor::Field;
+use crate::cursor::{Cut, Field, Origin};
 use crate::fit::Token;
 use crate::guide;
 use crate::view::{Code, Key, Tone};
@@ -73,8 +73,7 @@ struct Spoken {
     /// The text and the cursor before it, which Esc brings back.
     text: String,
     at: usize,
-    /// The closed session that the text came from.
-    of: Option<String>,
+    of: Option<Origin>,
     /// What the last words take the place of, once the person has gone on.
     draft: Option<Draft>,
     /// Enter was pressed, so the text goes out after the last words.
@@ -99,11 +98,9 @@ struct Draft {
     text: String,
     /// What was selected in their place. It comes back when nobody says a word. Until the first
     /// one is there, it still stands at the end of `text`.
-    instead: String,
+    instead: Cut,
     /// There was a word to read.
     said: bool,
-    /// The closed session that the text came from while that stood there.
-    of: Option<String>,
     /// The last words have come, and more of them go behind them.
     corrected: bool,
 }
@@ -265,7 +262,7 @@ impl Dictation {
                 self.spoken = Some(Spoken {
                     text: field.text().to_owned(),
                     at: field.at(),
-                    of: field.of.clone(),
+                    of: field.origin().cloned(),
                     draft: None,
                     send: false,
                     next: Vec::new(),
@@ -368,8 +365,7 @@ impl Dictation {
             return;
         }
         let from = field.sides().0.len();
-        let instead = field.selected().unwrap_or_default().to_owned();
-        let of = field.of.clone();
+        let instead = field.copy().unwrap_or_default();
         put(field, &now.draft);
         if let Some(spoken) = &mut self.spoken {
             let end = field.text().len() - field.sides().1.len();
@@ -378,7 +374,6 @@ impl Dictation {
                 text: field.text()[..end].to_owned(),
                 instead,
                 said: !now.draft.is_empty(),
-                of,
                 corrected: false,
             });
         }
@@ -392,10 +387,9 @@ impl Dictation {
             voice.cancel();
         }
         if let Some(Spoken { text, at, of, .. }) = self.spoken.take()
-            && field.text() != text
+            && (field.text() != text || field.origin() != of.as_ref())
         {
-            field.go_back(&text, at);
-            field.of = of;
+            field.go_back(&text, at, of);
         }
     }
 
@@ -549,7 +543,7 @@ fn correct(field: &mut Field, mut draft: Draft, words: &str) -> (Draft, bool) {
     if !draft.said && !field.text().starts_with(&draft.text) {
         // Something else took the place of what was selected, and the words go in front of it.
         draft.text.truncate(draft.from);
-        draft.instead.clear();
+        draft.instead = Cut::default();
     }
     let Some(after) = field.text().strip_prefix(&*draft.text) else {
         return (draft, true);
@@ -567,31 +561,28 @@ fn correct(field: &mut Field, mut draft: Draft, words: &str) -> (Draft, bool) {
     };
     let new = match words {
         "" => draft.instead.clone(),
-        words => fitted(before, words, if joined { "" } else { after }),
+        words => Cut::plain(fitted(before, words, if joined { "" } else { after })),
     };
-    if new != old {
+    let text = format!("{before}{}", new.text());
+    // The words from before can be the same and still bring back where they came from.
+    if new.text() != old || draft.said && words.is_empty() {
         // The cursor goes behind words that take the place of what is selected, and otherwise it
         // stays where the person goes on.
         let selected = !draft.said && field.selected() == Some(old) && field.sides().0 == before;
         let fits = if selected {
-            field.insert(&new)
+            field.insert(new.text())
         } else {
-            field.mend(draft.from..draft.text.len(), &new)
+            field.mend(draft.from..draft.text.len(), new)
         };
         if !fits {
             return (draft, false);
         }
-        if words.is_empty() && !draft.instead.is_empty() {
-            field.of.clone_from(&draft.of);
-        }
     }
-    let text = format!("{before}{new}");
     let draft = Draft {
         from: text.len(),
         text,
-        instead: String::new(),
+        instead: Cut::default(),
         said: true,
-        of: None,
         corrected: true,
     };
     (draft, true)
