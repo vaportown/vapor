@@ -673,6 +673,9 @@ pub struct Session {
     /// An older wrapper left no settings for this closed session.
     #[serde(default, skip_serializing_if = "is_false")]
     pub uses_current_settings: bool,
+    /// Identifies the finished session and pane that Archive would close.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_revision: Option<u64>,
     pub place: Place,
     pub started: Secs,
     pub updated: Secs,
@@ -1921,6 +1924,11 @@ pub enum HomeRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
+    /// Close the finished session's pane without switching to Rex. [sessions.open]
+    Archive {
+        session: String,
+        seen: u64,
+    },
     Answer {
         need: String,
         seen: String,
@@ -2192,6 +2200,7 @@ mod tests {
             cut_off: false,
             turn_end: None,
             uses_current_settings: false,
+            archive_revision: None,
             ultra: false,
             repository: None,
             branch: None,

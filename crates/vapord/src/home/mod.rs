@@ -245,6 +245,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             Ok(session) => actions::open(state, session, from).await,
             Err(no) => Err(no),
         },
+        HomeRequest::Archive { session, seen } => sessions::archive(state, &session, seen).await,
         HomeRequest::Answer { need, seen, given } => needs::answer(state, need, seen, given).await,
         HomeRequest::Later { need } => needs::later(state, need).await,
         HomeRequest::SetWake { from, to } => crate::awake::set(state, from, to).await,

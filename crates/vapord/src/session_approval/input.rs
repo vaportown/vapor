@@ -79,6 +79,31 @@ impl PendingPrompts {
 }
 
 impl Sessions {
+    /// A Done session can have a draft in Rex or a reply queued on another screen.
+    /// Clients without a reply channel have no prompt to poll.
+    pub(crate) fn archive_prompt(
+        &self,
+        task: &TaskRecord,
+    ) -> Result<Option<IdlePrompt>, crate::state::TaskControlError> {
+        let busy = || {
+            crate::state::TaskControlError::Conflict(
+                "Check for a draft or pending reply in Rex before archiving.".into(),
+            )
+        };
+        let sessions = self.0.lock().map_err(|_| busy())?;
+        let Some(live) = task.session_id.as_ref().and_then(|id| sessions.get(&id.0)) else {
+            return Ok(None);
+        };
+        let Some(input) = &live.input else {
+            return Ok(None);
+        };
+        let prompt = input.prompt(live.pid);
+        if task.pid != Some(live.pid) || task.id != live.subject.task_id || !prompt.matches(live) {
+            return Err(busy());
+        }
+        Ok(Some(prompt))
+    }
+
     pub(crate) fn interrupt_prompt(&self, session: &str) {
         if let Ok(sessions) = self.0.lock()
             && let Some(live) = sessions.get(session)
@@ -120,12 +145,7 @@ impl Sessions {
         let offer = live.input.as_ref()?;
         offer
             .available_for_summary(state, lease)
-            .then(|| IdlePrompt {
-                lease,
-                target: offer.target.clone(),
-                revision: offer.prompt_revision,
-                pid,
-            })
+            .then(|| offer.prompt(pid))
     }
 
     // Ask every terminal at once. An approval heartbeat can wake the poller,
@@ -424,7 +444,11 @@ fn dispatch(
         return Err(Error::CONFLICT);
     }
     state
-        .with_approval_task(id, |task| {
+        .with_tasks(|tasks| {
+            let task = tasks.by_id(id).ok_or(Error::NOT_FOUND)?;
+            if matches!(action, Action::Send(_)) && tasks.archiving_sessions.contains(id) {
+                return Err(Error::CONFLICT);
+            }
             let (subject, pid) = binding(state, task)?;
             if subject.session_id != wrapper
                 || caller.is_some_and(|(p, _)| p != pid)
@@ -529,6 +553,15 @@ fn dispatch(
 }
 
 impl Offer {
+    fn prompt(&self, pid: u32) -> IdlePrompt {
+        IdlePrompt {
+            lease: self.lease,
+            target: self.target.clone(),
+            revision: self.prompt_revision,
+            pid,
+        }
+    }
+
     fn current(&self, state: &DaemonState, lease: LeaseToken) -> bool {
         self.lease == lease
             && state.tokens().selection_recipient_current(
@@ -893,9 +926,17 @@ mod tests {
             "text":"Read the second example","prompt_revision":1,"timing":"queue"});
         let send = home(json!({"kind":"send","input":input}));
         assert_ne!(call("home", &second, &send).await.0, StatusCode::OK);
+        // [sessions.open] Whichever reaches the session first excludes the other.
+        state
+            .hold_tasks()
+            .archiving_sessions
+            .insert(task_b.id.clone());
+        assert_eq!(call("home", person, &send).await.1["why"], "changed");
+        state.hold_tasks().archiving_sessions.remove(&task_b.id);
         let (code, queued) = call("home", person, &send).await;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(queued["receipt"]["phase"], "queued");
+        assert!(state.approval_controls().archive_prompt(&task_b).is_err());
         assert_eq!(call("status", person, &key).await.1, queued["receipt"]);
         let cancel = home(json!({"kind":"check","cancel":true,"key":key}));
         assert_eq!(
@@ -1032,6 +1073,24 @@ mod tests {
             (StatusCode::OK, Value::Null)
         );
         assert_eq!(call("read", person, &subject).await.1["idle"], true);
+        // [sessions.open] A terminal draft need not change the session's Done state.
+        let archivable = || {
+            state
+                .approval_controls()
+                .archive_prompt(&task_b)
+                .is_ok_and(|p| p.is_some())
+        };
+        assert!(archivable());
+        assert_eq!(
+            call("receive", &second, &frame(false, revision)).await.0,
+            StatusCode::OK
+        );
+        assert!(!archivable());
+        assert_eq!(
+            call("receive", &second, &frame(true, revision)).await.0,
+            StatusCode::OK
+        );
+        assert!(archivable());
         // A new idle frame cannot authorize an old immediate reply. A queued turn
         // may follow the same conversation across a change of prompt.
         for (immediate, queued, interruption) in [

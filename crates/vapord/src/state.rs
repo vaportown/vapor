@@ -64,6 +64,13 @@ pub enum TaskControlError {
     Store(io::Error),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Close {
+    Pane,
+    Archive,
+    Detail,
+}
+
 /// Lives inside the blocking Rex worker even if the HTTP caller disconnects.
 struct PaneControl {
     store: Arc<StdRwLock<TaskStore>>,
@@ -2065,15 +2072,17 @@ impl DaemonState {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
-        self.close_selected(task, expected_updated_at, false).await
+        self.close_selected(task, expected_updated_at, Close::Pane)
+            .await
     }
 
     async fn close_selected(
         &self,
         task: TaskRecord,
         expected_updated_at: Option<u64>,
-        verify_archive: bool,
+        close: Close,
     ) -> Result<Option<TaskRecord>, TaskControlError> {
+        let verify_archive = close != Close::Pane;
         let id = task.id.as_str();
         if expected_updated_at.is_some_and(|seen| seen != task.updated_at_secs) {
             return Err(TaskControlError::Conflict(
@@ -2105,24 +2114,40 @@ impl DaemonState {
                 "this session runs in a terminal outside Rex: close it there".into(),
             ));
         };
+        let prompt = if close == Close::Detail {
+            let controls = self.approval_controls();
+            let prompt = controls.archive_prompt(&task)?;
+            controls
+                .refresh_prompts(prompt.as_slice())
+                .await
+                .ok_or_else(changed_pane)?;
+            prompt
+        } else {
+            None
+        };
         let state = self.clone();
         let expected = task.clone();
         let _control = crate::blocking::run(move || {
             let control = state.reserve_pane_control(&expected, verify_archive, |now| {
                 now.updated_at_secs == expected.updated_at_secs
                     && matches!(now.state, TaskState::Idle | TaskState::Waiting)
+                    && (!verify_archive || now == &expected)
             })?;
             if verify_archive {
                 state.check_archive_questions(&expected)?;
-                // A previous close may have reached Rex before the wire broke.
-                // A definite absence is enough to finish without a second close.
-                if state.archive_pane_gone(&block)? {
+                // The app can retry a prior close after losing its answer. The reader
+                // always needs a live pane here, even before Rex sends the first layout.
+                if close == Close::Archive && state.archive_pane_gone(&block)? {
                     return Ok(control);
                 }
+                // Recheck the binding and prompt together after the blocking Rex lookup.
                 state.check_archive_owner(&expected, &block, |now| {
-                    matches!(now.state, TaskState::Idle | TaskState::Waiting)
-                        && now.updated_at_secs == expected.updated_at_secs
-                        && now.attention.is_none()
+                    now == &expected
+                        && (close != Close::Detail
+                            || state
+                                .approval_controls()
+                                .archive_prompt(now)
+                                .is_ok_and(|current| current == prompt))
                 })?;
             }
             // Block ids are unique across Rex, including when its session was renamed.

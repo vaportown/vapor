@@ -632,7 +632,8 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         } => Feature::HomeSettings,
         HomeRequest::View { edit: Some(_), .. } => Feature::HomeView,
         HomeRequest::Open { .. } => Feature::HomeOpen,
-        HomeRequest::Input { .. }
+        HomeRequest::Archive { .. }
+        | HomeRequest::Input { .. }
         | HomeRequest::View { .. }
         | HomeRequest::FindClosed { .. }
         | HomeRequest::Look { .. }

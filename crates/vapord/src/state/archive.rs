@@ -4,7 +4,7 @@
 //! The person's archive request acts on the selected local wrapper and pane.
 //! Only the app records the archive mark after this host confirms closure.
 
-use super::{DaemonState, TaskControlError, changed_pane};
+use super::{Close, DaemonState, TaskControlError, changed_pane};
 use serde::{Deserialize, Serialize};
 use vapor_proto::{HostId, SessionId, TaskRecord, TaskState};
 
@@ -131,10 +131,21 @@ impl DaemonState {
                     "Answer or dismiss the session's request before archiving it.".into(),
                 ));
             }
-            self.close_selected(task, Some(selected.updated_at_secs), true)
+            self.close_selected(task, Some(selected.updated_at_secs), Close::Archive)
                 .await?;
         }
         Ok(Some(Outcome::Closed))
+    }
+
+    pub(crate) async fn archive_from_detail(
+        &self,
+        task: TaskRecord,
+    ) -> Result<(), TaskControlError> {
+        if task.state != TaskState::Idle || task.attention.is_some() {
+            return Err(changed_pane());
+        }
+        self.close_selected(task, None, Close::Detail).await?;
+        Ok(())
     }
 
     pub(super) fn archive_pane_gone(&self, block: &str) -> Result<bool, TaskControlError> {

@@ -121,6 +121,109 @@ fn in_block(id: &str, block: &str) -> TaskRecord {
     task
 }
 
+// [sessions.open] [sessions.reopen] [screen.person-only]
+#[tokio::test]
+async fn archive_from_detail_requires_the_done_wrapper_shown_and_keeps_history() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode};
+    use std::sync::atomic::AtomicBool;
+    use tower::ServiceExt;
+
+    #[derive(Default)]
+    struct Rex {
+        missing: AtomicBool,
+        closed: AtomicBool,
+    }
+    impl crate::rex_client::RexClient for Rex {
+        fn block_exists(&self, block: &str) -> Result<Option<bool>, String> {
+            assert_eq!(block, "b1");
+            Ok(Some(
+                !self.missing.load(Ordering::SeqCst) && !self.closed.load(Ordering::SeqCst),
+            ))
+        }
+        fn block_root_pid(&self, _: &str, block: &str) -> Result<Option<u32>, String> {
+            assert_eq!(block, "b1");
+            Ok((!self.missing.load(Ordering::SeqCst)).then(std::process::id))
+        }
+        fn close_block(&self, _: &str, block: &str) -> Result<(), String> {
+            assert_eq!(block, "b1");
+            assert!(!self.closed.swap(true, Ordering::SeqCst));
+            Ok(())
+        }
+    }
+
+    let rex = Arc::new(Rex::default());
+    let dir = tempfile::tempdir().unwrap();
+    let state = daemon()
+        .with_home_dir(dir.path().into())
+        .with_rex_client(rex.clone());
+    state.set_local_token("person".into());
+    let mut row = in_block("one", "b1");
+    row.session_id = Some(SessionId("wrapper".into()));
+    row.pid = Some(std::process::id());
+    row.state = TaskState::Idle;
+    row.updated_at_secs = DaemonState::now_secs();
+    put(&state, &row);
+    let shown = || json!(open(&state, None).1[0]);
+    let first = shown();
+    let seen = first["archive_revision"]
+        .as_u64()
+        .expect("Archive for a done session");
+    let app = crate::http::router(state.clone());
+    let post = async |who: &str, seen: u64| {
+        let request = Request::post(vapor_proto::home::ACT)
+            .header("authorization", format!("Bearer {who}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"do":"archive","session":"one","seen":seen}).to_string(),
+            ))
+            .unwrap();
+        let reply = app.clone().oneshot(request).await.unwrap();
+        let status = reply.status();
+        let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+        )
+    };
+    let (_, agent) = state.tokens().issue("wrapper", "fixture").unwrap().unwrap();
+    assert_ne!(post(&agent, seen).await.0, StatusCode::OK);
+    row.updated_at_secs += 1;
+    put(&state, &row);
+    assert_eq!(shown()["updated"], first["updated"]);
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    let seen = shown()["archive_revision"].as_u64().unwrap();
+    row.session_id = Some(SessionId("another".into()));
+    put(&state, &row);
+    assert_eq!(shown()["updated"], first["updated"]);
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    row.session_id = Some(SessionId("wrapper".into()));
+    row.state = TaskState::Working;
+    put(&state, &row);
+    assert!(shown()["archive_revision"].is_null());
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    row.state = TaskState::Idle;
+    row.headline = vapor_proto::home::TurnEnd::Checking.label().into();
+    put(&state, &row);
+    assert!(shown()["archive_revision"].is_null());
+    assert_eq!(post("person", seen).await.1["why"], "changed");
+    row.headline.clear();
+    put(&state, &row);
+    // The first layout may not have arrived. A different Rex server can own this block.
+    rex.missing.store(true, Ordering::SeqCst);
+    assert_eq!(post("person", seen).await.1["result"], "refused");
+    assert_eq!(state.get_task("one").unwrap().state, TaskState::Idle);
+    assert!(!rex.closed.load(Ordering::SeqCst));
+    rex.missing.store(false, Ordering::SeqCst);
+    assert_eq!(post("person", seen).await.1["result"], "done");
+    assert!(rex.closed.load(Ordering::SeqCst));
+    let (_, live, _, _, recent) = open(&state, None);
+    assert!(live.is_empty());
+    assert_eq!(recent, 1);
+    assert_eq!(search(&state, "").0[0].state, SessionState::Closed);
+    assert_eq!(post("person", seen).await.1["result"], "refused");
+}
+
 #[test]
 fn a_session_stands_where_rex_shows_its_pane() {
     let layout = layout();
@@ -363,12 +466,17 @@ fn a_session_in_the_queue_waits_for_the_person() {
         };
         let mut sessions = [shown("a")];
         sessions[0].state = was;
+        sessions[0].archive_revision = (was == Is::Done).then_some(1);
         wait_for_answers(&[need("b", 90), need("a", 50), need("a", 5)], &mut sessions);
+        if sessions[0].state == Is::NeedsYou {
+            assert_eq!(sessions[0].archive_revision, None);
+        }
         (sessions[0].state, sessions[0].updated)
     };
     // It ran `vapor ask`, and its own record only says that it works since 20.
     assert_eq!(after(Asks::Question, Is::Working), (Is::NeedsYou, 50));
     assert_eq!(after(Asks::SignIn, Is::Working), (Is::NeedsYou, 50));
+    assert_eq!(after(Asks::Question, Is::Done), (Is::NeedsYou, 50));
     // Finished work can wait.
     assert_eq!(after(Asks::Review, Is::Done), (Is::Done, 20));
     assert_eq!(after(Asks::Usage, WAITS), (WAITS, 20));

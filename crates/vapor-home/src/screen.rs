@@ -3066,6 +3066,10 @@ impl Screen {
             self.view_reply(number, reply, edit.is_some());
             return;
         }
+        if let HomeRequest::Archive { session, seen } = request {
+            self.archive_reply(&session, seen, reply);
+            return;
+        }
         if let HomeRequest::Input { action } = request {
             (self.by_daemon, self.stale) = (true, true);
             self.replies.receive(number, action, reply, self.ms);
