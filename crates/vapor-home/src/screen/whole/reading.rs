@@ -8,9 +8,14 @@ use super::replies::{finished_screen, finished_with, pinned};
 use super::selection::{Cell, NONE, copied, down, drag, key, up};
 use super::*;
 use crate::cursor::Field;
+use crate::first_run::{Computer, LocalModelInfo, LocalState, OllamaStatus, Program};
 use crate::screen::selection::On;
 use crate::view::{CellWidth, letters};
+use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use vapor_proto::home::MomentKind;
 
 /// The end of a session's title, which a list also shows when it shortens the title.
@@ -278,9 +283,22 @@ fn hits(screen: &mut Screen) -> Vec<Cell> {
     let frame = screen.frame();
     let all = (0..screen_rows(frame)).flat_map(|y| (0..frame.cols).map(move |x| (x, y)));
     let new = |(x, y): &Cell| {
-        targets::hit(frame, *x, *y).is_some_and(|hit| seen.insert((hit.which as usize, hit.tap.0)))
+        let hit = targets::hit(frame, *x, *y);
+        hit.is_some_and(|hit| seen.insert((hit.which as usize, hit.tap.0, hit.button)))
     };
     all.filter(new).collect()
+}
+
+/// The first and the last cell of a word that does the same as the rest of its row.
+fn button(screen: &mut Screen, word: &str) -> (Cell, Cell) {
+    let rows = screen.frame().rows.iter().filter(|row| row.tap.is_some());
+    let mut spots = rows.flat_map(|row| row.spots.iter().map(move |spot| (row, spot)));
+    let found = spots.find_map(|(row, spot)| {
+        let is = matches!(&spot.what, What::Words(text, _) if text.as_str() == word);
+        let cells = ((spot.x, row.y), (spot.x + spot.width - 1, row.y));
+        (is && spot.tap == row.tap).then_some(cells)
+    });
+    found.unwrap_or_else(|| panic!("no {word:?} at the end of a row of\n{}", text(screen)))
 }
 
 fn screen_rows(frame: &Frame) -> u16 {
@@ -299,8 +317,10 @@ fn nowhere(screen: &mut Screen) -> Cell {
 #[test]
 fn a_click_does_the_same_once_the_button_goes_up() {
     let (mut rows, mut buttons) = (0, 0);
-    for (cols, high) in [(40, 24), (80, 48), (164, 48)] {
-        let made = || opened(sample::busy(), true, cols, high);
+    let days: [(fn() -> Home, bool); 2] = [(sample::busy, true), (sample::first_run, false)];
+    let sizes = [(40, 24), (80, 48), (164, 48)].into_iter();
+    for ((cols, high), (home, login)) in sizes.flat_map(|size| days.map(|day| (size, day))) {
+        let made = || opened(home(), login, cols, high);
         for at in hits(&mut made()) {
             let (col, row) = at;
             let (mut tapped, mut clicked) = (made(), made());
@@ -443,6 +463,118 @@ fn whoever_slides_off_an_answer_has_not_given_it() {
             let (col, row) = to;
             screen.input(Input::Point { col, row }, moved);
             assert_eq!(asks(&mut screen), given, "{cols} to {to:?} at {moved}");
+        }
+    }
+}
+
+/// A computer that needs as long as the test to add a login.
+#[derive(Debug)]
+struct Slow(Mutex<Receiver<()>>);
+
+impl Computer for Slow {
+    fn look(&self, report: &mut dyn FnMut(Here) -> bool) {
+        report(computer(false));
+    }
+
+    fn add(&self, _: &[Client]) -> Result<(), String> {
+        self.0.lock().unwrap().recv().map_err(|end| end.to_string())
+    }
+
+    fn sign_in(&self, _: Client) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn show_page(&self, _: Program) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn lacks_key(&self) -> bool {
+        false
+    }
+
+    fn add_key(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+// [screen.tap] [screen.select]
+#[test]
+fn a_word_that_is_a_button_can_be_slid_off_even_if_its_row_does_the_same() {
+    /// The word, the widths that show it, and a screen of this width.
+    type Case<'a> = (&'a str, &'a [u16], &'a dyn Fn(u16) -> Screen);
+    let with = |part: FirstRun, home: Home, login, cols| {
+        let mut screen = opened(home.clone(), login, cols, 48);
+        screen.parts[Which::Setup as usize] = Box::new(part);
+        screen.daemon(all(home), 100);
+        screen.frame();
+        screen
+    };
+    let working = RefCell::new(Vec::new());
+    let first = |cols| {
+        let ((end, ended), (wake, woken)) = (channel(), channel());
+        working.borrow_mut().push(end);
+        let wake = move || {
+            let _ = wake.send(());
+        };
+        let part = FirstRun::new(Arc::new(Slow(Mutex::new(ended))), wake);
+        woken.recv_timeout(Duration::from_secs(10)).unwrap();
+        with(part, sample::first_run(), false, cols)
+    };
+    let local = |cols| {
+        let model = LocalModelInfo {
+            id: "qwen3.5:9b".into(),
+            size_bytes: 6_550_825_550,
+            loaded: false,
+        };
+        let state = LocalState {
+            status: OllamaStatus::Running,
+            installed: vec![model],
+            ..LocalState::default()
+        };
+        let part = FirstRun::showing_local(computer(true), state);
+        let mut screen = with(part, sample::quiet(), true, cols);
+        press(&mut screen, Code::F4, 1_000);
+        press(&mut screen, Code::Char('l'), 2_000);
+        screen
+    };
+    let models = |cols| {
+        let mut screen = opened(sample::busy(), true, cols, 48);
+        press(&mut screen, Code::Tab, 1_000);
+        press(&mut screen, Code::Right, 2_000);
+        screen
+    };
+    let cases: [Case; 4] = [
+        ("Add", &[40, 80, 164], &first),
+        ("Use", &[40, 80, 164], &local),
+        ("Download", &[40, 80, 164], &local),
+        ("Make this the default", &[40], &models),
+    ];
+    for (word, widths, made) in cases {
+        for cols in widths {
+            let name = format!("{word} at {cols}");
+            let (mut slid, mut tapped) = (made(*cols), made(*cols));
+            let (at, last) = button(&mut slid, word);
+            let before = (state(&mut slid), lit(&mut slid));
+            state(&mut tapped);
+            let nowhere = nowhere(&mut slid);
+            for (n, (from, steps)) in [(at, true), (last, true), (at, false)].iter().enumerate() {
+                let ms = 10_000 + 1_000 * n as u64;
+                down(&mut slid, *from, ms);
+                assert_eq!(slid.selection.waits(), Some(On::Button), "{name}");
+                // The steps on the way can be missing.
+                if *steps {
+                    drag(&mut slid, nowhere, ms + 100);
+                }
+                up(&mut slid, nowhere, ms + 200);
+                assert_eq!((state(&mut slid), lit(&mut slid)), before, "{name}");
+            }
+            // A click on it still does what a click on its row does.
+            click(&mut slid, at, 20_000);
+            let (col, row) = at;
+            tapped.input(Input::Tap { col, row }, 20_080);
+            let after = state(&mut slid);
+            assert_ne!(after, before.0, "{name}");
+            assert_eq!(after, state(&mut tapped), "{name}");
         }
     }
 }

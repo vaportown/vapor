@@ -1583,13 +1583,13 @@ impl Page<'_> {
                 left.push(Piece::new(detail_tone, detail));
             }
             let mut line = Line::new(row_key.as_str(), left);
-            line.right = vec![Piece::new(action_tone, action)];
+            line.right = vec![Piece::tap(action_tone, action, act.key())];
             line.tap = Some(tap);
             self.lines.push(line);
         } else {
             let shown_id = cut(id, width.saturating_sub(right_reserved));
             let mut line = Line::new(row_key.as_str(), vec![Piece::new(Tone::Text, shown_id)]);
-            line.right = vec![Piece::new(action_tone, action)];
+            line.right = vec![Piece::tap(action_tone, action, act.key())];
             line.tap = Some(tap.clone());
             self.lines.push(line);
             if !detail.is_empty() {
@@ -1876,7 +1876,11 @@ impl Page<'_> {
         ];
         let mut line = Line::new(name(client), left);
         if let Some(act) = act {
-            line.right = vec![Piece::new(Tone::Text, act.words(word, self.running))];
+            line.right = vec![Piece::tap(
+                Tone::Text,
+                act.words(word, self.running),
+                act.key(),
+            )];
             line.tap = Some(Tap(act.key()));
             self.stops.push(Stop {
                 act,

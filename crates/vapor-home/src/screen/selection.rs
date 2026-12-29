@@ -408,8 +408,7 @@ impl Screen {
         if matches!(&hit, Some(hit) if Field::row_of(&hit.tap).is_some()) {
             return None;
         }
-        let button =
-            matches!(&hit, Some(hit) if frame.rows[hit.row].tap.as_ref() != Some(&hit.tap));
+        let button = hit.as_ref().is_some_and(|hit| hit.button);
         // The space beside the words below a reply belongs to the reply, as the rows above do.
         let row = frame.at(col, y).map(|at| &frame.rows[at]);
         let composer = self.replies.open() && !self.replies.read_only();
