@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind, VtScreen, classify,
     classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
-    claude_limited_model_lines, menu_waits, read_account_copy_question,
+    claude_limited_model_lines, claude_side_question_open, menu_waits, read_account_copy_question,
     read_account_copy_question_lines, read_approval_request, read_approval_request_lines,
     read_folder_question, read_folder_question_lines,
 };
@@ -59,6 +59,12 @@ const FRAGMENTS: &[&str] = &[
     "   3. Switch to usage credits",
     "   2. Switch to usage credits (pay-as-you-go)",
     " Enter to confirm · Esc to cancel",
+    "▔▔▔▔▔▔▔▔▔▔▔▔",
+    "  /btw Which input failed?",
+    "  c to copy · f to fork · esc to close",
+    "  esc to close",
+    "❯ Press up to edit queued messages",
+    "❯ Press up to edit queued mes…",
     "Do you trust the files in this folder?",
     " ❯ 1. Yes, proceed",
     "   2. No, exit",
@@ -513,6 +519,11 @@ proptest! {
             prop_assert_eq!(wide.as_ref(), Some(&question));
             prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
         }
+        // A side question has the keyboard, so there is no editor and no menu to answer.
+        if claude_side_question_open(&lines) {
+            prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
+            prop_assert!(!menu_waits(ProviderKind::ClaudeCode, &lines, cols));
+        }
         for provider in PROVIDERS {
             let _ = read(provider, &lines);
             let _ = menu_waits(provider, &lines, cols);
@@ -546,6 +557,7 @@ proptest! {
         screen.feed(&bytes);
         for provider in PROVIDERS {
             let _ = menu_waits(provider, &screen.visible_lines(), cols);
+            let _ = claude_side_question_open(&screen.visible_lines());
             if let Some(request) = read_approval_request(provider, &screen) {
                 prop_assert!(request.selected < request.choice_count);
             }
@@ -584,6 +596,7 @@ proptest! {
             prop_assert!(!dialog_or_limit, "{:?} {:?}: {:#?}", provider, live, lines);
             prop_assert!(!(live == Live::Draft && empty), "{:?}: {:#?}", provider, lines);
             prop_assert_eq!(read_account_copy_question_lines(&lines, 200), None);
+            prop_assert!(!claude_side_question_open(&lines), "{:?}: {:#?}", provider, lines);
             prop_assert!(!menu_waits(provider, &lines, 200), "{:?}: {:#?}", provider, lines);
             for reader in PROVIDERS {
                 prop_assert_eq!(read_folder_question_lines(reader, &lines, 200), None);

@@ -1339,13 +1339,15 @@ fn above_prompt(grid: &[Vec<char>]) -> &[Vec<char>] {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScreenQuestion {
     Answer,
+    /// Claude Code waits until the person closes the answer to `/btw`.
+    SideQuestion,
     Permission(Cow<'static, str>),
 }
 
 impl ScreenQuestion {
     pub(crate) fn kind(&self) -> AttentionKind {
         match self {
-            Self::Answer => AttentionKind::Question,
+            Self::Answer | Self::SideQuestion => AttentionKind::Question,
             Self::Permission(_) => AttentionKind::Permission,
         }
     }
@@ -1353,6 +1355,9 @@ impl ScreenQuestion {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Answer => "A question is waiting for you.",
+            Self::SideQuestion => {
+                "Press Esc in this session to close its /btw panel. Its work waits until then."
+            }
             Self::Permission(message) => message,
         }
     }
@@ -1554,7 +1559,7 @@ impl StatusTracker {
             return;
         }
         self.set_hold(Some(Status::needs_you(question.kind(), question.message())));
-        self.panel_question = question == ScreenQuestion::Answer;
+        self.panel_question = question.kind() == AttentionKind::Question;
     }
 
     /// The hold's kind, if one is set.
@@ -2280,6 +2285,26 @@ impl Inbox {
             matches!(t.step, InboxStep::Started { .. })
                 && t.message.id.starts_with(session_input::INBOX_REF)
         })
+    }
+
+    /// Puts every waiting message the way `client` takes it. The daemon has done so already, but
+    /// the session can go on with another client before the message is typed.
+    pub(crate) fn suit(&mut self, client: vapor_proto::ProviderKind) {
+        for message in &mut self.waiting {
+            let mode = vapor_core::messaging::mode_in_session(
+                &message.id,
+                message.delivery_mode,
+                Some(client),
+                client.supports_btw(),
+            );
+            if mode != message.delivery_mode {
+                let line = message.text.trim_start_matches("/btw ");
+                let line = line.strip_prefix(INBOX_PREFIX).unwrap_or(line);
+                message.text =
+                    vapor_core::messaging::format_wrapper_prompt(INBOX_PREFIX, line, mode);
+                message.delivery_mode = mode;
+            }
+        }
     }
 
     pub(crate) fn next_is_btw(&self) -> bool {

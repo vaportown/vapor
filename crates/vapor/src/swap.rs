@@ -1905,6 +1905,11 @@ impl LivePty {
             Some(ScreenQuestion::Permission(
                 "Asking whether to copy this conversation from another account".into(),
             ))
+        } else if view.side_question
+            // The person can leave it open while nothing waits for it.
+            && (self.reported.as_ref()).is_some_and(ReportedStatuses::unnamed_dialog)
+        {
+            Some(ScreenQuestion::SideQuestion)
         } else if view.menu
             // A report that names the wait says more. Claude Code's "dialog open" doesn't.
             && (self.reported.as_ref())
@@ -4421,6 +4426,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Half a frame doesn't tell whether the question is gone.
             if active.screen.frame_complete() && active.screen.drawn_since_resize() {
                 router.asks.store(view.asks(), Ordering::Relaxed);
+                (router.side_question).store(view.side_question, Ordering::Relaxed);
             }
             let output = pending_output.take().map_or_else(
                 || {
@@ -7005,6 +7011,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         supports_btw.store(cap, Ordering::Relaxed);
                     }
                 }
+                inbox.suit(active.provider);
                 let no_dialogs_or_block = inbox_no_dialogs_base && !followup.typing();
                 let (mut inbox_seen, _, _) = compute_inbox_readiness(
                     seen,
@@ -10410,6 +10417,8 @@ struct ScreenView {
     account_copy: Option<AccountCopyQuestion>,
     /// The client waits at a menu or a form that no reader above can name.
     menu: bool,
+    /// Claude Code's answer to `/btw` stands in place of its editor until the person closes it.
+    side_question: bool,
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
@@ -10432,6 +10441,7 @@ impl Default for ScreenView {
             remembered: false,
             account_copy: None,
             menu: false,
+            side_question: false,
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
@@ -10524,6 +10534,7 @@ impl ScreenView {
                 remembered: false,
                 account_copy: None,
                 menu: false,
+                side_question: false,
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
@@ -10586,6 +10597,8 @@ impl ScreenView {
                 .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
                 .flatten(),
             menu: false,
+            side_question: pty.provider == ProviderKind::Claude
+                && vapor_vt::claude_side_question_open(&lines),
             at_empty_working_composer: editor.empty_while_working,
             network: network::frame(classification, &lines, cols),
             mode: mode::on_screen(pty.provider, &lines),
@@ -13028,6 +13041,7 @@ mod tests {
     mod replies;
     mod second_look;
     mod second_reading;
+    mod side_question;
     mod wish;
     mod worker;
 

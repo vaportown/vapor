@@ -1689,8 +1689,13 @@ mod tests {
             screen
         };
         const SUGGESTS: &str = "\x1b[4;3H\x1b[2mRun the tests again.\x1b[m\x1b[3G";
+        // Under the cursor that Claude Code draws itself, the first letter is in reverse video.
+        const UNDER_ITS_CURSOR: &str =
+            "\x1b[4;3H\x1b[7mR\x1b[27m\x1b[2mun the tests again.\x1b[22m\x1b[3G";
         for again in [
             &[SUGGESTS][..],
+            &[UNDER_ITS_CURSOR],
+            &[SUGGESTS, UNDER_ITS_CURSOR],
             // One that is cut off at the edge.
             &["\x1b[4;3H\x1b[2mLook at the made-up configur…\x1b[m\x1b[3G"],
             // Drawn a second time, over another suggestion, and after a draft was deleted.
@@ -1744,6 +1749,14 @@ mod tests {
                 ],
             ),
             ("a shell command", &["\x1b[4;1H!\x1b[4;3H"]),
+            (
+                "a draft under the client's own cursor",
+                &["\x1b[4;3H\x1b[7mR\x1b[27mun the tests again.\x1b[3G"],
+            ),
+            (
+                "one letter under the client's own cursor",
+                &["\x1b[4;3H\x1b[7mR\x1b[27m\x1b[K\x1b[3G"],
+            ),
         ] {
             let mut screen = suggested.clone();
             let epoch = screen.screen_epoch();
@@ -1762,6 +1775,84 @@ mod tests {
         let pasted = screen(&[SUGGESTS, "\x1b[4;3HLook at the log.\x1b[K"]);
         let echo = prompt_echo(claude, &pasted, "Look at the log.");
         assert_eq!(echo, Some(PromptEcho::Complete));
+    }
+
+    /// Claude Code 2.1.358 holds a message that comes during a turn above its editor. It gives
+    /// it to the model with the next tool result, and its editor shows only a hint until then.
+    #[test]
+    fn a_message_that_claude_holds_for_the_turn_leaves_its_editor_empty() {
+        let claude = ProviderKind::ClaudeCode;
+        let hint = "Press up to edit queued messages";
+        let screen = |cols: usize, turn: bool, editor: &str| {
+            let rule = "─".repeat(cols);
+            let (spinner, keys) = if turn {
+                ("✳ Counting… (4s · ↓ 40 tokens)", " · esc to int…")
+            } else {
+                ("✻ Counted for 4s", "")
+            };
+            feed_screen(
+                14,
+                cols,
+                &format!(
+                    "⏺ Bash(count the parts)\r\n  ⎿  Running…\r\n\r\n❯ Look at the log.\r\n\
+                     \x20 ⎿  Queued · ctrl+x ctrl+s\r\n\r\n{spinner}\r\n\r\n{rule}\r\n\
+                     ❯\u{a0}{editor}\r\n{rule}\r\n  ⏵⏵ auto mode on{keys}\x1b[10;3H"
+                ),
+            )
+        };
+        let typed = "Look at the log again.";
+        for (cols, shown) in [
+            (100, hint),
+            (
+                100,
+                "Press up to edit queued messages, Enter to send them now",
+            ),
+            (40, hint),
+            (33, "Press up to edit queued messag…"),
+            (30, "Press up to edit queued mes…"),
+        ] {
+            let under_its_cursor = format!("\x1b[7mP\x1b[27m\x1b[2m{}\x1b[22m", &shown[1..]);
+            let under_the_terminals = format!("\x1b[2m{shown}\x1b[22m");
+            let without_colour = format!("\x1b[7mP\x1b[27m{}", &shown[1..]);
+            for drawn in [&under_its_cursor, &under_the_terminals, &without_colour] {
+                let held = screen(cols, true, drawn);
+                assert_eq!(
+                    classify_claude_code(&held),
+                    ClaudeCodeState::Working,
+                    "{cols}: {drawn:?}"
+                );
+                assert!(
+                    has_empty_working_composer(claude, &held),
+                    "{cols}: {drawn:?}"
+                );
+                assert_eq!(prompt_echo_while_working(claude, &held, shown), None);
+                // Another message can be typed over it.
+                let mut again = held;
+                again.feed(format!("\x1b[10;3H{typed}\x1b[K").as_bytes());
+                assert!(!has_empty_working_composer(claude, &again));
+                assert_eq!(
+                    prompt_echo_while_working(claude, &again, typed),
+                    Some(PromptEcho::Complete)
+                );
+            }
+            // Outside a turn the client holds nothing. Without ink these are the person's words.
+            let idle = screen(cols, false, &without_colour);
+            assert_eq!(classify_claude_code(&idle), ClaudeCodeState::Unknown);
+            assert!(shows_draft(claude, &idle), "{cols}");
+        }
+        for draft in [
+            "Press up",
+            "Press up to edit…",
+            "Press up to edit queued messages later",
+            "Press up to edit the parts…",
+        ] {
+            let draft = screen(100, true, draft);
+            assert!(!has_empty_working_composer(claude, &draft));
+        }
+        // The person typed the same words, and the cursor stands behind them.
+        let mut same = screen(100, true, hint);
+        same.feed(b"\x1b[10;35H");
+        assert!(!has_empty_working_composer(claude, &same));
     }
 
     #[test]

@@ -232,6 +232,9 @@ pub(super) struct InputRouter {
     at_limit: Arc<AtomicBool>,
     /// Whether the client shows a question in place of its editor, set by the loop.
     pub(super) asks: Arc<AtomicBool>,
+    /// Whether Claude Code shows a side question there, set by the loop. It takes single keys,
+    /// such as `c` to copy the answer, and no text.
+    pub(super) side_question: Arc<AtomicBool>,
 }
 
 /// Result of scanning a chunk of host keystrokes.
@@ -453,6 +456,7 @@ impl InputRouter {
             keys: Arc::default(),
             at_limit: Arc::default(),
             asks: Arc::default(),
+            side_question: Arc::default(),
         }
     }
 
@@ -513,7 +517,9 @@ impl InputRouter {
 
     fn forward_at(&self, input: HostInput, wall_ms: u64) {
         let mut submitted = false;
-        if let Ok(mut keys) = self.keys.lock() {
+        if !self.side_question.load(Ordering::Relaxed)
+            && let Ok(mut keys) = self.keys.lock()
+        {
             let at_limit = self.at_limit.load(Ordering::Relaxed);
             let read = keys.read(&input.whole, at_limit, self.asks.load(Ordering::Relaxed));
             submitted = read.submits > 0 && matches!(input.whole.last(), Some(b'\r' | b'\n'));

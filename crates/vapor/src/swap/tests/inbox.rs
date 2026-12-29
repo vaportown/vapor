@@ -293,6 +293,155 @@ fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
     assert!(!blocked_poll);
 }
 
+/// Claude Code 2.1.358 during a turn: `held` stands above the editor, and `editor` in it.
+fn claude_at_work(cols: usize, held: &[&str], editor: &str) -> VtScreen {
+    let rule = "─".repeat(cols);
+    let mut screen = VtScreen::new(24, cols, 16);
+    let held = held.iter().fold(String::new(), |rows, message| {
+        format!("{rows}❯ {message}\r\n\r\n")
+    });
+    screen.feed(
+        format!(
+            "⏺ Bash(count the parts)\r\n  ⎿  Running…\r\n\r\n{held}✳ Counting… (4s · ↓ 40 tokens)\r\n\r\n\
+             {rule}\r\n❯\u{a0}\x1b7{editor}\r\n{rule}\r\n  ⏵⏵ auto mode on · esc to interrupt\x1b8"
+        )
+        .as_bytes(),
+    );
+    screen
+}
+
+// Claude Code holds a prompt typed during a turn above its editor, and gives it to the model with
+// the next tool result. Its editor shows a hint until then.
+#[test]
+fn claude_code_holds_messages_for_its_turn_and_takes_the_next_one() {
+    const HINT: &str = "\x1b[7mP\x1b[27m\x1b[2mress up to edit queued messages\x1b[22m";
+    let claude = vapor_vt::ProviderKind::ClaudeCode;
+    let start = Instant::now();
+    let pace = Pace::default();
+    let mut inbox = Inbox::new(pace);
+    for (id, text) in [
+        ("msg/first", "Which failed?"),
+        ("msg/next", "And which passed?"),
+    ] {
+        let mut message = InboxMessage::simple(id, text);
+        message.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt;
+        inbox.offer(message);
+    }
+    let mut tick = |after: Duration, screen: &VtScreen, state: SessionDeliveryState| {
+        let seen = Observed {
+            now: start + after,
+            now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+            at_empty_prompt: false,
+            working: true,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        let empty = vapor_vt::has_empty_working_composer(claude, screen);
+        let readiness = |holding| {
+            let complete = screen.frame_complete();
+            compute_inbox_readiness(
+                seen, false, empty, complete, true, false, true, holding, true,
+            )
+        };
+        // With nothing in hand, the session would ask for its next message.
+        assert_eq!(readiness(false).1, state);
+        let (seen, ..) = readiness(inbox.holding());
+        inbox.tick(seen, &TermModes::default(), &mut |text| {
+            vapor_vt::prompt_echo_while_working(claude, screen, text)
+                == Some(vapor_vt::PromptEcho::Complete)
+        })
+    };
+    let first = "Vapor: Which failed?";
+    let next = "Vapor: And which passed?";
+    let mut at = Duration::ZERO;
+    let mut held: Vec<&str> = Vec::new();
+    let mut editor = "";
+    for (id, text) in [("msg/first", first), ("msg/next", next)] {
+        let free = claude_at_work(80, &held, editor);
+        assert_eq!(
+            tick(at, &free, SessionDeliveryState::ActivelyWorking),
+            InboxAction::Type(text.as_bytes().to_vec())
+        );
+        at += pace.enter_delay;
+        let typed = claude_at_work(80, &held, text);
+        assert_eq!(
+            tick(at, &typed, SessionDeliveryState::HumanActive),
+            InboxAction::Type(b"\r".to_vec())
+        );
+        held.push(text);
+        editor = HINT;
+        at += Duration::from_millis(50);
+        let entered = claude_at_work(80, &held, editor);
+        assert_eq!(
+            tick(at, &entered, SessionDeliveryState::ActivelyWorking),
+            InboxAction::Settled {
+                id: id.to_owned(),
+                outcome: vapor_proto::InboxSettle::SENT,
+            }
+        );
+        at += Duration::from_millis(50);
+    }
+}
+
+// The daemon decides by the client that the session has at that moment. Another one can be in the
+// pane before the message is typed.
+#[test]
+fn a_waiting_side_question_is_an_ordinary_message_once_claude_code_has_the_session() {
+    use vapor_proto::MessageDeliveryMode::BtwSideChat;
+    let start = Instant::now();
+    for (id, client, working, typed) in [
+        (
+            "msg/q",
+            ProviderKind::Codex,
+            true,
+            Some("/btw Vapor: Status?"),
+        ),
+        ("msg/q", ProviderKind::Claude, true, Some("Vapor: Status?")),
+        (
+            "reply/q/1",
+            ProviderKind::Claude,
+            true,
+            Some("Vapor: Status?"),
+        ),
+        // A reminder doesn't expire, and waits for the prompt.
+        ("shepherd/q", ProviderKind::Claude, true, None),
+        (
+            "shepherd/q",
+            ProviderKind::Claude,
+            false,
+            Some("Vapor: Status?"),
+        ),
+    ] {
+        let pace = Pace::default();
+        let mut inbox = Inbox::new(pace);
+        let mut message = InboxMessage::simple(id, "Status?");
+        message.delivery_mode = BtwSideChat;
+        inbox.offer(message);
+        inbox.client_replaced();
+        let mut last = InboxAction::Nothing;
+        for after in [Duration::ZERO, pace.idle_settle] {
+            // As in every pass of the session's loop.
+            inbox.suit(client);
+            assert!(client == ProviderKind::Codex || !inbox.next_is_btw());
+            let seen = Observed {
+                now: start + after,
+                now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+                at_empty_prompt: true,
+                working,
+                last_typed_ms: None,
+                clear_to_submit: true,
+            };
+            if last == InboxAction::Nothing {
+                last = inbox.tick(seen, &TermModes::default(), &mut |_| false);
+            }
+        }
+        let expected = typed.map_or(InboxAction::Nothing, |text| {
+            InboxAction::Type(text.as_bytes().to_vec())
+        });
+        assert_eq!(last, expected, "{id} {client:?} working={working}");
+    }
+}
+
 #[test]
 fn antigravity_working_screen_delivers_and_submits_btw_with_real_vt_readback() {
     check_working_side_question(80, "Quick status check on #478?");

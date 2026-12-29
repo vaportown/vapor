@@ -7574,8 +7574,9 @@ test -z "$text"
 
     /// Runs a session over the mock client `script` with one message waiting in its
     /// inbox, offered twice, and once more when its outcome is first reported, as the
-    /// daemon does when a report is lost. Returns what the client printed and every
-    /// outcome the session reported.
+    /// daemon does when a report is lost. The client can read in the file `asks` what the
+    /// session waits for. Returns what the client printed and every outcome the session
+    /// reported.
     fn run_inbox(dir: &Path, script: &str) -> (String, Vec<(String, &'static str)>) {
         run_inbox_message(
             dir,
@@ -7661,8 +7662,18 @@ test -z "$text"
             signal: None,
         };
         let (events, sink) = event_log();
+        let asks = dir.join("asks");
         let outcome = PtySessionRunner::new(config, store)
-            .with_event_callback(sink)
+            .with_event_callback(move |event| {
+                if let PoolEvent::SessionStatus {
+                    attention: Some(why),
+                    ..
+                } = &event
+                {
+                    fs::write(&asks, &why.message).unwrap();
+                }
+                sink(event);
+            })
             .with_spawn_customizer(move |_, mut spec| {
                 spec.program = script_str.clone();
                 spec
@@ -7873,6 +7884,152 @@ test -z "$text"
             None,
         );
         let id = "msg/status/1".to_owned();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
+    }
+
+    /// Claude Code answers `/btw` in a panel that nobody closes for a sender. It holds an ordinary
+    /// message above its editor until the next tool result, and a hint takes the message's place.
+    fn real_pty_inbox_types_a_question_for_claude_code_into_its_turn() {
+        let dir = unique_temp_dir("inbox-claude-turn");
+        let mut message = InboxMessage::simple("msg/status/1", "[from build] Which checks passed?");
+        message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        let expected = format!("Vapor: {}", message.text);
+        let rule = "─".repeat(80);
+        let frame = |name, held: &str, editor: &str, keys: &str| {
+            frame_file(
+                &dir,
+                name,
+                &format!(
+                    "\x1b[2J\x1b[H⏺ Bash(make check)\r\n  ⎿  Running…\r\n\r\n{held}\
+                     ✳ Checking… (4s · ↓ 40 tokens)\r\n\r\n{rule}\r\n❯\u{a0}\x1b7{editor}\r\n{rule}\r\n  \
+                     ⏵⏵ auto mode on (shift+tab to cycle){keys}\x1b8"
+                ),
+            )
+        };
+        let keys = " · esc to interrupt · ← for agents";
+        let working = frame("working", "", "", keys);
+        let draft = frame("draft", "", &expected, "");
+        let held = frame(
+            "held",
+            &format!("❯ {expected}\r\n  ⎿  Queued · ctrl+x ctrl+s to send now\r\n\r\n"),
+            // The first letter stands under the cursor that the client draws itself.
+            "\x1b[7mP\x1b[27m\x1b[2mress up to edit queued messages\x1b[22m",
+            keys,
+        );
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{working}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{expected}' ] || exit 2\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             cat '{held}'\n\
+             stty raw -echo min 0 time 12\n\
+             {READ_TEXT}\n\
+             test -z \"$text\"\n"
+        );
+        let (_, settled) = run_inbox_message(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            80,
+            Duration::from_secs(60),
+            message,
+            None,
+        );
+        let id = "msg/status/1".to_owned();
+        assert_eq!(
+            settled,
+            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+        );
+    }
+
+    // [queue.unsure]
+    /// Work that ended behind the person's own `/btw` waits until they close its panel. Vapor
+    /// says which key does that and leaves the panel alone. The person copies the answer first,
+    /// and that key is no draft that would keep a message out of the editor afterwards.
+    fn real_pty_inbox_goes_on_after_the_person_closes_a_side_question() {
+        let dir = unique_temp_dir("inbox-side-question");
+        let rule = "▔".repeat(100);
+        let panel = |name, above: &str| {
+            frame_file(
+                &dir,
+                name,
+                &format!(
+                    "\x1b[2J\x1b[H❯ Check the parser.\r\n\r\n⏺ It accepts an empty list.\r\n\r\n\
+                     {above}\r\n{rule}\r\n  /btw Which empty input failed?\r\n\r\n    \
+                     1. The one without a newline.\r\n\r\n  c to copy · f to fork · esc to close"
+                ),
+            )
+        };
+        let said =
+            |state, words| format!("\\033]7501;state={state}:app=claude-code:msg={words}\\007");
+        let frames = inbox_frames(&dir);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 1 time 0\n\
+             cat '{panel}'\n\
+             printf '{blocked}'\n\
+             until [ -s '{asks}' ]; do sleep 0.02; done\n\
+             cat '{update}'\n\
+             {first}\n\
+             {second}\n\
+             [ \"$first$second\" = 631b ] || exit 2\n\
+             stty raw -echo min 0 time 40\n\
+             cat '{idle}'\n\
+             printf '{done}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = '{INBOX_E2E_TYPED}' ] || exit 3\n\
+             cat '{draft}'\n\
+             {READ_ENTER}\n\
+             cat '{working}'\n\
+             sleep 0.1\n",
+            panel = panel("panel", ""),
+            blocked = said("blocked", "ZGlhbG9nIG9wZW4="), // "dialog open"
+            asks = dir.join("asks").display(),
+            update = panel(
+                "update",
+                "Background update waiting while this panel is open"
+            ),
+            first = read_key("first"),
+            second = read_key("second"),
+            idle = frames.idle,
+            done = said("done", ""),
+            draft = frames.draft,
+            working = frames.working,
+        );
+        let (_, settled, events) = run_inbox_events(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            100,
+            Duration::from_millis(60),
+            InboxMessage::simple(
+                INBOX_E2E_ID,
+                "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
+            ),
+            Some(("Background update waiting", b"c\x1b")),
+        );
+        let waits = events.iter().filter_map(|event| match event {
+            PoolEvent::SessionStatus { attention, .. } => attention.as_ref(),
+            _ => None,
+        });
+        assert_eq!(
+            waits
+                .map(|why| (why.kind, why.message.as_str()))
+                .collect::<Vec<_>>(),
+            [(
+                AttentionKind::Question,
+                "Press Esc in this session to close its /btw panel. Its work waits until then."
+            )]
+        );
+        let id = INBOX_E2E_ID.to_string();
         assert_eq!(
             settled,
             [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
@@ -18774,6 +18931,8 @@ exec perl -e '
         real_pty_inbox_submits_a_wrapped_notice_when_codex_changes_shortcuts,
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
         real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
+        real_pty_inbox_types_a_question_for_claude_code_into_its_turn,
+        real_pty_inbox_goes_on_after_the_person_closes_a_side_question,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_inbox_types_a_message_in_place_of_the_clients_suggestion,
         real_pty_rotation_sends_a_handoff_that_the_replacement_folds,

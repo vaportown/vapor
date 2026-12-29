@@ -1027,9 +1027,9 @@ mod tests {
         state
             .upsert_account(AccountRecord {
                 facets: Default::default(),
-                id: AccountId("claude:work".into()),
+                id: AccountId("codex:work".into()),
                 label: "work".into(),
-                provider: ProviderKind::Claude,
+                provider: ProviderKind::Codex,
                 host_id: None,
                 pinned_host: None,
                 config_dir: None,
@@ -1047,8 +1047,8 @@ mod tests {
                 pid: std::process::id(),
                 host_id: Some(state.host_id().clone()),
                 session_id: SessionId("wrap-turn".into()),
-                account_id: AccountId("claude:work".into()),
-                provider: ProviderKind::Claude,
+                account_id: AccountId("codex:work".into()),
+                provider: ProviderKind::Codex,
                 cwd: "/work/vapor".into(),
                 rex_session: None,
                 rex_block: None,
