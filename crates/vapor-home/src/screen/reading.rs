@@ -237,7 +237,12 @@ impl Reading {
             // A row that is selected to its end must not have more words now.
             let of = |said: &'_ Said| match whole {
                 true => 0..was.text.end,
-                false => self.selected(nth, said),
+                false => {
+                    // What stands at the right end, such as an age, can change by itself.
+                    let part = self.selected(nth, said);
+                    let own = part.start..part.end.min(said.text.end);
+                    if own.is_empty() { part } else { own }
+                }
             };
             let part = of(was);
             let same = is.words.get(of(is)) == Some(&was.words[part.clone()]);

@@ -2631,8 +2631,8 @@ impl Screen {
                 arrived < at + HOLD
                     && (last.which, last.row, last.tap) == (hit.which, hit.row, hit.tap.clone())
             });
-        // Typing and the board never wait. Elsewhere a double tap is one tap, and a row that
-        // has just moved under the finger is not what the person aimed at.
+        // Typing and the board never wait. Elsewhere a double tap is one tap, except in a text
+        // input. A row that has just moved under the finger is not what the person aimed at.
         let types = crate::cursor::Field::row_of(&hit.tap).is_some();
         if hit.which != Which::Prompt && (again && !types || !settled) {
             return;

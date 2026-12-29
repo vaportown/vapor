@@ -191,6 +191,35 @@ fn a_prompt_from_elsewhere_keeps_its_choice() {
     sent(&t, API, false);
 }
 
+// Enter takes the lit name first. That brings the picked folder back, which a mission has none of.
+// [prompt.choice]
+#[test]
+fn a_lit_name_already_shows_where_a_closed_request_starts() {
+    for closed in [false, true] {
+        let mut t = fresh();
+        if closed {
+            t.give_back("Fix", "old");
+            t.press("ctrl+a ctrl+a ctrl+x");
+        }
+        for text in ["Look", "fix orchard.test"] {
+            t.paste(text);
+            t.press("enter");
+            t.reply(HomeReply::Started { id: "new".into() });
+        }
+        t.press("@mission space");
+        if closed {
+            t.press("ctrl+y");
+        } else {
+            t.paste("Fix");
+        }
+        t.press("space @sonnet");
+        let shown = t.prompt.shown(&t.home).choice(&t.home).folder;
+        assert_eq!(shown.as_deref() == Some(ORCHARD), !closed, "{closed}");
+        t.press("enter");
+        sent(&t, &shown.unwrap(), !closed);
+    }
+}
+
 // A start in a folder that Vapor picked can't carry these limits.
 // [prompt.choice] [prompt.start] [screen.select]
 #[test]
