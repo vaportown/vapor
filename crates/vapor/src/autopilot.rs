@@ -2652,6 +2652,15 @@ impl Inbox {
                     }
                     INBOX_UNCONFIRMED
                 }
+                // A busy indicator can cover an unsent draft. After a split
+                // working frame, require a current, empty composer.
+                InboxStep::Started { retry_at: None } => {
+                    if at_empty_prompt && uninterrupted && now < typing.settle_by {
+                        InboxSettle::SENT
+                    } else {
+                        INBOX_UNCONFIRMED
+                    }
+                }
                 InboxStep::Started { .. }
                     if progress && (!reply || (at_empty_prompt && clear_to_submit)) =>
                 {
@@ -2664,7 +2673,6 @@ impl Inbox {
                 {
                     InboxSettle::SENT
                 }
-                InboxStep::Started { retry_at: None } => INBOX_UNCONFIRMED,
                 InboxStep::Started { retry_at: Some(at) } if now < at && may_enter => {
                     return InboxAction::Nothing;
                 }
@@ -6465,6 +6473,64 @@ mod tests {
                 step(&mut inbox, seen, true),
                 settled(INBOX_ID, InboxSettle::LEFT_IN_EDITOR)
             );
+        }
+    }
+
+    // [queue.answer-once] The reader can already have the next part of a
+    // working redraw when the wrapper checks the first part after Enter.
+    #[test]
+    fn an_inbox_turn_with_unread_output_needs_a_current_receipt() {
+        let modes = TermModes::default();
+        for end in [
+            "working",
+            "idle",
+            "draft",
+            "busy draft",
+            "key",
+            "dialog",
+            "deadline",
+        ] {
+            let (mut inbox, start, entered) = inbox_entered();
+            let busy = Observed {
+                working: true,
+                ..quiet(start, entered + ENTER_DELAY)
+            };
+            let pending = |inbox: &mut Inbox, frame| {
+                inbox.tick_frame(frame, &modes, false, &mut |_| unreachable!())
+            };
+            assert_eq!(pending(&mut inbox, busy), InboxAction::Nothing);
+            let at = entered + ANSWER_GRACE;
+            assert_eq!(
+                pending(&mut inbox, drafted(start, at)),
+                InboxAction::Nothing
+            );
+            let mut last = quiet(start, at + ENTER_DELAY);
+            match end {
+                "working" => last.working = true,
+                "idle" => {}
+                "draft" => last.at_empty_prompt = false,
+                "busy draft" => {
+                    last.working = true;
+                    last.at_empty_prompt = false;
+                }
+                "key" => last.last_typed_ms = Some(last.now_ms),
+                "dialog" => last.clear_to_submit = false,
+                "deadline" => last = quiet(start, Duration::from_secs(100)),
+                _ => unreachable!(),
+            }
+            let expected = if matches!(end, "working" | "idle") {
+                InboxSettle::SENT
+            } else {
+                INBOX_UNCONFIRMED
+            };
+            // Even the original draft must not get a second Enter.
+            assert_eq!(
+                blind(&mut inbox, last),
+                settled(INBOX_ID, expected),
+                "{end}"
+            );
+            inbox.offer(message(INBOX_ID, "Check lint failed."));
+            assert_eq!(blind(&mut inbox, last), settled(INBOX_ID, expected));
         }
     }
 

@@ -5,7 +5,7 @@
 //! The TUI and this reader connect to that one server. No server discovery,
 //! listening address override, shared password, plugin, or saved permission.
 
-use super::{START, Target, login, peer};
+use super::{Activity, START, Target, login, peer};
 use crate::VaporClient;
 use base64::{
     Engine as _,
@@ -439,11 +439,12 @@ enum Delivery {
     Returned,
 }
 
-fn poll_delay(active: bool, empty: usize) -> Option<Duration> {
+fn poll_delay(active: Activity, empty: usize) -> Option<Duration> {
     match (active, empty) {
+        (Activity::Starting | Activity::Retrying { .. } | Activity::Failed(_), _) => None,
         (_, 0..=3) => Some(Duration::from_millis(650)),
-        (true, _) => Some(Duration::from_secs(5)),
-        (false, _) => None,
+        (Activity::Working, _) => Some(Duration::from_secs(5)),
+        (Activity::Idle, _) => None,
     }
 }
 
@@ -500,13 +501,13 @@ impl Endpoint {
         delivery
     }
 
-    // A second true can be the start of a tool call. Short polling covers
+    // A second Working can be the start of a tool call. Short polling covers
     // the common case. A slow tool can keep a question pending for longer.
     pub(super) async fn watch(
         &self,
         client: VaporClient,
         session: String,
-        mut works: watch::Receiver<bool>,
+        mut works: watch::Receiver<Activity>,
     ) {
         let mut seen = std::collections::HashSet::new();
         let mut empty = 4;
@@ -595,9 +596,28 @@ mod tests {
 
     #[test]
     fn late_questions_and_unsent_forms_are_polled_while_the_tool_is_running() {
-        assert_eq!(poll_delay(false, 4), None);
-        assert_eq!(poll_delay(true, 4), Some(Duration::from_secs(5)));
-        assert_eq!(poll_delay(true, 0), Some(Duration::from_millis(650)));
+        for state in [
+            Activity::Starting,
+            Activity::Idle,
+            Activity::Failed("Stopped"),
+        ] {
+            assert_eq!(poll_delay(state, 4), None);
+        }
+        assert_eq!(poll_delay(Activity::Failed("Stopped"), 0), None);
+        let retrying = Activity::Retrying {
+            reason: "Try again",
+            until: tokio::time::Instant::now() + Duration::from_secs(2),
+        };
+        assert_eq!(poll_delay(retrying, 0), None);
+        assert_eq!(poll_delay(retrying, 4), None);
+        assert_eq!(
+            poll_delay(Activity::Working, 4),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            poll_delay(Activity::Working, 0),
+            Some(Duration::from_millis(650))
+        );
     }
 
     #[test]
