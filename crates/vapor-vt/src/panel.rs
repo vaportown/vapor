@@ -62,9 +62,13 @@ pub fn claude_panel(lines: &[String], cols: usize) -> Option<ClaudePanel> {
     } else if is_frame_rule(lines[rule].trim_end(), '─') {
         // The editor has such a rule under its draft, and the person's status line can follow.
         // What the conversation quotes has the editor under it. The transcript has a rule above
-        // its footer, the last row.
-        let editor = composer_bounds(lines)
-            .is_some_and(|(top, bottom, _)| bottom == rule && is_draft(&lines[top + 1]));
+        // its footer, the last row. The rows above the screen can keep the top of an old editor,
+        // but only a draft, whose rows are indented, stands between the two rules of one.
+        let editor = composer_bounds(lines).is_some_and(|(top, bottom, _)| {
+            bottom == rule
+                && is_draft(&lines[top + 1])
+                && !lines[top + 2..bottom].iter().any(|row| at_left_edge(row))
+        });
         let mut after = below.iter().skip_while(|row| !is_blank(row));
         if editor || after.all(|row| is_blank(row)) {
             return None;
@@ -180,8 +184,11 @@ mod tests {
     const TALK: [&str; 4] = ["❯ Check the parser.", "", "⏺ It accepts an empty list.", ""];
     const WAITS: &str = "Background update waiting while this panel is open";
     const PANEL: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
-    /// The rule for some seconds after the person deleted a draft.
-    const OFFERS: &str = "▔▔▔▔▔▔▔▔ ctrl+y to paste deleted text ▔";
+    /// The rule for some seconds after the person deleted a draft, also in a narrow terminal.
+    const OFFERS: [&str; 2] = [
+        "▔▔▔▔▔▔▔▔ ctrl+y to paste deleted text ▔",
+        "▔ ctrl+y to paste deleted text ▔",
+    ];
     const DIALOG: &str = "────────────────────────────────────────";
     /// The top of the editor in a session with a title.
     const NAME: &str = "───────────────────────── Dinner plans ─";
@@ -334,8 +341,10 @@ mod tests {
                 .is_some_and(|keys| keys.ends_with("esc to close"));
             let expected = if closes { opened(title) } else { titled(title) };
             assert_eq!(claude_panel(&screen(&rows), cols), expected, "{rows:#?}");
-            rows[2] = OFFERS;
-            assert_eq!(claude_panel(&screen(&rows), cols), expected, "{rows:#?}");
+            for offers in OFFERS {
+                rows[2] = offers;
+                assert_eq!(claude_panel(&screen(&rows), cols), expected, "{rows:#?}");
+            }
         }
     }
 
@@ -473,6 +482,31 @@ mod tests {
             "  esc to cancel",
         ]);
         assert_eq!(claude_reported_panel(&screen(&rows), 40), None);
+    }
+
+    // [queue.unsure] The classic renderer leaves an old draft in the rows above the screen. The
+    // rows of a draft are indented, so it ended where something begins at the left edge.
+    #[test]
+    fn an_old_draft_over_a_tall_dialog_is_not_its_editor() {
+        for top in [DIALOG, NAME] {
+            for between in [
+                &["", "⏺ The turn went on.", ""][..],
+                &["  and its second row", "· Thinking…", ""],
+                &["", "❯ /config", ""],
+            ] {
+                let rows = [&[top, "❯ A draft"], between, &[DIALOG], &SETTINGS].concat();
+                let shown = claude_reported_panel(&screen(&rows), 40);
+                assert_eq!(shown, titled("Settings"), "{rows:#?}");
+            }
+            let draft = [
+                top,
+                "❯ A draft",
+                "  and its second row",
+                DIALOG,
+                "  Settings",
+            ];
+            assert_eq!(claude_reported_panel(&screen(&draft), 40), None);
+        }
     }
 
     /// The question of the person stays in the terminal.
