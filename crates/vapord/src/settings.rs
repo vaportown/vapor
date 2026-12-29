@@ -353,6 +353,16 @@ pub(crate) fn is_on(state: &DaemonState, setting: Setting) -> bool {
     matches!(Current::new(state).value(setting), Ok((Some(true), _)))
 }
 
+/// A failed settings read must not silently disable a checkout's reserve.
+pub(crate) fn shepherd_active(state: &DaemonState) -> Result<bool, String> {
+    if is_disabled_by_env(Setting::Shepherd) {
+        return Ok(false);
+    }
+    Current::new(state)
+        .stored(Setting::Shepherd)
+        .map(|(on, _)| on == Some(true))
+}
+
 pub(crate) fn local_model(state: &DaemonState) -> Option<String> {
     Current::new(state)
         .saved()
