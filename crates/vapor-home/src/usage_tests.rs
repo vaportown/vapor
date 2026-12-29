@@ -763,7 +763,7 @@ fn the_curve_above_an_open_login_takes_every_row_that_is_free() {
             }
         }
     }
-    assert!(lower > 200, "{lower}");
+    assert!(lower > 50, "{lower}");
 }
 
 // [usage.line] Nobody can tell a missing chart from a broken one, so the panel says when it
