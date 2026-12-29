@@ -22,9 +22,10 @@ pub(super) struct Deferred {
 
 impl Deferred {
     /// Only the host can identify a sibling. A person can type the same prefix.
+    /// A side question gets its answer outside the conversation under review.
     fn accepts(message: &InboxMessage) -> bool {
         use vapor_core::landing::{Line, split_message_key};
-        message.delivery_mode.is_main_turn()
+        message.delivery_mode != vapor_proto::MessageDeliveryMode::BtwSideChat
             && message.selection_binding.is_none()
             && ((message
                 .from_session

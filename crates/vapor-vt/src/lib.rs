@@ -20,6 +20,7 @@ mod resume_question;
 mod rows;
 pub mod samples;
 pub mod screen;
+mod side_question;
 mod terminal_input;
 mod undrawn;
 
@@ -62,5 +63,6 @@ pub use osc7501::{
 };
 pub use resume_question::{ResumeQuestion, read_resume_question};
 pub use screen::{UnreadControl, VtScreen};
+pub use side_question::claude_side_question_open;
 pub use terminal_input::{InputJoiner, TerminalInput, terminal_inputs};
 pub use undrawn::Undrawn;

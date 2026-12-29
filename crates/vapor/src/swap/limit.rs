@@ -211,6 +211,7 @@ pub(super) fn diagnose_rejected_pty(
 
 /// Whether the person left nothing in the editor, and no draft beside it. Claude's menu hides
 /// the editor and takes every key, so only what was typed before the menu came can stand there.
+/// The empty editor of an open agent holds nothing either.
 pub(super) fn nothing_typed(
     active: &LivePty,
     view: &ScreenView,
@@ -222,7 +223,7 @@ pub(super) fn nothing_typed(
             ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog) => {
                 !router.has_draft() || first.is_some_and(|first| !first.drafted)
             }
-            _ => active.editor_is_free(view),
+            _ => view.elsewhere || active.editor_is_free(view),
         }
 }
 
@@ -253,7 +254,8 @@ impl Park {
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
                 | ScreenClassification::Codex(CodexState::UsageLimitRefusal)
                 | ScreenClassification::Antigravity(AntigravityState::UsageLimitRefusal)
-        ) || view.at_empty_prompt)
+        ) || view.at_empty_prompt
+            || view.elsewhere)
             && !active.codex_model_offer()
             && view.dialog.is_none()
             && view.approval.is_none()
@@ -262,7 +264,7 @@ impl Park {
             && !view.model_change
             && active.output_current()
             && !offers_paid_usage(&active.screen)
-            && !shows_draft(to_vt_provider(active.provider), &active.screen)
+            && !active.holds_draft(view)
     }
 
     pub(super) fn offer_reserve(
