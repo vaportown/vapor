@@ -14562,6 +14562,30 @@ cat handoffs/* >> received 2>/dev/null || :
                                       Continuing automatically at 2am · esc to cancel\r\n";
 
     // [limit.switch]
+    /// The resumed client is busy for a moment to note what was cut off, and no turn runs. Vapor's
+    /// text stands in its editor by then. Enter follows once the client rests.
+    fn real_pty_claude_busy_for_a_moment_after_a_move_still_gets_enter() {
+        let history = claude_turn("Move the export to the new interface.", 1);
+        let text = CONTINUE_PROMPT.replace(". Check", ".\r\n  Check");
+        let says = |state: &str, frame: &str| {
+            let frame = frame.replace("❯ ", &format!("❯ {text}"));
+            format!("printf '%s' '\x1b]7501;state={state}:app=claude-code\x07{frame}'")
+        };
+        let takes = format!(
+            "stty raw -echo min 0 time 90\ncat idle\n{READ_TEXT}\n{}\nsleep 0.3\n{}\n\
+             {READ_ENTER}\nprintf '%s' \"$text\" > received\n",
+            says("working", samples::CLAUDE_WORKING),
+            says("idle", samples::CLAUDE_IDLE),
+        );
+        let session = AtLimit {
+            takes: &takes,
+            ..AtLimit::after(&history)
+        };
+        let (given, _) = session.run("claude-busy-after-move");
+        assert_eq!(given, CONTINUE_PROMPT);
+    }
+
+    // [limit.switch]
     /// The person looks at the transcript of an agent when Claude Code reaches its limit. The empty
     /// editor writes to that agent then, and the session goes on elsewhere all the same. The client
     /// says so below the editor, or, before 2.1.332, only in its record. A command or another agent
@@ -19031,6 +19055,7 @@ exec perl -e '
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
         real_pty_claude_keys_that_opened_an_agent_hold_no_session_at_its_limit,
+        real_pty_claude_busy_for_a_moment_after_a_move_still_gets_enter,
         real_pty_claude_limit_moves_a_session_whose_agent_is_open,
         real_pty_claude_words_of_an_old_limit_move_no_session_at_work_behind_an_open_agent,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
