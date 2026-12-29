@@ -270,20 +270,75 @@ final class DesktopTests: XCTestCase {
         }
     }
 
-    // A program that gets the click first would put the text where the person clicked.
-    func testClickFirstCommitsAnOpenComposition() throws {
+    // [screen.tap] A row can hold several columns. Only the words around the pointer count.
+    func testPressComparesTheWordsAroundThePointer() throws {
         let (canvas, engine, _) = try hiddenCanvas()
         defer { canvas.detach(); engine.close() }
         var sent = ""
         canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        let row = "\r\u{1b}[2K[ ] Archive old\u{1b}[1;30H12 out\u{1b}[1;50H仮名"
+        // Columns count from 1 here, and the pointer is over the cells 9, 32, and 50, or in a gap.
+        let cases: [(change: String, dropped: [CGFloat])] = [
+            ("\u{1b}[1;1H[✓]", [8, 20]), ("\u{1b}[1;30H13", [31, 20, 40]), ("\u{1b}[1;50H仮仮", [49, 40]),
+            ("\u{1b}[1;17Hones", [8, 20]), ("\u{1b}[1;1H   ", [8, 20]), ("\u{1b}[1;18H⡱", []),
+        ]
+        for (change, dropped) in cases {
+            for col in [8, 20, 31, 40, 49] as [CGFloat] {
+                engine.writeVT(Data(row.utf8))
+                try display(canvas)
+                engine.writeVT(Data(change.utf8))
+                sent = ""
+                canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, col))
+                canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, col))
+                let click = "\u{1b}[<0;\(Int(col) + 1);1M\u{1b}[<0;\(Int(col) + 1);1m"
+                XCTAssertEqual(sent, dropped.contains(col) ? "" : click, "\(change.debugDescription), cell \(col)")
+            }
+        }
+    }
+
+    // [screen.tap] The letters after a composition move when it ends. So the click that ends it
+    // gives its text, and the next one goes to the program.
+    func testClickOnlyEndsAnOpenComposition() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        let noRange = NSRange(location: NSNotFound, length: 0)
         try display(canvas)
-        canvas.setMarkedText("か🔎", selectedRange: NSRange(location: 1, length: 0),
-                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        // The second click is below the last row.
+        for row in [0, 500] as [CGFloat] {
+            canvas.setMarkedText("か🔎", selectedRange: NSRange(location: 1, length: 0), replacementRange: noRange)
+            canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 2, row))
+            XCTAssertFalse(canvas.hasMarkedText())
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 4))
+            canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 4))
+            XCTAssertEqual(sent, "か🔎")
+            sent = ""
+        }
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
+        XCTAssertEqual(sent, "\u{1b}[<0;3;1M\u{1b}[<0;3;1m")
+    }
+
+    func testTextOfAnEndedCompositionGoesInOnce() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        let noRange = NSRange(location: NSNotFound, length: 0)
+        let discard = try XCTUnwrap(class_getInstanceMethod(NSTextInputContext.self, #selector(NSTextInputContext.discardMarkedText)))
+        var discarded = 0
+        let insert: @convention(block) (NSTextInputContext) -> Void = {
+            discarded += 1
+            $0.client.insertText("か", replacementRange: noRange)
+        }
+        let original = method_setImplementation(discard, imp_implementationWithBlock(insert))
+        defer { method_setImplementation(discard, original); canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        try display(canvas)
+        canvas.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: noRange)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        XCTAssertEqual(discarded, 1)
+        XCTAssertEqual(sent, "か")
         XCTAssertFalse(canvas.hasMarkedText())
-        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 4))
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 4))
-        XCTAssertEqual(sent, "か🔎\u{1b}[<0;3;1M\u{1b}[<32;5;1M\u{1b}[<0;5;1m")
     }
 
     func testPreeditSelectionUsesUTF16AndEndsOnCommit() throws {

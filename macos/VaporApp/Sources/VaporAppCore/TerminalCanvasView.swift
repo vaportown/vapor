@@ -968,12 +968,17 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         markedTextStorage.length > 0
     }
 
-    /// As in other Mac apps, a click keeps the text of an open composition.
-    private func commitMarkedText() {
-        guard hasMarkedText() else { return }
+    /// As in other Mac apps, a click keeps the text of an open composition. Says whether there was one.
+    private func commitMarkedText() -> Bool {
+        guard hasMarkedText() else { return false }
         let text = markedTextStorage.string
+        // The text goes in once, even if the input method inserts it, too.
+        let write = onWriteInput
+        onWriteInput = nil
         inputContext?.discardMarkedText()
+        onWriteInput = write
         insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+        return true
     }
 
     public func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
@@ -1022,21 +1027,40 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         return CGPoint(x: x, y: y)
     }
 
-    /// Whether the last paint shows the current words of this row. A press means the text that the
-    /// person sees. The sign of a running session turns all the time, so signs don't count, and
-    /// neither do other rows.
-    private func isPainted(row: Int) -> Bool {
+    /// Whether the last paint shows the current words at this cell. A press means the text that the
+    /// person sees. Other rows don't count, and neither do the words beyond a gap of three cells,
+    /// because those can belong to another column. The sign of a running session turns all the time.
+    private func isPainted(_ cell: CGPoint) -> Bool {
+        let (row, col) = (Int(cell.y), Int(cell.x))
         guard let engine, let drawnFrame, let painted = engine.displayedRow(row, frame: drawnFrame),
-              let current = engine.currentRow(row) else { return false }
-        func isSign(_ cell: String) -> Bool { !cell.contains { $0.isLetter || $0.isNumber } }
-        return painted.elementsEqual(current) { $0 == $1 || (isSign($0) && isSign($1)) }
+              let current = engine.currentRow(row), painted.count == current.count, col < painted.count
+        else { return false }
+        func isBlank(_ cell: String) -> Bool { cell.allSatisfy { $0 == " " } }
+        func isSign(_ cell: String) -> Bool {
+            cell.unicodeScalars.allSatisfy { $0 == " " || (0x2800...0x28ff).contains($0.value) }
+        }
+        func isSame(_ cells: some Sequence<Int>) -> Bool {
+            var (words, gap) = (false, 0)
+            for cell in cells {
+                let (was, now) = (painted[cell], current[cell])
+                guard was == now || (isSign(was) && isSign(now)) else { return false }
+                if !isBlank(was) || !isBlank(now) {
+                    (words, gap) = (true, 0)
+                } else {
+                    gap += 1
+                    if words, gap > 2 { break }
+                }
+            }
+            return true
+        }
+        return isSame((0...col).reversed()) && isSame(col..<painted.count)
     }
 
     public override func mouseDown(with event: NSEvent) {
         endDrag()
         window?.makeFirstResponder(self)
-        commitMarkedText()
-        guard let cell = clickedCell(event), isPainted(row: Int(cell.y)) else { return }
+        // The letters after a composition move when it ends, so its text is all that this click gives.
+        guard !commitMarkedText(), let cell = clickedCell(event), isPainted(cell) else { return }
         drag = event
         sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT)
     }
