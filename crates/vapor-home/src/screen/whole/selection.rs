@@ -612,6 +612,7 @@ fn quick_taps_on_the_words_about_a_selection_count_as_one() {
     };
     let ids = ["selection/copy", "selection/cut", "selection/back"];
     let mut tried = std::collections::BTreeSet::new();
+    let mut widths = std::collections::BTreeSet::new();
     // Each field gets each button in a narrow pane and in a wide one.
     for (n, cols) in [24, 40, 60, 80, 120, 240].into_iter().enumerate() {
         for (field, (name, mut screen)) in fields().into_iter().enumerate() {
@@ -630,6 +631,7 @@ fn quick_taps_on_the_words_about_a_selection_count_as_one() {
                 continue;
             };
             tried.insert((name, id));
+            widths.insert((cols, id));
             let mut once = None;
             for ms in [12_000, 12_150, 12_300, 12_600] {
                 down(screen, at, ms);
@@ -646,6 +648,7 @@ fn quick_taps_on_the_words_about_a_selection_count_as_one() {
     }
     // The three replies have no button that puts a cut back.
     assert_eq!(tried.len(), 27, "{tried:?}");
+    assert_eq!(widths.len(), 18, "{widths:?}");
 }
 
 // [screen.select] [screen.tap]

@@ -2523,7 +2523,8 @@ impl Screen {
     }
 
     fn paste(&mut self, text: &str) {
-        if self.replies.paste(text) {
+        let stopped = self.paste_stopped();
+        if self.replies.paste(text, !stopped) {
             return;
         }
         self.still_until = self.ms + HOLD;
@@ -2535,7 +2536,6 @@ impl Screen {
         self.missions.scroll.follow();
         (self.side.pointed, self.pointer) = (None, None);
         self.hush();
-        let stopped = self.paste_stopped();
         let insert = |screen: &mut Self| {
             let cx = screen.cx(screen.focus);
             let field = &mut screen.parts[screen.focus as usize];

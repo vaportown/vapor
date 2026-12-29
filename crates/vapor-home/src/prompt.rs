@@ -892,7 +892,7 @@ impl Prompt {
             return Did::Done;
         }
         self.hear(home, cx);
-        if self.voice.paste(text) {
+        if self.voice.paste(text, whole) {
             return Did::Done;
         }
         self.let_voice(Dictation::stop);
@@ -1027,6 +1027,9 @@ impl Prompt {
         if self.review.is_some() {
             return Did::Done;
         }
+        // The same Enter can take a name first, and a recording without words gives back the
+        // request that it stood on.
+        self.leave_picked(home);
         let choice = self.pick.choice(home);
         if !(self.blank() && self.started.is_some())
             && (self.pick.unselected(home) || picker::needs_connection(&choice, home))
@@ -1227,11 +1230,15 @@ impl Prompt {
 
     // ---- Keys ----
 
+    /// A start in a folder that Vapor picked can't carry the limits of a closed session.
+    fn leave_picked(&mut self, home: &Home) {
+        while self.field.session().is_some() && self.pick.undo_project(home) {}
+    }
+
     fn keep_choice(&mut self, home: &Home, check: Check) {
         self.pick
             .drafting(home, !self.field.is_empty() || self.voice.is_open());
-        // A start in a folder that Vapor picked can't carry the limits of a closed session.
-        while self.field.session().is_some() && self.pick.undo_project(home) {}
+        self.leave_picked(home);
         // [prompt.choice] Once Enter is waiting for the last spoken words, the
         // folder that was visible must survive both those words and a refresh.
         if self.voice.sends() {

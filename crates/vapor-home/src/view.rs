@@ -1204,7 +1204,7 @@ mod tests {
         /// marks, joiners, flags, parts of a syllable, and line ends.
         #[test]
         fn plain_letters_are_those_of_unicode(
-            text in r"([a-z ~\r\n\t\x00\x7f]|[\x{301}\x{200d}\x{fe0f}\x{600}\x{903}\x{e33}\x{94d}]|[鍵éक가가🇧🇷👩🚀☺]){0,24}",
+            text in r"([a-z0-9#* ~\r\n\t\x00\x7f]|[\x{20e3}\x{301}\x{200d}\x{fe0f}\x{600}\x{903}\x{e33}\x{94d}]|[鍵éक가가🇧🇷👩🚀☺]){0,24}",
         ) {
             let width = unicode_width::UnicodeWidthStr::width;
             let whole: Vec<_> = text.graphemes(true).map(|g| (g, width(g))).collect();

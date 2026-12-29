@@ -242,7 +242,7 @@ impl Replies {
         }
     }
 
-    pub(super) fn paste(&mut self, text: &str) -> bool {
+    pub(super) fn paste(&mut self, text: &str, whole: bool) -> bool {
         let Some(reader) = &self.reader else {
             return false;
         };
@@ -254,7 +254,7 @@ impl Replies {
             return true;
         }
         draft.note.clear();
-        if !self.voice.paste(text) {
+        if !self.voice.paste(text, whole) {
             self.voice.stop(&mut draft.field);
             if !draft.field.paste(text) {
                 draft.note = "Paste too long. Shorten it and try again.".into();
