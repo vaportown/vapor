@@ -2541,6 +2541,55 @@ fn work_held(manager: &serde_json::Value, now: Secs) -> bool {
         || (manager["plan"]["github_run"].is_string() && manager["wake"]["observed_at"].is_null())
 }
 
+fn tell_key(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix("mission/")?.rsplit_once('/')
+}
+
+fn pending_tell(worker: &serde_json::Value, session: &str, key: &str) -> bool {
+    worker["session"] == session
+        && worker["tell"]["delivered"] != true
+        && worker["tell"]["key"] == key
+        && worker["tell"]["at"].is_u64()
+}
+
+/// [missions.turn] A manager that saw no delivery could move the same words
+/// to the next pane. Make it read again if the wrapper claimed the instruction
+/// or confirmed it after the claim expired. A pause can precede confirmation.
+pub(crate) fn tell_changed(conn: &SqliteConn, key: &str) -> Result<(), String> {
+    let Some((id, _)) = tell_key(key) else {
+        return Ok(());
+    };
+    let rows = conn.query_cached(
+        "SELECT CAST(m.manager AS BLOB),i.session,i.state FROM missions m
+         JOIN session_inbox i ON i.id=?2 AND i.source='mission' WHERE m.id=?1",
+        &[id.into(), key.into()],
+    )?;
+    if let Some(row) = rows.first()
+        && let Ok(manager) = serde_json::from_str::<serde_json::Value>(manager_text(row, 0))
+        && let Some(workers) = manager["workers"].as_array()
+        && let Some(index) = workers
+            .iter()
+            .position(|worker| pending_tell(worker, row.text(1), key))
+    {
+        if row.text(2) == "delivered" {
+            // [missions.recover] A pause can outlast inbox retention. Save
+            // the receipt with its instruction before cleanup can erase it.
+            let path = format!("$.workers[{index}].tell.delivered");
+            conn.execute_cached(
+                "UPDATE missions SET manager=json_set(manager,?2,json('true')),
+                 revision=revision+1 WHERE id=?1",
+                &[id.into(), path.into()],
+            )?;
+        } else {
+            conn.execute_cached(
+                "UPDATE missions SET revision=revision+1 WHERE id=?1",
+                &[id.into()],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// A wrapper can poll after a pause, or after the manager moved the same
 /// words to a new pane's first prompt. Check the saved instruction in the
 /// transaction that queues or claims it.
@@ -2550,10 +2599,7 @@ pub(crate) fn may_tell(
     key: &str,
     now: Secs,
 ) -> Result<bool, String> {
-    let Some((id, event)) = key
-        .strip_prefix("mission/")
-        .and_then(|s| s.rsplit_once('/'))
-    else {
+    let Some((id, event)) = tell_key(key) else {
         return Ok(false);
     };
     let rows = conn.query_cached(
@@ -2579,11 +2625,8 @@ pub(crate) fn may_tell(
     Ok(manager["workers"].as_array().is_some_and(|workers| {
         workers.iter().any(|worker| {
             worker["stage"] == "open"
-                && worker["session"] == session
                 && worker["owes"].as_bool() == Some(true)
-                && worker["tell"]["delivered"] != true
-                && worker["tell"]["key"] == key
-                && worker["tell"]["at"].is_u64()
+                && pending_tell(worker, session, key)
         })
     }))
 }
