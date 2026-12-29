@@ -26,13 +26,22 @@ const HOLD: Duration = Duration::from_secs(20);
 #[derive(Default)]
 pub(super) struct Questions(Mutex<HashMap<String, Live>>);
 
+// [queue.changed] Consecutive questions can occupy the same queue row.
+enum Binding {
+    BeforeStatus,
+    Shown(String),
+    ReceiptOnly,
+}
+
 struct Live {
     pid: u32,
     instance: String,
     revision: u128,
+    binding: Binding,
     form: Form,
     hint: Option<String>,
     last: Instant,
+    ready: PollReady,
     waiting: Option<oneshot::Sender<q::Answer>>,
     sent: Option<oneshot::Sender<bool>>,
 }
@@ -49,14 +58,46 @@ impl Questions {
             .unwrap_or_else(|e| e.into_inner())
             .remove(session);
     }
+
+    /// A status change ends the offer even if no screen ever read it.
+    /// A dispatched answer can still get a receipt for the old request.
+    pub(super) fn retire(&self, session: &str) {
+        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = table.get_mut(session) {
+            if live.sent.is_some() {
+                live.binding = Binding::ReceiptOnly;
+            } else {
+                table.remove(session);
+            }
+        }
+    }
+
     pub(super) fn show(&self, session: &str, pid: Option<u32>, need: &mut Need) {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(live) = guard
-            .get(session)
-            .filter(|l| Some(l.pid) == pid && l.last.elapsed() < HOLD + Duration::from_secs(2))
-        else {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(live) = guard.get_mut(session).filter(|l| Some(l.pid) == pid) else {
             return;
         };
+        let shown = match &live.binding {
+            Binding::ReceiptOnly => return,
+            Binding::Shown(id) if id != &need.id => return,
+            Binding::Shown(_) => true,
+            Binding::BeforeStatus => false,
+        };
+        // [queue.changed] A poll can time out before its renewal reaches us.
+        // Retain only the version so the screen can keep a private draft.
+        if !(live.ready.is_open() && live.waiting.is_some() && live.last.elapsed() < HOLD
+            || live.sent.as_ref().is_some_and(|sent| !sent.is_closed()))
+        {
+            if shown {
+                need.seen = live.seen();
+            }
+            return;
+        }
+        // [queue.changed] The first status can follow the form. A later
+        // pause in the same process must never inherit these choices.
+        if !shown {
+            live.binding = Binding::Shown(need.id.clone());
+        }
         need.seen = live.seen();
         if live.sent.is_some() {
             need.text = "Waiting for the client to confirm your answer.".into();
@@ -96,6 +137,9 @@ impl Questions {
                 wire::Reply::Pane
             }
         };
+        if need.reply != wire::Reply::Pane {
+            need.kind = NeedKind::Question;
+        }
     }
 
     fn offer(
@@ -103,6 +147,7 @@ impl Questions {
         session: &str,
         pid: u32,
         r: Report,
+        ready: PollReady,
     ) -> Result<(bool, Option<oneshot::Receiver<q::Answer>>), StatusCode> {
         let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
         table.retain(|_, l| l.last.elapsed() < HOLD + Duration::from_secs(10));
@@ -120,14 +165,19 @@ impl Questions {
             if let Some(form) = &r.form {
                 if form.id < l.form.id
                     || (form.id == l.form.id
-                        && (l.form != *form || l.sent.is_some() || r.took.is_some()))
+                        && (l.form != *form
+                            || matches!(l.binding, Binding::ReceiptOnly)
+                            || l.sent.is_some()
+                            || r.took.is_some()))
                 {
                     return Err(StatusCode::CONFLICT);
                 }
                 if l.form == *form {
+                    let reconnected = l.waiting.is_none();
+                    l.ready = ready;
                     l.waiting = Some(tx);
                     l.last = Instant::now();
-                    return Ok((false, Some(rx)));
+                    return Ok((reconnected, Some(rx)));
                 }
             }
         }
@@ -151,10 +201,12 @@ impl Questions {
             Live {
                 pid,
                 instance: r.instance,
+                binding: Binding::BeforeStatus,
                 form,
                 hint: None,
                 revision,
                 last: Instant::now(),
+                ready,
                 waiting: Some(tx),
                 sent: None,
             },
@@ -166,6 +218,7 @@ impl Questions {
         &self,
         session: &str,
         pid: Option<u32>,
+        request: &str,
         seen: &str,
         answer: Given,
     ) -> Result<oneshot::Receiver<bool>, No> {
@@ -174,7 +227,9 @@ impl Questions {
             .get_mut(session)
             .filter(|l| {
                 Some(l.pid) == pid
+                    && matches!(&l.binding, Binding::Shown(id) if id == request)
                     && l.seen() == seen
+                    && l.ready.is_open()
                     && l.sent.is_none()
                     && l.last.elapsed() < HOLD
             })
@@ -209,21 +264,61 @@ impl Questions {
 }
 
 // [queue.changed] [queue.answer-once]
-pub(super) async fn submit(state: &DaemonState, session: &str, seen: &str, value: Given) -> Reply {
+pub(super) async fn submit(
+    state: &DaemonState,
+    session: &str,
+    request: &str,
+    seen: &str,
+    value: Given,
+) -> Reply {
     let task = state.get_task(session).ok_or_else(changed)?;
     let rx = state
         .notifications()
         .menus
         .questions
-        .send(session, task.pid, seen, value)?;
+        .send(session, task.pid, request, seen, value)?;
     touch(state);
-    match timeout(Duration::from_millis(q::LIFETIME_MS + 1000), rx).await {
+    let outcome = timeout(Duration::from_millis(q::LIFETIME_MS + 1000), rx).await;
+    touch(state);
+    match outcome {
         Ok(Ok(true)) => Ok(HomeReply::Done),
         Ok(Ok(false)) => Err(changed()),
         _ => Err(No::new(
             Refusal::Failed,
             "The client didn't confirm your answer. Vapor won't repeat it.",
         )),
+    }
+}
+
+// [queue.changed] A cancelled or expired poll leaves the prompt in its pane.
+// Keep its highest form id, and never affect a replacement poll.
+struct Poll {
+    state: DaemonState,
+    session: String,
+    receiver: oneshot::Receiver<q::Answer>,
+}
+
+impl Drop for Poll {
+    fn drop(&mut self) {
+        let mut table = self
+            .state
+            .notifications()
+            .menus
+            .questions
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.receiver.close();
+        if let Some(live) = table.get_mut(&self.session)
+            && live
+                .waiting
+                .as_ref()
+                .is_some_and(oneshot::Sender::is_closed)
+        {
+            live.waiting = None;
+            drop(table);
+            touch(&self.state);
+        }
     }
 }
 
@@ -245,16 +340,38 @@ pub(crate) async fn report(
         return Err(StatusCode::BAD_REQUEST);
     }
     let reader = state.clone();
+    let ready = PollReady::default();
+    let pending = ready.clone();
     let (changed, wait, id) = crate::blocking::run(move || {
+        let _report = reader.report_lock();
         let (id, pid) = menus::wrapper(&reader, &r.session_id, peer.map(|p| p.0.0))
             .ok_or(StatusCode::FORBIDDEN)?;
-        let (changed, wait) = reader.notifications().menus.questions.offer(&id, pid, r)?;
-        Ok::<_, StatusCode>((changed, wait, id))
+        let (changed, wait) = reader
+            .notifications()
+            .menus
+            .questions
+            .offer(&id, pid, r, pending)?;
+        // [queue.changed] A withdrawal has no poll to own the wake if the
+        // HTTP call is cancelled. Publish it with the removal.
+        if changed && wait.is_none() {
+            touch(&reader);
+        }
+        drop(_report);
+        let poll = wait.map(|rx| Poll {
+            state: reader,
+            session: id.clone(),
+            receiver: rx,
+        });
+        Ok::<_, StatusCode>((changed, poll, id))
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)??;
+    let Some(mut poll) = wait else {
+        return Ok(Json(q::Reply { answer: None }));
+    };
+    ready.open();
+    touch(&state);
     if changed {
-        touch(&state);
         let preview = state
             .notifications()
             .menus
@@ -263,7 +380,7 @@ pub(crate) async fn report(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
-            .filter(|l| l.form.input == Input::Preview)
+            .filter(|l| l.form.input == Input::Preview && l.hint.is_none())
             .map(|l| (l.revision, l.form.original.clone()));
         if let Some((revision, original)) = preview {
             let state = state.clone();
@@ -293,10 +410,53 @@ pub(crate) async fn report(
             });
         }
     }
-    let answer = if let Some(rx) = wait {
-        timeout(HOLD, rx).await.ok().and_then(Result::ok)
-    } else {
-        None
-    };
+    let answer = timeout(HOLD, &mut poll.receiver)
+        .await
+        .ok()
+        .and_then(Result::ok);
     Ok(Json(q::Reply { answer }))
+}
+
+// [queue.unsure] A worker can register the poll while the handler is
+// waiting for it, then the connection can close before the handler resumes.
+#[test]
+fn a_question_waits_for_its_call_to_take_ownership() {
+    let questions = Questions::default();
+    let mut row: Need = serde_json::from_value(json!({
+        "id":"one", "kind":"check_session", "from":"Build", "text":"Open session",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    let report: Report = serde_json::from_value(json!({
+        "session_id":"s1", "instance":"0123456789abcdef0123456789abcdef",
+        "form":{"id":1, "original":"Which file?", "input":{"choices":["A","B"]}}
+    }))
+    .unwrap();
+    let ready = PollReady::default();
+    let (_, first) = questions
+        .offer("s1", 7, report.clone(), ready.clone())
+        .unwrap();
+    questions.show("s1", Some(7), &mut row);
+    assert_eq!(row.kind, NeedKind::CheckSession);
+    assert_eq!(row.reply, wire::Reply::Pane);
+    ready.open();
+    questions.show("s1", Some(7), &mut row);
+    assert_eq!(row.kind, NeedKind::Question);
+
+    // A screen can have the version of a form that the same wrapper renews.
+    let next = PollReady::default();
+    let (_, second) = questions.offer("s1", 7, report, next.clone()).unwrap();
+    let send = || {
+        questions.send(
+            "s1",
+            Some(7),
+            &row.id,
+            &row.seen,
+            Given::One("pick-1".into()),
+        )
+    };
+    assert_eq!(send().unwrap_err(), changed());
+    next.open();
+    assert!(send().is_ok());
+    drop((first, second));
 }

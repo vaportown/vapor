@@ -312,7 +312,7 @@ impl VaporStore {
         until: Option<Goal>,
     ) -> Result<Record, String> {
         self.write_tx(|conn| {
-            Self::start_record(
+            self.start_record(
                 conn, owner, project, key, title, next, now, folder, until, None,
             )
         })
@@ -356,7 +356,7 @@ impl VaporStore {
                     &digest[24..32]
                 );
                 let title = "Review a follow-up";
-                let record = Self::start_record(
+                let record = self.start_record(
                     conn,
                     &owner,
                     project,
@@ -378,6 +378,7 @@ impl VaporStore {
 
     #[allow(clippy::too_many_arguments)]
     fn start_record(
+        &self,
         conn: &SqliteConn,
         owner: &Subject,
         project: &str,
@@ -452,7 +453,14 @@ impl VaporStore {
             ],
         )?;
         if let Subject::Mission(mission) = owner {
-            missions::work_changed(conn, mission, current.id, Some(folder), now)?;
+            missions::work_changed(
+                conn,
+                &self.device.host,
+                mission,
+                current.id,
+                Some(folder),
+                now,
+            )?;
         }
         Ok(current)
     }
@@ -614,14 +622,14 @@ impl VaporStore {
             notice::changed(conn, &self.device.host, &current, edit, at)?;
             if !current.open() || current.owner != owner {
                 if let Subject::Mission(from) = &owner {
-                    missions::work_changed(conn, from, id, None, at)?;
+                    missions::work_changed(conn, &self.device.host, from, id, None, at)?;
                 }
                 if current.open()
                     && let Subject::Mission(to) = &current.owner
                 {
                     let folder =
                         destination.ok_or("Read the destination mission's folder first.")?;
-                    missions::work_changed(conn, to, id, Some(folder), at)?;
+                    missions::work_changed(conn, &self.device.host, to, id, Some(folder), at)?;
                 }
             }
             Ok(current)

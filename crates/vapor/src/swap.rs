@@ -1920,7 +1920,7 @@ impl LivePty {
                 .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
         {
             Some(ScreenQuestion::Permission(
-                "Open the session to review the choices.".into(),
+                vapor_proto::CLIENT_CHOICES.into(),
             ))
         } else {
             None
