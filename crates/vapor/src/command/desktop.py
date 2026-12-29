@@ -144,8 +144,11 @@ class Desktop(Gtk.Application):
         self.pid = None
         self.motion = None
         self.copies = None
+        self.closing = False
 
     def do_activate(self):
+        if self.closing:
+            return
         if self.window:
             self.window.present()
             return
@@ -215,6 +218,7 @@ class Desktop(Gtk.Application):
         )
 
     def do_shutdown(self):
+        self.closing = True
         if self.motion:
             self.motion.close()
             self.copies.close()
@@ -230,6 +234,9 @@ class Desktop(Gtk.Application):
                         None, 0, 1000, None,
                     )
                 except GLib.Error:
+                    pass
+                # A launch right before that is still on its way here. Later, GTK would crash on it.
+                while GLib.MainContext.default().iteration(False):
                     pass
         Gtk.Application.do_shutdown(self)
 

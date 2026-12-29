@@ -65,6 +65,8 @@ def journey(command, steps):
 
     def fail():
         result.append("No response from the window")
+        left = f"{len(steps)} steps left, next {steps[0][0]}" if steps else "no steps left"
+        print(f"{result[-1]}, {left}:\n{last[0][-220:]}", file=sys.stderr, flush=True)
         app.quit()
         return False
 
@@ -94,15 +96,23 @@ def ask_clipboard(found):
     host["Gdk"].Display.get_default().get_clipboard().read_text_async(None, heard)
 
 
+def clipboard():
+    """What the clipboard has. A long text takes a while, so only one read goes on at a time."""
+    found, last = [None], []
+
+    def look():
+        if found:
+            last[:] = [found.pop()]
+            ask_clipboard(found)
+        return last[0]
+
+    return look
+
+
 def copied(words):
     """Wait until the clipboard has exactly these words."""
-    found = []
-
-    def there(app, _):
-        ask_clipboard(found)
-        return found[-1:] == [words]
-
-    return there
+    look = clipboard()
+    return lambda *_: look() == words
 
 
 def pasted(words):
@@ -225,12 +235,11 @@ os.write(62, b" of it\\0")
         app.terminal.select_all()
         ctrl_shift_c(app)
 
-    found = []
+    look = clipboard()
 
     def selected(app, _):
-        ask_clipboard(found)
         words = app.terminal.get_text_selected(Vte.Format.TEXT) or ""
-        return "review" in words and found[-1:] == [words]
+        return look() == words and "review" in words
 
     def copy_and_close(app):
         """Only the last whole text counts, and closing the pipe loses none."""
@@ -262,6 +271,14 @@ os.write(62, b" of it\\0")
             manager.stdin.close()
             return False
 
+        def launch(app):
+            """Another launch finds this window in the moment in which it closes."""
+            app.get_dbus_connection().call(
+                app.get_application_id(), app.get_dbus_object_path(), "org.gtk.Application",
+                "Activate", GLib.Variant("(a{sv})", ({},)), None, 0, 1000, None, None,
+            )
+
+        app.connect("shutdown", launch)
         GLib.timeout_add(35, look)
         app.send(b"q")
 
