@@ -394,7 +394,10 @@ exec {home.bin}/vapor "$@"
     ready.touch()
     time.sleep(5)
     home.check(not moved.exists(), "the session moved while the person was writing an answer")
+    # The first Escape leaves the words for the answers, and the second one leaves the question.
     tab.key(*["backspace"] * 4, "esc")
+    tab.sees("↵ write")
+    tab.key("esc")
     until(moved.exists, lambda: f"the session doesn't move: {tab.text()[-300:]}", 30)
     tab.sees(ASKED, *OPTIONS, "Ctrl+Q answer")
     tab.picture("after-the-update")
