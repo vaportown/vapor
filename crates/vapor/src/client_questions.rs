@@ -8,7 +8,7 @@ use crate::VaporClient;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use vapor_notify::question::{ASK, Field, WAIT_SECS};
-use vapor_proto::ProviderKind;
+use vapor_proto::{ProviderKind, below::part_of_form};
 
 struct Form<'a> {
     original: &'a Value,
@@ -56,7 +56,7 @@ fn parse(provider: ProviderKind, request: &Value) -> Option<Form<'_>> {
         let mut prompt = if fields.len() == 1 {
             key.to_owned()
         } else {
-            format!("Question {} of {}\n{key}", i + 1, fields.len())
+            format!("{}\n{key}", part_of_form(i + 1, fields.len()))
         };
         let mut labels = Vec::new();
         if let Some(options) = q.get("options") {
@@ -193,6 +193,34 @@ pub(crate) async fn run(provider: ProviderKind, request: &Value) -> Option<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vapor_proto::{below::is_part_of_form, home::Need};
+
+    // [queue.person-answers]
+    #[test]
+    fn a_question_says_whether_another_one_follows() {
+        let need = |seen: &str, text: &str| Need {
+            seen: seen.into(),
+            text: text.into(),
+            ..crate::below::tests::question("q", &["Tea", "Coffee"])
+        };
+        let follows = |questions: Value| {
+            let r = json!({"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":questions}});
+            let form = parse(ProviderKind::Claude, &r).unwrap();
+            let fields = form.fields.iter().map(|(_, field)| &field.prompt);
+            fields
+                .map(|prompt| is_part_of_form(&need("question-1", prompt)))
+                .collect::<Vec<_>>()
+        };
+        let drink = json!({"question":"Tea or coffee?","options":["Tea","Coffee"]});
+        assert_eq!(follows(json!([drink])), [false]);
+        assert_eq!(
+            follows(json!([drink, {"question":"Which cup?"}])),
+            [true, true]
+        );
+        // An agent can write the same in a question of its own.
+        assert!(!is_part_of_form(&need("1", "Question 1 of 2\nTea?")));
+    }
+
     #[test]
     fn claude_returns_the_original_fields_and_the_persons_answers_only() {
         let q = json!({"question":"Tea or coffee?","options":[{"label":"Tea","description":"Green"},{"label":"Coffee"}],"multiSelect":false});

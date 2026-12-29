@@ -6036,6 +6036,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             if agreed
                                 && let Some(lease) = renewed
                                 && input.current()
+                                && !below.busy()
                                 && active.output_current()
                             {
                                 if helpers_quiet() {
@@ -13290,6 +13291,7 @@ mod tests {
     mod renderer;
     mod reopen;
     mod replies;
+    mod rows_below;
     mod second_look;
     mod second_reading;
     mod side_question;

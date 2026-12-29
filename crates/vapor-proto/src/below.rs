@@ -21,6 +21,25 @@ pub const ACT: &str = "/v2/question/below/act";
 /// The daemon holds a [`Read`] for at most this long.
 pub const HOLD_SECS: u64 = 20;
 
+/// The first line of each question in a form of several. A client shows them together. Vapor asks
+/// one after the other, and at last whether all the answers may go.
+#[must_use]
+pub fn part_of_form(nth: usize, count: usize) -> String {
+    format!("Question {nth} of {count}")
+}
+
+/// Whether another question follows the answer to this one at once.
+#[must_use]
+pub fn is_part_of_form(need: &Need) -> bool {
+    let first = need.text.lines().next().unwrap_or_default();
+    let numbers = first
+        .strip_prefix("Question ")
+        .and_then(|rest| rest.split_once(" of "));
+    let is_number = |text: &str| text.parse::<usize>().is_ok();
+    need.seen.starts_with("question-")
+        && numbers.is_some_and(|(nth, count)| is_number(nth) && is_number(count))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Read {
     pub format: u32,

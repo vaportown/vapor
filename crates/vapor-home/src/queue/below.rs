@@ -19,6 +19,7 @@ use crate::paint::Canvas;
 use crate::targets::{self, HOLD, Hit, Targets};
 use crate::theme::{Depth, Theme};
 use crate::view::{CellWidth, Code, Cx, Did, Head, Key, Line, Part, Piece, Then, Tone, Which};
+use vapor_proto::below::is_part_of_form;
 use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
 
 /// Turns to the question, and back to the client. The client doesn't get this key while a
@@ -33,6 +34,8 @@ const LOWEST: u16 = 8;
 const ANSWERS: u16 = 8;
 /// How many seconds a message stays without a key.
 const READ: Secs = 5;
+/// How many seconds the rows and the keys wait for the next question of a form.
+const NEXT: Secs = 2;
 /// A click on the line above the question.
 const TURN: &str = "turn-to-question";
 /// For what somebody types when no answer has words of its own.
@@ -65,8 +68,10 @@ pub struct Below {
     /// Why nothing happened, and until when that stands here. Without a time, it stays until
     /// somebody turns to the question.
     said: Option<(String, Option<Secs>)>,
-    /// The question went away under somebody's hands. Until then, their keys aren't for the
-    /// client either.
+    /// Somebody answered one question of a form. Until then, the next one is on its way.
+    next: Option<Secs>,
+    /// The question went away under somebody's hands. Until then, what they write on isn't for
+    /// the client, and not for another question.
     gone: u64,
 }
 
@@ -97,6 +102,7 @@ impl Below {
             pressed: None,
             tapped: None,
             said: None,
+            next: None,
             gone: 0,
         }
     }
@@ -111,11 +117,14 @@ impl Below {
     }
 
     /// The time of day, for the seconds that are left to answer.
-    pub fn tick(&mut self, now: Secs) {
+    pub fn tick(&mut self, now: Secs, ms: u64) {
         if now != self.now {
             self.now = now;
             self.said
                 .take_if(|(_, until)| until.is_some_and(|until| until <= now));
+            if self.next.take_if(|until| *until <= now).is_some() {
+                self.goes_away(ms);
+            }
             self.place(false);
         }
     }
@@ -126,6 +135,7 @@ impl Below {
         if needs == self.home.needs {
             return;
         }
+        let was = self.on();
         self.home.needs = needs;
         if let Some((_, until)) = &mut self.said {
             until.get_or_insert(self.now + READ);
@@ -134,12 +144,28 @@ impl Below {
         self.later.retain(|v| needs.iter().any(|need| is(need, v)));
         let cx = self.cx();
         self.queue.changed(&self.home, &cx);
-        self.height = 0;
-        if self.here && self.is_done() {
-            self.gone = ms + HOLD;
-            self.leave();
+        let done = self.is_done();
+        if !done {
+            self.next = None;
+        }
+        if self.next.is_none() {
+            self.height = 0;
+        }
+        let on = self.on();
+        if self.queue.finished().is_none() && (on.is_none() || on != was) {
+            self.goes_away(ms);
         }
         self.place(true);
+    }
+
+    /// Nothing stands here any more of what somebody turned to.
+    fn goes_away(&mut self, ms: u64) {
+        if self.here {
+            self.gone = ms + HOLD;
+            if self.next.is_none() && self.is_done() {
+                self.leave();
+            }
+        }
     }
 
     /// The questions that stand here.
@@ -193,13 +219,18 @@ impl Below {
     /// Takes what somebody typed or clicked, with rows that count from the first one here. What
     /// it returns is for the daemon.
     pub fn input(&mut self, input: Input, ms: u64) -> Option<HomeRequest> {
+        if !self.here && matches!(input, Input::Paste(_) | Input::PasteStopped(_)) {
+            // Its question went away, and somebody may write on.
+            self.gone = ms + HOLD;
+            return None;
+        }
         if self.height == 0 {
             return None;
         }
         match input {
             Input::Key(key) if self.here => return self.key(key, ms),
             Input::Key(CHORD) => self.take(None, ms),
-            Input::Paste(text) | Input::PasteStopped(text) if self.here => self.paste(&text),
+            Input::Paste(text) | Input::PasteStopped(text) => self.paste(&text, ms),
             Input::Tap { col, row } => return self.tap(col, row, ms),
             Input::Wheel { by, .. } => {
                 (self.scroll.free, self.scroll.tapped) = (true, None);
@@ -228,12 +259,27 @@ impl Below {
         if again {
             self.pressed = Some(ms);
         }
-        again || ms < self.gone
+        self.writes_on(key, ms) || again || ms < self.gone
+    }
+
+    /// Whether a paste that begins still belongs to a question that has just gone.
+    pub const fn drops_paste(&self, ms: u64) -> bool {
+        !self.here && ms < self.gone
+    }
+
+    /// Somebody writes on although the question is gone. A pause ends that.
+    fn writes_on(&mut self, key: Key, ms: u64) -> bool {
+        let writes = key.letter().is_some() || key.code == Code::Enter;
+        let on = writes && ms < self.gone;
+        if on {
+            self.gone = ms + HOLD;
+        }
+        on
     }
 
     /// What the daemon says to a request from here. A question that it refused an answer for is
     /// back, maybe long after somebody looked, so the reason stays with it.
-    pub fn reply(&mut self, to: &HomeRequest, reply: HomeReply) {
+    pub fn reply(&mut self, to: &HomeRequest, reply: HomeReply, ms: u64) {
         let mut back = false;
         if let (
             HomeRequest::Later { need } | HomeRequest::Answer { need, .. },
@@ -246,6 +292,10 @@ impl Below {
         let cx = self.cx();
         if let Did::And(Then::Say(words)) = self.queue.reply_to(to, reply, &self.home, &cx) {
             self.said = Some((words, (!back).then_some(self.now + READ)));
+            // Then its form doesn't go on.
+            if self.next.take().is_some() {
+                self.goes_away(ms);
+            }
         }
         self.place(true);
     }
@@ -291,10 +341,16 @@ impl Below {
         }
     }
 
+    /// The question that stands here.
+    fn on(&self) -> Option<(String, String)> {
+        self.queue.opened(&self.home, &self.cx()).0.map(version)
+    }
+
     /// Everything here was put off, and nobody has come back to it.
     fn is_folded(&self) -> bool {
         let off = |need| self.later.iter().any(|v| is(need, v));
-        !self.here && self.queue.finished().is_none() && self.home.needs.iter().all(off)
+        let free = !self.here && self.next.is_none() && self.queue.finished().is_none();
+        free && self.home.needs.iter().all(off)
     }
 
     /// Nothing is left that somebody hasn't answered or put off.
@@ -343,11 +399,12 @@ impl Below {
         let cx = self.cx();
         let items = self.queue.items(&self.home, &under(&cx));
         let clear = items.is_empty() && self.queue.finished().is_none();
-        if self.rows < LOWEST || clear && self.said.is_none() {
+        let waits = self.next.is_some();
+        if self.rows < LOWEST || clear && self.said.is_none() && !waits {
             return Vec::new();
         }
         let rule = self.rule(&cx);
-        if clear || self.is_folded() {
+        if clear || waits || self.is_folded() {
             return vec![rule];
         }
         let mut lines = self.queue.lines(&self.home, &cx);
@@ -379,6 +436,10 @@ impl Below {
             rows.pop().unwrap_or_default()
         };
         let tone = if self.here { Tone::Title } else { Tone::Text };
+        if self.next.is_some() {
+            let sign = Piece::new(Tone::Text, "?");
+            return line(Head::about(sign, vec![Token::new(tone, "Question")]));
+        }
         if let Some((from, _)) = self.queue.finished() {
             let right = if self.here {
                 vec![dim("Esc close")]
@@ -420,8 +481,11 @@ impl Below {
     fn key(&mut self, key: Key, ms: u64) -> Option<HomeRequest> {
         // Ctrl+C is the way out of anything. The next one is for the client.
         let out = key.ctrl && !key.alt && key.code == Code::Char('c');
-        if key == CHORD || out {
+        if key == CHORD || out || self.next.is_some() && key.code == Code::Esc {
             self.leave();
+            return None;
+        }
+        if self.next.is_some() || self.writes_on(key, ms) {
             return None;
         }
         self.note_read(ms);
@@ -500,7 +564,14 @@ impl Below {
         }
     }
 
-    fn paste(&mut self, text: &str) {
+    fn paste(&mut self, text: &str, ms: u64) {
+        if self.next.is_some() {
+            return;
+        }
+        if ms < self.gone {
+            self.gone = ms + HOLD;
+            return;
+        }
         (self.pressed, self.said) = (None, None);
         self.scroll.follow();
         let cx = self.cx();
@@ -572,11 +643,17 @@ impl Below {
             },
             _ => None,
         };
-        if let Some(HomeRequest::Later { need }) = &request {
-            let need = self.home.needs.iter().find(|n| n.id == *need);
-            self.later.extend(need.map(version));
+        let of = |id: &str| self.home.needs.iter().find(|need| need.id == id);
+        let mut more = false;
+        match &request {
+            Some(HomeRequest::Later { need }) => self.later.extend(of(need).map(version)),
+            Some(HomeRequest::Answer { need, .. }) => more = of(need).is_some_and(is_part_of_form),
+            _ => {}
         }
-        if request.is_some() && self.is_done() {
+        if more && self.is_done() {
+            self.next = Some(self.now + NEXT);
+            self.place(false);
+        } else if request.is_some() && self.is_done() {
             self.leave();
         } else {
             self.place(false);

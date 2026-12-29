@@ -228,6 +228,13 @@ pub(crate) fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
 }
 
+/// Whether what somebody wrote stays when its question goes away. The words for a client's own
+/// question go with it. Below the session they stay, because the rest of them would go to the
+/// client or to the next question. Nothing there is ever saved.
+fn keeps(below: bool, version: &(String, String)) -> bool {
+    below || !version.1.starts_with("question-")
+}
+
 // [queue.unsure] A poll can end before the client renews it for the same question.
 pub(crate) fn suspended_form(need: &Need) -> bool {
     need.kind == NeedKind::CheckSession
@@ -2295,7 +2302,7 @@ impl Part for Queue {
             }
             // Without any words, a field below a session would only stand in the way.
             let nothing = self.below && field.is_empty();
-            if !at.1.starts_with("question-") && !nothing {
+            if keeps(self.below, at) && !nothing {
                 self.finished
                     .push_front((std::mem::take(&mut self.from), field));
             }
@@ -2314,7 +2321,7 @@ impl Part for Queue {
                 return true;
             }
             if let Some(field) = self.written.remove(v)
-                && !v.1.starts_with("question-")
+                && keeps(self.below, v)
                 && !field.is_empty()
             {
                 self.finished.push_back((std::mem::take(from), field));
@@ -2397,7 +2404,7 @@ impl Part for Queue {
                     if self.at.as_ref() == Some(&sent.version) {
                         self.writing = false;
                     }
-                    if !sent.version.1.starts_with("question-") {
+                    if keeps(self.below, &sent.version) {
                         self.finished.push_back((sent.from, field));
                     }
                 }

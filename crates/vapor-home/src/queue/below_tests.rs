@@ -4,6 +4,7 @@
 use super::*;
 use crate::keys::Parser;
 use proptest::prelude::*;
+use vapor_proto::below::part_of_form;
 use vapor_proto::home::{Answer, Client, Given, NeedKind, Refusal};
 use vapor_vt::VtScreen;
 
@@ -20,7 +21,7 @@ struct Pane {
 impl Pane {
     fn new(cols: u16, rows: u16, needs: Vec<Need>) -> Self {
         let mut below = Below::new(Depth::Full, 0);
-        below.tick(NOW);
+        below.tick(NOW, 0);
         below.resize(cols, rows);
         let mut pane = Self {
             below,
@@ -66,6 +67,23 @@ impl Pane {
         let lines = screen.visible_lines();
         let lines: Vec<_> = lines.iter().map(|line| line.trim_end()).collect();
         lines.join("\n")
+    }
+
+    /// A click on this text.
+    fn click(&self, on: &str) -> Input {
+        let text = self.text();
+        let found = text.lines().zip(0..).find_map(|(line, row)| {
+            let at = line.find(on)?;
+            Some((line[..at].chars().count(), row))
+        });
+        let (col, row) = found.unwrap_or_else(|| panic!("{on:?} is not in {text}"));
+        let col = u16::try_from(col).unwrap() + 2;
+        Input::Tap { col, row }
+    }
+
+    /// Whether the keys come here, and how many rows stand here.
+    fn stands(&self) -> (bool, u16) {
+        (self.below.here(), self.below.height())
     }
 }
 
@@ -136,6 +154,24 @@ fn text(words: &str) -> Need {
     need("name", words, Reply::Text)
 }
 
+/// As the daemon sends what a client asks with its own tool.
+fn native(id: &str, text: &str, labels: &[&str]) -> Need {
+    let reply = Reply::One {
+        answers: answers(labels),
+    };
+    Need {
+        seen: format!("question-{id}"),
+        until: Some(NOW + 150),
+        ..need(id, text, reply)
+    }
+}
+
+/// One question of a form of two.
+fn part(nth: usize) -> Need {
+    let text = format!("{}\nWhich one do you want?", part_of_form(nth, 2));
+    native(&format!("part-{nth}"), &text, &["Tea", "Coffee", "Other…"])
+}
+
 /// Any words, in order, without the line breaks.
 fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -145,6 +181,14 @@ fn answer(id: &str, given: Given) -> HomeRequest {
     HomeRequest::Answer {
         need: id.into(),
         seen: "1".into(),
+        given,
+    }
+}
+
+fn answer_to(need: &Need, given: Given) -> HomeRequest {
+    HomeRequest::Answer {
+        need: need.id.clone(),
+        seen: need.seen.clone(),
         given,
     }
 }
@@ -272,7 +316,7 @@ fn a_question_without_own_words_says_so() {
         assert_eq!(pane.types(words), []);
         assert!(pane.text().contains(SET), "{}", pane.text());
         assert_eq!(pane.below.height(), height);
-        pane.below.tick(pane.below.now + READ);
+        pane.below.tick(pane.below.now + READ, pane.ms);
         assert!(!pane.text().contains(SET), "{}", pane.text());
     }
     assert_eq!(pane.types("l"), [later("sure")]);
@@ -321,7 +365,7 @@ fn a_daemon_that_puts_nothing_off_opens_it_again() {
         say: say.into(),
     };
     pane.below
-        .reply(&asked[0], refused("Vapor can't be reached."));
+        .reply(&asked[0], refused("Vapor can't be reached."), pane.ms);
     assert_eq!(pane.below.height(), height);
     let has = |pane: &Pane, words: &str| {
         let text = pane.text();
@@ -333,9 +377,9 @@ fn a_daemon_that_puts_nothing_off_opens_it_again() {
     pane.types(CTRL_Q);
     let asked = pane.types("\r");
     pane.below
-        .reply(&asked[0], refused("The question has changed."));
+        .reply(&asked[0], refused("The question has changed."), pane.ms);
     // Nobody may be looking when it comes. So the reason stays, and the keys beside it.
-    pane.below.tick(NOW + 60);
+    pane.below.tick(NOW + 60, pane.ms);
     has(&pane, "The question has changed.");
     has(&pane, "Ctrl+Q answer");
     pane.types(CTRL_Q);
@@ -348,11 +392,11 @@ fn a_daemon_that_puts_nothing_off_opens_it_again() {
     // Once the question is gone, its reason has a few seconds.
     let asked = pane.types("\r");
     pane.below
-        .reply(&asked[0], refused("Someone else answered."));
+        .reply(&asked[0], refused("Someone else answered."), pane.ms);
     pane.set(Vec::new());
     assert_eq!(pane.below.height(), 1);
     has(&pane, "Someone else answered.");
-    pane.below.tick(NOW + 60 + READ);
+    pane.below.tick(NOW + 60 + READ, pane.ms);
     assert_eq!(pane.below.height(), 0);
 }
 
@@ -364,7 +408,8 @@ fn a_reason_gives_way_to_the_keys_in_a_narrow_window() {
         let asked = pane.types("\r");
         let say = "Vapor didn't reply. Your answer may be lost.".into();
         let why = Refusal::Failed;
-        pane.below.reply(&asked[0], HomeReply::Refused { why, say });
+        pane.below
+            .reply(&asked[0], HomeReply::Refused { why, say }, pane.ms);
         let text = pane.text();
         let first = text.lines().next().unwrap();
         assert!(first.contains("Ctrl+Q answer"), "{text}");
@@ -448,16 +493,30 @@ fn one_enter_answers_one_question() {
     assert!(pane.below.here());
 }
 
+// [queue.person-answers]
 #[test]
 fn a_question_that_went_away_keeps_what_somebody_wrote() {
-    let mut pane = Pane::new(104, 39, vec![store()]);
-    pane.types(CTRL_Q);
-    pane.types("the ledger");
-    pane.set(Vec::new());
-    assert!(pane.below.here());
-    assert!(pane.text().contains("the ledger"), "{}", pane.text());
-    pane.types(ESC);
-    assert_eq!((pane.below.here(), pane.below.height()), (false, 0));
+    // A client's own question goes when its time is up, also in the middle of a word.
+    let own = native("own", "Which store?", &["Redis", "Other…"]);
+    let next = Need {
+        id: "next".into(),
+        ..store()
+    };
+    for need in [store(), own] {
+        for then in [Vec::new(), vec![next.clone()]] {
+            let mut pane = Pane::new(104, 39, vec![need.clone()]);
+            pane.types(CTRL_Q);
+            pane.types("the led");
+            pane.set(then.clone());
+            assert_eq!(pane.types("ger\r"), []);
+            assert!(pane.below.here());
+            assert!(pane.text().contains("the ledger"), "{}", pane.text());
+            pane.types(ESC);
+            assert!(!pane.text().contains("the ledger"), "{}", pane.text());
+            let (here, height) = pane.stands();
+            assert_eq!((here, height > 0), (!then.is_empty(), !then.is_empty()));
+        }
+    }
 
     // Nothing was written yet, so nothing stays. A key on its way isn't for the client.
     for begun in ["", "a\x7f"] {
@@ -470,6 +529,188 @@ fn a_question_that_went_away_keeps_what_somebody_wrote() {
         pane.wait();
         assert!(!pane.below.listens(pane.ms));
     }
+}
+
+// [queue.person-answers]
+#[test]
+fn what_somebody_writes_on_is_for_nobody_else() {
+    let letter = |letter| Key::plain(Code::Char(letter));
+    let enter = Key::plain(Code::Enter);
+    // The question went away just before the first letter.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.set(Vec::new());
+    for key in "neither, thanks".chars().map(letter).chain([enter]) {
+        pane.ms += HOLD - 1;
+        assert!(pane.below.listens(pane.ms));
+        assert!(pane.below.drops(key, pane.ms), "{key:?}");
+    }
+    // An arrow says nothing about whether somebody writes on.
+    pane.ms += HOLD - 1;
+    assert!(pane.below.drops(Key::plain(Code::Up), pane.ms));
+    pane.ms += 1;
+    assert!(!pane.below.listens(pane.ms));
+    assert!(!pane.below.drops(enter, pane.ms));
+
+    // Another question takes its place. The words don't begin an answer to that one, and the
+    // Enter after them sends none.
+    let next = Need {
+        id: "next".into(),
+        ..store()
+    };
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.set(vec![next.clone()]);
+    for key in "neither".chars().map(letter).chain([enter]) {
+        pane.ms += HOLD - 1;
+        assert_eq!(pane.below.input(Input::Key(key), pane.ms), None, "{key:?}");
+        pane.below.shown(pane.ms);
+    }
+    assert!(!pane.text().contains("neither"), "{}", pane.text());
+    pane.wait();
+    assert_eq!(pane.types("\r"), [answer("next", Given::One("0".into()))]);
+
+    // A paste is no different.
+    let paste = || Input::Paste("neither\nof them".into());
+    for then in [Vec::new(), vec![next]] {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        pane.set(then.clone());
+        pane.ms += HOLD - 1;
+        assert_eq!(pane.below.drops_paste(pane.ms), then.is_empty());
+        assert_eq!(pane.below.input(paste(), pane.ms), None);
+        assert!(!pane.text().contains("neither"), "{}", pane.text());
+        pane.ms += HOLD - 1;
+        assert_eq!(pane.below.input(paste(), pane.ms), None);
+        assert!(!pane.text().contains("neither"), "{}", pane.text());
+        pane.wait();
+        assert!(!pane.below.drops_paste(pane.ms));
+        pane.below.input(paste(), pane.ms);
+        assert_eq!(pane.text().contains("neither"), !then.is_empty());
+    }
+}
+
+/// Somebody has answered the first question of a form with two.
+fn answers_the_first(needs: Vec<Need>) -> Pane {
+    let mut pane = Pane::new(104, 39, needs);
+    pane.types(CTRL_Q);
+    let first = answer_to(&part(1), Given::One("0".into()));
+    assert_eq!(pane.types("\r"), [first]);
+    pane
+}
+
+// [queue.person-answers]
+#[test]
+fn a_form_keeps_the_keys_between_its_questions() {
+    let mut pane = answers_the_first(vec![part(1)]);
+    let (here, height) = pane.stands();
+    assert!(here);
+    // For a moment the daemon has the first one still, and then none.
+    for needs in [vec![part(1)], Vec::new()] {
+        pane.set(needs);
+        assert_eq!(pane.types(&format!("{RIGHT}x\r \x1b[200~two\x1b[201~")), []);
+        assert_eq!(pane.stands(), (true, height));
+        let text = pane.text();
+        assert!(text.starts_with("━━ ? Question ━━"), "{text}");
+        assert_eq!(text.trim_end().lines().count(), 1, "{text}");
+    }
+    pane.set(vec![part(2)]);
+    assert_eq!(pane.stands(), (true, height));
+    let second = answer_to(&part(2), Given::One("1".into()));
+    assert_eq!(pane.types(&format!("{RIGHT}\r")), [second]);
+    pane.set(Vec::new());
+
+    // Nothing follows the request to send them all.
+    let send = native("send", "Send these answers together?", &["Send answers"]);
+    pane.set(vec![send.clone()]);
+    assert!(pane.below.here());
+    pane.wait();
+    let sent = answer_to(&send, Given::One("0".into()));
+    assert_eq!(pane.types("\r"), [sent]);
+    assert_eq!(pane.stands(), (false, 0));
+}
+
+#[test]
+fn a_form_that_goes_no_further_gives_the_keys_back() {
+    let letter = Key::plain(Code::Char('x'));
+    // The next question doesn't come.
+    let mut pane = answers_the_first(vec![part(1)]);
+    let (_, height) = pane.stands();
+    pane.set(Vec::new());
+    pane.below.tick(NOW + NEXT - 1, pane.ms);
+    assert_eq!(pane.stands(), (true, height));
+    pane.below.tick(NOW + NEXT, pane.ms);
+    assert_eq!(pane.stands(), (false, 0));
+    assert!(pane.below.drops(letter, pane.ms));
+    pane.wait();
+    assert!(!pane.below.listens(pane.ms));
+
+    // Somebody doesn't wait for it. The rows stay for it, and it takes no key when it comes.
+    for out in [ESC, CTRL_Q, "\x03"] {
+        let mut pane = answers_the_first(vec![part(1)]);
+        assert_eq!(pane.types(out), []);
+        assert_eq!(pane.stands(), (false, height), "{out:?}");
+        assert!(!pane.below.drops(letter, pane.ms));
+        pane.set(vec![part(2)]);
+        assert_eq!(pane.stands(), (false, height), "{out:?}");
+        assert!(!pane.below.drops(letter, pane.ms));
+    }
+
+    // Another one that stands there was put off, and stays so.
+    let mut pane = Pane::new(104, 39, vec![store(), part(1)]);
+    pane.types(CTRL_Q);
+    let to_later = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+    assert_eq!(pane.types(&to_later), [later("store")]);
+    assert_eq!(pane.types("\r").len(), 1);
+    pane.set(vec![store()]);
+    let text = pane.text();
+    assert!(!text.contains("Which store"), "{text}");
+    pane.below.tick(NOW + NEXT, pane.ms);
+    assert_eq!(pane.stands(), (false, 1));
+    assert!(pane.text().contains("Which store"), "{}", pane.text());
+}
+
+#[test]
+fn a_form_whose_answer_was_refused_asks_again() {
+    let mut pane = answers_the_first(vec![part(1)]);
+    let (_, height) = pane.stands();
+    let refused = HomeReply::Refused {
+        why: Refusal::Failed,
+        say: "Vapor can't be reached.".into(),
+    };
+    let request = answer_to(&part(1), Given::One("0".into()));
+    pane.below.reply(&request, refused, pane.ms);
+    pane.below.shown(pane.ms);
+    assert_eq!(pane.stands(), (true, height));
+    let text = pane.text();
+    assert!(text.contains("Vapor can't be reached."), "{text}");
+    assert!(text.contains("Which one do you want?"), "{text}");
+    // An Enter that was meant for the next question doesn't send this one again.
+    let enter = || Input::Key(Key::plain(Code::Enter));
+    pane.ms += HOLD - 1;
+    assert_eq!(pane.below.input(enter(), pane.ms), None);
+    pane.wait();
+    assert_eq!(pane.below.input(enter(), pane.ms), Some(request));
+}
+
+#[test]
+fn a_click_in_a_form_leaves_the_keys_with_the_client() {
+    let mut pane = Pane::new(104, 39, vec![part(1)]);
+    let (_, height) = pane.stands();
+    let first = answer_to(&part(1), Given::One("1".into()));
+    let click = pane.click("Coffee");
+    assert_eq!(pane.below.input(click, pane.ms), Some(first));
+    let letter = Key::plain(Code::Char('x'));
+    for needs in [Vec::new(), vec![part(2)]] {
+        pane.set(needs);
+        // The rows don't move between two clicks.
+        assert_eq!(pane.stands(), (false, height));
+        assert!(!pane.below.drops(letter, pane.ms));
+    }
+    pane.wait();
+    let second = answer_to(&part(2), Given::One("0".into()));
+    let click = pane.click("Tea");
+    assert_eq!(pane.below.input(click, pane.ms), Some(second));
 }
 
 #[test]
@@ -509,15 +750,7 @@ fn a_begun_answer_is_work_that_another_program_would_lose() {
 #[test]
 fn a_click_is_a_whole_answer() {
     let mut pane = Pane::new(104, 39, vec![store()]);
-    let text = pane.text();
-    let (row, line) = text
-        .lines()
-        .enumerate()
-        .find(|(_, line)| line.contains("Postgres"))
-        .unwrap();
-    let col = line.split("Postgres").next().unwrap().chars().count();
-    let (col, row) = (u16::try_from(col).unwrap() + 2, u16::try_from(row).unwrap());
-    let click = Input::Tap { col, row };
+    let click = pane.click("Postgres");
     let sent = answer("store", Given::One("1".into()));
     assert_eq!(pane.below.input(click.clone(), pane.ms), Some(sent));
     assert!(!pane.below.here());
@@ -599,6 +832,8 @@ fn samples() -> Vec<Need> {
             until: Some(NOW + 9),
             ..need("unchecked", &long, yes)
         },
+        native("own", "Which store?", &["Redis", "Other…"]),
+        part(1),
     ]
 }
 
@@ -628,8 +863,8 @@ fn step() -> impl Strategy<Value = Step> {
         2 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Tap(col, row)),
         1 => (-4..5i16).prop_map(Step::Wheel),
         1 => (1..180u16, 1..60u16).prop_map(|(cols, rows)| Step::Size(cols, rows)),
-        1 => prop::sample::subsequence((0..5).collect::<Vec<_>>(), 0..=5).prop_map(Step::Needs),
-        1 => (0..5usize).prop_map(Step::Take),
+        1 => prop::sample::subsequence((0..7).collect::<Vec<_>>(), 0..=7).prop_map(Step::Needs),
+        1 => (0..7usize).prop_map(Step::Take),
         1 => Just(Step::Leave),
         2 => (0..2 * HOLD).prop_map(Step::Pause),
     ]
@@ -643,7 +878,7 @@ proptest! {
         let samples = samples();
         let (mut cols, mut rows) = (104, 39);
         let mut pane = Pane::new(cols, rows, samples.clone());
-        let mut asks: Vec<_> = samples.iter().map(|need| need.id.clone()).collect();
+        let mut asks: Vec<_> = samples.iter().map(super::version).collect();
         for step in steps {
             let input = match step {
                 Step::Types(keys) => {
@@ -662,7 +897,7 @@ proptest! {
                 }
                 Step::Needs(at) => {
                     let needs: Vec<_> = at.iter().map(|at| samples[*at].clone()).collect();
-                    asks = needs.iter().map(|need| need.id.clone()).collect();
+                    asks = needs.iter().map(super::version).collect();
                     pane.set(needs);
                     None
                 }
@@ -676,7 +911,7 @@ proptest! {
                 }
                 Step::Pause(ms) => {
                     pane.ms += ms;
-                    pane.below.tick(NOW + pane.ms / 1000);
+                    pane.below.tick(NOW + pane.ms / 1000, pane.ms);
                     None
                 }
             };
@@ -684,9 +919,11 @@ proptest! {
             match &asked {
                 None => {}
                 Some(HomeRequest::Answer { need, seen, .. }) => {
-                    prop_assert!(asks.contains(need) && seen == "1", "{asked:?}");
+                    prop_assert!(asks.contains(&(need.clone(), seen.clone())), "{asked:?}");
                 }
-                Some(HomeRequest::Later { need }) => prop_assert!(asks.contains(need)),
+                Some(HomeRequest::Later { need }) => {
+                    prop_assert!(asks.iter().any(|(id, _)| id == need), "{asked:?}");
+                }
                 Some(_) => prop_assert!(false, "{asked:?}"),
             }
             let height = pane.below.height();

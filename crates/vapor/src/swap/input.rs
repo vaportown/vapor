@@ -13,6 +13,9 @@ use vapor_vt::{InputJoiner, TerminalInput, terminal_inputs};
 /// How long the rest of a split sequence may take, also over a slow connection. A person
 /// can't press Escape and the next key within it.
 const SPLIT: Duration = Duration::from_millis(50);
+/// The same for what no person types, while the client hasn't got the first part. The rest must
+/// not end up in somebody's answer.
+const LATE: Duration = Duration::from_secs(1);
 
 /// What has come in, and how much of it the client has got. A read counts before its bytes
 /// go anywhere, so a check under the writer lock can't miss a key, even while an earlier
@@ -110,6 +113,13 @@ impl InputCounts {
         let input = HostInput::new(bytes, whole);
         input.count(&mut self.read);
         input
+    }
+
+    /// When a sequence came whose rest is missing, and how long that may take. Escape and one
+    /// letter are a key with Alt. What is longer comes from the terminal itself.
+    fn split(&self) -> Option<(Instant, Duration)> {
+        let wait = if self.kept.len() > 2 { LATE } else { SPLIT };
+        self.split_at.map(|at| (at, wait))
     }
 
     /// What waited for its rest was a key, such as Escape. The client has got that already,
@@ -229,11 +239,11 @@ impl HostInputQueue {
     /// The next read, or the key that half a sequence turned out to be.
     pub(super) fn next(&self) -> Option<HostInput> {
         loop {
-            let split = self.progress.counts().split_at;
-            let Some(split) = split else {
+            let split = self.progress.counts().split();
+            let Some((split, wait)) = split else {
                 return self.receiver.recv().ok();
             };
-            let left = SPLIT.saturating_sub(split.elapsed());
+            let left = wait.saturating_sub(split.elapsed());
             let next = self.receiver.recv_timeout(left).ok();
             if let Some(input) = next.or_else(|| self.progress.give_up(split)) {
                 return Some(input);
@@ -757,6 +767,34 @@ mod tests {
             got.extend(progress.observe(read).bytes);
         }
         assert_eq!(got, b"\x1b[1;5C\x1b[A");
+    }
+
+    #[test]
+    fn half_an_answer_of_the_terminal_waits_for_its_rest_while_somebody_answers() {
+        let rows = below::asking(Vec::new());
+        let progress = InputProgress::default();
+        progress.share(rows.clone());
+        // Without a question the client gets each half at once.
+        assert_eq!(progress.observe(b"\x1b[24;").bytes, b"\x1b[24;");
+        assert_eq!(progress.counts().split().unwrap().1, SPLIT);
+        rows.ask(vec![below::question("q", &["Yes", "No"])]);
+        assert_eq!(progress.observe(b"1R").bytes, b"1R");
+        progress.observe(b"\x11both");
+        for (half, rest, wait) in [
+            (&b"\x1b[24;"[..], &b"1R"[..], LATE),
+            (b"\x1b]11;rgb:ff", b"/ff/ff\x07", LATE),
+            (b"\x1b[", b"24;1R", SPLIT),
+        ] {
+            assert_eq!(progress.observe(half).bytes, b"", "{half:?}");
+            assert_eq!(progress.counts().split().unwrap().1, wait, "{half:?}");
+            assert_eq!(progress.observe(rest).bytes, [half, rest].concat());
+        }
+        // It never came.
+        progress.observe(b"\x1b[24;");
+        let split = progress.counts().split().unwrap().0;
+        assert_eq!(progress.give_up(split).unwrap().bytes, b"\x1b[24;");
+        assert!(rows.here());
+        rows.find("both");
     }
 
     #[test]

@@ -130,7 +130,7 @@ impl<W: Write> Docked<W> {
             let size = (whole.rows, whole.cols);
             self.dock.keep(size, 0, &[], false, &mut self.bytes);
         }
-        self.rows.shown(self.drawn, None);
+        self.rows.shown(self.drawn, None, self.dock.pixels());
         self.flush()
     }
 
@@ -184,7 +184,7 @@ impl<W: Write> Write for Docked<W> {
             && !self.dock.waits()
         {
             let above = self.has_rows().then(|| whole.rows - self.dock.rows());
-            self.rows.shown(self.drawn, above);
+            self.rows.shown(self.drawn, above, self.dock.pixels());
         }
         Ok(())
     }
@@ -295,6 +295,33 @@ mod tests {
         assert_eq!((fit.size, fit.moved), (pane.whole, false));
         pane.docked.end().unwrap();
         assert_eq!(pane.arrives(), "");
+    }
+
+    /// A signal looks for these rows in a place that all sessions of a program share, so this
+    /// session has a program of its own.
+    #[test]
+    fn a_program_that_ends_at_once_can_give_the_rows_back() {
+        const ALONE: &str = "VAPOR_TEST_ROWS_TO_GIVE_BACK";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "swap::dock::tests::a_program_that_ends_at_once_can_give_the_rows_back";
+            let ended = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact"])
+                .env(ALONE, "1")
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(ended.success());
+            return;
+        }
+        let mut pane = Pane::new();
+        pane.draw("Building\r\n> ");
+        pane.turn(0);
+        assert_eq!(host_tty::taken(), None);
+        pane.asks("q", FOLDERS);
+        let above = pane.turn(0).size.rows;
+        assert_eq!(host_tty::taken(), Some((above + 1, WHOLE.rows)));
+        pane.docked.end().unwrap();
+        assert_eq!(host_tty::taken(), None);
     }
 
     // [queue.first]

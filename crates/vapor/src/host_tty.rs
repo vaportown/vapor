@@ -45,15 +45,24 @@ pub(crate) fn takes(rows: Option<(u16, u16)>) {
     TAKEN.store(packed(rows), Ordering::SeqCst);
 }
 
+#[cfg(test)]
+pub(crate) fn taken() -> Option<(u16, u16)> {
+    unpacked(TAKEN.load(Ordering::SeqCst))
+}
+
 fn packed(rows: Option<(u16, u16)>) -> u32 {
     rows.map_or(0, |(first, last)| u32::from(first) << 16 | u32::from(last))
+}
+
+fn unpacked(taken: u32) -> Option<(u16, u16)> {
+    let [a, b, c, d] = taken.to_be_bytes();
+    (taken != 0).then(|| (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])))
 }
 
 /// What the terminal needs before the shell has it again, which is nothing after a client that
 /// has put everything back itself.
 fn reset_bytes(modes: &TermModes, taken: u32) -> Vec<u8> {
-    let [a, b, c, d] = taken.to_be_bytes();
-    let rows = (taken != 0).then(|| (u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])));
+    let rows = unpacked(taken);
     let mut out = Vec::new();
     if rows.is_some() {
         // The client can have ended in the middle of a string, which would take the rest.

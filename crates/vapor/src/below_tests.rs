@@ -4,6 +4,7 @@
 use super::*;
 use proptest::prelude::*;
 use std::sync::atomic::Ordering;
+use vapor_proto::below::part_of_form;
 use vapor_proto::home::{Answer, Client, Given, Need, NeedKind, Refusal, Reply};
 use vapor_vt::VtScreen;
 
@@ -33,7 +34,8 @@ impl Rows {
     pub(crate) fn draw(&self) {
         let card = self.latest();
         let lines = card.lines.len() as u16;
-        self.shown(card.version, (lines > 0).then(|| ROWS - lines));
+        let pixels = self.state().pixels;
+        self.shown(card.version, (lines > 0).then(|| ROWS - lines), pixels);
     }
 
     pub(crate) fn latest(&self) -> Card {
@@ -49,6 +51,22 @@ impl Rows {
         let rest = String::from_utf8(self.sort(read, false)).unwrap();
         self.draw();
         rest
+    }
+
+    /// What the client gets while somebody types this, a key every 90 ms.
+    fn types(&self, text: &str) -> String {
+        let mut client = String::new();
+        for key in text.chars().map(String::from) {
+            self.wait(90);
+            // As the thread that reads the terminal does it.
+            if self.listens() {
+                client += &self.read(key.as_bytes());
+            } else {
+                self.passes(key.as_bytes());
+                client += &key;
+            }
+        }
+        client
     }
 
     /// Where this text stands on the terminal, counted from one.
@@ -101,6 +119,15 @@ pub(crate) fn question(id: &str, labels: &[&str]) -> Need {
         since: NOW - 120,
         until: None,
         seen: "1".into(),
+    }
+}
+
+/// The same as a client asks it with its own tool.
+fn native(id: &str, labels: &[&str]) -> Need {
+    Need {
+        until: Some(NOW + 150),
+        seen: format!("question-{id}"),
+        ..question(id, labels)
     }
 }
 
@@ -258,8 +285,74 @@ fn a_paste_stays_with_whoever_got_its_start() {
     assert!(rows.listens());
     assert_eq!(rows.read(b"two\r\x1b\x1b[A\r"), "");
     assert_eq!(rows.read(b"three\x1b[201~"), "");
+    rows.wait(PAUSE);
     assert_eq!(rows.read(b"typed"), "typed");
     assert!(requests.try_recv().is_err());
+
+    // It goes away just before the paste.
+    let rows = folders();
+    assert_eq!(rows.read(b"\x11"), "");
+    rows.ask(Vec::new());
+    rows.wait(300);
+    assert_eq!(rows.read(b"\x1b[200~one\r"), "");
+    rows.wait(PAUSE);
+    assert!(rows.listens());
+    assert_eq!(rows.read(b"two\x1b[201~"), "");
+    assert_eq!(rows.read(b"x"), "");
+    rows.wait(PAUSE);
+    assert!(!rows.listens());
+    assert_eq!(rows.read(b"typed"), "typed");
+}
+
+// [queue.person-answers]
+#[test]
+fn what_somebody_writes_on_never_reaches_the_client() {
+    let labels = ["The old builds", "The archive"];
+    let next = question("next", &["Yes", "No"]);
+    for first in [question("q", &labels), native("q", &labels)] {
+        for begun in ["", "no, ", "no, please "] {
+            for then in [Vec::new(), vec![next.clone()]] {
+                let rows = asking(vec![first.clone()]);
+                let mut requests = rows.requests().unwrap();
+                assert_eq!(rows.types(&format!("\x11{begun}")), "");
+                rows.ask(then);
+                let client = rows.types("never remove the archive\r");
+                assert_eq!(client, "", "{:?} after {begun:?}", first.seen);
+                assert!(requests.try_recv().is_err());
+            }
+        }
+    }
+}
+
+// [queue.person-answers]
+#[test]
+fn the_keys_stay_below_between_the_questions_of_a_form() {
+    let ask = |nth| Need {
+        text: format!("{}\nTea or coffee?", part_of_form(nth, 2)),
+        ..native(&format!("q{nth}"), &["Tea", "Coffee"])
+    };
+    let rows = asking(vec![ask(1)]);
+    let mut requests = rows.requests().unwrap();
+    assert_eq!(rows.read(b"\x11"), "");
+    rows.wait(PAUSE);
+    let height = rows.latest().lines.len();
+    assert_eq!(rows.read(b"\r"), "");
+    let first = answered(requests.try_recv().ok());
+    assert_eq!(first, Some(Given::One("0".into())));
+    rows.wait(20);
+    rows.ask(Vec::new());
+    // Somebody is ahead of the next question.
+    assert_eq!(rows.read(b"\x1b[C"), "");
+    assert_eq!(rows.latest().lines.len(), height);
+    rows.wait(40);
+    rows.ask(vec![ask(2)]);
+    assert_eq!(rows.latest().lines.len(), height);
+    for key in ["\x1b[C", "\r"] {
+        rows.wait(PAUSE);
+        assert_eq!(rows.read(key.as_bytes()), "");
+    }
+    let second = answered(requests.try_recv().ok());
+    assert_eq!(second, Some(Given::One("1".into())));
 }
 
 #[test]
@@ -333,6 +426,77 @@ fn the_pointer_belongs_to_the_side_where_its_button_went_down() {
 }
 
 #[test]
+fn a_button_that_went_down_on_an_answer_never_goes_up_for_the_client() {
+    let rows = folders();
+    let (col, row) = rows.find("The archive");
+    assert_eq!(rows.read(format!("\x1b[<0;{col};{row}M").as_bytes()), "");
+    assert_eq!(
+        rows.latest(),
+        Card {
+            version: rows.latest().version,
+            ..Card::default()
+        }
+    );
+    // Somebody holds it for longer than a second press has to wait.
+    rows.wait(PAUSE);
+    for part in ["\x1b[<32;3;4M", "\x1b[<0;3;4m"] {
+        assert!(rows.listens());
+        assert_eq!(rows.read(part.as_bytes()), "", "{part:?}");
+    }
+    assert!(!rows.listens());
+}
+
+#[test]
+fn a_terminal_that_counts_in_pixels_points_at_the_same_answer() {
+    let rows = folders();
+    let mut requests = rows.requests().unwrap();
+    let above = ROWS - rows.latest().lines.len() as u16;
+    rows.shown(rows.latest().version, Some(above), true);
+    let (col, row) = rows.find("The archive");
+    let click = format!("\x1b[<0;{};{}M", col * 16 - 3, row * 34 - 9);
+    // Nobody has said yet how large a cell is.
+    assert_eq!(rows.read(click.as_bytes()), click);
+    rows.passes(b"\x1b[6;0;0t\x1b[6;34;16t\x1b[4;816;1280t");
+    // One in the client stays the same, and a drag from there ends in its last row.
+    let last = above * 34;
+    let press = format!("\x1b[<0;77;{last}M");
+    assert_eq!(rows.read(press.as_bytes()), press);
+    let drag = format!("\x1b[<32;78;{}M", last + 1);
+    assert_eq!(rows.read(drag.as_bytes()), format!("\x1b[<32;78;{last}M"));
+    assert_eq!(rows.read(b"\x1b[<0;78;3m"), "\x1b[<0;78;3m");
+    assert!(requests.try_recv().is_err());
+    assert_eq!(rows.read(click.as_bytes()), "");
+    let given = answered(requests.try_recv().ok());
+    assert_eq!(given, Some(Given::One("1".into())));
+}
+
+#[test]
+fn what_the_terminal_says_goes_to_the_client_while_somebody_answers() {
+    let rows = folders();
+    rows.read(b"\x11");
+    rows.read(b"both, ");
+    for report in [
+        "\x1b[I",
+        "\x1b[O",
+        "\x1b[24;1R",
+        "\x1b[?62;4;6;22c",
+        "\x1b]11;rgb:ffff/ffff/ffff\x07",
+        "\x1bP>|XTerm(379)\x1b\\",
+        "\x1b_Gi=31;OK\x1b\\",
+    ] {
+        assert_eq!(rows.read(report.as_bytes()), report);
+        // Its rest never came.
+        let half = &report.as_bytes()[..report.len() - 1];
+        if half.len() > 2 {
+            assert_eq!(rows.sort(half, true), half, "{report:?}");
+        }
+    }
+    rows.read(b"thanks");
+    assert!(rows.here());
+    rows.find("both, thanks");
+}
+
+#[test]
 fn a_button_that_went_down_before_the_question_came_goes_up_for_the_client() {
     let rows = asking(Vec::new());
     rows.passes(b"\x1b[<0;5;23M");
@@ -368,14 +532,14 @@ fn home_hears_of_a_question_only_once_the_terminal_shows_it() {
         ..Asks::default()
     });
     assert_eq!(told.borrow().shows, ["q"]);
-    rows.shown(has, Some(ROWS - 4));
+    rows.shown(has, Some(ROWS - 4), false);
     assert_eq!(told.borrow().shows, ["q"]);
     rows.draw();
     assert_eq!(told.borrow().shows, ["r"]);
     rows.resize(0, 0);
     assert!(rows.card(has).unwrap().lines.is_empty());
     // Whatever the terminal had last, it is gone.
-    rows.shown(has, None);
+    rows.shown(has, None, false);
     assert!(told.borrow().shows.is_empty());
 }
 

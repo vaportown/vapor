@@ -71,6 +71,10 @@ struct State {
     size: (u16, u16),
     /// The rows of the client, while the terminal shows the card below them.
     above: Option<u16>,
+    /// The terminal says in pixels where the pointer is, and not in cells.
+    pixels: bool,
+    /// How high and wide a cell is in pixels. The terminal has told the client.
+    cell: Option<(u16, u16)>,
     parser: Parser,
     /// When the last piece of a paste to the client came. The rest of it belongs there too.
     paste: Option<u64>,
@@ -101,6 +105,8 @@ impl Default for Rows {
                 now: 0,
                 size: (0, 0),
                 above: None,
+                pixels: false,
+                cell: None,
                 parser: Parser::default(),
                 paste: None,
                 fed: 0,
@@ -164,8 +170,8 @@ impl Rows {
         if state.now != now {
             state.now = now;
             let stood = state.card.height() > 0;
-            state.card.tick(now);
             let ms = self.ms();
+            state.card.tick(now, ms);
             let mut changed = stood || state.card.height() > 0;
             if state.parser.pasting() && ms > state.fed + PASTE {
                 let mut inputs = Vec::new();
@@ -187,10 +193,12 @@ impl Rows {
     }
 
     /// The terminal shows this version of the card below so many rows of the client, or none.
-    pub(crate) fn shown(&self, version: u64, above: Option<u16>) {
+    /// `pixels` says how it reports the pointer.
+    pub(crate) fn shown(&self, version: u64, above: Option<u16>, pixels: bool) {
         let ms = self.ms();
         let mut state = self.state();
         state.above = above;
+        state.pixels = pixels;
         // Nobody can have read what came since.
         let latest = state.version == version;
         if latest {
@@ -222,8 +230,9 @@ impl Rows {
     }
 
     pub(crate) fn reply(&self, to: &HomeRequest, reply: HomeReply) {
+        let ms = self.ms();
         let mut state = self.state();
-        state.card.reply(to, reply);
+        state.card.reply(to, reply, ms);
         state.version += 1;
     }
 
@@ -265,6 +274,8 @@ impl Rows {
     /// Takes out what is for the card and returns the rest, for the client. `alone` says that
     /// the rest of a sequence never came, so a lone Escape is that key.
     pub(crate) fn sort(&self, read: &[u8], alone: bool) -> Vec<u8> {
+        // Escape and one letter are a key with Alt. Nobody types more than that without an end.
+        let half = alone && read.len() > 2;
         let alone = alone || read == ESCAPE;
         let ms = self.ms();
         let mut state = self.state();
@@ -272,7 +283,7 @@ impl Rows {
         let mut changed = false;
         for (kind, part) in terminal_inputs(read) {
             let to_card = state.parser.pasting();
-            if !to_card && (state.pastes(ms) || kind == TerminalInput::Report) {
+            if !to_card && (half || kind == TerminalInput::Report || state.pastes(ms)) {
                 state.passes(part, ms);
                 rest.extend_from_slice(part);
             } else if !to_card && kind == TerminalInput::Pointer {
@@ -294,7 +305,8 @@ impl Rows {
 
 impl State {
     fn listens(&self, ms: u64) -> bool {
-        self.card.listens(ms) || self.parser.pasting()
+        // The client hasn't heard of a button that went down on the card.
+        self.card.listens(ms) || self.parser.pasting() || self.button == Some(Side::Card)
     }
 
     /// Whether a paste to the client goes on.
@@ -315,8 +327,10 @@ impl State {
         came.is_some()
     }
 
-    /// The client gets this part. All that matters here is where a paste begins and ends.
+    /// The client gets this part. All that matters here is where a paste begins and ends, and how
+    /// large a cell is.
     fn passes(&mut self, part: &[u8], ms: u64) {
+        self.cell = read_cell(part).or(self.cell);
         self.paste = match part {
             PASTE_START => Some(ms),
             PASTE_END => None,
@@ -352,14 +366,18 @@ impl State {
             // Half a letter came before the question went away.
             self.parser = Parser::default();
         }
-        if !self.pastes(ms)
-            && let Some(key) = read_key(piece)
-        {
-            if key == CHORD && self.card.height() > 0 {
-                return inputs.push(Input::Key(key));
+        if !self.pastes(ms) {
+            if piece == PASTE_START && self.card.drops_paste(ms) {
+                self.fed = ms;
+                return self.parser.feed(piece, inputs);
             }
-            if self.card.drops(key, ms) {
-                return;
+            if let Some(key) = read_key(piece) {
+                if key == CHORD && self.card.height() > 0 {
+                    return inputs.push(Input::Key(key));
+                }
+                if self.card.drops(key, ms) {
+                    return;
+                }
             }
         }
         self.passes(piece, ms);
@@ -368,11 +386,15 @@ impl State {
 
     /// Gives a report of the pointer to the side where it is, or where its button went down.
     fn point(&mut self, part: &[u8], inputs: &mut Vec<Input>, rest: &mut Vec<u8>) {
-        // Supported clients ask for one form only, and get any other as it is.
-        let (Some(at), Some(above)) = (Pointer::read(part), self.above) else {
+        // Supported clients ask for this form only, in cells or in pixels, and get any other as
+        // it is.
+        let cell = if self.pixels { self.cell } else { Some((1, 1)) };
+        let (Some(at), Some((height, width))) = (Pointer::read(part), cell) else {
             return rest.extend_from_slice(part);
         };
-        let here = if at.row > above {
+        let row = at.row.saturating_sub(1) / height + 1;
+        let above = self.above.unwrap_or(u16::MAX);
+        let here = if row > above {
             Side::Card
         } else {
             Side::Client
@@ -391,13 +413,15 @@ impl State {
         };
         match side {
             // The client has no rows below its last one.
-            Side::Client if at.row > above => {
-                rest.extend(Pointer { row: above, ..at }.write().bytes());
+            Side::Client if row > above => {
+                let row = above.saturating_mul(height);
+                rest.extend(Pointer { row, ..at }.write().bytes());
             }
             Side::Client => rest.extend_from_slice(part),
             Side::Card => {
-                let row = at.row.saturating_sub(above);
-                let at = Pointer { row, ..at }.write();
+                let row = row.saturating_sub(above);
+                let col = at.col.saturating_sub(1) / width + 1;
+                let at = Pointer { row, col, ..at }.write();
                 Parser::default().feed(at.as_bytes(), inputs);
             }
         }
@@ -451,6 +475,14 @@ fn read_key(piece: &[u8]) -> Option<Key> {
         Input::Key(key) => Some(key),
         _ => None,
     })
+}
+
+/// How high and wide a cell is, in the answer of a terminal that a client asked for it.
+fn read_cell(part: &[u8]) -> Option<(u16, u16)> {
+    let cell = part.strip_prefix(b"\x1b[6;")?.strip_suffix(b"t")?;
+    let (height, width) = std::str::from_utf8(cell).ok()?.split_once(';')?;
+    let cell = (height.parse().ok()?, width.parse().ok()?);
+    (cell.0 > 0 && cell.1 > 0).then_some(cell)
 }
 
 /// `CSI < button ; column ; row M`, or `m` when the button goes up.
