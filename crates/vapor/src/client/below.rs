@@ -21,6 +21,8 @@ const LOST: &str = "Vapor didn't reply. Your answer may be lost.";
 enum No {
     /// The daemon is away, or doesn't know this wrapper yet.
     Yet,
+    /// It is there, but can't read its store.
+    Stuck,
     /// It has nothing for this wrapper, or it is another version of Vapor.
     Ever,
 }
@@ -64,7 +66,9 @@ impl Wrapper<'_> {
     async fn read(self, rows: &Rows, daemon: &impl Daemon) {
         let mut told = rows.told();
         let (mut have, mut seen) = (None, None);
-        let mut heard = Instant::now();
+        // Since when the daemon hasn't replied. It holds a request for a long time while nothing
+        // changes, so its last reply says little.
+        let mut away: Option<Instant> = None;
         loop {
             let Told { hint, shows } = told.borrow_and_update().clone();
             if have.is_none() && seen == Some(hint) {
@@ -87,13 +91,21 @@ impl Wrapper<'_> {
                 reply = daemon.post(READ, read) => reply,
             };
             seen = Some(hint);
-            match reply.and_then(|body| parse::<Asks>(&body)) {
+            let reply = reply.and_then(|body| parse::<Asks>(&body));
+            away = match reply {
+                Err(No::Yet) => away.or_else(|| Some(Instant::now())),
+                _ => None,
+            };
+            match reply {
                 Ok(asks) => {
-                    heard = Instant::now();
                     have = (!asks.needs.is_empty()).then_some(asks.version);
                     rows.set(asks);
                 }
-                Err(No::Yet) if have.is_some() && heard.elapsed() < GONE => sleep(AGAIN).await,
+                Err(No::Yet | No::Stuck)
+                    if have.is_some() && away.is_none_or(|since| since.elapsed() < GONE) =>
+                {
+                    sleep(AGAIN).await;
+                }
                 Err(_) => {
                     have = None;
                     rows.set(Asks::default());
@@ -119,7 +131,7 @@ impl Wrapper<'_> {
             let reply = loop {
                 let reply = daemon.post(ACT, json(&act)).await;
                 match reply.and_then(|body| parse(&body)) {
-                    Err(No::Yet) if since.elapsed() < GONE => sleep(AGAIN).await,
+                    Err(No::Yet | No::Stuck) if since.elapsed() < GONE => sleep(AGAIN).await,
                     reply => break reply,
                 }
             };
@@ -166,6 +178,7 @@ impl Daemon for Vapord<'_> {
         let response = response.await.map_err(|_| No::Yet)?;
         match response.status {
             200 => Ok(response.body),
+            503 => Err(No::Stuck),
             // A daemon that has started again knows no wrapper before that wrapper has called it.
             401 | 403 | 408 | 429 | 500.. => Err(No::Yet),
             _ => Err(No::Ever),
@@ -317,6 +330,8 @@ mod tests {
     async fn a_question_outlasts_a_restart_of_the_daemon_but_not_its_end() {
         let (rows, mut daemon) = link();
         let mut held = ask(&rows, &mut daemon).await;
+        // Nothing was new for as long as the daemon holds a request. Then it goes away.
+        sleep(Duration::from_secs(HOLD_SECS)).await;
         for _ in 0..19 {
             held.fail(No::Yet);
             held = daemon.next().await;
@@ -333,6 +348,20 @@ mod tests {
         }
         daemon.hears_nothing().await;
         assert!(rows.latest().lines.is_empty());
+    }
+
+    /// [queue.changed] No question is gone because the store can't be read.
+    #[tokio::test(start_paused = true)]
+    async fn a_question_stays_while_the_daemon_cannot_read_its_store() {
+        let (rows, mut daemon) = link();
+        let mut held = ask(&rows, &mut daemon).await;
+        for _ in 0..5 {
+            sleep(Duration::from_secs(HOLD_SECS)).await;
+            held.fail(No::Stuck);
+            held = daemon.next().await;
+            assert_eq!(held.body["have"], 7);
+        }
+        assert!(!rows.latest().lines.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -434,7 +463,8 @@ mod tests {
             (200, Ok(b"yes".to_vec())),
             (401, Err(No::Yet)),
             (403, Err(No::Yet)),
-            (503, Err(No::Yet)),
+            (500, Err(No::Yet)),
+            (503, Err(No::Stuck)),
             (404, Err(No::Ever)),
             (426, Err(No::Ever)),
         ] {

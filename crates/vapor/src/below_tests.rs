@@ -203,6 +203,23 @@ fn own_words_go_to_the_question_and_the_rest_of_the_read_to_whoever_has_the_keys
     rows.reply(&request, HomeReply::Refused { why, say });
 }
 
+/// The link of a session that opens again is there before its terminal.
+#[test]
+fn a_question_that_somebody_came_for_waits_for_the_terminal() {
+    for (wait, here) in [(PAUSE, true), (20 * PAUSE, true), (21 * PAUSE, false)] {
+        let rows = Rows::default();
+        rows.set(Asks {
+            needs: vec![question("q", &["Yes", "No"])],
+            opened: Some("q".into()),
+            ..Asks::default()
+        });
+        rows.wait(wait);
+        rows.resize(COLS, ROWS);
+        // Much later, what somebody types is for the client.
+        assert_eq!(rows.here(), here, "after {wait} ms");
+    }
+}
+
 #[test]
 fn a_paste_stays_with_whoever_got_its_start() {
     let opened = |rows: &Rows, id: &str| {

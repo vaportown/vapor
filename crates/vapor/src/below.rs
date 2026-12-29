@@ -20,6 +20,8 @@ use vapor_vt::{TerminalInput, terminal_inputs};
 
 /// The end of a paste that hasn't come after this much silence never comes.
 const PASTE: u64 = 10_000;
+/// Somebody who came for a question and didn't get it for so long does something else.
+const CAME: u64 = 10_000;
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 /// Escape, as newer terminals send it.
@@ -76,8 +78,10 @@ struct State {
     fed: u64,
     /// Who got the button that is down. A drag ends where it began.
     button: Option<Side>,
-    /// Somebody came for this question in the middle of a paste to the client.
-    opening: Option<String>,
+    /// Somebody came for this question, at this time. It gets the keys once it stands here and no
+    /// paste to the client goes on. A session that opens again has its terminal later than its
+    /// questions.
+    came: Option<(String, u64)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +105,7 @@ impl Default for Rows {
                 paste: None,
                 fed: 0,
                 button: None,
-                opening: None,
+                came: None,
             }),
             #[cfg(not(test))]
             began: std::time::Instant::now(),
@@ -144,10 +148,12 @@ impl Rows {
     /// The size of the whole terminal. Without rows, nothing stands here, and every key goes to
     /// the client.
     pub(crate) fn resize(&self, cols: u16, rows: u16) {
+        let ms = self.ms();
         let mut state = self.state();
         if state.size != (cols, rows) {
             state.size = (cols, rows);
             state.card.resize(cols, rows);
+            state.open(ms);
             state.version += 1;
         }
     }
@@ -209,12 +215,9 @@ impl Rows {
         let mut state = self.state();
         state.card.set(asks.needs, ms);
         if let Some(need) = asks.opened {
-            if state.pastes(ms) {
-                state.opening = Some(need);
-            } else {
-                state.card.take(Some(&need), ms);
-            }
+            state.came = Some((need, ms));
         }
+        state.open(ms);
         state.version += 1;
     }
 
@@ -283,12 +286,7 @@ impl Rows {
                 }
             }
         }
-        if !state.pastes(ms)
-            && let Some(need) = state.opening.take()
-        {
-            state.card.take(Some(&need), ms);
-            changed = true;
-        }
+        changed |= state.open(ms);
         state.version += u64::from(changed);
         rest
     }
@@ -303,6 +301,18 @@ impl State {
     fn pastes(&mut self, ms: u64) -> bool {
         self.paste.take_if(|at| ms > *at + PASTE);
         self.paste.is_some()
+    }
+
+    /// Turns to the question that somebody came for. Says whether anything can look different.
+    fn open(&mut self, ms: u64) -> bool {
+        if self.card.height() == 0 || self.pastes(ms) {
+            return false;
+        }
+        let came = self.came.take().filter(|(_, at)| ms <= *at + CAME);
+        if let Some((need, _)) = &came {
+            self.card.take(Some(need), ms);
+        }
+        came.is_some()
     }
 
     /// The client gets this part. All that matters here is where a paste begins and ends.
