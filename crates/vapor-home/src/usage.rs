@@ -808,7 +808,7 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     // some left.
     let counted = |login: &Login| {
         let separate = files(login) == Some(Files::Separate);
-        is_usable(login) && limit(login).is_some() && !login.by_name && !separate
+        is_usable(login) && week(login).is_some() && !login.by_name && !separate
     };
     let empty = |login: &Login| {
         let none = limit(login).is_some_and(|limit| limit.left == 0);
