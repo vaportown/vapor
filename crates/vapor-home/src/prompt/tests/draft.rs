@@ -133,15 +133,61 @@ fn enter_on_an_unfinished_name_only_takes_it() {
 
 // [prompt.names]
 #[test]
+fn enter_on_a_command_in_front_of_the_draft_never_sends_it() {
+    for (command, wanted) in [
+        ("/model space sonnet", "Sonnet max"),
+        ("/model space sonn", "Sonnet max"),
+        ("/model space astra down up", "Astra persistent"),
+        ("/effort space high", "Opus high"),
+        ("/effort space ultra", "Opus max Ultra"),
+        ("/mission", "Mission"),
+    ] {
+        let mut t = Try::new();
+        t.press("home space left");
+        t.press(command);
+        let foot = t.foot();
+        assert!(!foot.ends_with("start"), "{command}: {foot}");
+        t.press("enter");
+        waits(&t, TEXT, command);
+        assert!(matches!(t.prompt.under, Under::Nothing), "{command}");
+        starts_on(&mut t, wanted, command);
+    }
+}
+
+// [prompt.names]
+#[test]
+fn a_file_picked_with_an_arrow_only_goes_into_the_draft() {
+    for (keys, wanted) in [
+        ("see space @READ enter", "see @README.md "),
+        ("see space @README.md down enter", "see @README.md "),
+        ("see space @README.md up enter", "see @README.md "),
+    ] {
+        let mut t = in_folder(&PATHS);
+        t.press(keys);
+        waits(&t, wanted, keys);
+        t.press("enter");
+        assert_eq!(t.starts()[0].1, "see @README.md", "{keys}");
+    }
+    // Nothing is left to choose in a path that is written out.
+    let mut t = in_folder(&PATHS);
+    t.press("see space @README.md enter");
+    assert_eq!(t.starts()[0].1, "see @README.md");
+}
+
+// [prompt.names]
+#[test]
 fn the_last_row_says_what_enter_does_with_a_name() {
     for (keys, does) in [
         ("@as", "choose"),
         ("@s down", "choose"),
+        ("@sol down up", "choose"),
         ("@astra", "start"),
         ("@low", "start"),
         ("@nobody", "start"),
+        ("@openr", "search"),
     ] {
         let mut t = Try::new();
+        crate::sample::name_models(&mut t.home);
         t.press(keys);
         assert!(
             t.foot().ends_with(&format!("Enter {does}")),
@@ -149,6 +195,96 @@ fn the_last_row_says_what_enter_does_with_a_name() {
             t.foot()
         );
     }
+}
+
+/// Search OpenRouter is the choice, and its list is closed.
+fn search_is_chosen(t: &mut Try) {
+    crate::sample::name_models(&mut t.home);
+    t.press("tab down down down right right right ctrl+c");
+    assert!(t.prompt.pick.choice(&t.home).searches_openrouter());
+    assert!(matches!(t.prompt.under, Under::Nothing));
+}
+
+// [prompt.names] [prompt.models]
+#[test]
+fn enter_does_what_the_last_row_says_for_every_name_and_choice() {
+    let names = "@ @as @astra @sol @code @codex @hi @high @low @u @ultra @m @mission @openr @kim \
+                 @kimi @fold @folder @READ @README.md @src/ @solver @nobody";
+    let commands = "/, /mod, /model, /model space sonnet, /model space son, /effort space high, \
+                    /effort space hi, /mis, /mission, /nothing";
+    let commands = commands.split(", ");
+    let commands = commands.map(|command| format!("home space left {command}"));
+    let alone = ["@as", "@astra", "@README.md", "@solver"].map(|name| format!("ctrl+u {name}"));
+    let written = names.split(' ').map(String::from).chain(commands);
+    let written: Vec<_> = written.chain(alone).collect();
+    let mut seen = std::collections::BTreeSet::new();
+    for before in ["default", "search", "paid"] {
+        for name in &written {
+            for arrows in ["", " down", " up", " down up"] {
+                let mut t = in_folder(&PATHS);
+                crate::sample::name_models(&mut t.home);
+                t.paste("Fix the build ");
+                match before {
+                    "search" => search_is_chosen(&mut t),
+                    "paid" => {
+                        let (updates, _) = std::sync::mpsc::channel();
+                        t.prompt.paid.source = Some((|_, _| Err("No price.".into()), updates));
+                        let models = t.home.models.iter_mut().flat_map(|row| &mut row.models);
+                        for model in models.filter(|model| model.family == Family::Kimi) {
+                            model.release = Some("lab/coder".into());
+                        }
+                        t.press("@kimi space");
+                    }
+                    _ => {}
+                }
+                let keys = format!("{name}{arrows}");
+                t.press(&keys);
+                if !matches!(t.prompt.under, Under::Names { .. }) {
+                    continue;
+                }
+                let foot = t.foot();
+                let said = foot.rsplit(' ').next().unwrap().to_owned();
+                t.press("enter");
+                let does = if !t.starts().is_empty() {
+                    "start"
+                } else if matches!(t.prompt.under, Under::OpenRouter(..)) {
+                    "search"
+                } else if name.contains('/') && said == "run" {
+                    "run"
+                } else {
+                    "choose"
+                };
+                assert_eq!(said, does, "{before}, {keys}: {foot}");
+                seen.insert((before, said));
+            }
+        }
+    }
+    let all = |before| ["choose", "run", "search"].map(|does| (before, does.to_owned()));
+    let mut wanted: std::collections::BTreeSet<_> = ["default", "search", "paid"]
+        .into_iter()
+        .flat_map(all)
+        .collect();
+    wanted.insert(("default", "start".into()));
+    assert!(wanted.is_subset(&seen), "{seen:?}");
+}
+
+// [prompt.voice] [prompt.models]
+#[test]
+fn the_keys_of_the_voice_say_that_enter_opens_the_search() {
+    let voice = crate::voice::Voice::pretend();
+    let mut t = Try::new();
+    search_is_chosen(&mut t);
+    t.prompt.voice = Dictation::new(voice.clone(), true);
+    t.press("f2");
+    voice.say(r#"{"is":"listening"}"#);
+    assert!(t.foot().ends_with("Enter search"), "{}", t.foot());
+    t.press("enter");
+    voice.say(r#"{"is":"over"}"#);
+    t.prompt.changed(&t.home, &t.cx);
+    let wish = t.prompt.wants(&t.home, &t.cx);
+    t.sent.extend(wish);
+    assert!(matches!(t.prompt.under, Under::OpenRouter(..)));
+    waits(&t, TEXT, "enter");
 }
 
 // [prompt.models]
@@ -164,6 +300,22 @@ fn a_model_without_room_says_when_it_returns_and_keeps_the_draft() {
         waits(&t, TEXT, keys);
         // The list stays open for another choice.
         assert_eq!(listing(&t), keys.starts_with("tab"), "{keys}");
+    }
+}
+
+// [prompt.models]
+#[test]
+fn without_a_draft_enter_takes_a_model_without_room_for_the_next_prompt() {
+    for keys in ["tab down down enter", "@neon enter", "@ne enter"] {
+        let mut t = drawing();
+        t.press("esc ctrl+u");
+        assert!(t.text().is_empty());
+        t.press(keys);
+        waits(&t, "", keys);
+        assert!(!listing(&t), "{keys} left the list open");
+        let choice = t.prompt.pick.choice(&t.home);
+        assert_eq!(choice.target, Target::Model(Family::Neon), "{keys}");
+        assert!(t.prompt.said.is_none(), "{keys}: {}", t.line());
     }
 }
 
@@ -190,6 +342,102 @@ fn ctrl_c_closes_each_list_before_it_clears_the_draft() {
     assert_eq!(t.press("ctrl+c"), Did::Pass);
     t.press("ctrl+z");
     waits(&t, TEXT, "ctrl+z");
+    for (keys, name) in [("@", "@"), ("@as", "@as"), ("@s down", "@s")] {
+        let mut t = Try::new();
+        t.press(keys);
+        assert!(matches!(t.prompt.under, Under::Names { .. }), "{keys}");
+        let head = t.prompt.pick.choice(&t.home);
+        t.press("ctrl+c");
+        assert!(matches!(t.prompt.under, Under::Nothing), "{keys}");
+        waits(&t, &format!("{TEXT}{name}"), keys);
+        assert_eq!(t.prompt.pick.choice(&t.home), head, "{keys}");
+        // The word stays text, as after Esc.
+        t.press("o");
+        assert!(matches!(t.prompt.under, Under::Nothing), "{keys} o");
+        waits(&t, &format!("{TEXT}{name}o"), keys);
+        t.press("ctrl+c");
+        assert!(t.text().is_empty(), "{keys}");
+    }
+}
+
+/// The draft stands in the prompt, and the text cursor is somewhere else.
+fn draft_above(t: &Try, cols: u16) -> bool {
+    let lines = t.lines();
+    let draft: Vec<_> = lines.iter().filter(|line| line.key == "prompt").collect();
+    assert!(
+        draft.iter().all(|line| line.cursor.is_none()),
+        "{cols}\n{}",
+        t.drawn(cols)
+    );
+    !draft.is_empty()
+}
+
+// [prompt.default] [screen.widths]
+#[test]
+fn the_draft_stays_in_view_above_the_question_about_a_default() {
+    for cols in [40, 60, 80, 120] {
+        for (draft, keys) in [
+            (TEXT, "tab down ctrl+s"),
+            (TEXT, "tab down enter ctrl+s"),
+            ("", "tab down ctrl+s"),
+        ] {
+            let mut t = Try::empty();
+            t.cx.width = Margins::of(cols).width;
+            t.home = crate::sample::connections();
+            if !draft.is_empty() {
+                t.paste(draft);
+            }
+            t.press(keys);
+            assert!(t.prompt.review.is_some(), "{keys}");
+            let drawn = t.drawn(cols);
+            assert!(drawn.contains("Use connection"), "{cols}\n{drawn}");
+            assert_eq!(draft_above(&t, cols), !draft.is_empty(), "{cols}\n{drawn}");
+            assert!(drawn.contains(draft.trim()), "{cols}\n{drawn}");
+            assert!(!drawn.contains(HINT), "{cols}\n{drawn}");
+            t.press("esc");
+            waits(&t, draft, "esc");
+        }
+    }
+}
+
+// [prompt.default] [screen.guard] [screen.widths]
+#[test]
+fn the_draft_never_takes_the_row_of_a_button_from_the_question() {
+    for cols in [40, 60, 80, 120] {
+        let open = |draft: &str| {
+            let mut screen = Screen::new(with_prompt(Prompt::default()), None, None);
+            screen.clock(NOW, 0);
+            screen.resize(cols, 40);
+            let home = crate::sample::connections();
+            screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 0);
+            if !draft.is_empty() {
+                screen.input(Input::Paste(draft.into()), 500);
+            }
+            screen.input(Input::Key(Key::plain(Code::Tab)), 1_000);
+            screen.input(Input::Key(Key::plain(Code::Down)), 1_500);
+            screen.input(Input::Key(keys("ctrl+s")[0]), 2_500);
+            screen
+        };
+        let mut with = open("Alpha\nBravo\nCharlie\nDelta");
+        let mut without = open("");
+        let mut both = 0;
+        for rows in 1..=40 {
+            let [shown, alone] = [&mut with, &mut without].map(|screen| {
+                screen.resize(cols, rows);
+                let canvas = Canvas::new(screen.frame(), rows, &Theme::default());
+                canvas.grid.text()
+            });
+            for words in ["Use connection", "Payer", "Enlarge", "save"] {
+                let [shows, needs] = [&shown, &alone].map(|text| text.contains(words));
+                assert_eq!(shows, needs, "{cols}x{rows} {words}\n{shown}\n{alone}");
+            }
+            // The question has five rows. A pane as low as that shows nothing else.
+            let whole = shown.contains("Use connection") && shown.contains("Use payments");
+            assert_eq!(whole, rows >= 5, "{cols}x{rows}\n{shown}");
+            both += usize::from(shown.contains("Use connection") && shown.contains("Delta"));
+        }
+        assert!(both > 20, "{cols}: {both}");
+    }
 }
 
 // [prompt.models] [screen.widths]
@@ -229,6 +477,32 @@ fn the_draft_stays_in_view_while_somebody_searches_openrouter() {
         assert!(matches!(t.prompt.under, Under::Models(_)));
         assert!(t.drawn(cols).contains("Fix the flaky upload test"));
         waits(&t, TEXT, "back in the list");
+        // An empty prompt has nothing to show there, and its hint is about another row.
+        t.press("esc ctrl+u tab");
+        t.tap("Search OpenRouter");
+        let drawn = t.drawn(cols);
+        assert!(!drawn.contains(HINT) && !draft_above(&t, cols), "{drawn}");
+    }
+}
+
+// [prompt.models] [prompt.choice] [screen.widths]
+#[test]
+fn the_list_of_connections_says_that_enter_chooses() {
+    for cols in [36, 40, 60, 80, 120] {
+        let mut t = Try::empty();
+        t.cx.width = Margins::of(cols).width;
+        t.home = crate::sample::connections();
+        t.paste(TEXT);
+        t.press("tab down");
+        let drawn = t.drawn(cols);
+        let list = t.lines().into_iter().find(|line| line.key == LIST).unwrap();
+        let heading = Line::new("", list.right).text();
+        assert!(heading.contains("choose"), "{cols}: {heading}\n{drawn}");
+        assert!(!drawn.contains("start"), "{cols}\n{drawn}");
+        t.press("enter");
+        waits(&t, TEXT, "enter");
+        assert!(!listing(&t));
+        assert!(t.foot().ends_with("start"), "{cols}: {}", t.foot());
     }
 }
 

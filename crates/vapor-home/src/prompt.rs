@@ -1544,6 +1544,7 @@ impl Prompt {
             _ => {}
         }
         let (name, moved) = (names.swap_remove(lit?), *moved);
+        let command = self.word().starts_with('/');
         let letters = names::letters(self.word());
         let whole = match &name {
             Word::File(path) => path == letters,
@@ -1566,13 +1567,13 @@ impl Prompt {
                 return Some(self.choose(&name, home));
             }
             // The prompt already says which file.
-            (Word::File(_), Code::Enter) if whole => return None,
+            (Word::File(_), Code::Enter) if whole && !moved => return None,
             (Word::File(_) | Word::Command(_), Code::Enter) if plain => {
                 return Some(self.choose(&name, home));
             }
             (Word::File(_) | Word::Command(_), _) => return None,
-            // [prompt.names] Only a name that is written out leaves Enter for the start.
-            (_, Code::Enter) if plain && (moved || !whole) => {
+            // [prompt.names] Only an `@` name that is written out leaves Enter for the start.
+            (_, Code::Enter) if plain && (moved || !whole || command) => {
                 let did = self.choose(&name, home);
                 if matches!(self.under, Under::Nothing) && !self.blank() {
                     self.refused(home, cx);
@@ -1609,12 +1610,16 @@ impl Prompt {
         Did::Done
     }
 
-    /// Ctrl+C closes the list of folders, then closes the models, then clears the text, and
-    /// then quits.
+    /// [prompt.models] Ctrl+C closes an open list first. Without one it clears the text, and
+    /// then it quits.
     fn clear(&mut self) -> Did {
         match mem::take(&mut self.under) {
             Under::Folders(_, models) => self.under = Under::back_to(models),
             Under::Models(_) => {}
+            // The word stays as text, as after Esc.
+            Under::Names { .. } => {
+                self.kept = names::typing(&self.field).map(|word| word.start);
+            }
             _ if !self.field.is_empty() => {
                 let was_blank = self.blank();
                 self.field.take();
@@ -1768,6 +1773,8 @@ impl Part for Prompt {
             let choice = self.pick.choice(home);
             let action = if self.pick.unselected(home) || picker::needs_connection(&choice, home) {
                 "review"
+            } else if choice.searches_openrouter() {
+                "search"
             } else if self.paid_choice(&choice, home).is_some() {
                 "finish"
             } else {
@@ -1779,33 +1786,41 @@ impl Part for Prompt {
         if let Some(foot) = self.paid_foot(home, cx) {
             return foot;
         }
-        // The name that is being typed goes away, so it is no prompt yet.
         let text = self.field.text();
         let (typing, moved) = match self.under {
             Under::Names { moved, .. } => (true, moved),
             _ => (false, false),
         };
         let open = !matches!(self.under, Under::Nothing);
-        let name = names::typing(&self.field).filter(|_| typing);
-        let name = name.unwrap_or(0..0);
-        let letters = names::letters(&text[name.clone()]);
-        let blank = text[..name.start].trim().is_empty() && text[name.end..].trim().is_empty();
+        let typed = names::typing(&self.field).filter(|_| typing);
+        let typed = typed.unwrap_or(0..0);
+        let command = text[typed.clone()].starts_with('/');
+        let letters = names::letters(&text[typed.clone()]);
+        let lit = self.lit(home);
+        // [prompt.names] What `press_in_names` only takes. OpenRouter opens its search instead.
+        let takes = match &lit {
+            Some(Word::File(path)) => moved || path != letters,
+            Some(Word::Target(Target::Model(Family::OpenRouter))) => false,
+            Some(name) => *name == Word::Folders || moved || command || !name.is(letters),
+            None => matches!(self.under, Under::Folders(..)),
+        };
+        // A name goes away, so it is no prompt yet. A file and any other word stay in it.
+        let goes = match &lit {
+            Some(Word::File(_)) | None => 0..0,
+            Some(_) => typed,
+        };
+        let blank = text[..goes.start].trim().is_empty() && text[goes.end..].trim().is_empty();
         let pick = self.shown(home);
         let choice = pick.choice(home);
-        let enter = match self.lit(home) {
+        let enter = match &lit {
             Some(Word::Command(_)) => Enter::Run,
-            Some(Word::Folders) => Enter::Choose,
-            Some(Word::File(path)) if path != letters => Enter::Choose,
-            Some(Word::File(_)) => Enter::Start,
-            None if typing => Enter::Start,
-            _ if matches!(self.under, Under::Folders(..)) => Enter::Choose,
+            _ if takes => Enter::Choose,
             _ if !pick.unselected(home)
                 && choice.searches_openrouter()
                 && !picker::connections_only(&choice, home) =>
             {
                 Enter::Search
             }
-            Some(name) if moved || !name.is(letters) => Enter::Choose,
             _ if matches!(self.under, Under::Models(_)) => Enter::Choose,
             _ if open && (blank || self.paid_choice(&choice, home).is_some()) => Enter::Choose,
             _ => Enter::Start,
@@ -1861,13 +1876,11 @@ impl Part for Prompt {
     }
 
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line> {
-        if let Some(review) = &self.review {
-            return review.lines(cx);
-        }
         let me = self.me.as_deref();
         // The text cursor stands where the keys go, and in the list of models they move the
         // highlight.
         let typing = matches!(self.under, Under::Nothing | Under::Names { .. });
+        let typing = typing && self.review.is_none();
         let field = Cx {
             focused: cx.focused && typing,
             ..*cx
@@ -1875,12 +1888,17 @@ impl Part for Prompt {
         let spoken = self.voice.shown(&self.field);
         let shown = spoken.as_ref().unwrap_or(&self.field);
         let mut lines = shown.lines("prompt", HINT, &field);
-        if let Under::OpenRouter(search, _) = &self.under {
-            // [prompt.models] The draft stays in view above the search.
+        let instead = match (&self.review, &self.under) {
+            (Some(review), _) => Some(review.lines(cx)),
+            (None, Under::OpenRouter(search, _)) => Some(search.lines(cx)),
+            _ => None,
+        };
+        if let Some(rows) = instead {
+            // [prompt.models] The draft stays in view above them.
             if shown.is_empty() {
                 lines.clear();
             }
-            lines.extend(search.lines(cx));
+            lines.extend(rows);
             return lines;
         }
         let news = self.news(home, cx).map(|news| news.lines(cx));

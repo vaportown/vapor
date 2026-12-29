@@ -4928,7 +4928,7 @@ fn new_sessions_changes_one_client_and_cancel_keeps_the_prompt() {
 #[test]
 fn a_clipped_confirmation_waits_until_the_model_and_payer_are_visible() {
     let mut home = sample::connections();
-    home.choices.connections[0].model = "large-model-name-".repeat(7);
+    home.choices.connections[0].model = "large-model-name-".repeat(9);
     home.choices.connections[0].payer = "Accounting operations and infrastructure budget".into();
     let mut screen = opened(home, false, 40, 12);
     screen.input(Input::Paste("keep this draft".into()), 1_000);
