@@ -805,14 +805,20 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     }
     let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
     // The heading says the same of each client. A login that the forecast leaves out can have
-    // some left.
-    let counted = |login: &Login| {
-        let separate = files(login) == Some(Files::Separate);
-        is_usable(login) && week(login).is_some() && !login.by_name && !separate
+    // some left at that time, unless one of its limits is full until later.
+    let at = match usage.outlook {
+        Outlook::Depleted { at, .. } => at,
+        _ => cx.now,
     };
+    let counted = |login: &Login| {
+        let works = is_usable(login) || login.state == LoginState::Empty;
+        let separate = files(login) == Some(Files::Separate);
+        works && week(login).is_some() && !login.by_name && !separate
+    };
+    let full = |limit: &Window| limit.left == 0 && limit.resets.is_some_and(|back| back > at);
     let empty = |login: &Login| {
-        let none = limit(login).is_some_and(|limit| limit.left == 0);
-        counted(login) || login.state == LoginState::Empty || none
+        let mut limits = week(login).into_iter().chain(five_hours(login));
+        counted(login) || limits.any(full)
     };
     let says = match says.strip_prefix("Empty") {
         Some(rest) if usage.logins.iter().all(empty) => format!("All empty{rest}"),
