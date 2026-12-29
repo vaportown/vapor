@@ -316,7 +316,13 @@ fn need(
             Shown::Pressed => return None,
             Shown::Nothing if hint.is_some() => {
                 need.kind = NeedKind::CheckSession;
-                need.text = vapor_proto::CLIENT_DIALOG.into();
+                // [queue.unsure] A model picker and an approval menu can
+                // carry the same status. Only the live menu identifies an approval.
+                need.text = match hint {
+                    Some(vapor_proto::CLIENT_CHOICES) => vapor_proto::CLIENT_CHOICES,
+                    _ => vapor_proto::CLIENT_DIALOG,
+                }
+                .into();
             }
             Shown::Nothing => {}
         }

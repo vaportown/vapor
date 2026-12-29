@@ -44,6 +44,20 @@ pub(crate) struct Menus {
     moves: watch::Sender<u64>,
 }
 
+/// [queue.unsure] Check the deadline even if the task that owns the
+/// connection has not yet run its timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PollId {
+    number: u64,
+    until: Instant,
+}
+
+impl PollId {
+    fn live(self) -> bool {
+        Instant::now() < self.until
+    }
+}
+
 /// What the wrapper of one session said last.
 #[derive(Debug)]
 struct Wrapper {
@@ -54,7 +68,7 @@ struct Wrapper {
     registration: Option<u128>,
     menu: Option<Menu>,
     /// Its newest report, which is the only one that waits.
-    report: u64,
+    report: PollId,
     asked: Option<Asked>,
     /// A lost confirmation must never make the same menu answerable again.
     last_sent: Option<u64>,
@@ -69,6 +83,9 @@ impl Wrapper {
     }
 
     fn offer(&self) -> Option<(&Menu, String)> {
+        if !self.report.live() {
+            return None;
+        }
         let menu = self.unanswered()?;
         Some((menu, format!("{:032x}-{}", self.registration?, menu.id)))
     }
@@ -140,20 +157,23 @@ impl Menus {
     }
 
     #[cfg(test)]
-    fn take(&self, session: &str, pid: u32, report: Report) -> (u64, bool) {
+    fn take(&self, session: &str, pid: u32, report: Report) -> (PollId, bool) {
         self.take_with(session, pid, report, |_| Ok(()))
     }
 
-    /// Takes in a report. Returns its number, and whether the person's screen changes.
+    /// Takes in a report. Returns its poll and whether the person's screen changes.
     fn take_with(
         &self,
         session: &str,
         pid: u32,
         report: Report,
         save: impl FnOnce(bool) -> Result<(), String>,
-    ) -> (u64, bool) {
+    ) -> (PollId, bool) {
         let mut sessions = self.lock();
-        let number = self.moved();
+        let poll = PollId {
+            number: self.moved(),
+            until: Instant::now() + HOLD,
+        };
         let mut known = sessions
             .remove(session)
             .filter(|w| w.pid == pid && w.instance == report.instance)
@@ -162,12 +182,13 @@ impl Menus {
                 instance: report.instance,
                 registration: registration(),
                 menu: None,
-                report: 0,
+                report: poll,
                 asked: None,
                 last_sent: None,
                 pressed: None,
             });
-        let mut changed = known.menu != report.menu;
+        let mut changed =
+            known.menu != report.menu || (known.menu.is_some() && !known.report.live());
         // A confirmation before dispatch cancels the waiting answer. It cannot prove
         // that the wrapper pressed the choice this person made.
         let mut confirmed = None;
@@ -189,7 +210,7 @@ impl Menus {
             let _ = lost.done.send(false);
         }
         known.menu = report.menu;
-        known.report = number;
+        known.report = poll;
         sessions.retain(|_, w| w.menu.is_some() || w.asked.is_some() || w.settles());
         sessions.insert(session.to_owned(), known);
         drop(sessions);
@@ -201,15 +222,15 @@ impl Menus {
             }
             let _ = asked.done.send(pressed);
         }
-        (number, changed)
+        (poll, changed)
     }
 
-    /// What to say to report `number`, or `None` while it has nothing to hear.
-    fn reply(&self, session: &str, number: u64) -> Option<Reply> {
+    /// What to say to this poll, or `None` while it has nothing to hear.
+    fn reply(&self, session: &str, poll: PollId) -> Option<Reply> {
         let mut sessions = self.lock();
         let Some(wrapper) = sessions
             .get_mut(session)
-            .filter(|w| w.report == number && w.menu.is_some())
+            .filter(|w| w.report == poll && poll.live() && w.menu.is_some())
         else {
             return Some(Reply::default());
         };
@@ -301,6 +322,28 @@ pub(super) fn registration() -> Option<u128> {
     Some(u128::from_le_bytes(bytes))
 }
 
+/// [queue.changed] A closed connection can withdraw only its own offer.
+/// A choice the wrapper took can get its receipt after the poll ends.
+struct Poll {
+    state: DaemonState,
+    session: String,
+    id: PollId,
+}
+
+impl Drop for Poll {
+    fn drop(&mut self) {
+        let mut sessions = self.state.notifications().menus.lock();
+        if let Some(wrapper) = sessions.get_mut(&self.session)
+            && wrapper.report == self.id
+            && wrapper.unanswered().is_some()
+        {
+            wrapper.menu = None;
+            drop(sessions);
+            touch(&self.state);
+        }
+    }
+}
+
 /// `POST /v2/permission-menu/timed`: a wrapper says which menu its client shows, and waits for the
 /// answer. A wrapper takes 404 for an earlier daemon without this route, so nothing here
 /// answers with it.
@@ -323,7 +366,7 @@ pub(crate) async fn report(
     }
     let (reader, peer) = (state.clone(), peer.map(|p| p.0.0));
     let id = report.session_id.clone();
-    let (session, number, changed) = crate::blocking::run(move || {
+    let poll = crate::blocking::run(move || {
         let _report = reader.report_lock();
         let (session, pid) = wrapper(&reader, &id, peer)?;
         let save = |allow| {
@@ -338,11 +381,20 @@ pub(crate) async fn report(
             }
             Ok(())
         };
-        let (number, changed) = reader
+        let (id, changed) = reader
             .notifications()
             .menus
             .take_with(&session, pid, report, save);
-        Some((session, number, changed))
+        drop(_report);
+        if changed {
+            touch(&reader);
+        }
+        // The HTTP call can be cancelled while this job is running.
+        Some(Poll {
+            state: reader,
+            session,
+            id,
+        })
     })
     .await
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -351,13 +403,9 @@ pub(crate) async fn report(
     let menus = &state.notifications().menus;
     let mut moves = menus.moves.subscribe();
     let mut closing = state.event_log().closing();
-    let until = Instant::now() + HOLD;
-    if changed {
-        touch(&state);
-    }
     loop {
         moves.borrow_and_update();
-        if let Some(reply) = menus.reply(&session, number) {
+        if let Some(reply) = menus.reply(&poll.session, poll.id) {
             if reply.answer.is_some() {
                 touch(&state);
             }
@@ -366,7 +414,7 @@ pub(crate) async fn report(
         let waited = tokio::select! {
             biased;
             _ = closing.wait_for(|closing| *closing) => false,
-            moved = timeout_at(until, moves.changed()) => moved.is_ok(),
+            moved = timeout_at(poll.id.until, moves.changed()) => moved.is_ok(),
         };
         if !waited {
             return Ok(Json(Reply::default()));
@@ -423,6 +471,30 @@ mod tests {
             panic!("expected a permission menu");
         };
         seen
+    }
+
+    // [queue.changed] A timer can wake after its deadline. Neither the
+    // screen nor the wrapper can use the menu in between.
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_permission_menu_cannot_collect_a_choice() {
+        let menus = Menus::default();
+        let show = || says(menu(1, "Run cargo test"), None);
+        let (number, _) = menus.take("t", 7, show());
+        let seen = shown_id(&menus);
+        let tick = Duration::from_millis(1);
+        tokio::time::advance(HOLD - tick).await;
+        let person = menus.press("t", &seen, true);
+        let wrapper = async {
+            tokio::time::advance(tick).await;
+            assert_eq!(menus.shown("t", Some(7)), Shown::Nothing);
+            assert_eq!(answer(menus.reply("t", number)), None);
+        };
+        assert_eq!(tokio::join!(person, wrapper).0, Delivery::NotPressed);
+        let began = Instant::now();
+        assert_eq!(menus.press("t", &seen, false).await, Delivery::NotPressed);
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        assert!(menus.take("t", 7, show()).1);
+        assert_eq!(shown_id(&menus), seen);
     }
 
     #[tokio::test(start_paused = true)]

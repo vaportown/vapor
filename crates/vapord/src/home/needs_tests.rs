@@ -185,8 +185,9 @@ fn labels(reply: &wire::Reply) -> Vec<&str> {
 async fn session_summary_does_not_turn_a_dialog_into_a_question() {
     let state = state();
     session(&state, "s1").await;
-    use vapor_proto::{CLIENT_DIALOG, CLIENT_QUESTION};
+    use vapor_proto::{CLIENT_CHOICES, CLIENT_DIALOG, CLIENT_QUESTION};
     for (message, hint) in [
+        ("Open the session to review the choices.", CLIENT_CHOICES),
         ("Waiting for your answer", CLIENT_DIALOG),
         ("A question is waiting for you.", CLIENT_QUESTION),
         ("Check the session for a request", CLIENT_DIALOG),
@@ -195,7 +196,7 @@ async fn session_summary_does_not_turn_a_dialog_into_a_question() {
         (CLIENT_DIALOG, CLIENT_DIALOG),
         (CLIENT_QUESTION, CLIENT_QUESTION),
     ] {
-        for kind in [AttentionKind::Question, AttentionKind::Permission] {
+        for kind in [AttentionKind::Permission, AttentionKind::Question] {
             client_prompt(&state, "s1", kind, message, 1);
             let home = crate::home::read(&state);
             let prompt = &home.needs[0];
@@ -203,10 +204,10 @@ async fn session_summary_does_not_turn_a_dialog_into_a_question() {
             assert_eq!(prompt.reply, wire::Reply::Pane);
             assert_eq!(
                 prompt.text,
-                if kind == AttentionKind::Question {
-                    hint
-                } else {
+                if kind == AttentionKind::Permission && hint == CLIENT_QUESTION {
                     CLIENT_DIALOG
+                } else {
+                    hint
                 }
             );
             assert_eq!(home.sessions[0].summary, "");
@@ -234,6 +235,26 @@ async fn session_summary_drops_the_previous_prompt_when_work_resumes() {
     assert_eq!(resumed.sessions[0].summary, "");
 }
 
+// [queue.unsure] A wrapper can go away instead of renewing its permission menu.
+#[tokio::test(start_paused = true)]
+async fn an_expired_permission_menu_leaves_only_the_session_prompt() {
+    let state = state();
+    session(&state, "s1").await;
+    let (token, _) = state.tokens().issue("s1", "report").unwrap().unwrap();
+    prompts(&state, "s1", Some(vapor_proto::CLIENT_CHOICES));
+    let generic = read(&state);
+    let menu = shows(Some((1, "Run cargo test")), None);
+    let (status, reply) = post(&state, wrapper(), &token, menu::PATH, &menu).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        serde_json::from_slice::<menu::Reply>(&reply)
+            .unwrap()
+            .answer
+            .is_none()
+    );
+    assert_eq!(read(&state), generic);
+}
+
 #[tokio::test]
 async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     let state = state();
@@ -251,17 +272,36 @@ async fn a_prompt_gets_its_answer_through_its_own_wrapper() {
     assert_eq!(blind.unwrap_err().0, Refusal::Changed);
 
     // [queue.unsure] Some wrappers use a permission report for any menu.
-    prompts(&state, "s1", Some("Waiting for your answer"));
+    prompts(&state, "s1", Some(vapor_proto::CLIENT_CHOICES));
     let generic = read(&state).remove(0);
     assert_eq!(generic.kind, NeedKind::CheckSession);
     assert_eq!(generic.reply, wire::Reply::Pane);
-    assert!(!generic.text.contains("your answer"));
+    assert_eq!(generic.text, vapor_proto::CLIENT_CHOICES);
 
     let shown = shows(Some((1, "Run git push")), None);
     // An older wrapper ignores an expiry field. Leave its menu in the pane.
     let (status, _) = post(&state, wrapper(), &token, "/v2/permission-menu", &shown).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(read(&state)[0].reply, wire::Reply::Pane);
+    // [queue.unsure] The terminal can keep the menu open after the call drops.
+    let mut first = Box::pin(post(&state, wrapper(), &token, menu::PATH, &shown));
+    let old = tokio::select! {
+        _ = &mut first => panic!("the menu ended before an answer"),
+        items = until(&state, |ns| ns[0].reply != wire::Reply::Pane) => items,
+    };
+    let wake = state.home_signal().subscribe();
+    drop(first);
+    assert_eq!(read(&state), [generic]);
+    assert!(wake.has_changed().unwrap());
+    let stale = answer(
+        &state,
+        old[0].id.clone(),
+        old[0].seen.clone(),
+        Given::One(ALLOW.into()),
+    );
+    assert_eq!(stale.await, Err(No::new(Refusal::Changed, CHANGED)));
+
+    // The wrapper reports the same menu again.
     let held = post(&state, wrapper(), &token, menu::PATH, &shown);
     let person = async {
         let mut needs = until(&state, |needs| needs[0].reply != wire::Reply::Pane).await;
@@ -344,6 +384,9 @@ async fn a_request_says_why_vapor_left_it_to_the_person() {
     let second = menu(2, "Run ls ~/Documents");
     let needs = until(&state, shows_menu("Run ls ~/Documents")).await;
     assert_eq!(why(&needs), (None, false));
+    // [queue.changed] Finishing the older call must leave its replacement alone.
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+    assert_eq!(read(&state), needs);
     let third = menu(3, "rm -rf\n  ~/Documents");
     let needs = until(&state, shows_menu("rm -rf\n  ~/Documents")).await;
     assert_eq!(why(&needs), deletes);
@@ -354,7 +397,7 @@ async fn a_request_says_why_vapor_left_it_to_the_person() {
     std::fs::write(settings.join("approvals.json"), r#"{"mode": "off"}"#).unwrap();
     assert_eq!(hook(&token).await, StatusCode::OK);
     until(&state, |needs| why(needs) == (None, false)).await;
-    for report in [first, second, third] {
+    for report in [second, third] {
         report.abort();
     }
 }

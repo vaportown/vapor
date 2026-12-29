@@ -1288,6 +1288,18 @@ fn notification_context_can_point_out_a_decision_but_cannot_offer_an_answer() {
     home.recent[0].moments[0].text = message;
     home.needs[0].text = vapor_proto::CLIENT_QUESTION.into();
     assert!(preview(&home).contains("Possible question"));
+    // [queue.unsure] A menu can be a model picker. A question in
+    // the last update does not identify what the menu is for.
+    home.needs[0].text = vapor_proto::CLIENT_CHOICES.into();
+    let menu = preview(&home);
+    assert!(
+        menu.contains("review the choices") && menu.contains("Read message"),
+        "{menu}"
+    );
+    assert!(
+        !menu.contains("Possible question") && !menu.contains("Allow once"),
+        "{menu}"
+    );
     home.needs[0].text = "Run the checks again?".into();
     assert!(!preview(&home).contains("Possible question"));
     let mut older = home.recent[0].moments[0].clone();

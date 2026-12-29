@@ -967,9 +967,10 @@ pub enum LineKind {
 /// [queue.unsure] The generic status for a client prompt without its text.
 /// Older wrappers used the same words for menus and questions.
 pub fn client_prompt_hint(message: &str) -> Option<&'static str> {
-    use crate::{CLIENT_DIALOG, CLIENT_QUESTION};
+    use crate::{CLIENT_CHOICES, CLIENT_DIALOG, CLIENT_QUESTION};
     match message.trim() {
         "A question is waiting for you." | CLIENT_QUESTION => Some(CLIENT_QUESTION),
+        CLIENT_CHOICES => Some(CLIENT_CHOICES),
         "" | "Waiting for your answer" | "Check the session for a request" | CLIENT_DIALOG => {
             Some(CLIENT_DIALOG)
         }
