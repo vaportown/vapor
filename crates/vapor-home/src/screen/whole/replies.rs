@@ -65,6 +65,7 @@ fn pinned(idle: bool, cols: u16) -> Screen {
     } else {
         SessionState::Working
     };
+    session.archive_revision = idle.then_some(7);
     let mut screen = opened(home, true, cols, 23);
     screen.frame();
     screen.read_session("s0".into());
@@ -84,6 +85,188 @@ fn control(screen: &mut Screen, letter: char, ms: u64) -> Vec<Effect> {
     );
     screen.frame();
     screen.effects()
+}
+
+// [sessions.open] [screen.widths] [screen.tap]
+#[test]
+fn archive_from_detail_closes_only_the_selected_session_without_opening_rex() {
+    for cols in [30, 40, 60, 80, 92, 120, 219, 240] {
+        let mut screen = opened(sample::busy(), true, cols, 26);
+        screen.frame();
+        screen.read_session("s5".into());
+        assert!(tap_words(screen.frame(), "Archive").is_none());
+        offer(&mut screen, offered("s5", true), 100);
+        let shown = text(&mut screen);
+        let tap = tap_words(screen.frame(), "Archive").unwrap_or_else(|| panic!("{cols}\n{shown}"));
+        assert!(
+            shown.contains("Back") && shown.contains("Rex"),
+            "{cols}\n{shown}"
+        );
+        screen.effects();
+        screen.input(tap, 1000);
+        let effects = screen.effects();
+        let [Effect::Ask(number, HomeRequest::ArchivePane { session, seen })] = &effects[..] else {
+            panic!("{cols}: {effects:?}\n{shown}");
+        };
+        assert_eq!((session.as_str(), *seen), ("s5", 5));
+        screen.daemon(FromDaemon::Reply(*number, HomeReply::Done), 1200);
+        assert_eq!(screen.reading_session(), None);
+    }
+}
+
+fn archive_key(screen: &mut Screen, ms: u64) -> Option<(u64, u64)> {
+    control(screen, 'a', ms).into_iter().find_map(|e| match e {
+        Effect::Ask(n, HomeRequest::ArchivePane { seen, .. }) => Some((n, seen)),
+        _ => None,
+    })
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn archive_from_detail_waits_for_a_visible_pane_and_for_confirmation() {
+    let mut home = sample::busy();
+    let mut screen = opened(home.clone(), true, 60, 26);
+    screen.frame();
+    screen.read_session("s5".into());
+    screen.frame();
+    offer(&mut screen, offered("s5", true), 100);
+    assert!(text(&mut screen).contains("Ctrl+A Archive"));
+    let old_tap = tap_words(screen.frame(), "Archive").unwrap();
+    let changed = home.sessions.iter_mut().find(|s| s.id == "s5").unwrap();
+    changed.archive_revision = Some(123);
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            sessions: vec![changed.clone()],
+            ..HomeChange::default()
+        }))),
+        1000,
+    );
+    screen.frame();
+    screen.effects();
+    screen.input(old_tap, 1001);
+    assert!(
+        !screen
+            .effects()
+            .iter()
+            .any(|e| matches!(e, Effect::Ask(_, HomeRequest::ArchivePane { .. })))
+    );
+    assert_eq!(archive_key(&mut screen, 1100), None);
+    let (number, seen) = archive_key(&mut screen, 1500).unwrap();
+    assert_eq!(seen, 123);
+    assert!(text(&mut screen).contains("Archiving"));
+    assert_eq!(archive_key(&mut screen, 2100), None);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Reconnecting".into(),
+            stuck: true,
+        },
+        2150,
+    );
+    screen.frame();
+    screen.daemon(
+        FromDaemon::Reply(
+            number,
+            HomeReply::Refused {
+                why: Refusal::Rex,
+                say: "Rex couldn’t verify the pane belongs to this session. Check Rex.".into(),
+            },
+        ),
+        2200,
+    );
+    screen.daemon(all(home.clone()), 2300);
+    assert_eq!(screen.reading_session(), Some("s5"));
+    assert!(text(&mut screen).contains("Check Rex"));
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    screen.settle(2301);
+    assert!(
+        !screen
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Ask(_, HomeRequest::ArchivePane { .. })))
+    );
+    offer(&mut screen, offered("s5", true), 2350);
+    let (retry, _) = archive_key(&mut screen, 2800).unwrap();
+    home.sessions.retain(|s| s.id != "s5");
+    screen.daemon(all(home), 3000);
+    screen.daemon(FromDaemon::Reply(retry, HomeReply::Done), 3100);
+    assert_eq!(screen.reading_session(), None);
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn archive_from_detail_protects_drafts_and_leaves_another_reader_alone() {
+    let mut screen = pinned(true, 40);
+    assert!(tap_words(screen.frame(), "Archive").is_some());
+    press(&mut screen, Code::Char('d'), 1000);
+    assert_eq!(archive_key(&mut screen, 1600), None);
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    // With text, Ctrl+A moved the cursor before the first character.
+    press(&mut screen, Code::Backspace, 1620);
+    assert!(screen.replies.editing());
+    press(&mut screen, Code::End, 1650);
+    press(&mut screen, Code::Backspace, 1700);
+    let (number, _) = archive_key(&mut screen, 2200).unwrap();
+    press(&mut screen, Code::Esc, 2300);
+    screen.read_session("s5".into());
+    screen.input(Input::Paste("Draft for the next session".into()), 2400);
+    screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 2500);
+    assert_eq!(screen.reading_session(), Some("s5"));
+    assert!(text(&mut screen).contains("Draft for the next session"));
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn archive_from_detail_preserves_text_typed_before_the_close_receipt() {
+    let mut screen = pinned(true, 120);
+    let (number, _) = archive_key(&mut screen, 1000).unwrap();
+    screen.input(Input::Paste("Keep these words".into()), 1200);
+    assert!(actions(press(&mut screen, Code::Enter, 1800)).is_empty());
+    screen.daemon(all(Home::empty()), 2200);
+    screen.daemon(FromDaemon::Reply(number, HomeReply::Done), 2300);
+    assert!(text(&mut screen).contains("Keep these words"));
+}
+
+// [sessions.open] [screen.guard]
+#[test]
+fn archive_from_detail_rejects_busy_or_disconnected_sessions() {
+    use vapor_proto::home::TurnEnd;
+    let mut screen = pinned(true, 80);
+    screen.settle(2200);
+    offer(&mut screen, offered("s0", false), 2250);
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    assert_eq!(archive_key(&mut screen, 2800), None);
+    let mut screen = pinned(true, 80);
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Reconnecting".into(),
+            stuck: true,
+        },
+        1000,
+    );
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    assert_eq!(archive_key(&mut screen, 1600), None);
+    let mut home = sample::busy();
+    home.needs.clear();
+    for (step, (state, end, revision)) in [
+        (SessionState::Done, None, None),
+        (SessionState::Done, Some(TurnEnd::Input), Some(7)),
+        (SessionState::Done, Some(TurnEnd::Landing), Some(7)),
+        (SessionState::Working, None, Some(7)),
+        (SessionState::NeedsYou, None, Some(7)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let row = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
+        row.state = state;
+        row.turn_end = end;
+        row.archive_revision = revision;
+        let ms = 2000 + step as u64 * 1000;
+        screen.daemon(all(home.clone()), ms);
+        assert!(tap_words(screen.frame(), "Archive").is_none());
+        assert_eq!(archive_key(&mut screen, ms + 500), None);
+    }
 }
 
 fn receipt(screen: &mut Screen, number: u64, request_id: &str, phase: Phase, ms: u64) {
@@ -189,6 +372,12 @@ fn session_detail_changes_and_invalid_text_cannot_send_or_start_work() {
     for bad in ["@team", "/exit", "one\ntwo", &"界".repeat(170)] {
         let mut screen = pinned(true, 80);
         screen.input(Input::Paste(bad.into()), 1100);
+        // A draft reports only its session ID. Enter must produce no request.
+        screen.frame();
+        screen.settle(1300);
+        assert!(screen.effects().iter().all(|e| matches!(e,
+            Effect::Ask(_, HomeRequest::Look { drafts, detail: true, .. }) if drafts == &["s0"]
+        )));
         assert!(
             !press(&mut screen, Code::Enter, 2000)
                 .iter()
@@ -300,6 +489,8 @@ fn session_detail_voice_finishes_in_the_editor() {
     voice.say(r#"{"is":"listening"}"#);
     voice.say(r#"{"is":"draft","text":"Try"}"#);
     screen.learned(1100);
+    assert!(tap_words(screen.frame(), "Archive").is_none());
+    assert_eq!(archive_key(&mut screen, 1600), None);
     assert!(actions(press(&mut screen, Code::Enter, 1800)).is_empty());
     voice.say(r#"{"is":"words","text":"Try this."}"#);
     voice.say(r#"{"is":"over"}"#);
@@ -911,12 +1102,42 @@ fn changes_cannot_turn_the_answer_into_an_editor_or_act_on_a_new_revision() {
     }
 }
 
+// [sessions.open] [screen.fast] A second reader can archive as soon as this one edits.
+#[test]
+fn archive_from_detail_reports_draft_boundaries_without_waiting_for_a_hover() {
+    let mut screen = pinned(true, 60);
+    let drafts = |effects: Vec<Effect>| {
+        effects.into_iter().find_map(|e| match e {
+            Effect::Ask(
+                _,
+                HomeRequest::Look {
+                    drafts,
+                    detail: true,
+                    ..
+                },
+            ) => Some(drafts),
+            _ => None,
+        })
+    };
+    let mut type_key = |key, ms| drafts(press(&mut screen, key, ms));
+    assert_eq!(type_key(Code::Char('a'), 1000), Some(vec!["s0".into()]));
+    assert_eq!(type_key(Code::Char('b'), 1200), None);
+    assert_eq!(type_key(Code::Backspace, 1400), None);
+    assert_eq!(type_key(Code::Backspace, 1600), Some(Vec::new()));
+}
+
 // [sessions.open] A draft still protects its session after leaving detail.
 #[test]
 fn an_unsent_reply_reports_only_the_id_across_navigation() {
-    let mut screen = pinned(true, 60);
+    // Another reader may see Idle before this one has heard the turn ended.
+    let mut screen = pinned(false, 60);
     screen.input(Input::Paste("Private draft".into()), 1000);
     screen.frame();
+    screen.settle(1200);
+    assert!(screen.effects().iter().any(|effect| matches!(effect,
+        Effect::Ask(_, HomeRequest::Look { drafts, detail: true, .. })
+            if drafts == &["s0"]
+    )));
     screen.input(Input::Key(Key::plain(Code::Esc)), 1300);
     screen.frame();
     screen.settle(2000);
