@@ -1859,6 +1859,9 @@ mod tests {
                     assert_eq!(screen.claude_writes_elsewhere(), says, "{drawn:?}");
                     screen.feed(b"\x1b[?2026h");
                     assert!(!screen.claude_writes_elsewhere(), "half a frame: {drawn:?}");
+                    let mut resized = open_agent(last, drawn, &status);
+                    resized.resize(16, 79);
+                    assert!(!resized.claude_writes_elsewhere(), "cut rows: {drawn:?}");
                 }
             }
         }
