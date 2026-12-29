@@ -1989,7 +1989,9 @@ mod tests {
                     // It isn't the conversation's editor all the same.
                     assert!(screen.claude_writes_elsewhere(), "{words:?}");
                     assert!(screen.claude_lists_agents(), "{words:?}");
-                    assert!(!shows_draft(claude, &screen), "{words:?} {notice:?}");
+                    // Without a limit, the hint stays there, because nobody may type over it.
+                    let hinted = shows_draft(claude, &screen);
+                    assert_eq!(hinted, notice.is_empty(), "{words:?} {notice:?}");
                     let rows = crate::client_rows(claude, &screen);
                     assert!(
                         !crate::menu_waits(claude, &rows, 80),
@@ -2006,12 +2008,28 @@ mod tests {
                         assert!(!unsure.claude_lists_agents(), "{words:?}");
                     }
                 }
+                // The open agent works. Its turn is no reason to move, and it shows that the keys
+                // from before opened the agent. They chose nothing at a limit.
+                let works = "✶ Looking… (11s · ↓ 19 tokens)";
+                let works = in_the_list(works, &hint(words), notice, '⏺');
+                assert_eq!(
+                    classify_claude_code(&works),
+                    ClaudeCodeState::Working,
+                    "{words:?} {notice:?}"
+                );
+                assert!(!has_empty_working_composer(claude, &works), "{words:?}");
+                if says == Some(ClaudeLimitNotice::Refusal) {
+                    assert_eq!(works.claude_limit_notice(), None, "{words:?}");
+                }
+                // With the cursor in the editor instead, the screen says the same.
+                for listed in [works, in_the_list(DONE, &hint(words), notice, '⏺')] {
+                    let mut editor = listed.clone();
+                    editor.feed(b"\r \x1b[6;3H");
+                    assert!(!editor.claude_lists_agents() && listed.claude_lists_agents());
+                    let rows = |screen| crate::client_rows(claude, screen);
+                    assert_eq!(rows(&listed), rows(&editor), "{words:?} {notice:?}");
+                }
             }
-            // The open agent works. Its turn is no reason to move.
-            let works = in_the_list("✶ Looking… (11s · ↓ 19 tokens)", &hint(words), LIMIT, '⏺');
-            assert_eq!(classify_claude_code(&works), ClaudeCodeState::Working);
-            assert_eq!(works.claude_limit_notice(), None, "{words:?}");
-            assert!(!has_empty_working_composer(claude, &works), "{words:?}");
         }
         // No agent is open, somebody's words stand in the editor, or they could be somebody's.
         let hint_and_more = format!("{} now", hint("Message @reviewer…"));

@@ -1058,26 +1058,26 @@ fn words_from(
 /// one it is. Two kinds stay, because nobody may type there for the conversation: a message that
 /// comes back, and the hint of an editor that writes to somebody else. Once a limit has stopped the
 /// session, nothing is lost in that one either, and [`crate::VtScreen::claude_writes_elsewhere`]
-/// tells it apart. The cursor can be in the list of agents then. Its mark there belongs to no menu.
+/// tells it apart. The cursor can be in the list of agents under that editor. Its mark there belongs
+/// to no menu, so the screen reads as it does with the cursor in the editor.
 pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
     let mut lines = screen.visible_lines();
-    let limited = || {
-        composer_bounds(&lines)
-            .is_some_and(|(top, bottom, _)| live_notice(&lines, top, bottom).is_some())
-    };
-    let ours = |words: &str| {
-        !begin_like(words, &COMES_BACK) && (!begin_like(words, &ELSEWHERE) || limited())
+    let limited = |lines: &[String]| {
+        composer_bounds(lines)
+            .is_some_and(|(top, bottom, _)| live_notice(lines, top, bottom).is_some())
     };
     if let Some((row, at)) = own_words(screen, &lines) {
-        if ours(&lines[row][at..]) {
+        let words = &lines[row][at..];
+        if !begin_like(words, &COMES_BACK) && (!begin_like(words, &ELSEWHERE) || limited(&lines)) {
             lines[row].truncate(at);
         }
     } else if let Some((row, at)) = words_above_list(screen, &lines)
         && begin_like(&lines[row][at..], &ELSEWHERE)
-        && limited()
     {
+        if limited(&lines) {
+            lines[row].truncate(at);
+        }
         let listed = screen.cursor().0;
-        lines[row].truncate(at);
         lines[listed] = lines[listed].replacen(POINTERS, " ", 1);
     }
     lines

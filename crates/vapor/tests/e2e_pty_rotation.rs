@@ -9387,17 +9387,18 @@ perl -0777 -MIO::Select -e '
         Vec<PoolEvent>,
         Vec<(String, Option<String>)>,
     ) {
-        run_claude_pool_and_report(config, harnesses, None, |_| {})
+        run_claude_pool_and_report(config, harnesses, None, &[], |_, _| {})
     }
 
-    /// The same, with what the session reports about its limits. The last login can join once a
-    /// file exists.
+    /// The same, with what the session reports. The last login can join once a file exists. The
+    /// person presses each of the `keys` when its text shows.
     #[allow(clippy::type_complexity)]
     fn run_claude_pool_and_report(
         config: RunnerConfig,
         harnesses: &[(&str, &Path, &Path)],
         joins: Option<PathBuf>,
-        report: impl Fn(vapor_proto::LimitProgress) + Send + Sync + 'static,
+        keys: &[(&'static str, &'static [u8])],
+        report: impl Fn(&PoolEvent, Option<vapor_proto::LimitProgress>) + Send + Sync + 'static,
     ) -> (
         Result<vapor::SessionOutcome, String>,
         String,
@@ -9431,6 +9432,13 @@ perl -0777 -MIO::Select -e '
         let seen = Arc::clone(&spawned);
         let (events, sink) = event_log();
         let host_out = SharedBuf::default();
+        let (tx, typed) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: host_out.clone(),
+            cues: keys.iter().copied().collect(),
+            tx,
+            signal: None,
+        };
         let outcome = PtySessionRunner::new(config, pool)
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = scripts
@@ -9441,9 +9449,7 @@ perl -0777 -MIO::Select -e '
                 spec
             })
             .with_report_callback(move |event, progress| {
-                if let Some(progress) = progress {
-                    report(progress);
-                }
+                report(&event, progress);
                 sink(event);
             })
             .with_spawn_callback(move |_, _, account, native| {
@@ -9451,7 +9457,7 @@ perl -0777 -MIO::Select -e '
                     .unwrap()
                     .push((account.0.clone(), native.map(str::to_owned)));
             })
-            .run_with_writer(host_out.clone(), None);
+            .run_with_writer(host, (!keys.is_empty()).then_some(typed));
         let events = events.lock().unwrap().clone();
         let spawned = spawned.lock().unwrap().clone();
         (outcome, host_out.as_string(), events, spawned)
@@ -14230,6 +14236,10 @@ perl -0777 -e '
         history: &'a [serde_json::Value],
         /// Where the client works by then, below the launch folder.
         folder: Option<&'a str>,
+        /// What the client does before it reaches its limit.
+        first: &'a str,
+        /// What the person presses, each when its text shows.
+        keys: &'a [(&'static str, &'static [u8])],
         /// What the client shows.
         screen: &'a str,
         /// Without it, the file has no row about the refusal.
@@ -14257,6 +14267,8 @@ perl -0777 -e '
             Self {
                 history,
                 folder: None,
+                first: "",
+                keys: &[],
                 screen: samples::CLAUDE_IDLE,
                 recorded: true,
                 status: "idle",
@@ -14305,7 +14317,7 @@ perl -0777 -e '
                 fs::write(dir.join(name), frame).unwrap();
             }
             let refusal = if self.recorded { "refuses" } else { "" };
-            let (status, then) = (self.status, self.then);
+            let (before_limit, status, then) = (self.first, self.status, self.then);
             let [first, limited, last] = ["first", "limited", "last"].map(|name| dir.join(name));
             write_executable_script(
                 &first,
@@ -14319,6 +14331,7 @@ log="$CLAUDE_CONFIG_DIR/projects/{slug}/$id.jsonl"
 refuses() {{ echo '{{"type":"assistant","timestamp":"'"$({STAMP})"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$log"; }}
 says() {{ echo '{{"pid":'$$',"sessionId":"'"$id"'","cwd":"{here}","status":"'"$1"'"}}' > "$CLAUDE_CONFIG_DIR/sessions/$$.json"; }}
 cat '{before}' > "$log"
+{before_limit}
 {refusal}
 says {status}
 cat '{screen}'
@@ -14363,13 +14376,25 @@ exit 8
                 );
             }
             let ended = Arc::new(AtomicBool::new(false));
-            let seen = Arc::clone(&ended);
+            let (seen, at_work) = (Arc::clone(&ended), dir.join("at-work"));
             let joins = self.between.map(|_| began);
             let (result, output, events, _) =
-                run_claude_pool_and_report(config, &pool, joins, move |facts| {
-                    seen.fetch_or(facts.first_answer_at_secs.is_some(), Ordering::SeqCst);
+                run_claude_pool_and_report(config, &pool, joins, self.keys, move |event, facts| {
+                    let answered = facts.is_some_and(|facts| facts.first_answer_at_secs.is_some());
+                    seen.fetch_or(answered, Ordering::SeqCst);
+                    if let PoolEvent::SessionStatus { activity, .. } = event
+                        && *activity == SessionActivity::Working
+                    {
+                        fs::write(&at_work, "").unwrap();
+                    }
                 });
             let outcome = result.unwrap();
+            // Nobody typed at the limit, so the session waits for nobody.
+            let waits = events.iter().find(|event| {
+                matches!(event, PoolEvent::SessionStatus { attention: Some(why), .. }
+                    if why.message.contains("your last key"))
+            });
+            assert!(waits.is_none(), "{waits:?}\n{output}");
             let moves = SwapEpoch(pool.len() as u64 - 1);
             assert_eq!(outcome.swap_epoch, moves, "{output}");
             assert_eq!(outcome.exit_code, 0, "{output}");
@@ -14547,6 +14572,42 @@ cat handoffs/* >> received 2>/dev/null || :
             assert_eq!(given, CONTINUE_PROMPT, "{label}");
             assert_eq!(limits, ["claude:a"], "{label}");
         }
+    }
+
+    // [limit.switch]
+    /// `↓ ↓ Enter` opens an agent at work, and the limit comes after its end. Those keys chose
+    /// nothing at the limit, so the session moves without the minute that Vapor leaves to somebody
+    /// who types there.
+    fn real_pty_claude_keys_that_opened_an_agent_hold_no_session_at_its_limit() {
+        let history = claude_turn("Look for an empty input.", 1);
+        let main = |status: &str, pointer: char, cursor: &str| {
+            let rule = "─".repeat(80);
+            format!(
+                "\x1b[2J\x1b[H⏺ The helper is looking.\r\n\r\n{rule}\r\n❯\u{a0}\r\n{rule}\r\n  \
+                 {status}\r\n\r\n{pointer} ⏺ main\r\n  ◯ general-purpose  Look for empty input   \
+                 3s · ↑ 17 tokens{cursor}"
+            )
+        };
+        let (done, works) = ("⏺ Found no empty input.", "✶ Looking… (11s · ↓ 19 tokens)");
+        let works = claude_open_agent("", true).replace(done, works);
+        // The client goes on once Vapor has seen the agent at work.
+        let first = format!(
+            "says busy\nstty raw -echo\nprintf '%s' '{}'\ndd bs=1 count=3 of=/dev/null 2>/dev/null\n\
+             printf '%s' '{}'\ndd bs=1 count=4 of=/dev/null 2>/dev/null\nrm -f at-work\nprintf '%s' '{works}'\n\
+             for i in $(seq 40); do [ -e at-work ] && break; sleep 0.05; done\nsleep 0.3",
+            main("? for shortcuts · ↓ to manage", ' ', "\x1b[4;3H"),
+            main("↑/↓ to select", '❯', "\x1b[8;1H"),
+        );
+        let screen = claude_open_agent(CLAUDE_LIMIT_BELOW, true);
+        let session = AtLimit {
+            first: &first,
+            keys: &[("↓ to manage", b"\x1b[B"), ("↑/↓ to select", b"\x1b[B\r")],
+            screen: &screen,
+            ..AtLimit::after(&history)
+        };
+        let (given, limits) = session.run("open-agent-keys");
+        assert_eq!(given, CONTINUE_PROMPT);
+        assert_eq!(limits, ["claude:a"]);
     }
 
     // [limit.switch]
@@ -18929,6 +18990,7 @@ exec perl -e '
         real_pty_claude_limit_after_a_long_turn_continues_the_unfinished_request,
         real_pty_claude_limit_while_working_on_a_message_from_vapor_continues_that_work,
         real_pty_claude_message_that_waits_in_the_client_goes_along_at_the_limit,
+        real_pty_claude_keys_that_opened_an_agent_hold_no_session_at_its_limit,
         real_pty_claude_limit_moves_a_session_whose_agent_is_open,
         real_pty_claude_words_of_an_old_limit_move_no_session_at_work_behind_an_open_agent,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
