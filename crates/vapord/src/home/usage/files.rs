@@ -399,7 +399,9 @@ fn uses(login: &AccountRecord, logins: &[AccountRecord], home: &Path) -> Option<
         let shares = files == Files::Shared;
         sharing::is_done(login.provider, &folder, Path::new(from), shares)
     };
-    (first.is_some() || !is_only).then(|| Uses {
+    // [usage.same-files] A separate login can resume guidance even after the
+    // last other login of this client has gone.
+    (first.is_some() || !is_only || files == Files::Separate).then(|| Uses {
         files,
         first,
         waits: login.shared_with().is_some_and(|from| !is_done(from)),
@@ -518,6 +520,7 @@ fn question(open: &Open, logins: &[AccountRecord], home: &Path) -> Option<Conten
         ));
     }
     body.push_str(" The change waits until no session runs there.");
+    body.push_str(" “Keep” leaves automatic switches and shared guidance on.");
     let login = one.then_some(&first.login.id);
     let mut content = item(login, title, body, Some("Use them"));
     if let Some(request) = &mut content.request

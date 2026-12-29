@@ -141,6 +141,70 @@ fn parse_preference(args: &[String]) -> Result<Plan, String> {
     ))
 }
 
+fn preference_report(
+    target: &str,
+    requested_base: Option<&str>,
+    reply: &Value,
+    session_read: bool,
+) -> Result<String, String> {
+    let url = reply["url"]
+        .as_str()
+        .and_then(landing_repository_url)
+        .ok_or("The daemon returned an invalid repository URL.")?;
+    let base = reply["base"]
+        .as_str()
+        .filter(|s| valid_base_ref(s))
+        .ok_or("The daemon returned an invalid branch.")?;
+    // A PR lookup gets its base and head from the forge. A repository lookup
+    // names an exact base and must never supply a commit for review.
+    let mismatch = "The reply does not match the requested repository and branch.";
+    let expected = match requested_base {
+        Some(branch) if branch == base && reply["head"].is_null() => target,
+        Some(_) => return Err(mismatch.into()),
+        None => target.rsplit_once("/pull/").ok_or(mismatch)?.0,
+    };
+    if landing_repository_url(expected).as_deref() != Some(url.as_str()) {
+        return Err(mismatch.into());
+    }
+    let preference = match reply.get("preference") {
+        Some(Value::Null) => "none",
+        Some(Value::String(value)) if LANDING_PREFERENCES.contains(&value.as_str()) => value,
+        _ => return Err("The daemon returned an unknown landing preference.".into()),
+    };
+    let mut report = format!("{url}  base {base}  preference {preference}");
+    if requested_base.is_none() {
+        let head = reply["head"]
+            .as_str()
+            .filter(|s| valid_sha(s))
+            .ok_or("The daemon returned no valid pull request head.")?;
+        report.push_str("\nHead ");
+        report.push_str(head);
+    }
+    if session_read {
+        report.push('\n');
+        report.push_str(match preference {
+            "local" => "Keep changes local. Do not push.",
+            "draft" => "Stop at a draft.",
+            "review" => "Get an independent review and leave the draft open.",
+            "checks" => "Run `vapor land --no-merge --wait <url>` and leave the pull request open.",
+            "merge" => "Request a merge only for the reviewed commit and base.",
+            _ if requested_base.is_none() => {
+                "Verify the reviewed commit and base before requesting a merge."
+            }
+            _ => "No saved stop applies to a push or draft here.",
+        });
+        if preference != "local" {
+            report.push_str(
+                " If standing permission covers this step, proceed without asking again.",
+            );
+        }
+        report.push_str(
+            " Respect stricter task and project limits. This lookup grants no permission.",
+        );
+    }
+    Ok(report)
+}
+
 fn parse(args: &[String]) -> Result<Plan, String> {
     if let [command, rest @ ..] = args
         && command == "preference"
@@ -661,7 +725,7 @@ fn registered(reply: &Value) -> String {
     let first = if landing["merge"] == false {
         if reply["created"] == false && forge.is_some() {
             format!(
-                "vapord is watching {url}. It queues no merge. After review and approval, use `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID."
+                "vapord is watching {url}. It queues no merge. After review, if authorized, use `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID."
             )
         } else {
             format!("vapord is watching {url}. It queues no merge.")
@@ -924,25 +988,11 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
             let body = json!({"url":url, "base":base, "preference":setting});
             let (_, reply) =
                 exchange(&client, "POST", "/v1/landings/preference", Some(&body)).await?;
-            let url = reply["url"]
-                .as_str()
-                .and_then(landing_repository_url)
-                .ok_or("The daemon returned an invalid repository URL.")?;
-            let base = reply["base"]
-                .as_str()
-                .filter(|s| valid_base_ref(s))
-                .ok_or("The daemon returned an invalid branch.")?;
-            let preference = match reply.get("preference") {
-                Some(Value::Null) => "none",
-                Some(Value::String(value)) if LANDING_PREFERENCES.contains(&value.as_str()) => {
-                    value
-                }
-                _ => return Err("The daemon returned an unknown landing preference.".into()),
-            };
-            println!("{url}  base {base}  preference {preference}");
-            if let Some(head) = reply["head"].as_str().filter(|s| valid_sha(s)) {
-                println!("Head {head}");
-            }
+            let session_read = setting.is_none() && crate::client::has_session_credential_env();
+            println!(
+                "{}",
+                preference_report(&url, base.as_deref(), &reply, session_read)?
+            );
         }
         Plan::List => {
             let client = VaporClient::from_env()?;
@@ -1067,6 +1117,69 @@ mod tests {
             merge_method: MergeMethod::Squash,
             wait: false,
         }
+    }
+
+    // [land.commit]
+    #[test]
+    fn preferences_explain_each_stop_only_to_sessions() {
+        let url = "https://git.example/o/r";
+        let mut reply =
+            json!({"url": "https://Git.Example:443/O/R/", "base": "Release", "head": null});
+        for (setting, action) in [
+            (None, "standing permission"),
+            (Some("local"), "local"),
+            (Some("draft"), "draft"),
+            (Some("review"), "review"),
+            (Some("checks"), "--no-merge"),
+            (Some("merge"), "reviewed commit"),
+        ] {
+            reply["preference"] = json!(setting);
+            let report =
+                |session| preference_report(url, Some("Release"), &reply, session).unwrap();
+            let line = format!(
+                "{url}  base Release  preference {}",
+                setting.unwrap_or("none")
+            );
+            assert_eq!(report(false), line);
+            let agent = report(true);
+            let advice = agent.strip_prefix(&format!("{line}\n")).unwrap();
+            assert!(advice.contains(action), "{advice}");
+            assert!(advice.contains("permission"), "{advice}");
+            assert_eq!(
+                advice.contains("without asking again"),
+                setting != Some("local")
+            );
+            assert!(!advice.contains("land --merge"));
+        }
+    }
+
+    // [land.commit]
+    #[test]
+    fn preferences_reject_a_different_destination_or_missing_pull_request_head() {
+        let repo = "https://git.example/o/r";
+        let pr = "https://git.example:443/o/r/pull/7";
+        let sha = "a".repeat(40);
+        let mut reply = json!({"url": repo, "base": "main", "preference": null, "head": sha});
+        let line = format!("{repo}  base main  preference none\nHead {sha}");
+        assert_eq!(preference_report(pr, None, &reply, false).unwrap(), line);
+        let agent = preference_report(pr, None, &reply, true).unwrap();
+        assert!(agent.starts_with(&line));
+        assert!(agent.contains("standing permission") && agent.contains("reviewed commit"));
+        assert!(preference_report(repo, Some("main"), &reply, false).is_err());
+        for (key, value) in [
+            ("url", json!("https://other.example/o/r")),
+            ("url", json!("https://git.example/o/fork")),
+            ("base", json!("*")),
+            ("head", Value::Null),
+            ("head", json!("123abc")),
+            ("preference", json!("publish")),
+        ] {
+            let mut bad = reply.clone();
+            bad[key] = value;
+            assert!(preference_report(pr, None, &bad, true).is_err(), "{bad}");
+        }
+        reply["head"] = Value::Null;
+        assert!(preference_report(repo, Some("Main"), &reply, true).is_err());
     }
 
     #[test]
