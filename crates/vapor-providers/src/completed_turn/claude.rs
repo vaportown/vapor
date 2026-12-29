@@ -30,6 +30,8 @@ use crate::stage::STOPPED;
 /// A kept row, and its number in the file.
 type Kept = (u64, Arc<str>);
 
+type Turn = Option<(Option<bool>, u64)>;
+
 /// More failures than any policy retries.
 const MAX_FAILURES: usize = 64;
 
@@ -69,8 +71,8 @@ pub(super) struct Fold {
     /// never ends, so no answer waits for them.
     left: HashSet<String>,
     inbox: Inbox,
-    /// Whether a turn runs, and the time of the row that says so. Nothing while no row can tell.
-    turn: Option<(bool, u64)>,
+    /// Whether a turn runs, if the newest row about that can tell, and the time of that row.
+    turn: Turn,
 }
 
 /// The rows of `text` that a reader needs, in order. Nothing while the last row is unfinished.
@@ -161,14 +163,14 @@ impl Fold {
             Some("assistant") if main_record(row) => self.message(row, line),
             Some("user" | "system") if is_note(row) => {
                 if row["subtype"] == "turn_duration" {
-                    self.turn = tells(row, false);
+                    self.turn = tells(row, Some(false));
                 }
             }
             // While a limit stands, the client adds the result of a job without a request to
             // the model. It waits for the next one, like a message in the queue.
             Some("user") if arrived(row).is_some() => {
                 self.open = false;
-                self.turn = None;
+                self.turn = tells(row, None);
                 self.wait(row, "");
             }
             Some("user") => self.user(row, line),
@@ -201,14 +203,9 @@ impl Fold {
             self.speaks = false;
         }
         self.open = true;
-        self.turn = if by_client(row) {
-            tells(row, false)
-        } else if final_message(row) {
-            // A hook can send the model back to work after its last answer.
-            None
-        } else {
-            tells(row, true)
-        };
+        // A hook can send the model back to work after its last answer.
+        let goes_on = (!final_message(row)).then_some(true);
+        self.turn = tells(row, if by_client(row) { Some(false) } else { goes_on });
         self.last = None;
         self.waiting.clear();
         self.newest.push(kept.clone());
@@ -264,11 +261,12 @@ impl Fold {
         let request = request_text(row);
         self.went_on(row);
         // Until its first answer, a message can be taken back, and nothing says so.
-        self.turn = match &request {
-            _ if !results.is_empty() => tells(row, true),
-            Some(text) if text.starts_with(STOPPED) => tells(row, false),
+        let runs = match &request {
+            _ if !results.is_empty() => Some(true),
+            Some(text) if text.starts_with(STOPPED) => Some(false),
             _ => None,
         };
+        self.turn = tells(row, runs);
         if request.is_none() {
             if !results.is_empty() && record_ms(&row["timestamp"]).is_some() {
                 self.work.clone_from(&self.last);
@@ -409,17 +407,17 @@ pub(super) fn broke_off(rows: &str) -> bool {
         })
 }
 
-/// Whether a turn runs, as the kept `rows` say, and the time of the row that says so.
-pub(super) fn turn_runs(rows: &str) -> Option<(bool, u64)> {
+/// What the kept `rows` say about whether a turn runs.
+pub(super) fn turn_runs(rows: &str) -> Turn {
     held_turn(&serde_json::from_str(rows.lines().last()?).ok()?)
 }
 
-fn held_turn(held: &Value) -> Option<(bool, u64)> {
-    Some((held["turn"][0].as_bool()?, held["turn"][1].as_u64()?))
+fn held_turn(held: &Value) -> Turn {
+    Some((held["turn"][0].as_bool(), held["turn"][1].as_u64()?))
 }
 
 /// What `row` tells of its turn. Without a time, it can be from any turn.
-fn tells(row: &Value, runs: bool) -> Option<(bool, u64)> {
+fn tells(row: &Value, runs: Option<bool>) -> Turn {
     Some((runs, record_ms(&row["timestamp"])?))
 }
 
@@ -1076,22 +1074,25 @@ pub(super) mod tests {
                 std::fs::write(&path, &rows).unwrap();
                 let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
                 let said = tail.turn_runs();
-                assert_eq!(said.map(|(runs, _)| runs), runs, "{rows}");
+                assert_eq!(said.and_then(|(runs, _)| runs), runs, "{rows}");
                 let kept = compact(tail.records()).unwrap_or_default();
                 assert_eq!(super::turn_runs(&kept), said, "{rows}");
             }
         }
-        // With the time of the row that says so. A row without one can be from any time.
+        // With the time of the newest row about it. A row without one can be from any time.
         let (mut timeless, mut later) = (ended[0].clone(), feedback[0].clone());
         timeless["timestamp"].take();
         later["timestamp"] = json!(at(5));
         for (said, rows) in [
-            (Some((true, 1)), &[&sent[..], &begins].concat()),
-            (Some((true, 2)), &works),
-            (Some((true, 2)), &[&works[..], &[later]].concat()),
-            (Some((false, 0)), &[&works[..], &stopped].concat()),
-            (Some((false, 3)), &[&works[..], &limited].concat()),
-            (Some((false, 4)), &[&last[..], &ended].concat()),
+            (Some((None, 0)), &sent.to_vec()),
+            (Some((RUNS, 1)), &[&sent[..], &begins].concat()),
+            (Some((RUNS, 2)), &works),
+            (Some((RUNS, 2)), &[&works[..], &[later]].concat()),
+            (Some((None, 1)), &last),
+            (Some((None, 0)), &[&works[..], &news].concat()),
+            (Some((OVER, 0)), &[&works[..], &stopped].concat()),
+            (Some((OVER, 3)), &[&works[..], &limited].concat()),
+            (Some((OVER, 4)), &[&last[..], &ended].concat()),
             (None, &[&last[..], &[timeless]].concat()),
         ] {
             let said = said.map(|(runs, second)| (runs, record_ms(&json!(at(second))).unwrap()));

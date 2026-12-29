@@ -148,6 +148,8 @@ struct Paying {
     runner: PtySessionRunner<LocalPoolStore>,
     reader: FailureReader,
     file: PathBuf,
+    /// When the session began, and how much later it is, in tenths of a second.
+    clock: (u64, u64),
     _kept: (ScriptedReader, tempfile::TempDir),
 }
 
@@ -172,14 +174,22 @@ impl Paying {
             client,
             written,
             reader,
+            clock: (unix_ms(SystemTime::now()), 0),
             _kept: (scripted, dir),
         }
     }
 
     /// The file holds these steps of the conversation, each from a later second in `year`.
     fn records(&self, year: u32, steps: &[&str]) {
+        let from = |(at, step): (usize, &&'static str)| {
+            (format!("{year}-12-01T10:00:{at:02}.000Z"), *step)
+        };
+        self.write(steps.iter().enumerate().map(from));
+    }
+
+    fn write(&self, steps: impl Iterator<Item = (String, &'static str)>) {
         let mut rows = String::new();
-        for (at, step) in steps.iter().enumerate() {
+        for (at, (time, step)) in steps.enumerate() {
             let answer = |stop: &str, block| {
                 let message = json!({"role":"assistant","id":format!("msg_{at}"),"stop_reason":stop,
                     "model":"claude-opus-5-6","content":[block]});
@@ -187,7 +197,7 @@ impl Paying {
             };
             let user = |block| json!({"type":"user","message":{"role":"user","content":[block]}});
             let text = |text: &str| json!({"type":"text","text":text});
-            let mut row = match *step {
+            let mut row = match step {
                 "call" => {
                     let id = format!("toolu_{at}");
                     let call = json!({"type":"tool_use","id":id,"name":"Bash","input":{}});
@@ -209,7 +219,7 @@ impl Paying {
                 sent => user(text(sent)),
             };
             row["sessionId"] = Self::ID.into();
-            row["timestamp"] = format!("{year}-12-01T10:00:{at:02}.000Z").into();
+            row["timestamp"] = time.into();
             rows += &format!("{row}\n");
         }
         fs::write(&self.file, rows).unwrap();
@@ -228,6 +238,28 @@ impl Paying {
         let pressed = self.written.text().split_off(before);
         assert!(["", "\x1b"].contains(&&*pressed), "{pressed:?} {frame:?}");
         !pressed.is_empty()
+    }
+
+    /// The same at Vapor's own pace, at `tenths` of a second after the session began. The file
+    /// holds these steps by then, each with its own time.
+    fn escapes_at(
+        &mut self,
+        tenths: u64,
+        steps: &[(u64, &'static str)],
+        keys: &str,
+        frame: &str,
+    ) -> bool {
+        let passed = tenths - self.clock.1;
+        self.clock.1 = tenths;
+        (self.client.paid).earlier(Duration::from_millis(passed * 100));
+        self.runner.config.pace = Pace::default();
+        let time = |at: u64| {
+            let ms = self.clock.0 + at * 100 - tenths * 100;
+            let second = vapor_os::time::rfc3339(ms / 1000);
+            format!("{}.{:03}Z", &second[..19], ms % 1000)
+        };
+        self.write(steps.iter().map(|&(at, step)| (time(at), step)));
+        self.escapes(keys, frame)
     }
 }
 
@@ -478,6 +510,101 @@ fn a_draft_pays_for_no_turn_that_the_client_begins() {
         let next = ["News.", "call", "result"];
         session.records(2126, &[&so_far[..], &next].concat());
         assert!(session.escapes("", &with_draft(&works)), "{so_far:?}");
+    }
+}
+
+// [limit.wait] The file doesn't say that such a turn ended: they took their message back before its
+// first answer, or a teammate works. The person goes to an agent right after that. The conversation
+// still rests there, and they pay for nothing that the client begins by itself later.
+#[test]
+fn a_rest_that_the_file_leaves_open_lasts_beside_an_agent() {
+    let (works, rests) = (with_credits(CLAUDE_WORKING), with_credits(CLAUDE_IDLE));
+    let turn = [(100, "Go on."), (110, "call"), (120, "result")];
+    let ended = [&turn[..], &[(195, "end")]].concat();
+    let news = [(500, "News."), (510, "call"), (520, "result")];
+    for (so_far, before) in [
+        (&turn[..1], None),
+        (&ended, None),
+        // They had been there for a moment, and it ended meanwhile.
+        (&ended, Some(&turn[..])),
+    ] {
+        for hidden in elsewhere(&rests) {
+            let mut session = Paying::new();
+            assert!(!session.escapes_at(0, &[], "", CLAUDE_LIMIT_WAIT));
+            assert!(!session.escapes_at(100, &turn[..1], "Go on.\r", &works));
+            let keys = keys_to(&hidden);
+            if let Some(turn) = before {
+                assert!(!session.escapes_at(190, turn, keys, &hidden));
+            }
+            assert!(!session.escapes_at(200, so_far, "\x1b", &rests));
+            assert!(!session.escapes_at(200, so_far, keys, &hidden));
+            assert!(!session.escapes_at(400, so_far, "", &hidden));
+            let steps = [so_far, &news].concat();
+            assert!(
+                session.escapes_at(600, &steps, "\x1b[A\r", &works),
+                "{so_far:?} {hidden:?}"
+            );
+        }
+    }
+}
+
+// [limit.wait] A rest of a moment can lie between two steps of a turn. If the file says that the turn
+// ran before that moment, the person still pays for it, also if they go to an agent right then.
+#[test]
+fn a_moment_between_two_steps_ends_no_turn_beside_an_agent() {
+    let (works, rests) = (with_credits(CLAUDE_WORKING), with_credits(CLAUDE_IDLE));
+    let turn = [(100, "Go on."), (110, "call"), (195, "result")];
+    for hidden in elsewhere(&rests) {
+        let mut session = Paying::new();
+        assert!(!session.escapes_at(0, &[], "", CLAUDE_LIMIT_WAIT));
+        assert!(!session.escapes_at(100, &turn[..1], "Go on.\r", &works));
+        assert!(!session.escapes_at(200, &turn, "", &rests));
+        assert!(!session.escapes_at(205, &turn, keys_to(&hidden), &hidden));
+        assert!(!session.escapes_at(400, &turn, "", &hidden));
+        let steps = [&turn[..], &[(500, "call"), (510, "result")]].concat();
+        assert!(
+            !session.escapes_at(600, &steps, "\x1b[A\r", &works),
+            "{hidden:?}"
+        );
+    }
+}
+
+// [limit.wait] A message that waited in the client begins its turn as soon as the one before it has
+// ended. Both are the person's to pay for, also if they look after an agent meanwhile and return
+// while the client doesn't show that an answer comes in. What the client begins after a rest isn't.
+#[test]
+fn a_message_that_waited_beside_an_open_agent_is_the_persons_to_pay_for() {
+    let (works, answers) = (with_credits(CLAUDE_WORKING), with_credits(CLAUDE_IDLE));
+    let over = [(100, "Go on."), (280, "end"), (290, "over")];
+    let listed = in_the_list(&answers);
+    for hidden in elsewhere(&answers) {
+        for waited in [true, false] {
+            let mut session = Paying::new();
+            assert!(!session.escapes_at(0, &[], "", CLAUDE_LIMIT_WAIT));
+            assert!(!session.escapes_at(100, &over[..1], "Go on.\r", &works));
+            if waited {
+                assert!(!session.escapes_at(110, &over[..1], "And the notes.\r", &works));
+            }
+            assert!(!session.escapes_at(150, &over[..1], keys_to(&hidden), &hidden));
+            assert!(!session.escapes_at(300, &over, "", &hidden));
+            // Its row can come a moment late, with the time at which it began.
+            let next = match waited {
+                true => (290, "And the notes."),
+                false => (360, "News."),
+            };
+            let mut steps = over.to_vec();
+            if waited {
+                steps.push(next);
+            }
+            assert!(!session.escapes_at(310, &steps, "\x1b", &listed));
+            assert!(!session.escapes_at(350, &steps, "", &listed));
+            let steps = [&over[..], &[next, (370, "call"), (380, "result")]].concat();
+            assert_ne!(
+                session.escapes_at(400, &steps, "\x1b", &works),
+                waited,
+                "{hidden:?}"
+            );
+        }
     }
 }
 

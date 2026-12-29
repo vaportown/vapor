@@ -25,6 +25,8 @@ enum By {
 #[derive(Clone, Copy)]
 struct Look {
     works: bool,
+    /// When the picture or the file said so.
+    at_ms: u64,
     /// It rests at a limit, also at one that Vapor made of its stop.
     limited: bool,
     enters: Enters,
@@ -32,8 +34,9 @@ struct Look {
 
 #[derive(Default)]
 pub(super) struct Paid {
-    /// Whether the client works, and since when.
-    state: Option<(bool, Instant)>,
+    /// Whether the client works, and since when. What its file said before that time is out of
+    /// date.
+    state: Option<(bool, Instant, u64)>,
     /// Since when the person has looked after an agent, in its transcript or in the list of agents.
     away: Option<(Instant, u64)>,
     enters: Enters,
@@ -76,10 +79,11 @@ impl Paid {
             None => (now, now_ms),
         };
         self.press(look.enters);
-        let (worked, since) = *self.state.get_or_insert((look.works, now));
+        let seen = (look.works, now, look.at_ms);
+        let (worked, since, _) = *self.state.get_or_insert(seen);
         let lasts = now.duration_since(since) >= settle;
         if look.works != worked {
-            self.state = Some((look.works, now));
+            self.state = Some(seen);
             self.waits = false;
             if !look.works {
                 (self.by, self.limited) = (By::Client, false);
@@ -136,6 +140,17 @@ impl Paid {
     /// How often in a row this login had no room after all when Vapor went on.
     pub(super) fn again(&self) -> usize {
         self.again
+    }
+
+    /// As if all of it had happened so much earlier.
+    #[cfg(test)]
+    pub(super) fn earlier(&mut self, by: Duration) {
+        let ms = u64::try_from(by.as_millis()).unwrap();
+        self.state = (self.state).map(|(works, at, at_ms)| (works, at - by, at_ms - ms));
+        self.away = self.away.map(|(at, at_ms)| (at - by, at_ms - ms));
+        self.next = self.next.map(|at| at - by);
+        self.since_ms = self.since_ms.saturating_sub(ms);
+        self.led_back_ms = self.led_back_ms.saturating_sub(ms);
     }
 
     /// Reads an editor at Vapor's own stop as one at a limit.
@@ -213,8 +228,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // beside a draft, the client doesn't show that an answer comes in. Its file says whether
         // the turn goes on.
         let state = active.paid.state;
+        let worked = state.is_some_and(|(worked, ..)| worked);
+        let mut at_ms = now_ms;
         let mut tail = None;
-        if !works && (away || draft && state.is_some_and(|(worked, _)| worked)) {
+        if !works && (away || draft && worked) {
             if active.paid.agreed || active.paid.stopped || pays() {
                 if !due {
                     return;
@@ -222,18 +239,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 active.paid.next = Some(now + settle / 3);
                 tail = record();
                 let told = tail.as_ref().and_then(|tail| tail.turn_runs());
-                // What the file said before the last change is out of date.
-                let told = told.filter(|&(runs, at_ms)| {
-                    let age = u128::from(now_ms.saturating_sub(at_ms));
-                    state.is_none_or(|(worked, since)| {
-                        runs == worked || age <= now.duration_since(since).as_millis()
-                    })
-                });
-                match told {
-                    Some((runs, _)) => works = runs,
+                let (runs, told_ms) = told.unwrap_or((None, u64::MAX));
+                let old = state.is_some_and(|(.., since_ms)| told_ms < since_ms);
+                match runs {
+                    Some(runs) if !old || runs == worked => {
+                        (works, at_ms) = (runs, told_ms);
+                        if away && !runs {
+                            // A message that waited can follow at once.
+                            active.paid.away = Some((now, now_ms));
+                        }
+                    }
                     // Words that the person took back stand in the editor like a draft.
-                    None if draft => {}
-                    None => return,
+                    _ if draft => {}
+                    // Nothing has come since the conversation came to rest, so it still rests.
+                    None if old && !worked => {}
+                    _ => return,
                 }
             } else if away {
                 return;
@@ -241,6 +261,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         let look = Look {
             works,
+            at_ms,
             limited,
             enters,
         };
@@ -323,6 +344,7 @@ mod tests {
         fn look(&mut self, tenths: u64, works: bool, limited: bool) -> bool {
             let look = Look {
                 works,
+                at_ms: tenths,
                 limited,
                 enters: self.enters,
             };
