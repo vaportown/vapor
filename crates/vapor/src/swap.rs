@@ -1900,6 +1900,13 @@ impl LivePty {
         })
     }
 
+    fn inbox_draft_at_limit(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && self.screen.claude_draft_at_limit()
+            && !(self.only_opened()
+                && vapor_vt::claude_limit_in_history(&self.screen.visible_lines()))
+    }
+
     /// Keep supervision working for the jobs. Only the inbox can use the free
     /// foreground editor, including while it checks the echo of its own paste.
     fn inbox_activity(
@@ -1909,10 +1916,9 @@ impl LivePty {
         approver: &Approver,
         inbox: &Inbox,
     ) -> SessionDeliveryState {
-        if self.provider == ProviderKind::Claude
-            && inbox.typing()
-            && self.screen.claude_draft_at_limit()
-        {
+        // After Enter, an unchanged frame can still show a past refusal.
+        // Give the client time to replace the draft and report progress.
+        if inbox.needs_enter().is_some() && self.inbox_draft_at_limit() {
             return SessionDeliveryState::HumanActive;
         }
         if tracker.is_idle() {
@@ -7086,7 +7092,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     });
                 }
                 let allow_working_draft = inbox.typing_allows_working();
+                let waiting_for_enter = inbox.needs_enter().is_some();
                 let mut inbox_draft_shown = |text: &str| {
+                    // A retry also needs a free editor. The first Enter was
+                    // checked in inbox_activity, before the echo wait.
+                    if !waiting_for_enter && active.inbox_draft_at_limit() {
+                        return false;
+                    }
                     let echo = if allow_working_draft {
                         vapor_vt::prompt_echo_while_working(
                             to_vt_provider(active.provider),
@@ -7098,7 +7110,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
                     view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
                 };
-                let waiting_for_enter = inbox.needs_enter().is_some();
                 if current && inbox_seen.at_empty_prompt {
                     tracker.unverified_draft(false);
                 }

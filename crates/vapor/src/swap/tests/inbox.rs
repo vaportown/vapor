@@ -268,6 +268,7 @@ fn a_background_update_cannot_release_a_refused_handoff() {
 #[test]
 fn a_monitor_can_wake_a_finished_turn_beside_another_job_once() {
     check_monitor_receipt(
+        None,
         vapor_vt::samples::CLAUDE_IDLE,
         Some("state=working:app=claude-code"),
         vapor_proto::InboxSettle::SENT,
@@ -281,6 +282,7 @@ fn a_foreign_report_cannot_confirm_a_monitor_wake() {
         "state=idle:app=other",
     ] {
         check_monitor_receipt(
+            None,
             vapor_vt::samples::CLAUDE_IDLE,
             Some(report),
             crate::autopilot::INBOX_UNCONFIRMED,
@@ -290,18 +292,46 @@ fn a_foreign_report_cannot_confirm_a_monitor_wake() {
 
 #[test]
 fn a_refusal_that_arrives_with_the_monitor_draft_prevents_enter() {
+    use vapor_vt::samples::{CLAUDE_LIMIT_HISTORY, CLAUDE_LIMIT_WAIT};
+    for (opened, draft) in [
+        (None, CLAUDE_LIMIT_WAIT),
+        (None, CLAUDE_LIMIT_HISTORY),
+        (Some(CLAUDE_LIMIT_HISTORY), CLAUDE_LIMIT_WAIT),
+    ] {
+        check_monitor_receipt(
+            opened,
+            draft,
+            None,
+            vapor_proto::InboxSettle::LEFT_IN_EDITOR,
+        );
+    }
+}
+
+#[test]
+fn a_refusal_in_a_reopened_conversation_does_not_stop_the_first_wake() {
     check_monitor_receipt(
-        vapor_vt::samples::CLAUDE_LIMIT_WAIT,
-        None,
-        vapor_proto::InboxSettle::LEFT_IN_EDITOR,
+        Some(vapor_vt::samples::CLAUDE_LIMIT_HISTORY),
+        vapor_vt::samples::CLAUDE_LIMIT_HISTORY,
+        Some("state=working:app=claude-code"),
+        vapor_proto::InboxSettle::SENT,
     );
 }
 
-fn check_monitor_receipt(editor: &str, after_enter: Option<&str>, outcome: &'static str) {
+fn check_monitor_receipt(
+    opened: Option<&str>,
+    editor: &str,
+    after_enter: Option<&str>,
+    outcome: &'static str,
+) {
     use vapor_core::messaging::{DeliveryDecision, can_deliver};
     use vapor_proto::MessageDeliveryMode;
 
     let (mut pty, _reader, _writer, pace) = idle_handoff_client();
+    if let Some(history) = opened {
+        pty.opening_history = Some((0, 0));
+        pty.draw(history.as_bytes());
+        assert!(ScreenView::read(&pty).at_empty_prompt);
+    }
     let start = Instant::now();
     let session = SessionId("monitor".into());
     let approver = Approver::new(crate::approvals::ApprovalMode::Off, session.clone(), pace);
@@ -407,13 +437,18 @@ fn check_monitor_receipt(editor: &str, after_enter: Option<&str>, outcome: &'sta
     );
     inbox.written(start + pace.idle_settle);
     let enter = pace.idle_settle + pace.enter_delay;
-    pty.draw(editor.replace("❯ ", &format!("❯ {line}")).as_bytes());
+    pty.draw(
+        editor
+            .replace("❯ \r\n", &format!("❯ {line}\r\n"))
+            .as_bytes(),
+    );
     if let Some(response) = after_enter {
         assert_eq!(
             tick(&mut pty, &mut inbox, enter),
             InboxAction::Type(b"\r".to_vec())
         );
         inbox.written(start + enter);
+        pty.enters_written.set(1);
         // The same background job cannot confirm that the client took Enter.
         assert_eq!(tick(&mut pty, &mut inbox, enter), InboxAction::Nothing);
         report(&mut pty, response);
