@@ -258,13 +258,30 @@ pub fn telemetry_opt_out_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// How the shell that runs `vapor daemon install` reaches the internet, so the daemon goes
-/// the same way. A value with a line break is left out: it would add a line to the unit.
+/// A service file can be linked into a shared folder. Save only a proxy endpoint,
+/// without user information, a path, a query, or a fragment.
+pub(crate) fn service_network_setting(key: &str, value: &str) -> bool {
+    if value.is_empty() || value.contains(char::is_control) || !NETWORK_ENV.contains(&key) {
+        return false;
+    }
+    match key {
+        "SSL_CERT_FILE" | "SSL_CERT_DIR" | "NODE_EXTRA_CA_CERTS" => true,
+        "NO_PROXY" | "no_proxy" => !value.contains('@'),
+        _ => {
+            !value.contains(['@', '?', '#'])
+                && value.parse::<hyper::Uri>().is_ok_and(|uri| {
+                    uri.host().is_some_and(|host| !host.is_empty())
+                        && matches!(uri.path(), "" | "/")
+                })
+        }
+    }
+}
+
 fn network_env() -> Vec<(String, String)> {
     NETWORK_ENV
         .iter()
         .filter_map(|&key| Some((key.to_string(), std::env::var(key).ok()?)))
-        .filter(|(_, value)| !value.is_empty() && !value.contains(char::is_control))
+        .filter(|(key, value)| service_network_setting(key, value))
         .collect()
 }
 
@@ -275,6 +292,9 @@ pub fn add_environment(xml: &str, vars: &[(String, String)]) -> Option<String> {
     let at = xml.find(ANCHOR)? + ANCHOR.len();
     let lines: String = vars
         .iter()
+        .filter(|(key, value)| {
+            !NETWORK_ENV.contains(&key.as_str()) || service_network_setting(key, value)
+        })
         .filter(|(key, _)| !xml.contains(&format!("<key>{}</key>", xml_escape(key))))
         .map(|(key, value)| {
             format!(
@@ -441,8 +461,7 @@ pub(crate) fn write_service(path: &Path, contents: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A service file beside its place. Only this account can read it, because the address of a
-/// proxy can hold a password.
+/// Stage a private file beside the destination so publication stays on the same filesystem.
 fn stage_service(path: &Path, contents: &str) -> Result<tempfile::NamedTempFile, String> {
     use std::io::Write;
     let folder = path.parent().ok_or("Missing service directory.")?;
@@ -467,11 +486,11 @@ fn launch_agent_plist(cfg: &LaunchAgentConfig, network: &[(String, String)]) -> 
     add_environment(&xml, &vars).unwrap_or(xml)
 }
 
-/// Names what the service got from this shell. A value can hold a password.
+/// Report only the names saved in the service file.
 fn print_network(network: &[(String, String)]) {
     let names: Vec<_> = network.iter().map(|(name, _)| name.as_str()).collect();
     match names.as_slice() {
-        [] => println!("  Network: no proxy settings in this shell"),
+        [] => println!("  Network: no proxy or certificate settings saved"),
         names => println!("  Network: {} from this shell", names.join(", ")),
     }
 }
@@ -1088,6 +1107,35 @@ mod tests {
         assert_eq!(add_environment(&xml, &[]), None);
     }
 
+    #[test]
+    fn service_renderers_omit_proxy_credentials_even_when_given_settings_directly() {
+        let cfg = sample_config();
+        let settings = [
+            ("HTTP_PROXY", "http://fixture@omitted.invalid"),
+            ("http_proxy", "fixture@omitted.invalid:8080"),
+            ("HTTPS_PROXY", "https://fixture:%40@omitted.invalid/"),
+            ("https_proxy", "https://omitted.invalid/?key=fixture"),
+            ("ALL_PROXY", "socks5://fixture@omitted.invalid"),
+            ("all_proxy", "socks5h://omitted.invalid/fixture"),
+            ("NO_PROXY", "localhost,10.0.0.0/8"),
+            ("NODE_EXTRA_CA_CERTS", "/certs/team@work.pem"),
+        ]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+        let plist = launch_agent_plist(&cfg, &settings);
+        let unit = crate::systemd::render_unit(&crate::systemd::UnitConfig {
+            path_env: cfg.path_env,
+            listen: cfg.listen,
+            vapord_bin: cfg.vapord_bin,
+            state_path: cfg.state_path,
+            network_env: settings.to_vec(),
+        });
+        for service in [plist, unit] {
+            assert!(!service.contains("omitted.invalid"));
+            assert!(service.contains("localhost,10.0.0.0/8"));
+            assert!(service.contains("/certs/team@work.pem"));
+        }
+    }
+
     /// Installs in a child, which has its own home, environment, and stand-in for systemctl.
     #[test]
     fn a_service_gets_the_proxy_settings_of_the_shell_in_a_private_file() {
@@ -1123,7 +1171,9 @@ mod tests {
             .env_clear()
             .envs([(CHILD, home), ("HOME", home), ("PATH", home)])
             .envs([
-                ("HTTPS_PROXY", r#"http://ann:p%40s"s\$x@proxy.example:3128"#),
+                ("HTTPS_PROXY", "https://proxy.example:8080/"),
+                ("http_proxy", "fixture@omitted.invalid:8000"),
+                ("all_proxy", "socks5h://fixture@omitted.invalid"),
                 ("no_proxy", "localhost,127.0.0.1"),
                 ("SSL_CERT_FILE", "/etc/our & their.pem"),
                 // The first sets nothing, and the second would add a line to the unit.
@@ -1144,11 +1194,10 @@ mod tests {
         );
 
         let plist = fs::read_to_string(home.join("plist")).unwrap();
+        assert!(!plist.contains("omitted.invalid"));
+        assert!(!said.contains("omitted.invalid") && !failed.contains("omitted.invalid"));
         for (key, value) in [
-            (
-                "HTTPS_PROXY",
-                r"http://ann:p%40s&quot;s\$x@proxy.example:3128",
-            ),
+            ("HTTPS_PROXY", "https://proxy.example:8080/"),
             ("no_proxy", "localhost,127.0.0.1"),
             ("SSL_CERT_FILE", "/etc/our &amp; their.pem"),
         ] {
@@ -1163,6 +1212,7 @@ mod tests {
         assert!(said.contains("  Network: HTTPS_PROXY, no_proxy, SSL_CERT_FILE from this shell\n"));
         assert!(!said.contains("proxy.example"));
         let text = fs::read_to_string(&kept).unwrap();
+        assert!(!text.contains("omitted.invalid"));
         let settings: Vec<_> = text
             .lines()
             .filter_map(|line| line.strip_prefix("Environment="))
@@ -1171,7 +1221,7 @@ mod tests {
             settings[1..],
             [
                 "VAPOR_SUPERVISOR=systemd",
-                r#""HTTPS_PROXY=http://ann:p%%40s\"s\\$x@proxy.example:3128""#,
+                r#""HTTPS_PROXY=https://proxy.example:8080/""#,
                 r#""no_proxy=localhost,127.0.0.1""#,
                 r#""SSL_CERT_FILE=/etc/our & their.pem""#,
             ]

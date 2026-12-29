@@ -73,6 +73,7 @@ pub fn render_unit(cfg: &UnitConfig) -> String {
     let network: String = cfg
         .network_env
         .iter()
+        .filter(|(key, value)| crate::daemon::service_network_setting(key, value))
         .map(|(key, value)| format!("Environment={}\n", quote(&format!("{key}={value}"))))
         .collect();
     format!(
@@ -185,22 +186,11 @@ pub(crate) fn pending_install(path: &Path) -> Option<PathBuf> {
     (identity(path)? == identity(&marker)?).then_some(marker)
 }
 
-/// Takes back the unit of a setup that didn't finish, and the copy that marks it.
-fn discard_pending(unit_path: &Path) -> Result<(), String> {
-    if let Some(marker) = pending_install(unit_path) {
-        for file in [unit_path, &marker] {
-            fs::remove_file(file).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
+/// Only publish to a free path. A matching pending link lets setup retry the
+/// same file. Another terminal can complete setup at any point, so a stale
+/// observation must never authorize removing the unit.
 pub(crate) fn install_for_setup(unit_path: &Path, unit: &str) -> Result<(), String> {
     let marker = pending_name(unit_path, unit.as_bytes());
-    // An earlier try can have come from a shell with other settings.
-    if pending_install(unit_path).is_some_and(|earlier| earlier != marker) {
-        discard_pending(unit_path)?;
-    }
     if !unit_path.try_exists().map_err(|e| e.to_string())? {
         if !marker.try_exists().map_err(|e| e.to_string())? {
             crate::daemon::write_new_service(&marker, unit)?;
@@ -210,15 +200,19 @@ pub(crate) fn install_for_setup(unit_path: &Path, unit: &str) -> Result<(), Stri
         {
             return Err("The saved service file changed.".into());
         }
-        fs::hard_link(marker, unit_path).map_err(|e| e.to_string())?;
+        fs::hard_link(&marker, unit_path).map_err(|e| e.to_string())?;
     }
-    let pending = pending_install(unit_path).ok_or("A different service is installed.")?;
+    let verify = || match pending_install(unit_path) {
+        Some(pending) if pending == marker => Ok(()),
+        Some(_) => Err("Service settings changed. Retry with the original settings."),
+        None => Err("A different service is installed."),
+    };
+    verify()?;
     systemctl_ok(&["daemon-reload"])?;
-    if pending_install(unit_path).as_ref() != Some(&pending) {
-        return Err("The service changed during setup.".into());
-    }
+    verify()?;
     systemctl_ok(&["enable", "--now", UNIT])?;
-    fs::remove_file(pending).map_err(|e| e.to_string())
+    verify()?;
+    fs::remove_file(marker).map_err(|e| e.to_string())
 }
 
 pub(crate) fn start_for_setup() -> Result<(), String> {
@@ -237,7 +231,11 @@ pub fn stop() -> Result<(), String> {
 
 pub fn uninstall(unit_path: &Path) -> Result<(), String> {
     let _ = systemctl(&["disable", "--now", UNIT]);
-    discard_pending(unit_path)?;
+    // Remove the marker while the unit occupies its name. A fresh setup can
+    // publish after the single unlink below and must keep its own marker.
+    if let Some(marker) = pending_install(unit_path) {
+        fs::remove_file(marker).map_err(|e| e.to_string())?;
+    }
     if unit_path.exists() {
         std::fs::remove_file(unit_path)
             .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))?;
@@ -293,41 +291,59 @@ echo "$*" >> "$HOME/calls"
         let path = unit_path(&home);
         let files = || fs::read_dir(path.parent().unwrap()).unwrap().count();
         let retry = home.join("retry");
-        let units = ["first", "second"].map(|shell| format!("[Unit]\nDescription={shell} shell\n"));
+        let units = ["proxy.example:8080", "http://[::1]:3128"].map(|endpoint| {
+            render_unit(&UnitConfig {
+                vapord_bin: home.join("vapord"),
+                listen: "127.0.0.1:7845".into(),
+                state_path: home.join("pool.json"),
+                path_env: String::new(),
+                network_env: vec![
+                    ("HTTP_PROXY".into(), endpoint.into()),
+                    ("https_proxy".into(), "fixture@omitted.invalid".into()),
+                ],
+            })
+        });
         let [first, second] = &units;
-        // Each try can come from a shell with other settings. The last one counts.
-        for unit in &units {
-            assert!(install_for_setup(&path, unit).is_err());
-            assert!(pending_install(&path).is_some());
-            assert_eq!(&fs::read_to_string(&path).unwrap(), unit);
-            assert_eq!(files(), 2);
-        }
+        assert!(install_for_setup(&path, first).is_err());
+        let marker = pending_install(&path).unwrap();
+        let saved = fs::read_to_string(&marker).unwrap();
+        assert!(!saved.contains("omitted.invalid"));
+        assert!(saved.contains("proxy.example:8080"));
+        assert!(second.contains("http://[::1]:3128"));
+        let calls = fs::read_to_string(home.join("calls")).unwrap();
         fs::write(&retry, "").unwrap();
-        install_for_setup(&path, second).unwrap();
+        // The first terminal could finish while a second retries with different settings.
+        for attempt in [install_for_setup, install] {
+            assert!(attempt(&path, second).is_err());
+            assert_eq!(pending_install(&path).as_ref(), Some(&marker));
+            assert_eq!(&fs::read_to_string(&path).unwrap(), first);
+            assert_eq!(files(), 2);
+            assert_eq!(fs::read_to_string(home.join("calls")).unwrap(), calls);
+        }
+        install_for_setup(&path, first).unwrap();
         assert!(pending_install(&path).is_none());
         for unit in &units {
             assert!(install_for_setup(&path, unit).is_err());
-            assert_eq!(&fs::read_to_string(&path).unwrap(), second);
+            assert_eq!(&fs::read_to_string(&path).unwrap(), first);
         }
-        // Nor is a finished service enabled again: the person may have disabled it.
+        // Never enable a completed service again. The person may have disabled it.
         assert_eq!(
             fs::read_to_string(home.join("calls")).unwrap(),
-            "--user daemon-reload\n--user enable --now vapord.service\n".repeat(3)
+            "--user daemon-reload\n--user enable --now vapord.service\n".repeat(2)
         );
-        // The copy of an unfinished setup can hold a password, so it goes too.
-        type Finish = fn(&Path) -> Result<(), String>;
-        let unit = Some("[Unit]\n");
-        let ends: [(Finish, Option<&str>); 2] =
-            [(|path| install(path, "[Unit]\n"), unit), (uninstall, None)];
-        for (finish, left) in ends {
+        for left in [Some(first.as_str()), None] {
             fs::remove_file(&path).unwrap();
             fs::remove_file(&retry).unwrap();
             assert!(install_for_setup(&path, first).is_err());
             // An installation that fails as well doesn't make it a finished one.
-            assert!(install(&path, second).is_err());
+            assert!(install(&path, first).is_err());
             assert!(pending_install(&path).is_some());
             fs::write(&retry, "").unwrap();
-            finish(&path).unwrap();
+            if left.is_some() {
+                install(&path, first).unwrap();
+            } else {
+                uninstall(&path).unwrap();
+            }
             assert_eq!(fs::read_to_string(&path).ok().as_deref(), left);
             assert_eq!(files(), usize::from(left.is_some()));
             // A service that already runs gets its new settings only from a restart.
