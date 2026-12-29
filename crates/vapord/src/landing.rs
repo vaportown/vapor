@@ -40,9 +40,9 @@ use vapor_core::landing::{
     Bucket, CHECK_NAME_MAX, Check, CommitChecks, Effect, FAILED_WATCH, LANDING_PREFERENCES,
     LandingNow, LandingState, Line, LineFate, MERGE_QUEUE_WARNING, MESSAGE_SOURCE, NotifyKind,
     Observation, PrState, PrView, RECALL_LIMIT, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED,
-    RERUN_PENDING, RETRY_SECS, ReviewBlock, facet, job_ref, judge_lines, landing_repository_url,
-    message_key, next_poll_secs, sanitize_check_name, split_message_key, step, valid_base_ref,
-    valid_repo, valid_sha,
+    RERUN_PENDING, RETRY_SECS, ReviewBlock, WORKFLOW_ACTION, facet, job_ref, judge_lines,
+    landing_repository_url, message_key, next_poll_secs, sanitize_check_name, split_message_key,
+    step, valid_base_ref, valid_repo, valid_sha,
 };
 use vapor_proto::{
     LANDING_FACET, LandRequest, LandResponse, LandingPhase, LandingRecord, MergeMethod,
@@ -296,6 +296,71 @@ fn json(text: &str, what: &str) -> Result<Value, String> {
     serde_json::from_str(text.trim()).map_err(|_| format!("gh printed {what} that is not JSON"))
 }
 
+/// GitHub can withhold a workflow before it creates a check run. This read
+/// supplies a reason to wait. It never supplies a passing check or an approval.
+pub(crate) async fn actions_need_attention(
+    host: Option<&str>,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+) -> Option<bool> {
+    if !valid_repo(repo) || pr == 0 || !valid_sha(sha) {
+        return None;
+    }
+    let path = format!("repos/{repo}/actions/runs?event=pull_request&head_sha={sha}&per_page=30");
+    let out = gh_json_on_host(host, &["api", "--method", "GET", &path])
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    workflow_action(&serde_json::from_str(&out.stdout).ok()?, repo, pr, sha)
+}
+
+fn workflow_action(page: &Value, repo: &str, pr: u64, sha: &str) -> Option<bool> {
+    let runs = page["workflow_runs"].as_array()?;
+    if page["total_count"].as_u64()? != runs.len() as u64 {
+        return None;
+    }
+    // GitHub can omit the link to the PR for a fork. In that case the
+    // result speaks only for this commit in the destination repository.
+    let mut latest = HashMap::new();
+    for run in runs {
+        let id = run["workflow_id"].as_u64()?;
+        let order = (run["run_number"].as_u64()?, run["run_attempt"].as_u64()?);
+        if !run["repository"]["full_name"]
+            .as_str()?
+            .eq_ignore_ascii_case(repo)
+            || run["head_sha"] != sha
+            || run["event"] != "pull_request"
+            || id == 0
+            || order.0 == 0
+            || order.1 == 0
+        {
+            return None;
+        }
+        let pulls = run["pull_requests"].as_array()?;
+        if !pulls.is_empty() && !pulls.iter().any(|p| p["number"].as_u64() == Some(pr)) {
+            if pulls.iter().any(|p| p["number"].as_u64().is_none()) {
+                return None;
+            }
+            continue;
+        }
+        let blocked = match run["status"].as_str()? {
+            "completed" => run["conclusion"].as_str()? == "action_required",
+            "queued" | "in_progress" | "waiting" | "pending" | "requested" => false,
+            _ => return None,
+        };
+        let entry = latest.entry(id).or_insert(((0, 0), false));
+        if order > entry.0 {
+            *entry = (order, blocked);
+        } else if order == entry.0 && entry.1 != blocked {
+            return None;
+        }
+    }
+    Some(latest.values().any(|(_, blocked)| *blocked))
+}
+
 fn text<'a>(value: &'a Value, key: &str, what: &str) -> Result<&'a str, String> {
     value
         .get(key)
@@ -384,6 +449,8 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
             .as_bool()
             .ok_or("GitHub did not report merge queue membership")?,
         conflicting,
+        // Only a read of the fork's workflow runs can clear a known hold.
+        action_required: (value["isCrossRepository"] == false).then_some(false),
         review: None,
     })
 }
@@ -480,9 +547,8 @@ fn check_context(node: &Value) -> Result<(Check, Option<CheckRun<'_>>), String> 
         "SUCCESS" => Bucket::Pass,
         "NEUTRAL" | "SKIPPED" => Bucket::Skipping,
         "CANCELLED" => Bucket::Cancel,
-        "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" => {
-            Bucket::Fail
-        }
+        "ACTION_REQUIRED" => Bucket::ActionRequired,
+        "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "STALE" => Bucket::Fail,
         _ => Bucket::Pending,
     };
     let check = Check {
@@ -584,7 +650,7 @@ pub fn parse_run_head(out: &str) -> Result<String, String> {
 // gh pr view does not expose queue membership. Ask for it even when a
 // failing check means this poll needs no second read for reviews.
 const PR_FIELDS: &str = r#"
-  id number state isDraft headRefOid baseRefName mergeCommit { oid } mergeable mergeStateStatus isInMergeQueue
+  id number state isDraft isCrossRepository headRefOid baseRefName mergeCommit { oid } mergeable mergeStateStatus isInMergeQueue
   labels(first:100) { totalCount nodes { name } }
   autoMergeRequest { enabledAt }"#;
 
@@ -1066,10 +1132,20 @@ impl Forge for GhForge {
             let host = ghe_host_for_url(url)?;
             let host = host.as_deref();
             let value = Self::view_on_host(host, repo, pr, PR_FIELDS).await?;
-            let view = parse_view(&value, pr)?;
+            let mut view = parse_view(&value, pr)?;
             let id = text(&value, "id", "a pull request")?;
             let out = graphql_on_host(host, &checks_args(repo, id, &view.head_sha)?).await?;
             let reply = parse_commit_checks(&out, &view.head_sha)?;
+            // A separate status can pass before a fork workflow starts.
+            if view.state == PrState::Open
+                && value["isCrossRepository"] == true
+                && !reply
+                    .checks
+                    .iter()
+                    .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
+            {
+                view.action_required = actions_need_attention(host, repo, pr, &view.head_sha).await;
+            }
             Ok((view, reply))
         })
     }
@@ -2041,7 +2117,14 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
         ),
         NotifyKind::MergeFailed => merge_failed_line(label, sha, false),
         NotifyKind::Conflicting => conflicting_line(label, sha, false),
+        NotifyKind::WorkflowAction => workflow_action_line(label, sha),
     })
+}
+
+fn workflow_action_line(label: &str, sha: &str) -> String {
+    format!(
+        "Pull request {label} at commit {sha}. {WORKFLOW_ACTION} for this commit. Inspect the workflow on GitHub. This notice grants no permission to run it. Vapor keeps watching."
+    )
 }
 
 fn conflicting_line(label: &str, sha: &str, stopped: bool) -> String {
@@ -2329,12 +2412,20 @@ pub(crate) fn plan_inbox(
 async fn observe(forge: &dyn Forge, url: &str, repo: &str, pr: u64) -> Observation {
     let read = async {
         let (mut view, reply) = forge.head_and_checks(url, repo, pr).await?;
-        if !reply.checks.iter().any(|c| c.bucket.failed()) {
+        if view.action_required != Some(true)
+            && !reply
+                .checks
+                .iter()
+                .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
+        {
             let again = forge.reviewed_pr_for_url(url, repo, pr).await?;
             if again.head_sha != view.head_sha || again.base_ref != view.base_ref {
                 return Err("the head or base changed while checks were read".to_owned());
             }
-            view = again;
+            view = PrView {
+                action_required: view.action_required,
+                ..again
+            };
         }
         Ok(reply.into_poll(view))
     };
@@ -2483,6 +2574,7 @@ impl DaemonState {
                 Some(Line::Rerun { .. }) => "Check rerun message",
                 Some(Line::MergeFailed { .. }) => "Merge failure message",
                 Some(Line::Conflicting { .. }) => "Merge-conflict message",
+                Some(Line::WorkflowAction { .. }) => "Workflow action message",
                 Some(Line::Merged) => "Merge message",
                 Some(Line::AdvisoryFailed) => "Advisory check message",
                 Some(Line::NoChecks) => "No-checks message",
@@ -2806,10 +2898,13 @@ impl DaemonState {
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
         let pre_head = pre_head.as_deref();
         let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
-        // A retarget can leave a passing result for this very same commit.
+        // A retarget or workflow approval can change the result on the same commit.
         let stale_poll = parsed_current
             .as_ref()
-            .filter(|state| state.base_ref != initial_view.base_ref)
+            .filter(|state| {
+                state.base_ref != initial_view.base_ref
+                    || base_detail(&state.detail) == WORKFLOW_ACTION
+            })
             .map(|state| state.observations);
         let mut effective_watched_sha = target_sha.to_owned();
         let stale_sha = if created {
@@ -3109,6 +3204,13 @@ impl DaemonState {
                         "Pull request {repo}#{pr} at commit {sha} has merge conflicts with its base branch and CI may not run. Rebase, push to the same branch, and run `{rerun}` again."
                     ),
                 )),
+                record,
+            ));
+        }
+
+        if core_detail == WORKFLOW_ACTION {
+            return Ok((
+                Some((1, workflow_action_line(&format!("{repo}#{pr}"), sha))),
                 record,
             ));
         }
@@ -4579,7 +4681,11 @@ mod tests {
         let before = "2026-12-11T14:56:00Z";
         let after = "2026-12-11T16:30:23Z";
         let pass = run(2, "Checks", "pull_request", "SUCCESS", after);
-        for replaced in ["FAILURE", "CANCELLED"] {
+        for (replaced, expected) in [
+            ("FAILURE", Bucket::Fail),
+            ("CANCELLED", Bucket::Cancel),
+            ("ACTION_REQUIRED", Bucket::ActionRequired),
+        ] {
             let old = run(1, "Checks", "pull_request", replaced, before);
             for checks in [read(&old, &pass), read(&pass, &old)] {
                 assert_eq!(checks.required, ["changelog"]);
@@ -4602,14 +4708,69 @@ mod tests {
             ] {
                 let checks = read(&pass, &other);
                 assert_eq!(checks.checks.len(), 2);
-                assert!(checks.checks.iter().any(|check| check.bucket.failed()));
+                assert!(checks.checks.iter().any(|check| check.bucket == expected));
             }
             let failed = run(1, "Checks", "pull_request", replaced, after);
             let previous = run(2, "Checks", "pull_request", "SUCCESS", before);
             let checks = read(&failed, &previous);
             assert_eq!(checks.checks.len(), 1);
-            assert!(checks.checks[0].bucket.failed());
+            assert_eq!(checks.checks[0].bucket, expected);
         }
+    }
+
+    #[test]
+    // [land.commit] Runs for fork commits can have an empty pull_requests list.
+    fn workflow_action_is_specific_to_the_latest_run_of_each_workflow() {
+        let mut pr: Value = serde_json::from_str(PR_OPEN).unwrap();
+        pr["isCrossRepository"] = true.into();
+        assert_eq!(parse_pr(&pr.to_string(), 20).unwrap().action_required, None);
+        let run = serde_json::json!({
+            "repository":{"full_name":"O/R"}, "head_sha":HEAD,
+            "workflow_id":7,"run_number":5,"run_attempt":1,"event":"pull_request",
+            "pull_requests":[],"status":"completed","conclusion":"action_required"
+        });
+        let check = |runs: &[Value]| {
+            workflow_action(
+                &serde_json::json!({"total_count":runs.len(),"workflow_runs":runs}),
+                "o/r",
+                84,
+                HEAD,
+            )
+        };
+        assert_eq!(check(std::slice::from_ref(&run)), Some(true));
+        assert_eq!(check(&[]), Some(false));
+        assert_eq!(
+            workflow_action(
+                &serde_json::json!({"total_count":2,"workflow_runs":[run]}),
+                "o/r",
+                84,
+                HEAD
+            ),
+            None
+        );
+        for (field, value) in [
+            ("head_sha", serde_json::json!("b".repeat(40))),
+            ("event", "push".into()),
+            ("status", "in_progress".into()),
+            ("conclusion", "failure".into()),
+            ("repository", serde_json::json!({"full_name":"o/s"})),
+            ("pull_requests", serde_json::json!([{"number":85}])),
+            ("run_number", Value::Null),
+        ] {
+            let mut other = run.clone();
+            other[field] = value;
+            assert_ne!(check(&[other]), Some(true), "{field}");
+        }
+        let mut next = run.clone();
+        next["run_attempt"] = 2.into();
+        next["status"] = "queued".into();
+        next["conclusion"] = Value::Null;
+        assert_eq!(check(&[next.clone(), run.clone()]), Some(false));
+        next["run_number"] = 6.into();
+        next["run_attempt"] = 1.into();
+        assert_eq!(check(&[run.clone(), next.clone()]), Some(false));
+        next["workflow_id"] = 8.into();
+        assert_eq!(check(&[run, next]), Some(true));
     }
 
     #[test]
@@ -5170,6 +5331,7 @@ mod tests {
                 | NotifyKind::AdvisoryFailed
                 | NotifyKind::NoChecks
                 | NotifyKind::MergeFailed
+                | NotifyKind::WorkflowAction
                 | NotifyKind::Conflicting => work(line),
             }
         };
@@ -5179,6 +5341,7 @@ mod tests {
                 is_draft: false,
                 head_sha: HEAD.into(),
                 conflicting: false,
+                action_required: false,
                 failed_check: None,
                 latest_external_activity_at: None,
                 latest_external_author: None,
@@ -5188,6 +5351,7 @@ mod tests {
             match action {
                 TrackedPrAction::Conflict => seen.conflicting = true,
                 TrackedPrAction::ChecksFailed => seen.failed_check = Some("build".into()),
+                TrackedPrAction::ActionRequired => seen.action_required = true,
                 TrackedPrAction::ReviewRequested => seen.latest_external_activity_at = Some(9),
                 TrackedPrAction::Stale => seen.updated_at_secs = 1,
                 TrackedPrAction::MergedFollowup => seen.state = PrState::Merged,
@@ -5250,6 +5414,7 @@ mod tests {
                     let lines: Vec<_> = [
                         TrackedPrAction::Conflict,
                         TrackedPrAction::ChecksFailed,
+                        TrackedPrAction::ActionRequired,
                         TrackedPrAction::ReviewRequested,
                         TrackedPrAction::Stale,
                         TrackedPrAction::MergedFollowup,
@@ -5257,7 +5422,7 @@ mod tests {
                     .into_iter()
                     .filter_map(reminder)
                     .collect();
-                    assert_eq!(lines.len(), 5);
+                    assert_eq!(lines.len(), 6);
                     lines
                 }
                 "landing-ended" => vec![
@@ -5288,6 +5453,7 @@ mod tests {
                         landing(NotifyKind::NoChecks),
                         landing(NotifyKind::MergeFailed),
                         landing(NotifyKind::Conflicting),
+                        landing(NotifyKind::WorkflowAction),
                         again(FailedOn::Merged),
                         again(FailedOn::TimedOut),
                         work(conflicting_again(&state)),
@@ -5354,6 +5520,7 @@ mod tests {
                 auto_merge: false,
                 in_merge_queue: false,
                 conflicting: false,
+                action_required: Some(false),
                 review: None,
             };
             let seen = Observation::Poll {
@@ -5577,6 +5744,7 @@ mod tests {
                 auto_merge: false,
                 in_merge_queue: false,
                 conflicting: false,
+                action_required: Some(false),
                 review: None,
             };
             let seen = Observation::Poll {
@@ -5713,6 +5881,7 @@ mod tests {
                     auto_merge: false,
                     in_merge_queue: false,
                     conflicting: false,
+                    action_required: Some(false),
                     review: None,
                 },
                 checks: vec![Check {
@@ -5755,6 +5924,8 @@ mod tests {
         ) -> ForgeFuture<'a, PrView> {
             Box::pin(async move {
                 let mut view = self.pr(repo, pr).await?;
+                // The second GraphQL read only refreshes PR fields.
+                view.action_required = Some(false);
                 view.review = self.0.lock().unwrap().review;
                 Ok(view)
             })
@@ -5994,6 +6165,69 @@ mod tests {
             h.http("POST", path, Some(&token), Some(target)).await.1["preference"],
             Value::Null
         );
+    }
+
+    // [land.commit]
+    #[tokio::test]
+    async fn workflow_action_reaches_the_waiter_without_ending_the_watch() {
+        let h = WaitHarness::new().await;
+        let mut passed = h.forge.0.lock().unwrap().checks[0].clone();
+        passed.bucket = Bucket::Pass;
+        h.forge.update(|f| {
+            f.pr.action_required = Some(true);
+            f.checks.clear();
+        });
+        let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+        let (_, first) = h
+            .http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(request.clone()),
+            )
+            .await;
+        let id = first["landing"]["id"].as_str().unwrap();
+        let db = h.state.landing_store().unwrap();
+        let now = db.landing(id).unwrap().unwrap().created;
+        h.state.landing_tick(now + 1).await.unwrap();
+        let poll = serde_json::json!({"waiter_id":first["waiter_id"],"timeout_ms":0});
+        let (_, notice) = h
+            .http(
+                "POST",
+                &format!("/v1/landings/{id}/wait"),
+                Some(WAIT_TOKEN),
+                Some(poll),
+            )
+            .await;
+        assert_eq!(notice["exit_code"], 1, "{notice}");
+        assert!(
+            notice["summary"]
+                .as_str()
+                .unwrap()
+                .contains("action_required")
+        );
+        h.state.landing_tick(now + 360).await.unwrap();
+        let row = db.landing(id).unwrap().unwrap();
+        assert_eq!(row.phase, "checking");
+        assert!(!row.merge);
+        h.forge.update(|f| {
+            f.pr.action_required = Some(false);
+            f.checks.push(passed);
+        });
+        let (_, next) = h
+            .http("POST", "/v1/landings/wait", Some(WAIT_TOKEN), Some(request))
+            .await;
+        let path = format!("/v1/landings/{id}/wait");
+        let poll = serde_json::json!({"waiter_id":next["waiter_id"],"timeout_ms":0});
+        let (_, stale) = h
+            .http("POST", &path, Some(WAIT_TOKEN), Some(poll.clone()))
+            .await;
+        assert_eq!(stale["done"], false, "{stale}");
+        // Rejoining schedules a poll before the new waiter's lease expires.
+        h.state.landing_tick(now + 361).await.unwrap();
+        let (_, ready) = h.http("POST", &path, Some(WAIT_TOKEN), Some(poll)).await;
+        assert_eq!(ready["exit_code"], 0, "{ready}");
+        assert!(h.forge.0.lock().unwrap().merges.is_empty());
     }
 
     // [land.commit]

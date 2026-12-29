@@ -25,7 +25,7 @@ use vapor_core::forge::{
     canonical_change_request_url, effective_host, parse_change_request_url, valid_forge_host,
     valid_forge_repo,
 };
-use vapor_core::landing::PrState;
+use vapor_core::landing::{PrState, valid_sha};
 use vapor_core::shepherd::{
     DEFAULT_STALE_AFTER_SECS, PrLiveObservation, ShepherdEffect, build_revival_packet,
     evaluate_tracked_pr,
@@ -120,9 +120,8 @@ async fn run_gh(host: &str, args: &[&str]) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if !host.is_empty() && !host.eq_ignore_ascii_case("github.com") {
-        cmd.env("GH_HOST", host);
-    }
+    cmd.env("GH_HOST", if host.is_empty() { "github.com" } else { host })
+        .env_remove("GH_REPO");
     let output = tokio::time::timeout(GH_TIMEOUT, cmd.output())
         .await
         .map_err(|_| format!("gh timed out after {}s", GH_TIMEOUT.as_secs()))?
@@ -138,10 +137,35 @@ async fn run_gh(host: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Parses `gh pr view --json state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt`.
-pub(crate) fn parse_pr_observation(raw: &str) -> Result<PrLiveObservation, String> {
+async fn inspect_pr_view(
+    raw: &str,
+    forge_host: &str,
+    repo: &str,
+    pr: u64,
+    lookup: impl AsyncFnOnce(Option<&str>, &str, u64, &str) -> Option<bool>,
+) -> Result<PrLiveObservation, String> {
     let value: Value =
         serde_json::from_str(raw.trim()).map_err(|e| format!("invalid gh pr view JSON: {e}"))?;
+    let mut obs = parse_pr_observation(&value)?;
+    // A fork workflow can be held before it creates a check, even when
+    // another service has already posted a status.
+    if obs.state == PrState::Open
+        && value["isCrossRepository"] == true
+        && valid_sha(&obs.head_sha)
+        && !obs.action_required
+        && obs.failed_check.is_none()
+        && value["statusCheckRollup"]
+            .as_array()
+            .is_some_and(|checks| checks.iter().all(Value::is_object))
+    {
+        let host = (!forge_host.is_empty() && !forge_host.eq_ignore_ascii_case("github.com"))
+            .then_some(forge_host);
+        obs.action_required = lookup(host, repo, pr, &obs.head_sha).await.unwrap_or(false);
+    }
+    Ok(obs)
+}
+
+fn parse_pr_observation(value: &Value) -> Result<PrLiveObservation, String> {
     let state = match value.get("state").and_then(Value::as_str).unwrap_or("") {
         "OPEN" => PrState::Open,
         "MERGED" => PrState::Merged,
@@ -175,29 +199,31 @@ pub(crate) fn parse_pr_observation(raw: &str) -> Result<PrLiveObservation, Strin
         .and_then(parse_rfc3339_secs)
         .unwrap_or(0);
 
-    let failed_check = value
-        .get("statusCheckRollup")
-        .and_then(Value::as_array)
-        .and_then(|checks| {
-            checks.iter().find_map(|c| {
-                let conclusion = c
-                    .get("conclusion")
-                    .or_else(|| c.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if matches!(
-                    conclusion.to_ascii_uppercase().as_str(),
-                    "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED"
-                ) {
-                    c.get("name")
-                        .or_else(|| c.get("context"))
+    let mut failed_check = None;
+    let mut action_required = false;
+    if let Some(checks) = value["statusCheckRollup"].as_array() {
+        for check in checks {
+            let conclusion = check
+                .get("conclusion")
+                .or_else(|| check.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let completed = check
+                .get("status")
+                .is_none_or(|status| status == "COMPLETED");
+            match conclusion.to_ascii_uppercase().as_str() {
+                "ACTION_REQUIRED" if state == PrState::Open && completed => action_required = true,
+                "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" if failed_check.is_none() => {
+                    failed_check = check
+                        .get("name")
+                        .or_else(|| check.get("context"))
                         .and_then(Value::as_str)
-                        .map(str::to_owned)
-                } else {
-                    None
+                        .map(str::to_owned);
                 }
-            })
-        });
+                _ => {}
+            }
+        }
+    }
 
     let mut latest_external: Option<(u64, String, String)> = None;
     let consider = |acc: &mut Option<(u64, String, String)>, item: &Value, ts_key: &str| {
@@ -247,6 +273,7 @@ pub(crate) fn parse_pr_observation(raw: &str) -> Result<PrLiveObservation, Strin
         head_sha,
         conflicting,
         failed_check,
+        action_required,
         latest_external_activity_at,
         latest_external_author,
         latest_external_excerpt,
@@ -323,13 +350,20 @@ impl ShepherdForge for GhShepherd {
                 return Err(GITHUB_ONLY.to_owned());
             }
             let num = pr.to_string();
-            let fields = "state,isDraft,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt";
+            let fields = "state,isDraft,isCrossRepository,headRefOid,mergeable,mergeStateStatus,author,comments,reviews,statusCheckRollup,updatedAt";
             let out = run_gh(
                 forge_host,
                 &["pr", "view", &num, "-R", repo, "--json", fields],
             )
             .await?;
-            parse_pr_observation(&out)
+            inspect_pr_view(
+                &out,
+                forge_host,
+                repo,
+                pr,
+                crate::landing::actions_need_attention,
+            )
+            .await
         })
     }
 
@@ -1010,7 +1044,7 @@ mod tests {
             "reviews": [],
             "statusCheckRollup": []
         }"#;
-        let obs = parse_pr_observation(json).unwrap();
+        let obs = parse_pr_observation(&serde_json::from_str(json).unwrap()).unwrap();
         assert_eq!(obs.state, PrState::Open);
         assert_eq!(obs.latest_external_author.as_deref(), Some("ystreet"));
         assert!(
@@ -1019,6 +1053,96 @@ mod tests {
                 .unwrap()
                 .contains("Co-Authored-By")
         );
+    }
+
+    async fn unexpected_lookup(_: Option<&str>, _: &str, _: u64, _: &str) -> Option<bool> {
+        panic!("unexpected Actions lookup")
+    }
+
+    #[tokio::test]
+    async fn open_fork_with_an_empty_rollup_checks_actions_on_the_same_host_and_head() {
+        let head = "a".repeat(40);
+        let view = serde_json::json!({
+            "state":"OPEN", "isCrossRepository":true, "headRefOid":head,
+            "statusCheckRollup":[]
+        });
+        for (host, expected) in [
+            ("", None),
+            ("github.com", None),
+            ("git.example.org", Some("git.example.org")),
+        ] {
+            let obs = inspect_pr_view(
+                &view.to_string(),
+                host,
+                "org/repo",
+                7,
+                async |h, repo, pr, sha| {
+                    assert_eq!((h, repo, pr, sha), (expected, "org/repo", 7, head.as_str()));
+                    Some(true)
+                },
+            )
+            .await
+            .unwrap();
+            assert!(obs.action_required);
+            assert_eq!(obs.failed_check, None);
+        }
+        for (name, invalid) in [
+            ("state", serde_json::json!("CLOSED")),
+            ("state", serde_json::json!("MERGED")),
+            ("headRefOid", serde_json::json!("abc")),
+            ("isCrossRepository", serde_json::json!(false)),
+            ("statusCheckRollup", Value::Null),
+            ("statusCheckRollup", serde_json::json!({})),
+            ("statusCheckRollup", serde_json::json!([null])),
+        ] {
+            let mut other = view.clone();
+            other[name] = invalid;
+            let obs = inspect_pr_view(&other.to_string(), "", "org/repo", 7, unexpected_lookup)
+                .await
+                .unwrap();
+            assert!(!obs.action_required);
+        }
+        let mut unrelated = view.clone();
+        unrelated["statusCheckRollup"] = serde_json::json!([{"context":"lint","state":"SUCCESS"}]);
+        let obs = inspect_pr_view(
+            &unrelated.to_string(),
+            "",
+            "org/repo",
+            7,
+            async |_, _, _, _| Some(true),
+        )
+        .await
+        .unwrap();
+        assert!(obs.action_required);
+        let mut missing = view;
+        missing.as_object_mut().unwrap().remove("statusCheckRollup");
+        let obs = inspect_pr_view(&missing.to_string(), "", "org/repo", 7, unexpected_lookup)
+            .await
+            .unwrap();
+        assert!(!obs.action_required);
+        assert!(
+            inspect_pr_view("{", "", "org/repo", 7, unexpected_lookup)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn action_required_in_the_rollup_clears_on_a_pending_or_successful_retry() {
+        for (status, conclusion, needs_action) in [
+            ("COMPLETED", "ACTION_REQUIRED", true),
+            ("IN_PROGRESS", "ACTION_REQUIRED", false),
+            ("IN_PROGRESS", "", false),
+            ("COMPLETED", "SUCCESS", false),
+        ] {
+            let view = serde_json::json!({
+                "state":"OPEN", "isCrossRepository":true, "headRefOid":"a".repeat(40),
+                "statusCheckRollup":[{"name":"build","status":status,"conclusion":conclusion}]
+            });
+            let obs = parse_pr_observation(&view).unwrap();
+            assert_eq!(obs.action_required, needs_action);
+            assert_eq!(obs.failed_check, None);
+        }
     }
 
     #[tokio::test]
@@ -1084,6 +1208,7 @@ mod tests {
                 head_sha: "2077b49".into(),
                 conflicting: false,
                 failed_check: None,
+                action_required: false,
                 latest_external_activity_at: Some(1_796_954_833),
                 latest_external_author: Some("ystreet".into()),
                 latest_external_excerpt: Some("Please remove Co-Authored-By. LGTM.".into()),
@@ -1121,6 +1246,7 @@ mod tests {
                 head_sha: "e593057".into(),
                 conflicting: false,
                 failed_check: None,
+                action_required: false,
                 latest_external_activity_at: None,
                 latest_external_author: None,
                 latest_external_excerpt: None,
@@ -1183,6 +1309,7 @@ mod tests {
                 head_sha: "abc1234".into(),
                 conflicting: true,
                 failed_check: None,
+                action_required: false,
                 latest_external_activity_at: None,
                 latest_external_author: None,
                 latest_external_excerpt: None,
