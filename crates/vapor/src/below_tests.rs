@@ -498,16 +498,19 @@ fn a_selection_beyond_the_rows_in_view_goes_on_while_the_pointer_rests() {
         }
         drawn
     };
+    let lines: Vec<_> = (1..=14).map(|line| format!("{line:02}")).collect();
     for goes_up in [false, true] {
         let rows = folders();
         rows.read(b"\x11");
         rows.wait(PAUSE);
         // More lines than one paste shows without folding them.
-        for lines in ["1\n2\n3\n4\n5\n6\n7\n", "8\n9\n10\n11\n12\n13\n14 the end"] {
-            rows.read(format!("\x1b[200~{lines}\x1b[201~").as_bytes());
+        for part in lines.chunks(7) {
+            let part = part.join("\n");
+            rows.read(format!("\x1b[200~{part}\n\x1b[201~").as_bytes());
         }
         rows.wait(PAUSE);
-        let (col, row) = rows.find("14 the end");
+        let (first, row) = rows.find("14");
+        let col = first + 1;
         rows.read(format!("\x1b[<0;{col};{row}M").as_bytes());
         rows.wait(200);
         rows.read(format!("\x1b[<32;{col};2M").as_bytes());
@@ -521,9 +524,8 @@ fn a_selection_beyond_the_rows_in_view_goes_on_while_the_pointer_rests() {
         }
         let drawn = come(&rows, 20);
         assert!((2..=13).contains(&drawn), "{drawn}");
-        rows.find("1");
+        rows.find("01");
         assert_eq!(rows.read(b"\x03"), "");
-        let lines: Vec<_> = (1..=14).map(|line| line.to_string()).collect();
         assert_eq!(rows.copied(), Some(lines.join("\n")));
     }
 }
