@@ -2012,6 +2012,15 @@ impl<'a> Work<'a> {
             }
         }
         let Some(session) = session else {
+            // [missions.stop] A missing session after a finished pause is not
+            // another assignment. Keep observing it for a late report.
+            if worker.ran
+                && worker.session.is_some()
+                && worker.say.is_none()
+                && finished(self.view.mission, self.view.manager)
+            {
+                return;
+            }
             return self.failed(i, "Vapor has no record of its session");
         };
         if session.open() {

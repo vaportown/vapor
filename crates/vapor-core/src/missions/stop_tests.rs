@@ -804,6 +804,43 @@ fn idle_worker(bed: &mut Bed) {
         .insert("m-dns-w1".into(), bed.seen.sessions["m-dns-chat"].clone());
 }
 
+// [missions.stop] [missions.recover] A finished worker's session can be absent after restart.
+#[test]
+fn a_missing_idle_worker_does_not_reopen_a_finished_mission() {
+    for owes in [false, true] {
+        let mut bed = Bed::new(StopPolicy::default());
+        idle_worker(&mut bed);
+        bed.wait(120);
+        bed.answer_turn("All done.", true, DAY, vec![]);
+        assert!(finished(&bed.mission, &bed.manager));
+        bed.manager.workers[0].owes = owes;
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+        let mut seen = bed.seen.sessions.remove("m-dns-w1").unwrap();
+        bed.look();
+        bed.look();
+        assert_eq!(bed.mission.status, Status::Paused);
+        assert!(bed.manager.turn.is_none());
+        let worker = &bed.manager.workers[0];
+        if owes {
+            assert!(!bed.mission.done);
+            assert!(matches!(worker.stage, Stage::Queued));
+            assert_eq!(bed.cleared, [LIFECYCLE]);
+        } else {
+            assert!(finished(&bed.mission, &bed.manager));
+            assert_eq!(worker.failed, 0);
+            assert!(bed.cleared.is_empty());
+            assert_eq!(bed.notices.len(), 1);
+
+            seen.turn = Some(("late".into(), "The check failed.".into()));
+            seen.doing = Doing::Closed(How::Lost);
+            bed.seen.sessions.insert("m-dns-w1".into(), seen);
+            bed.look();
+            assert!(!bed.mission.done);
+            assert_eq!(bed.cleared, [LIFECYCLE]);
+        }
+    }
+}
+
 // [missions.stop] [missions.list] A worker can resume in its own pane before it reports.
 #[test]
 fn a_worker_that_resumes_after_a_stop_retires_the_result_before_any_report() {

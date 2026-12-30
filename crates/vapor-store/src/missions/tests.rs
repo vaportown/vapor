@@ -2313,6 +2313,96 @@ fn stop_for_review(db: &VaporStore, failed: bool) -> (MissionRecord, Notificatio
     (db.mission_record(&m.id).unwrap().unwrap(), notice)
 }
 
+// [missions.stop] Only a readable change to the stop policy can revoke a review.
+#[test]
+fn an_unreadable_decision_waits_for_the_original_words() {
+    for (words, valid) in [
+        ("Changed the title.".to_string(), true),
+        (AutoStop::logged_policy(None), false),
+    ] {
+        let db = store();
+        let (m, notice) = stop_for_review(&db, false);
+        let id = m.id.as_str();
+        let seq = m.last_line + 1;
+        db.write_missions(|c| {
+            c.execute(
+                "INSERT INTO mission_log(mission_id,seq,at,author,kind,text)
+             VALUES(?1,?2,?3,'person','decision',x'FF')",
+                &[id.into(), seq.into(), NOW.into()],
+            )
+        })
+        .unwrap();
+        let pending = |_: &str, h: StopHistory<'_>| matches!(h, StopHistory::Finished(reports) if !reports.is_empty());
+        db.reconcile_mission_results(HOST, NOW, pending).unwrap();
+        assert!(db.mission_record(id).unwrap().unwrap().done);
+        assert!(db.notification(&notice.id).unwrap().is_none());
+        db.write_missions(|c| {
+            c.execute(
+                "UPDATE mission_log SET text=?3 WHERE mission_id=?1 AND seq=?2",
+                &[id.into(), seq.into(), words.into()],
+            )
+        })
+        .unwrap();
+        db.reconcile_mission_results(HOST, NOW + 1, pending)
+            .unwrap();
+        assert_eq!(db.mission_record(id).unwrap().unwrap().done, valid);
+        assert_eq!(
+            db.unresolved_notification(&notice.key).unwrap(),
+            valid.then_some(notice)
+        );
+    }
+}
+
+// [missions.stop] A missing cursor is no evidence that a report went unread.
+#[test]
+fn a_damaged_read_position_keeps_the_original_review_for_recovery() {
+    for (damage, restore) in [
+        (
+            "UPDATE missions SET read_to='unknown' WHERE id=?1",
+            "UPDATE missions SET read_to=?2 WHERE id=?1",
+        ),
+        (
+            "UPDATE mission_log SET seq='unknown' WHERE mission_id=?1 AND kind='result'",
+            "UPDATE mission_log SET seq=?2 WHERE mission_id=?1 AND kind='result'",
+        ),
+    ] {
+        let db = store();
+        let (m, notice) = stop_for_review(&db, false);
+        let id = m.id.as_str();
+        let seq = db
+            .write_missions(|c| {
+                let report = line(Author::Worker, EntryKind::Result, "Uploaded.");
+                let seq = append(c, id, &report, NOW)?;
+                c.execute(
+                    "UPDATE missions SET read_to=?2 WHERE id=?1",
+                    &[id.into(), seq.into()],
+                )?;
+                Ok(seq)
+            })
+            .unwrap();
+        let pending = |_: &str, h: StopHistory<'_>| matches!(h, StopHistory::Finished(reports) if !reports.is_empty());
+        db.reconcile_mission_results(HOST, NOW, pending).unwrap();
+        assert_eq!(db.notification(&notice.id).unwrap(), Some(notice.clone()));
+        db.write_missions(|c| c.execute(damage, &[id.into()]))
+            .unwrap();
+        for now in [NOW + 1, NOW + 2] {
+            db.reconcile_mission_results(HOST, now, pending).unwrap();
+            assert_eq!(
+                db.unresolved_notification(&notice.key).unwrap(),
+                Some(notice.clone()),
+                "{damage}"
+            );
+            assert!(db.notification(&notice.id).unwrap().is_none());
+        }
+        db.write_missions(|c| c.execute(restore, &[id.into(), seq.into()]))
+            .unwrap();
+        db.reconcile_mission_results(HOST, NOW + 3, pending)
+            .unwrap();
+        assert!(db.mission_record(id).unwrap().unwrap().done);
+        assert_eq!(db.notification(&notice.id).unwrap(), Some(notice));
+    }
+}
+
 // [missions.stop] [queue.changed]
 #[test]
 fn a_result_must_match_the_stopped_mission() {
@@ -2795,6 +2885,235 @@ fn startup_retires_a_failure_only_for_work_after_the_stop() {
 }
 
 // [queue.changed] An upgrade can find a mix of old and current results.
+// [queue.changed] A failed recovery transaction leaves no durable markers.
+// Count and limit only the records the caller can use in that snapshot.
+#[test]
+fn startup_results_leave_room_for_questions_and_history() {
+    let db = store();
+    let (_, success) = stop_for_review(&db, false);
+    let (_, failure) = stop_for_review(&db, true);
+    db.open_notification(
+        by_vapor(HOST, NOW - 1),
+        "ntf_ok",
+        "ask",
+        question("ok").content("outside"),
+    )
+    .unwrap()
+    .unwrap();
+    let worker = db.notification("ntf_ok").unwrap().unwrap();
+    let query = ListQuery {
+        all: true,
+        limit: 1,
+        session: None,
+    };
+    let (count, rows) = db.notification_page(Some(&query), true).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rows, [worker]);
+    assert_eq!(db.notification_page(None, true).unwrap(), (1, vec![]));
+    assert_eq!(db.needs_you_count().unwrap(), 3);
+    assert_eq!(db.notification(&success.id).unwrap(), Some(success));
+    db.write_missions(|conn| notifications::clear_in(conn, &by_vapor(HOST, NOW + 1), &failure.key))
+        .unwrap();
+    let all = ListQuery { limit: 10, ..query };
+    let (count, rows) = db.notification_page(Some(&all), true).unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].id, failure.id);
+    assert!(rows[1].life.resolution.is_some());
+}
+
+// [queue.changed] [missions.stop] A missing entry can be an unread report or
+// an ordinary note. A later report the manager already saw cannot decide which.
+#[test]
+fn unreadable_results_wait_for_the_missing_entry_before_review() {
+    for (broken, repaired) in [(None, "problem"), (Some("future"), "note")] {
+        let db = store();
+        let (m, result) = stop_for_review(&db, false);
+        let id = m.id.as_str();
+        let mut task = question("db").content(id);
+        task.refs.session = Some("m-w1".into());
+        db.open_notification(
+            by_vapor(HOST, NOW - 1),
+            "ntf_worker",
+            "session/m-w1/ask/db",
+            task,
+        )
+        .unwrap()
+        .unwrap();
+        let worker = db.notification("ntf_worker").unwrap().unwrap();
+        let first = m.last_line + 1;
+        let write = |seq: u64, kind: &str| {
+            db.write_missions(|conn| {
+                conn.execute(
+                    "INSERT INTO mission_log(mission_id,seq,at,author,kind,text)
+                     VALUES(?1,?2,?3,'worker',?4,'A report.')",
+                    &[id.into(), seq.into(), NOW.into(), kind.into()],
+                )
+            })
+            .unwrap();
+        };
+        if let Some(kind) = broken {
+            write(first, kind);
+        }
+        write(first + 1, "result");
+        let unread = |_: &str, history: StopHistory<'_>| {
+            Some(matches!(history, StopHistory::Finished(rows) if rows.contains(&first)))
+        };
+        let mut problems = BTreeMap::new();
+        db.managed_with_problems(&mut problems).unwrap();
+        assert!(problems.contains_key(id));
+        for now in [NOW, NOW + 1] {
+            db.reconcile_mission_results(HOST, now, unread).unwrap();
+            assert!(db.mission_record(id).unwrap().unwrap().done);
+            assert!(!db.list_missions(Some(id), 0).unwrap()[0].mission.done);
+            assert_eq!(db.needs_you_count().unwrap(), 1);
+            let expected = std::slice::from_ref(&worker);
+            assert_eq!(db.needs_you().unwrap(), expected);
+            assert!(db.notification(&result.id).unwrap().is_none());
+            for all in [true, false] {
+                let first_page = ListQuery {
+                    all,
+                    limit: 1,
+                    session: None,
+                };
+                assert_eq!(db.notifications(&first_page).unwrap(), expected);
+            }
+        }
+        let check = |now, issues| db.mission_read_warnings(HOST, now, issues).unwrap();
+        check(NOW + 2, &problems);
+        check(NOW + 601, &problems);
+        assert_eq!(db.needs_you_count().unwrap(), 1);
+        check(NOW + 602, &problems);
+        assert_eq!(db.needs_you_count().unwrap(), 2);
+        assert!(
+            db.needs_you()
+                .unwrap()
+                .iter()
+                .any(|n| n.key.starts_with("missions/unreadable/"))
+        );
+        assert!(db.unresolved_notification(&result.key).unwrap().is_some());
+
+        db.write_missions(|conn| {
+            conn.execute(
+                "DELETE FROM mission_log WHERE mission_id=?1 AND seq=?2",
+                &[id.into(), first.into()],
+            )
+        })
+        .unwrap();
+        write(first, repaired);
+        check(NOW + 603, &BTreeMap::new());
+        // A masked success must not wake a wait for a pause or a change.
+        assert!(db.observed_mission(id, None).unwrap().is_none());
+        assert!(db.observed_mission(id, Some(&unread)).unwrap().is_none());
+        assert!(!db.list_missions(Some(id), 0).unwrap()[0].mission.done);
+        assert!(db.notification(&result.id).unwrap().is_none());
+        db.mission_read_warnings_checked(HOST, NOW + 604, &BTreeMap::new(), Some(&unread))
+            .unwrap();
+        let good = repaired == "note";
+        assert_eq!(db.mission_record(id).unwrap().unwrap().done, good);
+        assert_eq!(db.list_missions(Some(id), 0).unwrap()[0].mission.done, good);
+        assert_eq!(
+            db.observed_mission(id, None).unwrap().unwrap().mission.done,
+            good
+        );
+        let visible = db.notification(&result.id).unwrap().unwrap();
+        if good {
+            assert_eq!(visible, result);
+        } else {
+            assert!(visible.life.resolution.is_some());
+        }
+        assert_eq!(db.needs_you_count().unwrap(), 1 + u64::from(good));
+        assert_eq!(db.notification(&worker.id).unwrap(), Some(worker));
+    }
+}
+
+// [queue.changed] The log can be repaired before the supervisor starts or
+// one entry at a time while the supervisor is running.
+#[test]
+fn a_repaired_log_restores_only_a_verified_success() {
+    for stale in [false, true] {
+        let db = store();
+        let (m, result) = stop_for_review(&db, false);
+        let id = m.id.as_str();
+        let next = m.last_line + 1;
+        let entry = |n: u64, kind: &str| {
+            db.write_missions(|conn| {
+                conn.execute(
+                    "INSERT INTO mission_log(mission_id,seq,at,author,kind,text)
+                     VALUES(?1,?2,?3,'worker',?4,'Update.')",
+                    &[id.into(), n.into(), NOW.into(), kind.into()],
+                )
+            })
+            .unwrap();
+        };
+        entry(next + 2, "note");
+        let pending = |_: &str, h: StopHistory<'_>| {
+            Some(matches!(h, StopHistory::Finished(reports) if !reports.is_empty()))
+        };
+        db.reconcile_mission_results(HOST, NOW, pending).unwrap();
+        assert!(db.notification(&result.id).unwrap().is_none());
+        entry(next, if stale { "problem" } else { "note" });
+        if stale {
+            // A snapshot without this problem can arrive before the second
+            // entry is back. A known late report already invalidates success.
+            db.mission_read_warnings_checked(HOST, NOW + 1, &BTreeMap::new(), Some(&pending))
+                .unwrap();
+            assert!(!db.mission_record(id).unwrap().unwrap().done);
+            assert!(db.unresolved_notification(&result.key).unwrap().is_none());
+        }
+        entry(next + 1, "note");
+        db.reconcile_mission_results(HOST, NOW + 2, pending)
+            .unwrap();
+        if stale {
+            db.mission_read_warnings(HOST, NOW + 3, &BTreeMap::new())
+                .unwrap();
+            assert_eq!(db.needs_you_count().unwrap(), 0);
+        } else {
+            assert_eq!(db.needs_you().unwrap(), [result]);
+            assert!(db.mission_reviewable(id, None).unwrap());
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_review_refuses_both_saved_answers_without_resolving() {
+    let db = store();
+    let (m, result) = stop_for_review(&db, false);
+    db.write_missions(|c| {
+        c.exec_batch(
+            "INSERT INTO mission_log(mission_id,seq,at,author,kind,text)
+         SELECT id,read_to+2,updated,'worker','note','A note.' FROM missions",
+        )
+    })
+    .unwrap();
+    db.reconcile_mission_results(HOST, NOW, |_, _| false)
+        .unwrap();
+    assert!(!db.mission_reviewable(&m.id, None).unwrap());
+    for value in ["Archive", "Keep paused"] {
+        let answer = Step::Answer {
+            given: Given {
+                action: "choose".into(),
+                value: Some(value.into()),
+                text: None,
+            },
+            seen: Some(result.life.updated),
+        };
+        assert!(matches!(
+            db.notification_step(by_vapor(HOST, NOW + 1), &result.id, &answer)
+                .unwrap(),
+            Err(vapor_notify::Refusal::Stale)
+        ));
+        assert_eq!(
+            db.unresolved_notification(&result.key).unwrap().unwrap(),
+            result
+        );
+        assert_eq!(
+            db.mission_record(&m.id).unwrap().unwrap().status,
+            Status::Paused
+        );
+    }
+}
+
 #[test]
 fn startup_retires_only_superseded_mission_results() {
     let db = store();

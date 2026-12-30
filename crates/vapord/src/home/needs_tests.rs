@@ -1839,11 +1839,36 @@ async fn an_interrupted_queue_rechecks_both_kinds_of_live_question() {
 // [queue.answer-once]
 #[tokio::test]
 async fn only_the_current_client_question_can_receive_a_choice() {
-    let state = state();
+    check_current_question(state()).await;
+}
+
+// [queue.changed] [queue.answer-once] A corrupt review can stop recovery
+// before Home has cached any requests. Keep unrelated forms usable.
+#[tokio::test]
+async fn an_unreadable_result_leaves_a_live_client_question_answerable() {
+    let (_dir, state) = unreadable_result();
+    check_current_question(state).await;
+}
+
+pub(in crate::home) fn unreadable_result() -> (crate::TempDir, DaemonState) {
+    let (dir, state, id) = mission_fixture();
+    open_result(&state, &id);
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute_batch(
+        "UPDATE missions SET status='paused',done=1,check_at=NULL;
+         UPDATE notifications SET request='{}' WHERE signal='manager' AND need='review';",
+    )
+    .unwrap();
+    assert!(records::reconcile_at_start(&state).is_err());
+    assert!(state.notifications().recovering_results());
+    (dir, state)
+}
+
+async fn check_current_question(state: DaemonState) {
     session(&state, "q1").await;
     let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
     client_question(&state);
-    let initial = read(&state).remove(0);
+    let [initial]: [Need; 1] = read(&state).try_into().unwrap();
     let path = "/v2/question/timed";
     assert_eq!(initial.kind, NeedKind::CheckSession);
     assert_eq!(initial.reply, wire::Reply::Pane);

@@ -4347,6 +4347,137 @@ fn a_real_client_takes_a_turn() {
     println!("{}", serde_json::to_string_pretty(&shown).unwrap());
 }
 
+fn finished_upload() -> (Bed, String) {
+    use vapor_proto::missions::{AutoStop, Edit, ManagerAnswer, StopPolicy};
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let db = bed.db();
+    let edit = Edit {
+        auto_stop: Some(AutoStop::when_done(StopPolicy::default())),
+        ..Edit::default()
+    };
+    db.edit_mission(&id, &edit, Author::Person, None, bed.now())
+        .unwrap();
+    *lock(&bed.stand.now) += 120;
+    bed.desk.look(bed.clock()).unwrap();
+    let turn = bed.mission(&id).1.turn.unwrap().id;
+    let answer = ManagerAnswer {
+        totals: Some(Default::default()),
+        status: "Uploaded.".into(),
+        next_check: String::new(),
+        done: true,
+        actions: Vec::new(),
+    };
+    bed.desk.hear(
+        News::Thought {
+            mission: id.clone(),
+            turn,
+            outcome: Some(Outcome::Answer(answer, T0 + DAY)),
+        },
+        bed.clock(),
+    );
+    (bed, id)
+}
+
+fn late_upload_problem(state: &DaemonState, id: &str) {
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    raw.execute(
+        "INSERT INTO mission_log(mission_id,seq,at,author,kind,text)
+         SELECT ?1, max(seq)+1, max(at)+1, 'worker','problem','Upload failed.'
+         FROM mission_log WHERE mission_id=?1",
+        [id],
+    )
+    .unwrap();
+}
+
+// [missions.stop] A restored manager can reveal an unread report before the next look.
+#[test]
+fn a_restored_manager_cannot_confirm_a_late_report_before_rechecking() {
+    use crate::notifications_v2 as records;
+    for late in [true, false] {
+        let (bed, id) = finished_upload();
+        let db = bed.db();
+        let state = &bed.desk.state;
+        let saved = db.managed_mission(&id).unwrap().unwrap().manager;
+        let raw =
+            vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+        if late {
+            late_upload_problem(state, &id);
+        }
+        let change = "UPDATE missions SET manager=?1 WHERE id=?2";
+        raw.execute(change, ["[]", id.as_str()]).unwrap();
+        records::reconcile_at_start(state).unwrap();
+        records::reconcile_at_start(state).unwrap();
+        raw.execute(change, [saved.as_str(), id.as_str()]).unwrap();
+        assert!(db.mission_record(&id).unwrap().unwrap().done);
+        assert!(!db.list_missions(Some(&id), 0).unwrap()[0].mission.done);
+        assert!(!db.mission_reviewable(&id, None).unwrap());
+        records::reconcile_at_start(state).unwrap();
+        assert_eq!(db.mission_record(&id).unwrap().unwrap().done, !late);
+        assert_eq!(db.mission_reviewable(&id, None).unwrap(), !late);
+    }
+}
+
+// [missions.stop] [missions.wait] The clock may retry the startup write after
+// the planner has sampled another mission's one-shot wait.
+#[test]
+fn a_peer_cannot_wake_on_a_result_awaiting_recovery() {
+    use crate::notifications_v2 as records;
+    use vapor_proto::watches::{Kind, Source, Test};
+
+    let (bed, id) = finished_upload();
+    let db = bed.db();
+    let observer = bed.start("Report uploads");
+    let state = &bed.desk.state;
+    let sample = |test, value: &str| {
+        let source = Source {
+            kind: Kind::Mission,
+            target: id.clone(),
+            test,
+            value: value.into(),
+            pointer: String::new(),
+            sha256: String::new(),
+        };
+        crate::missions::observe::sample(
+            state,
+            &db,
+            &bed.mission(&observer).0,
+            &source,
+            None,
+            bed.now(),
+        )
+        .matched
+    };
+    let reads = || (sample(Test::Ready, ""), sample(Test::Eq, "done"));
+    assert_eq!(reads(), (Some(true), Some(true)));
+
+    // An older daemon saved a late report but left the success in place.
+    let raw = vapor_store::sqlite_ffi::open_raw_for_tests(state.database_path().unwrap()).unwrap();
+    late_upload_problem(state, &id);
+    raw.execute_batch(
+        "CREATE TRIGGER interrupted BEFORE UPDATE OF done ON missions
+         WHEN OLD.done=1 AND NEW.done=0
+         BEGIN SELECT RAISE(ABORT, 'interrupted recovery'); END;",
+    )
+    .unwrap();
+    let why = records::reconcile_at_start(state).unwrap_err();
+    assert!(why.contains("interrupted recovery"), "{why}");
+    assert!(db.mission_record(&id).unwrap().unwrap().done);
+    let during = reads();
+    let paused = sample(Test::Eq, "paused");
+    let needs = crate::home::needs::read(state);
+    let home = crate::home::missions::read(state, &[], &needs);
+    let peer = home.iter().find(|m| m.id == id).unwrap();
+    assert_ne!(peer.state, vapor_proto::home::MissionState::Done);
+    raw.execute_batch("DROP TRIGGER interrupted").unwrap();
+    records::tick(state, records::now()).unwrap();
+    assert!(!db.mission_record(&id).unwrap().unwrap().done);
+    assert_eq!(reads(), (Some(false), Some(false)));
+    assert_eq!(during, (Some(false), Some(false)));
+    assert_eq!(paused, sample(Test::Eq, "paused"));
+}
+
 // [missions.turn] The new daemon must consult Field even when the manager
 // reports success and no worker blocks a stop.
 #[test]

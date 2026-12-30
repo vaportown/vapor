@@ -52,7 +52,7 @@ pub(crate) fn refresh(state: &DaemonState) {
 
 fn look(state: &DaemonState, now: Secs) -> Result<(), String> {
     let db = state.vapor_store().map_err(|e| e.to_string())?;
-    let mut open = db.needs_you()?;
+    let mut open = db.home_queue(state.notifications().recovering_results())?;
     // A snapshot from before a turn failed cannot clear its sign-in request.
     let Some(logins) = state.logins_now(now) else {
         return Ok(());
@@ -752,7 +752,18 @@ mod tests {
     // [missions.wait]
     #[tokio::test]
     async fn one_item_says_that_no_login_has_room_for_hours() {
-        let state = DaemonState::new(Default::default(), None, None);
+        check_wait_notice(DaemonState::new(Default::default(), None, None)).await;
+    }
+
+    // [missions.wait] Suppressing the individual waits must leave their
+    // shared explanation visible, even while a result cannot be read.
+    #[tokio::test]
+    async fn an_unreadable_result_does_not_hide_the_wait_notice() {
+        let (_dir, state) = needs::tests::unreadable_result();
+        check_wait_notice(state).await;
+    }
+
+    async fn check_wait_notice(state: DaemonState) {
         let now = DaemonState::now_secs();
         let set = async |id: &str, used, resets| {
             let mut row = with(week(now, used, now + resets));
