@@ -101,8 +101,9 @@ class Home:
         for folder in (self.x / "logs", self.x / "c", self.root / "tmp", self.root / "run", self.root / "work", self.bin, self.out):
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.programs(programs)
-        for profile in (".profile", ".zprofile"):  # The login shells of some machines send programs to another folder for their settings.
-            (self.root / profile).write_text('export XDG_CONFIG_HOME="$HOME/.config"\n')
+        # A login shell can reset PATH as well as the folder with settings.
+        for profile in (".profile", ".zprofile"):
+            (self.root / profile).write_text('export XDG_CONFIG_HOME="$HOME/.config"\nexport PATH="$HOME/.local/bin:$PATH"\n')
         self.port = free_port()
         self.env = {
             "HOME": str(self.root), "USER": os.environ.get("USER", "ana"), "LOGNAME": os.environ.get("USER", "ana"),

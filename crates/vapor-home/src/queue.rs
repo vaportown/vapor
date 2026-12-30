@@ -40,6 +40,7 @@ const START: usize = 2;
 const INDENT: u16 = 2;
 /// Cells that a title keeps before the words beside it give way.
 const TITLE: usize = 24;
+const BRIEF_COMPLETE: &str = "Brief complete";
 /// The seconds before an asker stops waiting in which the time has a warm color.
 const LAST: Secs = 10;
 /// With fewer rows than this for the queue, the other parts need them more than its next items.
@@ -540,7 +541,8 @@ pub(crate) fn sign(need: &Need) -> Piece {
         NeedKind::SignIn => (Tone::Text, "◇"),
         NeedKind::Usage => (Tone::Text, "%"),
         NeedKind::Review if need.mission.is_some() => (Tone::Text, "•"),
-        NeedKind::Review | NeedKind::MissionResult => (Tone::Good, "✓"),
+        NeedKind::MissionResult => (Tone::Text, "○"),
+        NeedKind::Review => (Tone::Good, "✓"),
     };
     Piece::new(tone, sign)
 }
@@ -622,10 +624,14 @@ fn login<'a>(need: &Need, home: &'a Home) -> Option<&'a Login> {
     logins.find(|login| session.login.as_ref() == Some(&login.id))
 }
 
+fn report_with_findings(need: &Need) -> bool {
+    need.kind == NeedKind::MissionResult && !need.failed && need.detail.is_some()
+}
+
 /// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
 fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
     // [missions.chat] Keep the age of the report when its chat had a later turn.
-    if need.kind == NeedKind::MissionResult
+    let idle = if need.kind == NeedKind::MissionResult
         && !need.failed
         && let Some(id) = need.mission.as_deref()
         && let Some(mission) = home.missions.iter().find(|m| m.id == id)
@@ -633,7 +639,22 @@ fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
         && chat.updated > need.since
         && chat.section() == SessionSection::Idle
     {
-        return [Token::new(Tone::Dim, "Chat idle").or(1, ""), Token::none()];
+        Some(Token::new(Tone::Dim, "Chat idle").or(1, ""))
+    } else {
+        None
+    };
+    // [missions.stop] The explanation in the saved report can be below
+    // the fold when ownership has changed since the report.
+    if report_with_findings(need) {
+        return [
+            Token::new(Tone::Dim, BRIEF_COMPLETE)
+                .or(2, "complete")
+                .or(3, ""),
+            idle.unwrap_or_else(Token::none),
+        ];
+    }
+    if let Some(idle) = idle {
+        return [idle, Token::none()];
     }
     let account = |client| tiles::account(client, login(need, home), cx);
     let nobody = || [Token::none(), Token::none()];
@@ -673,6 +694,15 @@ fn title(need: &Need, words: Vec<Token>, who: [Token; 2], cx: &Cx) -> Line {
 /// around them are always there.
 fn least(need: &Need, cx: &Cx) -> usize {
     let room = usize::from(cx.width + INDENT).saturating_sub(wait(need, cx.now).1 + 4);
+    let room = if report_with_findings(need) {
+        // Reserve the verdict and its separator before wrapping the title.
+        // On smaller screens the shorter verdict gives way first.
+        room.saturating_sub(BRIEF_COMPLETE.width() + 3)
+            .max(12)
+            .min(room)
+    } else {
+        room
+    };
     need.from.width().min(TITLE).min(room)
 }
 
@@ -1059,9 +1089,15 @@ impl Queue {
         let width = usize::from(cx.width);
         let about = need.detail.iter().flat_map(|about| flow(about, width, 0));
         let about = about.map(|(row, join)| (Piece::new(Tone::Dim, row), join));
+        let request = request(need, width);
+        let text = if report_with_findings(need) {
+            about.chain(request).collect()
+        } else {
+            request.into_iter().chain(about).collect()
+        };
         let mut shown = Shown {
             need,
-            text: request(need, width).into_iter().chain(about).collect(),
+            text,
             cut: false,
             choices: choices(need, None, home, cx),
             on: None,

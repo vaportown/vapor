@@ -199,6 +199,12 @@ pub(super) fn with_missions(needs: &mut Vec<Need>, missions: &[wire::Mission]) {
         };
         // [queue.changed] An edit can commit between these two reads.
         if need.kind == NeedKind::MissionResult {
+            if !need.failed && !mission.findings.is_empty() {
+                // The dated manager report stays intact. Put current ownership
+                // in the detail, which is read again with the mission list.
+                let details = mission.findings.iter().map(|line| line.text.as_str());
+                need.detail = Some(details.collect::<Vec<_>>().join("\n"));
+            }
             return if need.failed {
                 mission.failed
             } else {
@@ -307,10 +313,20 @@ fn need(
     // notification, its version, and the manager's own words intact.
     if need.kind == NeedKind::MissionResult
         && !need.failed
-        && content.title == "Mission finished"
+        && matches!(
+            content.title.as_str(),
+            "Mission finished" | "Mission paused. The manager marked the brief complete."
+        )
         && let Some(report) = need.text.strip_prefix(&content.title)
     {
         need.text = format!("{}{report}", vapor_core::missions::stop::COMPLETION_TITLE);
+        if let wire::Reply::One { answers } = &mut need.reply {
+            for answer in answers {
+                if answer.label == vapor_core::missions::stop::KEEP_PAUSED {
+                    answer.label = vapor_core::missions::stop::KEEP_RESULT.into();
+                }
+            }
+        }
     }
     if row.has_question_deadline() && session_ended(refs, task.as_ref()) {
         need.text.insert_str(0, "The session ended. ");

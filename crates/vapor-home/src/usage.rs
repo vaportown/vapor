@@ -176,7 +176,6 @@ enum Row {
 enum Step {
     /// What can be done with the login.
     Menu,
-    Hold,
     Claim,
     Share,
     Separate,
@@ -194,19 +193,11 @@ enum Act {
     Views,
     Show(Step),
     Do(LoginAct),
-    Hold(Until),
     Add(Client),
     /// The next session runs on this login.
     Start,
     /// Leaves a question, with these words.
     Leave(&'static str),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Until {
-    AnHour,
-    Morning,
-    Resumed,
 }
 
 // ---- What a login says ----
@@ -377,12 +368,15 @@ fn summary(login: &Login, cx: &Cx) -> String {
         }
         LoginState::SignedOut => [Some("Signed out".into()), expires()],
         LoginState::OnHold { until: end, reason } => {
-            let end = end.map_or_else(|| " until you resume it".into(), until);
-            let why = match reason.trim().trim_end_matches('.') {
-                "" => String::new(),
-                why => format!(": {why}"),
-            };
-            [Some(format!("On hold{end}{why}")), expires()]
+            // [usage.login] The meter can be full while Vapor skips the login.
+            let end = end.map_or_else(|| " until you choose Resume".into(), until);
+            let mut why =
+                format!("Vapor skips this login for new sessions and automatic switches{end}");
+            let reason = reason.trim().trim_end_matches('.');
+            if !reason.is_empty() {
+                why.push_str(&format!(". The reason was “{reason}”"));
+            }
+            [Some(why), left]
         }
         LoginState::Parked => {
             let one = "allows one sign-in at a time, and another one is active";
@@ -534,7 +528,6 @@ fn question(step: &Step, login: &Login, home: &Home) -> String {
                 name(login, &home.usage.logins)
             )
         }
-        Step::Hold => "A hold keeps new sessions off this login.".into(),
         Step::Claim => {
             let lost = week(login).map(|week| week.left).filter(|left| *left > 0);
             let lost = lost.map(|left| format!(", and the {left}% that is left is gone"));
@@ -619,7 +612,7 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
     if let Some(change) = &login.changed {
         let what = match change.what {
             Changed::Added => "Added",
-            Changed::Held => "Held",
+            Changed::Held => "Paused",
             Changed::Resumed => "Resumed",
             Changed::SignedIn => "Signed in",
         };
@@ -713,11 +706,7 @@ fn more(login: &Login, home: &Home, cx: &Cx) -> Vec<Line> {
 
 /// What can be done with a login. What gets it going again comes first.
 fn menu(login: &Login, now: Secs) -> Vec<Act> {
-    let (held, signed_out) = match login.state {
-        LoginState::OnHold { .. } => (true, false),
-        LoginState::SignedOut => (false, true),
-        _ => (false, false),
-    };
+    let signed_out = login.state == LoginState::SignedOut;
     let unsure = login.state == LoginState::Unknown || late(login, now).is_some();
     let files = files(login);
     let separate = files == Some(Files::Separate);
@@ -730,7 +719,7 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
         _ if login.by_name => Act::Start,
         _ if unsure || login.trouble.is_some() => Act::Do(LoginAct::ReadAgain),
         LoginState::Ready if separate => Act::Start,
-        _ => Act::Show(Step::Hold),
+        _ => Act::Do(LoginAct::ReadAgain),
     };
     let rest = [
         // Vapor starts none here by itself.
@@ -738,7 +727,6 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
             login.by_name || separate && login.state == LoginState::Ready,
             Act::Start,
         ),
-        (!held && !signed_out, Act::Show(Step::Hold)),
         (true, Act::Do(LoginAct::ReadAgain)),
         (login.to_claim > 0 && !signed_out, Act::Show(Step::Claim)),
         (login.sign_in_expires.is_some(), Act::Do(LoginAct::SignIn)),
@@ -757,14 +745,6 @@ fn menu(login: &Login, now: Secs) -> Vec<Act> {
         }
     }
     menu
-}
-
-/// The next 9am on the wall that is at least an hour away.
-fn morning(now: Secs, utc_offset: i32) -> Secs {
-    let hours = |n: i64| n * HOUR.cast_signed();
-    let from = now.cast_signed() + hours(1);
-    let nine = hours(9) - i64::from(utc_offset);
-    (from + (nine - from).rem_euclid(hours(24))).cast_unsigned()
 }
 
 /// The text in rows that end at a comma, so a number stays beside what it says. Where that
@@ -1461,9 +1441,6 @@ impl Usage {
         match &self.step {
             None | Some(Step::Add | Step::Settings) => Vec::new(),
             Some(Step::Menu) => menu(login, cx.now),
-            Some(Step::Hold) => [Until::AnHour, Until::Morning, Until::Resumed]
-                .map(Act::Hold)
-                .into(),
             Some(Step::Claim) => vec![Act::Do(LoginAct::ClaimReset), Act::Leave("Not now")],
             Some(Step::Share) => vec![Act::Do(LoginAct::Share), Act::Leave("Not now")],
             Some(Step::Separate) => vec![Act::Do(LoginAct::KeepSeparate), Act::Leave("Not now")],
@@ -1490,14 +1467,13 @@ impl Usage {
     }
 
     /// The words of a pill on the row of this login, or on the last row.
-    fn label(&self, act: &Act, login: &str, cx: &Cx) -> String {
+    fn label(&self, act: &Act, login: &str) -> String {
         let waits = self.is_waiting(act, login);
         let words = match act {
             Act::Views => "Views",
             Act::Add(_) | Act::Do(LoginAct::SignIn | LoginAct::MakeActive) if waits => "Opening…",
             Act::Do(LoginAct::ReadAgain) if waits => "Reading…",
             Act::Do(LoginAct::ClaimReset) if waits => "Claiming…",
-            Act::Show(Step::Hold) => "Hold…",
             Act::Show(Step::Claim) => "Claim a reset…",
             Act::Show(Step::Share) => "Share…",
             Act::Show(Step::Separate) => "Keep separate…",
@@ -1515,12 +1491,6 @@ impl Usage {
             Act::Do(LoginAct::Remove { anyway: false }) => "Remove",
             Act::Do(LoginAct::Remove { anyway: true }) => "Remove anyway",
             Act::Show(Step::Menu) | Act::Do(LoginAct::Hold { .. }) => "",
-            Act::Hold(Until::AnHour) => "For an hour",
-            Act::Hold(Until::Resumed) => "Until you resume it",
-            Act::Hold(Until::Morning) => {
-                let nine = morning(cx.now, cx.utc_offset);
-                return format!(" Until {} ", when(nine, cx.now, cx.utc_offset));
-            }
             Act::Add(client) => client.name(),
             Act::Leave(words) => *words,
         };
@@ -1537,11 +1507,7 @@ impl Usage {
         let login = login.unwrap_or_default();
         let pill = |(n, act)| {
             let tone = if on == Some(n) { Tone::On } else { tone };
-            Piece::tap(
-                tone,
-                self.label(act, login, cx),
-                format!("pill {n} {login}"),
-            )
+            Piece::tap(tone, self.label(act, login), format!("pill {n} {login}"))
         };
         acts.iter().enumerate().map(pill).collect()
     }
@@ -1834,13 +1800,6 @@ impl Usage {
                 return id.map_or(Did::Done, |id| Did::And(prompt(id)));
             }
             Act::Do(act) => act,
-            Act::Hold(until) => LoginAct::Hold {
-                until: match until {
-                    Until::AnHour => Some(cx.now + HOUR),
-                    Until::Morning => Some(morning(cx.now, cx.utc_offset)),
-                    Until::Resumed => None,
-                },
-            },
         };
         let id = self.chosen(home).map(|login| login.id.clone());
         id.map_or(Did::Done, |id| self.ask(HomeRequest::Login { id, act }))
@@ -2370,7 +2329,7 @@ impl Part for Usage {
         self.waits.retain(|request| request != to);
         if let HomeRequest::ChangeDefault { edit, .. } = to {
             let say = match reply {
-                HomeReply::Done => defaults::result(home, edit),
+                HomeReply::Done => defaults::result(home, edit, defaults::SavedIn::NewSessions),
                 HomeReply::Refused { say, .. } => say,
                 _ => return Did::Done,
             };

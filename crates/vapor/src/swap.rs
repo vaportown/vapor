@@ -795,6 +795,9 @@ struct LivePty {
     /// the number of the person's Enters when it came on the screen, and of Vapor's. Until
     /// then a refusal in the conversation is an old one.
     opening_history: Option<(u64, u64)>,
+    /// The screen epoch at the Enter from Vapor that ended this. Until it moves, the client
+    /// hasn't answered.
+    asked_on: Cell<Option<u64>>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
     keeper: Option<Box<keeper::Keeper>>,
@@ -1160,8 +1163,11 @@ impl LivePty {
     }
 
     fn record_enter(&self) {
-        if self.provider == ProviderKind::Codex && self.only_opened() {
-            self.codex_notices.remember(&self.screen);
+        if self.only_opened() {
+            self.asked_on.set(Some(self.screen.screen_epoch()));
+            if self.provider == ProviderKind::Codex {
+                self.codex_notices.remember(&self.screen);
+            }
         }
         self.enters_written.set(self.enters_written.get() + 1);
     }
@@ -1338,6 +1344,7 @@ impl LivePty {
             answered: Cell::new(None),
             screen_reset: false,
             opening_history: None,
+            asked_on: Cell::new(None),
             blocked_handoff: None,
             keeper: None,
             paste_screen: None,
@@ -2409,14 +2416,26 @@ impl LivePty {
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
         let opened = self.only_opened();
-        if !opened && (self.provider != ProviderKind::Codex || self.opening_history.is_none()) {
+        // A busy Claude Code can take seconds to draw after Enter. What it draws then is new.
+        // Codex can redraw an old notice, so its rows tell.
+        let unanswered = self.opening_history.is_some()
+            && match self.provider {
+                ProviderKind::Claude => self.asked_on.get() == Some(self.screen.screen_epoch()),
+                ProviderKind::Codex => true,
+                ProviderKind::Antigravity => false,
+            };
+        if !opened && !unanswered {
             return self.paid.at_limit(state, &self.screen);
         }
         match state {
             ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait)
                 if vapor_vt::claude_limit_in_history(&self.screen.visible_lines()) =>
             {
-                ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
+                ScreenClassification::ClaudeCode(if opened {
+                    ClaudeCodeState::EmptyInputBox
+                } else {
+                    ClaudeCodeState::Unknown
+                })
             }
             ScreenClassification::Codex(CodexState::UsageLimitRefusal)
                 if self.codex_notices.historical(&self.screen, opened) =>
@@ -2707,8 +2726,13 @@ impl LivePty {
             pixel_width: 0,
             pixel_height: 0,
         });
+        let unanswered = self.asked_on.get() == Some(self.screen.screen_epoch());
         self.screen
             .resize(usize::from(size.rows.max(1)), usize::from(size.cols.max(1)));
+        if unanswered {
+            // Only the window has changed. The client hasn't drawn anything.
+            self.asked_on.set(Some(self.screen.screen_epoch()));
+        }
     }
 
     /// Makes the client repaint its whole screen, in colour, over whatever the host shows:
@@ -16692,6 +16716,7 @@ mod tests {
             answered: Cell::new(None),
             screen_reset: false,
             opening_history: None,
+            asked_on: Cell::new(None),
             blocked_handoff: None,
             keeper: None,
             paste_screen: None,

@@ -217,6 +217,38 @@ The three letters name the repository. The bar compares [what your active missio
 
 Tap a mission or select it with the arrow keys and press Enter to read its brief, workers, and latest log entries. The details fill the pane below 92 columns, replace the grids at 92 through 218 columns, and open in the middle from 219 columns. Choose **Open chat** to talk to the manager. You can also choose **Pause**, **Check now**, or **Archive**. Press Esc to return to the list.
 
+## Follow a finding from report to repair
+
+A completed audit can leave repairs unassigned. With `--until-done`, the manager marks the brief complete and Vapor stops scheduled checks. In `vapor mission show REPORT_ID --json`, `state` can be `done` while the schedule’s `status` is `paused`. Check `findings` for the work that remains.
+
+For example, record a failed upload in the audit. If a second mission has permission to fix it, accept the finding there. Replace both IDs with the ones from `vapor mission list`.
+
+```sh
+vapor mission finding retry --mission REPORT_ID --priority P1 --title "Duplicate upload" \
+  --state reported --detail "Replay a lost reply."
+vapor mission take retry --from REPORT_ID --mission REPAIR_ID
+vapor mission show REPORT_ID
+```
+
+The manager counts P0 and P1 findings across the report. Before accepting completion, Vapor compares both counts with the recorded findings, including verified and deferred entries. If a turn ends before the manager records every finding, Vapor keeps the earlier count across restarts. The manager must record the missing findings or explain a counting error in the log. A correction leaves every recorded finding in place.
+
+After the handoff, the finding moves from unassigned to open. Either mission shows the owner and its current state. Tap the owner in mission details to open its entry in the list. A paused owner waits for you to resume it. The handoff changes neither brief nor permissions. Repeating the same handoff leaves the latest result in place.
+
+An open finding prevents completion. Keep a manager on the mission until it resolves the open work and accounts for the reported totals. Vapor checks both before switching to `--notify-only`. After verifying the repair, record the evidence in the receiving mission.
+
+```sh
+vapor mission finding retry --mission REPAIR_ID --state verified --detail "Run 42 sent one upload after a lost reply."
+vapor mission show REPORT_ID --json
+```
+
+Use `deferred` with a specific reason when the repair falls outside the agreed scope. The original report keeps its date. The findings show later decisions and verification. Vapor tracks entries recorded by the manager, the mission chat, or you. A mention in a log or document alone creates no assignment.
+
+If a repair mission reaches its deadline with an open finding, check its workers and any pending results first. To pass the next step to another mission, name the paused or archived owner from your own terminal. Vapor checks the owner and the finding together. All three missions record the transfer or none do.
+
+```sh
+vapor mission take retry --from REPORT_ID --replace-owner REPAIR_ID --mission NEXT_ID
+```
+
 ## Change the brief or stop work
 
 Open the mission’s chat to change the brief or direct its workers. You can also use `vapor mission edit` from your own terminal. Workers can report results and problems in the log.

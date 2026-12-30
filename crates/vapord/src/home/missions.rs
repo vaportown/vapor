@@ -38,6 +38,8 @@ use vapor_proto::missions::{
 use vapor_store::VaporStore;
 use vapor_store::missions::{Listed, NewEntry, NewMission};
 
+mod findings;
+
 /// How much of a mission the screen gets. Its chat and `vapor mission show` have the rest.
 const LINES: usize = 12;
 const WORDS: usize = 300;
@@ -110,20 +112,30 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
         let other = missions.iter().find(|m| m.mission.id == id);
         other.map_or("another mission".into(), |m| m.mission.title.clone())
     };
+    let mut reports = findings::Reports::default();
     let (archived, open): (Vec<_>, Vec<_>) = missions
         .iter()
         .partition(|m| m.mission.status == Status::Archived);
-    open.into_iter()
-        .chain(archived.into_iter().take(ARCHIVED))
+    let (recent, older) = archived.split_at(ARCHIVED.min(archived.len()));
+    let mut rows: Vec<_> = open
+        .into_iter()
+        .chain(recent.iter().copied())
         .map(|listed| {
             let used = state.used().of(&listed.mission.id);
+            let (row, items) = on_the_screen(listed, sessions, needs, title);
+            reports.remember(&row.id, row.state, items);
             Mission {
                 code: used.code,
                 fuel: used.fuel,
-                ..on_the_screen(listed, sessions, needs, title)
+                ..row
             }
         })
-        .collect()
+        .collect();
+    reports.include_archives(older);
+    for row in &mut rows {
+        row.findings.extend(reports.summary(&row.id));
+    }
+    rows
 }
 
 fn session_state(sessions: &[Session]) -> impl Fn(&str) -> Option<SessionState> + Copy {
@@ -221,7 +233,7 @@ fn on_the_screen(
     sessions: &[Session],
     needs: &[Need],
     title: impl Fn(&str) -> String,
-) -> Mission {
+) -> (Mission, wire::Findings) {
     let (record, manager) = for_display(listed, sessions, needs);
     let mission = record.as_ref();
     let line = |entry: &Entry| LogLine {
@@ -249,13 +261,21 @@ fn on_the_screen(
         let work = title_from_intent(&worker.brief).unwrap_or_default();
         Some(format!("{} {why}: {work}", worker.name))
     });
-    Mission {
+    let row = Mission {
         id: mission.id.clone(),
         title: mission.title.clone(),
         brief: start_of(&mission.brief, brief),
         folder: mission.folder.clone(),
         state: state_of(mission, &manager, sessions, needs),
         status: start_of(&mission.status_line, WORDS),
+        findings: manager
+            .expected_findings
+            .into_iter()
+            .map(|counts| vapor_proto::home::FindingLine {
+                text: vapor_core::missions::findings::earlier_count(counts),
+                mission: None,
+            })
+            .collect(),
         next_check: mission.check_at,
         chat: mission.chat.clone(),
         workers: open.filter_map(|w| w.session.clone()).collect(),
@@ -294,7 +314,8 @@ fn on_the_screen(
                     }
                 }
             }),
-    }
+    };
+    (row, manager.findings)
 }
 
 fn state_of(
@@ -902,6 +923,12 @@ ones. Then wait for the person.\n\n";
 const CHAT_GOING: &str = "\
 The mission is under way. Say in a few lines where it stands, and wait for the person.\n\n";
 
+const CHAT_COMPLETE: &str = "\
+The manager marked the brief complete and scheduled checks stopped. Read `vapor mission show` \
+and check for later results before summarizing. Distinguish the report from repairs. Name \
+unassigned findings, owners of accepted work, verification evidence, and reasons for \
+deferral. Leave the schedule stopped unless the person asks to resume.\n\n";
+
 const CHAT_COMMANDS: &str = "\
 These commands act on this mission:
 
@@ -911,12 +938,17 @@ These commands act on this mission:
     vapor mission edit --every 1d --next 2026-12-24T09:00:00-04:00
     vapor mission edit --until-done --max-checks 5 --until 6h
     vapor mission edit --limit 500
+    vapor mission finding KEY --priority P1 --title \"TITLE\" --state reported --detail \"NEXT STEP\"
+    vapor mission take KEY --from REPORT_ID
     vapor mission worker start \"BRIEF\"
     vapor mission worker tell w2 \"TEXT\"
     vapor mission worker stop w2
     vapor mission log \"TEXT\"
     vapor mission pause
 
+Use reported for work outside a report-only brief. For authorized repairs, accept only the \
+named findings within this brief from a stopped report in this folder. Use open with the next step, verified with evidence, or \
+deferred with the reason. A finding grants no permission.\n\n\
 `vapor mission --help` has the rest. Results go in the mission's log, long reports go in a file \
 that the log names, and questions to the person go through `vapor ask`. Set a limit only when \
 the person names one. It is the most fuel that the mission may use in seven days, and one fuel \
@@ -952,6 +984,7 @@ fn chat_prompt(mission: &MissionRecord, log: &[Entry]) -> String {
     prompt.push_str(match mission.status {
         Status::Active if log.is_empty() && mission.effort.is_none() => CHAT_NEW,
         Status::Active => CHAT_GOING,
+        Status::Paused if mission.done && mission.auto_stop.is_some() => CHAT_COMPLETE,
         Status::Paused | Status::Archived => CHAT_PAUSED,
     });
     prompt.push_str(CHAT_COMMANDS);
@@ -1485,6 +1518,51 @@ async fn answer(
             set(state, id.clone(), act).await?;
             show(state, caller, id, 0).await
         }
+        Request::Take {
+            mission,
+            from,
+            replace_owner,
+            keys,
+        } => {
+            let id = find(state, caller, mission, NAME_FOR).await?.id;
+            caller.may_change(&id)?;
+            let to = id.clone();
+            let by = caller.author();
+            if db(state, move |db, now| {
+                db.take_findings(
+                    &from,
+                    &to,
+                    replace_owner.as_deref(),
+                    by,
+                    now,
+                    |(report, a), (owner, b), saved| {
+                        let mut source = Manager::decode(a)?;
+                        let mut target = Manager::decode(b)?;
+                        let mut previous = saved.map(Manager::decode).transpose()?;
+                        let keys = vapor_core::missions::findings::take(
+                            &mut source,
+                            report,
+                            &mut target,
+                            owner,
+                            replace_owner.as_deref().zip(previous.as_mut()),
+                            &keys,
+                            now,
+                        )?;
+                        Ok((!keys.is_empty()).then(|| vapor_store::missions::Handoff {
+                            source: source.json(),
+                            target: target.json(),
+                            previous: previous.map(|m| m.json()),
+                            keys,
+                        }))
+                    },
+                )
+            })
+            .await?
+            {
+                changed(state);
+            }
+            show(state, caller, id, 0).await
+        }
         Request::Arrange { mission, action } => {
             let id = find(state, caller, mission, NAME_FOR).await?.id;
             match &action {
@@ -1493,12 +1571,13 @@ async fn answer(
                 Act::Watch { .. }
                 | Act::Wait { .. }
                 | Act::Track { .. }
+                | Act::Finding { .. }
                 | Act::Signal { .. }
                 | Act::Cancel { .. } => caller.may_change(&id)?,
                 _ => {
                     return Err(No::new(
                         Refusal::Failed,
-                        "Choose a watch, wait, cancellation, signal, or objective.",
+                        "Choose a watch, wait, cancellation, signal, objective, or finding.",
                     ));
                 }
             }
@@ -1642,19 +1721,24 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
     db(state, move |db, now| {
         let needs = super::needs::read(&reader);
         let (_, sessions, ..) = super::sessions::read(&reader, &needs);
-        let missions = db
-            .list_missions(id.as_deref(), log)?
-            .into_iter()
-            .map(|mut listed| {
-                if id.is_some() {
+        let listed = db.linked_missions(id.as_deref(), log, findings::links)?;
+        let mut reports = findings::Reports::default();
+        let mut missions: Vec<_> = listed.into_iter()
+            .filter_map(|mut listed| {
+                let requested = id.as_ref().is_none_or(|id| *id == listed.mission.id);
+                if id.is_some() && requested {
                     reader
                         .mission_memory()
                         .refresh_checks(&reader, db, &mut listed.mission, now);
                 } else {
                     reader.mission_memory().show_checks(&mut listed.mission);
                 }
-                let (mission, manager) = for_display(&listed, &sessions, &needs);
+                let (mission, mut manager) = for_display(&listed, &sessions, &needs);
                 let state = state_of(&mission, &manager, &sessions, &needs);
+                reports.remember(&mission.id, state, std::mem::take(&mut manager.findings));
+                if !requested {
+                    return None;
+                }
                 let doing = session_state(&sessions);
                 let workers = manager.workers.iter().map(|w| Worker {
                     waits: waits(w, &mission, &manager, doing),
@@ -1665,7 +1749,10 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     brief: w.brief.clone(),
                     session: w.session.clone(),
                 });
-                Shown {
+                Some(Shown {
+                    expected_findings: manager.expected_findings,
+                    findings: Default::default(),
+                    links: Default::default(),
                     plan: (manager.plan != wire::Plan::default()).then(|| manager.plan.clone()),
                     progress: Some(serde_json::json!({
                         "wake": manager.wake,
@@ -1690,9 +1777,12 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     workers: workers.collect(),
                     mission: mission.into_owned(),
                     log: listed.log,
-                }
-            });
-        Ok(missions.collect())
+                })
+            }).collect();
+        for shown in &mut missions {
+            (shown.findings, shown.links) = reports.for_mission(&shown.mission.id);
+        }
+        Ok(missions)
     })
     .await
 }

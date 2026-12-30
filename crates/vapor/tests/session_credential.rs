@@ -273,16 +273,38 @@ async fn a_change_to_a_login_carries_the_token_of_whoever_makes_it() {
         }
         command
     };
-    for (session, token) in [(false, "person"), (true, SESSION)] {
-        for change in ["hold", "unhold"] {
-            let output = run(session, &[change, "claude:a"]).output().await.unwrap();
-            assert!(output.status.success(), "{output:?}");
-            let sent = changes.lock().unwrap().drain(..).collect::<Vec<_>>();
-            let path = format!("POST /v1/accounts/claude:a/{change}");
-            assert_eq!(sent, [(path, format!("Bearer {token}"))]);
-        }
-    }
-    for change in ["rm", "switch", "claim-reset"] {
+    let output = run(
+        true,
+        &[
+            "add",
+            "--provider",
+            "claude",
+            "--email",
+            "a@example.org",
+            "--config-dir",
+            home.path().to_str().unwrap(),
+        ],
+    )
+    .output()
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let sent = changes.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.starts_with("POST /v1/accounts/add?"));
+    assert_eq!(sent[0].1, format!("Bearer {SESSION}"));
+
+    let output = run(false, &["unhold", "claude:a"]).output().await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let sent = changes.lock().unwrap().drain(..).collect::<Vec<_>>();
+    assert_eq!(
+        sent,
+        [(
+            "POST /v1/accounts/claude:a/unhold".to_owned(),
+            "Bearer person".to_owned()
+        )]
+    );
+    for change in ["unhold", "rm", "switch", "claim-reset"] {
         let output = run(true, &[change, "claude:a"]).output().await.unwrap();
         assert!(!output.status.success(), "{output:?}");
         let said = String::from_utf8_lossy(&output.stderr);

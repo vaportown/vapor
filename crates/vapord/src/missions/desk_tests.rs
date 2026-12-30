@@ -1379,6 +1379,7 @@ fn an_edit_before_the_answer_is_saved_requires_a_new_turn() {
         bed.desk.look(bed.clock()).unwrap();
         let turn = bed.mission(&id).1.turn.unwrap().id;
         let answer = ManagerAnswer {
+            totals: Some(Default::default()),
             status: "Finished.".into(),
             next_check: String::new(),
             done: true,
@@ -4385,6 +4386,7 @@ fn restarted_mission_rejects_done_without_its_required_replay() {
     );
     let turn = bed.mission(&id).1.turn.unwrap().id;
     let answer = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "All done.".into(),
         next_check: String::new(),
         done: true,
@@ -4508,6 +4510,7 @@ fn a_mission_requires_the_latest_field_pass_across_a_restart() {
         bed.desk.look(bed.clock()).unwrap();
         let turn = bed.mission(&id).1.turn.unwrap().id;
         let answer = ManagerAnswer {
+            totals: Some(Default::default()),
             status: "The upload succeeded.".into(),
             next_check: String::new(),
             done: true,
@@ -4679,6 +4682,7 @@ fn open_work_defers_completion_until_one_wake_when_it_closes() {
         bed.desk.look(bed.clock()).unwrap();
         let turn = bed.mission(&id).1.turn.unwrap().id;
         let answer = ManagerAnswer {
+            totals: Some(Default::default()),
             status: "The upload succeeded.".into(),
             next_check: String::new(),
             done: true,

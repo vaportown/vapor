@@ -711,6 +711,7 @@ mod tests {
             answered: Cell::new(None),
             screen_reset: false,
             opening_history: None,
+            asked_on: Cell::new(None),
             blocked_handoff: None,
             keeper: None,
             paste_screen: None,

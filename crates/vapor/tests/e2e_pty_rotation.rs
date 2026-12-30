@@ -14936,6 +14936,20 @@ printf '\033[2J\033[HNEXT=[%s]\r\n' "$line"
         assert_eq!(limits, ["claude:a", "claude:b"]);
     }
 
+    /// On a busy machine, the next client can take seconds to draw after Vapor's Enter. Until
+    /// then, its screen ends in what the login before refused, and its own login isn't full.
+    fn real_pty_claude_old_refusal_fills_no_login_while_its_client_takes_its_time() {
+        let history = claude_turn("Move the export to the new interface.", 1);
+        let session = AtLimit {
+            takes: "stty -echo\ncat history-end\nIFS= read -r line || exit 3\nsleep 1\n\
+                    cat working\nprintf '%s' \"$line\" > received\nsleep 0.5\n",
+            ..AtLimit::after(&history)
+        };
+        let (typed, limits) = session.run("claude-takes-its-time");
+        assert_eq!(typed, CONTINUE_PROMPT);
+        assert_eq!(limits, ["claude:a"]);
+    }
+
     /// A session that was opened again on a finished conversation has nothing to go on with,
     /// however old the answer is. The next login opens the same conversation, so nothing is
     /// typed into it, and the limit ends there. The refusal at its end is an old one.
@@ -19135,6 +19149,7 @@ exec perl -e '
         real_pty_claude_limit_moves_a_session_whose_agent_is_open,
         real_pty_claude_words_of_an_old_limit_move_no_session_at_work_behind_an_open_agent,
         real_pty_claude_work_goes_on_after_a_second_limit_right_behind_the_first,
+        real_pty_claude_old_refusal_fills_no_login_while_its_client_takes_its_time,
         real_pty_claude_limit_after_an_old_answer_starts_no_work,
         real_pty_claude_limit_while_its_agents_run_continues_the_request_in_codex,
         real_pty_antigravity_quota_after_a_recap_continues_what_was_asked_since,

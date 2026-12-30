@@ -123,7 +123,11 @@ pub fn hold_parent_for_write(path: &Path) -> io::Result<Profile> {
     }
     #[cfg(not(windows))]
     {
-        std::fs::create_dir_all(dir)?;
+        // The host ID can be the first file beside config.toml. A new
+        // folder must pass the same permission check as a saved default.
+        if !dir.as_os_str().is_empty() && !dir.is_dir() {
+            super::create_dir(dir, true)?;
+        }
         Ok(Profile { lock: None })
     }
 }
@@ -269,6 +273,21 @@ fn a_database_has_one_daemon_at_a_time() {
     // The first one closes while the next one waits.
     let _next = unix::claim(&dir, || first.take().is_some()).unwrap();
     assert_eq!(refused(), unnamed, "that one is gone");
+}
+
+#[cfg(all(unix, test))]
+#[test]
+fn a_fresh_profile_can_save_a_default_model() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let folder = home.path().join(".config/vapor");
+    let _parent = hold_parent_for_write(&folder.join("host-id")).unwrap();
+    let metadata = folder.symlink_metadata().unwrap();
+    // [prompt.default] The first write should leave a folder that the model
+    // picker can lock, including when new files usually allow group writes.
+    assert!(super::trusted_config(&metadata, false));
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
 }
 
 #[cfg(all(unix, test))]

@@ -323,7 +323,9 @@ fn a_subscription_limit_never_sends_a_draft_to_an_available_connection() {
     t.press("tab");
     let preview = t.beside(50);
     assert!(
-        preview.contains("hold") && preview.contains("never switches"),
+        preview.contains("paused")
+            && preview.contains("Resume")
+            && preview.contains("never switches"),
         "{preview}"
     );
     t.tap("tools");

@@ -540,7 +540,7 @@ def free_reset_silent(home):
 
 def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     """The person claims a reset at the maker, and Vapor sees it in its next reading. The session that waited goes on, hours before the old reset."""
-    home.login(client, **{key: 90, key + "_resets": hours})
+    folder = home.login(client, **{key: 90, key + "_resets": hours})
     home.begin()
     home.plan(**{"Fix the upload": [["work", 1], ["limit", key]]})
     me = home.screen()
@@ -549,23 +549,20 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     me.sees("No usage left")
     home.act(do="login", id=login, act="read_again")
     me.sees("No login has room until")
-    if client == "agy":  # The person puts a login on hold that is used up, so Vapor asks before it uses it again.
-        home.act(do="login", id=login, act={"hold": {"until": None}})
-        me.sees("on hold")
     time.sleep(2)  # Vapor counts in whole seconds, and a person needs more than one to claim a reset.
-    home.meter(client, **claimed)
-    home.act(do="login", id=login, act="read_again")
+    home.meter(folder, **claimed)
     if client == "agy":
-        me.size(90, 60)  # Beside a preview, the row of a request that waits its turn has no room for all of this.
-        me.sees("Antigravity (local)", "has room again. Take it off hold?")
-        me.picture("room-again")
-        me.tap("Take it off hold?")  # The item opens, with its first answer highlighted.
-        me.key("enter")
+        # An unnamed limit needs both groups' five-hour and weekly windows to
+        # start over a minute after the refusal. The trial meter rounds up.
+        meter = json.loads((folder / "trial.json").read_text())
+        reset = max(meter["five_resets"], meter["week_resets"])
+        time.sleep(max(0, reset + 1 - time.time()))
+    home.act(do="login", id=login, act="read_again")
     since = time.time()
     until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
     home.say(f"it went on after {time.time() - since:.0f} s")
     me.sees("1 idle")
-    me.misses("No login has room", "limit")
+    me.misses("No login has room", "limit", "Resume this login?")
     me.picture("after")
     home.check(len(home.calls("prompt")) == 2, "it was told to go on more than once")
 
@@ -580,6 +577,6 @@ def codex_reset_elsewhere(home):
     reset_elsewhere(home, "codex", "sol", "codex:ana-example", "five", 4, five=8, five_resets=5)
 
 
-@journey("limit.wait", "usage.actions", limit=150)
-def held_login(home):
-    reset_elsewhere(home, "agy", "neon", "agy:local", "five", 4, five=8, five_resets=5)
+@journey("limit.wait", limit=270)
+def agy_reset_elsewhere(home):
+    reset_elsewhere(home, "agy", "neon", "agy:local", "five", 4, five_resets=65 / 3600, week_resets=65 / 3600)

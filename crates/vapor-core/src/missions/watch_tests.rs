@@ -520,6 +520,7 @@ fn a_signal_delivered_before_the_final_answer_wins_even_before_the_next_poll() {
         .unwrap();
     b.store(step);
     let obsolete = ManagerAnswer {
+        totals: Some(Default::default()),
         done: true,
         status: "No report received.".into(),
         next_check: String::new(),
@@ -619,6 +620,63 @@ fn check_now_wakes_a_quiet_mission_without_moving_its_timer() {
     assert!(b.turn().why.contains("hourly"));
 }
 
+// [missions.stop] A chat can accept a finding before the first timer poll.
+// The initial poll must not put the requested review back to sleep.
+#[test]
+fn a_finding_before_the_first_poll_wakes_the_owner_and_keeps_the_timer() {
+    use vapor_proto::missions::{Disposition, Priority};
+    let finding = |state| Act::Finding {
+        key: "upload".into(),
+        priority: Some(Priority::P1),
+        title: Some("Two uploads".into()),
+        state,
+        detail: "Check a lost reply.".into(),
+    };
+    for handed_off in [false, true] {
+        let mut b = Bed::new();
+        b.manager.plan.watches = Some(Box::new(Watches {
+            watch: vec![Rule {
+                key: "hourly".into(),
+                after_secs: HOUR,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        b.mission.read_to = b.mission.last_line;
+        b.now += MINUTE;
+        if handed_off {
+            let mut report = Bed::new();
+            report.mission.id = "m-report".into();
+            report
+                .act(Author::Person, finding(Disposition::Reported))
+                .unwrap();
+            report.mission.status = Status::Paused;
+            findings::take(
+                &mut report.manager,
+                &report.mission,
+                &mut b.manager,
+                &b.mission,
+                None,
+                &["upload".into()],
+                b.now,
+            )
+            .unwrap();
+            b.mission.check_at = Some(b.now);
+            b.write(Author::Chat, EntryKind::Decision, "Accepted the upload.");
+            b.look();
+        } else {
+            b.act(Author::Chat, finding(Disposition::Open)).unwrap();
+        }
+        assert_eq!(b.mission.check_at, Some(b.now + WRITING));
+        b.wait(WRITING);
+        assert_eq!(b.manager.turns, 1);
+        b.answer(b.now + DAY, false, vec![]);
+        assert_eq!(b.mission.check_at, Some(T0 + HOUR));
+        b.wait(HOUR - MINUTE - WRITING);
+        assert!(b.turn().why.contains("hourly"));
+    }
+}
+
 #[test]
 fn a_quiet_watch_leaves_the_periodic_worker_or_judgment_on_its_schedule() {
     for judge in [false, true] {
@@ -655,6 +713,7 @@ fn a_chat_rebind_during_a_turn_survives_an_older_answer() {
     let (step, _) = b.view().act(&Author::Chat, &timer("review", 900)).unwrap();
     b.store(step);
     let obsolete = ManagerAnswer {
+        totals: Some(Default::default()),
         done: false,
         status: "Earlier review.".into(),
         next_check: String::new(),

@@ -1150,7 +1150,10 @@ async fn an_answer_reaches_the_asker_only_for_the_words_the_person_saw() {
 fn a_saved_result_explains_the_pause_without_rewriting_the_report() {
     let state = state();
     let db = state.vapor_store().unwrap();
-    let mut content = content("Mission finished", None, CHOICE);
+    let choices = CHOICE
+        .replace("Redis", "Archive")
+        .replace("Postgres", "Keep paused");
+    let mut content = content("Mission finished", None, &choices);
     content.need = Asks::Review;
     content.origin.signal = "manager".into();
     content.origin.how = How::Declared;
@@ -1173,7 +1176,18 @@ fn a_saved_result_explains_the_pause_without_rewriting_the_report() {
             .ends_with("\nMission finished with two findings.")
     );
     assert_eq!(result.seen, review.seen);
-    assert_eq!(result.reply, review.reply);
+    let wire::Reply::One { answers } = &result.reply else {
+        panic!()
+    };
+    assert_eq!(answers[1].id, "1");
+    assert_eq!(answers[1].label, "Keep in Missions");
+    row.content.title = "Mission paused. The manager marked the brief complete.".into();
+    assert_eq!(need(&state, Some(&db), &row, None).unwrap(), result);
+    row.content.need = Asks::Error;
+    let failed = need(&state, Some(&db), &row, None).unwrap();
+    assert!(failed.failed);
+    assert_eq!(failed.reply, review.reply);
+    assert!(failed.text.starts_with("Mission paused."));
 }
 
 #[test]

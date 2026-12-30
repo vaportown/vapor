@@ -129,7 +129,7 @@ fn who(choice: &Choice, home: &Home, cx: &Cx, wait: Tone) -> Vec<Token> {
         let own_pool = forecast::own_pool_room(login, family);
         let why = match login.state {
             LoginState::SignedOut => Some((Tone::Low, "signed out")),
-            LoginState::OnHold { .. } => Some((wait, "on hold")),
+            LoginState::OnHold { .. } => Some((wait, "paused")),
             LoginState::Empty if own_pool == Some(true) => None,
             LoginState::Ready | LoginState::Unknown if own_pool == Some(false) => {
                 Some((wait, "no room"))
