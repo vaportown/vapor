@@ -91,8 +91,11 @@ impl Menus {
     // prompt changes, only a fresh report can supply the next controls.
     pub(crate) fn status(&self, task: &TaskRecord, replaced: bool) {
         let kind = task.attention.as_ref().map(|a| a.kind);
-        if replaced || kind != Some(vapor_proto::AttentionKind::Question) {
-            self.questions.retire(&task.id);
+        let question = task.attention.as_ref().is_some_and(|a| {
+            a.kind == vapor_proto::AttentionKind::Question && client_question(Some(&a.message))
+        });
+        if replaced || !question {
+            self.questions.retire(&task.id, question);
         }
         if replaced || kind != Some(vapor_proto::AttentionKind::Permission) {
             self.live.retire(&task.id);
@@ -435,8 +438,16 @@ fn prompt(row: &NotificationRow) -> Option<&str> {
     terminal_pause(row).filter(|_| row.content.need == Asks::Permission)
 }
 
+/// A review of a completed reply has no client form. It can only open
+/// the session, even if a poll from an earlier dialog arrives late.
+fn client_question(message: Option<&str>) -> bool {
+    message != Some(wire::TurnEnd::Input.label())
+}
+
 fn question(row: &NotificationRow) -> Option<&str> {
-    terminal_pause(row).filter(|_| row.content.need == Asks::Question)
+    terminal_pause(row).filter(|_| {
+        row.content.need == Asks::Question && client_question(row.content.body.as_deref())
+    })
 }
 
 fn kind(need: Asks) -> NeedKind {

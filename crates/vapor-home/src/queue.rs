@@ -2579,11 +2579,13 @@ impl Part for Queue {
                 next.field = sent.field.take();
             }
             if sent.awaits_text() {
-                // Below a session, the words stay in their field until the question goes.
-                let ended = !self.below && matches!(why, Refusal::Gone | Refusal::Changed);
+                // [queue.changed] Enter can cross a poll renewal. Keep a client's draft
+                // with the same form. Below a session, wait until the question goes.
+                let keep = keeps(self.below, &sent.version);
+                let ended =
+                    !self.below && (why == Refusal::Gone || why == Refusal::Changed && keep);
                 // A field already taken out of the list stays with the old question.
-                if !ended && sent.field.is_none() && home.needs.iter().any(|n| is(n, &sent.version))
-                {
+                if !ended && sent.field.is_none() && !gone {
                     self.refused.insert(sent.version, sent.from);
                 } else if let Some(field) =
                     sent.field.or_else(|| self.written.remove(&sent.version))
@@ -2591,7 +2593,7 @@ impl Part for Queue {
                     if self.at.as_ref() == Some(&sent.version) {
                         self.writing = false;
                     }
-                    if keeps(self.below, &sent.version) {
+                    if keep {
                         let left = Left::new(sent.from, field, sent.version);
                         self.finished.push_back(left);
                     }

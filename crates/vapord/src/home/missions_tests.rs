@@ -930,6 +930,46 @@ async fn a_chat_that_wants_a_higher_limit_asks_the_person_and_changes_nothing() 
     assert_eq!(limit(), None);
 }
 
+// [missions.recover] A rate limit and a rejected reply can coincide.
+#[tokio::test]
+async fn an_action_limit_explains_the_wait_without_showing_client_text() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "many").await;
+    let mut listed = state
+        .vapor_store()
+        .unwrap()
+        .list_missions(Some(&id), 0)
+        .unwrap()
+        .remove(0);
+    let original = "At the hourly limit of six turns.";
+    listed.mission.status_line = original.into();
+    let mut manager = Manager::default();
+    let error = "More than 12 actions.";
+    for (status, failures, why, explain) in [
+        (Status::Active, 1, error, true),
+        (Status::Active, 1, "private log line", false),
+        (Status::Paused, 1, error, false),
+        (Status::Archived, 1, error, false),
+        (Status::Active, 0, error, false),
+    ] {
+        listed.mission.status = status;
+        manager.trouble.failed = failures;
+        manager.trouble.why = why.into();
+        listed.manager = manager.json();
+        let (cli, _) = for_display(&listed, &[], &[]);
+        let (row, _) = on_the_screen(&listed, &[], &[], str::to_string);
+        for text in [&cli.status_line, &row.status] {
+            assert_eq!(text.contains("more than 12 actions"), explain, "{text}");
+            assert_eq!(text.contains("None ran"), explain, "{text}");
+            assert!(!text.contains("retry") && !text.contains("retries"));
+            assert!(text.contains(original) && !text.contains("private log line"));
+        }
+        assert_eq!(rejected_action_limit(&cli, &manager), explain.then_some(12));
+        assert_eq!(listed.mission.status_line, original);
+        assert_eq!(cli.check_at, listed.mission.check_at);
+    }
+}
+
 // [missions.list] [missions.stop]
 #[tokio::test]
 async fn an_unconfirmed_result_is_not_done_on_the_screen_or_in_the_cli() {
@@ -990,6 +1030,27 @@ async fn a_worker_dialog_identifies_its_mission_without_claiming_an_answer() {
         home.missions.iter().find(|m| m.id == id).unwrap().state,
         MissionState::NeedsYou
     );
+
+    // [missions.stop] Keep the stored pause even if a worker has a question.
+    for (act, expected) in [
+        (MissionAct::Pause, MissionState::Paused),
+        (MissionAct::Resume, MissionState::NeedsYou),
+    ] {
+        let request = Request::Set {
+            mission: Some(id.clone()),
+            act,
+        };
+        let Said::Mission { mission } = ask(&state, "person", &request).await else {
+            panic!("the mission should accept a change from the person");
+        };
+        assert_eq!(mission.state, expected);
+        assert!(mission.mission.auto_stop.is_none());
+        assert_eq!(
+            mission.mission.check_at.is_none(),
+            expected == MissionState::Paused
+        );
+        assert_eq!(mission.progress.as_ref().unwrap()["open_request"], true);
+    }
 }
 
 #[tokio::test]

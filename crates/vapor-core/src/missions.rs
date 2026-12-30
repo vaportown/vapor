@@ -82,7 +82,8 @@ const FURTHEST: Secs = 8 * DAY;
 
 /// An idempotent command has no effect and needs no new mission revision.
 pub const NO_CHANGE: &str = "That changes nothing.";
-const MAX_ACTIONS: usize = 12;
+/// [missions.turn] The manager applies a whole answer or none of it.
+pub const MAX_ACTIONS: usize = 12;
 const MAX_QUEUED: usize = 8;
 const MAX_BRIEF: usize = 20_000;
 const MAX_TOLD: usize = 8_000;
@@ -491,6 +492,17 @@ pub struct Trouble {
     pub retry_at: Option<Secs>,
     /// The end of the log when the last failed turn began.
     pub read: u64,
+}
+
+impl Trouble {
+    fn action_limit() -> String {
+        format!("More than {MAX_ACTIONS} actions.")
+    }
+
+    /// [missions.recover] Show a known refusal without quoting arbitrary client output.
+    pub fn too_many_actions(&self) -> bool {
+        self.failed > 0 && self.why == Self::action_limit()
+    }
 }
 
 /// A mission as the daemon read it, and what it sees around it.
@@ -1155,7 +1167,11 @@ pub fn shown(
     session: impl Fn(&str) -> Option<SessionState>,
 ) -> MissionState {
     match mission.status {
-        Status::Paused if manager.stop.asked.is_some() => return MissionState::NeedsYou,
+        // [missions.stop] The person can remove the policy before the manager
+        // withdraws its question. Leave Resume available during that interval.
+        Status::Paused if mission.auto_stop.is_some() && manager.stop.asked.is_some() => {
+            return MissionState::NeedsYou;
+        }
         Status::Paused if finished_with_sessions(mission, manager, &session) => {
             return MissionState::Done;
         }
@@ -2729,7 +2745,7 @@ impl<'a> Work<'a> {
             return Err("The status is empty.".into());
         }
         if answer.actions.len() > MAX_ACTIONS {
-            return Err(format!("More than {MAX_ACTIONS} actions."));
+            return Err(Trouble::action_limit());
         }
         for (i, act) in answer.actions.iter().enumerate() {
             if matches!(act, Act::CorrectCount { .. }) && answer.totals.is_none() {

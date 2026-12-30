@@ -7,6 +7,8 @@
 //! the same way as the keys. A look at the pane must not call off a move or a wait, so
 //! each check says whether it asks for keys alone, or also for the pointer.
 
+mod classic;
+
 use super::*;
 use vapor_vt::{InputJoiner, TerminalInput, terminal_inputs};
 
@@ -43,11 +45,11 @@ struct InputCounts {
     /// The client draws for another size than the person's terminal has. A click would land
     /// on something that they don't see, so nothing of the pointer goes to the client.
     pointer_held: bool,
+    panel: classic::Draft,
     /// What the session asks below its client. Keys and clicks for it stop here. They aren't
     /// typing in the client, so nothing counts them.
     below: Option<crate::below::Rows>,
-    /// Half a sequence that came while the pointer was held or a question stood there. It
-    /// goes on with its rest.
+    /// A panel, a question, or a held pointer needs the whole sequence before routing it.
     kept: Vec<u8>,
     /// The client got the first half of a sequence, so the rest goes there too.
     passed_half: bool,
@@ -76,7 +78,7 @@ impl HostInput {
     }
 
     fn count(&self, reads: &mut [u64; 3]) {
-        if !self.bytes.is_empty() || !self.whole.is_empty() {
+        if !self.bytes.is_empty() || !self.whole.is_empty() || self.kind == TerminalInput::Keys {
             reads[..=self.kind as usize]
                 .iter_mut()
                 .for_each(|n| *n += 1);
@@ -92,7 +94,7 @@ impl InputCounts {
         self.split_at = self.joiner.waits().then(Instant::now);
         let below = self.below.as_ref();
         let sorts = below.is_some_and(crate::below::Rows::listens);
-        if (self.pointer_held || sorts) && !self.passed_half {
+        if (self.pointer_held || sorts || self.panel.watches()) && !self.passed_half {
             self.kept = bytes.split_off(whole.len());
             if let Some(below) = below {
                 whole = below.sort(&whole, false);
@@ -110,7 +112,15 @@ impl InputCounts {
             }
             self.passed_half = self.joiner.waits();
         }
-        let input = HostInput::new(bytes, whole);
+        self.filter(bytes, whole)
+    }
+
+    fn filter(&mut self, bytes: Vec<u8>, whole: Vec<u8>) -> HostInput {
+        let mut input = HostInput::new(bytes, whole);
+        if self.panel.watches() && input.bytes == input.whole {
+            input.whole = self.panel.pass(&input.whole);
+            input.bytes.clone_from(&input.whole);
+        }
         input.count(&mut self.read);
         input
     }
@@ -132,9 +142,7 @@ impl InputCounts {
             bytes.clone_from(&whole);
         }
         self.passed_half = false;
-        let input = HostInput::new(bytes, whole);
-        input.count(&mut self.read);
-        input
+        self.filter(bytes, whole)
     }
 }
 
@@ -564,7 +572,7 @@ impl InputRouter {
 
     /// Whether the person has typed text or pasted lines since the last submitted turn.
     pub(super) fn has_draft(&self) -> bool {
-        self.keys.lock().is_ok_and(|keys| keys.drafted)
+        self.keys.lock().is_ok_and(|keys| keys.drafted) || self.input.counts().panel.holding()
     }
 
     /// Antigravity leaves its live editor under the refusal. The client can

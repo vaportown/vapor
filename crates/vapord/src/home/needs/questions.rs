@@ -61,11 +61,16 @@ impl Questions {
 
     /// A status change ends the offer even if no screen ever read it.
     /// A dispatched answer can still get a receipt for the old request.
-    pub(super) fn retire(&self, session: &str) {
+    pub(super) fn retire(&self, session: &str, another_question: bool) {
         let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = table.get_mut(session) {
             if live.sent.is_some() {
                 live.binding = Binding::ReceiptOnly;
+            } else if another_question && matches!(live.binding, Binding::Shown(_)) {
+                // [queue.changed] The second form can beat its status to Home.
+                // Close the poll. Only the same wrapper renewing the exact
+                // form in offer() can restore controls with this draft.
+                live.waiting = None;
             } else {
                 table.remove(session);
             }

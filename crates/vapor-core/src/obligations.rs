@@ -85,12 +85,41 @@ fn section(s: &str) -> bool {
     ) || s.ends_with(" and remaining items")
 }
 
-fn candidate(text: &str, listed: bool) -> Option<Followup> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Prose,
+    Steps,
+    Defects,
+}
+
+/// A defect list describes symptoms. Its bullets need no imperative verb.
+fn defects(label: &str) -> bool {
+    let label = label.rsplit(". ").next().unwrap_or(label);
+    matches!(
+        label,
+        "unfixed bugs" | "unfixed issues" | "unresolved issues" | "remaining bugs"
+    ) || (label.starts_with("i ") || label.starts_with("we "))
+        && [
+            "haven't fixed them",
+            "have not fixed them",
+            "haven't fixed yet",
+            "have not fixed yet",
+        ]
+        .iter()
+        .any(|ending| label.ends_with(ending))
+}
+
+fn candidate(text: &str, list: List) -> Option<Followup> {
     let unchecked = text.starts_with("[ ] ");
     let text = text.strip_prefix("[ ] ").unwrap_or(text).trim();
     let lower = text.to_ascii_lowercase();
+    let unfixed = [" still unfixed", " remains unfixed", " remain unfixed"]
+        .iter()
+        .any(|s| lower.contains(s));
     if text.is_empty()
-        || text.ends_with('?')
+        || text.ends_with(['?', '？', '؟'])
+        || lower.contains(" if you ") && !unfixed
+        || lower.contains("you still need") && lower.contains(" if ")
         || [
             "[x]",
             "no ",
@@ -119,7 +148,6 @@ fn candidate(text: &str, listed: bool) -> Option<Followup> {
             " can’t ",
             " can't ",
             " not ",
-            " if you ",
             " optional",
             " no longer ",
             " was blocked ",
@@ -167,8 +195,9 @@ fn candidate(text: &str, listed: bool) -> Option<Followup> {
         delete deploy enable finish fix get grant install investigate land merge migrate move obtain \
         open publish push release remove rename replay request rerun resolve restart retry review run \
         send set ship test update validate verify wait write";
-    let actionable = listed && ACTIONS.split_ascii_whitespace().any(|word| verb == word);
-    if !(explicit || unchecked || actionable) {
+    let actionable =
+        list != List::Prose && ACTIONS.split_ascii_whitespace().any(|word| verb == word);
+    if !(explicit || unchecked || actionable || unfixed || list == List::Defects) {
         return None;
     }
     let mut action = text;
@@ -180,17 +209,18 @@ fn candidate(text: &str, listed: bool) -> Option<Followup> {
         }
     }
     if wait.is_none() {
-        let position = [
-            " once ",
-            " after ",
-            " until ",
-            " when ",
-            " blocked on ",
-            " blocked by ",
-        ]
-        .iter()
-        .filter_map(|term| lower.find(term))
-        .min();
+        // "Text disappears after a refresh" describes a trigger. Keep
+        // it with the symptom.
+        let steps = list != List::Defects || actionable;
+        let position = [" if you ", " blocked on ", " blocked by "]
+            .into_iter()
+            .chain(
+                [" once ", " after ", " until ", " when "]
+                    .into_iter()
+                    .filter(|_| steps),
+            )
+            .filter_map(|term| lower.find(term))
+            .min();
         if let Some(i) = position {
             action = text[..i].trim();
             wait = Some(text[i..].trim());
@@ -233,7 +263,7 @@ pub fn extract(request: &str, response: &str) -> Option<Answer> {
     }
     let mut items = Vec::new();
     let mut fence = None;
-    let mut in_list = false;
+    let mut list = List::Prose;
     // Redact the whole answer before splitting lines. A private identifier
     // inside a condition must not make the action appear unconditional.
     let safe = redact_secrets(response);
@@ -285,14 +315,18 @@ pub fn extract(request: &str, response: &str) -> Option<Answer> {
             .unwrap_or(&line)
             .trim();
         let (label, tail) = text.split_once(':').unwrap_or((text, ""));
-        let heading = section(&label.trim().to_ascii_lowercase());
-        if heading {
-            in_list = true;
+        let label = label.trim().to_ascii_lowercase();
+        let heading = section(&label);
+        if entry.is_none() && tail.trim().is_empty() && defects(&label.replace('’', "'")) {
+            list = List::Defects;
+            continue;
+        } else if heading {
+            list = List::Steps;
         } else if entry.is_none() {
-            in_list = false;
+            list = List::Prose;
         }
         let body = if heading { tail.trim() } else { text };
-        if let Some(item) = candidate(body, in_list)
+        if let Some(item) = candidate(body, list)
             && !items.contains(&item)
         {
             items.push(item);
@@ -309,6 +343,48 @@ pub fn extract(request: &str, response: &str) -> Option<Answer> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    // [work.request]
+    #[test]
+    fn reports_unfixed_cases_without_turning_usage_advice_into_work() {
+        let request = "Keep the draft through every change of view.";
+        let reply = "The first repair passed.\n\nHow to use it:\n\
+            - **Files:** If a file is locked, you still need to open it separately.\n\n\
+            I also found two cases that lose drafts, and haven't fixed them:\n\
+            - **Search:** The field resets when the list refreshes.\n\
+            - **Tabs:** Text goes missing after a tab closes.\n\n\
+            Want me to fix these two next?";
+        let answer = extract(request, reply).unwrap();
+        assert_eq!(
+            answer.items,
+            [
+                Followup {
+                    action: "Search: The field resets when the list refreshes.".into(),
+                    wait: None
+                },
+                Followup {
+                    action: "Tabs: Text goes missing after a tab closes.".into(),
+                    wait: None
+                },
+            ]
+        );
+        assert_eq!(
+            extract(
+                request,
+                "I fixed both cases:\n- Search resets.\n- The tab closes."
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_fix_offer_keeps_the_condition_even_without_a_question_mark() {
+        let reply = "The patches merged.\nThe two editor bugs are still unfixed, and I'll start if you agree.";
+        let answer = extract("Repair both editors", reply).unwrap();
+        assert_eq!(answer.items.len(), 1);
+        assert_eq!(answer.items[0].wait.as_deref(), Some("if you agree."));
+        assert!(answer.items[0].action.contains("two editor bugs"));
+    }
 
     // [work.request]
     #[test]

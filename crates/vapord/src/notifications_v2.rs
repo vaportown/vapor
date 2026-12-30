@@ -1379,6 +1379,32 @@ mod tests {
         });
     }
 
+    // [queue.first] [sessions.live] Only the person can respond to a reviewed reply.
+    #[tokio::test]
+    async fn a_reviewed_question_opens_the_session_once_and_clears_on_new_work() {
+        use vapor_proto::home::{NeedKind, Reply, TurnEnd};
+        let (state, task) = adopted("s1").await;
+        let report = || {
+            status(
+                &state,
+                "s1",
+                Some((AttentionKind::Question, TurnEnd::Input.label())),
+            )
+        };
+        report();
+        let screen = crate::home::read(&state);
+        let [item] = screen.needs.as_slice() else {
+            panic!("expected one question")
+        };
+        assert_eq!(item.session.as_ref(), Some(&task));
+        assert_eq!(item.kind, NeedKind::Question);
+        assert_eq!(item.reply, Reply::Pane);
+        report();
+        assert_eq!(crate::home::read(&state).needs, screen.needs);
+        status(&state, "s1", None);
+        assert!(crate::home::read(&state).needs.is_empty());
+    }
+
     // [queue.first] The wrapper sends a change once. Recover even if it then goes quiet.
     #[tokio::test]
     async fn a_terminal_question_survives_failed_open_and_clear_without_a_second_report() {
