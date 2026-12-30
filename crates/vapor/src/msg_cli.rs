@@ -10,35 +10,6 @@ use vapor_proto::{
     SendSessionMessageResponse,
 };
 
-const HELP: &str = "Message another session on this host or check delivery.
-
-  vapor msg send <session-id> <message...> [--until-merged <url> | --until-done <work-id>]
-      [--mode btw|main|urgent] [--expect-reply] [--from <session-id>] [--json]
-  vapor msg reply <correlation-id> <message...> [--mode btw|main|urgent] [--from <session-id>] [--json]
-  vapor msg status <message-id> [--json]
-  vapor msg read <message-id> [--json]
-
-Use --until-merged with a full pull request URL or --until-done with a request ID
-from `vapor work`. Both default to --mode main. Vapor skips pending messages and
-replies when `vapor land` confirms the merge or the work finishes or is cancelled.
-
-Delivery modes
-  btw     Ask during a turn (default without a condition). Codex and Antigravity use `/btw`.
-          Claude Code reads the message with its next tool result, or as its next prompt
-          if the turn ends first.
-  main    Wait until the foreground turn ends and the prompt is free.
-  urgent  Flag a blocker during a turn. All modes wait while a person types or reviews a prompt.
-
-Side questions and urgent messages expire after two minutes. Use --mode main for work
-that can wait longer. Queued means the host accepted the message. Use status with
-the message ID from send or reply to check delivery. Notified means the recipient
-received a batch notice. Use read with the ID in that notice to open the batch.
-
-Vapor identifies the sending session by its key. --from can name only that session.
-Outside a session, you send as the person and have no session to receive replies.
-Pass --expect-reply to include a correlation ID so the recipient can answer with
-`vapor msg reply <correlation-id> <answer>`.";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
     Help,
@@ -339,7 +310,7 @@ fn show<T: serde::Serialize>(
 pub async fn run(args: &[String]) -> Result<i32, String> {
     match parse(args)? {
         Plan::Help => {
-            println!("{HELP}");
+            print!("{}", crate::embedded_text::msg_help()?);
             Ok(0)
         }
         Plan::Send {

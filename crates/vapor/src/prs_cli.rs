@@ -18,27 +18,6 @@ use vapor_proto::{
 const SUPPORTED_FORGES: &str =
     "github|gitlab|bitbucket|forgejo|azure_devops|sourcehut|gerrit|phabricator|tangled|codecommit";
 
-const HELP: &str = "Follow an open change across sessions and remember work to do after it merges.
-
-  vapor prs list [--json]
-  vapor prs forges [--json]
-  vapor prs track <url | owner/repo#number>
-                  [--forge <forge>] [--host <hostname>]
-                  [--external] [--session <id>]
-                  [--followup-repo <repo>] [--followup-goal <text>] [--followup-ref <ref>] [--json]
-  vapor prs untrack <id | owner/repo#number> [--json]
-  vapor prs sweep [--forge <forge>] [--host <hostname>]
-                  [--discover-owner <org>] [--discover-author <user>] [--stale-hours <hours>] [--json]
-  vapor prs revivals [--json]
-  vapor prs ack <event-key> [--json]
-
-Use track with a full HTTPS URL. Add --external for an upstream change.
-To request a reminder after a merge, supply both --followup-repo and
---followup-goal. If the session ends, check revivals and use ack after
-you handle a reminder. Tracking a change leaves merging to you.
-
-Vapor watches pull requests on GitHub and GitHub Enterprise through `gh`.";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
     Help,
@@ -411,7 +390,7 @@ fn unwatched(records: &[TrackedPrRecord]) -> Option<String> {
 pub async fn run(args: &[String]) -> Result<i32, String> {
     match parse(args)? {
         Plan::Help => {
-            println!("{HELP}");
+            print!("{}", crate::embedded_text::prs_help()?);
             Ok(0)
         }
         Plan::Forges { json } => {
