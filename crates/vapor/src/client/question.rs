@@ -86,7 +86,7 @@ impl Link {
         answer
     }
 
-    fn receive(&self, answer: Answer) {
+    pub(crate) fn receive(&self, answer: Answer) {
         self.0.send_modify(|s| {
             if s.form
                 .as_ref()
@@ -97,6 +97,15 @@ impl Link {
                 s.answer = Some(answer);
             }
         });
+    }
+}
+
+#[cfg(test)]
+impl Link {
+    /// The question that Home can answer, and the receipt for the last answer.
+    pub(crate) fn shown(&self) -> (Option<Form>, Option<Took>) {
+        let s = self.0.borrow();
+        (s.form.clone(), s.took)
     }
 }
 
