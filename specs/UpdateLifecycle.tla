@@ -5,7 +5,7 @@
  *
  * Formal TLA+ specification of Vapor's auto-update, manual update, manual and
  * withdrawn rollback, multi-step filesystem crash recovery, and daemon drain
- * before restart (`RESTART_EXIT = 75`).
+ * before the daemon starts `current` in its own place (`restart_process`).
  *
  * Models:
  *   - Concurrent background auto-update (`crates/vapor-update/src/lib.rs`),
@@ -550,7 +550,7 @@ DaemonTick ==
                ELSE wait_quiet /\ quiet
        IN
         IF restart_now
-        THEN \* Exit with RESTART_EXIT (75) and supervisor starts `current`.
+        THEN \* The process runs `current` next, or its supervisor starts it.
              /\ daemon' = current
              /\ mission_held' = FALSE
              /\ wait_quiet' = FALSE
