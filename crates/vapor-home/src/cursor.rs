@@ -1406,7 +1406,8 @@ impl Field {
     fn settle_back(&self, at: usize) -> usize {
         match self.settle(at) {
             next if next > at => self.step_from(next, false),
-            _ => at,
+            // A tap can refer to a longer draft that dictation has since replaced.
+            next => next,
         }
     }
 

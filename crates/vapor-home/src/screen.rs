@@ -368,7 +368,11 @@ impl Screen {
         let mut home = None;
         let mut resume = None;
         let mut focus = Which::Prompt;
+        let mut came_back = None;
         if let Some(saved) = saved {
+            if saved.parts.get("unread_prompt").and_then(|v| v.as_bool()) == Some(true) {
+                came_back = Some(Since::Pending);
+            }
             if let Some(name) = saved.parts.get("focus").and_then(|v| v.as_str())
                 && let Some(i) = NAMES.iter().position(|n| *n == name)
             {
@@ -391,7 +395,7 @@ impl Screen {
             home: home.unwrap_or_else(Home::empty),
             focus,
             prompt_returned: None,
-            came_back: None,
+            came_back,
             more_comes: false,
             unread: None,
             open: None,
@@ -574,6 +578,10 @@ impl Screen {
             .collect();
         if self.focus != Which::Prompt {
             parts.insert("focus".into(), NAMES[self.focus as usize].into());
+        }
+        // A restart can fall between putting the draft back and drawing its first frame.
+        if self.prompt_unread(self.ms) {
+            parts.insert("unread_prompt".into(), true.into());
         }
         parts
     }
@@ -935,6 +943,7 @@ impl Screen {
     fn prompt_due(&self) -> Option<u64> {
         let waits = self.parts[Which::Prompt as usize].waits()
             && self.prompt_in_view()
+            && self.letters.wake_at().is_none()
             && !self.more_comes
             && !self.paste_stopped();
         waits.then(|| self.still_until.max(self.last_key + HOLD))
@@ -2122,8 +2131,7 @@ impl Screen {
             Input::Tap { col, row } => self.tap(col, row, arrived),
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col, row } => {
-                // A letter may need longer to tell a shortcut from the start of a prompt.
-                self.still_until = self.still_until.max(ms + HOLD);
+                self.still_until = ms + HOLD;
                 let region = self.columns.region(col);
                 if region == Region::Side && self.side.feed.showing() {
                     self.side.feed.scroll(by.into());
@@ -2451,10 +2459,14 @@ impl Screen {
         })
     }
 
+    fn prompt_unread(&self, at: u64) -> bool {
+        self.came_back.is_some_and(|since| !since.held(at))
+    }
+
     /// A prompt that came back and the connection with the highlight have been in view for a
     /// moment.
     fn prompt_steady(&self, arrived: u64) -> bool {
-        self.came_back.is_none_or(|since| since.held(arrived))
+        !self.prompt_unread(arrived)
             && self.frame.target().is_none_or(|at| {
                 let row = &self.frame.rows[at];
                 row.which != Which::Prompt
@@ -2681,9 +2693,8 @@ impl Screen {
         // back. Elsewhere a double tap is one tap, except in a text input. A row that has just
         // moved under the finger is not what the person aimed at.
         let types = crate::cursor::Field::row_of(&hit.tap).is_some();
-        let came = self.came_back.is_some_and(|since| !since.held(arrived));
         let waits = match hit.which {
-            Which::Prompt => came && !types && !settled,
+            Which::Prompt => self.prompt_unread(arrived) && !types && !settled,
             _ => again && !types || !settled,
         };
         if waits {

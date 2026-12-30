@@ -461,6 +461,18 @@ impl Shown {
         self.turn();
     }
 
+    /// The first frame of a new screen and the first turn of its loop.
+    fn restart(&mut self) {
+        let saved = self.screen.save(None);
+        self.screen = Screen::new(with_prompt(Prompt::default()), Some(saved), None);
+        self.screen.clock(NOW, 0);
+        self.screen.resize(80, self.rows);
+        self.screen.frame();
+        self.starts.clear();
+        self.ms = 1;
+        self.turn();
+    }
+
     /// The service says what it knows.
     fn hears(&mut self) {
         let home = HomeEvent::All(Box::new(self.home.clone()));
@@ -1172,6 +1184,21 @@ fn a_prompt_that_came_back_starts_in_the_smallest_window_too() {
     }
 }
 
+// [prompt.models] [screen.tap]
+#[test]
+fn a_tap_can_pick_a_model_as_soon_as_tab_opens_the_list() {
+    let mut s = Shown::new();
+    s.resize(80, 30);
+    s.paste(TEXT);
+    s.press("tab", 500);
+    let glm = Hit::Pick(Word::Target(Target::Model(Family::Glm))).tap();
+    let own = s.chosen();
+    assert!(s.tap_on(&glm));
+    assert_ne!(s.chosen(), own);
+    assert_eq!(s.text(), TEXT);
+    assert!(s.starts.is_empty());
+}
+
 /// A prompt of several lines moves the open list down, maybe right under a finger.
 // [prompt.start] [prompt.models] [screen.tap] [screen.guard]
 #[test]
@@ -1238,21 +1265,6 @@ fn letters_that_begin_the_next_prompt_never_run_into_the_one_that_comes_back() {
     assert_eq!(s.starts[1].prompt, "use it");
     s.wait(400);
     assert_eq!(s.text(), TEXT);
-    // Scrolling doesn't decide whether the first letter was a shortcut.
-    let mut s = refused();
-    s.ms += 10;
-    s.screen.input(
-        Input::Wheel {
-            by: 1,
-            col: 0,
-            row: 0,
-        },
-        s.ms,
-    );
-    s.wait(400);
-    s.press("se space it", 10);
-    assert_eq!(s.text(), "use it");
-    assert_eq!(s.kept().unsent, [TEXT.trim()]);
     // Nothing follows it.
     let mut s = refused();
     s.wait(599);
@@ -1261,6 +1273,38 @@ fn letters_that_begin_the_next_prompt_never_run_into_the_one_that_comes_back() {
     assert_eq!(s.text(), TEXT);
     let prompt = &s.screen.saved_parts()["prompt"]["pick"];
     assert_eq!(prompt["ultra"], true, "{prompt}");
+}
+
+/// The pointer can move or scroll before Vapor knows whether the first letter was a shortcut.
+// [prompt.start] [screen.letters]
+#[test]
+fn moving_the_pointer_keeps_the_first_letter_of_the_next_prompt() {
+    for scroll in [true, false] {
+        let mut s = Shown::new();
+        s.resize(240, 48);
+        s.has_work();
+        s.paste(TEXT);
+        s.press("enter tab u", 500);
+        s.refuse(0);
+        let frame = s.screen.frame();
+        let tile = frame
+            .rows
+            .iter()
+            .find(|r| r.region == crate::layout::Region::Tiles)
+            .expect("a session beside the prompt");
+        let (col, row) = (tile.margins.from, tile.y);
+        let action = if scroll {
+            Input::Wheel { by: 1, col, row }
+        } else {
+            Input::Point { col, row }
+        };
+        s.ms += 10;
+        s.screen.input(action, s.ms);
+        s.wait(400);
+        s.press("se space it", 10);
+        assert_eq!(s.text(), "use it", "scroll: {scroll}");
+        assert_eq!(s.kept().unsent, [TEXT.trim()]);
+    }
 }
 
 /// Somebody sends one prompt and types the next one right away.
@@ -1290,21 +1334,7 @@ fn quitting_keeps_the_prompt_that_did_not_start() {
     for (pause, sends) in [(0, false), (399, false), (400, true)] {
         let mut s = Shown::refused_behind("next");
         s.press("ctrl+c ctrl+c", 100);
-        let parts = s.screen.saved_parts();
-        let saved = Saved::new(Some(sample()), parts, None);
-        let mut screen = Screen::new(with_prompt(Prompt::default()), Some(saved), None);
-        screen.clock(NOW, 0);
-        screen.resize(80, 24);
-        // The first frame, and then the first turn of the loop.
-        screen.frame();
-        let starts = Vec::new();
-        s = Shown {
-            screen,
-            starts,
-            ms: 1,
-            ..s
-        };
-        s.turn();
+        s.restart();
         assert_eq!((&*s.text(), s.boxed()), ("", true));
         s.wait(399);
         assert_eq!((&*s.text(), s.words().contains(WHY)), (TEXT, true));
@@ -1312,6 +1342,29 @@ fn quitting_keeps_the_prompt_that_did_not_start() {
         let left = if sends { "" } else { TEXT };
         assert_eq!((s.starts.len(), &*s.text()), (usize::from(sends), left));
     }
+}
+
+// [prompt.start] [screen.restart] [screen.guard]
+#[test]
+fn a_restart_before_the_first_frame_keeps_enter_from_sending_an_unread_draft() {
+    let mut s = Shown::new();
+    s.paste(TEXT);
+    s.press("enter tab", 500);
+    s.refuse(0);
+    // The service asks for a restart between restoring the draft and painting it.
+    s.ms += 400;
+    s.screen.settle(s.ms);
+    assert_eq!(s.text(), TEXT);
+    s.restart();
+    s.press("enter", 1);
+    assert!(s.starts.is_empty());
+    assert_eq!(s.text(), TEXT);
+    // A second restart after reading the draft shouldn't delay Enter again.
+    s.wait(400);
+    s.restart();
+    s.press("enter", 1);
+    assert_eq!(s.starts.len(), 1);
+    assert_eq!(s.starts[0].prompt, TEXT.trim());
 }
 
 /// What can happen while prompts go out and come back.
