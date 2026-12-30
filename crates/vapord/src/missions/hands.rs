@@ -61,7 +61,15 @@ pub(super) fn dispatch<T>(
         Ok((current && super::unbound(state, &row.get_string(2)).is_ok()).then(send))
     };
     match attempt {
-        Attempt::First => db.with_tx(check),
+        Attempt::First => match state.vapor_store_if_open() {
+            Some(store) => {
+                // Share the connection's five-second wait across admission
+                // and SQLite, both before the request and at the final fence.
+                let deadline = vapor_store::Deadline::system(std::time::Duration::from_secs(5));
+                db.with_worker_check_until(&store, &deadline, check)
+            }
+            None => db.with_tx(check),
+        },
         // The caller holds the session lock. Don't wait for the writer twice.
         Attempt::Retry => db.try_with_tx(check),
     }
