@@ -503,10 +503,14 @@ impl Field {
         (self.cut, self.clip) = (cut.clone(), clip.clone());
     }
 
-    /// Whether a paste is a closed request that was cut or copied here, or a part of one that goes
-    /// back among its other words. Then it is the same as with Ctrl+Y.
+    /// Whether a paste is what was cut or copied here, with marks that go along: a closed request,
+    /// a part of one that goes back among its other words, or somebody's own words with a name that
+    /// is only text. Then it is the same as with Ctrl+Y.
     pub(crate) fn comes_back(&self, text: &str) -> bool {
-        self.clean(text) == self.clip.bit.text && !self.brought(&self.clip).is_empty()
+        let bit = &self.clip.bit;
+        let own = |name: &Mark| marks(&bit.of, name.part.clone(), 0).next().is_none();
+        let marked = || bit.kept.iter().any(own) || !self.brought(&self.clip).is_empty();
+        self.clean(text) == bit.text && marked()
     }
 
     /// Ctrl+A was the last key, and there is more than the line that it went to the start of.
@@ -547,17 +551,15 @@ impl Field {
     /// all of it.
     pub(crate) fn paste_rest(&mut self, rest: &str, back: bool) -> bool {
         let text = self.clean(rest);
-        let of = if back {
-            self.brought(&self.clip)
-        } else {
-            Vec::new()
-        };
-        let bit = if self.one_line {
+        let mut bit = if self.one_line {
             Bit::plain(text)
         } else {
             Bit::folded(text)
         };
-        bit.text.is_empty() || self.change(self.here(), Bit { of, ..bit }, false)
+        if back {
+            (bit.of, bit.kept) = (self.brought(&self.clip), self.clip.bit.kept.clone());
+        }
+        bit.text.is_empty() || self.change(self.here(), bit, false)
     }
 
     /// Puts an earlier prompt in place of everything, as one step to undo. Of a long one, the
@@ -2541,8 +2543,9 @@ mod tests {
         }
     }
 
-    /// Also when only some of the letters came from a closed session, and others from another one.
-    // [screen.select] [sessions.options]
+    /// Also when only some of the letters came from a closed session, and others from another one,
+    /// or when some are a name that is only text.
+    // [screen.select] [sessions.options] [prompt.names]
     #[test]
     fn a_cut_that_goes_right_back_changes_nothing() {
         for text in ["LookFix", "Do Fix it", " Fix ", "Do\nFix\n"] {
@@ -2554,13 +2557,26 @@ mod tests {
                     let of = of.to_owned();
                     mark(&mut field.all.of, Mark { of, part });
                 }
+                field.keep(own.clone(), "name".into());
                 let before = field.all.clone();
                 (field.from, field.at) = (Some(cut.start), cut.end);
                 field.key(plain(Code::Cut), &CX);
                 let gone = field.all.clone();
-                for (key, then) in [('y', &before), ('z', &gone), ('z', &before), ('y', &gone)] {
-                    field.key(ctrl(key), &CX);
-                    assert_eq!(&field.all, then, "{own:?} is old, {cut:?} was cut, {key}");
+                // With Command+V the terminal sends what is on the clipboard.
+                let clip = field.clip.text().to_owned();
+                for pasted in [false, true] {
+                    let mut field = field.clone();
+                    let about = format!("{own:?} is old, {cut:?} was cut, pasted: {pasted}");
+                    if pasted {
+                        field.paste(&clip);
+                    } else {
+                        field.key(ctrl('y'), &CX);
+                    }
+                    assert_eq!(field.all, before, "{about}");
+                    for (key, then) in [('z', &gone), ('z', &before), ('y', &gone)] {
+                        field.key(ctrl(key), &CX);
+                        assert_eq!(&field.all, then, "{about}, then {key}");
+                    }
                 }
             }
         }
@@ -2796,6 +2812,10 @@ mod tests {
                     edited |= action == 8;
                     match action {
                         0..=5 => { field.key(plain(Code::Char(c)), &cx); }
+                        6 if n > 3 => {
+                            let clip = field.clip.text().to_owned();
+                            field.paste(&clip);
+                        }
                         6 => { field.paste("a word, and\tmore\r\n"); }
                         7 => { field.paste(&LETTERS[n].repeat(1_000)); }
                         8 => { field.set(&LETTERS[n].repeat(3)); }

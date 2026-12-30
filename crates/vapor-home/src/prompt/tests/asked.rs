@@ -196,12 +196,16 @@ fn words_behind_a_name_that_is_text_change_nothing() {
 // [prompt.names]
 #[test]
 fn what_esc_said_about_a_name_goes_where_its_letters_go() {
-    let ways: [(&str, Way); 5] = [
+    let ways: [(&str, Way); 6] = [
         ("Ctrl+C and Ctrl+Z", |t, _| {
             t.press("ctrl+c ctrl+z");
         }),
         ("a cut that comes back", |t, _| {
             t.press("ctrl+a ctrl+a ctrl+x ctrl+y");
+        }),
+        ("a cut that the terminal pastes", |t, whole| {
+            t.press("ctrl+a ctrl+a ctrl+x");
+            t.paste(whole);
         }),
         ("another word in its place, and Ctrl+Z", |t, _| {
             t.press("ctrl+a ctrl+a x ctrl+z");
@@ -218,8 +222,8 @@ fn what_esc_said_about_a_name_goes_where_its_letters_go() {
             let mut t = Try::empty();
             t.press(&format!("{} esc", command.replace(' ', " space ")));
             write(&mut t, " is slow");
-            move_it(&mut t, "");
             let whole = format!("{command} is slow");
+            move_it(&mut t, &whole);
             waits(&t, &whole, after);
             assert!(t.foot().ends_with("Enter start"), "{after}: {}", t.foot());
             t.press("enter");
@@ -227,6 +231,27 @@ fn what_esc_said_about_a_name_goes_where_its_letters_go() {
             assert_eq!(sent, [whole], "{after}: {}", t.line());
         }
     }
+}
+
+/// Also when what was cut has a part of a closed request, which is another request elsewhere.
+// [prompt.names] [screen.select]
+#[test]
+fn a_name_that_esc_made_text_is_still_text_in_a_paste_with_a_part_of_a_closed_request() {
+    let mut t = Try::empty();
+    t.give_back("Fix it", "old");
+    t.press("home");
+    write(&mut t, "/model sonet ");
+    t.press("esc home");
+    t.press(&"shift+right ".repeat("/model sonet Fix".len()));
+    // Ctrl+U takes what is left and leaves the clipboard alone.
+    t.press("ctrl+x right right right ctrl+u");
+    assert_eq!(t.text(), "");
+    t.paste("/model sonet Fix");
+    let now = (t.text(), t.prompt.field.session());
+    assert_eq!(now, ("/model sonet Fix", None));
+    assert!(t.foot().ends_with("Enter start"), "{}", t.foot());
+    t.press("enter");
+    assert_eq!(t.starts().len(), 1, "{}", t.line());
 }
 
 // [prompt.names]
