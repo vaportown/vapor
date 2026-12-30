@@ -109,6 +109,30 @@ fn preview_is_stable_and_only_apply_removes_the_reviewed_cache() {
 }
 
 #[test]
+fn a_test_cache_can_be_removed_without_touching_adjacent_reports_or_copies() {
+    let f = Fixture::new();
+    let relative = Path::new(".test/cache");
+    let cache = f.root.join(relative);
+    let output = f.root.join(".test");
+    let saved = output.join("copies");
+    let report = output.join("results.json");
+    fs::create_dir_all(cache.join("repo")).unwrap();
+    let pointer = cache.join("repo/.git");
+    write(&pointer);
+    write(&report);
+    write(&cache.join("data"));
+    let inspect = || inspect_with(&f.root, relative, f.id, cutoff(), |_, _, _| Ok(()));
+    cold(&cache.join("repo"));
+    cold(&cache);
+    assert_eq!(inspect().err(), Some(PRIVATE));
+    fs::rename(cache.join("repo"), &saved).unwrap();
+    cold(&cache);
+    inspect().unwrap().apply(|| Ok(())).unwrap();
+    assert!(!cache.exists());
+    assert!(report.is_file() && saved.join(".git").is_file());
+}
+
+#[test]
 fn recent_deep_changes_and_replacements_invalidate_the_plan() {
     let f = Fixture::new();
     let plan = f.inspect(idle).unwrap();
