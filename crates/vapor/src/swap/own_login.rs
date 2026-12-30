@@ -409,6 +409,11 @@ impl Attempts {
             *self = Self::default();
             return Response::Waiting;
         }
+        // [limit.wait] Another editor can show work or a fresh refusal while
+        // the continuation is waiting for a reply in the main conversation.
+        if view.agent_focus {
+            return Response::Waiting;
+        }
         let now = Instant::now();
         let mut worked =
             at_work(view.classification) || client.turn_activity() == SessionActivity::Working;

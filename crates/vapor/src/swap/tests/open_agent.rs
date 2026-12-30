@@ -202,6 +202,55 @@ fn a_reviewers_matching_draft_cannot_receive_the_continuation_enter() {
     continuation_waits_for_main(true);
 }
 
+// [limit.wait] The session loop checks the response before it checks the queued prompt.
+// After Enter, neither progress nor a refusal in a different editor answers the attempt.
+#[test]
+fn a_reviewer_cannot_answer_an_enter_sent_to_main() {
+    let (mut client, _tx, _, pace) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut reader = FailureReader::new(&client, "/work");
+    reader.child_pid = None;
+    let mut tracker = StatusTracker::new(SessionId("main".into()), Instant::now(), pace);
+    let mut attempts = own_login::Attempts::default();
+    client.draw(CLAUDE_IDLE.as_bytes());
+    attempts.submitted(&client, router.typing().generation);
+    for editor in [CLAUDE_WORKING, CLAUDE_LIMIT_WAIT] {
+        client.draw(super::inbox::reviewer_frame(editor).as_bytes());
+        let view = ScreenView::read(&client);
+        assert!(view.agent_focus);
+        assert!(matches!(
+            attempts.observe(&client, &view, router.typing(), &mut reader, &mut tracker),
+            own_login::Response::Waiting
+        ));
+        assert!(attempts.pending());
+        assert_eq!(attempts.refusals, 0);
+    }
+    client.draw(CLAUDE_WORKING.as_bytes());
+    let view = ScreenView::read(&client);
+    assert!(!view.agent_focus);
+    assert!(matches!(
+        attempts.observe(&client, &view, router.typing(), &mut reader, &mut tracker),
+        own_login::Response::Worked
+    ));
+    assert!(!attempts.pending());
+}
+
+// [limit.switch] The main conversation is still waiting even if a reviewer starts working.
+#[test]
+fn a_reviewer_cannot_clear_the_main_conversations_refusal() {
+    let (mut client, _tx, _, _) = idle_handoff_client();
+    client.draw(CLAUDE_LIMIT_WAIT.as_bytes());
+    assert!(is_limit_state(ScreenView::read(&client).classification).is_some());
+    assert!(client.refused.get());
+    client.draw(super::inbox::reviewer_frame(CLAUDE_WORKING).as_bytes());
+    let view = ScreenView::read(&client);
+    assert!(view.agent_focus && at_work(view.classification));
+    assert!(client.refused.get());
+    client.draw(CLAUDE_WORKING.as_bytes());
+    assert!(at_work(ScreenView::read(&client).classification));
+    assert!(!client.refused.get());
+}
+
 /// `frame` with the words about paid credits above its editor.
 fn with_credits(frame: &str) -> String {
     let notice = "\r\n               Now using usage credits\r\n";

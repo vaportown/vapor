@@ -2323,8 +2323,8 @@ impl LivePty {
     }
 
     /// Takes in what a complete frame shows of a refusal, or of a turn after it.
-    fn note_limit_menu(&self, cls: ScreenClassification) {
-        if at_work(cls) {
+    fn note_limit_menu(&self, cls: ScreenClassification, agent_focus: bool) {
+        if !agent_focus && at_work(cls) {
             self.refused.set(false);
         }
         if !is_stop_screen(cls) {
@@ -4653,7 +4653,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         judged_progress = active.native_progress;
                         // Background work reports on after a refusal, and that ends no wait.
-                        if is_limit_state(cls).is_none() && !active.refused.get() {
+                        if !view.agent_focus
+                            && is_limit_state(cls).is_none()
+                            && !active.refused.get()
+                        {
                             self.own_wait.take();
                             writer_recheck = None;
                             park = None;
@@ -4668,6 +4671,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                     }
                     if at_work(cls)
+                        && !view.agent_focus
                         && active.screen.frame_complete()
                         && active.screen.drawn_since_resize()
                     {
@@ -10898,7 +10902,7 @@ impl ScreenView {
             let state = classify_lines(provider, &lines, Some(cols), cursor);
             pty.paid.at_limit(state, &pty.screen)
         };
-        pty.note_limit_menu(classification);
+        pty.note_limit_menu(classification, agent_focus);
         if is_limit_state(classification).is_some() && !pty.limit_frame_current(classification) {
             // A newer progress report supersedes the limit. Keep the selection
             // since another editor can have exactly the same draft.
