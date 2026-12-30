@@ -858,6 +858,31 @@ fn wrapped_choices_stay_in_view_below_a_long_brief() {
     }
 }
 
+// [screen.widths] [missions.list]
+#[test]
+fn enter_runs_the_highlighted_action_in_a_wrapped_mission_reader() {
+    let home = home();
+    let pane = Cx {
+        tiles: true,
+        ..cx(36)
+    };
+    let mut part = entered(&home, &pane);
+    press_in(&mut part, &home, &pane, &[Code::Enter, Code::Down]);
+    let archive = Did::And(Then::Ask(HomeRequest::Mission {
+        id: "ship".into(),
+        act: MissionAct::Archive,
+    }));
+    for (word, expected) in [("Archive", archive), ("Open chat", open_session("ship"))] {
+        let rows = part.preview("ship", &home, &pane);
+        let selected = rows.iter().find(|row| row.marked).unwrap();
+        assert!(selected.left.iter().any(|piece| {
+            matches!(piece, Piece::Text { text, tone: Tone::On, .. } if text.trim() == word)
+        }));
+        assert_eq!(press_in(&mut part, &home, &pane, &[Code::Enter]), expected);
+        press_in(&mut part, &home, &pane, &[Code::Up]);
+    }
+}
+
 // [screen.rows] [missions.list]
 #[test]
 fn wrapped_choices_stay_visible_when_the_detail_just_fits() {
