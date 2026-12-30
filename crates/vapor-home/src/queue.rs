@@ -2442,6 +2442,9 @@ impl Part for Queue {
             let mut answered = answered.iter();
             answered.any(|(of, words, has)| *has && of == v && field.text() == words)
         };
+        // While the daemon says nothing, somebody can answer again. The words wait for each of
+        // these answers.
+        let mut held = Vec::new();
         self.sent.retain_mut(|sent| {
             if needs.iter().any(|n| is(n, &sent.version)) {
                 return true;
@@ -2455,7 +2458,10 @@ impl Part for Queue {
                 let hides = |field: &Field| self.below && field.is_empty();
                 sent.field = field.filter(|field| !hides(field) && !has(&sent.version, field));
             }
-            sent.field.is_some()
+            if sent.field.is_some() {
+                held.push(sent.version.clone());
+            }
+            sent.field.is_some() || waits && held.contains(&sent.version)
         });
         self.refused.retain(|v, from| {
             if needs.iter().any(|n| is(n, v)) {
@@ -2559,7 +2565,15 @@ impl Part for Queue {
         // A refusal belongs to the version we sent, even if its ID has been reused.
         let say = if let Some(index) = sent {
             let message = says(&self.sent[index].from);
-            let sent = self.sent.remove(index);
+            let mut sent = self.sent.remove(index);
+            // The words of a question that is gone go on to the next answer that is on its way.
+            let gone = !home.needs.iter().any(|n| is(n, &sent.version));
+            let next = self.sent.iter_mut().find(|next| {
+                gone && !next.taken && next.field.is_none() && next.version == sent.version
+            });
+            if let Some(next) = next {
+                next.field = sent.field.take();
+            }
             if sent.awaits_text() {
                 // Below a session, the words stay in their field until the question goes.
                 let ended = !self.below && matches!(why, Refusal::Gone | Refusal::Changed);

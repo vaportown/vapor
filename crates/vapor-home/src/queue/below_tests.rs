@@ -1083,6 +1083,62 @@ fn an_answer_waits_for_the_daemon_also_in_an_open_field() {
 
 // [queue.answer-once] [queue.person-answers]
 #[test]
+fn words_wait_for_every_answer_that_is_on_its_way() {
+    let lost = || {
+        refused(
+            Refusal::Failed,
+            "Vapor didn't reply. Your answer may be lost.",
+        )
+    };
+    let late = || refused(Refusal::Gone, "Already answered.");
+    let own = format!("{RIGHT}{RIGHT}\r");
+    // Somebody answers, and once more because the daemon says nothing. If it takes only the
+    // first answer, do any words stay?
+    let cases = [
+        ("ask Ann\r", format!("{own}\r"), false),
+        ("ask Ann\r", format!("{own} first\r"), true),
+        ("ask Ann\r", "\r".into(), false),
+        ("\r", "ask Ann\r".into(), true),
+    ];
+    for (first, second, stay) in cases {
+        for (replies, back, stay) in [
+            ([HomeReply::Done, late()], false, stay),
+            ([lost(), HomeReply::Done], false, false),
+            ([lost(), HomeReply::Done], true, false),
+            ([lost(), lost()], false, true),
+            ([lost(), lost()], true, true),
+        ] {
+            let mut pane = Pane::new(104, 39, vec![store()]);
+            pane.types(CTRL_Q);
+            let mut asked = pane.types(first);
+            comes_back(&mut pane, "Which store");
+            pane.types(CTRL_Q);
+            asked.extend(pane.types(&second));
+            assert_eq!(asked.len(), 2, "{first:?} {second:?}");
+            pane.set(Vec::new());
+            assert!(!pane.text().contains("ask Ann"), "{}", pane.text());
+            for (nth, (to, reply)) in asked.iter().zip(replies).enumerate() {
+                if back && nth == 1 {
+                    pane.set(vec![store()]);
+                }
+                assert!(pane.below.busy());
+                pane.hears(to, reply);
+            }
+            pane.set(Vec::new());
+            let text = pane.text();
+            let count = text.matches("ask Ann").count();
+            assert_eq!(count, usize::from(stay), "{first:?} {second:?}: {text}");
+            if stay {
+                pane.types(CTRL_Q);
+                pane.types(ESC);
+            }
+            assert!(!pane.below.busy(), "{first:?} {second:?}: {text}");
+        }
+    }
+}
+
+// [queue.answer-once] [queue.person-answers]
+#[test]
 fn words_sent_after_a_chosen_answer_stay_when_they_are_refused() {
     let mut pane = Pane::new(104, 39, vec![store()]);
     pane.types(CTRL_Q);

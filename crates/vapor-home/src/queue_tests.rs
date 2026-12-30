@@ -2610,6 +2610,47 @@ fn a_late_refusal_never_replaces_another_finished_answer() {
     assert!(draw(&queue, &now, WIDE).is_empty());
 }
 
+// [queue.answer-once] [queue.person-answers]
+#[test]
+fn words_that_went_out_twice_wait_for_both_replies() {
+    for taken in [false, true] {
+        let mut now = home([name()]);
+        let mut queue = entered(&now);
+        queue.paste("Pages", &now, &cx(WIDE));
+        let mut later = cx(WIDE);
+        let mut sent = Vec::new();
+        for again in [false, true] {
+            if again {
+                // The daemon has said nothing for so long that the question is back.
+                later.now += HIDE;
+                queue.enter(From::Above, &now, &later);
+            }
+            let did = press_in(&mut queue, &now, &[Code::Enter], &later);
+            let Did::And(Then::Ask(to)) = did else {
+                panic!("no answer went out");
+            };
+            sent.push(to);
+        }
+        now.needs.clear();
+        queue.changed(&now, &later);
+        let lost = HomeReply::Refused {
+            why: Refusal::Failed,
+            say: "Vapor didn't reply.".into(),
+        };
+        let second = if taken { HomeReply::Done } else { lost.clone() };
+        for (to, reply) in sent.iter().zip([lost, second]) {
+            assert!(!drawn(queue.lines(&now, &later)).contains("Pages"));
+            queue.reply_to(to, reply, &now, &later);
+        }
+        let shown = drawn(queue.lines(&now, &later));
+        assert_eq!(
+            shown.matches("Pages").count(),
+            usize::from(!taken),
+            "{shown}"
+        );
+    }
+}
+
 // [queue.person-answers] [queue.changed]
 #[test]
 fn a_late_refusal_waits_until_the_person_leaves_the_next_field() {
