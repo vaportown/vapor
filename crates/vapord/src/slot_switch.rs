@@ -813,7 +813,7 @@ impl DaemonState {
                     switched: false,
                     previous_account_id: Some(owner.id.clone()),
                     email: Some(expected_email),
-                    reason: Some("The active Antigravity login is on hold.".into()),
+                    reason: Some("The active Antigravity login is paused. Open it in Usage and choose Resume.".into()),
                 });
             }
             // A local observation cannot register a return address for a legacy login.
@@ -2077,7 +2077,7 @@ exec "${0%/*}/agy" "$@"
             .await
             .unwrap();
         assert!(!result.switched);
-        assert!(result.reason.unwrap().contains("on hold"));
+        assert!(result.reason.unwrap().contains("choose Resume"));
         assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 0);
         assert_eq!(state.snapshot().await.accounts, pool.accounts);
     }

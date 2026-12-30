@@ -1913,7 +1913,7 @@ pub enum MissionAct {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LoginAct {
-    /// Keep Vapor from using it, until a time or until the person resumes it.
+    /// Accepted on the wire so an older screen gets a refusal during an update.
     Hold {
         until: Option<Secs>,
     },

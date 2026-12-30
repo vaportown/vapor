@@ -166,8 +166,9 @@ USAGE:
   vapor harness switch <harness-id>
       To switch Antigravity logins, first finish sessions using the active
       login. Vapor uses Vapor Browser if it needs to sign in.
-  vapor harness hold <harness-id> [--reason <reason>] [--until <time>]
   vapor harness unhold <harness-id>
+      Resume a login paused in an earlier release. Run in your own terminal.
+      Vapor handles usage limits automatically.
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
   vapor harness login <claude|codex|antigravity|harness-id>

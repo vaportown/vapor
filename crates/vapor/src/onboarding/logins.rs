@@ -5,7 +5,7 @@
 //!
 //! Vapor asks the client's own commands. It never reads a stored password or token.
 
-use crate::client::VaporClient;
+use crate::client::{RegistrationError, VaporClient};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -344,7 +344,7 @@ pub(crate) fn address(row: &AccountRecord) -> Option<String> {
         .or_else(|| claude_auth::address_in_name(&row.label).map(str::to_ascii_lowercase))
 }
 
-/// Why somebody set this login aside with `vapor harness hold`.
+/// The saved reason for a pause from an earlier release.
 pub(crate) fn hold(readiness: &AccountReadiness) -> Option<&str> {
     match readiness {
         AccountReadiness::Held { reason } => Some(reason),
@@ -480,15 +480,13 @@ pub(crate) async fn add(
     record: &AccountRecord,
     home: &Path,
 ) -> Result<AccountRecord, String> {
-    let why = match client.add_harness(record).await {
+    let explain = |why: String| format!("Vapor couldn't save this login. {why}");
+    let failure = match client.add_harness(record).await {
         Ok(saved) => return Ok(saved),
-        Err(why) => why,
+        Err(RegistrationError::Failed(why)) => return Err(explain(why)),
+        Err(RegistrationError::Unconfirmed(why)) => explain(why),
     };
-    let failure = || format!("Vapor couldn't save this login. {why}");
-    if client.endpoint().is_none() || why.starts_with("The daemon refused this") {
-        return Err(failure());
-    }
-    let pool = client.snapshot().await.map_err(|_| failure())?;
+    let pool = client.snapshot().await.map_err(|_| failure.clone())?;
     rows(pool, record.provider, home)
         .into_iter()
         .find(|row| match (saved_folder(record), saved_folder(row)) {
@@ -499,7 +497,7 @@ pub(crate) async fn add(
             (None, None) => row.label == record.label,
             _ => false,
         })
-        .ok_or_else(failure)
+        .ok_or(failure)
 }
 
 #[test]
@@ -514,7 +512,7 @@ fn only_a_lost_reply_can_confirm_a_login_from_the_pool() {
                 subject: None,
             },
         );
-        let daemon = |refuse: bool| {
+        let daemon = |refusal: Option<u16>| {
             let home = home.clone();
             let address = serve(move |asked| {
                 if asked.what == "POST /v1/accounts/new" {
@@ -523,8 +521,8 @@ fn only_a_lost_reply_can_confirm_a_login_from_the_pool() {
                     let mut row: AccountRecord = serde_json::from_slice(&asked.body).unwrap();
                     row.label = "Work".into();
                     home.store().upsert_account(row).unwrap();
-                    if refuse {
-                        asked.answer(500, "No space left on device");
+                    if let Some(status) = refusal {
+                        asked.answer(status, "No space left on device");
                     }
                 } else {
                     home.answer(asked);
@@ -532,13 +530,21 @@ fn only_a_lost_reply_can_confirm_a_login_from_the_pool() {
             });
             VaporClient::new(&format!("http://{address}"), None).unwrap()
         };
-        let why = add(&daemon(true), &login, &home.0).await.unwrap_err();
-        assert!(why.contains("No space left on device"), "{why}");
-        home.store().remove_account(&login.id, false).unwrap();
-        let saved = add(&daemon(false), &login, &home.0).await.unwrap();
+        for (status, reason) in [
+            (500, "No space left on device"),
+            (404, "vapor daemon restart"),
+            (405, "vapor daemon restart"),
+        ] {
+            let why = add(&daemon(Some(status)), &login, &home.0)
+                .await
+                .unwrap_err();
+            assert!(why.contains(reason), "{why}");
+            home.store().remove_account(&login.id, false).unwrap();
+        }
+        let saved = add(&daemon(None), &login, &home.0).await.unwrap();
         assert_eq!(saved.id, login.id);
         assert_eq!(saved.label, "Work");
-        assert_eq!(home.calls("add login"), 2);
+        assert_eq!(home.calls("add login"), 4);
     });
 }
 

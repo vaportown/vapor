@@ -1625,16 +1625,6 @@ pub struct ImportAccountsResponse {
     pub inventory: Vec<ImportInventoryRow>,
 }
 
-/// Request payload for `POST /v1/accounts/{id}/hold`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct HoldAccountRequest {
-    #[serde(default)]
-    pub reason: Option<String>,
-    /// Lift the hold by itself at this time (Unix seconds).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until_secs: Option<u64>,
-}
-
 /// Response payload for `DELETE /v1/accounts/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoveAccountResponse {

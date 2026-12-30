@@ -134,12 +134,12 @@ def replay(vapor, home, env, account, request):
     active = dict(account, id="antigravity:work", provider="antigravity",
                   host_id=installation, pinned_host=installation,
                   facets={"vapor-exclusive-slot": {"state": "active"}})
-    assert request("/v1/accounts", active)[0] // 100 == 2
-    assert request("/v1/accounts/antigravity:work/hold", {"reason": "pause"})[0] // 100 == 2
+    assert request("/v1/accounts", dict(active, readiness="signed_out"))[0] // 100 == 2
+    assert request("/v1/accounts/antigravity:work/hold", {"reason": "pause"})[0] == 404
     with start("agy") as child:
         hello = read(child.stdout)
         assert not hello["ready"] and hello["issue"] == "providerUnavailable", hello
-    assert request("/v1/accounts/antigravity:work/unhold", {})[0] // 100 == 2
+    assert request("/v1/accounts", active)[0] // 100 == 2
 
     assert subprocess.run([vapor, "agent", "setup"], env=dict(env, VAPOR_SESSION_ID="session"),
                           capture_output=True, timeout=5).returncode != 0

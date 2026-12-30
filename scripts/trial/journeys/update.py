@@ -385,7 +385,7 @@ mode = "auto"
 
 @journey("settings.on", "usage.login", "usage.actions", limit=290)
 def settings(home):
-    """Holds, summaries, the default, and both files with settings stay as the person left them, there and back."""
+    """A pause from the old release, summaries, the default, and both files with settings stay as the person left them, there and back."""
     home.approvals("review")
     config, approvals = (home.root / ".config/vapor" / name for name in ("config.toml", "approvals.json"))
     config.write_text(CONFIG)
@@ -393,6 +393,7 @@ def settings(home):
     me = Person(home)
     bea = home.login("claude", "bea@example.com", ".claude-bea")
     home.vapor("harness", "add", "--id", "claude:bea", "--label", "Bea", "--email", "bea@example.com", "--provider", "claude", "--config-dir", str(bea))
+    # Only this old version can create the pause.
     home.vapor("harness", "hold", "claude:bea", "--reason", "Kept for the talk")
     me.act_old("/v1/history/auto-summaries", action="on", source="claude", daily_fuel=20, turn_fuel=1)
     waits = home.vapor("notification", "ls")
@@ -413,22 +414,26 @@ def settings(home):
     home.check((config.read_bytes(), approvals.read_bytes()) == files, "the update changed a file with settings")
     screen.picture("settings")
 
-    codex, later = next(login for login in first if login.startswith("codex:")), int(time.time()) + 5 * 3600
     for setting in ("claim-resets", "summarize-sessions", "other-clients"):
         home.vapor("settings", setting, "off")
     home.vapor("settings", "model-quality", "balanced")
     home.act(do="login", id="claude:bea", act="resume")
     # What was read during a hold no longer counts. The next round comes within three minutes, and the row offers “Read again”.
     home.act(do="login", id="claude:bea", act="read_again")
-    home.act(do="login", id=codex, act={"hold": {"until": later}})
-    home.act(do="set_default", choice={"target": {"model": "astra"}, "folder": str(home.root / "work"), "effort": "high"})
-    until(lambda: kept()["claude:bea"]["is"] == "ready" and kept()[codex]["is"] == "on_hold", lambda: f"the two holds are {kept()}", 30)
+    for edit in (dict(kind="model", client="codex", model="astra", effort="high", ultra=False),
+                 dict(kind="home", client="codex")):
+        home.act(do="change_default", revision=me.feed()["choices"]["personal"]["revision"], edit=edit)
+    until(lambda: kept()["claude:bea"]["is"] == "ready", lambda: f"Bea did not resume: {kept()}", 30)
     mine = kept()
+    home.check(mine["default"]["target"] == {"model": "astra"}, f"Home starts with {mine['default']}")
+    home.check(config.read_bytes().startswith(files[0]), "saving the default changed unrelated settings")
+    files = config.read_bytes(), files[1]
     home.say("under the new version:", mine)
     screen.end()
     me.go_back()
     was = {login["id"]: login for login in me.get("/v1/snapshot")["accounts"]}
     home.picture("logins-in-the-old-version", json.dumps(was, indent=1))
+    home.check(was["claude:bea"]["readiness"] == "ready", "going back paused Bea again")
     home.say("config.toml after the way back:", [line for line in config.read_text().splitlines() if line not in CONFIG.splitlines()])
     me.update()
     until(lambda: {**kept(), "other-clients": False} == mine, lambda: f"after the second update it is {kept()} and was {mine}", 60)

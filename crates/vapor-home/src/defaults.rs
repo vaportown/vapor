@@ -165,7 +165,14 @@ pub(crate) fn request(home: &Home, edit: DefaultEdit) -> HomeRequest {
     }
 }
 
-pub(crate) fn result(home: &Home, edit: &DefaultEdit) -> String {
+/// [prompt.default] Give the next step from the screen that shows the reply.
+pub(crate) enum SavedIn {
+    Prompt,
+    Models,
+    NewSessions,
+}
+
+pub(crate) fn result(home: &Home, edit: &DefaultEdit, place: SavedIn) -> String {
     let (which, what) = match edit {
         DefaultEdit::Model { client, model, .. } => {
             (*client, model.map_or("Automatic", Family::name))
@@ -195,14 +202,46 @@ pub(crate) fn result(home: &Home, edit: &DefaultEdit) -> String {
             name(which)
         );
     }
+    let model = matches!(edit, DefaultEdit::Model { .. }).then_some(which);
+    with_home(
+        home,
+        model,
+        place,
+        format!("{what} saved for {}.", name(which)),
+    )
+}
+
+pub(crate) fn already(home: &Home, model: Family, place: SavedIn) -> String {
+    let which = model.client();
+    with_home(
+        home,
+        Some(which),
+        place,
+        format!("{} is your {} default.", model.name(), name(which)),
+    )
+}
+
+fn with_home(
+    home: &Home,
+    model_client: Option<Client>,
+    place: SavedIn,
+    mut result: String,
+) -> String {
     let starts = match home.choices.default.target {
         Target::Model(Family::Local) => "Local",
         _ => client(home).map_or("a mission", name),
     };
-    format!(
-        "{what} saved for {}. Home starts with {starts}.",
-        name(which)
-    )
+    result.push_str(&format!(" Home starts with {starts}."));
+    if model_client.is_some() && client(home) != model_client {
+        match place {
+            SavedIn::Models => result.push_str(" Press Esc, F4, then N to change Home."),
+            SavedIn::Prompt => result.push_str(" Press F4 then N to change Home."),
+            SavedIn::NewSessions => {
+                result.push_str(&format!(" To change it, select “{}”.", Page::Home.title()));
+            }
+        }
+    }
+    result
 }
 
 fn lines(text: &str, tone: Tone, cx: &Cx) -> Vec<Line> {
@@ -549,12 +588,17 @@ fn main_options(home: &Home) -> Vec<Row> {
             Target::Mission | Target::Model(Family::Local)
         )
     {
+        // [prompt.default] Automatic chooses a client before using its model preference.
         let value = match home.choices.default.target {
-            Target::Mission => "Mission",
-            Target::Model(Family::Local) => "Local",
-            _ => p.home.map_or("Automatic", name),
+            Target::Mission => "Mission".into(),
+            Target::Model(Family::Local) => "Local".into(),
+            _ if let Some(c) = p.home => name(c).to_owned(),
+            _ => client(home).map_or_else(
+                || "Automatic".into(),
+                |c| format!("Automatic · {}", c.name()),
+            ),
         };
-        rows.push(Row::open(Page::Home, value));
+        rows.push(Row::open(Page::Home, &value));
     }
     for c in clients {
         rows.push(Row::open(Page::Client(c), &summary(home, c)));

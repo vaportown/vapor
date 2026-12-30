@@ -746,6 +746,15 @@ impl Pick {
         }
     }
 
+    /// [prompt.default] The subscription model Ctrl+S saves, even when another model
+    /// stands in for the one the person chose.
+    pub(crate) fn default_model(&self, home: &Home) -> Option<Family> {
+        match self.target(home) {
+            Target::Model(f) if f.client() != Client::OpenCode => Some(f),
+            _ => None,
+        }
+    }
+
     /// Whether Ctrl+S would change the default.
     pub(crate) fn differs(&self, home: &Home) -> bool {
         if self.unselected(home)
@@ -759,11 +768,10 @@ impl Pick {
             login: None,
             ..self.wanted(home)
         };
-        if let Target::Model(family) = choice.target
-            && family.client() != Client::OpenCode
-        {
+        if let Some(family) = self.default_model(home) {
+            let client = family.client();
             let prefs = &home.choices.personal;
-            return crate::defaults::paid(home, family.client()).is_some()
+            return crate::defaults::paid(home, client).is_some()
                 || (self.explicit() && !prefs.models.contains(&family))
                 || self
                     .explicit_effort(&choice)
@@ -1047,7 +1055,7 @@ fn missing(target: Target, home: &Home) -> bool {
 pub(crate) fn away(target: Target, home: &Home, cx: &Cx) -> Option<String> {
     match room(target, home) {
         Room::Ready => None,
-        Room::UsedUp { .. } if on_hold(target, home) => Some("on hold".into()),
+        Room::UsedUp { .. } if on_hold(target, home) => Some("paused".into()),
         Room::UsedUp { until: Some(at) } => Some(back(at, cx.now, cx.utc_offset)),
         Room::UsedUp { until: None } => Some("no room".into()),
         Room::NoLogin if missing(target, home) => Some("unavailable".into()),
@@ -1070,7 +1078,7 @@ fn refuses(login: &Login, target: Target, model: &str) -> Option<String> {
             _ => return None,
         },
         LoginState::SignedOut => format!("{who} is signed out."),
-        LoginState::OnHold { .. } => format!("{who} is on hold."),
+        LoginState::OnHold { .. } => format!("{who} is paused. Choose Resume in Usage."),
         LoginState::Parked => format!("{who} isn't the active login."),
         LoginState::Empty if own_pool == Some(true) => return None,
         LoginState::Empty | LoginState::Kept => format!("{who} has no room for {model}."),
@@ -1117,13 +1125,15 @@ pub(crate) fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<String> {
             None => format!("No signed-in login offers {name}."),
         },
         Room::UsedUp { until } => {
-            let why = if on_hold(target, home) {
-                format!("Every login for {name} is on hold.")
+            let paused = on_hold(target, home);
+            let why = if paused {
+                format!("Every login for {name} is paused.")
             } else {
                 format!("No login has room for {name}.")
             };
             match until {
                 Some(at) => format!("{why} It's {}.", back(at, cx.now, cx.utc_offset)),
+                None if paused => format!("{why} Open a login in Usage and choose Resume."),
                 None => why,
             }
         }
@@ -1915,10 +1925,10 @@ pub(crate) mod tests {
         hold_claude(&mut home, Some(CX.now + 3_600));
         let pick = Pick::default();
         let opus = pick.choice(&home).target;
-        assert_eq!(away(opus, &home, &CX).as_deref(), Some("on hold"));
+        assert_eq!(away(opus, &home, &CX).as_deref(), Some("paused"));
         assert_eq!(
             refusal(&pick, &home, &CX).as_deref(),
-            Some("Every login for Opus is on hold. It's back at 4:20pm.")
+            Some("Every login for Opus is paused. It's back at 4:20pm.")
         );
 
         let empty = |l: &Login| l.client == Client::Claude && l.state == LoginState::Empty;

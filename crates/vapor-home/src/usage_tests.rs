@@ -1311,7 +1311,7 @@ fn the_last_row_of_the_screen_writes_out_the_highlighted_login() {
         reason: String::new(),
     };
     let held = foot(&part, &home, 90);
-    assert!(held.contains(" · on hold until Fri 9:20am · "), "{held}");
+    assert!(held.contains(" · paused until Fri 9:20am · "), "{held}");
     press(&mut part, &home, &pane, &[Code::Enter]);
     assert!(foot(&part, &home, 90).ends_with("  Esc close"));
     press(&mut part, &home, &pane, &[Code::Right, Code::Enter]);
@@ -1623,6 +1623,90 @@ fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
     }
 }
 
+// [usage.actions] Opening a login with room must not offer to take it out of rotation.
+#[test]
+fn a_paused_login_is_only_a_recovery_case() {
+    for width in [40, 60, 80] {
+        let pane = cx(width);
+        let home = one(|_| {});
+        let mut part = Usage::default();
+        part.enter(From::Above, &home, &pane);
+        press(&mut part, &home, &pane, &[Code::Enter]);
+        let choices = pills(&part, &home, &pane);
+        assert_eq!(choices[0], ">Read again");
+        assert!(
+            !choices
+                .iter()
+                .any(|s| s.contains("Hold") || s.contains("Pause") || s.contains("Resume"))
+        );
+    }
+}
+
+// [usage.login] [usage.actions] Room on the meter doesn't release a hold.
+#[test]
+fn a_paused_login_explains_its_bar_and_how_to_resume() {
+    for width in [40, 60, 80] {
+        let pane = cx(width);
+        let mut home = one(|login| {
+            login.state = LoginState::OnHold {
+                until: None,
+                reason: "saved for a review".into(),
+            };
+            login.sessions = 0;
+            login.windows[0].resets = None;
+            login.changed = None;
+        });
+        let mut part = Usage::default();
+        part.enter(From::Above, &home, &pane);
+        let rows = part.lines(&home, &pane);
+        let row = rows.iter().find(|line| line.key == "claude-b").unwrap();
+        assert!(row.text().contains("paused"), "{}", row.text());
+        assert!(row.left.iter().any(|piece| matches!(
+            piece,
+            Piece::Bar {
+                tone: Tone::Dim,
+                ..
+            }
+        )));
+        assert_eq!(part.tap(row.tap.as_ref().unwrap(), &home, &pane), Did::Done);
+        let lines = part.lines(&home, &pane);
+        let detail = lines.iter().map(Line::text).collect::<Vec<_>>().join(" ");
+        for word in ["new sessions", "Resume", "saved for a review", "43% left"] {
+            assert!(detail.contains(word), "missing {word}: {detail}");
+        }
+        assert_eq!(pills(&part, &home, &pane)[0], ">Resume");
+        assert_eq!(press(&mut part, &home, &pane, &[Code::Esc]), Did::Done);
+        assert!(pills(&part, &home, &pane).is_empty());
+        home.usage.logins[0].windows[0].left = 100;
+        part.changed(&home, &pane);
+        assert!(text(&part.lines(&home, &pane)).contains("paused"));
+        assert_eq!(
+            act(press(&mut part, &home, &pane, &[Code::Enter, Code::Enter])),
+            LoginAct::Resume
+        );
+    }
+}
+
+#[test]
+fn a_paused_login_explains_who_paused_it_when_known() {
+    let pane = cx(80);
+    let mut home = one(|login| {
+        login.state = LoginState::OnHold {
+            until: None,
+            reason: String::new(),
+        };
+    });
+    for (what, by, label) in [
+        (Changed::Held, Some("s".into()), "paused by agent"),
+        (Changed::Held, None, "paused by you"),
+        (Changed::SignedIn, None, "paused in Vapor"),
+    ] {
+        home.usage.logins[0].changed = Some(Change { what, by, at: NOW });
+        let shown = text(&Usage::default().lines(&home, &pane));
+        assert!(shown.contains(label), "{shown}");
+    }
+}
+
 #[test]
 fn a_login_that_stopped_says_why_and_until_when() {
     let check = |word: &str, sentence: &str, change: fn(&mut Login)| {
@@ -1677,8 +1761,8 @@ fn a_login_that_stopped_says_why_and_until_when() {
         login.state = LoginState::SignedOut;
     });
     check(
-        "on hold",
-        "On hold until Fri 9:20am: the release. 43% expires Mon 1pm.",
+        "paused",
+        "Vapor skips this login for new sessions and automatic switches until Fri 9:20am. The reason was “the release”. 43% left, resets Mon 1pm.",
         |login| {
             login.state = LoginState::OnHold {
                 until: Some(NOW + 18 * HOUR),
@@ -1687,8 +1771,8 @@ fn a_login_that_stopped_says_why_and_until_when() {
         },
     );
     check(
-        "on hold",
-        "On hold until you resume it. 43% expires Mon 1pm.",
+        "paused",
+        "Vapor skips this login for new sessions and automatic switches until you choose Resume. 43% left, resets Mon 1pm.",
         |login| {
             login.state = LoginState::OnHold {
                 until: None,
@@ -1902,7 +1986,7 @@ fn a_login_opens_with_what_gets_it_going_again_first() {
     };
     assert_eq!(
         offers(|_| {}),
-        ">Hold…, Read again, Claim a reset…, Sign in again…, Remove…"
+        ">Read again, Claim a reset…, Sign in again…, Remove…"
     );
     assert_eq!(
         offers(|login| login.state = LoginState::SignedOut),
@@ -1917,18 +2001,18 @@ fn a_login_opens_with_what_gets_it_going_again_first() {
     );
     assert_eq!(
         offers(|login| login.state = LoginState::Parked),
-        ">Make active…, Hold…, Read again, Claim a reset…, Sign in again…, Remove…"
+        ">Make active…, Read again, Claim a reset…, Sign in again…, Remove…"
     );
     assert_eq!(
         offers(|login| login.state = LoginState::Empty),
-        ">Claim a reset…, Hold…, Read again, Sign in again…, Remove…"
+        ">Claim a reset…, Read again, Sign in again…, Remove…"
     );
     assert_eq!(
         offers(|login| {
             login.read = Some(NOW - HOUR);
             (login.to_claim, login.sign_in_expires) = (0, None);
         }),
-        ">Read again, Hold…, Remove…"
+        ">Read again, Remove…"
     );
 }
 
@@ -1951,7 +2035,7 @@ fn an_open_login_says_everything_about_it() {
         "     Claude B  Claude Max 20x
      5 sessions · 3%/h over 3h · 2%/h over 2 days
      43% left, resets Mon 1pm
-      Hold…    Read again    Claim a reset…    Sign in again…    Remove…
+      Read again    Claim a reset…    Sign in again…    Remove…
 
      5 hours     62% left, resets 5pm
      Fable week  empty, resets Mon 1pm
@@ -2008,13 +2092,13 @@ fn wrapped_choices_keep_the_login_highlight_on_redraw() {
 fn wrapped_choices_follow_the_login_menu_and_the_add_buttons() {
     let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(30));
     part.enter(From::Above, &home, &pane);
-    press(&mut part, &home, &pane, &[Code::Enter, Code::Enter]);
+    press(&mut part, &home, &pane, &[Code::Enter]);
     let mut key = |code| press(&mut part, &home, &pane, &[code]);
     assert_eq!(key(Code::Down), Did::Done);
     assert_eq!(key(Code::Up), Did::Done);
     assert_eq!(
         pills(&part, &home, &pane).first().map(String::as_str),
-        Some(">For an hour")
+        Some(">Read again")
     );
     part.close();
     part.enter(From::Below, &home, &pane);
@@ -2030,32 +2114,6 @@ fn wrapped_choices_follow_the_login_menu_and_the_add_buttons() {
 }
 
 #[test]
-fn a_hold_lasts_an_hour_until_the_morning_or_until_someone_ends_it() {
-    let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(76));
-    part.enter(From::Above, &home, &pane);
-    let mut press = |codes: &[Code]| {
-        let did = press(&mut part, &home, &pane, codes);
-        (did, pills(&part, &home, &pane).join(", "))
-    };
-    let (_, shown) = press(&[Code::Enter, Code::Enter]);
-    assert_eq!(shown, ">For an hour, Until Fri 9am, Until you resume it");
-    let hold = |until| LoginAct::Hold { until };
-    assert_eq!(act(press(&[Code::Enter]).0), hold(Some(NOW + HOUR)));
-    let morning = NOW - 15 * HOUR - 20 * 60 + 33 * HOUR;
-    assert_eq!(
-        act(press(&[Code::Right, Code::Enter]).0),
-        hold(Some(morning))
-    );
-    assert_eq!(
-        act(press(&[Code::Right, Code::Right, Code::Enter]).0),
-        hold(None)
-    );
-    // Left and Esc go back to the pill that asked.
-    let (_, shown) = press(&[Code::Left, Code::Left, Code::Left]);
-    assert!(shown.starts_with(">Hold…, Read again"), "{shown}");
-}
-
-#[test]
 fn a_claim_and_a_removal_ask_first() {
     let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(90));
     part.enter(From::Above, &home, &pane);
@@ -2064,7 +2122,7 @@ fn a_claim_and_a_removal_ask_first() {
         &mut part,
         &home,
         &pane,
-        &[Code::Enter, Code::Right, Code::Right, Code::Enter],
+        &[Code::Enter, Code::Right, Code::Enter],
     );
     let question = "Claim a reset? The week goes back to 100%, and the 43% that is left is gone.";
     assert!(shown(&part).contains(question), "{}", shown(&part));
@@ -2073,13 +2131,8 @@ fn a_claim_and_a_removal_ask_first() {
     let lines = part.lines(&home, &pane);
     assert_eq!(lines.iter().filter(|line| line.asks).count(), 2);
     press(&mut part, &home, &pane, &[Code::Right, Code::Enter]);
-    assert_eq!(pills(&part, &home, &pane)[0], ">Hold…");
-    press(
-        &mut part,
-        &home,
-        &pane,
-        &[Code::Right, Code::Right, Code::Enter],
-    );
+    assert_eq!(pills(&part, &home, &pane)[0], ">Read again");
+    press(&mut part, &home, &pane, &[Code::Right, Code::Enter]);
     let claim = press(&mut part, &home, &pane, &[Code::Enter]);
     assert_eq!(act(claim), LoginAct::ClaimReset);
     assert_eq!(pills(&part, &home, &pane), [">Claiming…", "Not now"]);
@@ -2087,13 +2140,7 @@ fn a_claim_and_a_removal_ask_first() {
     assert_eq!(press(&mut part, &home, &pane, &[Code::Enter]), Did::Done);
 
     part.close();
-    let to_the_last = [
-        Code::Enter,
-        Code::Right,
-        Code::Right,
-        Code::Right,
-        Code::Right,
-    ];
+    let to_the_last = [Code::Enter, Code::Right, Code::Right, Code::Right];
     press(&mut part, &home, &pane, &to_the_last);
     press(&mut part, &home, &pane, &[Code::Enter]);
     let question = "Remove Claude B? Its sign-in and settings folder stay on this machine.";
@@ -2312,23 +2359,32 @@ fn a_session_starts_on_a_login_billed_per_token_from_its_page() {
 
 #[test]
 fn an_answer_closes_the_login_and_a_refusal_says_why() {
-    let (mut part, home, pane) = (Usage::default(), one(|_| {}), cx(76));
+    let (mut part, home, pane) = (
+        Usage::default(),
+        one(|login| {
+            login.state = LoginState::OnHold {
+                until: None,
+                reason: String::new(),
+            }
+        }),
+        cx(76),
+    );
     part.enter(From::Above, &home, &pane);
     let refused = HomeReply::Refused {
         why: Refusal::Failed,
         say: "That login is gone.".into(),
     };
-    let hold = asks(press(&mut part, &home, &pane, &[Code::Enter; 3]));
+    let resume = asks(press(&mut part, &home, &pane, &[Code::Enter; 2]));
     let say = Did::And(Then::Say("That login is gone.".into()));
-    assert_eq!(part.reply_to(&hold, refused.clone(), &home, &pane), say);
+    assert_eq!(part.reply_to(&resume, refused.clone(), &home, &pane), say);
     assert_eq!(
         pills(&part, &home, &pane)[0],
-        ">Hold…",
+        ">Resume",
         "the person can try again"
     );
-    let hold = asks(press(&mut part, &home, &pane, &[Code::Enter; 2]));
+    let resume = asks(press(&mut part, &home, &pane, &[Code::Enter]));
     assert_eq!(
-        part.reply_to(&hold, HomeReply::Done, &home, &pane),
+        part.reply_to(&resume, HomeReply::Done, &home, &pane),
         Did::Done
     );
     assert!(!part.open() && pills(&part, &home, &pane).is_empty());
@@ -2821,8 +2877,9 @@ fn a_second_tap_folds_a_login_and_a_tap_on_a_pill_does_what_it_says() {
     let pane = tall(48, 60);
     let tap = |part: &mut Usage, tap: &str| part.tap(&Tap(tap.into()), &home, &pane);
     assert_eq!(tap(&mut part, "login claude-b"), Did::Done);
-    assert_eq!(pills(&part, &home, &pane).len(), 5);
-    assert_eq!(act(tap(&mut part, "pill 1 claude-b")), LoginAct::ReadAgain);
+    assert_eq!(pills(&part, &home, &pane).len(), 4);
+    assert_eq!(pills(&part, &home, &pane)[0], ">Read again");
+    assert_eq!(act(tap(&mut part, "pill 0 claude-b")), LoginAct::ReadAgain);
     tap(&mut part, "login claude-b");
     assert!(pills(&part, &home, &pane).is_empty());
     let add = tap(&mut part, "pill 0 ");
@@ -3071,18 +3128,6 @@ proptest! {
             let lines = part.preview(&login.id, &next, &pane);
             prop_assert!(lines.iter().all(|line| line.key == login.id));
         }
-    }
-
-    #[test]
-    fn a_morning_is_at_nine_and_at_least_an_hour_away(
-        now in NOW..NOW + WEEK,
-        quarters in -48_i32..=56,
-    ) {
-        let utc_offset = quarters * 900;
-        let at = morning(now, utc_offset);
-        prop_assert!((now + HOUR..now + 25 * HOUR).contains(&at));
-        let on_the_wall = at.cast_signed() + i64::from(utc_offset);
-        prop_assert_eq!(on_the_wall.rem_euclid(86_400), 9 * 3_600);
     }
 }
 
@@ -3637,6 +3682,14 @@ fn home_and_each_subscription_have_independent_choices() {
         };
         assert_eq!(click(&mut part, "New sessions"), Did::Done);
         let shown = text(&part.lines(&home, &pane));
+        let home_row = shown
+            .lines()
+            .find(|l| l.contains("Home starts with"))
+            .unwrap();
+        assert!(
+            home_row.contains("Automatic") && home_row.contains("Claude"),
+            "{shown}"
+        );
         for word in [
             "Home starts with",
             "Claude Code",
@@ -3669,8 +3722,9 @@ fn home_and_each_subscription_have_independent_choices() {
             })
         );
         click(&mut part, "Codex");
+        let automatic = asks(click(&mut part, "Automatic"));
         assert_eq!(
-            asks(click(&mut part, "Automatic")),
+            automatic,
             change(DefaultEdit::Model {
                 client: Client::Codex,
                 model: None,
@@ -3678,6 +3732,17 @@ fn home_and_each_subscription_have_independent_choices() {
                 ultra: false,
                 previous: None
             })
+        );
+        // This person is in New sessions. F4 would tell them to reopen it.
+        let Did::And(Then::Say(message)) = part.reply_to(&automatic, HomeReply::Done, &home, &pane)
+        else {
+            panic!("missing confirmation");
+        };
+        assert!(
+            message.contains("Home starts with Claude")
+                && message.contains("select “Home starts with”")
+                && !message.contains("F4"),
+            "{message}"
         );
         click(&mut part, "Default effort");
         assert_eq!(

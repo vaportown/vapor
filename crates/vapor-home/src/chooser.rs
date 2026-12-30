@@ -13,7 +13,9 @@ use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, th
 use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut};
 use vapor_core::strength;
 use vapor_proto::connection::Selection;
-use vapor_proto::home::{Choice, Client, Cost, Effort, Home, Model, ModelRow, Room, Target};
+use vapor_proto::home::{
+    Choice, Client, Cost, Effort, Family, Home, Model, ModelRow, Room, Target,
+};
 
 /// From this width on, the names of the clients are written out.
 const WIDE: u16 = 75;
@@ -345,12 +347,13 @@ impl Chooser {
         if cx.narrow() {
             // The row stays when there is nothing to save, so that nothing moves.
             let tap = Hit::MakeDefault.tap();
+            let label = pick.default_model(home).map(Family::client).map_or_else(
+                || "Make this the default".to_owned(),
+                |c| format!("Set {} default", c.name()),
+            );
             let save = Line {
                 tap: Some(Tap(tap.clone())),
-                ..Line::new(
-                    "default",
-                    vec![Piece::tap(Tone::Text, "Make this the default", tap)],
-                )
+                ..Line::new("default", vec![Piece::tap(Tone::Text, label, tap)])
             };
             let differs = pick.differs(home);
             lines.push(if differs { save } else { Line::blank() });
@@ -728,11 +731,15 @@ fn heading(pick: &Pick, home: &Home, cx: &Cx) -> Line {
         return Line::heading(LIST, "Models")
             .right(ends::keys(&[(key, Hit::Start), ("Esc undo", Hit::Undo)]));
     }
-    let (enter, save) = match cx.width {
-        WIDE.. => ("Enter choose", "Ctrl+S default"),
-        _ => ("↵ choose", "⌃S default"),
+    let (enter, key) = match cx.width {
+        WIDE.. => ("Enter choose", "Ctrl+S"),
+        _ => ("↵ choose", "⌃S"),
     };
-    let mut words = ends::keys(&[(enter, Hit::Start), (save, Hit::MakeDefault)]);
+    let save = match pick.default_model(home).map(Family::client) {
+        Some(c) if cx.width >= 36 => format!("{key} {} default", client(c, cx)),
+        _ => format!("{key} default"),
+    };
+    let mut words = ends::keys(&[(enter, Hit::Start), (&save, Hit::MakeDefault)]);
     if !cx.narrow() {
         words.insert(0, Piece::new(Tone::Dim, "arrows · "));
     }
@@ -793,7 +800,6 @@ fn recent_row(home: &Home, cx: &Cx) -> Vec<Line> {
 mod tests {
     use super::*;
     use crate::picker::tests::{CX, sample};
-    use vapor_proto::home::Family;
 
     #[test]
     fn a_row_is_about_its_chosen_model_or_the_first_one_with_room() {

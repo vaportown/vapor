@@ -143,12 +143,6 @@ enum Command {
     PoolSwitch {
         account_id: String,
     },
-    PoolHold {
-        account_id: String,
-        reason: Option<String>,
-        /// Lift the hold by itself at this time (Unix seconds).
-        until: Option<u64>,
-    },
     PoolUnhold {
         account_id: String,
     },
@@ -266,7 +260,6 @@ impl Command {
             Self::PoolHealth { .. } => "harness health",
             Self::PoolResets { .. } => "harness resets",
             Self::PoolSwitch { .. } => "harness switch",
-            Self::PoolHold { .. } => "harness hold",
             Self::PoolUnhold { .. } => "harness unhold",
             Self::PoolRm { .. } => "harness rm",
             Self::PoolClaimReset { .. } => "harness claim-reset",
@@ -539,7 +532,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `harness` subcommand (expected: ls, add, import, status, health, resets, switch, hold, unhold, rm, claim-reset, renew, login)"
+            "missing `harness` subcommand (expected: ls, add, import, status, health, resets, switch, unhold, rm, claim-reset, renew, login)"
                 .to_string(),
         );
     };
@@ -602,30 +595,6 @@ where
             let account_id = harness_id(&mut iter, &sub)?;
             let switch = Command::PoolSwitch { account_id };
             alone(iter, switch, &format!("harness {sub}"))
-        }
-        "hold" => {
-            let account_id = harness_id(&mut iter, "hold")?;
-            let mut reason: Option<String> = None;
-            let mut until: Option<u64> = None;
-            while let Some(flag) = iter.next() {
-                match flag.as_str() {
-                    "--reason" => {
-                        reason = Some(next_flag_value(&mut iter, "--reason")?);
-                    }
-                    "--until" => {
-                        let when = next_flag_value(&mut iter, "--until")?;
-                        until = Some(parse_until(&when)?);
-                    }
-                    other => {
-                        return Err(format!("unknown flag `{other}` for `vapor harness hold`"));
-                    }
-                }
-            }
-            Ok(Command::PoolHold {
-                account_id,
-                reason,
-                until,
-            })
         }
         "unhold" => {
             let account_id = harness_id(&mut iter, "unhold")?;
@@ -731,7 +700,7 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, hold, unhold, rm, claim-reset, renew, login)"
+            "unknown `harness` subcommand `{other}` (expected: ls, add, import, status, health, switch, unhold, rm, claim-reset, renew, login)"
         )),
     }
 }
@@ -1146,20 +1115,6 @@ fn extract_autopilot_flags(
     }
     *args = kept;
     Ok(autopilot)
-}
-
-/// A time for `--until`: RFC 3339 with its offset (`2026-12-14T23:00:00-04:00`) or Unix
-/// seconds.
-fn parse_until(when: &str) -> Result<u64, String> {
-    let when = when.trim();
-    when.parse::<u64>()
-        .ok()
-        .or_else(|| vapor_providers::antigravity::parse_rfc3339_to_unix_secs(when))
-        .ok_or_else(|| {
-            format!(
-                "`--until` takes a time like 2026-12-14T23:00:00-04:00 or Unix seconds, not `{when}`"
-            )
-        })
 }
 
 fn next_flag_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
@@ -1950,35 +1905,12 @@ https://vapor.town/docs/grid#host
             );
             Ok(0)
         }
-        Command::PoolHold {
-            account_id,
-            reason,
-            until,
-        } => {
-            let client = VaporClient::from_env()?;
-            let updated = client
-                .hold_account_until(&AccountId(account_id), reason.as_deref(), until)
-                .await?;
-            match &updated.readiness {
-                AccountReadiness::Held { reason } => {
-                    println!("Held `{}` ({reason})", updated.id.0);
-                }
-                AccountReadiness::Limited {
-                    resets_at_secs: Some(at),
-                    reason,
-                } => println!(
-                    "Held `{}` ({reason}) until Unix time {at}; routing resumes then by itself",
-                    updated.id.0
-                ),
-                _ => println!("Held `{}`", updated.id.0),
-            }
-            Ok(0)
-        }
         Command::PoolUnhold { account_id } => {
+            only_the_person("resume a login", &format!("unhold {account_id}"))?;
             let client = VaporClient::from_env()?;
             let updated = client.unhold_account(&AccountId(account_id)).await?;
             println!(
-                "Unheld `{}` (state: {})",
+                "`{}` is {}",
                 updated.id.0,
                 format_readiness(&updated.readiness)
             );
@@ -3392,6 +3324,9 @@ fn harness_notes(account: &AccountRecord, now: u64) -> String {
     if account.is_separate() {
         notes.push("separate".into());
     }
+    if vapor_core::ranking::operator_hold(&account.readiness) {
+        notes.push("choose Resume in Usage".into());
+    }
     notes.extend(sign_in_note(account, now));
     if notes.is_empty() {
         String::new()
@@ -3422,8 +3357,9 @@ fn import_outcome(row: &vapor_proto::ImportInventoryRow) -> &'static str {
 fn format_readiness(readiness: &AccountReadiness) -> &'static str {
     match readiness {
         AccountReadiness::Ready => "ready",
+        AccountReadiness::Held { .. } => "paused",
+        AccountReadiness::Limited { .. } if vapor_core::ranking::timed_hold(readiness) => "paused",
         AccountReadiness::Limited { .. } => "limited",
-        AccountReadiness::Held { .. } => "held",
         AccountReadiness::SignedOut => "signed_out",
     }
 }
@@ -4190,62 +4126,20 @@ mod tests {
                 account_id: "codex:work".to_string(),
             }
         );
-        assert_eq!(
-            parse_args(vec_s(&["pool", "hold", "claude:work"])).unwrap(),
-            Command::PoolHold {
-                account_id: "claude:work".to_string(),
-                reason: None,
-                until: None,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&[
-                "pool",
-                "hold",
-                "claude:work",
-                "--reason",
-                "quota audit"
-            ]))
-            .unwrap(),
-            Command::PoolHold {
-                account_id: "claude:work".to_string(),
-                reason: Some("quota audit".to_string()),
-                until: None,
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&[
-                "pool",
-                "hold",
-                "claude:work",
-                "--until",
-                "2026-12-14T23:00:00-04:00",
-                "--reason",
-                "weekly limit"
-            ]))
-            .unwrap(),
-            Command::PoolHold {
-                account_id: "claude:work".to_string(),
-                reason: Some("weekly limit".to_string()),
-                until: Some(1_797_303_600),
-            }
-        );
-        assert_eq!(
-            parse_args(vec_s(&[
-                "pool",
-                "hold",
-                "claude:work",
-                "--until",
-                "1797303600"
-            ]))
-            .unwrap(),
-            Command::PoolHold {
-                account_id: "claude:work".to_string(),
-                reason: None,
-                until: Some(1_797_303_600),
-            }
-        );
-        assert!(parse_args(vec_s(&["pool", "hold", "claude:work", "--until", "Dec 14"])).is_err());
+        // [usage.actions] Neither spelling accepts the old command.
+        for name in ["pool", "harness"] {
+            assert!(parse_args(vec_s(&[name, "hold", "claude:work"])).is_err());
+            assert!(
+                parse_args(vec_s(&[
+                    name,
+                    "hold",
+                    "claude:work",
+                    "--until",
+                    "2000000000"
+                ]))
+                .is_err()
+            );
+        }
         assert_eq!(
             parse_args(vec_s(&["pool", "unhold", "claude:work"])).unwrap(),
             Command::PoolUnhold {
@@ -5122,11 +5016,6 @@ mod tests {
             &["harness", "add", "--id", "x"],
         ),
         (
-            &["pool", "hold", "claude:work", "--reason", "audit"],
-            &["harness", "hold", "claude:work", "--reason", "audit"],
-        ),
-        (&["pool", "hold"], &["harness", "hold"]),
-        (
             &["pool", "unhold", "claude:work"],
             &["harness", "unhold", "claude:work"],
         ),
@@ -5306,6 +5195,13 @@ mod tests {
         let mut alone = row.clone();
         alone.set_sharing(vapor_proto::Sharing::Separate);
         assert_eq!(harness_notes(&alone, 10), "  (separate)");
+        // [usage.actions] Both old formats point to the same recovery in Usage.
+        for until in [None, Some(90)] {
+            let mut paused = row.clone();
+            paused.readiness = vapor_core::ranking::hold_readiness("Review".into(), until);
+            assert_eq!(format_readiness(&paused.readiness), "paused");
+            assert_eq!(harness_notes(&paused, 10), "  (choose Resume in Usage)");
+        }
         row.facets.insert(
             vapor_proto::NATIVE_LOGIN.into(),
             serde_json::json!({
