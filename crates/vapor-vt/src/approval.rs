@@ -31,6 +31,7 @@
 //! without Enter and a stale reading would then pick the wrong choice.
 
 use crate::classify::ProviderKind;
+use crate::codex_screen;
 use crate::folder_question::FolderStep;
 use crate::rows::{
     above_title_rule, contains_ci, ends_with_ci, eq_norm_words, eq_norm_words_iter, hint_clauses,
@@ -317,6 +318,48 @@ pub fn read_approval_request_lines(
     lines: &[String],
     cols: usize,
 ) -> Option<ApprovalRequest> {
+    let panes = (provider == ProviderKind::Codex)
+        .then(|| codex_screen::split_side_panes_at_width(lines, Some(cols)))
+        .flatten();
+    let Some((left, right, divider)) = panes else {
+        return read_pane(provider, lines, cols);
+    };
+    let rest = cols.saturating_sub(divider + 1);
+    // Codex asks only in the chat that has the keyboard, and draws Main on the left. The last words
+    // of the side chat could pass for a request.
+    let (mut request, certain) = match read_pane(provider, &left, divider) {
+        Some(request) => (request, codex_screen::lacks_the_keyboard(&right, rest)?),
+        None => {
+            let request = read_pane(provider, &right, rest)?;
+            if codex_screen::watch_heading_above(lines, right.len()) {
+                return None;
+            }
+            (
+                request,
+                codex_screen::main_lacks_the_keyboard(&left, divider)?,
+            )
+        }
+    };
+    if !certain {
+        request.unclear.get_or_insert(EITHER_CHAT);
+        request.shown = None;
+    }
+    Some(request)
+}
+
+/// The rows of the chat that asks in Codex's split view, or all `lines` when there is one chat.
+#[must_use]
+pub fn codex_request_rows(lines: &[String], cols: usize) -> Vec<String> {
+    let asks = |rows: &[String], cols| read_pane(ProviderKind::Codex, rows, cols).is_some();
+    match codex_screen::split_side_panes_at_width(lines, Some(cols)) {
+        Some((left, _, divider)) if asks(&left, divider) => left,
+        Some((_, right, _)) => right,
+        None => lines.to_vec(),
+    }
+}
+
+/// The request of one chat, whose `lines` are `cols` wide.
+fn read_pane(provider: ProviderKind, lines: &[String], cols: usize) -> Option<ApprovalRequest> {
     let lines = match provider {
         ProviderKind::ClaudeCode => above_title_rule(lines),
         _ => lines,
@@ -328,6 +371,7 @@ pub fn read_approval_request_lines(
         .collect();
     let mut request = match provider {
         ProviderKind::ClaudeCode => claude(&rows, cols),
+        ProviderKind::Codex if codex_screen::only_watched(lines) => None,
         ProviderKind::Codex => {
             // Codex keeps a blank row between a request's fields, so which rows follow a
             // blank one tells a field from the wrapped rest of the row above.
@@ -1602,6 +1646,7 @@ fn codex_clip_row(row: &str) -> bool {
 }
 
 const CLIPPED: &str = "Codex hid part of the request.";
+const EITHER_CHAT: &str = "Vapor can't tell which of the two chats has the keyboard.";
 const NEVER: &str = "The request shows a question Vapor never answers.";
 const GRANTS_FILES: &str = "The request grants access to files.";
 const UNKNOWN: &str = "Vapor does not know this kind of request.";

@@ -55,6 +55,15 @@
 //! - `antigravity-create-file-approval-120x40.raw`, `antigravity-edit-file-approval-120x40.raw`
 //!   and `antigravity-file-access-approval-120x40.raw`: Antigravity asks to create a file,
 //!   edit one, and read one outside the workspace.
+//!
+//! Codex 0.180.0 in its split view, with the main chat in the left pane and a side chat in
+//! the right one. Here the working folder's path was not changed: Codex shows it as `~/work`.
+//!
+//! - `codex-split-main-approval-120x40.raw`: the main chat asks to run a command.
+//! - `codex-split-thread-approval-120x40.raw`: the side chat asks while the main chat has the
+//!   keyboard. The request is in the left pane, with a `Thread:` row.
+//! - `codex-split-side-approval-120x40.raw`: the side chat asks while it has the keyboard, in
+//!   its own pane.
 
 use vapor_vt::{
     ApprovalKind, ApprovalRequest, FolderStep, ProviderKind, VtScreen, read_approval_request,
@@ -226,6 +235,114 @@ fn codex_mcp_tool_call() {
     assert_eq!(request.unclear, None);
     assert_eq!((request.selected, request.choice_count), (0, 2));
     assert_eq!(request.next_step(), FolderStep::Confirm);
+}
+
+// Regression: the rows of both panes were read as one, so no request beside a side chat was
+// read at all, and neither a fixed rule nor a judge could allow it.
+// [approvals.judge]
+#[test]
+fn codex_command_beside_another_chat() {
+    let recordings: [(&[u8], Option<&str>); 3] = [
+        (
+            include_bytes!("fixtures/codex-split-main-approval-120x40.raw"),
+            None,
+        ),
+        (
+            include_bytes!("fixtures/codex-split-thread-approval-120x40.raw"),
+            Some("Agent (2973651055ff)"),
+        ),
+        (
+            include_bytes!("fixtures/codex-split-side-approval-120x40.raw"),
+            None,
+        ),
+    ];
+    for (recording, thread) in recordings {
+        let request = read(ProviderKind::Codex, recording);
+        assert_eq!(request.kind, ApprovalKind::Command);
+        let command = "cargo test --locked --workspace -- --skip slow_case_one --skip \
+                       slow_case_two --test-threads 4";
+        let rows: Vec<&str> = request.summary.split_whitespace().collect();
+        assert_eq!(rows.join(" "), command);
+        assert_eq!(
+            request.reason.as_deref(),
+            Some(
+                "May the tests write to the build folder that the other projects on this \
+                 computer share?"
+            )
+        );
+        let context = request.codex_context.as_ref().unwrap();
+        assert_eq!(context.thread.as_deref(), thread);
+        assert_eq!(context.environment.as_deref(), Some("local"));
+        assert_eq!(context.open_thread, thread.is_some());
+        assert_eq!(request.unclear, None);
+        assert_eq!((request.selected, request.choice_count), (0, 3));
+        assert_eq!(request.next_step(), FolderStep::Confirm);
+    }
+}
+
+/// `left` and `right` as Codex draws two panes on 40 rows, with a line between them.
+fn side_by_side(left: (&[String], usize), right: (&[String], usize)) -> VtScreen {
+    let mut screen = VtScreen::new(40, left.1 + 1 + right.1, 0);
+    for row in 0..40 {
+        let text = |pane: &[String]| pane.get(row).cloned().unwrap_or_default();
+        let (at, line) = (row + 1, left.1 + 1);
+        let (left, right) = (text(left.0), text(right.0));
+        screen.feed(format!("\x1b[{at};1H{left}\x1b[{line}G│{right}").as_bytes());
+    }
+    screen
+}
+
+/// A pane reads like a terminal of its own size, whichever side the request is on.
+// [approvals.judge]
+#[test]
+fn every_codex_request_reads_the_same_beside_another_chat() {
+    let chat = |rows: &[(usize, &str)]| {
+        let mut chat = vec![String::new(); 40];
+        for &(row, text) in rows {
+            chat[row] = text.into();
+        }
+        chat
+    };
+    let main = chat(&[
+        (5, "› Say hello."),
+        (8, "• Synthetic answer: all checks passed."),
+        (35, "›"),
+        (
+            37,
+            "  GPT-6.3 Astra xhigh · ~/work · Coordinate release checks after",
+        ),
+        (38, "  merg"),
+    ]);
+    let side = chat(&[
+        (0, " Coordinat… ×                     +  ›"),
+        (2, "› How did it go?"),
+        (5, "• Synthetic answer: all checks passed."),
+        (35, "›"),
+        (37, "  GPT-6.3 Astra xhigh · ~/work ·"),
+        (38, "  Coordinate release checks after merg"),
+    ]);
+    for recording in [
+        &include_bytes!("fixtures/codex-command-approval-120x40.raw")[..],
+        include_bytes!("fixtures/codex-edit-approval-120x40.raw"),
+        include_bytes!("fixtures/codex-clipped-command-approval-120x40.raw"),
+        include_bytes!("fixtures/codex-subagent-command-approval-120x40.raw"),
+        include_bytes!("fixtures/codex-permissions-approval-120x40.raw"),
+        include_bytes!("fixtures/codex-file-permissions-approval-120x40.raw"),
+        include_bytes!("fixtures/codex-send-input-approval-120x40.raw"),
+        include_bytes!("fixtures/codex-mcp-tool-approval-120x40.raw"),
+    ] {
+        let alone = replayed(recording);
+        let request = read_approval_request(ProviderKind::Codex, &alone);
+        assert!(request.is_some());
+        let rows = alone.visible_lines();
+        for screen in [
+            side_by_side((&rows, 120), (&side, 40)),
+            side_by_side((&main, 65), (&rows, 120)),
+        ] {
+            let beside = read_approval_request(ProviderKind::Codex, &screen);
+            assert_eq!(beside, request);
+        }
+    }
 }
 
 #[test]
@@ -528,6 +645,10 @@ fn partial_frames_never_read_as_another_request() {
         (
             ProviderKind::Codex,
             &include_bytes!("fixtures/codex-mcp-tool-approval-120x40.raw")[..],
+        ),
+        (
+            ProviderKind::Codex,
+            &include_bytes!("fixtures/codex-split-thread-approval-120x40.raw")[..],
         ),
         (
             ProviderKind::Antigravity,

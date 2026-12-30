@@ -1974,7 +1974,7 @@ pub(crate) fn split_side_panes(lines: &[String]) -> Option<(Vec<String>, Vec<Str
     split_side_panes_at_width(lines, None)
 }
 
-fn split_side_panes_at_width(
+pub(crate) fn split_side_panes_at_width(
     lines: &[String],
     columns: Option<usize>,
 ) -> Option<(Vec<String>, Vec<String>, usize)> {
@@ -2003,7 +2003,8 @@ fn split_side_panes_at_width(
         let right_cols = columns.map(|c| c.saturating_sub(col + 1));
         // At least one side must hold a Codex editor with its model footer (or a limit
         // picker/suggestion) so a table printed in a shell never masquerades as a split TUI.
-        let has_codex_pane = editor_at_width(&left, left_cols).is_some_and(|e| e.model_footer)
+        let has_codex_pane = main_lacks_the_keyboard(&left, col).is_some()
+            || editor_at_width(&left, left_cols).is_some_and(|e| e.model_footer)
             || editor_at_width(&right, right_cols).is_some_and(|e| e.model_footer)
             || workspace_limit_picker(&left)
             || workspace_limit_picker(&right)
@@ -2044,6 +2045,57 @@ fn main_holds_focus_at_width(
         .unwrap_or("")
         .trim();
     !l_rest.is_empty() && r_rest.is_empty()
+}
+
+/// Whether Codex drew this chat as the one without the keyboard: the mark, one more row, then the
+/// status rows, which break at the edge, and no shortcuts. `Some(false)` when unsent text follows
+/// the mark, and `None` for the placeholder or `»` of the chat that has the keyboard.
+pub(crate) fn lacks_the_keyboard(lines: &[String], columns: usize) -> Option<bool> {
+    let last = lines.iter().rposition(|row| !is_blank(row))?;
+    let model = lines
+        .iter()
+        .rposition(|row| row.starts_with(INDENT) && model_footer(row.trim()))?;
+    let (mark, below) = (&lines[model.checked_sub(2)?], &lines[model - 1]);
+    let text = mark.strip_prefix('›')?;
+    let whole = lines[model..=last]
+        .windows(2)
+        .all(|pair| wraps_at_margin(&pair[0], &pair[1], columns));
+    if !whole || (!is_blank(text) && empty_prompt(mark)) {
+        return None;
+    }
+    Some(is_blank(text) && is_blank(below))
+}
+
+/// The same for Main, whose status row ends in `Main [default]` while it has the keyboard. In a
+/// row that is cut short that can be missing.
+pub(crate) fn main_lacks_the_keyboard(lines: &[String], columns: usize) -> Option<bool> {
+    let mut below = lines.iter().rev().take_while(|row| !row.starts_with('›'));
+    let named = below.any(|row| row.ends_with('…') || row.ends_with("[default]"));
+    lacks_the_keyboard(lines, columns).filter(|_| !named)
+}
+
+fn watch_heading(row: &str) -> bool {
+    let row = row.trim_end();
+    row == "Watch only" || row.ends_with(" · Watch only")
+}
+
+/// An agent that the person only watches can quote a request. Only the tabs come above its heading.
+pub(crate) fn only_watched(lines: &[String]) -> bool {
+    lines.iter().take(2).any(|row| watch_heading(row))
+}
+
+/// A box or a wide character in Main can interrupt the divider. The bottom part of the
+/// split then leaves out the heading. Read the right edge above it without measuring Main.
+pub(crate) fn watch_heading_above(lines: &[String], pane_rows: usize) -> bool {
+    lines
+        .iter()
+        .rev()
+        .skip_while(|row| is_blank(row))
+        .skip(pane_rows)
+        .any(|row| {
+            row.rsplit_once('│')
+                .is_some_and(|(_, right)| watch_heading(right))
+        })
 }
 
 /// Reads the bottom of a single Codex pane.

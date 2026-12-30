@@ -32,7 +32,7 @@ pub use account_copy::{
 };
 pub use added_folder::{AddedFolder, read_added_folder};
 pub use approval::{
-    ApprovalKind, ApprovalRequest, CodexApprovalContext, read_approval_request,
+    ApprovalKind, ApprovalRequest, CodexApprovalContext, codex_request_rows, read_approval_request,
     read_approval_request_lines,
 };
 pub use classify::{
