@@ -234,11 +234,16 @@ impl World {
             }
             Act::Key(n) => {
                 let (code, ctrl) = KEYS[n];
+                let before = own(&mut self.screen);
                 key(&mut self.screen, code, ctrl, self.ms);
                 let was = self.kept.take();
                 self.asks();
-                // No key here selects other words.
-                assert!(self.kept.is_none() || self.kept == was);
+                // No key here selects other words. The right end of a row changes by itself.
+                if let Some(kept) = self.kept.clone().filter(|kept| was.as_ref() != Some(kept)) {
+                    let was = was.expect("a highlight that a key made");
+                    let same = follow(&before, &kept) && follow(&own(&mut self.screen), &was);
+                    assert!(same, "{was:?} became {kept:?}");
+                }
             }
             Act::Size(n) => {
                 let (cols, rows) = SIZES[n];

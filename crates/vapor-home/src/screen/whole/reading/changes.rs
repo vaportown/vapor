@@ -861,6 +861,30 @@ fn gaps(screen: &mut Screen) -> Vec<Cell> {
 }
 
 // [screen.select]
+/// Each selected row keeps its own words, not only the last one.
+#[test]
+fn a_highlight_goes_when_a_row_in_it_loses_words() {
+    let screen = &mut pinned(false, 80);
+    hears(
+        screen,
+        "s0",
+        1_000,
+        said("- Alpha beta\n- Gamma delta"),
+        1_000,
+    );
+    screen.settle(9_000);
+    let (from, _) = cells(screen, Region::Main, "Alpha beta");
+    let (_, to) = cells(screen, Region::Main, "Gamma delta");
+    select(screen, (from, to), 10_000);
+    assert_eq!(copied(screen), ["Alpha beta\n- Gamma delta"]);
+    hears(screen, "s0", 1_001, said("- Alpha\n- Gamma delta"), 12_000);
+    pass(screen, 13_000);
+    let shown = text(screen);
+    assert!(!shown.contains("Alpha beta"), "{shown}");
+    assert!(!screen.selection.reads(), "{:?}", lit(screen));
+}
+
+// [screen.select]
 /// The highlight before it goes away while the button is down for one that takes no letters.
 #[test]
 fn a_drag_back_to_its_start_copies_no_older_words() {
