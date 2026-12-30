@@ -4178,8 +4178,9 @@ mod tests {
         told.asked.clear();
         assert!(verify_step(&before, &asking, &told, &[]).is_err());
 
-        // Until GitHub answers that the branch merges, a conflict holds the merge and keeps
-        // a watch without checks. Only an answer that confirms it is announced.
+        // Until GitHub answers that the branch merges, a conflict holds the merge, keeps a
+        // watch without checks, and holds back the lines about passing checks and a lost
+        // request. Only an answer that confirms it is announced.
         let build = [check("build", Bucket::Pass)];
         let mut known = before.clone();
         step(&mut known, answer(Some(true), &build), 1_010);
@@ -4192,16 +4193,32 @@ mod tests {
         ended.notified.insert(NO_CHECKS_KEY.into());
         let end = [notify(NO_CHECKS_KEY, NotifyKind::NoChecks), Effect::Stop];
         let say = [notify(&format!("conflicting/{A}"), NotifyKind::Conflicting)];
+        let mut alone = known.clone();
+        alone.merge = false;
+        let mut asked = known.clone();
+        asked.queue_status = Some(QueueStatus::Rechecking);
+        let mut lost = asked.clone();
+        (lost.queue_status, lost.merge_blocked) = (Some(QueueStatus::Missing), true);
+        let tell = |mut after: LandingState, kind| {
+            let key = after.head_notice(kind);
+            after.required_ready = true;
+            after.notified.insert(key.clone());
+            (after, [notify(&key, kind)])
+        };
+        let (green, green_line) = tell(alone.clone(), NotifyKind::ChecksPassed);
+        let (lost, lost_line) = tell(lost, NotifyKind::MergeFailed);
         for (conflicting, fits) in [
-            (None, [false, false, false]),
-            (Some(false), [true, true, false]),
-            (Some(true), [false, false, true]),
+            (None, [false, false, false, false, false]),
+            (Some(false), [true, true, false, true, true]),
+            (Some(true), [false, false, true, false, false]),
         ] {
             let seen = answer(conflicting, &build);
             let checked = [
                 verify_step(&known, &seen, &merging, &[queue(A)]),
                 verify_step(&known, &answer(conflicting, &[]), &ended, &end),
                 verify_step(&unsaid, &seen, &known, &say),
+                verify_step(&alone, &seen, &green, &green_line),
+                verify_step(&asked, &seen, &lost, &lost_line),
             ];
             assert_eq!(checked.map(|step| step.is_ok()), fits, "{conflicting:?}");
         }
@@ -5010,6 +5027,32 @@ mod tests {
             if !checks.is_empty() {
                 assert_eq!(go(&mut s, answer(None, checks), 1_390), [queue(A)]);
             }
+        }
+    }
+
+    // [land.commit] A watch says that its checks passed, and a landing that GitHub dropped
+    // its request, once the branch merges.
+    #[test]
+    fn passing_checks_and_a_lost_request_wait_until_a_conflict_clears() {
+        let seen = |conflicting, auto_merge| {
+            let pr = PrView {
+                conflicting,
+                auto_merge,
+                ..open(A)
+            };
+            poll(pr, &[check("build", Bucket::Pass)], &["build"])
+        };
+        for (merge, kind) in [
+            (false, NotifyKind::ChecksPassed),
+            (true, NotifyKind::MergeFailed),
+        ] {
+            let mut s = LandingState::new("o/r", 84, "u", merge, 1_000);
+            go(&mut s, seen(Some(true), merge), 1_010);
+            for now in [1_030, 1_050, 1_070] {
+                assert!(go(&mut s, seen(None, false), now).is_empty(), "{kind:?}");
+            }
+            let line = notify(&s.head_notice(kind), kind);
+            assert_eq!(go(&mut s, seen(Some(false), false), 1_090), [line]);
         }
     }
 
