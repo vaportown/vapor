@@ -392,15 +392,15 @@ fn wraps_at_margin(prev_line: &str, next_text: &str, width: usize) -> bool {
 fn check_title_row(
     text: &str,
     is_last_body: bool,
-    has_trailing_default_row: bool,
+    split_badge: Option<&str>,
     ended_with_main_badge: &mut bool,
     ended_with_ellipsis: &mut bool,
 ) -> bool {
     if !is_last_body {
         return !text.contains(is_hint_separator);
     }
-    if has_trailing_default_row {
-        if let Some(prefix) = text.strip_suffix(" · Main") {
+    if let Some(start) = split_badge {
+        if let Some(prefix) = text.strip_suffix(start) {
             let valid = !prefix.trim().is_empty() && !prefix.contains(is_hint_separator);
             if valid {
                 *ended_with_main_badge = true;
@@ -464,6 +464,14 @@ fn wrapped_model_end(
     if cont.len() > MAX_WRAPPED_TITLE_ROWS {
         return None;
     }
+    // A side tab without the keyboard has a bare `›`. Codex never draws a menu there, so its name
+    // can hold any words.
+    if let Some((editor, above)) = through_editor.split_last()
+        && editor.trim_end() == "›"
+        && side_tab_status(above, &below[model..=last], columns)
+    {
+        return Some(last);
+    }
 
     let anchored = ruled && next.is_some();
     let has_known_footer = next.is_some();
@@ -486,15 +494,14 @@ fn wrapped_model_end(
         }
     }
 
-    let has_trailing_default_row = cont.len() > 1
-        && anchored
-        && cont
-            .last()
-            .and_then(|line| line.strip_prefix(INDENT))
-            .map(str::trim_end)
-            == Some("[default]")
-        && below[last - 1].trim_end().ends_with(" · Main");
-    let body_cont = if has_trailing_default_row {
+    // The start of the badge on the row above, when the last row holds only the rest of it.
+    let last_text = below[last].strip_prefix(INDENT)?.trim_end();
+    let split_badge = match last_text {
+        "[default]" if anchored => Some(" · Main"),
+        "Main [default]" if anchored => Some(" ·"),
+        _ => None,
+    };
+    let body_cont = if split_badge.is_some() {
         &cont[..cont.len() - 1]
     } else {
         cont
@@ -504,7 +511,7 @@ fn wrapped_model_end(
         let is_last_body = idx + 1 == body_cont.len();
         let bad_default = text.contains("[default]")
             && !(is_last_body
-                && !has_trailing_default_row
+                && split_badge.is_none()
                 && (text == "· Main [default]" || text.ends_with(" · Main [default]")));
         if text.is_empty()
             || bad_default
@@ -516,7 +523,7 @@ fn wrapped_model_end(
         }
     }
 
-    if body_cont.len() == 1 && !has_trailing_default_row {
+    if body_cont.len() == 1 && split_badge.is_none() {
         let text = body_cont[0].strip_prefix(INDENT)?.trim_end();
         if anchored && text.ends_with('…') {
             return Some(last);
@@ -526,23 +533,6 @@ fn wrapped_model_end(
     let model_row = strip_box_frame(&below[model]);
     let (_, after_model) = split_once_hint_sep(model_row)?;
     let after_model = after_model.trim();
-
-    // An unfocused side tab has no shortcut row. Its title can span two rows too.
-    // Require the title to repeat the question in that tab.
-    if !has_known_footer
-        && cont.len() == 1
-        && let Some((path, rest)) = split_once_hint_sep(after_model)
-    {
-        let path = path.trim();
-        let start = rest.trim();
-        if path.starts_with(['~', '/'])
-            && !start.contains(is_hint_separator)
-            && let Some(title) = cont[0].strip_prefix(INDENT).map(str::trim_end)
-            && repeats_side_question(through_editor, start, title)
-        {
-            return Some(last);
-        }
-    }
 
     enum Phase<'a> {
         InPath(&'a str),
@@ -588,7 +578,7 @@ fn wrapped_model_end(
                         || !check_title_row(
                             title,
                             is_last_body,
-                            has_trailing_default_row,
+                            split_badge,
                             &mut ended_with_main_badge,
                             &mut ended_with_ellipsis,
                         )
@@ -619,7 +609,7 @@ fn wrapped_model_end(
                         if !check_title_row(
                             title,
                             is_last_body,
-                            has_trailing_default_row,
+                            split_badge,
                             &mut ended_with_main_badge,
                             &mut ended_with_ellipsis,
                         ) {
@@ -643,7 +633,7 @@ fn wrapped_model_end(
                 }
                 let starts_main_badge = matches!(phase, Phase::InTitle)
                     && is_last_body
-                    && !has_trailing_default_row
+                    && split_badge.is_none()
                     && (text == "· Main" || text == "· Main [default]");
                 if starts_main_badge {
                     if !(anchored || (columns.is_some() && all_breaks_wrapped)) {
@@ -653,7 +643,7 @@ fn wrapped_model_end(
                 } else if !check_title_row(
                     text,
                     is_last_body,
-                    has_trailing_default_row,
+                    split_badge,
                     &mut ended_with_main_badge,
                     &mut ended_with_ellipsis,
                 ) {
@@ -665,8 +655,10 @@ fn wrapped_model_end(
         prev_line = line.trim_end();
     }
 
-    if has_trailing_default_row && let Some(width) = columns {
-        all_breaks_wrapped &= wraps_at_margin(prev_line, "[default]", width);
+    if split_badge.is_some()
+        && let Some(width) = columns
+    {
+        all_breaks_wrapped &= wraps_at_margin(prev_line, last_text, width);
     }
 
     if !matches!(phase, Phase::InTitle) {
@@ -1871,12 +1863,18 @@ fn split_at_divider(line: &str, col: usize) -> Option<(&str, &str)> {
 }
 
 /// Shell output can remain above the tab bar with --no-alt-screen.
-/// In a compact terminal the focused side tab replaces Main.
+/// In a compact terminal the focused side tab replaces Main. A `›` before the buttons points to
+/// more tabs.
 fn side_tab_row(lines: &[String]) -> Option<usize> {
     lines.iter().rposition(|row| {
         row.trim()
             .rsplit_once('×')
-            .is_some_and(|(title, controls)| !title.is_empty() && eq_norm_words(controls, "+ ›"))
+            .is_some_and(|(title, controls)| {
+                !title.is_empty()
+                    && ["+ ›", "› + ›"]
+                        .iter()
+                        .any(|buttons| eq_norm_words(controls, buttons))
+            })
     })
 }
 
@@ -1890,33 +1888,55 @@ fn first_side_message(body: &[String]) -> Option<&[String]> {
     Some(&body[start..end])
 }
 
-fn repeats_side_question(through_editor: &[String], start: &str, end: &str) -> bool {
-    let Some((editor, above)) = through_editor.split_last() else {
+/// Whether `rows` are the model, the folder, and the name of a side tab whose bar is in `above`.
+///
+/// Codex puts the same name on the tab and in this status row. Each ends in `…` where it runs out
+/// of room, which in the status row can be before the name. Codex breaks the row at spaces,
+/// slashes, and hyphens, and a long word anywhere, so compare the text without its gaps.
+fn side_tab_status(above: &[String], rows: &[String], columns: Option<usize>) -> bool {
+    let Some((tabs, _)) = side_tab_row(above).and_then(|bar| above[bar].rsplit_once('×')) else {
         return false;
     };
-    if editor.trim_end() != "›" {
-        return false;
-    }
-    let Some(top) = side_tab_row(above) else {
-        return false;
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
+    let status = compact(&rows.join(" "));
+    let shown = status.strip_suffix('…').unwrap_or(&status);
+    let mut parts = shown.splitn(3, is_hint_separator).skip(1);
+    let folder = parts.next().unwrap_or_default();
+    let known = match parts.next().filter(|name| !name.is_empty()) {
+        // A name can hold the sign too, but not between these blanks.
+        Some(name) => tabs.split(" ×   ").any(|tab| {
+            let label = compact(tab.trim_start_matches([' ', '‹']));
+            let start = label.strip_suffix('…').unwrap_or(&label);
+            !start.is_empty()
+                && (start == name
+                    || (start != label && name.starts_with(start))
+                    || (shown != status && start.starts_with(name)))
+        }),
+        None => rows[1..].iter().all(|row| {
+            let edge = |ch| matches!(ch, ' ' | '~' | '/' | '…') || is_hint_separator(ch);
+            is_path_part(row.trim_matches(edge))
+        }),
     };
-    let Some((first, rest)) =
-        first_side_message(&above[top + 1..]).and_then(|rows| rows.split_first())
-    else {
-        return false;
+    let wrapped = |width| {
+        rows.windows(2)
+            .all(|pair| wraps_at_margin(&pair[0], &pair[1], width))
     };
-    first.strip_prefix(PROMPTS).is_some_and(|question| {
-        question
-            .split_whitespace()
-            .chain(rest.iter().flat_map(|line| line.split_whitespace()))
-            .eq(start.split_whitespace().chain(end.split_whitespace()))
-    })
+    known
+        && folder.starts_with(['~', '/'])
+        && rows[1..].iter().all(|row| row.starts_with(INDENT))
+        && columns.is_none_or(wrapped)
 }
 
-/// The first submitted message in a focused side tab. On a narrow screen
-/// this tab fills the terminal. In a split, both model rows can wrap while
-/// Main loses its placeholder, so use the tab bar to locate the right pane.
-pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
+/// The first submitted message in a focused side tab.
+pub(crate) fn side_question(lines: Vec<String>) -> Option<Vec<String>> {
+    Some(first_side_message(&focused_side_tab(lines)?)?.to_vec())
+}
+
+/// The rows between the tab bar and the empty editor of a side tab that has
+/// the keyboard. On a narrow screen this tab fills the terminal. In a split,
+/// both model rows can wrap while Main loses its placeholder, so use the tab
+/// bar to locate the right pane.
+pub(crate) fn focused_side_tab(mut lines: Vec<String>) -> Option<Vec<String>> {
     let top = side_tab_row(&lines)?;
     let last = lines.iter().rposition(|row| !is_blank(row))?;
     let side = &mut lines[top..=last];
@@ -1937,7 +1957,7 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     {
         return None;
     }
-    Some(first_side_message(side.get(1..input)?)?.to_vec())
+    Some(side.get(1..input)?.to_vec())
 }
 
 fn divider_columns(row: &str) -> impl Iterator<Item = usize> {
@@ -3678,7 +3698,7 @@ mod tests {
         let whole = frame
             .replace(
                 "│  GPT-6.3 Astra xhigh · ~/work · Read",
-                "│  GPT-6.3 Astra xhigh · ~/work ·",
+                "│  GPT-6.3 Astra xhigh · ~/work/site ·",
             )
             .replace("│  the test log.", "│  Read the test log.");
         assert_eq!(echo(&whole), Some(crate::PromptEcho::Complete));
@@ -3691,6 +3711,419 @@ mod tests {
             frame.replace("×", "x"),
         ] {
             assert_eq!(echo(&blocked), None, "{blocked}");
+        }
+    }
+
+    /// Codex 0.180.0 with the keyboard in Main and an answered question in the side tab: Main's
+    /// own rows, the side pane's tab bar, and the status rows under its editor.
+    fn main_beside_side_tab(
+        (cols, divider): (usize, usize),
+        main: &[&str],
+        bar: &str,
+        status: &[&str],
+    ) -> crate::VtScreen {
+        const ROWS: usize = 16;
+        let mut left = vec![""; ROWS - main.len()];
+        left.extend(main);
+        let mut side = vec![
+            bar,
+            "",
+            "› Vapor: [from build] How did",
+            "  the checks go?",
+            "",
+        ];
+        side.extend(["• All checks passed.", "", "  Worked for 1s • 4:18 AM"]);
+        side.resize(ROWS - status.len() - 3, "");
+        side.extend(["›", ""]);
+        side.extend(status);
+        let frame = join_side_by_side(&left, &side, divider);
+        let mut screen = crate::VtScreen::new(ROWS, cols, 0);
+        screen.feed(frame.join("\r\n").as_bytes());
+        assert_eq!(
+            screen.visible_lines(),
+            frame,
+            "a row wider than the terminal"
+        );
+        screen
+    }
+
+    const RULE: &str = "────────────────────────────────";
+    const MAIN_KEYS: &str = "  ← for agents · ? for shortcuts · ⌃/ for side";
+    /// Main's editor and status rows, and the same in the 63 columns that a terminal of 100 leaves.
+    const WIDE_MAIN: [&str; 5] = [
+        RULE,
+        "› Ask Codex to do anything",
+        RULE,
+        "  GPT-6.3 Astra xhigh · ~/work · Prepare the next release · Main [default]",
+        MAIN_KEYS,
+    ];
+    const NARROW_MAIN: [&str; 6] = [
+        RULE,
+        "› Ask Codex to do anything",
+        RULE,
+        "  GPT-6.3 Astra xhigh · ~/work · Prepare the next release ·",
+        "  Main [default]",
+        MAIN_KEYS,
+    ];
+
+    /// The terminal's width, the divider's column, the side pane's tab bar, and its status rows,
+    /// as Codex 0.180.0 draws them.
+    type SideRows = (usize, usize, &'static str, &'static [&'static str]);
+    /// The status rows show the tab's name, whole or cut.
+    const NAMED_SIDE_TABS: [SideRows; 13] = [
+        (
+            163,
+            108,
+            " Coordinate… ×                                  +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work · Coordinate release",
+                "  checks after merg",
+            ],
+        ),
+        (
+            100,
+            63,
+            " Coordinat… ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Coordinate release checks after",
+                "  merg",
+            ],
+        ),
+        // More tabs than fit, on the left and on the right.
+        (
+            100,
+            63,
+            "‹  Read th… ×   Coordin… ×    +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Coordinate release checks after",
+                "  merg",
+            ],
+        ),
+        (
+            100,
+            63,
+            "‹  Coordin… ×   Read th… ×  › +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Coordinate release checks after",
+                "  merg",
+            ],
+        ),
+        (
+            100,
+            63,
+            "   Read th… ×   Coordin… ×  › +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Coordinate release checks after",
+                "  merg",
+            ],
+        ),
+        (
+            100,
+            63,
+            "   Coordin… ×   Read th… ×  › +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Coordinate release checks after",
+                "  merg",
+            ],
+        ),
+        // A name with the sign that closes a tab.
+        (
+            100,
+            63,
+            " Grid 3×4 … ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Grid 3×4 with room for a name",
+            ],
+        ),
+        // The folder breaks at a hyphen, and a part longer than the row breaks anywhere.
+        (
+            200,
+            133,
+            " Coordinate re… ×                                           +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/src/long-project-name/worktrees/side-",
+                "  question-fix · Coordinate release checks after merg",
+            ],
+        ),
+        (
+            163,
+            108,
+            " Coordinate… ×                                  +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/",
+                "  cache/0123456789abcdef0123456789abcdef0123456789abcd",
+                "  ef/site · Coordinate release checks after merg",
+            ],
+        ),
+        // The third row is the last, with a cut name.
+        (
+            130,
+            86,
+            " Coordinat… ×                        +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/src/long-project-",
+                "  name/worktrees/side-question-fix/nightly-",
+                "  build · Coordinate release checks after…",
+            ],
+        ),
+        (
+            100,
+            63,
+            " Read the … ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/src/long-",
+                "  project-name/worktrees/release-",
+                "  checks/packages/nightly-2 · Read…",
+            ],
+        ),
+        // A name that fits on the tab, and one that starts its row like an answer in a menu.
+        (
+            100,
+            63,
+            " Re-run     ×                 +  ›",
+            &["  GPT-6.3 Astra xhigh · ~/app · Re-", "  run"],
+        ),
+        (
+            100,
+            63,
+            " Allow two… ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Allow two builds at once",
+            ],
+        ),
+    ];
+    /// The folder leaves no room for the name, or the tab has none yet.
+    const NAMELESS_SIDE_TABS: [SideRows; 4] = [
+        (
+            100,
+            63,
+            " Coordinat… ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/src/long-",
+                "  project-name/worktrees/side-",
+                "  question-fix/nightly-build ·…",
+            ],
+        ),
+        (
+            100,
+            63,
+            " Coordinat… ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/src/long-",
+                "  project-name/worktrees/side-",
+                "  question-fix/packages/nightly-…",
+            ],
+        ),
+        (
+            100,
+            63,
+            " Side chat  ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/src/long-",
+                "  project-name/worktrees/build",
+            ],
+        ),
+        // The folder moves to its own row.
+        (
+            100,
+            63,
+            " Side chat  ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh ·",
+                "  ~/202612300000/release-checks/",
+                "  worktrees",
+            ],
+        ),
+    ];
+
+    fn side_tabs() -> impl Iterator<Item = SideRows> {
+        NAMED_SIDE_TABS.into_iter().chain(NAMELESS_SIDE_TABS)
+    }
+
+    fn main_rows(cols: usize) -> &'static [&'static str] {
+        if cols > 100 { &WIDE_MAIN } else { &NARROW_MAIN }
+    }
+
+    #[test]
+    fn an_answered_side_tab_leaves_main_free_whatever_its_name_and_width() {
+        let codex = crate::ProviderKind::Codex;
+        for (cols, divider, bar, status) in side_tabs() {
+            let screen = |main: &[&str]| main_beside_side_tab((cols, divider), main, bar, status);
+            let main = main_rows(cols);
+            let idle = screen(main);
+            assert_eq!(
+                crate::classify_codex(&idle),
+                crate::CodexState::EmptyInputBox,
+                "{cols} {bar} {status:?}"
+            );
+            assert!(!crate::has_empty_working_composer(codex, &idle));
+
+            let mut turn = vec!["• Working (18s • esc to interrupt)", ""];
+            turn.extend(main);
+            let working = screen(&turn);
+            assert_eq!(crate::classify_codex(&working), crate::CodexState::Working);
+            assert!(
+                crate::has_empty_working_composer(codex, &working),
+                "{cols} {bar} {status:?}"
+            );
+
+            // The next message can be read back in Main before Enter.
+            let mut draft = main.to_vec();
+            draft[1] = "› Vapor: Check the build.";
+            let echo = crate::prompt_echo(codex, &screen(&draft), "Vapor: Check the build.");
+            assert_eq!(echo, Some(crate::PromptEcho::Complete), "{cols} {bar}");
+
+            // A question in Main belongs to Main, not to a row across both panes.
+            let lines = idle.visible_lines();
+            assert!(split_side_panes(&lines).is_some());
+            let mut asks = vec!["", "  Would you like to run the following command?", ""];
+            asks.extend(["› 1. Yes, proceed (y)", "  2. No (esc)", ""]);
+            asks.push("  Press enter to confirm or esc to cancel");
+            let asking = screen(&asks).visible_lines();
+            assert!(split_side_panes(&asking).is_some(), "{cols} {bar}");
+        }
+    }
+
+    /// What the screen shows with `prompt` in the side tab's editor.
+    fn with_side_prompt(
+        (cols, divider, bar, status): (usize, usize, &str, &[&str]),
+        prompt: &str,
+    ) -> crate::CodexState {
+        let screen = main_beside_side_tab((cols, divider), main_rows(cols), bar, status);
+        let text = screen.visible_lines().join("\r\n");
+        let mut again = crate::VtScreen::new(16, cols, 0);
+        again.feed(text.replace("│›\r", &format!("│{prompt}\r")).as_bytes());
+        crate::classify_codex(&again)
+    }
+
+    #[test]
+    fn a_side_tab_that_holds_anything_else_keeps_main_closed() {
+        let free = crate::CodexState::EmptyInputBox;
+        for tab in side_tabs() {
+            assert_eq!(with_side_prompt(tab, "›"), free, "{tab:?}");
+            for prompt in ["› my notes", "»", "› 1. Allow"] {
+                assert_ne!(with_side_prompt(tab, prompt), free, "{prompt} {tab:?}");
+            }
+        }
+        for (cols, divider, bar, status) in NAMED_SIDE_TABS {
+            // Another tab's name, none, and a bar without a button that closes a tab.
+            for bar in [" Review t… ×  +  ›", " … ×  +  ›", &bar.replace('×', "x")] {
+                let tab = (cols, divider, bar, status);
+                assert_ne!(with_side_prompt(tab, "›"), free, "{tab:?}");
+            }
+        }
+
+        // The start of a name proves it only where the tab or the status row is cut.
+        for (bar, name) in [
+            (
+                " Re-run     ×                 +  ›",
+                "  Re-run the checks that failed",
+            ),
+            (" Coordinat… ×                 +  ›", "  Coordinate"),
+            (" Coordinat… ×                 +  ›", "  Coord"),
+        ] {
+            let rows = ["  GPT-6.3 Astra xhigh · ~/work ·", name];
+            let is_start = name == "  Coordinate";
+            let state = with_side_prompt((100, 63, bar, &rows), "›");
+            assert_eq!(state == free, is_start, "{bar} {name}");
+        }
+
+        let bar = " Coordinat… ×                 +  ›";
+        let model = "  GPT-6.3 Astra xhigh · ~/work ·";
+        // `release` fits on the row before it, so Codex did not break these rows.
+        let early = [model, "  Coordinate", "  release checks after merg"];
+        assert_ne!(with_side_prompt((100, 63, bar, &early), "›"), free);
+        // Codex indents every row.
+        let flush = [model, "Coordinate release checks after", "merg"];
+        assert_ne!(with_side_prompt((100, 63, bar, &flush), "›"), free);
+        // Rows without a name hold a folder and nothing else.
+        for (first, last) in [
+            ("~/src/long-", "enter to confirm"),
+            ("~/src/long-", "1. Allow this"),
+            ("~/src/long-", "› yes"),
+            ("src/longer-", "project-name…"),
+        ] {
+            let rows = [
+                format!("  GPT-6.3 Astra xhigh · {first}"),
+                format!("  {last}"),
+            ];
+            let rows = [rows[0].as_str(), rows[1].as_str()];
+            assert_ne!(with_side_prompt((100, 63, bar, &rows), "›"), free, "{last}");
+        }
+    }
+
+    #[test]
+    fn a_side_tabs_name_can_hold_any_words_only_under_a_bare_prompt_mark() {
+        let rows = |rows: &[&str]| rows.iter().map(|row| row.to_string()).collect::<Vec<_>>();
+        let below = rows(&[
+            "",
+            "  GPT-6.3 Astra xhigh · ~/work ·",
+            "  Allow two builds at once",
+        ]);
+        let end = |editor: &str| {
+            let above = rows(&[
+                " Allow tw… ×                 +  ›",
+                "",
+                "• Done.",
+                "",
+                editor,
+            ]);
+            wrapped_model_end(&above, &below, 1, Some(36))
+        };
+        assert_eq!(end("›"), Some(2));
+        for editor in [
+            "› 1. Allow",
+            "› my notes",
+            "› Ask a follow-up question",
+            "»",
+        ] {
+            assert_eq!(end(editor), None, "{editor}");
+        }
+    }
+
+    #[test]
+    fn mains_badge_can_take_its_own_row_under_a_long_folder() {
+        let (cols, divider, bar, status) = NAMED_SIDE_TABS[1];
+        let state = |rows: &[&str]| {
+            let mut main = vec![RULE, "› Ask Codex to do anything", RULE];
+            main.push("  GPT-6.3 Astra xhigh · ~/src/long-project-name/worktrees/");
+            main.extend(rows);
+            crate::classify_codex(&main_beside_side_tab((cols, divider), &main, bar, status))
+        };
+        let free = crate::CodexState::EmptyInputBox;
+        for (row, separator, last) in [
+            (
+                "  release-checks/packages/builds · Prepare the next release",
+                " ·",
+                "  Main [default]",
+            ),
+            (
+                "  release-checks/nightly · Prepare the next release",
+                " · Main",
+                "  [default]",
+            ),
+            (
+                "  release-checks/packages/nightly-2 · Prepare the next release",
+                "",
+                "  · Main [default]",
+            ),
+        ] {
+            let whole = format!("{row}{separator}");
+            assert_eq!(state(&[&whole, last, MAIN_KEYS]), free, "{whole} / {last}");
+            let more = format!("{last} yes");
+            assert_ne!(state(&[&whole, &more, MAIN_KEYS]), free, "{whole} / {more}");
+            // Half a badge needs its start on the row above and the shortcuts under it.
+            if !separator.is_empty() {
+                assert_ne!(state(&[row, last, MAIN_KEYS]), free, "{row} / {last}");
+                assert_ne!(state(&[&whole, last]), free, "{whole} / {last}");
+            }
         }
     }
 
@@ -3822,6 +4255,65 @@ mod tests {
             ] {
                 assert!(!received(&changed), "{changed}");
             }
+        }
+    }
+
+    // [sessions.open]
+    #[test]
+    fn a_side_tab_has_the_keyboard_only_with_an_empty_editor_of_its_own() {
+        let has_it = |text: &str| {
+            let mut screen = crate::VtScreen::new(16, 120, 0);
+            screen.feed(text.as_bytes());
+            crate::classify::codex_side_tab_has_keyboard(&screen)
+        };
+        let main = [
+            "• Working (18s)",
+            "",
+            "›",
+            "",
+            "  GPT-6.3-Astra persistent · ~/work",
+        ];
+        let tab = [
+            " Audit th… ×                      +  ›",
+            "",
+            "› How did the checks go?",
+            "",
+            "• All checks passed.",
+            "",
+            "› Ask a follow-up question",
+            "",
+            "  GPT-6.3-Astra default · ~/work ·",
+            "  Audit the release checks",
+            "  ← for agents · ? for shortcuts",
+        ];
+        for frame in [
+            tab.join("\r\n"),
+            join_side_by_side(&main, &tab, 79).join("\r\n"),
+        ] {
+            assert!(has_it(&frame), "{frame}");
+            // The tab opens before Codex shows the question in it.
+            let new = frame.replace("› How did the checks go?", "");
+            assert!(has_it(&new), "{new}");
+            for other in [
+                // The person writes there, or a menu has taken the editor's place.
+                frame.replace("Ask a follow-up question", "And the build?"),
+                frame.replace("› Ask a follow-up question", "› 1. Yes, proceed (y)"),
+                frame.replace("› Ask a follow-up question", ""),
+                // Main's own editor, and a screen without a side tab.
+                frame.replace("Ask a follow-up question", "Ask Codex to do anything"),
+                frame.replace('×', "x"),
+                format!("{frame}\x1b[?2026h"),
+            ] {
+                assert!(!has_it(&other), "{other}");
+            }
+        }
+        // Main has the keyboard beside each of these tabs.
+        for (cols, divider, bar, status) in side_tabs() {
+            let screen = main_beside_side_tab((cols, divider), main_rows(cols), bar, status);
+            assert!(
+                !crate::classify::codex_side_tab_has_keyboard(&screen),
+                "{cols} {bar}"
+            );
         }
     }
 

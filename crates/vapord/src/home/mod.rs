@@ -4,8 +4,8 @@
 //! The daemon's half of Vapor's one screen. `vapor_proto::home` says what travels.
 //!
 //! Each file here reads one part of the screen and carries out that part's requests. When a
-//! part's data changes, its code calls [`touch`]. The feed then reads every part again and
-//! sends what differs, so no part needs to work out its own changes.
+//! part's data changes, its code calls [`touch`]. The feed then reads every part again, once for
+//! all open screens, and sends what differs, so no part needs to work out its own changes.
 //!
 //! Only `recent` and `live` differ. Nobody tells the daemon when a client writes into its own
 //! record, so each feed looks for itself, and only at the sessions in view.
@@ -43,13 +43,15 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Target};
 
 /// Wakes every open feed, and knows what each screen has in view.
 #[derive(Debug, Default)]
 pub(crate) struct Signal {
     wake: tokio::sync::watch::Sender<u64>,
+    /// What the open screens read last. It goes when the last of them closes.
+    reading: tokio::sync::Mutex<Weak<feed::Reading>>,
     screen_opened: tokio::sync::Notify,
     projects: std::sync::Mutex<Vec<wire::ProjectMatch>>,
     looks: recent::Looks,

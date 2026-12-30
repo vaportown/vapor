@@ -441,13 +441,15 @@ fn parse_view(value: &Value, pr: u64) -> Result<PrView, String> {
         Some(Value::Object(_)) => true,
         _ => return Err("gh printed a pull request without autoMergeRequest".into()),
     };
-    let conflicting = matches!(
-        value.get("mergeable").and_then(Value::as_str),
-        Some("CONFLICTING")
-    ) || matches!(
-        value.get("mergeStateStatus").and_then(Value::as_str),
-        Some("DIRTY")
-    );
+    let conflicting = match (
+        value["mergeable"].as_str(),
+        value["mergeStateStatus"].as_str(),
+    ) {
+        (Some("CONFLICTING"), _) | (_, Some("DIRTY")) => Some(true),
+        (Some("MERGEABLE"), _) => Some(false),
+        // GitHub answers `UNKNOWN` while it works out whether the branch merges.
+        _ => None,
+    };
     Ok(PrView {
         base_ref: value["baseRefName"].as_str().unwrap_or_default().into(),
         state,
@@ -501,9 +503,23 @@ fn parse_reviewed_pr(out: &str, pr: u64) -> Result<PrView, String> {
             },
             _ => return Err(incomplete.into()),
         };
-        if snapshot.as_ref().is_some_and(|previous| previous != &view) {
+        // GitHub can work out whether the branch merges between two pages.
+        let changed = |last: PrView| {
+            let conflicting = view.conflicting;
+            view != PrView {
+                conflicting,
+                ..last
+            }
+        };
+        let conflict = snapshot
+            .as_ref()
+            .and_then(|last: &PrView| last.conflicting)
+            .filter(|conflicting| *conflicting);
+        if snapshot.is_some_and(changed) {
             return Err(incomplete.into());
         }
+        // A conflict stands until GitHub answers again.
+        view.conflicting = view.conflicting.or(conflict);
         snapshot = Some(view);
         for review in page_nodes(&value["latestReviews"], index + 1 < pages.len(), &mut total)? {
             seen += 1;
@@ -1015,7 +1031,7 @@ impl GhForge {
             || view.auto_merge
             || view.in_merge_queue
             || view.draft
-            || view.conflicting
+            || view.conflicting == Some(true)
             || view
                 .labels
                 .iter()
@@ -2074,14 +2090,17 @@ impl<'a> Log<'a> {
     }
 
     /// The sentences that can name the log in a line, the fullest first.
-    fn phrases(self, repo: &str, pr: u64) -> Vec<String> {
+    fn phrases(self, state: &LandingState) -> Vec<String> {
+        let find = |of: &str| {
+            let pr = state.pr;
+            format!("No log was saved. Run `gh pr checks {pr}{of}` to find it.")
+        };
         match self {
-            Self::Unsaved if valid_repo(repo) => vec![format!(
-                "No log was saved. Run `gh pr checks {pr} -R {repo}` to find it."
-            )],
-            Self::Unsaved => vec![format!(
-                "No log was saved. Run `gh pr checks {pr}` to find it."
-            )],
+            Self::Unsaved => gh_repo(state)
+                .map(|repo| find(&format!(" -R {repo}")))
+                .into_iter()
+                .chain([find("")])
+                .collect(),
             Self::Saved(Some(path)) => vec![
                 format!("{LOG_IN}{path}{AS_DATA}"),
                 format!("{LOG_IN}{LOG_FOLDER}{AS_DATA}"),
@@ -2186,6 +2205,16 @@ fn who_asks(names: &[String]) -> Vec<String> {
     named
 }
 
+/// The repository as `gh -R` takes it. Without the host of a GitHub Enterprise server,
+/// `gh` can look for it on github.com.
+fn gh_repo(state: &LandingState) -> Option<String> {
+    let host = ghe_host_for_url(&state.url).ok().flatten();
+    valid_repo(&state.repo).then(|| match host {
+        Some(host) => format!("{host}/{}", state.repo),
+        None => state.repo.clone(),
+    })
+}
+
 /// The line about checks that ask for action, after the words of [`who_asks`]. The
 /// repository in its command gives way first, since the line names it already.
 fn check_action_line(who: &str, many: bool, label: &str, state: &LandingState) -> String {
@@ -2197,15 +2226,10 @@ fn check_action_line(who: &str, many: bool, label: &str, state: &LandingState) -
             state.pr
         )
     };
-    // Without a host, `gh` can look for the repository on github.com.
-    let host = ghe_host_for_url(&state.url).ok().flatten();
-    let host = host.map_or_else(String::new, |host| format!("{host}/"));
-    let full = line(&format!(" -R {host}{}", state.repo));
-    if valid_repo(&state.repo) && full.chars().count() <= LINE_MAX {
-        full
-    } else {
-        line("")
-    }
+    gh_repo(state)
+        .map(|repo| line(&format!(" -R {repo}")))
+        .filter(|full| full.chars().count() <= LINE_MAX)
+        .unwrap_or_else(|| line(""))
 }
 
 /// The one line a session is sent, which the wrapper types after `Vapor: `. Every
@@ -2229,7 +2253,7 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
     let asking = asking_names(&state.asks);
     let phrases = match kind {
         NotifyKind::CheckAction => who_asks(&asking),
-        _ => Log::of(log).phrases(&state.repo, pr),
+        _ => Log::of(log).phrases(state),
     };
     fit(&labels, &phrases, |label, log| match kind {
         NotifyKind::ChecksPassed => {
@@ -2254,9 +2278,7 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
             };
             format!("Pull request {label} at commit {sha}. {result} {FAILED_WATCH}")
         }
-        NotifyKind::AdvisoryFailed => format!(
-            "Pull request {label} merged, and the check {check} failed after the merge at commit {sha}. {log}"
-        ),
+        NotifyKind::AdvisoryFailed => failure_line(FailedOn::Merged, label, &check, sha, log),
         NotifyKind::Merged => vapor_core::landing::merged_line(&[label.to_owned()]),
         NotifyKind::NoChecks => format!(
             "No check ran on pull request {label} at commit {sha} within five minutes, so Vapor did not merge it and stopped watching."
@@ -2344,7 +2366,7 @@ pub(crate) fn failure_again(stored: &str, state: &LandingState, on: FailedOn) ->
     let log = Log::read(phrase)?;
     Some(fit(
         &pr_labels(&state.repo, state.pr),
-        &log.phrases(&state.repo, state.pr),
+        &log.phrases(state),
         |label, log| failure_line(on, label, check, sha, log),
     ))
 }
@@ -2684,6 +2706,8 @@ async fn observe(
             let changed = again.head_sha != view.head_sha || again.base_ref != view.base_ref;
             view = PrView {
                 action_required: view.action_required,
+                // The base can move between the two reads. The answer of the first stands.
+                conflicting: again.conflicting.or(view.conflicting),
                 ..again
             };
             if changed {
@@ -3348,7 +3372,7 @@ impl DaemonState {
                 summary.push_str(&format!(" The check {check} failed on the merged commit."));
                 if let Some(path) = self.saved_landing_log_path(id, &state) {
                     summary.push(' ');
-                    summary.push_str(&Log::of(Some(&path)).phrases(repo, pr)[0]);
+                    summary.push_str(&Log::of(Some(&path)).phrases(&state)[0]);
                 }
             }
             return Ok((Some((0, summary)), record));
@@ -3485,7 +3509,11 @@ impl DaemonState {
             return Ok((Some((1, summary)), record));
         }
 
-        if state.phase == LandingPhase::Checking && core_detail == "has merge conflicts" {
+        // While GitHub works out again whether the branch merges, wait for its answer.
+        if state.phase == LandingPhase::Checking
+            && core_detail == "has merge conflicts"
+            && !state.conflict_unsettled()
+        {
             return Ok((
                 Some((
                     1,
@@ -3918,9 +3946,7 @@ impl DaemonState {
             db.landing_queue_published(&row.id, &warning)?;
         }
         if state.detail != MERGE_QUEUE_WARNING {
-            state.phase = LandingPhase::Merging;
-            state.detail = MERGE_QUEUE_WARNING.into();
-            state.in_merge_queue = true;
+            state.wait_in_queue();
             state.merge = row.merge;
             self.publish_landing(row, &state).await;
             self.save_landing(db, row, &state, now, 0, &[])?;
@@ -4979,18 +5005,21 @@ mod tests {
         assert!(with("headRefOid", HEAD[..7].into()).is_err());
         assert!(with("labels", serde_json::json!([{"id": "x"}])).is_err());
         assert!(with("isDraft", true.into()).unwrap().draft);
-        assert!(with("mergeable", "CONFLICTING".into()).unwrap().conflicting);
-        assert!(
-            with("mergeStateStatus", "DIRTY".into())
-                .unwrap()
-                .conflicting
-        );
-        assert!(!with("mergeable", "MERGEABLE".into()).unwrap().conflicting);
-        assert!(
-            !with("mergeStateStatus", "CLEAN".into())
-                .unwrap()
-                .conflicting
-        );
+        // No answer yet is not an answer that the branch merges.
+        assert_eq!(open.conflicting, None);
+        for (mergeable, status, conflicting) in [
+            ("CONFLICTING", "UNKNOWN", Some(true)),
+            ("UNKNOWN", "DIRTY", Some(true)),
+            ("MERGEABLE", "DIRTY", Some(true)),
+            ("MERGEABLE", "UNKNOWN", Some(false)),
+            ("UNKNOWN", "UNKNOWN", None),
+        ] {
+            let mut value: Value = serde_json::from_str(PR_OPEN).unwrap();
+            value["mergeable"] = mergeable.into();
+            value["mergeStateStatus"] = status.into();
+            let view = parse_pr(&value.to_string(), 20).unwrap();
+            assert_eq!(view.conflicting, conflicting, "{mergeable} {status}");
+        }
         for text in ["", "{", "[]", "HTTP 401: Bad credentials"] {
             assert!(parse_pr(text, 20).is_err(), "{text}");
         }
@@ -5056,6 +5085,21 @@ mod tests {
         );
         pages[1] = review_page(Value::Null, &["DISMISSED"], 2, false);
         assert_eq!(read(&pages).unwrap().review, None);
+        // GitHub can finish working out whether the branch merges between two pages.
+        for (first, last, conflicting) in [
+            ("UNKNOWN", "MERGEABLE", Some(false)),
+            ("MERGEABLE", "UNKNOWN", None),
+            ("MERGEABLE", "CONFLICTING", Some(true)),
+            ("CONFLICTING", "UNKNOWN", Some(true)),
+            ("CONFLICTING", "MERGEABLE", Some(false)),
+        ] {
+            let mut pages = pages.clone();
+            for (page, answer) in pages.iter_mut().zip([first, last]) {
+                page["data"]["repository"]["pullRequest"]["mergeable"] = answer.into();
+            }
+            let view = read(&pages).unwrap();
+            assert_eq!(view.conflicting, conflicting, "{first} {last}");
+        }
         pages[1]["data"]["repository"]["pullRequest"]["headRefOid"] = SHA_NEXT.into();
         assert!(read(&pages).is_err());
         pages[1]["data"]["repository"]["pullRequest"]["headRefOid"] = HEAD.into();
@@ -5302,6 +5346,180 @@ mod tests {
         assert!(
             ghe_host_for_url("https://git.example/team/api/pull/7/-/merge_requests/8").is_err()
         );
+    }
+
+    /// Like `gh`, this answers each of the daemon's three reads from a file, and notes the
+    /// host and the arguments. Without the file, the call fails.
+    const GH: &str = r#"#!/bin/sh
+cd "$HOME" || exit 2
+case "$*" in
+    'api graphql --paginate'*) reply=checks ;;
+    'api graphql'*) reply=view ;;
+    *) reply=runs ;;
+esac
+said="$GH_HOST"
+for word do
+    case "$word" in query=*) word=query ;; esac
+    said="$said $word"
+done
+echo "$said" >> calls
+exec cat "$reply"
+"#;
+
+    /// Runs `test` again in a process of its own, where `gh` is [`GH`]. There it returns
+    /// the home folder that holds the replies.
+    fn home_with_gh(test: &str) -> Option<PathBuf> {
+        const CHILD: &str = "VAPORD_TEST_GH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return std::env::var_os("HOME").map(PathBuf::from);
+        }
+        let home = tempfile::tempdir().unwrap();
+        vapor_test_support::write_ready_script(home.path().join("gh"), GH, 0o755);
+        let path = format!("{}:/usr/bin:/bin", home.path().display());
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .envs([
+                (CHILD, "1"),
+                ("GH_HOST", "elsewhere.example.com"),
+                ("PATH", &path),
+            ])
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        let failed = String::from_utf8_lossy(&ended.stderr);
+        assert!(
+            ended.status.success() && said.contains("1 passed"),
+            "{said}\n{failed}"
+        );
+        None
+    }
+
+    // [land.commit] The branch can start to conflict after the poll that found it ready.
+    #[tokio::test]
+    async fn the_last_read_before_a_merge_refuses_a_conflict() {
+        const TEST: &str = "landing::tests::the_last_read_before_a_merge_refuses_a_conflict";
+        let Some(home) = home_with_gh(TEST) else {
+            return;
+        };
+        for (mergeable, goes_on) in [
+            ("CONFLICTING", false),
+            ("UNKNOWN", true),
+            ("MERGEABLE", true),
+        ] {
+            let mut page = review_page(Value::Null, &[], 0, false);
+            let pr = &mut page["data"]["repository"]["pullRequest"];
+            pr["url"] = "https://github.com/o/r/pull/20".into();
+            pr["mergeable"] = mergeable.into();
+            std::fs::write(home.join("view"), page.to_string()).unwrap();
+            let read = GhForge::merge_view(None, "o/r", 20, HEAD, None).await;
+            match read {
+                Ok(_) => assert!(goes_on, "{mergeable}"),
+                Err(MergeFailure::Refused(why)) => {
+                    assert!(!goes_on, "{mergeable}: {why}");
+                    assert_eq!(why, "The pull request changed before the merge.");
+                }
+                Err(_) => panic!("{mergeable}"),
+            }
+        }
+    }
+
+    // [land.commit] The daemon asks the host of the pull request. A read of a fork's workflow
+    // runs that fails says nothing about them, and the next poll reads them again.
+    #[tokio::test]
+    async fn gh_reads_the_head_its_checks_and_the_runs_of_a_fork() {
+        const TEST: &str = "landing::tests::gh_reads_the_head_its_checks_and_the_runs_of_a_fork";
+        let Some(home) = home_with_gh(TEST) else {
+            return;
+        };
+        let put = |file: &str, reply: Option<Value>| {
+            let file = home.join(file);
+            match reply {
+                Some(reply) => std::fs::write(file, reply.to_string()).unwrap(),
+                None => std::fs::remove_file(file).unwrap(),
+            }
+        };
+        let view = |url: &str, fork: bool| {
+            let mut page = review_page(Value::Null, &[], 0, false);
+            let pr = &mut page["data"]["repository"]["pullRequest"];
+            pr["url"] = url.into();
+            pr["id"] = "PR_20".into();
+            pr["isCrossRepository"] = fork.into();
+            Some(page)
+        };
+        let checks = serde_json::json!([{"data":{"repository":{"object":{
+            "oid":HEAD, "statusCheckRollup":{"contexts":{
+                "totalCount":1, "pageInfo":{"hasNextPage":false}, "nodes":[{
+                    "__typename":"StatusContext", "context":"lint", "state":"SUCCESS",
+                    "targetUrl":null, "isRequired":true
+                }]
+            }}
+        }}}}]);
+        let runs = serde_json::json!({"total_count":1, "workflow_runs":[{
+            "repository":{"full_name":"o/r"}, "head_sha":HEAD, "workflow_id":7,
+            "run_number":5, "run_attempt":1, "event":"pull_request", "pull_requests":[],
+            "status":"completed", "conclusion":"action_required"
+        }]});
+        let read = async |url: &str| {
+            let answer = GhForge.head_and_checks(url, "o/r", 20).await;
+            let calls = std::fs::read_to_string(home.join("calls")).unwrap();
+            put("calls", None);
+            (answer, calls)
+        };
+        let calls = |host: &str, count: usize| -> String {
+            [
+                "api graphql -f query -f owner=o -f name=r -F number=20".to_owned(),
+                format!(
+                    "api graphql --paginate --slurp -f query -f owner=o -f name=r -f oid={HEAD} -f pr=PR_20"
+                ),
+                format!(
+                    "api --method GET repos/o/r/actions/runs?event=pull_request&head_sha={HEAD}&per_page=30"
+                ),
+            ][..count]
+                .iter()
+                .map(|call| format!("{host} {call}\n"))
+                .collect()
+        };
+
+        let url = "https://git.example.com/o/r/pull/20";
+        put("view", view(url, true));
+        put("checks", Some(checks));
+        for (reply, held) in [(None, None), (Some(runs), Some(true))] {
+            if reply.is_some() {
+                put("runs", reply);
+            }
+            let (answer, asked) = read(url).await;
+            assert_eq!(asked, calls("git.example.com", 3));
+            let (pr, checks) = answer.unwrap();
+            assert_eq!((pr.head_sha.as_str(), pr.action_required), (HEAD, held));
+            let checks = checks.unwrap();
+            assert_eq!(checks.required, ["lint"]);
+            assert_eq!(checks.checks[0].bucket, Bucket::Pass);
+        }
+
+        // A branch of the repository itself needs no approval, so its runs are not read.
+        let url = "https://github.com/o/r/pull/20";
+        put("view", view(url, false));
+        let (answer, asked) = read(url).await;
+        assert_eq!(asked, calls("github.com", 2));
+        assert_eq!(answer.unwrap().0.action_required, Some(false));
+
+        // The head is known even when its checks cannot be read.
+        put("view", view(url, true));
+        put("checks", None);
+        let (answer, asked) = read(url).await;
+        assert_eq!(asked, calls("github.com", 2));
+        let (pr, checks) = answer.unwrap();
+        assert_eq!((pr.head_sha.as_str(), pr.action_required), (HEAD, None));
+        assert!(checks.is_err());
+
+        // GitHub follows a repository that moved. The daemon does not.
+        put("view", view("https://github.com/new/r/pull/20", true));
+        let (answer, asked) = read(url).await;
+        assert_eq!(asked, calls("github.com", 1));
+        let reason = answer.unwrap_err();
+        assert!(reason.contains("different pull request URL"), "{reason}");
     }
 
     #[test]
@@ -5772,6 +5990,36 @@ mod tests {
         );
     }
 
+    // [land.commit] `gh` looks for a repository without a host on github.com.
+    #[test]
+    fn a_failure_without_a_log_names_the_host_of_its_repository() {
+        for (host, repo) in [
+            ("github.com", "o/r"),
+            ("git.example.com", "git.example.com/o/r"),
+        ] {
+            let url = format!("https://{host}/o/r/pull/84");
+            let mut state = LandingState::new("o/r", 84, &url, true, 0);
+            state.head_sha = HEAD.into();
+            state.failed_check = Some(Check {
+                name: "lint".into(),
+                bucket: Bucket::Fail,
+                workflow: "CI".into(),
+                link: String::new(),
+            });
+            let find = format!(" No log was saved. Run `gh pr checks 84 -R {repo}` to find it.");
+            for kind in [NotifyKind::Failed, NotifyKind::AdvisoryFailed] {
+                let line = message(kind, &state, None);
+                assert!(line.contains(&find), "{line}");
+            }
+            // An earlier daemon stored the line without the host.
+            let stored = message(NotifyKind::Failed, &state, None).replace(repo, "o/r");
+            for on in [FailedOn::Watched, FailedOn::Merged, FailedOn::TimedOut] {
+                let again = failure_again(&stored, &state, on).unwrap();
+                assert!(again.contains(&find), "{again}");
+            }
+        }
+    }
+
     #[test]
     fn the_longest_message_fits_the_typed_line_and_names_only_a_path_it_can_carry() {
         // The wrapper types `Vapor: ` first and cuts the line at 500 characters.
@@ -5825,26 +6073,42 @@ mod tests {
             "Vapor: ".len() + bare.chars().count(),
             7 + 232 + CHECK_NAME_MAX + LOG_PATH
         );
+        let host = vec!["h".repeat(63); 3].join(".");
         for repo in [
             format!("{}/{}", "o".repeat(39), "n".repeat(100)),
             "vaportown/vapor".to_owned(),
             "bad repo".to_owned(),
         ] {
-            state.repo = repo;
-            for kind in [
-                NotifyKind::Failed,
-                NotifyKind::AdvisoryFailed,
-                NotifyKind::Merged,
-                NotifyKind::NoChecks,
-                NotifyKind::MergeFailed,
-                NotifyKind::CheckAction,
+            for url in [
+                String::new(),
+                format!("https://{host}/{repo}/pull/{MAX_PR}"),
             ] {
-                for log in [None, Some(longest.as_path())] {
-                    let line = message(kind, &state, log);
-                    assert!(fits(&line), "{} characters: {line}", line.chars().count());
+                (state.repo, state.url) = (repo.clone(), url);
+                for kind in [
+                    NotifyKind::Failed,
+                    NotifyKind::AdvisoryFailed,
+                    NotifyKind::Merged,
+                    NotifyKind::NoChecks,
+                    NotifyKind::MergeFailed,
+                    NotifyKind::CheckAction,
+                ] {
+                    for log in [None, Some(longest.as_path())] {
+                        let line = message(kind, &state, log);
+                        assert!(fits(&line), "{} characters: {line}", line.chars().count());
+                    }
                 }
             }
         }
+        // A command that has no room for its repository names only the pull request.
+        let repo = format!("{}/{}", "o".repeat(39), "n".repeat(100));
+        state.url = format!("https://{host}/{repo}/pull/{MAX_PR}");
+        state.repo.clone_from(&repo);
+        assert_eq!(gh_repo(&state), Some(format!("{host}/{repo}")));
+        let failed = message(NotifyKind::Failed, &state, None);
+        assert!(
+            !failed.contains("-R") && failed.contains(&format!(" {repo}#")),
+            "{failed}"
+        );
         state.repo = "vaportown/vapor".into();
         let spaced = Path::new("/home/one space/l-1/aaaaaaa-c.log");
         assert!(message(NotifyKind::Failed, &state, Some(spaced)).contains("/home/one space/"));
@@ -6103,7 +6367,7 @@ mod tests {
                 labels: Vec::new(),
                 auto_merge: false,
                 in_merge_queue: false,
-                conflicting: false,
+                conflicting: Some(false),
                 action_required: Some(false),
                 review: None,
             };
@@ -6374,7 +6638,7 @@ mod tests {
                 labels: Vec::new(),
                 auto_merge: false,
                 in_merge_queue: false,
-                conflicting: false,
+                conflicting: Some(false),
                 action_required: Some(false),
                 review: None,
             };
@@ -6511,7 +6775,7 @@ mod tests {
                     labels: Vec::new(),
                     auto_merge: false,
                     in_merge_queue: false,
-                    conflicting: false,
+                    conflicting: Some(false),
                     action_required: Some(false),
                     review: None,
                 },
@@ -8477,7 +8741,7 @@ mod tests {
         assert_eq!(unauth_status, 401);
 
         // 1. Merge conflict -> exit 1.
-        h.forge.update(|f| f.pr.conflicting = true);
+        h.forge.update(|f| f.pr.conflicting = Some(true));
         let (_, started) = h
             .http(
                 "POST",
@@ -8514,7 +8778,7 @@ mod tests {
 
         // 2. Forge refuses merge 3 times -> exit 1 with refusal reason.
         h.forge.update(|f| {
-            f.pr.conflicting = false;
+            f.pr.conflicting = Some(false);
             f.checks[0].bucket = Bucket::Pass;
             f.merge_result = Err("At least 1 approving review is required".into());
         });
@@ -8606,6 +8870,35 @@ mod tests {
             )
             .await;
         assert_eq!(fab_status, 404);
+    }
+
+    // [land.commit] GitHub has no answer for a moment after the base moves. The command waits
+    // for it: the conflict can be over.
+    #[tokio::test]
+    async fn a_wait_ends_on_a_conflict_only_once_github_confirms_it() {
+        let h = WaitHarness::new().await;
+        let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+        let path = "/v1/landings/wait";
+        let (_, first) = h.http("POST", path, Some(WAIT_TOKEN), Some(request)).await;
+        let id = first["landing"]["id"].as_str().unwrap();
+        let db = h.state.landing_store().unwrap();
+        let mut now = db.landing(id).unwrap().unwrap().created;
+        for (conflicting, ends) in [
+            (Some(true), true),
+            (None, false),
+            (Some(true), true),
+            (None, false),
+            (Some(false), false),
+        ] {
+            h.forge.update(|f| f.pr.conflicting = conflicting);
+            now += 60;
+            h.state.landing_tick(now).await.unwrap();
+            let (outcome, _) = h.state.evaluate_wait(&db, id, None, None, None).unwrap();
+            assert_eq!(outcome.is_some(), ends, "{conflicting:?} {outcome:?}");
+            if let Some((code, summary)) = outcome {
+                assert!(code == 1 && summary.contains("has merge conflicts"));
+            }
+        }
     }
 
     #[tokio::test]

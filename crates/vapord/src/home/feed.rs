@@ -22,8 +22,17 @@ use vapor_proto::home::{FORMAT, Home, HomeChange, HomeEvent};
 
 /// Changes that arrive together travel together.
 const SETTLE: Duration = Duration::from_millis(12);
-/// While changes keep arriving, the daemon looks no more often than this.
+/// While changes keep arriving, the daemon pauses at least this long between two readings.
 const PACE: Duration = Duration::from_millis(50);
+/// It pauses no longer than this, so that a screen keeps up even when reading takes long.
+const LONGEST: Duration = Duration::from_millis(250);
+
+/// The pause after a reading is three times as long as the reading took. All open screens share
+/// each reading, so reading takes at most a quarter of a processor core, however many are open.
+/// Readings of more than 83 ms take a larger share, because `LONGEST` ends the pause.
+fn pause(took: Duration) -> Duration {
+    (took * 3).clamp(PACE, LONGEST)
+}
 
 #[derive(serde::Deserialize)]
 pub(super) struct Ask {
@@ -70,6 +79,16 @@ pub(super) async fn open(
         .into_response()
 }
 
+/// What every open screen shows, read once for all of them.
+pub(super) struct Reading {
+    /// The count of changes and the time before the first part was read.
+    changes: u64,
+    began: Instant,
+    /// When the next reading may begin.
+    rested: Instant,
+    home: Home,
+}
+
 /// One open screen.
 ///
 /// The connection asks for the next event when it has room for one. So a screen that reads
@@ -81,7 +100,10 @@ pub(super) struct Feed {
     eyes: Eyes,
     state: DaemonState,
     sent: Option<Home>,
-    looked: Instant,
+    /// The other screens can use it as long as one of them keeps it.
+    reading: Option<Arc<Reading>>,
+    /// When this screen heard of a change that it hasn't looked at.
+    changed: Option<Instant>,
 }
 
 impl Feed {
@@ -91,19 +113,59 @@ impl Feed {
             eyes: Eyes::new(&state, screen),
             state,
             sent: None,
-            looked: Instant::now(),
+            reading: None,
+            changed: None,
         }
+    }
+
+    /// Every part of the screen, read after `since`.
+    async fn read_after(&mut self, since: Instant) -> Option<Arc<Reading>> {
+        let state = self.state.clone();
+        // One screen reads. The others wait for it here and take what it found.
+        let mut last = state.home_signal().reading.lock().await;
+        // Before it reads, so that a change during the reading brings it back here.
+        let changes = *self.wake.borrow_and_update();
+        if let Some(reading) = last.upgrade().filter(|reading| reading.began > since) {
+            // It may have missed a change that this screen counts as seen.
+            if reading.changes != changes {
+                self.wake.mark_changed();
+            }
+            return Some(reading);
+        }
+        let began = Instant::now();
+        let source = state.clone();
+        let home = crate::blocking::run(move || read(&source)).await.ok()?;
+        let ended = Instant::now();
+        let reading = Arc::new(Reading {
+            changes,
+            began,
+            rested: ended + pause(ended - began),
+            home,
+        });
+        *last = Arc::downgrade(&reading);
+        Some(reading)
     }
 
     /// Waits until the screen differs from what was sent last.
     pub(super) async fn next(&mut self) -> Option<HomeEvent> {
         loop {
-            if let Some(sent) = &mut self.sent {
-                tokio::select! {
-                    changed = self.wake.changed() => changed.ok()?,
+            if let (Some(sent), Some(reading)) = (&mut self.sent, &self.reading) {
+                let due = match self.changed {
+                    Some(changed) => Some(reading.rested.max(changed + SETTLE)),
                     // Even on a quiet machine, the last closed session ages out of the row.
-                    () = tokio::time::sleep_until(self.looked + Duration::from_secs(60)),
-                        if sent.recently_closed > 0 => {},
+                    None => {
+                        (sent.recently_closed > 0).then(|| reading.began + Duration::from_secs(60))
+                    }
+                };
+                tokio::select! {
+                    changed = self.wake.changed(), if self.changed.is_none() => {
+                        changed.ok()?;
+                        self.changed = Some(Instant::now());
+                        continue;
+                    },
+                    () = tokio::time::sleep_until(due.unwrap_or(reading.began)),
+                        if due.is_some() => {},
+                    // The words in view don't wait for the pause.
                     News { recent, live } = self.eyes.news() => {
                         if recent.is_empty() && live.is_empty() {
                             continue;
@@ -117,15 +179,13 @@ impl Feed {
                         })));
                     },
                 }
-                let settled = Instant::now() + SETTLE;
-                tokio::time::sleep_until(settled.max(self.looked + PACE)).await;
             }
-            // Before it reads, so that a change during the read brings it back here.
-            self.wake.borrow_and_update();
-            self.looked = Instant::now();
-            let state = self.state.clone();
-            let mut home = crate::blocking::run(move || read(&state)).await.ok()?;
-            // Withdraw the old reason with the new request, even during a slow read.
+            let since = self.changed.unwrap_or_else(Instant::now);
+            let reading = self.read_after(since).await?;
+            self.changed = None;
+            let mut home = reading.home.clone();
+            self.reading = Some(reading);
+            // The old reason leaves with the new request at the latest, even during a slow read.
             home.recent = self.eyes.clear_moved();
             let live = self.eyes.sessions(&home.sessions);
             let mut event = event(self.sent.as_ref(), &mut home);
@@ -218,6 +278,24 @@ mod tests {
         tokio::time::timeout(hour, feed.next()).await.is_err()
     }
 
+    /// Whether both screens show the same reading.
+    fn share(one: &Feed, two: &Feed) -> bool {
+        Arc::ptr_eq(one.reading.as_ref().unwrap(), two.reading.as_ref().unwrap())
+    }
+
+    /// The next event, from a reading that takes `long` because the sessions are busy.
+    async fn slowly(feed: &mut Feed, long: u64) -> HomeEvent {
+        let state = feed.state.clone();
+        let busy = state.hold_tasks();
+        let release = async {
+            tokio::time::advance(Duration::from_millis(long)).await;
+            drop(busy);
+        };
+        // The reading begins first.
+        let (event, ()) = tokio::join!(biased; feed.next(), release);
+        event.unwrap()
+    }
+
     // [sessions.count]
     #[tokio::test(start_paused = true)]
     async fn a_quiet_screen_rechecks_the_last_closed_session() {
@@ -246,6 +324,22 @@ mod tests {
         assert_eq!((change.version, change.sessions.len()), (2, 5));
         assert!(change.sessions.iter().all(|s| s.title == "Round 99"));
         assert!(quiet(&mut feed).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_change_a_moment_later_travels_along() {
+        let state = daemon();
+        let mut feed = Feed::new(state.clone(), None);
+        feed.next().await.unwrap();
+        // After a quiet moment, only `SETTLE` holds the first change back.
+        tokio::time::advance(LONGEST).await;
+        put(&state, "a", "First");
+        let later = async {
+            tokio::time::sleep(SETTLE / 2).await;
+            put(&state, "b", "Second");
+        };
+        let (change, ()) = tokio::join!(change(&mut feed), later);
+        assert_eq!(change.sessions.len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -303,6 +397,146 @@ mod tests {
         assert!(start.elapsed() >= PACE * 19);
     }
 
+    // [screen.fast]
+    #[tokio::test(start_paused = true)]
+    async fn the_pause_after_a_reading_grows_with_what_it_took() {
+        for (took, pause) in [(0, 50), (10, 50), (40, 120), (1000, 250)] {
+            let state = daemon();
+            let mut feed = Feed::new(state.clone(), None);
+            slowly(&mut feed, took).await;
+            let start = Instant::now();
+            put(&state, "a", "One");
+            let more = async {
+                tokio::time::sleep(Duration::from_millis(pause - 10)).await;
+                put(&state, "b", "Two");
+            };
+            // What changes during the pause travels along.
+            let (next, ()) = tokio::join!(change(&mut feed), more);
+            assert_eq!(next.sessions.len(), 2);
+            let waited = start.elapsed().as_millis() as u64;
+            assert!((pause..=pause + 1).contains(&waited), "{took}: {waited}");
+            // A quiet screen reads nothing.
+            let last = feed.reading.clone().unwrap();
+            assert!(quiet(&mut feed).await);
+            assert!(Arc::ptr_eq(&last, feed.reading.as_ref().unwrap()));
+
+            // Nobody waits for a pause that is over.
+            let start = Instant::now();
+            put(&state, "a", "Three");
+            change(&mut feed).await;
+            assert!(start.elapsed() < PACE);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn words_in_view_go_out_during_a_pause() {
+        let bed = Bed::new().await;
+        let mut feed = Feed::new(bed.state.clone(), None);
+        slowly(&mut feed, 1000).await;
+        let start = Instant::now();
+        put(&bed.state, "b", "Two");
+        bed.look(None, &["a"]);
+        let words = change(&mut feed).await;
+        assert_eq!(words.recent[0].moments[0].text, "One");
+        assert!(words.sessions.is_empty());
+        assert!(start.elapsed() < PACE);
+        // The change waits for its own time, no longer.
+        assert_eq!(change(&mut feed).await.sessions[0].id, "b");
+        assert!(start.elapsed() <= Duration::from_millis(251));
+    }
+
+    // [screen.fast]
+    #[tokio::test(start_paused = true)]
+    async fn open_screens_share_each_reading() {
+        let state = daemon();
+        let mut one = Feed::new(state.clone(), None);
+        let mut two = Feed::new(state.clone(), None);
+        one.next().await.unwrap();
+        two.next().await.unwrap();
+        for round in 0..20 {
+            let title = format!("Round {round}");
+            put(&state, "a", &title);
+            let (first, second) = tokio::join!(change(&mut one), change(&mut two));
+            assert_eq!(first.sessions[0].title, title);
+            assert_eq!(first, second);
+            assert!(share(&one, &two));
+        }
+
+        // One that closes while it reads leaves the reading to the others.
+        put(&state, "a", "Last");
+        let mut closes = Feed::new(state.clone(), None);
+        let busy = state.hold_tasks();
+        tokio::select! {
+            biased;
+            _ = closes.next() => panic!("the sessions can't be read yet"),
+            () = std::future::ready(()) => {}
+        }
+        drop(busy);
+        let next = tokio::time::timeout(Duration::from_secs(1), change(&mut one));
+        assert_eq!(next.await.unwrap().sessions[0].title, "Last");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_reading_loses_no_change() {
+        let state = daemon();
+        let mut feed = Feed::new(state.clone(), None);
+        slowly(&mut feed, 1000).await;
+        put(&state, "a", "One");
+        // Another screen opens during the pause, and then the session changes again.
+        let other = async {
+            tokio::time::sleep(PACE).await;
+            let mut other = Feed::new(state.clone(), None);
+            other.next().await.unwrap();
+            tokio::time::sleep(PACE).await;
+            put(&state, "a", "Two");
+            other
+        };
+        let (first, other) = tokio::join!(change(&mut feed), other);
+        assert!(share(&feed, &other));
+        assert_eq!(first.sessions[0].title, "One");
+        let next = tokio::time::timeout(Duration::from_secs(1), change(&mut feed));
+        assert_eq!(next.await.unwrap().sessions[0].title, "Two");
+        assert!(quiet(&mut feed).await);
+    }
+
+    /// The reading may have passed that part already.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_during_a_reading_brings_another() {
+        let state = daemon();
+        let mut feed = Feed::new(state.clone(), None);
+        let busy = state.hold_tasks();
+        let during = async {
+            touch(&state);
+            drop(busy);
+        };
+        let (first, ()) = tokio::join!(biased; feed.next(), during);
+        first.unwrap();
+        let first = feed.reading.clone().unwrap();
+        assert!(quiet(&mut feed).await);
+        assert!(!Arc::ptr_eq(&first, feed.reading.as_ref().unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_screen_that_opens_during_a_reading_reads_for_itself() {
+        let state = daemon();
+        let mut feed = Feed::new(state.clone(), None);
+        let busy = state.hold_tasks();
+        let late = async {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            let mut late = Feed::new(state.clone(), None);
+            let release = async {
+                tokio::time::advance(Duration::from_millis(10)).await;
+                drop(busy);
+            };
+            let (first, ()) = tokio::join!(biased; late.next(), release);
+            first.unwrap();
+            late
+        };
+        let (first, late) = tokio::join!(biased; feed.next(), late);
+        first.unwrap();
+        assert!(!share(&feed, &late));
+    }
+
     #[tokio::test]
     async fn a_closed_screen_leaves_nothing_behind() {
         let state = daemon();
@@ -335,8 +569,11 @@ mod tests {
         let first: HomeEvent = serde_json::from_slice(&first).unwrap();
         assert!(matches!(first, HomeEvent::All(_)));
         assert_eq!(screens(), 1);
+        let reading = async || state.home_signal().reading.lock().await.upgrade();
+        assert!(reading().await.is_some());
         drop(lines);
         assert_eq!(screens(), 0);
+        assert!(reading().await.is_none());
 
         // The daemon can stop while a screen is open.
         let answer = ask(FORMAT, "fixture").await.unwrap();

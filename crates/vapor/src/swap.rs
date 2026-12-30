@@ -46,6 +46,7 @@ mod renewal;
 pub(crate) mod running;
 mod selection;
 pub(crate) mod settings;
+mod side_chat;
 mod sight;
 mod turn;
 mod wish;
@@ -7246,6 +7247,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     inbox.confirm_btw(|text| {
                         vapor_vt::classify::codex_btw_received(&active.screen, text)
                     });
+                    active.return_keyboard(
+                        &mut inbox,
+                        inbox_seen,
+                        &self.config.extra_args,
+                        before_selection,
+                    );
                 }
                 let allow_working_draft = inbox.typing_allows_working();
                 let waiting_for_enter = inbox.needs_enter().is_some();
@@ -13429,6 +13436,7 @@ mod tests {
     mod replies;
     mod second_look;
     mod second_reading;
+    mod side_chat;
     mod side_question;
     mod status_question;
     mod wish;
