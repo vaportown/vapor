@@ -217,6 +217,7 @@ impl RowState {
 struct HiddenScreen {
     grid: Vec<Vec<char>>,
     states: Vec<RowState>,
+    row_ids: Vec<u64>,
     saved: SavedCursor,
     /// Its rows were cut or padded to a new width, and nothing was drawn for that one.
     undrawn: bool,
@@ -275,6 +276,9 @@ pub struct VtScreen {
     last_char: Option<char>,
     /// Monotonically incremented whenever the visible screen changes.
     pub screen_epoch: u64,
+    /// Empty until a caller follows a row. Zero denotes an untracked row.
+    row_ids: Vec<u64>,
+    last_row_id: u64,
 }
 
 impl VtScreen {
@@ -321,6 +325,8 @@ impl VtScreen {
             states: vec![RowState::default(); rows],
             last_char: None,
             screen_epoch: 0,
+            row_ids: Vec::new(),
+            last_row_id: 0,
         }
     }
 
@@ -360,8 +366,12 @@ impl VtScreen {
             if last_is_blank && self.cursor_row < last {
                 self.grid.pop();
                 self.states.pop();
+                self.row_ids.pop();
             } else {
                 let scrolled = readable(self.grid.remove(0), &self.states.remove(0));
+                if !self.row_ids.is_empty() {
+                    self.row_ids.remove(0);
+                }
                 if self.hidden.is_none() {
                     self.push_scrollback(scrolled);
                 }
@@ -373,6 +383,9 @@ impl VtScreen {
         }
         self.rows = rows;
         self.states.resize(rows, RowState::default());
+        if !self.row_ids.is_empty() {
+            self.row_ids.resize(rows, 0);
+        }
         self.margins = (0, rows - 1);
         if let Some(hidden) = &mut self.hidden {
             for (row, state) in hidden.grid.iter_mut().zip(&mut hidden.states) {
@@ -381,6 +394,9 @@ impl VtScreen {
             }
             hidden.grid.resize(rows, vec![' '; cols]);
             hidden.states.resize(rows, RowState::default());
+            if !hidden.row_ids.is_empty() {
+                hidden.row_ids.resize(rows, 0);
+            }
             hidden.states.iter_mut().for_each(|row| row.stale = true);
             hidden.undrawn |= new_width;
         }
@@ -511,6 +527,32 @@ impl VtScreen {
     #[must_use]
     pub const fn screen_epoch(&self) -> u64 {
         self.screen_epoch
+    }
+
+    /// Follow one visible row through scrolling and insertion. Its identity
+    /// ends when the terminal erases the row or drops it from the grid.
+    /// Returns None outside the grid or when all identities have been used.
+    #[must_use]
+    pub fn track_row(&mut self, row: usize) -> Option<u64> {
+        if row >= self.rows {
+            return None;
+        }
+        if let Some(id) = self.row_id(row) {
+            return Some(id);
+        }
+        let id = self.last_row_id.checked_add(1)?;
+        if self.row_ids.is_empty() {
+            self.row_ids.resize(self.rows, 0);
+        }
+        self.row_ids[row] = id;
+        self.last_row_id = id;
+        Some(id)
+    }
+
+    /// The identity from track_row, if this row is being followed.
+    #[must_use]
+    pub fn row_id(&self, row: usize) -> Option<u64> {
+        self.row_ids.get(row).copied().filter(|id| *id != 0)
     }
 
     /// Returns a read-only reference to the visible 2D character grid.
@@ -1155,12 +1197,14 @@ impl VtScreen {
             Box::new(HiddenScreen {
                 grid: vec![vec![' '; self.cols]; self.rows],
                 states: vec![RowState::default(); self.rows],
+                row_ids: Vec::new(),
                 saved: SavedCursor::default(),
                 undrawn: false,
             })
         });
         std::mem::swap(&mut self.grid, &mut hidden.grid);
         std::mem::swap(&mut self.states, &mut hidden.states);
+        std::mem::swap(&mut self.row_ids, &mut hidden.row_ids);
         std::mem::swap(&mut self.saved, &mut hidden.saved);
         let undrawn = std::mem::replace(&mut hidden.undrawn, undrawn);
         self.bump_epoch();
@@ -1247,6 +1291,9 @@ impl VtScreen {
     /// Blanks cells of one row, and tells whether that changed it.
     fn blank_cells(&mut self, row: usize, cells: Range<usize>) -> bool {
         if cells == (0..self.cols) {
+            if let Some(id) = self.row_ids.get_mut(row) {
+                *id = 0;
+            }
             let state = std::mem::take(&mut self.states[row]);
             let line = &mut self.grid[row];
             let changed = !state.marks.is_empty() || line.iter().any(|cell| *cell != ' ');
@@ -1311,9 +1358,15 @@ impl VtScreen {
     fn swap_rows(&mut self, a: usize, b: usize) {
         self.grid.swap(a, b);
         self.states.swap(a, b);
+        if !self.row_ids.is_empty() {
+            self.row_ids.swap(a, b);
+        }
     }
 
     fn blank_rows(&mut self, rows: Range<usize>) {
+        if let Some(ids) = self.row_ids.get_mut(rows.clone()) {
+            ids.fill(0);
+        }
         self.states[rows.clone()].fill(RowState::default());
         for row in &mut self.grid[rows] {
             row.fill(' ');
@@ -1456,6 +1509,9 @@ impl VtScreen {
                 self.swap_rows(row, row + 1);
             }
             let state = std::mem::take(&mut self.states[bottom]);
+            if let Some(id) = self.row_ids.get_mut(bottom) {
+                *id = 0;
+            }
             let last = &mut self.grid[bottom];
             if self.max_scrollback == 0 || top > 0 {
                 last.fill(' ');
@@ -1763,6 +1819,80 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracked_rows_move_with_their_contents_and_expire_on_reuse() {
+        let mut screen = VtScreen::new(4, 12, 1);
+        screen.feed(b"a\r\nnotice\r\nc");
+        assert!(screen.row_ids.is_empty());
+        assert_eq!(screen.track_row(4), None);
+        let id = screen.track_row(1).unwrap();
+        assert_eq!(screen.track_row(1), Some(id));
+        for (motion, row) in [
+            ("\x1b[4;1H\x1b[2K", 1),
+            ("\x1b[3;1H\x1b[L", 1),
+            ("\x1b[2;1H\x1b[L", 2),
+            ("\x1b[M", 1),
+            ("\x1b[1S", 0),
+            ("\x1b[T", 1),
+            ("\x1b[H\x1bM", 2),
+            ("\x1b[4;1H\n", 1),
+        ] {
+            let mut split = screen.clone();
+            screen.feed(motion.as_bytes());
+            for byte in motion.bytes() {
+                split.feed_byte(byte);
+            }
+            assert_eq!(screen, split, "{motion:?}");
+            assert_eq!(screen.visible_lines()[row], "notice", "{motion:?}");
+            assert_eq!(screen.row_id(row), Some(id), "{motion:?}");
+        }
+        for clear in [
+            "\x1b[2K",
+            "\x1b[2J",
+            "\x1b[J",
+            "\x1b[2;12H\x1b[1J",
+            "\x1bc",
+            "\x1b[2S",
+        ] {
+            let mut erased = screen.clone();
+            erased.feed(b"\x1b[2;1H");
+            erased.feed(clear.as_bytes());
+            assert!(!erased.row_ids.contains(&id), "{clear:?}");
+            assert_ne!(erased.track_row(1).unwrap(), id);
+        }
+    }
+
+    #[test]
+    fn tracked_rows_survive_resizes_and_screen_exchange_without_recycling_ids() {
+        let mut screen = VtScreen::new(3, 8, 0);
+        screen.feed(b"a\r\nb\r\nc");
+        let gone = screen.track_row(0).unwrap();
+        let kept = screen.track_row(1).unwrap();
+        screen.resize(2, 8);
+        assert_eq!(screen.row_id(0), Some(kept));
+        assert!(!screen.row_ids.contains(&gone));
+        screen.feed(b"\x1b[?47h");
+        assert_eq!(screen.row_id(0), None);
+        let other = screen.track_row(0).unwrap();
+        assert_ne!(other, kept);
+        screen.resize(4, 10);
+        screen.feed(b"\x1b[?47l");
+        assert_eq!(screen.row_id(0), Some(kept));
+        assert_eq!(screen.row_id(3), None);
+        screen.feed(b"\x1b[?47h");
+        assert_eq!(screen.row_id(0), Some(other));
+        screen.feed(b"\x1b[?47l\x1b[?1049h");
+        assert_eq!(screen.row_id(0), None);
+        screen.feed(b"\x1b[?1049l");
+        assert_eq!(screen.row_id(0), Some(kept));
+        screen.last_row_id = u64::MAX - 1;
+        assert_eq!(screen.track_row(1), Some(u64::MAX));
+        assert_eq!(screen.track_row(2), None);
+        assert_eq!(screen.track_row(0), Some(kept));
+        screen.feed(b"\x1b[2J");
+        assert_eq!(screen.track_row(0), None);
+    }
 
     #[test]
     fn a_printable_run_stops_at_wrap_and_before_the_next_status_or_clear() {

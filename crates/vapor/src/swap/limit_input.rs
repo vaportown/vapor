@@ -399,7 +399,7 @@ impl LivePty {
                 .map_err(|e| format!("failed to write handoff to PTY: {e}"))?;
             if sent {
                 if bytes == b"\r" {
-                    self.enters_written.set(self.enters_written.get() + 1);
+                    self.record_enter();
                 } else {
                     // Delivery can consume a welcome redraw before returning.
                     self.paste_screen = Some(self.last_change);

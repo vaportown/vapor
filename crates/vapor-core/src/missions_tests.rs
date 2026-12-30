@@ -1907,6 +1907,80 @@ fn with_claimed_instruction() -> Bed {
     bed
 }
 
+// [missions.recover] A slow client can finish after its last frame showed the draft.
+#[test]
+fn an_uncertain_enter_never_repeats_the_instruction() {
+    for after in [false, true] {
+        let mut bed = with_claimed_instruction();
+        if !after {
+            let (step, _) = bed
+                .view()
+                .act(&Author::Chat, &tell("w1", "Check links."))
+                .unwrap();
+            save_during_claim(&mut bed, step);
+        }
+        // The receipt survives a daemon restart. It does not prove delivery.
+        let mut saved: serde_json::Value = serde_json::from_str(&bed.manager.json()).unwrap();
+        saved["workers"][0]["tell"]["uncertain"] = true.into();
+        bed.manager = Manager::decode(&saved.to_string()).unwrap();
+        bed.does(W1, Doing::Working);
+        bed.look();
+        assert!(bed.todo().is_empty());
+        bed.finishes(W1, "next", "I read the page.");
+        bed.wait(REST);
+        if after {
+            bed.wait(TYPED + 1);
+            assert!(bed.todo().is_empty());
+            assert!(bed.worker("w1").tell.is_none());
+            bed.act(Author::Chat, tell("w1", "Check links.")).unwrap();
+        }
+        assert_eq!(bed.count(EntryKind::Problem), 1);
+        assert!(bed.log.iter().any(|e| e.text == "I read the page."));
+        assert_eq!(
+            bed.todo(),
+            [Do::Type {
+                session: W1.into(),
+                key: "mission/m-1/2".into(),
+                text: "Check links.".into(),
+            }]
+        );
+        bed.delivered();
+        bed.wait(TYPED + 1);
+        assert!(bed.todo().is_empty());
+        assert_eq!(bed.count(EntryKind::Problem), 1);
+    }
+}
+
+// [missions.recover] A late receipt can arrive as the old pane closes.
+#[test]
+fn an_uncertain_enter_while_closing_keeps_only_later_words() {
+    for later in [false, true] {
+        let mut bed = with_claimed_instruction();
+        bed.manager.workers[0].tell.as_mut().unwrap().claimed = false;
+        bed.wait(TYPED);
+        assert_eq!(bed.todo(), [close(W1)]);
+        if later {
+            bed.act(Author::Chat, tell("w1", "Check links.")).unwrap();
+        }
+        bed.manager.workers[0].tell.as_mut().unwrap().uncertain = true;
+        // Rex has the close request. The previous pane is visible for another look.
+        bed.look();
+        assert_eq!(bed.todo(), [close(W1)]);
+        bed.finishes(W1, "next", "I read the page.");
+        bed.does(W1, Doing::Closed(How::Person));
+        bed.look();
+        assert!(bed.log.iter().any(|e| e.text == "I read the page."));
+        assert_eq!(bed.count(EntryKind::Problem), 1);
+        if later {
+            assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some(W1))]);
+            assert_eq!(bed.worker("w1").say.as_deref(), Some("Check links."));
+        } else {
+            assert!(bed.todo().is_empty());
+            assert!(bed.worker("w1").say.is_none());
+        }
+    }
+}
+
 // Claims come from the wrapper on each read, not from the stored manager.
 fn save_during_claim(bed: &mut Bed, mut step: Step) {
     step.manager = Manager::decode(&step.manager.json()).unwrap();

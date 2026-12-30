@@ -2105,8 +2105,276 @@ fn an_old_refusal_in_a_codex_conversation_is_history() {
     pty.opening_history = Some((0, 0));
     pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (false, true));
-    pty.enters_written.set(1);
+    assert!(
+        pty.write_handoff_part(b"\r", &mut Vec::new(), false, Duration::ZERO, |_| true)
+            .unwrap()
+    );
+    assert!(!pty.client_carry().only_opened);
+    assert!(
+        pty.delivery_refusal(true, true).is_none(),
+        "writing Enter cannot turn the previous login's warning into a new refusal"
+    );
+    assert_eq!(state(&pty), (false, false));
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
     assert_eq!(state(&pty), (true, false));
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_stays_old_until_the_client_redraws_after_a_worker_turn() {
+    let (mut pty, _reader, written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    pty.opening_history = Some((0, 0));
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert!(!pty.send_turn_if(b"\r", || false).unwrap());
+    assert!(ScreenView::read(&pty).at_empty_prompt);
+    assert!(pty.send_turn_if(b"\r", || true).unwrap());
+    assert_eq!(written.text(), "\r");
+    let view = ScreenView::read(&pty);
+    assert!(is_limit_state(view.classification).is_none());
+    assert!(!view.at_empty_prompt);
+    pty.draw(b"\x1b[5;26Ht");
+    let view = ScreenView::read(&pty);
+    assert!(
+        is_limit_state(view.classification).is_none(),
+        "updating the folder in the footer cannot renew the old refusal"
+    );
+    assert!(!view.at_empty_prompt);
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert!(is_limit_state(ScreenView::read(&pty).classification).is_some());
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_stays_old_when_the_composer_clears_after_a_handoff() {
+    let (mut pty, _reader, written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    pty.opening_history = Some((0, 0));
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert!(ScreenView::read(&pty).at_empty_prompt);
+    pty.draw(b"\x1b[3;3H\x1b[KCheck the tests");
+    assert!(
+        pty.write_handoff_part(b"\r", &mut Vec::new(), false, Duration::ZERO, |_| true)
+            .unwrap()
+    );
+    assert_eq!(written.text(), "\r");
+    pty.draw(b"\x1b[3;3H\x1b[KAsk Codex to do anything");
+    assert!(
+        pty.delivery_refusal(true, true).is_none(),
+        "clearing the composer cannot renew the old refusal"
+    );
+    let view = ScreenView::read(&pty);
+    assert!(is_limit_state(view.classification).is_none());
+    assert!(!view.at_empty_prompt);
+    pty.draw(vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes());
+    assert!(is_limit_state(ScreenView::read(&pty).classification).is_some());
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_stays_old_until_the_notice_itself_is_written_again() {
+    let (mut pty, _reader, _written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    // The final period occupies the last cell, where the cursor stays put.
+    pty.screen = VtScreen::new(24, 52, 0);
+    pty.opening_history = Some((0, 0));
+    let history = vapor_vt::samples::CODEX_USAGE_LIMIT
+        .strip_prefix("\x1b[2J\x1b[H")
+        .unwrap()
+        .replace(" · ", " • ");
+    pty.draw(format!("\x1b[2J\x1b[H• Earlier output\r\n{history}").as_bytes());
+    assert!(ScreenView::read(&pty).at_empty_prompt);
+    assert!(pty.send_turn_if(b"\r", || true).unwrap());
+    pty.draw("\x1b[H• Updated output".as_bytes());
+    let view = ScreenView::read(&pty);
+    assert!(is_limit_state(view.classification).is_none());
+    assert!(!view.at_empty_prompt);
+
+    // A new refusal can overwrite the old one without clearing it first.
+    let epoch = pty.screen.screen_epoch();
+    pty.draw(b"\x1b[2;1H");
+    for byte in history.lines().next().unwrap().as_bytes().chunks(1) {
+        pty.draw(byte);
+    }
+    assert_eq!(pty.screen.screen_epoch(), epoch);
+    assert!(is_limit_state(ScreenView::read(&pty).classification).is_some());
+}
+
+fn codex_refusal_with_an_unchanged_mark(history: &str, update: &[u8]) {
+    let (mut pty, _reader, written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    pty.opening_history = Some((0, 0));
+    pty.draw(history.as_bytes());
+    assert!(ScreenView::read(&pty).at_empty_prompt);
+    assert!(pty.send_turn_if(b"\r", || true).unwrap());
+    assert_eq!(written.text(), "\r");
+    assert!(is_limit_state(ScreenView::read(&pty).classification).is_none());
+    pty.draw(update);
+    assert!(is_limit_state(classify(to_vt_provider(pty.provider), &pty.screen)).is_some());
+    assert!(is_limit_state(ScreenView::read(&pty).classification).is_some());
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_accepts_a_new_refusal_body_after_a_worker_turn() {
+    codex_refusal_with_an_unchanged_mark(
+        vapor_vt::samples::CODEX_USAGE_LIMIT,
+        b"\x1b[1;3H\x1b[KYou've hit your usage limit. Try again at 5:42 PM.",
+    );
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_accepts_a_refusal_replacing_an_earlier_error() {
+    let history = vapor_vt::samples::CODEX_USAGE_LIMIT.replace(
+        "You’ve hit your usage limit. Try again at 3:13 PM.",
+        "Earlier error",
+    );
+    assert!(history.contains("■ Earlier error"));
+    codex_refusal_with_an_unchanged_mark(
+        &history,
+        b"\x1b[1;3H\x1b[KYou've hit your usage limit. Try again at 5:42 PM.",
+    );
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_accepts_a_changed_reset_time_on_the_original_row() {
+    codex_refusal_with_an_unchanged_mark(vapor_vt::samples::CODEX_USAGE_LIMIT, b"\x1b[1;45H5:42");
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_accepts_a_changed_reset_time_on_a_wrapped_row() {
+    let history = vapor_vt::samples::CODEX_USAGE_LIMIT.replace("Try again at ", "Try again at\r\n");
+    codex_refusal_with_an_unchanged_mark(&history, b"\x1b[2;1H5:42");
+}
+
+fn codex_updates_an_earlier_error(update: &str) {
+    let (mut pty, _reader, _written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    pty.opening_history = Some((0, 0));
+    let history =
+        vapor_vt::samples::CODEX_USAGE_LIMIT.replace("\x1b[H", "\x1b[H■ Earlier output\r\n");
+    pty.draw(history.as_bytes());
+    assert!(ScreenView::read(&pty).at_empty_prompt);
+    assert!(pty.send_turn_if(b"\r", || true).unwrap());
+    pty.draw(update.as_bytes());
+    assert!(is_limit_state(classify(to_vt_provider(pty.provider), &pty.screen)).is_some());
+    let view = ScreenView::read(&pty);
+    assert!(is_limit_state(view.classification).is_none());
+    assert!(!view.at_empty_prompt);
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_stays_old_after_scrolling_over_an_unrelated_error() {
+    codex_updates_an_earlier_error("\x1b[H■ Updated output\x1b[1S");
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_stays_old_when_an_identical_rewrite_is_on_another_row() {
+    codex_updates_an_earlier_error("\x1b[H■ You’ve hit your usage limit. Try again at 3:13 PM.");
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_stays_old_when_an_identical_rewrite_scrolls_away() {
+    codex_updates_an_earlier_error(
+        "\x1b[H■ You’ve hit your usage limit. Try again at 3:13 PM.\x1b[1S",
+    );
+}
+
+fn codex_repeats_refusal_before_rows_move(motion: &str) {
+    let history =
+        vapor_vt::samples::CODEX_USAGE_LIMIT.replace("\x1b[H", "\x1b[H■ Earlier output\r\n");
+    let update = format!("\x1b[2;1H■ You’ve hit your usage limit. Try again at 3:13 PM.{motion}");
+    codex_refusal_with_an_unchanged_mark(&history, update.as_bytes());
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_accepts_a_repeated_refusal_that_scrolls_but_stays_visible() {
+    codex_repeats_refusal_before_rows_move("\x1b[1S");
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_keeps_the_fresh_refusal_after_an_earlier_duplicate_scrolls_away() {
+    codex_repeats_refusal_before_rows_move(
+        "\x1b[H■ You’ve hit your usage limit. Try again at 3:13 PM.\x1b[1S",
+    );
+    // Recycling the first row repeatedly must not displace a visible copy.
+    let mut repaint =
+        "\x1b[H\x1b[2K■ You’ve hit your usage limit. Try again at 3:13 PM.".repeat(200);
+    repaint.push_str("\x1b[1S");
+    codex_repeats_refusal_before_rows_move(&repaint);
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_accepts_a_repeated_refusal_before_a_row_insert_below_it() {
+    codex_repeats_refusal_before_rows_move("\x1b[10;1H\x1b[L");
+}
+
+fn codex_turn_in_split_panes(left: &str, right: &str) -> LivePty {
+    let (mut pty, _reader, _written, _pace) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    pty.account.provider = ProviderKind::Codex;
+    pty.screen = VtScreen::new(24, 122, 0);
+    pty.opening_history = Some((0, 0));
+    for (a, b) in [
+        (left, right),
+        ("", ""),
+        ("» Ask Codex to do anything", "›"),
+        ("", ""),
+        (
+            "  GPT-6.3 Astra max · ~/src/demo · Main [default]",
+            "  GPT-6.3 Astra max · ~/src/demo · Side",
+        ),
+        ("  ← for agents · ? for shortcuts · ⌃/ for side", ""),
+    ] {
+        pty.draw(format!("{a:60}│{b}\r\n").as_bytes());
+    }
+    assert!(ScreenView::read(&pty).at_empty_prompt);
+    assert!(pty.send_turn_if(b"\r", || true).unwrap());
+    pty
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_ignores_updates_in_the_other_pane_on_the_same_row() {
+    let notice = "■ You’ve hit your usage limit. Try again at 3:13 PM.";
+    let other = "■ Earlier error";
+    for (left, right, update, reset) in [(notice, other, 62, 45), (other, notice, 1, 106)] {
+        let mut pty = codex_turn_in_split_panes(left, right);
+        pty.draw(format!("\x1b[1;{update}H■ Updated error").as_bytes());
+        let view = ScreenView::read(&pty);
+        assert!(is_limit_state(view.classification).is_none());
+        assert!(!view.at_empty_prompt);
+        pty.draw(format!("\x1b[1;{reset}H5:42").as_bytes());
+        assert!(is_limit_state(ScreenView::read(&pty).classification).is_some());
+    }
+}
+
+// [limit.switch]
+#[test]
+fn codex_history_accepts_an_identical_refusal_in_a_different_pane() {
+    let notice = "■ You’ve hit your usage limit. Try again at 3:13 PM.";
+    let mut pty = codex_turn_in_split_panes("■ Earlier error", notice);
+    pty.draw("\x1b[1;3HYou’ve hit your usage limit. Try again at 3:13 PM.".as_bytes());
+    assert_eq!(
+        vapor_vt::codex_limit_notices_at_width(&pty.screen.visible_lines(), pty.screen.cols())
+            .map(|item| item.map(|n| n.text)),
+        [Some(notice.to_owned()), Some(notice.to_owned())]
+    );
+    assert!(is_limit_state(ScreenView::read(&pty).classification).is_some());
 }
 
 #[test]
