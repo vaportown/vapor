@@ -320,6 +320,7 @@ impl Bed {
 
     fn answer(&mut self, next: Secs, done: bool, actions: Vec<Act>) {
         let answer = ManagerAnswer {
+            totals: Some(Default::default()),
             status: "It goes on.".into(),
             next_check: String::new(),
             done,
@@ -454,6 +455,7 @@ fn a_turn_never_marks_a_gap_in_the_log_as_read() {
         ..bed.view()
     };
     let answer = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "Waiting.".into(),
         next_check: String::new(),
         done: false,
@@ -508,6 +510,7 @@ fn a_later_worker_result_cannot_replace_the_one_the_manager_read() {
         ..bed.view()
     };
     let answer = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "Noted.".into(),
         next_check: String::new(),
         done: false,
@@ -1671,6 +1674,7 @@ fn a_status_has_no_password() {
     let mut bed = Bed::new();
     bed.wait(120);
     let answer = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "It runs with TOKEN=hunter2.".into(),
         next_check: String::new(),
         done: false,

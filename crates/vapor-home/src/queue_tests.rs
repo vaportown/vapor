@@ -4436,6 +4436,39 @@ fn finished_mission(result: &str) -> Need {
     }
 }
 
+// [missions.stop] In the queue a long, dated report should not bury
+// a repair accepted since the report was written.
+#[test]
+fn mission_result_shows_current_ownership_before_a_long_report() {
+    let mut result = finished_mission("");
+    result.from = "Audit upload recovery across account and network changes".into();
+    result.text = format!(
+        "{}\n{}",
+        vapor_core::missions::stop::COMPLETION_TITLE,
+        "The audit examined the upload. ".repeat(50)
+    );
+    result.detail = Some(
+        "Current findings · 3 unassigned, 15 open · 2 P0, 16 P1 pending\nOwner m-fix · working\n4 deferred, 2 verified".into(),
+    );
+    for cols in [40, 60, 80, 122, 219] {
+        let mut screen = at_the_queue((cols, 27), feed([result.clone()]));
+        let frame = screen.frame();
+        let text = spots(frame)
+            .map(|s| says(&s.what))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(place(frame, "Brief complete").is_some(), "{cols}: {text}");
+        assert!(text.contains("3 unassigned"), "{cols}: {text}");
+        assert!(text.contains("2 P0"), "{cols}: {text}");
+        let owner = text.find("Owner m-fix · working");
+        let report = text.find("The manager marked");
+        assert!(
+            owner.is_some_and(|a| report.is_none_or(|b| a < b)),
+            "{cols}: {text}"
+        );
+    }
+}
+
 // [missions.chat] [queue.first] [screen.widths] [screen.tap]
 #[test]
 fn a_finished_mission_distinguishes_a_later_idle_chat_from_the_result() {
@@ -4538,7 +4571,7 @@ fn a_dialog_and_a_result_are_not_two_questions() {
         queue.changed(&home, &cx(width));
         let after = draw(&queue, &home, width);
         assert!(
-            after.contains("✓ Verify DNS") && !after.contains("Redis"),
+            after.contains("○ Verify DNS") && !after.contains("Redis"),
             "{after}"
         );
     }
@@ -4799,7 +4832,7 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
         };
         queue.enter(From::Above, &home, &view);
         let rendered = drawn(queue.lines(&home, &view));
-        assert!(rendered.contains("✓ Verify DNS"), "{width}: {rendered}");
+        assert!(rendered.contains("○ Verify DNS"), "{width}: {rendered}");
         assert!(rendered.contains("Mission finished"), "{width}: {rendered}");
         assert!(rendered.contains("[Archive]"), "{width}: {rendered}");
         assert!(rendered.contains("Keep paused"), "{width}: {rendered}");

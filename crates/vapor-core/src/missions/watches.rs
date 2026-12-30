@@ -577,7 +577,13 @@ impl Work<'_> {
 impl Manager {
     pub(super) fn supervision(&self) -> Option<&'static str> {
         let state = &self.watches;
-        if state.rules.values().any(|w| w.once) {
+        if self
+            .findings
+            .values()
+            .any(|f| f.state == vapor_proto::missions::Disposition::Open)
+        {
+            Some("An open finding needs verification or a reason to defer it.")
+        } else if state.rules.values().any(|w| w.once) {
             Some("Waiting for a one-time check.")
         } else if state.objectives.values().any(Objective::open) {
             Some("An objective needs evidence or another step.")

@@ -1095,7 +1095,7 @@ pub enum MissionState {
         until: Option<Secs>,
     },
     Working,
-    /// The manager found the brief met. It still checks, less often.
+    /// The manager marked the brief complete. A next check means it keeps checking.
     Done,
     /// Nothing is running. The manager looks again at `Mission::next_check`.
     Resting,
@@ -1131,6 +1131,15 @@ pub enum ReportPause {
     Limited,
 }
 
+/// [missions.stop] A link names the destination independently of the
+/// words on screen. The reader never has to parse a mission title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingLine {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mission {
     pub id: String,
@@ -1141,6 +1150,9 @@ pub struct Mission {
     /// The manager's latest line on how the work is going.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status: String,
+    /// Outstanding counts, current findings, then linked missions. The command has individual evidence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<FindingLine>,
     /// Always present while a mission is active. That is what keeps it from stopping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_check: Option<Secs>,

@@ -681,6 +681,7 @@ fn apply_mutation(home: &mut Home, m: &HomeMutation) {
                     chat: None,
                     workers: Vec::new(),
                     waiting: Vec::new(),
+                    findings: Vec::new(),
                     log: Vec::new(),
                     updated: u64::from(r),
                     code: String::new(),

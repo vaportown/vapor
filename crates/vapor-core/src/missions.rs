@@ -18,6 +18,7 @@
 //! 2. A worker never runs twice. An opening is stored before a pane is asked for. A pane that
 //!    doesn't come is stopped for good before there is another opening.
 
+pub mod findings;
 mod limit;
 pub mod pacing;
 pub mod recovery;
@@ -112,6 +113,9 @@ pub struct Manager {
     pub pace: pacing::Pace,
     pub wake: wake::Wake,
     pub watches: watches::State,
+    pub findings: vapor_proto::missions::Findings,
+    /// Counts the manager reported before it could record each finding.
+    pub expected_findings: Option<vapor_proto::missions::FindingTotals>,
     /// Recent questions and redacted answers, scoped to the brief and folder.
     pub decisions: Vec<recovery::Decision>,
     /// The first turn imported older manager answers within this brief.
@@ -174,7 +178,7 @@ impl Serialize for Manager {
         let mut row = serializer.serialize_map(None)?;
         macro_rules! fields {
             ($($name:ident),* $(,)?) => {{
-                let Self { turns, watches, decisions, read_ahead, scheduled_results, $($name,)* } = self;
+                let Self { turns, watches, findings, expected_findings, decisions, read_ahead, scheduled_results, $($name,)* } = self;
                 $(row.serialize_entry(stringify!($name), $name)?;)*
                 // A log cutoff survives removing the last rule. It grants no
                 // authority and does not require an observer-aware scheduler.
@@ -187,7 +191,15 @@ impl Serialize for Manager {
                     row.serialize_entry("watches", watches)?;
                     vapor_proto::missions::TurnCount::Watched { watched: *turns }
                 };
-                row.serialize_entry("turns", &count)?;
+                if findings.is_empty() && expected_findings.is_none() {
+                    row.serialize_entry("turns", &count)?;
+                } else {
+                    row.serialize_entry("findings", findings)?;
+                    if let Some(expected) = expected_findings {
+                        row.serialize_entry("expected_findings", expected)?;
+                    }
+                    row.serialize_entry("turns", &vapor_proto::missions::TurnCount::Findings { findings: *turns })?;
+                }
                 if !decisions.is_empty() {
                     row.serialize_entry("decisions", decisions)?;
                 }
@@ -1426,6 +1438,7 @@ impl<'a> View<'a> {
         // [missions.stop] A failed stop can already have unfinished work. Only a
         // new assignment retires its Archive action. A repeated rule adds no line.
         let assigned = match act {
+            Act::Finding { state, .. } => *state == vapor_proto::missions::Disposition::Open,
             Act::Start { .. } | Act::Tell { .. } | Act::Wait { .. } => true,
             Act::Track { key, .. } => work
                 .step
@@ -2712,6 +2725,9 @@ impl<'a> Work<'a> {
             return Err(format!("More than {MAX_ACTIONS} actions."));
         }
         for (i, act) in answer.actions.iter().enumerate() {
+            if matches!(act, Act::CorrectCount { .. }) && answer.totals.is_none() {
+                return Err("Give the corrected P0 and P1 totals.".into());
+            }
             // Storage withdraws old questions before opening new ones. A
             // later withdrawal cancels this ask, including its log entry.
             if let Act::Ask { key, .. } = act
@@ -2734,8 +2750,12 @@ impl<'a> Work<'a> {
             .done
             .then(|| self.step.manager.supervision())
             .flatten();
-        let status = held.map_or(status, String::from);
-        self.step.done = answer.done && held.is_none();
+        // [missions.stop] A turn holds at most twelve actions. Preserve a
+        // partial batch and ask for the missing records before auto-stop.
+        let missing = self.step.manager.reconcile(answer);
+        let recount = held.is_none() && missing.is_some();
+        let status = held.map(str::to_owned).or(missing).unwrap_or(status);
+        self.step.done = answer.done && held.is_none() && !recount;
         let blocked = self.block_unverified_completion();
         if !blocked {
             if status != mission.status_line {
@@ -2772,7 +2792,7 @@ impl<'a> Work<'a> {
         if mission.auto_stop.is_some() && !self.step.done {
             manager.stop.checks = manager.stop.checks.saturating_add(1);
         }
-        manager.look_at = Some(if blocked {
+        manager.look_at = Some(if blocked || recount {
             now + 5 * MINUTE
         } else if self.step.done {
             now + DONE[(before as usize).min(DONE.len() - 1)] * DAY
@@ -2791,6 +2811,7 @@ impl<'a> Work<'a> {
             manager.wake.judging = false;
             if answer.actions.is_empty()
                 && !blocked
+                && !recount
                 && let Some(next_run) = self.step.run_at
             {
                 let earlier = next.max(now.saturating_add(5 * MINUTE));
@@ -2818,6 +2839,34 @@ impl<'a> Work<'a> {
             found.ok_or_else(|| format!("This mission has no worker {name}."))
         };
         match act {
+            Act::CorrectCount { reason } => {
+                let line = self.step.manager.correct_count(by, reason)?;
+                self.line(by.clone(), EntryKind::Decision, line, None);
+            }
+            Act::Finding {
+                key,
+                priority,
+                title,
+                state,
+                detail,
+            } => {
+                let line = self.step.manager.record_finding(
+                    by,
+                    key,
+                    *priority,
+                    title.as_deref(),
+                    *state,
+                    detail,
+                )?;
+                if let Some(line) = line {
+                    if *by != Author::Manager && *state == vapor_proto::missions::Disposition::Open
+                    {
+                        self.step.manager.look_at = Some(self.view.now);
+                        self.step.manager.watches.quiet = false;
+                    }
+                    self.line(by.clone(), EntryKind::Decision, line, None);
+                }
+            }
             Act::Watch { .. }
             | Act::Wait { .. }
             | Act::Track { .. }

@@ -27,6 +27,99 @@ fn start(db: &VaporStore, key: &str) -> MissionRecord {
     db.create_mission(&new, NOW).unwrap().0
 }
 
+// [missions.stop] A crash between the receipt and the accepting mission's
+// decision must leave both rows and the source report unchanged.
+#[test]
+fn finding_handoff_rolls_back_both_rows_and_preserves_pauses() {
+    let db = store();
+    let source = start(&db, "audit").id;
+    let target = start(&db, "repairs").id;
+    let previous = start(&db, "previous").id;
+    for id in [&source, &target, &previous] {
+        db.set_mission(HOST, id, MissionAct::Pause, NOW).unwrap();
+    }
+    let snapshot = || db.list_missions(None, 10).unwrap();
+    let before = snapshot();
+    db.write_missions(|c| {
+        c.exec_batch(
+            "CREATE TEMP TRIGGER stop_take BEFORE INSERT ON mission_log
+         WHEN NEW.author='person' AND NEW.kind='decision'
+         BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+    })
+    .unwrap();
+    let accept = || {
+        db.take_findings(
+            &source,
+            &target,
+            Some(&previous),
+            Author::Person,
+            NOW + 1,
+            |_, _, _| {
+                Ok(Some(Handoff {
+                    previous: Some(r#"{"turns":3}"#.into()),
+                    source: r#"{"turns":1}"#.into(),
+                    target: r#"{"turns":2}"#.into(),
+                    keys: vec!["case-1".into()],
+                }))
+            },
+        )
+    };
+    assert!(accept().unwrap_err().contains("interrupted"));
+    assert_eq!(snapshot(), before);
+    db.write_missions(|c| c.exec_batch("DROP TRIGGER stop_take"))
+        .unwrap();
+    assert!(accept().unwrap());
+    for row in &snapshot() {
+        assert_eq!(row.mission.status, Status::Paused);
+        assert!(row.mission.check_at.is_none());
+        assert!(
+            row.mission.revision
+                > before
+                    .iter()
+                    .find(|r| r.mission.id == row.mission.id)
+                    .unwrap()
+                    .mission
+                    .revision
+        );
+        assert!(row.log.last().unwrap().text.contains("case-1"));
+    }
+}
+
+// [missions.stop] An active owner may have backed off for several days.
+// Accepting a repair asks for a fresh look without moving a schedule.
+#[test]
+fn a_finding_brings_forward_only_the_active_owners_check() {
+    let db = store();
+    let source = start(&db, "audit").id;
+    let target = start(&db, "repair").id;
+    db.set_mission(HOST, &source, MissionAct::Pause, NOW)
+        .unwrap();
+    db.write_missions(|conn| {
+        conn.execute_cached(
+            "UPDATE missions SET check_at=?2 WHERE id=?1",
+            &[target.as_str().into(), (NOW + 86_400).into()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let before = db.mission_record(&target).unwrap().unwrap();
+    db.take_findings(&source, &target, None, Author::Chat, NOW + 1, |_, _, _| {
+        Ok(Some(Handoff {
+            previous: None,
+            source: "{}".into(),
+            target: "{}".into(),
+            keys: vec!["retry".into()],
+        }))
+    })
+    .unwrap();
+    let after = db.mission_record(&target).unwrap().unwrap();
+    assert_eq!(after.status, Status::Active);
+    assert_eq!(after.check_at, Some(NOW + 1));
+    assert_eq!(after.run_at, before.run_at);
+    assert_eq!(db.mission_record(&source).unwrap().unwrap().check_at, None);
+}
+
 // [missions.start-once] Fail between the schedule and the first log entry.
 #[test]
 fn shepherd_mission_rolls_back_the_whole_start_if_the_effort_cannot_be_saved() {
@@ -3984,6 +4077,68 @@ fn removing_auto_stop_preserves_pending_waits_and_evidence() {
     assert_eq!(after.mission.auto_stop, None);
     assert_eq!(after.mission.limit, Some(100));
     assert_eq!(after.manager, before.manager);
+}
+
+// [missions.stop] A plan change must not make a mission look readable
+// to a scheduler that does not know about open findings.
+#[test]
+fn replacement_plans_keep_findings_and_their_version_marker() {
+    let db = store();
+    let m = start(&db, "handoff").id;
+    let mut held = step(&db.mission_record(&m).unwrap().unwrap());
+    let original = serde_json::json!({
+        "turns":{"findings":7},
+        "findings":{"upload":{"priority":"P1","state":"open","title":"Retry","detail":"Check run 12."}}
+    });
+    held.manager = original.to_string();
+    assert!(db.step_mission(HOST, &held, NOW).unwrap());
+    // [missions.stop] Either order of accepting a repair and removing
+    // the manager must keep the repair with a manager that can check it.
+    let notify = Edit {
+        plan: Some(Plan {
+            github_run: Some("example/upload#12".into()),
+            notify_only: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let before = db.list_missions(Some(&m), 10).unwrap();
+    let error = db
+        .edit_mission(&m, &notify, Author::Person, None, NOW + 1)
+        .unwrap_err();
+    assert!(error.contains("findings"), "{error}");
+    assert_eq!(before, db.list_missions(Some(&m), 10).unwrap());
+    let edit = Edit {
+        plan: Some(Plan {
+            report_at: Some(NOW + 600),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for (n, change) in [
+        edit,
+        Edit {
+            plan: Some(Plan::default()),
+            ..Default::default()
+        },
+    ]
+    .iter()
+    .enumerate()
+    {
+        db.edit_mission(&m, change, Author::Person, None, NOW + n as u64 + 1)
+            .unwrap();
+        let saved = db.managed_mission(&m).unwrap().unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+        assert_eq!(state["turns"], original["turns"]);
+        assert_eq!(state["findings"], original["findings"]);
+    }
+    let mut finished = step(&db.mission_record(&m).unwrap().unwrap());
+    let mut verified = original;
+    verified["findings"]["upload"]["state"] = "verified".into();
+    finished.manager = verified.to_string();
+    assert!(db.step_mission(HOST, &finished, NOW + 3).unwrap());
+    db.edit_mission(&m, &notify, Author::Person, None, NOW + 4)
+        .unwrap();
 }
 
 // [missions.turn] Changing the report time cannot replay consumed observations.

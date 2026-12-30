@@ -37,6 +37,317 @@ async fn new_mission(state: &DaemonState, key: &str) -> String {
     }
 }
 
+// [missions.stop] Exercise the public requests through the daemon and
+// retry a lost acceptance after a different mission tries to claim the key.
+#[tokio::test]
+async fn a_report_links_to_one_owner_without_starting_or_reopening_work() {
+    use wire::{Disposition, Priority};
+    let (_home, state) = state();
+    let source = new_mission(&state, "report").await;
+    let owner = new_mission(&state, "fix").await;
+    let other = new_mission(&state, "other").await;
+    let (_, chat) = session(&state, "fix-chat", Some((&owner, Role::Chat))).await;
+    let (_, worker) = session(&state, "fix-w1", Some((&owner, Role::Worker))).await;
+    let finding = |mission: &String, state, detail: &str| Request::Arrange {
+        mission: Some(mission.clone()),
+        action: Act::Finding {
+            key: "restart".into(),
+            title: Some("Resume the upload".into()),
+            priority: Some(Priority::P1),
+            state,
+            detail: detail.into(),
+        },
+    };
+    let add = finding(&source, Disposition::Reported, "Reproduce with one retry.");
+    assert!(matches!(
+        ask(&state, "person", &add).await,
+        Said::Mission { .. }
+    ));
+    for mission in [&source, &owner] {
+        let pause = Request::Set {
+            mission: Some(mission.clone()),
+            act: MissionAct::Pause,
+        };
+        assert!(matches!(
+            ask(&state, "person", &pause).await,
+            Said::Mission { .. }
+        ));
+    }
+    let accept = |mission: &String, keys: &[&str]| Request::Take {
+        mission: Some(mission.clone()),
+        from: source.clone(),
+        replace_owner: None,
+        keys: keys.iter().map(|s| (*s).into()).collect(),
+    };
+    let take = accept(&owner, &["restart"]);
+    for (actor, request) in [
+        (&worker[..], &take),
+        (&chat, &accept(&other, &["restart"])),
+        ("person", &accept(&owner, &["restart", "missing"])),
+    ] {
+        assert!(matches!(
+            ask(&state, actor, request).await,
+            Said::Refused { .. }
+        ));
+    }
+    let Said::Mission { mission: taken } = ask(&state, &chat, &take).await else {
+        panic!()
+    };
+    assert_eq!(taken.state, MissionState::Paused);
+    assert_eq!(taken.findings["restart"].state, Disposition::Open);
+    assert_eq!(taken.findings["restart"].from.as_ref(), Some(&source));
+    assert!(taken.mission.check_at.is_none());
+    let conflict = accept(&other, &["restart"]);
+    assert!(matches!(
+        ask(&state, "person", &conflict).await,
+        Said::Refused { .. }
+    ));
+    let verified = finding(
+        &owner,
+        Disposition::Verified,
+        "One upload after restart in run 31.",
+    );
+    let Said::Mission { mission: done } = ask(&state, &chat, &verified).await else {
+        panic!()
+    };
+    assert_eq!(
+        ask(&state, &chat, &take).await,
+        Said::Mission { mission: done }
+    );
+    let show = Request::Show {
+        mission: Some(source.clone()),
+        log: 0,
+    };
+    let Said::Mission { mission: report } = ask(&state, "person", &show).await else {
+        panic!()
+    };
+    assert_eq!(report.state, MissionState::Paused);
+    assert_eq!(report.findings["restart"].to.as_ref(), Some(&owner));
+    assert_eq!(report.findings["restart"].state, Disposition::Verified);
+    assert!(report.findings["restart"].detail.contains("run 31"));
+    let transfer = Request::Take {
+        mission: Some(other.clone()),
+        from: source.clone(),
+        replace_owner: Some(owner.clone()),
+        keys: vec!["restart".into()],
+    };
+    // A verified finding is not waiting for a new owner.
+    assert!(matches!(
+        ask(&state, "person", &transfer).await,
+        Said::Refused { .. }
+    ));
+    let reopen = finding(&owner, Disposition::Open, "Run 32 exposed a second retry.");
+    assert!(matches!(
+        ask(&state, &chat, &reopen).await,
+        Said::Mission { .. }
+    ));
+    let (_, other_chat) = session(&state, "other-chat", Some((&other, Role::Chat))).await;
+    assert!(matches!(
+        ask(&state, &other_chat, &transfer).await,
+        Said::Refused { .. }
+    ));
+    let set_owner = |act| Request::Set {
+        mission: Some(owner.clone()),
+        act,
+    };
+    assert!(matches!(
+        ask(&state, "person", &set_owner(MissionAct::Resume)).await,
+        Said::Mission { .. }
+    ));
+    assert!(matches!(
+        ask(&state, "person", &transfer).await,
+        Said::Refused { .. }
+    ));
+    assert!(matches!(
+        ask(&state, "person", &set_owner(MissionAct::Pause)).await,
+        Said::Mission { .. }
+    ));
+    // Accepting new work while paused for a report must expire the
+    // previous Resume action without removing the report deadline.
+    pause_for_report(&state, &other);
+    let before = state
+        .vapor_store()
+        .unwrap()
+        .mission_record(&other)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.status, Status::Paused);
+    let Said::Mission { mission: moved } = ask(&state, "person", &transfer).await else {
+        panic!()
+    };
+    assert_eq!(moved.state, MissionState::Paused);
+    assert!(moved.mission.check_at.is_none());
+    assert!(moved.mission.revision > before.revision);
+    assert!(
+        act(
+            &state,
+            other.clone(),
+            MissionAct::ResumeAfterReport {
+                revision: before.revision
+            }
+        )
+        .await
+        .is_err()
+    );
+    let screen = read(&state, &[], &[]);
+    let card = screen.iter().find(|m| m.id == other).unwrap();
+    assert_eq!(
+        card.report_pause,
+        Some(vapor_proto::home::ReportPause::Resume {
+            revision: moved.mission.revision
+        })
+    );
+    assert_eq!(moved.findings["restart"].from.as_ref(), Some(&source));
+    assert!(moved.findings["restart"].detail.contains("Run 32"));
+    assert_eq!(
+        ask(&state, "person", &transfer).await,
+        Said::Mission { mission: moved }
+    );
+    assert!(matches!(
+        ask(&state, &chat, &verified).await,
+        Said::Refused { .. }
+    ));
+    assert!(matches!(
+        ask(&state, &chat, &take).await,
+        Said::Refused { .. }
+    ));
+    let Said::Mission { mission: previous } = ask(
+        &state,
+        "person",
+        &Request::Show {
+            mission: Some(owner.clone()),
+            log: 0,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(previous.findings["restart"].state, Disposition::Transferred);
+    assert_eq!(previous.findings["restart"].to.as_ref(), Some(&other));
+    let verify = finding(
+        &other,
+        Disposition::Verified,
+        "Run 33 passed after recovery.",
+    );
+    assert!(matches!(
+        ask(&state, &other_chat, &verify).await,
+        Said::Mission { .. }
+    ));
+    let Said::Mission { mission: report } = ask(&state, "person", &show).await else {
+        panic!()
+    };
+    assert_eq!(report.findings["restart"].to.as_ref(), Some(&other));
+    assert_eq!(report.findings["restart"].state, Disposition::Verified);
+    assert!(report.findings["restart"].detail.contains("Run 33"));
+    assert!(matches!(
+        ask(&state, "person", &add).await,
+        Said::Refused { .. }
+    ));
+}
+
+// [missions.stop] Older archives can supply evidence even when the list
+// omits them. A missing or inconsistent receipt must never supply it.
+#[tokio::test]
+async fn a_report_links_to_evidence_beyond_the_visible_archives() {
+    use wire::{Disposition, Finding, Priority};
+    let (_home, state) = state();
+    let owner = new_mission(&state, "old").await;
+    let mut listed = state
+        .vapor_store()
+        .unwrap()
+        .list_missions(Some(&owner), 0)
+        .unwrap()
+        .remove(0);
+    listed.mission.status = Status::Archived;
+    listed.manager = Manager {
+        expected_findings: Some(wire::FindingTotals { p0: 3, p1: 21 }),
+        ..Default::default()
+    }
+    .json();
+    let (partial, _) = on_the_screen(&listed, &[], &[], str::to_string);
+    assert!(partial.findings[0].text.contains("3 P0 and 21 P1"));
+    let sent = Finding {
+        priority: Priority::P1,
+        title: "Duplicate upload".into(),
+        state: Disposition::Reported,
+        detail: "Retry once.".into(),
+        from: None,
+        to: Some(owner.clone()),
+    };
+    let mut reports = findings::Reports::default();
+    reports.remember(
+        "audit",
+        MissionState::Done,
+        [("retry".into(), sent.clone())].into(),
+    );
+    let owned = Finding {
+        from: Some("audit".into()),
+        to: None,
+        state: Disposition::Verified,
+        detail: "One upload after retry.".into(),
+        ..sent.clone()
+    };
+    let receipt = |item| {
+        Manager {
+            findings: [("retry".into(), item)].into(),
+            ..Default::default()
+        }
+        .json()
+    };
+    for saved in [
+        "{".to_owned(),
+        receipt(Finding {
+            priority: Priority::P2,
+            ..owned.clone()
+        }),
+        receipt(Finding {
+            title: "Other upload".into(),
+            ..owned.clone()
+        }),
+        receipt(Finding {
+            from: None,
+            ..owned.clone()
+        }),
+    ] {
+        listed.manager = saved;
+        reports.include_archives(&[&listed]);
+        let (items, links) = reports.for_mission("audit");
+        assert_eq!(items["retry"].state, Disposition::Open);
+        assert!(items["retry"].detail.contains("unavailable"));
+        assert!(links.is_empty());
+        assert!(reports.summary("audit")[1].mission.is_none());
+    }
+    listed.manager = receipt(owned.clone());
+    reports.include_archives(&[&listed]);
+    let (items, links) = reports.for_mission("audit");
+    assert_eq!(items["retry"].state, Disposition::Verified);
+    assert_eq!(items["retry"].detail, owned.detail);
+    assert_eq!(links[&owner], MissionState::Archived);
+    assert_eq!(reports.summary("audit")[1].mission.as_ref(), Some(&owner));
+    // The queue can show three lines. Keep the open work and its owner
+    // together before listing earlier outcomes.
+    let mut mixed = wire::Findings::from([("retry".into(), sent.clone())]);
+    mixed.insert(
+        "lost".into(),
+        Finding {
+            priority: Priority::P0,
+            title: "Upload lost".into(),
+            state: Disposition::Reported,
+            to: None,
+            ..sent
+        },
+    );
+    reports.remember("audit", MissionState::Done, mixed);
+    let lines = reports.summary("audit");
+    assert_eq!(
+        lines[0].text,
+        "Current findings · 1 unassigned · 1 P0 pending"
+    );
+    assert_eq!(lines[1].mission.as_ref(), Some(&owner));
+    assert_eq!(lines[2].text, "1 verified");
+}
+
 /// Adds a session, and returns its ID and the token that its agent has.
 async fn session(state: &DaemonState, name: &str, of: Option<(&str, Role)>) -> (String, String) {
     session_at(state, name, of, 0).await
@@ -635,7 +946,7 @@ async fn an_unconfirmed_result_is_not_done_on_the_screen_or_in_the_cli() {
     listed.mission.status_line = "All done.".into();
     let (cli, _) = for_display(&listed, &[], &[]);
     assert!(!cli.done);
-    let row = on_the_screen(&listed, &[], &[], str::to_string);
+    let (row, _) = on_the_screen(&listed, &[], &[], str::to_string);
     assert_ne!(row.state, MissionState::Done);
     assert!(!row.status.contains("All done."));
     assert_eq!(listed.mission.status_line, "All done.");
@@ -697,7 +1008,7 @@ async fn a_mission_at_its_limit_says_until_when() {
         manager: full.to_string(),
         log: Vec::new(),
     };
-    let shows = |listed: &Listed| on_the_screen(listed, &[], &[], |id| id.into());
+    let shows = |listed: &Listed| on_the_screen(listed, &[], &[], |id| id.into()).0;
     let mission = shows(&listed);
     assert_eq!(mission.limit, Some(1_500));
     assert_eq!(mission.state, MissionState::WaitingForUsage { until });
@@ -740,6 +1051,7 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
         let step = match answer.take() {
             Some(next) => {
                 let answer = ManagerAnswer {
+                    totals: Some(Default::default()),
                     status: "Fine.".into(),
                     next_check: String::new(),
                     done: false,
@@ -776,11 +1088,7 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
     }
 }
 
-// [missions.stop] Only a person looking at this report can remove its deadline.
-#[tokio::test]
-async fn resume_after_report_rechecks_the_caller_and_the_plan() {
-    let (_home, state) = state();
-    let id = new_mission(&state, "report").await;
+fn pause_for_report(state: &DaemonState, id: &str) {
     let db = state.vapor_store().unwrap();
     let at = DaemonState::now_secs() - 1;
     let edit = Edit {
@@ -795,9 +1103,18 @@ async fn resume_after_report_rechecks_the_caller_and_the_plan() {
         }),
         ..Default::default()
     };
-    db.edit_mission(&id, &edit, Author::Person, None, at - 120)
+    db.edit_mission(id, &edit, Author::Person, None, at - 120)
         .unwrap();
-    assert_eq!(look(&db, &id, at, None), 0);
+    assert_eq!(look(&db, id, at, None), 0);
+}
+
+// [missions.stop] Only a person looking at this report can remove its deadline.
+#[tokio::test]
+async fn resume_after_report_rechecks_the_caller_and_the_plan() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "report").await;
+    pause_for_report(&state, &id);
+    let db = state.vapor_store().unwrap();
     let (_, chat) = session(&state, "chat", Some((&id, Role::Chat))).await;
     let report = db.mission_record(&id).unwrap().unwrap();
     assert_eq!(report.status, Status::Paused);
@@ -1198,7 +1515,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
             entry(Author::Worker, Some("run-7"), &long),
         ],
     };
-    let mission = on_the_screen(&listed, &[], &[], |id| format!("title of {id}"));
+    let (mission, _) = on_the_screen(&listed, &[], &[], |id| format!("title of {id}"));
     let by: Vec<_> = mission.log.iter().map(|l| l.by.as_str()).collect();
     assert_eq!(by, ["Worker", "Worker 2", "title of m-2"], "newest first");
     for (text, most) in [
@@ -1212,7 +1529,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
     // An archived mission sends less.
     listed.mission.status = Status::Archived;
     listed.log.extend(listed.log.clone());
-    let mission = on_the_screen(&listed, &[], &[], |id| id.into());
+    let (mission, _) = on_the_screen(&listed, &[], &[], |id| id.into());
     assert_eq!(mission.brief.chars().count(), WORDS + 1);
     assert_eq!(mission.log.len(), 3);
 }
@@ -1242,6 +1559,14 @@ async fn a_chat_is_told_what_state_its_mission_is_in() {
     assert!(going.contains("- person: Go on.\n"), "{going}");
     act(&state, id.clone(), MissionAct::Pause).await.unwrap();
     assert!(prompt(&entries).contains(CHAT_PAUSED));
+    let mut completed = db.mission_record(&id).unwrap().unwrap();
+    completed.done = true;
+    completed.auto_stop = Some(Default::default());
+    let result = chat_prompt(&completed, &entries);
+    assert!(!result.contains(CHAT_PAUSED));
+    assert!(result.contains("marked the brief complete"));
+    assert!(result.contains("unassigned"));
+    assert!(result.contains("vapor mission take"));
 }
 
 /// The model that reads the log can be another one than the model that wrote it.
@@ -1697,7 +2022,7 @@ async fn a_worker_that_isnt_open_does_not_count_as_working() {
         ..Manager::default()
     };
     listed.manager = manager.json();
-    let row = on_the_screen(&listed, &sessions, &[], str::to_string);
+    let (row, _) = on_the_screen(&listed, &sessions, &[], str::to_string);
     assert_eq!(
         worker_state(&manager.workers[0], session_state(&sessions)),
         None
@@ -1706,7 +2031,7 @@ async fn a_worker_that_isnt_open_does_not_count_as_working() {
     assert!(row.workers.is_empty());
     manager.workers[0] = hire(Stage::Open);
     listed.manager = manager.json();
-    let row = on_the_screen(&listed, &sessions, &[], str::to_string);
+    let (row, _) = on_the_screen(&listed, &sessions, &[], str::to_string);
     assert!(row.waiting.is_empty());
     assert_eq!(
         worker_state(&manager.workers[0], session_state(&sessions)),
@@ -1812,6 +2137,7 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         };
         let step = if let (Some(turn_id), Some((status, done))) = (turn, answer) {
             let reply = ManagerAnswer {
+                totals: Some(Default::default()),
                 status: status.into(),
                 next_check: String::new(),
                 done,
@@ -1909,6 +2235,55 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         assert_eq!(waiting[0].id, question.id);
     }
 
+    // [missions.stop] Add a finding to a report made before it had any
+    // records. Refresh the ownership without rewriting the saved notice.
+    let repair = new_mission(&state, "dns-followup").await;
+    let record = |mission: &str, state, detail: &str| Request::Arrange {
+        mission: Some(mission.into()),
+        action: Act::Finding {
+            key: "expiry".into(),
+            priority: Some(wire::Priority::P1),
+            title: Some("Cache outlives the record".into()),
+            state,
+            detail: detail.into(),
+        },
+    };
+    for (request, expected) in [
+        (
+            record(&id, wire::Disposition::Reported, "Check cache expiry."),
+            "1 unassigned",
+        ),
+        (
+            Request::Take {
+                mission: Some(repair.clone()),
+                from: id.clone(),
+                replace_owner: None,
+                keys: vec!["expiry".into()],
+            },
+            "1 open",
+        ),
+        (
+            record(&repair, wire::Disposition::Verified, "Run 42 passed."),
+            "1 verified",
+        ),
+    ] {
+        assert!(matches!(
+            ask(&state, "person", &request).await,
+            Said::Mission { .. }
+        ));
+        let screen = crate::home::read(&state);
+        let linked = screen.needs.iter().find(|n| n.id == notice.id).unwrap();
+        assert_eq!(linked.text, notice.text);
+        assert_eq!(linked.since, notice.since);
+        assert_eq!(linked.seen, notice.seen);
+        let detail = linked.detail.as_deref().unwrap();
+        assert!(detail.contains(expected), "{detail}");
+        assert_eq!(detail.contains(&repair), expected != "1 unassigned");
+        let original = screen.missions.iter().find(|m| m.id == id).unwrap();
+        assert_eq!(original.state, MissionState::Done);
+        assert_eq!(original.next_check, None);
+    }
+
     // Answering "Archive" (option 0) archives the mission atomically.
     crate::home::needs::answer(
         &state,
@@ -1968,6 +2343,7 @@ async fn auto_stop_create_edit_and_lifecycle_notices_work_end_to_end() {
         };
         let step = if let (Some(turn_id), Some((status, done))) = (turn, answer) {
             let reply = ManagerAnswer {
+                totals: Some(Default::default()),
                 status: status.into(),
                 next_check: String::new(),
                 done,

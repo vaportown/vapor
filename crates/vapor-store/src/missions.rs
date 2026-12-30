@@ -6,8 +6,11 @@
 //! Every function here is one transaction. The database itself refuses an active mission
 //! without a next check, because that check is what keeps a mission from stopping.
 
+mod findings;
 mod history;
 mod proposal;
+
+pub use findings::Handoff;
 
 use crate::VaporStore;
 use crate::notifications::{self, NotificationRow, Write};
@@ -1586,25 +1589,57 @@ impl VaporStore {
     /// One mission or every one, the one that changed last first, with the newest `lines` of
     /// each log.
     pub fn list_missions(&self, id: Option<&str>, lines: usize) -> Result<Vec<Listed>, String> {
+        self.linked_missions(id, lines, |_| Vec::new())
+    }
+
+    /// [missions.stop] Read both ends of each handoff at one revision
+    /// of the database. Only the requested mission needs its log.
+    pub fn linked_missions(
+        &self,
+        id: Option<&str>,
+        lines: usize,
+        links: impl FnOnce(&str) -> Vec<String>,
+    ) -> Result<Vec<Listed>, String> {
         let lines = i64::try_from(lines).unwrap_or(i64::MAX);
         self.read_missions(|conn| {
-            conn.query_cached(
-                &format!(
-                    "SELECT {COLUMNS} FROM missions WHERE ?1 IS NULL OR id=?1
+            let mut listed = conn
+                .query_cached(
+                    &format!(
+                        "SELECT {COLUMNS} FROM missions WHERE ?1 IS NULL OR id=?1
                      ORDER BY updated DESC,id"
-                ),
-                &[id.map(str::to_owned).into()],
-            )?
-            .iter()
-            .map(|row| {
-                let mission = listed_record(conn, row)?;
-                Ok(Listed {
-                    log: entries(conn, &mission.id, mission.last_line, lines)?,
-                    manager: manager_text(row, 19).to_owned(),
-                    mission,
+                    ),
+                    &[id.map(str::to_owned).into()],
+                )?
+                .iter()
+                .map(|row| {
+                    let mission = listed_record(conn, row)?;
+                    Ok(Listed {
+                        log: entries(conn, &mission.id, mission.last_line, lines)?,
+                        manager: manager_text(row, 19).to_owned(),
+                        mission,
+                    })
                 })
-            })
-            .collect()
+                .collect::<Result<Vec<_>, String>>()?;
+            if id.is_some()
+                && let Some(first) = listed.first()
+            {
+                for other in links(&first.manager) {
+                    if let Some(row) = conn
+                        .query_cached(
+                            &format!("SELECT {COLUMNS} FROM missions WHERE id=?1"),
+                            &[other.into()],
+                        )?
+                        .first()
+                    {
+                        listed.push(Listed {
+                            mission: listed_record(conn, row)?,
+                            manager: manager_text(row, 19).into(),
+                            log: Vec::new(),
+                        });
+                    }
+                }
+            }
+            Ok(listed)
         })
     }
 
@@ -1860,6 +1895,9 @@ impl VaporStore {
                 }
                 plan.check(now, every.is_some(), limit)?;
                 if plan_changed {
+                    if plan.notify_only {
+                        findings::check_notify_only(object)?;
+                    }
                     object.insert("plan".into(), serde_json::json!(plan));
                     object.remove("pace");
                     object.remove("wake");
@@ -1905,7 +1943,9 @@ impl VaporStore {
                 let previous_watched = object
                     .get("turns")
                     .is_some_and(|t| t.get("watched").is_some());
-                let turns = if !reset_watches && previous_watched {
+                let turns = if object.contains_key("findings") {
+                    vapor_proto::missions::TurnCount::Findings { findings: count }
+                } else if !reset_watches && previous_watched {
                     vapor_proto::missions::TurnCount::Watched { watched: count }
                 } else {
                     next.turns(count)

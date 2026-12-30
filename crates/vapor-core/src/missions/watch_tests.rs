@@ -520,6 +520,7 @@ fn a_signal_delivered_before_the_final_answer_wins_even_before_the_next_poll() {
         .unwrap();
     b.store(step);
     let obsolete = ManagerAnswer {
+        totals: Some(Default::default()),
         done: true,
         status: "No report received.".into(),
         next_check: String::new(),
@@ -655,6 +656,7 @@ fn a_chat_rebind_during_a_turn_survives_an_older_answer() {
     let (step, _) = b.view().act(&Author::Chat, &timer("review", 900)).unwrap();
     b.store(step);
     let obsolete = ManagerAnswer {
+        totals: Some(Default::default()),
         done: false,
         status: "Earlier review.".into(),
         next_check: String::new(),

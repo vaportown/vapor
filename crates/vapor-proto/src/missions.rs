@@ -12,6 +12,7 @@ use crate::home::{
 };
 use crate::verification::Requirement;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Whether Vapor keeps a mission going.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -276,6 +277,54 @@ impl Entry {
     }
 }
 
+/// [missions.stop] A report can name work outside its brief. Only an
+/// accepted repair holds the owner's completion open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    Reported,
+    Open,
+    Deferred,
+    Verified,
+    /// Only a receipt from the person can transfer an accepted repair.
+    Transferred,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Priority {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finding {
+    pub priority: Priority,
+    pub title: String,
+    pub state: Disposition,
+    /// A next step, reason for deferral, or verification evidence.
+    pub detail: String,
+    /// A link is written at both ends in the same transaction. Only the
+    /// receiving mission can change the disposition after accepting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+pub type Findings = BTreeMap<String, Finding>;
+
+/// [missions.stop] The manager counts its report independently of the
+/// entries it could fit in one answer. Include every disposition.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FindingTotals {
+    pub p0: u32,
+    pub p1: u32,
+}
+
 /// One thing that the manager, the chat, or the person asks Vapor to do.
 ///
 /// `session` is a worker's short name, such as `w2`.
@@ -296,6 +345,19 @@ pub enum Act {
         state: String,
         evidence: String,
         next: String,
+    },
+    Finding {
+        key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<Priority>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        state: Disposition,
+        detail: String,
+    },
+    /// Correct an earlier estimate. This never removes a recorded finding.
+    CorrectCount {
+        reason: String,
     },
     Signal {
         name: String,
@@ -345,6 +407,9 @@ pub struct ManagerAnswer {
     pub next_check: String,
     #[serde(default)]
     pub done: bool,
+    /// Required for completion. An older answer can still report progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totals: Option<FindingTotals>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<Act>,
 }
@@ -617,14 +682,25 @@ pub const PROGRESS_REPORT: &str = "progress-report";
 #[serde(untagged)]
 pub enum TurnCount {
     Ordinary(u64),
-    Planned { planned: u64 },
-    Watched { watched: u64 },
+    Planned {
+        planned: u64,
+    },
+    Watched {
+        watched: u64,
+    },
+    /// A scheduler that cannot track an open finding must leave it alone.
+    Findings {
+        findings: u64,
+    },
 }
 
 impl TurnCount {
     pub fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
         Ok(match Self::deserialize(d)? {
-            Self::Ordinary(n) | Self::Planned { planned: n } | Self::Watched { watched: n } => n,
+            Self::Ordinary(n)
+            | Self::Planned { planned: n }
+            | Self::Watched { watched: n }
+            | Self::Findings { findings: n } => n,
         })
     }
 }
@@ -851,6 +927,13 @@ impl Shepherd {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum Request {
+    Take {
+        mission: Option<String>,
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace_owner: Option<String>,
+        keys: Vec<String>,
+    },
     Arrange {
         mission: Option<String>,
         action: Act,
@@ -961,6 +1044,14 @@ pub enum Reply {
 /// A mission as the commands print it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shown {
+    /// Earlier counts that exceed the saved records, even after a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_findings: Option<FindingTotals>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub findings: Findings,
+    /// Current state of each linked mission that Vapor could read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, MissionState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Plan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
