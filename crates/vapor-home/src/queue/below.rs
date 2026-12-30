@@ -423,7 +423,7 @@ impl Below {
         }
         let cx = self.cx();
         if let Did::And(Then::Say(words)) = self.queue.reply_to(to, reply, &self.home, &cx) {
-            let stays = back.is_some_and(|back| self.on().is_none_or(|on| on == back));
+            let stays = back.is_some() && self.on() == back;
             self.said = Some((words, (!stays).then_some(self.now + READ)));
             // Then its form doesn't go on.
             if self.next.take().is_some() {
@@ -795,6 +795,8 @@ impl Below {
         self.note_read(at);
         self.pressed = Some(ms);
         let Some(hit) = hit else {
+            // A second click on an answer finds its row blank while the next question of the form
+            // is on its way. It wasn't meant for that one.
             let mut rows = 0..self.frame.rows.len();
             if rows.all(|row| self.targets.settled(row, at)) {
                 self.take(None, ms);

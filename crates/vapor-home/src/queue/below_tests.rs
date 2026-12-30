@@ -728,6 +728,13 @@ fn a_begun_answer_stays_when_its_question_goes_behind_somebodys_back() {
     pane.set(Vec::new());
     pane.hears(&asked, HomeReply::Done);
     assert_eq!(pane.stands(), (false, 0), "{}", pane.text());
+
+    // An empty field keeps nothing.
+    let mut pane = wrote(104, "x");
+    pane.types("\x7f");
+    pane.types(CTRL_Q);
+    pane.set(Vec::new());
+    assert_eq!(pane.stands(), (false, 0), "{}", pane.text());
 }
 
 // [queue.person-answers]
@@ -1049,6 +1056,21 @@ fn a_click_on_a_question_that_has_only_just_come_leaves_the_keys_with_the_client
             assert_eq!(pane.click(first), None);
             assert!(pane.below.here(), "{cols}x{rows}: {}", pane.text());
         }
+    }
+}
+
+// [screen.guard] [queue.person-answers]
+#[test]
+fn a_second_click_on_an_answer_takes_no_keys_for_the_next_question() {
+    for cols in [104, 60, 40] {
+        let mut pane = Pane::new(cols, 39, vec![part(1)]);
+        let (col, row) = pane.find("Coffee");
+        assert!(pane.click("Coffee").is_some());
+        pane.down((col + 2, row), 60);
+        pane.up((col + 2, row), 80);
+        pane.set(vec![part(2)]);
+        assert!(pane.text().contains("Question 2 of 2"), "{}", pane.text());
+        assert!(!pane.below.here(), "{cols}");
     }
 }
 
