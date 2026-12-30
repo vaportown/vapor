@@ -1567,6 +1567,22 @@ fn each_start_previews_its_session_as_soon_as_it_is_listed() {
     }
 }
 
+// [screen.rows] [prompt.start]
+#[test]
+fn a_started_session_hides_no_request_in_the_lowest_panes() {
+    for (cols, rows) in [(40, 3), (80, 3), (80, 5)] {
+        for (home, waits) in [(sample::busy(), true), (sample::quiet(), false)] {
+            let mut screen = opened(home, true, cols, rows);
+            let (number, id) = start_from_prompt(&mut screen, 1_000);
+            screen.daemon(FromDaemon::Reply(number, HomeReply::Started { id }), 1_100);
+            let shown = text(&mut screen);
+            assert_eq!(draft(&screen), "", "{cols}x{rows}\n{shown}");
+            assert_eq!(shown.contains("NEEDS YOU"), waits, "{cols}x{rows}\n{shown}");
+            assert_eq!(shown.contains("Started"), !waits, "{cols}x{rows}\n{shown}");
+        }
+    }
+}
+
 // [screen.tap]
 #[test]
 fn a_late_start_leaves_the_preview_where_the_person_put_it() {

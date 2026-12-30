@@ -52,6 +52,15 @@ fn only_the_folder_follows_the_words() {
             assert!(line.contains("Esc"), "{line}");
             assert!(line.width() <= usize::from(t.cx.width), "{line}");
         }
+        // The lowest panes have no last row, so there it stands under the text.
+        t.cx.foot = false;
+        let rows = t.prompt.lines(&t.home, &t.cx);
+        t.cx.foot = true;
+        assert!(
+            rows.iter()
+                .any(|row| row.text().contains("Auto · orchard.test")),
+            "{cols}"
+        );
     }
     t.press("back");
     assert_eq!(t.prompt.pick.choice(&t.home), before);
@@ -326,14 +335,15 @@ fn interrupted_starts_keep_the_project_and_key_until_the_person_changes_folder()
     t.press("enter");
     assert_eq!(t.sent[2], t.sent[0]);
     t.refuse("The folder changed.");
-    for tall in [false, true] {
-        t.cx.tall = tall;
-        assert!(
-            t.lines()
-                .iter()
-                .any(|line| line.text().contains("Esc undo"))
-        );
+    for (tall, foot) in [(false, true), (true, true), (false, false)] {
+        (t.cx.tall, t.cx.foot) = (tall, foot);
+        // Beside what the refusal says, and not in the last row.
+        let rows = t.prompt.lines(&t.home, &t.cx);
+        let shows = |words: &str| rows.iter().any(|row| row.text().contains(words));
+        assert!(shows("Esc undo"), "tall: {tall}, foot: {foot}");
+        assert_eq!(shows("The folder changed."), tall || !foot);
     }
+    t.cx.foot = true;
     t.press("esc enter");
     sent(&t, API, false);
     assert_ne!(t.starts()[3].0, t.starts()[0].0);

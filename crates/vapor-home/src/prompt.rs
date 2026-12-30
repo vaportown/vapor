@@ -503,8 +503,10 @@ impl Prompt {
                 microphone: false,
             });
         }
+        // [screen.rows] In the lowest panes, it could take the only row of a request.
+        let hides = !cx.foot && !home.needs.is_empty();
         // Enter opens it only here. Above an open list, it would read as part of the hint.
-        let started = self.started.as_ref().filter(|_| cx.focused)?;
+        let started = self.started.as_ref().filter(|_| cx.focused && !hides)?;
         let mut words = format!("Started {}", runs(started, home));
         if let Some(why) = &started.less {
             words = format!("{words}. {why}");
@@ -2095,10 +2097,11 @@ impl Part for Prompt {
         let pick = self.shown(home);
         let keys = matches!(self.under, Under::Nothing) && self.voice.now().is_none();
         // A refusal or a list can occupy the row that normally shows the
-        // project. Keep the folder visible before Enter can start a session.
+        // project, and the lowest panes have none. Keep the folder visible
+        // before Enter can start a session.
         let in_foot = self.news_in_foot(home, cx).is_some();
-        let show_project =
-            pick.project(home).is_some() && !self.field.is_empty() && (cx.tall || !keys || in_foot);
+        let beside = cx.tall || !cx.foot || !keys || in_foot;
+        let show_project = pick.project(home).is_some() && !self.field.is_empty() && beside;
         let show_place = (cx.tall && news.is_none())
             || show_project
             || picker::selected(&pick.choice(home), home).is_some()
