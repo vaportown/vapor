@@ -126,7 +126,7 @@ Run `vapor --version` and find that version in the [changelog](https://github.co
 ## Message another session
 
 - `vapor msg send <session-id> "<text>" --expect-reply` asks another session on this host. `vapor sessions` lists them.
-- The default `--mode btw` can reach the other session during its turn. Codex and Antigravity answer it on the side. Claude Code reads it with its next tool result, or as its next prompt if the turn ends first. `--mode main` always waits until the current turn ends. Keep `--mode urgent` for a blocker. Every mode waits while the person types or decides on an approval. A queued message isn't a delivered one.
+- The default `--mode btw` can reach the other session during its turn. Codex and Antigravity answer it on the side. Claude Code reads it with its next tool result, or as its next prompt if the turn ends first. While a side chat in Codex has the keyboard, messages wait. Vapor gives the keyboard back after its own question, unless the person typed or their settings change Codex's keys. `--mode main` always waits until the current turn ends. Keep `--mode urgent` for a blocker. Every mode waits while the person types or decides on an approval. A queued message isn't a delivered one.
 - Only the receiving session can run `vapor msg reply <correlation-id> "<answer>"`. Vapor identifies you by your session key. If you use `--from`, name your own session.
 - An answer that you write into your conversation or a side chat stays there until you send the reply. If a sandbox blocks the connection before sending, request permission for that command to reach the local Vapor service. Retry only with permission. A timeout can mean Vapor queued the reply and you lost the receipt.
 
@@ -225,13 +225,15 @@ Run `vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target --json` on
 
 Read `status` and the exit code. `fits` exits 0, `short` exits 1, and `unknown` exits 3 for an unreadable volume or `--scratch unknown`. Invalid arguments exit 2. A reading reserves nothing. Check again before starting. A shortfall gives no permission to delete files or send work elsewhere.
 
-With Shepherd on, Vapor checks the destination before a mission creates a Git worktree. It budgets the tracked files plus 10% of the volume, capped at 64 GiB for the reserve. A disk watch on that volume supplies its own reserve instead. The worker waits and retries if the checkout would cross the reserve, a reading is missing, or the watch is waiting for recovery. Workers can reuse their worktrees. Check build output, files that expand during checkout, and files that a partial clone hasn't fetched separately.
+With Shepherd on, Vapor checks the destination before a mission creates a Git worktree. It budgets the tracked files plus 10% of the volume, capped at 64 GiB for the reserve. A disk watch on that volume supplies its own reserve instead. The worker waits and retries if the checkout would cross the reserve, a reading is missing, or the watch is waiting for recovery. Workers can reuse their worktrees. Check separately for build output, files that expand during checkout, and files that a partial clone hasn't fetched.
 
 The person can run `vapor shepherd watch --dir . --reserve 10GiB --recover 15GiB` in a terminal outside a session. The daemon checks that folder once a minute. A drop below the reserve opens one item in Needs you. Dismiss hides it for that incident. Two consecutive readings at or above the recovery threshold end the incident. Losing the folder interrupts recovery. Only the person can run `vapor shepherd status` to inspect the watch or `vapor shepherd pause` to stop and forget it. The watch starts off.
 
 If a write fails, `vapor shepherd status` shows whether the daemon will retry a warning or a recovery. A restart drops the pending change and restores the last saved state.
 
 Disk cleanup starts off on each machine. Only the person outside a session can run `vapor shepherd reclaim --dry-run` at a Git checkout root. It previews ignored build caches and explains skips. The default idle period is seven days. Use `--idle 14d` for a longer wait. The person can use the preview’s plan ID with `--apply PLAN` for one removal or `--schedule PLAN --below 10GiB` for hourly checks of the listed paths, including future builds. Keep the same folder and idle period. Scheduled removal needs free space below the chosen threshold. Check schedules and recent results with `vapor shepherd reclaim --status`. The person can stop one schedule with `vapor shepherd reclaim --pause --dir .` or all with `vapor shepherd reclaim --pause`. A disk warning, a health check, and setup grant no permission to remove files.
+
+Keep test reports and project copies separate from files the test runner can regenerate. Shepherd checks only `.test/cache` inside a checkout’s `.test` folder. The runner must create a fresh, Git-ignored cache with its own standard `CACHEDIR.TAG` each time it recreates that folder. Never tag a folder of past results. Mission cleanup keeps ignored output under `.test`.
 
 ## Find earlier work
 

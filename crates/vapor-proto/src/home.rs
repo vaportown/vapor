@@ -1577,6 +1577,22 @@ impl Update {
     }
 }
 
+/// [work.request] Only a live, uninterrupted feed can preserve a reference
+/// during an outage. Status, title, and next steps require a successful read.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkStatus {
+    #[default]
+    Current,
+    Unavailable(Vec<(crate::work::Subject, u64)>),
+}
+
+impl WorkStatus {
+    fn current(&self) -> bool {
+        matches!(self, Self::Current)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Home {
     /// Rises by one with each change.
@@ -1609,6 +1625,8 @@ pub struct Home {
     /// Open work, oldest first. A session and a mission can share an id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<crate::work::Card>,
+    #[serde(default, skip_serializing_if = "WorkStatus::current")]
+    pub work_status: WorkStatus,
     pub missions: Vec<Mission>,
     pub usage: Usage,
     pub models: Vec<ModelRow>,
@@ -1661,6 +1679,8 @@ pub struct HomeChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<Vec<crate::work::Card>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_status: Option<WorkStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<ModelRow>>,
@@ -1704,6 +1724,7 @@ impl Home {
             missions: Vec::new(),
             views: Vec::new(),
             work: Vec::new(),
+            work_status: WorkStatus::Current,
             usage: Usage {
                 outlook: Outlook::NotSetUp,
                 logins: Vec::new(),
@@ -1794,6 +1815,7 @@ impl Home {
         put(&mut self.missions, change.missions);
         put(&mut self.views, change.views);
         put(&mut self.work, change.work);
+        put(&mut self.work_status, change.work_status);
         put(&mut self.usage, change.usage);
         put(&mut self.models, change.models);
         put(&mut self.choices, change.choices);
@@ -1846,6 +1868,7 @@ impl Home {
             missions: new(&self.missions, &next.missions),
             views: new(&self.views, &next.views),
             work: new(&self.work, &next.work),
+            work_status: new(&self.work_status, &next.work_status),
             usage: new(&self.usage, &next.usage),
             models: new(&self.models, &next.models),
             choices: new(&self.choices, &next.choices),

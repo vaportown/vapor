@@ -801,7 +801,8 @@ struct HomeFeedStream {
                 guard receivedSnapshot, state.apply(event) else { return false }
                 // Consume every version, but avoid waking the main thread for
                 // unrelated activity, text, and usage changes.
-                if change.needs == nil && change.rex == nil && change.missions == nil { continue }
+                if change.needs == nil && change.rex == nil && change.missions == nil
+                    && change.work == nil && change.workStatus == nil { continue }
             }
             publish(state)
         }
@@ -888,6 +889,9 @@ public final class HomeFeedWatcher: @unchecked Sendable {
             if !isRunning() {
                 break
             }
+            // [work.request] References belong to the connection that supplied them.
+            state.work = []
+            state.workStatus = .current
             switch result {
             case .receivedData:
                 backoff = 0.25

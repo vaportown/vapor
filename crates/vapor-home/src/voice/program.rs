@@ -4,8 +4,8 @@
 //! Where the program that listens comes from. Vapor carries it inside itself and writes it into
 //! its private folder at the first F2, so nothing has to be installed or downloaded for it.
 //!
-//! Apple's linker signs it for this Mac, as it signs Vapor. When Vapor gets a Developer ID, sign
-//! this one in the same step.
+//! Apple's linker signs it for this Mac. A release adds Vapor's Developer ID after the build, with
+//! this program already inside. That signature is for launchd, which never starts this one.
 
 use std::fs;
 use std::io::{self, Read, Write};

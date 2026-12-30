@@ -76,6 +76,8 @@ For `btw` and `urgent`, the host wakes the recipient when it queues a message. T
 
 Claude Code holds a message that arrives during a turn. Its model reads the message with the next tool result, or as the next prompt if the turn ends first. Claude Code can move a running command to the background so that the model reads the message sooner. The command keeps running. Vapor leaves Claude Code's own `/btw` to you. That command answers in a panel that keeps the keyboard until you close it, and the conversation sees neither the question nor the answer.
 
+Codex answers `/btw` in a side chat, which takes the keyboard. As soon as the question is in, Vapor presses `Ctrl+/`, the key that switches between the side chat and the main conversation. Your next words and the next message then go to the main conversation while Codex answers on the side. If you type before the side chat opens, the keyboard stays there. It also stays there if a Codex `config.toml` or a `-c` option sets `tui.keymap`, because the key can have another meaning then. Messages wait until you go back to the main conversation.
+
 If the host omits the deadline, the wrapper can limit only the time it holds a `btw` or `urgent` message. The wrapper applies [updates](../README.md#update) at an idle prompt.
 
 ### Delivery readiness states

@@ -205,6 +205,46 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(state.needs.map(\.kind), [.checkSession, .missionResult])
     }
 
+    // [work.request] A failed read carries references, never instructions a person could act on.
+    func testWorkAvailabilityFollowsTheHomeFeed() throws {
+        let lines = """
+        {"all":{"version":1,"needs":[],"work_status":{"unavailable":[]}}}
+        {"change":{"version":2,"work_status":"current","work":[{"owner":{"session":"a"},"id":7,"title":"Review","status":"Waiting","next":"Check CI"}]}}
+        {"change":{"version":3,"work":[],"work_status":{"unavailable":[[{"session":"a"},7],[{"mission":"a"},8]]}}}
+        {"change":{"version":4,"rex":"connected"}}
+        {"change":{"version":5,"work_status":"current"}}
+        {"change":{"version":6,"work":[{"owner":{"mission":"a"},"id":8,"title":"Review","status":"Waiting","next":"Check CI"}]}}
+        {"change":{"version":7,"work":[]}}
+        {"all":{"version":1,"needs":[]}}
+        """
+        var state = HomeFeedState()
+        var stream = HomeFeedStream()
+        var frames: [HomeFeedState] = []
+        XCTAssertTrue(stream.receive(Data((lines + "\n").utf8), state: &state, decoder: JSONDecoder()) {
+            frames.append($0)
+        })
+        XCTAssertEqual(frames.map(\.version), [1, 2, 3, 4, 5, 6, 7, 1])
+        guard frames.count == 8 else { return }
+        XCTAssertEqual(frames[0].workStatus, .unavailable([]))
+        XCTAssertEqual(frames[1].workStatus, .current)
+        XCTAssertEqual(frames[1].work.map(\.id), [7])
+        guard case .unavailable(let previous) = frames[2].workStatus else {
+            return XCTFail("Expected the last work references")
+        }
+        XCTAssertEqual(previous.map(\.owner), [.session("a"), .mission("a")])
+        XCTAssertEqual(previous.map(\.id), [7, 8])
+        XCTAssertTrue(frames[2].work.isEmpty)
+        XCTAssertEqual(frames[3].workStatus, frames[2].workStatus)
+        XCTAssertEqual(frames[4].workStatus, .current)
+        XCTAssertTrue(frames[4].work.isEmpty)
+        XCTAssertEqual(frames[5].work.map(\.id), [8])
+        XCTAssertTrue(frames[6].work.isEmpty)
+        XCTAssertEqual(frames[7].workStatus, .current)
+        for bad in [#"{"unavailable":[[{"session":"a"}]]}"#, #"{"unavailable":[[{"mission":"a"},7,8]]}"#, #""unknown""#] {
+            XCTAssertThrowsError(try JSONDecoder().decode(WorkStatus.self, from: Data(bad.utf8)))
+        }
+    }
+
     // [missions.list]
     func testMissionChecksFollowTheHomeFeed() throws {
         let json = """
@@ -486,7 +526,7 @@ final class VaporAppTests: XCTestCase {
         let server = try MockLoopbackServer { _, fd in
             let n = attempt.withLock { $0 += 1; return $0 }
             let headers = "HTTP/1.0 200 OK\r\nContent-Type: application/x-ndjson\r\n\r\n"
-            let initial = #"{"all":{"version":1,"rex":"connected","needs":[]}}"#
+            let initial = #"{"all":{"version":1,"rex":"connected","needs":[],"work_status":{"unavailable":[[{"session":"a"},7]]}}}"#
             let update = #"{"change":{"version":2,"needs":[{"id":"q","kind":"question","from":"Test","text":"Which file?","seen":"1"}]}}"#
             switch n {
             case 1: sendText(fd, headers + initial + "\n")
@@ -500,6 +540,10 @@ final class VaporAppTests: XCTestCase {
         let received = LockedBox<[Int]>([])
         let connecting = LockedBox(0)
         let watcher = HomeFeedWatcher(client: client) { state, connection in
+            if case .offline = connection {
+                XCTAssertTrue(state.work.isEmpty)
+                XCTAssertEqual(state.workStatus, .current)
+            }
             if connection == .connecting { connecting.withLock { $0 += 1 } }
             guard case .connected = connection, state.needs.first?.id == "q" else { return }
             let n = attempt.withLock { $0 }

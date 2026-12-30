@@ -376,6 +376,26 @@ pub(super) fn wait_for_replacement_admission(
 }
 
 impl WalkEvidence<'_> {
+    /// A tentative candidate may finish starting a private editor. Only
+    /// failed_at_refusal can accept the exit at the final routing decision.
+    pub(super) fn exit_candidate(
+        &self,
+        active: &LivePty,
+        reads_at_refusal: u64,
+        staged: Option<&HandoffBundle>,
+    ) -> bool {
+        active.eof_seen
+            && active.absorbed_reads == reads_at_refusal
+            && active.reads.load(Ordering::Acquire) == reads_at_refusal.wrapping_add(1)
+            && !self.warning
+            && self.failure_id.is_none()
+            && self.checkpoint.is_some()
+            && matches!(active.provider, ProviderKind::Codex | ProviderKind::Claude)
+            && staged
+                .and_then(|b| b.active_prompt.as_deref())
+                .is_some_and(|p| !p.trim().is_empty())
+    }
+
     /// EOF alone must withdraw a switch. A client can also fail after
     /// we have already staged its refused request. Finish that transfer
     /// only if EOF was the only new read, a normal error exit is confirmed
@@ -386,17 +406,7 @@ impl WalkEvidence<'_> {
         reads_at_refusal: u64,
         staged: Option<&HandoffBundle>,
     ) -> bool {
-        if !active.eof_seen
-            || active.absorbed_reads != reads_at_refusal
-            || active.reads.load(Ordering::Acquire) != reads_at_refusal.wrapping_add(1)
-            || self.warning
-            || self.failure_id.is_some()
-            || self.checkpoint.is_none()
-            || !matches!(active.provider, ProviderKind::Codex | ProviderKind::Claude)
-            || staged
-                .and_then(|b| b.active_prompt.as_deref())
-                .is_none_or(|p| p.trim().is_empty())
-        {
+        if !self.exit_candidate(active, reads_at_refusal, staged) {
             return false;
         }
         let Ok(Some(status)) = active.child.try_wait() else {

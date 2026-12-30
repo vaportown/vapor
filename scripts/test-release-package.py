@@ -42,6 +42,41 @@ commands = [line.strip() for line in release.splitlines() if re.match(r"(?!\s*#)
 assert commands == ['run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease']
 assert "make_latest" not in release
 
+# The certificate stays away from the build, which runs the code of every dependency. The archive
+# gets its signature before the manifest names its digest, and its tests before anybody gets it.
+jobs = dict(re.findall(r"(?ms)^  ([\w-]+):[^\n]*\n(.*?)(?=^  \S|\Z)", release.split("\njobs:\n", 1)[1]))
+assert {name: re.findall(r"(?m)^    needs: (.+)$", body) for name, body in jobs.items()} == {
+    "build": [], "codesign": ["build"], "signed": ["codesign"], "manifest": ["codesign"],
+    "sign": ["manifest"], "publish": ["[sign, signed]"],
+}
+assert [name for name, body in jobs.items() if "secrets.APPLE_" in body] == ["codesign"]
+assert [name for name, body in jobs.items() if "\n    environment:" in body] == ["codesign", "sign"]
+# With another condition, a release could go on after a failed check.
+assert re.findall(r"(?m)^    if:(.*)$", release) == [
+    " github.event_name == 'push' && github.repository == 'vaportown/vapor' && github.event.deleted == false"]
+assert "continue-on-error" not in release
+assert "\n      signed: ${{ steps.sign.outputs.signed }}\n" in jobs["codesign"]
+for command in ("-I scripts/sign-mac-archive.py --verify ", "-B scripts/test-release-archive.py --recovery "):
+    assert f"\n        if: needs.codesign.outputs.signed == 'true'\n        run: python3 {command}" in jobs["signed"]
+
+
+def check_certificate():
+    """Without a certificate, a release goes on and warns. With half of one, it stops."""
+    step = jobs["codesign"].split("\n        id: sign\n", 1)[1].split("\n      - name:", 1)[0]
+    command = textwrap.dedent(step.split("        run: |\n", 1)[1])
+    names = ("APPLE_DEVELOPER_ID_P12_BASE64", "APPLE_DEVELOPER_ID_P12_PASSWORD")
+    for given in (), names[:1], names[1:]:
+        with tempfile.TemporaryDirectory(prefix="certificate-") as tmp:
+            output = Path(tmp, "output")
+            output.touch()
+            env = {name: "value" if name in given else "" for name in names}
+            env |= {"PATH": os.environ["PATH"], "GITHUB_REF_NAME": TAG, "GITHUB_OUTPUT": str(output)}
+            result = subprocess.run(["bash", "-eo", "pipefail", "-c", command], env=env, cwd=ROOT,
+                                    capture_output=True, text=True)
+            assert (result.returncode == 0) == (not given), (given, result)
+            assert output.read_text() == ("" if given else "signed=false\n"), given
+            assert ("::warning title=No Developer ID signature::" in result.stdout) == (not given), result
+
 
 def check_field_downloads():
     step = release.split("      - name: Compute SHA256SUMS\n", 1)[1].split("\n      - name:", 1)[0]
@@ -66,6 +101,7 @@ def check_field_downloads():
         }
 
 
+check_certificate()
 check_field_downloads()
 
 

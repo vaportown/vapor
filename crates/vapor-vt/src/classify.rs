@@ -522,6 +522,13 @@ pub fn codex_btw_received(screen: &VtScreen, prompt: &str) -> bool {
             .is_some_and(|p| p.echo == Some(PromptEcho::Complete))
 }
 
+/// Whether a side tab of Codex has the keyboard and nothing is typed into it. Codex's switch key
+/// then gives the keyboard back to Main. A draft or a menu in the tab is for the person to finish.
+#[must_use]
+pub fn codex_side_tab_has_keyboard(screen: &VtScreen) -> bool {
+    settled(screen) && codex_screen::focused_side_tab(screen.visible_lines()).is_some()
+}
+
 /// Whether `screen` shows rows its client finished drawing for the current width. Inside a
 /// synchronized update or an escape sequence the screen is a mix of two frames, and after a
 /// change of width its rows are cut or padded, not redrawn. A reading of either could take

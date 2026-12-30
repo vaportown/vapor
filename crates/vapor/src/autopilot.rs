@@ -37,7 +37,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, AddedFolder, BlockedKind, FolderQuestion, FolderStep,
-    ImportsQuestion, ProgramStatus, ResumeQuestion, StatusReport,
+    ImportsQuestion, ProgramStatus, ResumeQuestion, StatusReport, VtScreen,
 };
 
 // ---------------------------------------------------------------------------
@@ -1295,11 +1295,15 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
                 return LiveActivity::Working;
             }
         }
+        // Claude Code's spinner changes its mark with each frame, and passes through `·`. Without
+        // that row, an older tool call above it would name the turn for one frame.
+        let spinner = provider == ProviderKind::Claude && vapor_vt::claude_progress_row(&label);
         let mut label = label.trim();
         let Some(marker) = label.chars().next() else {
             continue;
         };
         if !open_circle
+            && !spinner
             && !matches!(
                 marker,
                 '⏺' | '•' | '●' | '✽' | '✻' | '✶' | '✳' | '✢' | '✷' | '✦' | '⠁'..='⣿'
@@ -1458,6 +1462,26 @@ impl StatusTracker {
 
     pub fn set_base(&mut self, status: Status) {
         self.base = Some(status);
+    }
+
+    /// Names what the turn does. Half a frame keeps the name from the last whole one: Codex
+    /// redraws many times a second, and the daemon records each change.
+    pub(crate) fn name_work(
+        &self,
+        mut status: Status,
+        provider: vapor_proto::ProviderKind,
+        screen: &VtScreen,
+    ) -> Status {
+        if screen.frame_complete() && screen.drawn_since_resize() {
+            return status.with_working_frame(provider, screen.grid());
+        }
+        if status.activity == SessionActivity::Working
+            && let Some(last) = &self.base
+            && last.activity == SessionActivity::Working
+        {
+            status.detail = last.detail;
+        }
+        status
     }
 
     pub fn set_switching(&mut self, active: bool) {
@@ -2280,7 +2304,25 @@ pub struct Inbox {
     unsure: bool,
     /// The client that takes the messages, once [`Self::suit`] has told.
     client: Option<vapor_proto::ProviderKind>,
+    side: Option<SideChat>,
 }
+
+/// A side question that went into Codex, which opens a tab for it and gives that tab the
+/// keyboard. Later messages need Main's editor.
+#[derive(Debug)]
+struct SideChat {
+    /// When the question was typed, in Unix milliseconds. A key the person pressed since can
+    /// belong to the tab.
+    asked_ms: u64,
+    /// After this, a side tab with the keyboard is one the person opened.
+    until: Instant,
+    /// Since when Main has had the keyboard. A question that Codex refuses opens no tab.
+    main_since: Option<Instant>,
+}
+
+/// How long Codex may take to open the tab. It copies the conversation first: 39 MB took it
+/// 1.2 seconds on December 30, 2026.
+const SIDE_TAB_OPENS: Duration = Duration::from_secs(30);
 
 #[cfg(test)]
 fn inbox_line(text: &str) -> String {
@@ -2326,6 +2368,7 @@ impl Inbox {
             unconfirmed: None,
             unsure: false,
             client: None,
+            side: None,
         }
     }
 
@@ -2400,6 +2443,34 @@ impl Inbox {
         }) {
             self.settle(sent.message.id, InboxSettle::SENT);
         }
+    }
+
+    /// Whether the tab of a side question took the keyboard from Codex's Main, so Vapor is to
+    /// give it back. The caller looks whether a side tab has it.
+    pub(crate) fn owes_keyboard(&mut self, seen: Observed) -> bool {
+        // The tab confirms the question only while it has the keyboard.
+        if self.typing.is_some() {
+            return false;
+        }
+        let Some(side) = &mut self.side else {
+            return false;
+        };
+        let typed_since = (seen.last_typed_ms)
+            .is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= side.asked_ms);
+        let main_free = seen.at_empty_prompt && seen.clear_to_submit;
+        side.main_since = main_free.then(|| side.main_since.unwrap_or(seen.now));
+        let refused = side
+            .main_since
+            .is_some_and(|since| seen.now.duration_since(since) >= self.pace.idle_settle);
+        if typed_since || refused || seen.now >= side.until {
+            self.side = None;
+        }
+        self.side.is_some() && !main_free
+    }
+
+    /// The switch key went in, or must not.
+    pub(crate) fn keyboard_settled(&mut self) {
+        self.side = None;
     }
 
     /// Puts every waiting message the way `client` takes it. The daemon has done so already, but
@@ -2550,7 +2621,18 @@ impl Inbox {
                 typing.typed_at = now;
                 typing.enter_due = now + self.pace.enter_delay;
             }
-            (Some(InboxWrite::Enter { .. }), Some(typing)) => typing.step = typing.started(now),
+            (Some(InboxWrite::Enter { .. }), Some(typing)) => {
+                typing.step = typing.started(now);
+                if self.client == Some(vapor_proto::ProviderKind::Codex)
+                    && typing.message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
+                {
+                    self.side = Some(SideChat {
+                        asked_ms: typing.typed_ms,
+                        until: now + SIDE_TAB_OPENS,
+                        main_since: None,
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -2640,6 +2722,7 @@ impl Inbox {
         self.drop_selections(|m| m.selection_binding.is_some());
         self.unconfirmed = None;
         self.idle_since = None;
+        self.side = None;
         if let Some(typing) = self.typing.take() {
             let id = &typing.message.id;
             let outcome = if mission_prompt(id) || id.starts_with("monitor/") {
@@ -2658,6 +2741,7 @@ impl Inbox {
         self.drop_selections(|m| m.selection_binding.is_some());
         self.unconfirmed = None;
         self.idle_since = None;
+        self.side = None;
         if let Some(typing) = self.typing.take() {
             let outcome = typing.interrupted(INBOX_STALE);
             self.settle(typing.message.id, outcome);
@@ -3749,6 +3833,68 @@ mod tests {
             assert_eq!(
                 Status::idle().with_working_frame(provider, &grid),
                 Status::idle()
+            );
+        }
+    }
+
+    // [sessions.live] A redraw is no news.
+    #[test]
+    fn half_a_frame_keeps_the_label_of_the_last_whole_one() {
+        use vapor_proto::ProviderKind::Codex;
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        let mut screen = VtScreen::new(24, 80, 0);
+        let mut told = Vec::new();
+        let mut read = |cols: usize, bytes: &str, status: Status| {
+            screen.resize(24, cols);
+            screen.feed(bytes.as_bytes());
+            let status = tracker.name_work(status, Codex, &screen);
+            tracker.set_base(status);
+            if let Some(PoolEvent::SessionStatus { detail, .. }) = tracker.poll(start, 100, false) {
+                told.push(detail.unwrap_or_default());
+            }
+        };
+        // Each redraw arrives in two reads.
+        let begin = "\x1b[?2026h\x1b[1;1H\x1b[2K";
+        for second in 1..=30 {
+            read(80, begin, Status::working());
+            let row = format!("• Running the checks ({second}s • esc to interrupt)");
+            let rest = format!("{row}\r\n\r\n› \x1b[?2026l");
+            read(80, &rest, Status::working());
+        }
+        // A narrower window cuts the row until Codex draws it again.
+        read(40, "", Status::working());
+        // The next turn begins without the name of this one.
+        read(40, begin, Status::idle());
+        read(40, begin, Status::working());
+        assert_eq!(told, ["Working", "Running commands", "", "Working"]);
+    }
+
+    // [sessions.live]
+    #[test]
+    fn each_frame_of_claude_codes_spinner_has_the_same_label() {
+        use vapor_proto::ProviderKind::Claude;
+        let label = |above: &str, row: &str| {
+            let rows = format!("{above}\n\n{row}\n\n────\n❯\n────");
+            let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
+            working_label(Claude, &grid)
+        };
+        for (says, expected) in [
+            ("Whirlpooling… (7s · ↓ 1.2k tokens)", LiveActivity::Working),
+            ("Thinking… (7s)", LiveActivity::Thinking),
+            ("Compacting conversation… (7s)", LiveActivity::Compacting),
+        ] {
+            for mark in ['·', '✢', '✳', '✶', '✻', '✽'] {
+                let row = format!("{mark} {says}");
+                assert_eq!(label("⏺ Searching the notes", &row), expected, "{row}");
+            }
+        }
+        // Other rows can begin with such a mark, or end like the spinner.
+        for row in ["     · Thinking…", "· Thinking", "❯ Thinking…"] {
+            assert_eq!(
+                label("⏺ Read(a.md)", row),
+                LiveActivity::ReadingFiles,
+                "{row}"
             );
         }
     }
@@ -7194,6 +7340,81 @@ mod tests {
         );
     }
 
+    // The reader queued another chunk between the Working observation and
+    // the inbox check. The message has already had one Enter.
+    fn pending_working_receipt() -> (Inbox, Instant, Duration) {
+        let (mut inbox, start, entered) = inbox_entered();
+        let working = Observed {
+            working: true,
+            ..quiet(start, entered + ENTER_DELAY)
+        };
+        let pending = inbox.tick_frame(
+            working,
+            &TermModes::default(),
+            false,
+            &mut |_| unreachable!(),
+        );
+        assert_eq!(pending, InboxAction::Nothing);
+        (inbox, start, entered + ANSWER_GRACE)
+    }
+
+    #[test]
+    fn an_inbox_working_frame_with_unread_output_needs_a_current_receipt() {
+        for working in [true, false] {
+            let (mut inbox, start, after) = pending_working_receipt();
+            let seen = Observed {
+                working,
+                ..quiet(start, after)
+            };
+            let sent = settled(INBOX_ID, InboxSettle::SENT);
+            assert_eq!(blind(&mut inbox, seen), sent);
+            inbox.offer(message(INBOX_ID, "Check lint failed."));
+            assert_eq!(blind(&mut inbox, seen), sent);
+        }
+    }
+
+    #[test]
+    fn a_pending_working_receipt_cannot_authorize_another_enter() {
+        let unsure = settled(INBOX_ID, INBOX_UNCONFIRMED);
+        // An unrecognized draft can leave the previous Working status in place.
+        for working in [false, true] {
+            let (mut inbox, start, after) = pending_working_receipt();
+            let draft = Observed {
+                working,
+                ..drafted(start, after)
+            };
+            assert_eq!(step(&mut inbox, draft, true), unsure);
+            inbox.offer(message(INBOX_ID, "Check lint failed."));
+            assert_eq!(blind(&mut inbox, quiet(start, after)), unsure);
+        }
+
+        let (mut inbox, start, after) = pending_working_receipt();
+        let mut interrupted = quiet(start, after);
+        interrupted.last_typed_ms = Some(interrupted.now_ms);
+        assert_eq!(blind(&mut inbox, interrupted), unsure);
+
+        let (mut inbox, start, after) = pending_working_receipt();
+        let question = Observed {
+            clear_to_submit: false,
+            ..quiet(start, after)
+        };
+        assert_eq!(blind(&mut inbox, question), unsure);
+
+        for current in [false, true] {
+            let (mut inbox, start, _) = pending_working_receipt();
+            let late = quiet(start, Duration::from_secs(120));
+            assert_eq!(
+                inbox.tick_frame(
+                    late,
+                    &TermModes::default(),
+                    current,
+                    &mut |_| unreachable!()
+                ),
+                unsure
+            );
+        }
+    }
+
     #[test]
     fn an_early_receipt_cannot_turn_into_an_enter_on_a_later_matching_line() {
         let (mut inbox, start, entered) = inbox_entered();
@@ -7518,6 +7739,115 @@ mod tests {
             ),
             settled("msg/btw-1", InboxSettle::SENT)
         );
+    }
+
+    /// An inbox that pressed Enter on a side question at `ENTER_DELAY`.
+    fn asked_aside(client: vapor_proto::ProviderKind, start: Instant) -> Inbox {
+        let mut inbox = Inbox::new(Pace::default());
+        let mut msg = message("msg/btw", "Status?");
+        msg.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        inbox.offer(msg);
+        inbox.suit(client);
+        let mut step = |after, seen: fn(Instant, Duration) -> Observed| {
+            let action = inbox.tick(seen(start, after), &TermModes::default(), &mut |_| true);
+            assert!(matches!(action, InboxAction::Type(_)), "{action:?}");
+            assert!(!inbox.owes_keyboard(drafted(start, after)));
+            inbox.written(start + after);
+        };
+        step(Duration::ZERO, quiet);
+        step(ENTER_DELAY, drafted);
+        inbox
+    }
+
+    /// The same once the question shows in the side tab.
+    fn answered_aside(client: vapor_proto::ProviderKind, start: Instant) -> Inbox {
+        let mut inbox = asked_aside(client, start);
+        assert!(!inbox.owes_keyboard(drafted(start, ENTER_DELAY)));
+        inbox.confirm_btw(|_| true);
+        assert!(!inbox.typing());
+        inbox
+    }
+
+    // [sessions.open]
+    #[test]
+    fn codex_owes_main_the_keyboard_once_after_a_side_question() {
+        use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+        let start = Instant::now();
+        let soon = ENTER_DELAY + QUIET;
+        let mut inbox = answered_aside(Codex, start);
+        for _ in 0..2 {
+            // Nothing was written yet, so the next frame asks again.
+            assert!(inbox.owes_keyboard(drafted(start, soon)));
+        }
+        inbox.keyboard_settled();
+        assert!(!inbox.owes_keyboard(drafted(start, soon)));
+        for other in [Claude, Antigravity] {
+            let mut inbox = asked_aside(other, start);
+            let taken = blind(&mut inbox, quiet(start, soon));
+            assert_eq!(taken, settled("msg/btw", InboxSettle::SENT));
+            assert!(!inbox.owes_keyboard(drafted(start, soon)), "{other:?}");
+        }
+        // The question can scroll out of a small tab before Vapor reads it there.
+        let mut inbox = asked_aside(Codex, start);
+        let late = ENTER_DELAY + ANSWER_GRACE;
+        let gave_up = inbox.tick(drafted(start, late), &TermModes::default(), &mut |_| false);
+        assert_eq!(gave_up, settled("msg/btw", INBOX_UNCONFIRMED));
+        assert!(inbox.owes_keyboard(drafted(start, late)));
+    }
+
+    // [sessions.open]
+    #[test]
+    fn a_side_tab_keeps_the_keyboard_when_the_person_or_the_session_moved_on() {
+        let start = Instant::now();
+        let ask = || answered_aside(vapor_proto::ProviderKind::Codex, start);
+        let at = |after| drafted(start, ENTER_DELAY + after);
+        let typed = |ms: u64| Observed {
+            last_typed_ms: Some(INBOX_AT_MS + ms),
+            ..at(QUIET)
+        };
+        // A key before the question is an older one. Any later one can belong to the tab.
+        let mut inbox = answered_aside(vapor_proto::ProviderKind::Codex, start);
+        let before = Observed {
+            last_typed_ms: Some(INBOX_AT_MS - 100),
+            ..at(QUIET)
+        };
+        assert!(inbox.owes_keyboard(before));
+        assert!(!inbox.owes_keyboard(typed(20)));
+        assert!(!inbox.owes_keyboard(at(QUIET)), "for good");
+        for forget in [Inbox::client_replaced, Inbox::conversation_reset] {
+            let mut inbox = ask();
+            forget(&mut inbox);
+            assert!(!inbox.owes_keyboard(at(QUIET)));
+        }
+        // Later on, a side tab with the keyboard is one the person opened.
+        let mut inbox = ask();
+        assert!(inbox.owes_keyboard(at(Duration::from_secs(29))));
+        assert!(!inbox.owes_keyboard(at(Duration::from_secs(30))));
+    }
+
+    // [sessions.open]
+    #[test]
+    fn a_side_question_codex_refused_owes_nothing_once_main_stays_free() {
+        let start = Instant::now();
+        let ask = || answered_aside(vapor_proto::ProviderKind::Codex, start);
+        let free = |after| quiet(start, ENTER_DELAY + after);
+        let hidden = |after| drafted(start, ENTER_DELAY + after);
+        // One free frame can come before the tab opens.
+        let mut inbox = ask();
+        assert!(!inbox.owes_keyboard(free(Duration::ZERO)));
+        assert!(inbox.owes_keyboard(hidden(IDLE_SETTLE / 2)));
+        assert!(!inbox.owes_keyboard(free(IDLE_SETTLE)));
+        assert!(inbox.owes_keyboard(hidden(IDLE_SETTLE * 2)));
+        // A question over Main's editor starts the wait again.
+        let mut inbox = ask();
+        let covered = Observed {
+            clear_to_submit: false,
+            ..free(IDLE_SETTLE / 2)
+        };
+        assert!(!inbox.owes_keyboard(free(Duration::ZERO)));
+        assert!(inbox.owes_keyboard(covered));
+        assert!(!inbox.owes_keyboard(free(IDLE_SETTLE)));
+        assert!(inbox.owes_keyboard(hidden(IDLE_SETTLE * 2)));
     }
 }
 

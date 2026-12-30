@@ -251,10 +251,18 @@ jobs:
             os: ubuntu-26.04
     steps:
       - *checkout
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-${{ matrix.target }}
           path: dist
+      # A release signs its Mac programs with a certificate that only release.yml can reach. After
+      # a change to that step, the tests below run an archive with a throwaway signature.
+      - name: Sign the Mac archive with a throwaway certificate
+        if: github.event_name == 'pull_request' && matrix.target == 'aarch64-apple-darwin'
+        run: |
+          if ! git diff --quiet HEAD^1 HEAD -- .github/workflows/release.yml 'scripts/*sign-mac-archive.py'; then
+            python3 -IB scripts/test-sign-mac-archive.py --certificate dist/vapor-*-aarch64-apple-darwin.tar.gz
+          fi
       - name: Test installation and rehearse recovery on upgrades
         shell: bash
         env:
@@ -263,7 +271,8 @@ jobs:
           args=()
           # Test every release. On a pull request the first parent is the merge base.
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]] || ! git diff --quiet HEAD^1 HEAD -- \
-            Cargo.toml .github/workflows/release-build.yml 'scripts/*install*' 'scripts/*release*' \
+            Cargo.toml .github/workflows/release-build.yml .github/workflows/release.yml \
+            'scripts/*install*' 'scripts/*release*' 'scripts/*sign-mac-archive.py' \
             scripts/trial scripts/test-rex-recovery.py 'scripts/*runtime*' \
             'crates/*rex*' 'crates/*recovery*' 'crates/vapord/src/tasks*' crates/vapord/src/command.rs \
             crates/vapor-update crates/vapor-runtime 'crates/vapor/src/swap*' \
@@ -279,7 +288,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - *checkout
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-x86_64-unknown-linux-*
           path: dist

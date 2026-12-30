@@ -46,7 +46,7 @@ pub use classify::{
     offers_paid_usage_lines, prompt_echo, prompt_echo_while_working, read_claude_limit_menu,
     shows_draft, shows_draft_lines,
 };
-pub use claude_screen::{ClaudeLimitNotice, claude_limit_in_history};
+pub use claude_screen::{ClaudeLimitNotice, claude_limit_in_history, claude_progress_row};
 pub use codex_screen::{
     CodexEditor, CodexLimitNotice, codex_dialog_visible, codex_editor, codex_editor_at_width,
     codex_holds_messages, codex_limit_in_history, codex_limit_in_history_at_width,

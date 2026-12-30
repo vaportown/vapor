@@ -44,6 +44,13 @@ work, file ages, and open handles. It skips links, tracked files, and
 uncertain results. Keep personal files out of these cache directories.
 Open-file checks require system lsof and cover only visible handles.
 
+Inside .test, only .test/cache can qualify. Have the test runner create
+this ignored folder for files it can regenerate. Each time it creates
+the folder, start .test/cache/CACHEDIR.TAG with the following signature.
+Signature: 8a477f597d28d172789f06886806bc55
+Keep reports and project copies outside the cache. Never tag past results.
+Mission cleanup keeps ignored output under .test.
+
 Use --schedule PLAN --below 10GiB to check the listed cache paths hourly
 on this computer, including future builds. Pick your own threshold. The
 daemon removes at most one eligible cache per checkout per hour when

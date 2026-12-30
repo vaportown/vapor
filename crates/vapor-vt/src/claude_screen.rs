@@ -523,14 +523,16 @@ fn is_pointer_row(line: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
-/// `· Generating… (42s · ↓ 1.2k tokens)`: a spinner glyph, the activity, an ellipsis.
-fn is_progress_row(line: &str) -> bool {
+/// `· Generating… (42s · ↓ 1.2k tokens)`: a spinner glyph, the activity, an ellipsis. The
+/// glyph changes from frame to frame.
+#[must_use]
+pub fn claude_progress_row(line: &str) -> bool {
     let mut chars = line.chars();
     let Some(glyph) = chars.next() else {
         return false;
     };
-    if glyph.is_alphanumeric() || glyph.is_whitespace() || ['⏺', '⎿', '│', '─'].contains(&glyph)
-    {
+    let other = ['⏺', '⎿', '│', '─'].contains(&glyph) || POINTERS.contains(&glyph);
+    if other || glyph.is_alphanumeric() || glyph.is_whitespace() {
         return false;
     }
     let Some((activity, after)) = chars
@@ -1278,7 +1280,7 @@ pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[Stri
         .iter()
         .rev()
         .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
-        .is_some_and(|l| is_progress_row(l));
+        .is_some_and(|l| claude_progress_row(l));
     // One cell a character: the first letter follows the mark and its space.
     let ours = single_line && (placeholder(prompt) || (working && held_hint(prompt)));
     let placeholder = ours.then(|| {

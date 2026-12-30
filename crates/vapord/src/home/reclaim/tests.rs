@@ -5,6 +5,8 @@ use super::*;
 use std::fs;
 use std::process::Command;
 
+const CACHE_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
 fn git(dir: &Path, args: &[&str]) {
     assert!(
         Command::new("git")
@@ -79,13 +81,9 @@ fn schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement() {
     let source = cache.join("work.bin");
     fs::create_dir_all(&cache).unwrap();
     fs::write(dir.join("Cargo.toml"), "").unwrap();
-    fs::write(
-        dir.join("target/CACHEDIR.TAG"),
-        "Signature: 8a477f597d28d172789f06886806bc55\n",
-    )
-    .unwrap();
+    fs::write(dir.join("target/CACHEDIR.TAG"), CACHE_TAG).unwrap();
     fs::write(&source, "warm cache").unwrap();
-    fs::write(dir.join(".gitignore"), "/target/\n/.next/\n").unwrap();
+    fs::write(dir.join(".gitignore"), "/target/\n/.next/\n/.test/\n").unwrap();
     git(&dir, &["init", "-q"]);
     git(&dir, &["add", ".gitignore", "Cargo.toml"]);
     git(&dir, &["commit", "-qm", "fixture"]);
@@ -140,6 +138,9 @@ fn schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement() {
 
     let state = daemon(home.path());
     assert_eq!(settings(&state).unwrap(), before);
+    let test = dir.join(".test/cache");
+    fs::create_dir_all(&test).unwrap();
+    fs::write(test.join("CACHEDIR.TAG"), CACHE_TAG).unwrap();
     fs::create_dir_all(dir.join(".next/cache")).unwrap();
     fs::write(dir.join("package.json"), "{}").unwrap();
     fs::write(dir.join("bun.lock"), "").unwrap();
@@ -210,6 +211,88 @@ fn schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement() {
     );
     assert!(settings(&state).unwrap().jobs.is_empty());
     assert!(moved.join("target/debug/incremental/work.bin").is_file());
+}
+
+// [shepherd.disk] A test run can leave both disposable files and the only
+// copy of a report. Never infer permission from an ignored parent.
+#[test]
+#[ignore = "starts Git processes"]
+fn test_output_needs_a_dedicated_ignored_cache_with_its_own_tag() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().canonicalize().unwrap().join("project");
+    let output = dir.join(".test");
+    let cache = output.join("cache");
+    let report = output.join("results.json");
+    let marker = cache.join("CACHEDIR.TAG");
+    fs::create_dir_all(&output).unwrap();
+    fs::write(&report, "only copy").unwrap();
+    fs::write(output.join("CACHEDIR.TAG"), CACHE_TAG).unwrap();
+    fs::write(dir.join(".gitignore"), "/.test/\n").unwrap();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", ".gitignore"]);
+    git(&dir, &["commit", "-qm", "fixture"]);
+
+    let state = daemon(home.path());
+    let project = Project {
+        directory: dir.to_str().unwrap().into(),
+        idle_days: 7,
+    };
+    let preview = || {
+        scan(
+            &state,
+            project.clone(),
+            DaemonState::now_secs(),
+            None,
+            &|| Ok(()),
+        )
+        .unwrap()
+    };
+    let skipped = || {
+        let plan = preview();
+        assert!(plan.ready.is_empty());
+        assert!(plan.id("host").unwrap().is_none());
+        assert_eq!(plan.run.caches.len(), 1);
+        assert_eq!(plan.run.caches[0].outcome, Outcome::Skipped);
+    };
+    skipped();
+    fs::create_dir(&cache).unwrap();
+    skipped();
+    fs::write(&marker, "test report").unwrap();
+    skipped();
+    fs::write(&marker, CACHE_TAG).unwrap();
+    let reviewed = preview();
+    let row = &reviewed.run.caches[0];
+    assert_eq!(row.relative, ".test/cache");
+    assert!(row.can_schedule);
+    assert!(row.reason.as_ref().unwrap().contains("recent"));
+    reviewed
+        .enroll(&state, &Settings::default(), u64::MAX)
+        .unwrap();
+    let jobs = settings(&state).unwrap();
+    let schedule = &jobs.jobs[0].schedule;
+    assert_eq!(schedule.caches, [".test/cache"]);
+
+    let rule = CACHES.iter().find(|rule| rule.0 == ".test/cache").unwrap();
+    let staged = output.join(".vapor-reclaim-cache");
+    fs::rename(&cache, &staged).unwrap();
+    rule.confirm(&dir).unwrap();
+    skipped();
+    fs::remove_file(staged.join("CACHEDIR.TAG")).unwrap();
+    assert!(rule.confirm(&dir).is_err());
+    fs::rename(&staged, &cache).unwrap();
+    scheduled(&state, jobs.clone(), schedule.next_check_secs, &|| Ok(())).unwrap();
+    let saved = settings(&state).unwrap();
+    let last = saved.jobs[0].schedule.last.as_ref().unwrap();
+    assert!(!last.caches[0].can_schedule);
+    assert!(cache.is_dir());
+
+    fs::write(&marker, CACHE_TAG).unwrap();
+    fs::write(dir.join(".gitignore"), "").unwrap();
+    skipped();
+    fs::write(dir.join(".gitignore"), "/.test/\n").unwrap();
+    git(&dir, &["add", "-f", ".test/cache/CACHEDIR.TAG"]);
+    skipped();
+    assert_eq!(fs::read_to_string(report).unwrap(), "only copy");
 }
 
 fn fixture_plan() -> Plan {
