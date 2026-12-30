@@ -214,6 +214,12 @@ mod tests {
         fn fail(self, no: No) {
             self.reply.send(Err(no)).unwrap();
         }
+
+        /// The link asks something newer instead.
+        async fn dropped(&mut self) {
+            let gone = timeout(Duration::from_secs(5), self.reply.closed()).await;
+            gone.expect("the link drops this request");
+        }
     }
 
     impl Daemon for mpsc::UnboundedSender<Asked> {
@@ -295,7 +301,7 @@ mod tests {
         assert_eq!((held.path, &held.body["have"]), (READ, &json!(7)));
         assert_eq!(held.body["shows"], Value::Null);
         rows.draw();
-        held.reply.closed().await;
+        held.dropped().await;
         let held = daemon.next().await;
         assert_eq!(held.body["have"], 7);
         assert_eq!(held.body["shows"], json!(["q"]));
