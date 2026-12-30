@@ -7719,11 +7719,15 @@ test -z "$text"
         let settled = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&settled);
         let tx = Mutex::new(tx);
+        // Let the mock keep the turn visible until the first report, even
+        // when the reported outcome differs from what the test expects.
+        let reported = signal_fifo(&dir.join("inbox-reported.fifo"));
         let settle = move |id: String, outcome: &'static str| {
             let mut settled = sink.lock().unwrap();
             if settled.is_empty() {
                 let tx = tx.lock().unwrap();
                 messages.iter().for_each(|m| drop(tx.send(m.clone())));
+                (&reported).write_all(b"reported\n").unwrap();
             }
             settled.push((id, outcome));
         };
@@ -8194,13 +8198,11 @@ test -z "$text"
         let frames = inbox_frames(&dir);
         // Shows an approval menu for 0.5 s and records every key sent into it. Then an
         // empty prompt, where the typed text is read and drawn in the composer, and one
-        // key is read. Then a turn, and the prompt again, where anything typed in the
-        // next 0.4 s is recorded. A message goes in within 0.1 s of a prompt it may be
-        // typed at. Read the key and paint the turn in the same process.
-        // Leaving the draft on screen while formatting the key can trigger
-        // the retry for clients that swallow Enter. Send more than one PTY
-        // read of output with the turn. The extra returns leave the same
-        // working screen visible as the reader catches up.
+        // key is read. Paint the turn before formatting the key so the runner
+        // cannot mistake the draft for a swallowed Enter. The extra returns
+        // split the output across PTY reads without changing the screen.
+        // Keep the turn visible until the first report, then record any input
+        // at the next prompt for 0.4 s.
         let menu =
             samples::CLAUDE_COMMAND_APPROVAL.replace(samples::APPROVAL_COMMAND, "rm -rf ~/x");
         let script = format!(
@@ -8227,7 +8229,7 @@ test -z "$text"
                print STDERR $working, \"\\r\" x 8192;\n\
                print $key;\n\
              ' '{draft}' '{working}' 2>&3 | od -An -tx1 | tr -d ' \\n')\n\
-             sleep 0.1\n\
+             IFS= read -r ack < inbox-reported.fifo || exit 3\n\
              stty raw -echo min 0 time 4\n\
              cat '{idle}'\n\
              more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
@@ -10881,7 +10883,6 @@ perl -0777 -MIO::Select -e '
         let waiting = frame_file(&dir, "waiting", samples::CLAUDE_LIMIT_WAIT);
         let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
         let menu = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
-        let launched = dir.join("b-launched");
         let script_a = dir.join("mock_claude_a.sh");
         // Have all three frames in hand before offering the menu. Starting a new
         // process between Enter and the redraw let a retry see the old menu.
@@ -10916,48 +10917,62 @@ perl -0777 -e '
 "#
             ),
         );
-        // B is at its limit when first launched, and has room the next time.
-        let script_b = dir.join("mock_claude_b.sh");
+        // Vapor can retry B while A redraws the menu. Keep B full until the
+        // terminal shows that A accepted Enter on the wait choice.
+        let limited_b = dir.join("mock_claude_b_limited.sh");
         write_executable_script(
-            &script_b,
+            &limited_b,
+            &format!("#!/bin/sh\n{WATCHDOG}\ncat '{menu}'\nsleep 30\n"),
+        );
+        let ready_b = dir.join("mock_claude_b_ready.sh");
+        write_executable_script(
+            &ready_b,
             &format!(
                 "#!/bin/sh\n{WATCHDOG}\n\
-                 if [ ! -e '{launched}' ]; then : > '{launched}'; cat '{menu}'; sleep 30; fi\n\
                  stty -echo\ncat '{idle}'\nIFS= read -r line\n\
-                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\nexit 0\n",
-                launched = launched.display(),
+                 printf '\\033[2J\\033[HRECEIVED_HANDOFF\\r\\n'\nexit 0\n"
             ),
         );
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-park-1".to_string());
         config.pace = fast_pace();
-        // The limits Vapor saw lift after a second (no meter names a reset here).
+        // Neither login reports a reset time.
         config.pace.rewalk_unknown = Duration::from_millis(300);
         config.pace.rewalk_floor = Duration::from_millis(300);
         config.pace.rewalk_ceiling = Duration::from_millis(1500);
         config.handoff_dir = dir.join("handoffs");
-        let (a, b) = (
-            script_a.to_string_lossy().into_owned(),
-            script_b.to_string_lossy().into_owned(),
-        );
         let host_out = SharedBuf::default();
+        let shown = host_out.clone();
         let (events, sink) = event_log();
         let outcome = PtySessionRunner::new(config, store)
             .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
-                spec.program = if account.id.0 == "claude:a" {
-                    a.clone()
+                let script = if account.id.0 == "claude:a" {
+                    &script_a
+                } else if shown.as_string().contains("CHOSE_WAIT") {
+                    &ready_b
                 } else {
-                    b.clone()
+                    &limited_b
                 };
+                spec.program = script.to_string_lossy().into_owned();
                 spec
             })
             .run_with_writer(host_out.clone(), None)
             .expect("session should run");
         let captured = host_out.as_string();
+        let events = events.lock().unwrap();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                PoolEvent::SwitchAttemptRejected(attempt)
+                    if attempt.account_id.0 == "claude:b"
+                        && attempt.reason == vapor_proto::SwitchAttemptReason::Limited
+            )),
+            "B should have refused the first handoff: {events:?}"
+        );
         // It looked for a login several times, and that is one limit.
         assert_eq!(
-            missed(&events.lock().unwrap()),
+            missed(&events),
             [("claude:a", SwitchMissedWhy::NoRoom)],
             "captured:\n{captured}"
         );
@@ -12136,6 +12151,41 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         check_rollout_limit(RolloutLimit::TypedDuringAdmission);
     }
 
+    // [limit.safe] [limit.switch]
+    fn real_pty_confirmed_refusal_survives_exit_before_first_frame() {
+        check_rollout_order(RolloutLimit::FailedExit, ExitOrder::BeforeFirstFrame);
+    }
+
+    // [limit.safe] [limit.switch]
+    fn real_pty_message_refusal_survives_exit_before_first_frame() {
+        check_rollout_order(RolloutLimit::MessageExit, ExitOrder::BeforeFirstFrame);
+    }
+
+    // [limit.safe] [limit.switch]
+    fn real_pty_clean_exit_before_first_frame_withdraws_the_switch() {
+        check_rollout_order(RolloutLimit::CleanExit, ExitOrder::BeforeFirstFrame);
+    }
+
+    // [limit.safe] [limit.switch]
+    fn real_pty_missing_evidence_withdraws_exit_before_first_frame() {
+        check_rollout_order(RolloutLimit::MissingExit, ExitOrder::BeforeFirstFrame);
+    }
+
+    // [limit.safe] [limit.switch]
+    fn real_pty_missing_evidence_withdraws_exit_at_final_check() {
+        check_rollout_order(RolloutLimit::MissingExit, ExitOrder::AtFinalCheck);
+    }
+
+    // [limit.safe]
+    fn real_pty_a_draft_preempts_exit_before_first_frame() {
+        check_rollout_order(RolloutLimit::DraftExit, ExitOrder::BeforeFirstFrame);
+    }
+
+    // [limit.safe]
+    fn real_pty_a_draft_preempts_exit_at_final_check() {
+        check_rollout_order(RolloutLimit::DraftExit, ExitOrder::AtFinalCheck);
+    }
+
     fn real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission() {
         check_rollout_limit(RolloutLimit::FailedExit);
     }
@@ -12267,6 +12317,8 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
     enum RolloutLimit {
         FailedExit,
         MessageExit,
+        MissingExit,
+        DraftExit,
         Aborted,
         WrongTurn,
         RetryRewrite,
@@ -12349,13 +12401,17 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         }
     }
 
-    /// A silent original can exit as the runner clears the switch notice to
-    /// check it one last time. Earlier EOF, while the replacement is starting,
-    /// cancels admission before that check can consider the exit status.
+    // Hold the original until the requested observation. The startup case
+    // waits for the exit before the replacement can draw its first frame.
+    enum EndOriginal {
+        Release(fs::File),
+        Draft(mpsc::Sender<Vec<u8>>),
+    }
+
     struct ExitAtCheck {
         host: SharedBuf,
         ready: PathBuf,
-        stop: Option<fs::File>,
+        stop: Option<EndOriginal>,
     }
 
     impl Write for ExitAtCheck {
@@ -12368,39 +12424,64 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
             // The replacement's editor is private. The next flush in the
             // visible pane after it starts clears the notice.
             if self.ready.exists()
-                && let Some(mut stop) = self.stop.take()
+                && let Some(stop) = self.stop.take()
             {
-                let pid = fs::read_to_string(&self.ready)?.trim().parse().unwrap();
-                stop.write_all(b"stop\n")?;
-                let mut info = std::mem::MaybeUninit::zeroed();
-                loop {
-                    // SAFETY: the fixture's launcher is our child. Its watchdog
-                    // bounds the wait. Leave the status for the runner to reap.
-                    let result = unsafe {
-                        libc::waitid(
-                            libc::P_PID,
-                            pid,
-                            info.as_mut_ptr(),
-                            libc::WEXITED | libc::WNOWAIT,
-                        )
-                    };
-                    if result == 0 {
-                        break;
-                    }
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
+                exit_original(&self.ready, &stop)?;
             }
             Ok(())
         }
     }
 
+    fn exit_original(ready: &Path, stop: &EndOriginal) -> io::Result<()> {
+        let pid = fs::read_to_string(ready)?.trim().parse().unwrap();
+        match stop {
+            EndOriginal::Release(file) => {
+                let mut writer = file;
+                writer.write_all(b"stop\n")?;
+            }
+            EndOriginal::Draft(tx) => tx.send(b"draft".to_vec()).unwrap(),
+        }
+        let mut info = std::mem::MaybeUninit::zeroed();
+        loop {
+            // SAFETY: the fixture's launcher is our child. Its watchdog
+            // bounds the wait. Leave the status for the runner to reap.
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ExitOrder {
+        BeforeFirstFrame,
+        AtFinalCheck,
+    }
+
     fn check_rollout_limit(case: RolloutLimit) {
+        check_rollout_order(case, ExitOrder::AtFinalCheck)
+    }
+
+    fn check_rollout_order(case: RolloutLimit, order: ExitOrder) {
         let exiting = matches!(
             case,
-            RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit
+            RolloutLimit::FailedExit
+                | RolloutLimit::MessageExit
+                | RolloutLimit::MissingExit
+                | RolloutLimit::DraftExit
+                | RolloutLimit::CleanExit
         );
         let retry_edit = case == RolloutLimit::RetryRewrite;
         // The limit stands after the edit too. The next try takes the request as it is then.
@@ -12512,7 +12593,11 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
                 "cat '{}'\nsleep 1.2\nprintf 'ORIGINAL_FINISHED\\r\\n'\nexit 3",
                 frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT)
             ),
-            RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::CleanExit => {
+            RolloutLimit::DraftExit => format!(
+                "stty raw -echo\ncat '{}'\ndd bs=1 count=5 of=person-input 2>/dev/null\nexit 3",
+                frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
+            ),
+            RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::MissingExit | RolloutLimit::CleanExit => {
                 format!(
                     "cat '{}'\nIFS= read -r ack < retired.fifo || exit 8\nexit {}",
                     frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
@@ -12832,7 +12917,18 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let (events, sink) = event_log();
         let (tx, rx) = mpsc::channel();
         let during_launch = tx.clone();
-        let stop = exiting.then(|| signal.try_clone().unwrap());
+        let early = exiting && order == ExitOrder::BeforeFirstFrame;
+        let original_pid = dir.join("original.pid");
+        let draft_exit = case == RolloutLimit::DraftExit;
+        let end = || {
+            if draft_exit {
+                EndOriginal::Draft(tx.clone())
+            } else {
+                EndOriginal::Release(signal.try_clone().unwrap())
+            }
+        };
+        let early_stop = early.then(end);
+        let stop = (exiting && !early).then(end);
         let runner = PtySessionRunner::new(config, ObservedPool::new(store, Some(signal)))
             .with_event_callback(sink)
             .with_spawn_customizer(move |account, mut spec| {
@@ -12840,6 +12936,13 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                     a.clone()
                 } else {
                     let first = starts.fetch_add(1, Ordering::SeqCst) == 0;
+                    if first && case == RolloutLimit::MissingExit {
+                        fs::rename(&root_rollout, root_rollout.with_extension("unavailable"))
+                            .unwrap();
+                    }
+                    if first && let Some(stop) = &early_stop {
+                        exit_original(&original_pid, stop).unwrap();
+                    }
                     if first && typing_at_launch {
                         during_launch.send(b"draft".to_vec()).unwrap();
                     }
@@ -12929,7 +13032,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 ready: dir.join("ready.pid"),
                 stop,
             };
-            let result = runner.run_with_writer(&mut host, None);
+            let result = runner.run_with_writer(&mut host, draft_exit.then_some(rx));
             assert!(
                 host.stop.is_none(),
                 "the replacement never reached the final check"
@@ -12946,7 +13049,11 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         }
         assert_eq!(
             outcome.exit_code,
-            if stale { 3 } else { 0 },
+            if stale || draft_exit || case == RolloutLimit::MissingExit {
+                3
+            } else {
+                0
+            },
             "captured:\n{captured}"
         );
         if redraw {
@@ -12974,7 +13081,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let attempted = redraw || (!person && !resumed_early && !question && !stale);
         let starts = replacement_starts.load(Ordering::SeqCst);
         assert_eq!(starts > 0, attempted, "captured:\n{captured}");
-        if typing_at_launch {
+        if typing_at_launch || draft_exit {
             assert_eq!(starts, 1, "{captured}");
             assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"draft");
         }
@@ -13020,7 +13127,8 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             || question
             || stale
             || (rewritten && !goes_on)
-            || case == RolloutLimit::CleanExit
+            || draft_exit
+            || matches!(case, RolloutLimit::CleanExit | RolloutLimit::MissingExit)
         {
             if exiting || rewritten {
                 assert_eq!(starts, 1, "{captured}");
@@ -13028,7 +13136,15 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
             assert_eq!(outcome.swap_epoch, SwapEpoch(0));
             assert_eq!(outcome.active_account_id, AccountId("codex:a".to_owned()));
             assert!(outcome.handoff_receipts.is_empty());
-            if !exiting {
+            if exiting {
+                assert_eq!(
+                    captured
+                        .matches("Codex exited. Login switch canceled.")
+                        .count(),
+                    1,
+                    "{captured}"
+                );
+            } else {
                 assert!(captured.contains("ORIGINAL_FINISHED"), "{captured}");
             }
             assert!(!captured.contains("CODEX_RECEIVED_HANDOFF"));
@@ -19435,6 +19551,13 @@ exec perl -e '
         real_pty_rechecks_a_genuine_append_during_admission,
         real_pty_codex_retries_after_a_late_exit_from_the_previous_refused_turn,
         real_pty_goes_on_after_a_rewrite_with_the_same_size_and_mtime,
+        real_pty_confirmed_refusal_survives_exit_before_first_frame,
+        real_pty_message_refusal_survives_exit_before_first_frame,
+        real_pty_clean_exit_before_first_frame_withdraws_the_switch,
+        real_pty_missing_evidence_withdraws_exit_before_first_frame,
+        real_pty_missing_evidence_withdraws_exit_at_final_check,
+        real_pty_a_draft_preempts_exit_before_first_frame,
+        real_pty_a_draft_preempts_exit_at_final_check,
         real_pty_preserves_a_confirmed_refusal_if_the_original_fails_during_admission,
         real_pty_message_only_error_can_confirm_a_visible_refusal_during_admission,
         real_pty_a_clean_exit_during_admission_cancels_the_switch,

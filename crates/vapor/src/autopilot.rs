@@ -7227,6 +7227,81 @@ mod tests {
         );
     }
 
+    // The reader queued another chunk between the Working observation and
+    // the inbox check. The message has already had one Enter.
+    fn pending_working_receipt() -> (Inbox, Instant, Duration) {
+        let (mut inbox, start, entered) = inbox_entered();
+        let working = Observed {
+            working: true,
+            ..quiet(start, entered + ENTER_DELAY)
+        };
+        let pending = inbox.tick_frame(
+            working,
+            &TermModes::default(),
+            false,
+            &mut |_| unreachable!(),
+        );
+        assert_eq!(pending, InboxAction::Nothing);
+        (inbox, start, entered + ANSWER_GRACE)
+    }
+
+    #[test]
+    fn an_inbox_working_frame_with_unread_output_needs_a_current_receipt() {
+        for working in [true, false] {
+            let (mut inbox, start, after) = pending_working_receipt();
+            let seen = Observed {
+                working,
+                ..quiet(start, after)
+            };
+            let sent = settled(INBOX_ID, InboxSettle::SENT);
+            assert_eq!(blind(&mut inbox, seen), sent);
+            inbox.offer(message(INBOX_ID, "Check lint failed."));
+            assert_eq!(blind(&mut inbox, seen), sent);
+        }
+    }
+
+    #[test]
+    fn a_pending_working_receipt_cannot_authorize_another_enter() {
+        let unsure = settled(INBOX_ID, INBOX_UNCONFIRMED);
+        // An unrecognized draft can leave the previous Working status in place.
+        for working in [false, true] {
+            let (mut inbox, start, after) = pending_working_receipt();
+            let draft = Observed {
+                working,
+                ..drafted(start, after)
+            };
+            assert_eq!(step(&mut inbox, draft, true), unsure);
+            inbox.offer(message(INBOX_ID, "Check lint failed."));
+            assert_eq!(blind(&mut inbox, quiet(start, after)), unsure);
+        }
+
+        let (mut inbox, start, after) = pending_working_receipt();
+        let mut interrupted = quiet(start, after);
+        interrupted.last_typed_ms = Some(interrupted.now_ms);
+        assert_eq!(blind(&mut inbox, interrupted), unsure);
+
+        let (mut inbox, start, after) = pending_working_receipt();
+        let question = Observed {
+            clear_to_submit: false,
+            ..quiet(start, after)
+        };
+        assert_eq!(blind(&mut inbox, question), unsure);
+
+        for current in [false, true] {
+            let (mut inbox, start, _) = pending_working_receipt();
+            let late = quiet(start, Duration::from_secs(120));
+            assert_eq!(
+                inbox.tick_frame(
+                    late,
+                    &TermModes::default(),
+                    current,
+                    &mut |_| unreachable!()
+                ),
+                unsure
+            );
+        }
+    }
+
     #[test]
     fn an_early_receipt_cannot_turn_into_an_enter_on_a_later_matching_line() {
         let (mut inbox, start, entered) = inbox_entered();

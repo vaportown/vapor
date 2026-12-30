@@ -709,6 +709,14 @@ struct NativeProgress {
     at: SystemTime,
 }
 
+/// [limit.safe] A full read budget cannot stand in for a quiet client or EOF.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkDrain {
+    Quiet,
+    Ended,
+    BudgetExhausted,
+}
+
 enum KeyWrite {
     Written,
     Cancelled,
@@ -2532,15 +2540,15 @@ impl LivePty {
     }
 
     /// Like [`Self::drain_before_key`], erasing `switch_notice` before writing any
-    /// forwarded child output and returning `(ok, reported)` so callers can reassert
-    /// switching `OSC 7501` status if `active` emitted a native status while the walk
+    /// forwarded child output and reporting native status so callers can reassert
+    /// switching `OSC 7501` status while the walk
     /// continues.
     fn drain_during_walk<W: Write>(
         &mut self,
         host: &mut W,
         answer_query: bool,
         switch_notice: &mut renewal::SwitchNotice,
-    ) -> Result<(bool, bool), String> {
+    ) -> Result<(WalkDrain, bool), String> {
         let mut frames = 128;
         let mut reported = false;
         for _ in 0..128 {
@@ -2557,18 +2565,27 @@ impl LivePty {
                         }
                     })?;
                     if !valid {
-                        return Ok((false, reported));
+                        return Ok((WalkDrain::BudgetExhausted, reported));
                     }
                 }
                 Ok(PtyEvent::Wake) => {}
                 Ok(PtyEvent::Eof) | Err(mpsc::TryRecvError::Disconnected) => {
                     self.eof_seen = true;
-                    return Ok((false, reported));
+                    return Ok((WalkDrain::Ended, reported));
                 }
-                Err(mpsc::TryRecvError::Empty) => return Ok((!self.eof_seen, reported)),
+                Err(mpsc::TryRecvError::Empty) => {
+                    return Ok((
+                        if self.eof_seen {
+                            WalkDrain::Ended
+                        } else {
+                            WalkDrain::Quiet
+                        },
+                        reported,
+                    ));
+                }
             }
         }
-        Ok((false, reported))
+        Ok((WalkDrain::BudgetExhausted, reported))
     }
 
     fn output_current(&self) -> bool {
@@ -5813,6 +5830,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The last check can consume EOF. Let the normal exit path
                     // settle the last frame before supervising another request.
                     if active.eof_seen {
+                        if active.provider == ProviderKind::Codex {
+                            let _ = host_out
+                                .write_all(b"\r\n[vapor] Codex exited. Login switch canceled.\r\n");
+                        }
                         continue;
                     }
                     // Progress is different from exhaustion. Never park a
@@ -8784,8 +8805,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 ) else {
                                     return false;
                                 };
-                                let still_wanted = drained && router.input_current(input);
-                                if still_wanted {
+                                // [limit.safe] An early EOF can wait for the same final
+                                // check as a late one. Never send a key on that evidence.
+                                let still_wanted = router.input_current(input)
+                                    && match drained {
+                                        WalkDrain::Quiet => true,
+                                        WalkDrain::BudgetExhausted => false,
+                                        WalkDrain::Ended => {
+                                            active.provider == ProviderKind::Codex
+                                                && evidence.exit_candidate(
+                                                    active,
+                                                    before.reads_at_refusal,
+                                                    staged.as_ref().filter(|_| !launch_only),
+                                                )
+                                        }
+                                    };
+                                if still_wanted && drained == WalkDrain::Quiet {
                                     if reported
                                         && emit_osc_force(
                                             host_out,

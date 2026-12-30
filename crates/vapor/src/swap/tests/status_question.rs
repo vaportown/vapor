@@ -42,7 +42,7 @@ fn vapor_answers_before_the_terminal_can() {
         ("while another login starts", |pty, terminal| {
             let mut notice = renewal::SwitchNotice::new();
             let drained = pty.drain_during_walk(terminal, true, &mut notice);
-            assert_eq!(drained, Ok((true, false)));
+            assert!(matches!(drained, Ok((WalkDrain::Quiet, false))));
         }),
         ("while Vapor looks for another login", |pty, terminal| {
             let router = InputRouter::new(Arc::clone(&pty.writer));

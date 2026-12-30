@@ -1978,6 +1978,18 @@ fn mission_work_leaves_the_list_and_actions_alone() {
             "{drawn}"
         );
         home.work.clear();
+        home.work_status = vapor_proto::home::WorkStatus::Unavailable(vec![
+            (Subject::Mission("m".into()), 5),
+            (Subject::Session("m".into()), 4),
+        ]);
+        part.changed(&home, &cx);
+        let unavailable = draw(&part, &home, width);
+        assert!(
+            unavailable.contains("Work unavailable") && unavailable.contains("Last seen · #5"),
+            "{width}: {unavailable}"
+        );
+        assert!(!unavailable.contains("Next ·") && !unavailable.contains("#4"));
+        home.work_status = Default::default();
         part.changed(&home, &cx);
         assert!(!draw(&part, &home, width).contains("Request #"));
         let action = press_in(&mut part, &home, &cx, &[Code::Enter]);

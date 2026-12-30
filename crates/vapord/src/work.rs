@@ -561,15 +561,14 @@ fn conditions(record: &Record, checks: WorkConditions) -> Vec<String> {
 }
 
 /// The screen never runs Git or a replay. Detailed reads check the worktree.
-pub(crate) fn cards(state: &DaemonState) -> Vec<Card> {
-    let Ok(db) = state.vapor_store() else {
-        return Vec::new();
-    };
-    db.work_overview()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(r, checks)| work::card_at(&r, &conditions(&r, checks), DaemonState::now_secs()))
-        .collect()
+pub(crate) fn cards(state: &DaemonState) -> Option<Vec<Card>> {
+    let overview = state.vapor_store().ok()?.work_overview().ok()?;
+    Some(
+        overview
+            .into_iter()
+            .map(|(r, checks)| work::card_at(&r, &conditions(&r, checks), DaemonState::now_secs()))
+            .collect(),
+    )
 }
 
 #[cfg(test)]

@@ -143,6 +143,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn receipt_preserves_the_complete_rate_identifier() {
+        let bundle = "models.dev/2026-12-13/standard-text-v1";
+        let overlay = format!("{bundle}+sha256:{}", "a".repeat(64));
+        for basis in [bundle.to_owned(), overlay, "x".repeat(128)] {
+            assert_eq!(
+                Receipt::decode(json!({"microfuel": 1, "basis": basis})),
+                Some(Receipt::Priced {
+                    microfuel: 1,
+                    basis
+                })
+            );
+        }
+        assert_eq!(
+            Receipt::decode(json!({"microfuel":1,"basis":"x".repeat(129)})),
+            None
+        );
+    }
+
     #[tokio::test]
     async fn broken_catalog_output_cannot_fall_back_to_other_rates() {
         let dir = tempfile::tempdir().unwrap();

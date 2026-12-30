@@ -145,9 +145,11 @@ mod tests {
                 router.oneshot(request).await.unwrap().status().as_u16()
             };
         let here = state.host_id().clone();
+        // A Claude login without a profile starts no usage probe. Antigravity
+        // probes on add, which can leave the first Home read without rows.
         let session = json!({
             "session_id": "one", "pid": std::process::id(), "host_id": here, "cwd": "/work",
-            "account_id": "antigravity:a", "provider": "antigravity",
+            "account_id": "claude:a", "provider": "claude",
         });
         assert_eq!(
             send("POST", "sessions/adopt", None, wrapper, session).await,
@@ -155,7 +157,7 @@ mod tests {
         );
         let (wrappers, agents) = state.tokens().issue("one", "report").unwrap().unwrap();
         let login = json!({
-            "id": "antigravity:a", "label": "a", "provider": "antigravity", "readiness": "ready",
+            "id": "claude:a", "label": "a", "provider": "claude", "readiness": "ready",
             "active_sessions": 0, "active_frontier_sessions": 0, "supports_images": true,
         });
 
@@ -173,18 +175,24 @@ mod tests {
             assert_eq!(ask(Some("person"), terminal).await, 200, "{method} {path}");
         };
         check("POST", "accounts", login.clone(), true).await;
-        let changed = crate::home::usage::read(&state).logins[0].changed.clone();
+        assert!(
+            !state.has_read_logins(),
+            "the fixture started a usage probe"
+        );
+        let usage = crate::home::usage::read(&state);
+        assert_eq!(usage.logins.len(), 1, "{:?}", usage.outlook);
+        let changed = usage.logins[0].changed.clone();
         let changed = changed.map(|change| (change.what, change.by));
         let record = state.task_id_for_session("one");
         assert_eq!(changed, Some((vapor_proto::home::Changed::Added, record)));
         // [usage.actions] Older clients can't pause a login, even for an hour.
-        let id = vapor_proto::AccountId("antigravity:a".into());
+        let id = vapor_proto::AccountId("claude:a".into());
         for (token, peer) in [(Some(&*agents), inside), (Some("person"), terminal)] {
             for body in [
                 json!({}),
                 json!({"until_secs": DaemonState::now_secs() + 3600}),
             ] {
-                let status = send("POST", "accounts/antigravity:a/hold", token, peer, body).await;
+                let status = send("POST", "accounts/claude:a/hold", token, peer, body).await;
                 assert_eq!(status, 404);
                 assert_eq!(
                     state.account(&id).await.unwrap().readiness,
@@ -208,23 +216,17 @@ mod tests {
             .hold_account(&id, "from an earlier release".into())
             .await
             .unwrap();
-        check("POST", "accounts/antigravity:a/unhold", json!({}), false).await;
-        check(
-            "POST",
-            "accounts/antigravity:a/claim-reset",
-            json!({}),
-            false,
-        )
-        .await;
+        check("POST", "accounts/claude:a/unhold", json!({}), false).await;
+        let claim = "accounts/claude:a/claim-reset";
+        check("POST", claim, json!({}), false).await;
 
         // At a limit, a session's own wrapper claims. One that began under 0.7 sends no token.
-        let claim = "accounts/antigravity:a/claim-reset";
         for token in [Some(&*wrappers), None] {
             assert_eq!(send("POST", claim, token, wrapper, json!({})).await, 200);
         }
         assert_eq!(send("POST", claim, None, inside, json!({})).await, 403);
         let lease = json!({
-            "session_id": "one", "host_id": here, "provider": "antigravity", "tier": "standard",
+            "session_id": "one", "host_id": here, "provider": "claude", "tier": "standard",
             "exclude_accounts": [], "allow_model_fallback": false, "allow_cross_provider": false,
             "has_queued_images": false, "ttl_secs": 60,
         });
@@ -232,13 +234,7 @@ mod tests {
             send("POST", "leases/acquire", None, wrapper, lease).await,
             200
         );
-        check(
-            "DELETE",
-            "accounts/antigravity:a?force=true",
-            json!({}),
-            false,
-        )
-        .await;
+        check("DELETE", "accounts/claude:a?force=true", json!({}), false).await;
 
         // The log says who it was.
         let record = state.task_id_for_session("one");
