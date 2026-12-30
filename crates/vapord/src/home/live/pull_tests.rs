@@ -19,26 +19,34 @@ const URL: &str = "https://github.com/o/r/pull/7";
 // [sessions.live] A held workflow can have zero checks or an earlier merge request.
 #[test]
 fn workflow_action_takes_precedence_over_check_and_merge_progress() {
-    for (phase, queued) in [
-        (LandingPhase::Checking, false),
-        (LandingPhase::Merging, false),
-        (LandingPhase::Merging, true),
-    ] {
-        let mut watch = vapor_store::landings::SessionLanding {
-            session: "one".into(),
-            repo: "o/r".into(),
-            pr: 7,
-            phase,
-            queued,
-            cancelling: false,
-            state_json: json!({"detail": vapor_core::landing::WORKFLOW_ACTION}).to_string(),
-        };
-        assert_eq!(
-            landing_line(&watch).as_deref(),
-            Some("CI needs action on o/r#7")
-        );
-        watch.cancelling = true;
-        assert_eq!(landing_line(&watch).as_deref(), Some("o/r#7 cancelling"));
+    let check = format!("{}Cloud Build", vapor_core::landing::CHECK_ACTION);
+    for detail in [vapor_core::landing::WORKFLOW_ACTION, &check] {
+        for (phase, queued) in [
+            (LandingPhase::Checking, false),
+            (LandingPhase::Merging, false),
+            (LandingPhase::Merging, true),
+        ] {
+            let mut watch = watch(phase, detail);
+            watch.queued = queued;
+            assert_eq!(
+                landing_line(&watch).as_deref(),
+                Some("CI needs action on o/r#7")
+            );
+            watch.cancelling = true;
+            assert_eq!(landing_line(&watch).as_deref(), Some("o/r#7 cancelling"));
+        }
+    }
+}
+
+fn watch(phase: LandingPhase, detail: &str) -> vapor_store::landings::SessionLanding {
+    vapor_store::landings::SessionLanding {
+        session: "one".into(),
+        repo: "o/r".into(),
+        pr: 7,
+        phase,
+        queued: false,
+        cancelling: false,
+        state_json: json!({"detail": detail}).to_string(),
     }
 }
 
@@ -53,17 +61,15 @@ fn a_rerun_reports_its_latest_checks_without_copying_forge_text() {
         (RERUN_PENDING, "rerunning checks"),
         ("an untrusted job name", "checks failed"),
     ] {
-        let watch = vapor_store::landings::SessionLanding {
-            session: "one".into(),
-            repo: "o/r".into(),
-            pr: 7,
-            phase: LandingPhase::Failed,
-            queued: false,
-            cancelling: false,
-            state_json: json!({"detail": detail}).to_string(),
-        };
-        assert_eq!(landing_line(&watch), Some(format!("o/r#7 {expected}")));
+        let line = landing_line(&watch(LandingPhase::Failed, detail));
+        assert_eq!(line, Some(format!("o/r#7 {expected}")));
     }
+    // What a check asks for is the work left after a failure that passed on retry.
+    let asks = format!("{}an untrusted job name", vapor_core::landing::CHECK_ACTION);
+    assert_eq!(
+        landing_line(&watch(LandingPhase::Failed, &asks)).as_deref(),
+        Some("CI needs action on o/r#7")
+    );
 }
 
 /// A forge with one pull request and its checks.

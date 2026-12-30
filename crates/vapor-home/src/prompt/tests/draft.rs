@@ -1103,6 +1103,27 @@ fn any_step() -> impl Strategy<Value = Result<&'static str, usize>> {
     ]
 }
 
+// [screen.select]
+#[test]
+fn an_arrow_that_ends_a_selection_keeps_the_prompt() {
+    let mut t = Try::empty();
+    for sent in ["The older one", "The newer one"] {
+        t.prompt.history.started(sent);
+    }
+    t.press("up");
+    for arrow in ["up", "down"] {
+        t.press("ctrl+a ctrl+a");
+        assert_eq!(t.prompt.field.selected(), Some("The newer one"));
+        t.press(arrow);
+        assert_eq!(
+            (t.prompt.field.selected(), t.text()),
+            (None, "The newer one")
+        );
+    }
+    t.press("up");
+    assert_eq!(t.text(), "The older one");
+}
+
 proptest! {
     // [prompt.models]
     #[test]

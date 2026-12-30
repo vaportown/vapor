@@ -10,7 +10,7 @@ use crate::controls::ChoiceRows;
 use crate::ends;
 use crate::names::{Word, words};
 use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, thumb, width};
-use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut, wrap};
+use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut};
 use vapor_core::strength;
 use vapor_proto::connection::Selection;
 use vapor_proto::home::{Choice, Client, Cost, Effort, Home, Model, ModelRow, Room, Target};
@@ -591,10 +591,7 @@ impl Chooser {
 }
 
 fn note(words: &str, cx: &Cx) -> Vec<Line> {
-    wrap(words, usize::from(cx.width), 0)
-        .into_iter()
-        .map(|line| Line::new("hint", vec![Piece::new(Tone::Dim, line)]))
-        .collect()
+    Line::flow("hint", Tone::Dim, words, cx.width.into())
 }
 
 fn stale_defaults(home: &Home, cx: &Cx) -> Vec<Line> {

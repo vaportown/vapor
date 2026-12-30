@@ -106,6 +106,34 @@ def archive_from_detail(home):
           "The closed conversation didn't reopen")
 
 
+@journey("screen.select", "screen.tap", "sessions.open", limit=100, new=True)
+def copy_an_answer(home):
+    """A command that needs several rows in an answer reaches the clipboard as one line, and a drag over a row of the list opens nothing."""
+    command = "./deploy --region eu-west-1 --from release/2026-12 --wait 900 --write-log-to /var/tmp/deploy/2026-12-29.log"
+    home.login("claude")
+    home.window = (60, 42)
+    home.plan(**{"Write the deploy": [["say", f"This one waits for the queue:\n\n    {command}\n\nRun it from the root."]]})
+    home.begin()
+    me = home.screen()
+    home.wait_for_logins(1)
+    home.start_session("Write the deploy command", "opus")
+    me.sees("1 idle", "Write the deploy command")
+    me.select("the deploy")
+    me.copied("the deploy")
+    me.sees("Copied 10 letters")
+    home.check("Open in Rex" not in me.text(), "a drag over the row opened the session")
+    me.picture("row")
+    me.tap("Write the deploy command")
+    me.sees("Open in Rex", "Idle", "Run it from the root.")
+    me.select("./deploy", to="12-29.log")
+    me.copied(command)
+    me.sees(f"Copied {len(command)} letters")
+    me.picture("answer")
+    me.key("esc")
+    me.misses("Copied")
+    me.sees("Open in Rex")
+
+
 def price(home, provider, release):
     """Ask Trail for the cost of the counts the stand-in reports for a summary."""
     trail = str(next(home.bin.glob("vapor-trail*")))

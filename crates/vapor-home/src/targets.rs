@@ -20,6 +20,8 @@ pub struct Hit {
     pub row: usize,
     pub which: Which,
     pub tap: Tap,
+    /// Whether the words there are a button of their own. Otherwise the whole row takes the tap.
+    pub button: bool,
     /// The cell, from the start of the row's `left`.
     pub cell: u16,
 }
@@ -33,7 +35,7 @@ pub fn hit(frame: &Frame, col: u16, row: u16) -> Option<Hit> {
     let at = there(row).or_else(|| there(above?))?;
     let row = &frame.rows[at];
     let reach = if narrow { 2 } else { 0 };
-    let tap = row
+    let button = row
         .spots
         .iter()
         .filter_map(|spot| {
@@ -44,12 +46,12 @@ pub fn hit(frame: &Frame, col: u16, row: u16) -> Option<Hit> {
         })
         .filter(|(away, _)| *away <= reach)
         .min_by_key(|(away, _)| *away)
-        .map(|(_, tap)| tap)
-        .or(row.tap.as_ref())?;
+        .map(|(_, tap)| tap);
     Some(Hit {
         row: at,
         which: row.which,
-        tap: tap.clone(),
+        tap: button.or(row.tap.as_ref())?.clone(),
+        button: button.is_some(),
         cell: col.saturating_sub(row.start),
     })
 }

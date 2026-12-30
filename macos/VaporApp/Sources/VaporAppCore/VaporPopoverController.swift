@@ -449,6 +449,9 @@ public final class VaporPopoverController: NSViewController {
         newEngine.onWritePTY = { [weak newPTY] reply in
             newPTY?.write(reply)
         }
+        newEngine.onClipboardWrite = { [weak terminalView] text in
+            DispatchQueue.main.async { terminalView?.copyToClipboard(text) }
+        }
         terminalView.attach(engine: newEngine)
         layoutButton.isEnabled = true
         newPTY.start()

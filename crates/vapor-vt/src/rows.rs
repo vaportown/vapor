@@ -478,10 +478,10 @@ pub(crate) fn is_frame_rule(line: &str, glyph: char) -> bool {
     line.chars().count() >= 8 && line.chars().all(|c| c == glyph)
 }
 
-/// The rule over a panel of Claude Code's full-screen renderer. At its right end it can offer to
-/// paste back a draft that the person deleted.
+/// The rule over a panel of Claude Code's full-screen renderer. Near its right end it can offer to
+/// paste back a draft that the person deleted. Those words take most of a narrow terminal's rule.
 pub(crate) fn is_panel_rule(row: &str) -> bool {
-    row.starts_with("▔▔▔▔▔▔▔▔")
+    row.starts_with('▔') && row.chars().count() >= 8
 }
 
 /// `lines` without the title rule that Claude Code's classic renderer leaves directly under a

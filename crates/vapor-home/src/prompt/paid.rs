@@ -10,7 +10,7 @@ use crate::fit::Token;
 use crate::openrouter::launch::{Charge, Check, Prepare, Preview, Quote, Selection};
 use crate::picker::{self, Hit};
 use crate::run::Event;
-use crate::view::{CellWidth, Code, Cx, Did, Foot, Head, Key, Line, Piece, Tap, Tone, Which, wrap};
+use crate::view::{CellWidth, Code, Cx, Did, Foot, Head, Key, Line, Piece, Tap, Tone, Which, flow};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_proto::home::{Choice, Cost, Home, Target};
 
@@ -138,11 +138,7 @@ impl Paid {
         let mut rows = Vec::new();
         let width = usize::from(cx.width);
         let mut show = |tone, text: &str| {
-            rows.extend(
-                wrap(text, width, 0)
-                    .into_iter()
-                    .map(|line| Line::new("paid", vec![Piece::new(tone, line)])),
-            );
+            rows.extend(Line::flow("paid", tone, text, width));
         };
         match &self.answer {
             None => show(Tone::Dim, "Checking OpenRouter…"),
@@ -239,11 +235,9 @@ impl Paid {
             }
         }
         if !folder_in_foot(cx, folder) || matches!(self.answer, Some(Ok(Preview::Resolve { .. }))) {
-            rows.extend(wrap(folder, width, 0).into_iter().map(|line| {
-                Line::new(
-                    "paid",
-                    vec![Piece::tap(Tone::Changed, line, Hit::Folders.tap())],
-                )
+            rows.extend(flow(folder, width, 0).into_iter().map(|(line, join)| {
+                let line = Piece::tap(Tone::Changed, line, Hit::Folders.tap());
+                Line::new("paid", vec![line]).joined(join)
             }));
         }
         if let Some(last) = rows.last_mut() {

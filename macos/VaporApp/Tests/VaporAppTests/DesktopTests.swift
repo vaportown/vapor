@@ -51,10 +51,25 @@ final class DesktopTests: XCTestCase {
                         styleMask: .borderless, backing: .buffered, defer: false)
     }
 
-    private func mouse(_ type: NSEvent.EventType, in view: NSView, x: CGFloat = 25) throws -> NSEvent {
-        let point = view.convert(NSPoint(x: x, y: 14), to: nil)
-        return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
-                                               timestamp: 0, windowNumber: view.window!.windowNumber,
+    /// A canvas in a window that is never ordered in, with the input modes of `vapor --here`.
+    private func hiddenCanvas() throws -> (canvas: TerminalCanvasView, engine: GhosttyTerminalEngine, window: NSWindow) {
+        let window = hiddenWindow()
+        let canvas = TerminalCanvasView()
+        window.contentView = canvas
+        let engine = try GhosttyTerminalEngine(cols: 60, rows: 30, cellWidthPx: 16, cellHeightPx: 34, isDark: false)
+        canvas.attach(engine: engine)
+        engine.writeVT(Data("\u{1b}[?1000h\u{1b}[?1003h\u{1b}[?1006h\u{1b}[>1uFirst".utf8))
+        return (canvas, engine, window)
+    }
+
+    /// The pointer in the middle of a cell. Columns and rows start at zero, and the grid doesn't limit them.
+    private func mouse(_ type: NSEvent.EventType, in view: TerminalCanvasView, _ col: CGFloat = 2, _ row: CGFloat = 0,
+                       modifiers: NSEvent.ModifierFlags = []) throws -> NSEvent {
+        let local = NSPoint(x: view.contentPadding.x + (col + 0.5) * view.metrics.widthPt,
+                            y: view.contentPadding.y + (row + 0.5) * view.metrics.heightPt)
+        return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: view.convert(local, to: nil),
+                                               modifierFlags: modifiers, timestamp: 0,
+                                               windowNumber: view.window!.windowNumber,
                                                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
     }
 
@@ -112,58 +127,235 @@ final class DesktopTests: XCTestCase {
         XCTAssertNil(frames.holdFallbackTimer)
     }
 
-    // [screen.tap] Vapor acts on the first press byte. Send it only for a completed click.
-    func testTapCancelsOnMoveResizeNewFrameOrWindowChange() throws {
-        let small = hiddenWindow()
-        let large = hiddenWindow()
-        let canvas = TerminalCanvasView()
-        small.contentView = canvas
-        let engine = try GhosttyTerminalEngine(cols: 60, rows: 30, cellWidthPx: 16, cellHeightPx: 34, isDark: false)
+    // The program selects text from these bytes, so it needs the press before the pointer moves.
+    func testDragSendsThePressEachNewCellAndTheRelease() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
         defer { canvas.detach(); engine.close() }
-        canvas.attach(engine: engine)
-        engine.writeVT(Data("\u{1b}[?1003h\u{1b}[?1006hFirst".utf8))
-        var bytes = Data()
-        canvas.onWriteInput = { bytes.append($0) }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
         try display(canvas)
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, x: 100))
-        XCTAssertTrue(bytes.isEmpty)
+        XCTAssertEqual(sent, "\u{1b}[<0;3;1M")
+        sent = ""
+        for (col, row) in [(2.4, 0), (3, 0), (3.4, 0.4), (5, 0), (5, 4)] as [(CGFloat, CGFloat)] {
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, col, row))
+        }
+        XCTAssertEqual(sent, "\u{1b}[<32;4;1M\u{1b}[<32;6;1M\u{1b}[<32;6;5M")
+        sent = ""
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 5, 4))
+        XCTAssertEqual(sent, "\u{1b}[<0;6;5m")
+
+        sent = ""
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, modifiers: .shift))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 3, modifiers: .shift))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 3, modifiers: .shift))
+        XCTAssertEqual(sent, "\u{1b}[<4;3;1M\u{1b}[<36;4;1M\u{1b}[<4;4;1m")
+    }
+
+    // The program scrolls while the pointer is past an edge, so it needs the nearest cell and the release.
+    func testDragPastEveryEdgeStaysInTheGridUntilTheRelease() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        try display(canvas)
+        let (cols, rows) = (engine.currentGeometry.cols, engine.currentGeometry.rows)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 2, 2))
+        for (col, row, cell) in [(-20, 2, "1;3"), (2, -20, "3;1"), (500, 2, "\(cols);3"),
+                                 (2, 500, "3;\(rows)")] as [(CGFloat, CGFloat, String)] {
+            sent = ""
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, col, row))
+            XCTAssertEqual(sent, "\u{1b}[<32;\(cell)M")
+        }
+        sent = ""
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 500, 500))
+        XCTAssertEqual(sent, "\u{1b}[<0;\(cols);\(rows)m")
+    }
+
+    // A press without its release would leave the program selecting text with no button held.
+    func testEveryPressGetsExactlyOneRelease() throws {
+        let (canvas, engine, small) = try hiddenCanvas()
+        let large = hiddenWindow()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        try display(canvas)
+        // AppKit keeps the press that only activates the window.
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 4))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 4))
+        XCTAssertEqual(sent, "")
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
-        engine.writeVT(Data("\rSecond".utf8))
         canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
-        try display(canvas)
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
+        XCTAssertEqual(sent, "\u{1b}[<0;3;1M\u{1b}[<0;3;1m")
+
+        // The next press ends a drag whose release never arrived.
+        sent = ""
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 4))
+        XCTAssertEqual(sent, "\u{1b}[<0;3;1M\u{1b}[<0;3;1m\u{1b}[<0;5;1M")
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 4))
+
+        // A drag outlives a resize. The grid that the program has by then limits it.
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
         small.setContentSize(PopoverSizePreset.wide.size)
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
+        sent = ""
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 500))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 500))
+        let cols = engine.currentGeometry.cols
+        XCTAssertGreaterThan(cols, 92)
+        XCTAssertEqual(sent, "\u{1b}[<32;\(cols);1M\u{1b}[<0;\(cols);1m")
+
+        // Between the menu bar and the window, the program lives on but the drag can't.
         try display(canvas)
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 6))
+        sent = ""
         small.contentView = nil
         large.contentView = canvas
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
+        XCTAssertEqual(sent, "\u{1b}[<0;7;1m")
+        canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 8))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 8))
+        XCTAssertEqual(sent, "\u{1b}[<0;7;1m")
+
+        // A program that starts during a drag never got the press.
         try display(canvas)
         canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+        let (other, next, _) = try hiddenCanvas()
+        defer { other.detach(); next.close() }
+        canvas.attach(engine: next)
+        sent = ""
         canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        let sent = bytes
-        XCTAssertEqual(String(decoding: sent, as: UTF8.self), "\u{1b}[<0;3;1M\u{1b}[<0;3;1m")
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertEqual(bytes, sent)
-        // [screen.tap] An animated sign on a different row must not swallow this click.
-        bytes.removeAll()
-        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
-        engine.writeVT(Data("\u{1b}[2;1H⡱".utf8))
+        XCTAssertEqual(sent, "")
+    }
+
+    // [screen.tap] A press counts for the row that was on screen when you made it.
+    func testPressWaitsForTheRowUnderItToBeOnScreen() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        func click() throws {
+            sent = ""
+            canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
+            canvas.mouseDragged(with: try mouse(.leftMouseDragged, in: canvas, 3))
+            canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, 3))
+        }
+        let complete = "\u{1b}[<0;3;1M\u{1b}[<32;4;1M\u{1b}[<0;4;1m"
+        try click()
+        XCTAssertEqual(sent, "", "Nothing is on screen yet")
         try display(canvas)
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertEqual(bytes, sent)
-        bytes.removeAll()
-        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas))
-        engine.writeVT(Data("\u{1b}[1;1HThird".utf8))
+        engine.writeVT(Data("\rSecond".utf8))
+        try click()
+        XCTAssertEqual(sent, "", "The screen shows the previous text of this row")
         try display(canvas)
-        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas))
-        XCTAssertTrue(bytes.isEmpty)
+        try click()
+        XCTAssertEqual(sent, complete)
+        // [screen.tap] The sign of a running session must not swallow a press or the second one of a
+        // double click, on a different row or on this one.
+        for sign in ["\u{1b}[2;1H⡱", "\u{1b}[1;9H⡱", "\u{1b}[1;9H⡜"] {
+            engine.writeVT(Data(sign.utf8))
+            for _ in 0..<2 {
+                try click()
+                XCTAssertEqual(sent, complete)
+            }
+        }
+        for words in ["\u{1b}[1;9H2", "\u{1b}[1;9H仮", "\u{1b}[1;9He\u{301}", "\u{1b}[2K"] {
+            engine.writeVT(Data(words.utf8))
+            try click()
+            XCTAssertEqual(sent, "", "This row has different words by now")
+            try display(canvas)
+            try click()
+            XCTAssertEqual(sent, complete)
+        }
+    }
+
+    // [screen.tap] A row can hold several columns. Only the words around the pointer count.
+    func testPressComparesTheWordsAroundThePointer() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        let row = "\r\u{1b}[2K[ ] Archive old\u{1b}[1;30H12 out\u{1b}[1;50H仮名"
+        // Columns count from 1 here, and the pointer is over the cells 9, 32, and 50, or in a gap.
+        let cases: [(change: String, dropped: [CGFloat])] = [
+            ("\u{1b}[1;1H[✓]", [8, 20]), ("\u{1b}[1;30H13", [31, 20, 40]), ("\u{1b}[1;50H仮仮", [49, 40]),
+            ("\u{1b}[1;17Hones", [8, 20]), ("\u{1b}[1;1H   ", [8, 20]), ("\u{1b}[1;18H⡱", []),
+        ]
+        for (change, dropped) in cases {
+            for col in [8, 20, 31, 40, 49] as [CGFloat] {
+                engine.writeVT(Data(row.utf8))
+                try display(canvas)
+                engine.writeVT(Data(change.utf8))
+                sent = ""
+                canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, col))
+                canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, col))
+                let click = "\u{1b}[<0;\(Int(col) + 1);1M\u{1b}[<0;\(Int(col) + 1);1m"
+                XCTAssertEqual(sent, dropped.contains(col) ? "" : click, "\(change.debugDescription), cell \(col)")
+            }
+        }
+    }
+
+    // [screen.tap] A click ends an open composition. The letters after it move then, so a click on
+    // them gives only its text. A click anywhere else acts at once, as in other Mac apps.
+    func testClickEndsAnOpenComposition() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        let noRange = NSRange(location: NSNotFound, length: 0)
+        // The cursor stands after `First`. The last click is below the last row.
+        for (col, row, reports) in [(4, 0, "\u{1b}[<0;5;1M\u{1b}[<0;5;1m"), (5, 0, ""), (8, 0, ""),
+                                    (8, 1, "\u{1b}[<0;9;2M\u{1b}[<0;9;2m"), (2, 500, "")] as [(CGFloat, CGFloat, String)] {
+            canvas.setMarkedText("か🔎", selectedRange: NSRange(location: 1, length: 0), replacementRange: noRange)
+            try display(canvas)
+            canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, col, row))
+            XCTAssertFalse(canvas.hasMarkedText())
+            canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, col, row))
+            XCTAssertEqual(sent, "か🔎" + reports, "\(col), \(row)")
+            sent = ""
+        }
+    }
+
+    // Pinyin shows a blank between two syllables, and gives its text without it.
+    func testInputMethodGivesItsOwnTextForAClick() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        let noRange = NSRange(location: NSNotFound, length: 0)
+        let handle = try XCTUnwrap(class_getInstanceMethod(NSTextInputContext.self, #selector(NSTextInputContext.handleEvent(_:))))
+        let insert: @convention(block) (NSTextInputContext, NSEvent) -> Bool = { context, _ in
+            context.client.insertText("nihao", replacementRange: noRange)
+            return false
+        }
+        let original = method_setImplementation(handle, imp_implementationWithBlock(insert))
+        defer { method_setImplementation(handle, original); canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        canvas.setMarkedText("ni hao", selectedRange: NSRange(location: 6, length: 0), replacementRange: noRange)
+        try display(canvas)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 8))
+        XCTAssertEqual(sent, "nihao")
+        XCTAssertFalse(canvas.hasMarkedText())
+    }
+
+    func testTextOfAnEndedCompositionGoesInOnce() throws {
+        let (canvas, engine, _) = try hiddenCanvas()
+        let noRange = NSRange(location: NSNotFound, length: 0)
+        let discard = try XCTUnwrap(class_getInstanceMethod(NSTextInputContext.self, #selector(NSTextInputContext.discardMarkedText)))
+        var discarded = 0
+        let insert: @convention(block) (NSTextInputContext) -> Void = {
+            discarded += 1
+            $0.client.insertText("か", replacementRange: noRange)
+        }
+        let original = method_setImplementation(discard, imp_implementationWithBlock(insert))
+        defer { method_setImplementation(discard, original); canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        try display(canvas)
+        canvas.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0), replacementRange: noRange)
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, 8))
+        XCTAssertEqual(discarded, 1)
+        XCTAssertEqual(sent, "か")
+        XCTAssertFalse(canvas.hasMarkedText())
     }
 
     func testPreeditSelectionUsesUTF16AndEndsOnCommit() throws {
@@ -198,19 +390,321 @@ final class DesktopTests: XCTestCase {
     }
 
     private func key(_ characters: String, code: UInt16, in view: NSView,
-                     modifiers: NSEvent.ModifierFlags = .command) throws -> NSEvent {
+                     modifiers: NSEvent.ModifierFlags = .command, withoutCommand: String? = nil,
+                     isARepeat: Bool = false) throws -> NSEvent {
         try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
                                       timestamp: 0, windowNumber: view.window!.windowNumber,
-                                      context: nil, characters: characters, charactersIgnoringModifiers: characters,
-                                      isARepeat: false, keyCode: code))
+                                      context: nil, characters: characters,
+                                      charactersIgnoringModifiers: withoutCommand ?? characters,
+                                      isARepeat: isARepeat, keyCode: code))
+    }
+
+    // The program edits its text with these keys. The window has no Edit menu to take them first.
+    func testCommandEditingKeysReachTheProgram() throws {
+        let (canvas, engine, window) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        var sent = ""
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        window.makeFirstResponder(canvas)
+        // AppKit marks the arrows as function and keypad keys.
+        let arrow: NSEvent.ModifierFlags = [.command, .function, .numericPad]
+        let keys: [(characters: String, code: UInt16, modifiers: NSEvent.ModifierFlags, bytes: String)] = [
+            ("a", 0x00, .command, "[97;9u"), ("c", 0x08, .command, "[99;9u"), ("x", 0x07, .command, "[120;9u"),
+            ("z", 0x06, .command, "[122;9u"), ("z", 0x06, [.command, .shift], "[122;10u"),
+            ("\u{7f}", 0x33, .command, "[127;9u"),
+            ("\u{f702}", 0x7b, arrow, "[1;9D"), ("\u{f702}", 0x7b, arrow.union(.shift), "[1;10D"),
+            ("\u{f703}", 0x7c, arrow, "[1;9C"), ("\u{f703}", 0x7c, arrow.union(.shift), "[1;10C"),
+            ("\u{f700}", 0x7e, arrow, "[1;9A"), ("\u{f700}", 0x7e, arrow.union(.shift), "[1;10A"),
+            ("\u{f701}", 0x7d, arrow, "[1;9B"), ("\u{f701}", 0x7d, arrow.union(.shift), "[1;10B"),
+        ]
+        for key in keys {
+            // Caps Lock changes the letter that AppKit reports, never the shortcut.
+            for lock in [[], .capsLock] as [NSEvent.ModifierFlags] {
+                let characters = lock.isEmpty ? key.characters : key.characters.uppercased()
+                for held in [false, true] {
+                    sent = ""
+                    XCTAssertTrue(canvas.performKeyEquivalent(with: try self.key(
+                        characters, code: key.code, in: canvas, modifiers: key.modifiers.union(lock), isARepeat: held)))
+                    XCTAssertEqual(sent, "\u{1b}" + key.bytes)
+                }
+            }
+        }
+
+        // The letter counts, not its place on the keyboard: A on a French layout, C on a Russian one,
+        // and X where only Command turns a Dvorak Q into it. The last must never quit the app.
+        canvas.onRequestQuit = { XCTFail("Command+X quit the app") }
+        for (characters, code, plain, bytes) in [("a", 0x0c, "a", "[97;9u"), ("c", 0x08, "\u{441}", "[99;9u"),
+                                                 ("x", 0x07, "q", "[120;9u")] as [(String, UInt16, String, String)] {
+            sent = ""
+            XCTAssertTrue(canvas.performKeyEquivalent(with: try key(characters, code: code, in: canvas, withoutCommand: plain)))
+            XCTAssertEqual(sent, "\u{1b}" + bytes)
+        }
+    }
+
+    func testOtherCommandKeysStayWithTheApp() throws {
+        let (canvas, engine, window) = try hiddenCanvas()
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { canvas.detach(); engine.close(); pasteboard.releaseGlobally() }
+        canvas.pasteboard = pasteboard
+        var sent = ""
+        var actions: [String] = []
+        canvas.onWriteInput = { sent += String(decoding: $0, as: UTF8.self) }
+        canvas.onRequestOpenInRex = { actions.append("rex") }
+        canvas.onRequestMove = { actions.append("move") }
+        canvas.onRequestClosePopover = { actions.append("close") }
+        canvas.onRequestQuit = { actions.append("quit") }
+        canvas.onRequestSizePreset = { actions.append("size \($0)") }
+        window.makeFirstResponder(canvas)
+        for (characters, code) in [("o", 0x1f), ("\r", 0x24), ("w", 0x0d), ("q", 0x0c), ("1", 0x12), ("2", 0x13)]
+            as [(String, UInt16)] {
+            XCTAssertTrue(canvas.performKeyEquivalent(with: try key(characters, code: code, in: canvas)))
+        }
+        XCTAssertEqual(actions, ["rex", "move", "close", "quit", "size 0", "size 1"])
+        XCTAssertEqual(sent, "")
+        pasteboard.clearContents()
+        pasteboard.setString("pasted", forType: .string)
+        XCTAssertTrue(canvas.performKeyEquivalent(with: try key("v", code: 0x09, in: canvas)))
+        XCTAssertEqual(sent, "pasted")
+
+        // On other layouts, too, the letter that Command gives counts. The key for a comma is W
+        // where only Command turns Dvorak into QWERTY.
+        sent = ""
+        actions = []
+        for (characters, code, plain) in [("v", 0x09, "\u{43c}"), ("v", 0x09, "k"), ("o", 0x1f, "\u{449}"),
+                                          ("w", 0x0d, ","), ("q", 0x0c, "'")] as [(String, UInt16, String)] {
+            XCTAssertTrue(canvas.performKeyEquivalent(with: try key(characters, code: code, in: canvas, withoutCommand: plain)))
+        }
+        XCTAssertFalse(canvas.performKeyEquivalent(with: try key(",", code: 0x2b, in: canvas, withoutCommand: "w")))
+        XCTAssertEqual(sent, "pastedpasted")
+        XCTAssertEqual(actions, ["rex", "close", "quit"])
+
+        sent = ""
+        for (characters, code, modifiers) in [
+            ("s", 0x01, .command), ("a", 0x00, [.command, .shift]), ("c", 0x08, [.command, .shift]),
+            ("x", 0x07, [.command, .option]), ("z", 0x06, [.command, .control]), ("\u{7f}", 0x33, [.command, .shift]),
+            ("\u{f702}", 0x7b, [.command, .option]), ("\u{f702}", 0x7b, [.command, .control]), ("a", 0x00, .control),
+        ] as [(String, UInt16, NSEvent.ModifierFlags)] {
+            XCTAssertFalse(canvas.performKeyEquivalent(with: try key(characters, code: code, in: canvas, modifiers: modifiers)))
+        }
+        let selectAll = try key("a", code: 0x00, in: canvas)
+        // The program doesn't have the text of an open composition yet. Selecting around it would lose text.
+        canvas.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertFalse(canvas.performKeyEquivalent(with: selectAll))
+        XCTAssertFalse(canvas.performKeyEquivalent(with: try key("x", code: 0x07, in: canvas, withoutCommand: "q")))
+        XCTAssertEqual(actions, ["rex", "close", "quit"], "Command+X quit the app")
+        XCTAssertTrue(canvas.hasMarkedText())
+        canvas.unmarkText()
+        window.makeFirstResponder(nil)
+        XCTAssertFalse(canvas.performKeyEquivalent(with: selectAll))
+        window.makeFirstResponder(canvas)
+        engine.writeVT(Data("\u{1b}[<u".utf8))
+        XCTAssertFalse(canvas.performKeyEquivalent(with: selectAll), "The program didn't ask for these keys")
+        XCTAssertEqual(sent, "")
+    }
+
+    // The child stands in for `vapor --here`, which copies with OSC 52.
+    func testTextCopiedInTheTerminalReachesThePasteboard() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let copied = "First line\nひとつ 🔎"
+        let program = folder.appendingPathComponent("program")
+        let source = """
+        #!/bin/sh
+        printf '\\033]52;c;%s\\033\\\\Copied' '\(Data(copied.utf8).base64EncodedString())'
+        exec /bin/cat
+        """
+        try Data(source.utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: program.path)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.declareTypes([.string, .html], owner: nil)
+        pasteboard.setString("Older", forType: .string)
+        pasteboard.setString("<b>Older</b>", forType: .html)
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { program.path }, openRexHandler: { false })
+        let owner = VaporPopoverController(daemonClient: client)
+        defer { owner.teardownTerminalNow(waitForExit: true) }
+        owner.terminalView.pasteboard = pasteboard
+        let host = VaporPresentation(screen: owner, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        host.showPopover()
+        awaitText("Copied", in: try XCTUnwrap(owner.engine))
+        let deadline = Date().addingTimeInterval(5)
+        while pasteboard.string(forType: .string) != copied, Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(pasteboard.string(forType: .string), copied)
+        XCTAssertNil(pasteboard.string(forType: .html), "An editor would paste the older text")
+    }
+
+    // [screen.select] The real screen gets the drag and puts the words on the pasteboard.
+    func testTextSelectedInTheRealScreenReachesThePasteboard() throws {
+        guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_TERMINAL"] ?? "").isEmpty else {
+            return
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let program = folder.appendingPathComponent("program")
+        let source = #"""
+        #!/bin/sh
+        set -eu
+        cd "$(dirname "$0")"
+        unset VAPOR_HOME_TEST_SAVED
+        export VAPOR_HOME_TEST_ROLE="work 0"
+        exec "$VAPOR_MAC_TEST_TERMINAL" --exact the_program_in_the_terminal --nocapture
+        """#
+        try Data(source.utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: program.path)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { program.path }, openRexHandler: { false })
+        let owner = VaporPopoverController(daemonClient: client)
+        defer { owner.teardownTerminalNow(waitForExit: true) }
+        let terminal = owner.terminalView
+        terminal.pasteboard = pasteboard
+        let host = VaporPresentation(screen: owner, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        host.showPopover()
+        let engine = try XCTUnwrap(owner.engine)
+        awaitText("Describe the work", in: engine)
+        terminal.insertText("Review the upload test", replacementRange: NSRange(location: NSNotFound, length: 0))
+        awaitText("Review the upload test", in: engine)
+
+        let lines = engine.plainTextLines()
+        let row = try XCTUnwrap(lines.firstIndex { $0.contains("Review the upload test") })
+        let word = try XCTUnwrap(lines[row].range(of: "upload"))
+        let first = CGFloat(lines[row].distance(from: lines[row].startIndex, to: word.lowerBound))
+        try display(owner.view)
+        terminal.mouseDown(with: try mouse(.leftMouseDown, in: terminal, first, CGFloat(row)))
+        terminal.mouseDragged(with: try mouse(.leftMouseDragged, in: terminal, first + 5, CGFloat(row)))
+        terminal.mouseUp(with: try mouse(.leftMouseUp, in: terminal, first + 5, CGFloat(row)))
+        awaitText("6 letters", in: engine)
+        XCTAssertTrue(terminal.performKeyEquivalent(with: try key("c", code: 0x08, in: terminal)))
+        let deadline = Date().addingTimeInterval(5)
+        while pasteboard.string(forType: .string) == nil, Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(pasteboard.string(forType: .string), "upload")
+    }
+
+    // [screen.select] [screen.tap] Words to read, a double click, and a button that is slid off.
+    func testTheRealScreenTellsAClickFromASelection() throws {
+        guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_TERMINAL"] ?? "").isEmpty else {
+            return
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let program = folder.appendingPathComponent("program")
+        let source = #"""
+        #!/bin/sh
+        set -eu
+        cd "$(dirname "$0")"
+        unset VAPOR_HOME_TEST_SAVED
+        export VAPOR_HOME_TEST_ROLE="busy"
+        exec "$VAPOR_MAC_TEST_TERMINAL" --exact the_program_in_the_terminal --nocapture
+        """#
+        try Data(source.utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: program.path)
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { program.path }, openRexHandler: { false })
+        let owner = VaporPopoverController(daemonClient: client)
+        defer { owner.teardownTerminalNow(waitForExit: true) }
+        let terminal = owner.terminalView
+        terminal.pasteboard = pasteboard
+        let host = VaporPresentation(screen: owner, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        host.showPopover()
+        let engine = try XCTUnwrap(owner.engine)
+        awaitText("Rotate the signing keys", in: engine)
+        awaitText("Settings", in: engine)
+
+        func place(_ words: String) throws -> (CGFloat, CGFloat) {
+            let lines = engine.plainTextLines()
+            let row = try XCTUnwrap(lines.lastIndex { $0.contains(words) },
+                                    "No '\(words)' in:\n" + lines.joined(separator: "\n"))
+            let found = try XCTUnwrap(lines[row].range(of: words))
+            return (CGFloat(lines[row].distance(from: lines[row].startIndex, to: found.lowerBound)), CGFloat(row))
+        }
+        // A visible window paints each frame. A press counts on what it shows.
+        func drag(_ from: (CGFloat, CGFloat), _ to: (CGFloat, CGFloat)) throws {
+            try display(owner.view)
+            terminal.mouseDown(with: try mouse(.leftMouseDown, in: terminal, from.0, from.1))
+            if from != to {
+                terminal.mouseDragged(with: try mouse(.leftMouseDragged, in: terminal, to.0, to.1))
+            }
+            terminal.mouseUp(with: try mouse(.leftMouseUp, in: terminal, to.0, to.1))
+        }
+        func copied(_ words: String, file: StaticString = #filePath, line: UInt = #line) {
+            let deadline = Date().addingTimeInterval(5)
+            while pasteboard.string(forType: .string) != words, Date() < deadline {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertEqual(pasteboard.string(forType: .string), words, file: file, line: line)
+        }
+        func shows(_ words: String) -> Bool { engine.plainTextLines().contains { $0.contains(words) } }
+        func wait(_ seconds: TimeInterval) {
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+        }
+        terminal.insertText("Water the tulip bed", replacementRange: NSRange(location: NSNotFound, length: 0))
+        awaitText("Water the tulip bed", in: engine)
+
+        // Words of a row that opens something. The drag copies them, and nothing opens.
+        let title = try place("Rotate the signing keys")
+        try drag((title.0 + 7, title.1), (title.0 + 17, title.1))
+        copied("the signing")
+        awaitText("Copied 11 letters", in: engine)
+        XCTAssertTrue(shows("SESSIONS"))
+
+        // A double click takes a word of the prompt, and Command-C copies it.
+        let word = try place("tulip")
+        for _ in 0..<2 { try drag((word.0 + 1, word.1), (word.0 + 1, word.1)) }
+        awaitText("5 letters", in: engine)
+        XCTAssertTrue(terminal.performKeyEquivalent(with: try key("c", code: 0x08, in: terminal)))
+        copied("tulip")
+
+        // A button acts when the pointer is still on it at the end.
+        wait(0.6)
+        let button = try place("Settings")
+        try drag((button.0 + 2, button.1), (button.0 + 2, button.1 - 6))
+        wait(0.6)
+        XCTAssertTrue(shows("SESSIONS"), engine.plainTextLines().joined(separator: "\n"))
+        let again = try place("Settings")
+        try drag((again.0 + 2, again.1), (again.0 + 2, again.1))
+        let deadline = Date().addingTimeInterval(5)
+        while shows("SESSIONS"), Date() < deadline { wait(0.01) }
+        XCTAssertFalse(shows("SESSIONS"), engine.plainTextLines().joined(separator: "\n"))
     }
 
     private func awaitText(_ text: String, in engine: GhosttyTerminalEngine,
                            file: StaticString = #filePath, line: UInt = #line) {
         let deadline = Date().addingTimeInterval(5)
-        while !engine.plainTextLines().joined(separator: "\n").localizedCaseInsensitiveContains(text) {
+        while true {
+            let shown = engine.plainTextLines().joined(separator: "\n")
+            if shown.localizedCaseInsensitiveContains(text) { return }
             if Date() >= deadline {
-                XCTFail("Missing fixture output", file: file, line: line)
+                XCTFail("Expected '\(text)' in:\n\(shown)", file: file, line: line)
                 return
             }
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))

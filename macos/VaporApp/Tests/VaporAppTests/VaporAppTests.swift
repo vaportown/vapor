@@ -1228,6 +1228,61 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(reports, ["\u{1b}[?997;2n"])
     }
 
+    // The program copies with OSC 52. Only whole text may replace what is on the clipboard.
+    func testGhosttyEngineHandsOverCopiedTextAndRefusesReads() throws {
+        let engine = try GhosttyTerminalEngine(cols: 80, rows: 24, cellWidthPx: 16, cellHeightPx: 32, isDark: true)
+        defer { engine.close() }
+        var copied: [String] = []
+        var replies = Data()
+        engine.onClipboardWrite = { copied.append($0) }
+        engine.onWritePTY = { replies.append($0) }
+        func copy(_ base64: String, to target: String = "c", end: String = "\u{1b}\\") -> [String] {
+            copied = []
+            engine.writeVT(Data("\u{1b}]52;\(target);\(base64)\(end)".utf8))
+            return copied
+        }
+        func base64(_ text: String) -> String { Data(text.utf8).base64EncodedString() }
+
+        let text = "First line\n\tひとつ 🔎"
+        XCTAssertEqual(copy(base64(text)), [text])
+        XCTAssertEqual(copy(base64(text), end: "\u{07}"), [text])
+        copied = []
+        for byte in "\u{1b}]52;c;\(base64(text))\u{1b}\\".utf8 { engine.writeVT(Data([byte])) }
+        XCTAssertEqual(copied, [text], "The PTY can split a copy anywhere")
+        XCTAssertFalse(engine.writeVT(Data("\u{1b}[?2026h".utf8)))
+        XCTAssertEqual(copy(base64(text)), [text], "A held frame must not hold the clipboard")
+        engine.writeVT(Data("\u{1b}[?2026l".utf8))
+
+        for (payload, target, reason) in [
+            ("Q2Fm6Q==", "c", "Latin-1 bytes are not UTF-8"), ("Q2Fm@@@@", "c", "not Base64"), ("", "c", "a request to clear"),
+            (base64(text), "p", "the X11 selection, which a Mac does not have"), ("?", "c", "a request to read"),
+        ] {
+            XCTAssertEqual(copy(payload, to: target), [], reason)
+        }
+        XCTAssertEqual(replies, Data(), "The program can never read the clipboard")
+
+        // OSC 5522 shares the callback. It can offer more than one text, and it shows the engine's reply.
+        func offer(_ parts: [(mime: String, text: String)]) -> String {
+            (copied, replies) = ([], Data())
+            let data = parts.map { "\u{1b}]5522;type=wdata:mime=\(base64($0.mime));\(base64($0.text))\u{1b}\\" }.joined()
+            engine.writeVT(Data("\u{1b}]5522;type=write\u{1b}\\\(data)\u{1b}]5522;type=wdata\u{1b}\\".utf8))
+            return String(decoding: replies, as: UTF8.self)
+        }
+        XCTAssertEqual(offer([("text/plain", text)]), "\u{1b}]5522;type=write:status=DONE\u{1b}\\")
+        XCTAssertEqual(copied, [text])
+        for (parts, status) in [([("text/plain", "")], "EINVAL"), ([("text/html", text)], "ENOSYS"),
+                                ([("text/plain", text), ("text/html", text)], "ENOSYS")] {
+            XCTAssertEqual(offer(parts), "\u{1b}]5522;type=write:status=\(status)\u{1b}\\")
+            XCTAssertEqual(copied, [])
+        }
+
+        let large = String(repeating: "é", count: 512 * 1024)
+        XCTAssertTrue(copy(base64(large)) == [large])
+        // libghostty-vt drops an oversized sequence whole, so half a text never lands on the clipboard.
+        XCTAssertTrue(copy(base64(String(repeating: large, count: 16))).isEmpty)
+        XCTAssertEqual(copy(base64("next")), ["next"])
+    }
+
     func testGhosttyEngineSynchronizedRenderHoldAndRepeatedLifecycleCycles() throws {
         let rgba1x1 = Data([232, 93, 42, 255]).base64EncodedString()
         for cycle in 0..<20 {

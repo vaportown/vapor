@@ -221,6 +221,7 @@ fn dst_landing_seeds_keep_invariants_under_faults() {
     let mut abandoned = 0;
     let mut advisory = 0;
     let mut queued = 0;
+    let mut after_request = 0;
     let mut refused = 0;
     let mut recalled = 0;
     let mut recall_merged = 0;
@@ -272,6 +273,7 @@ fn dst_landing_seeds_keep_invariants_under_faults() {
         }
         advisory += usize::from(report.was_advisory);
         queued += report.merges_queued;
+        after_request += report.merges_after_request;
         refused += report.merges_refused;
         recalled += report.merges_recalled;
         recall_merged += report.recalls_merged;
@@ -298,6 +300,10 @@ fn dst_landing_seeds_keep_invariants_under_faults() {
         "{advisory} {queued} {refused}"
     );
     assert!(crashes > 0 && forge_errors > 0 && pushes > 0);
+    assert!(
+        after_request > 0,
+        "no merge followed a request for action in any run"
+    );
     assert!(recalled > 0, "no cancel recalled a queued merge in any run");
     assert!(
         recall_merged > 0 && recall_refused > 0,
@@ -309,6 +315,7 @@ fn dst_landing_seeds_keep_invariants_under_faults() {
         NotifyKind::AdvisoryFailed,
         NotifyKind::NoChecks,
         NotifyKind::MergeFailed,
+        NotifyKind::CheckAction,
     ] {
         assert!(
             kinds.get(&kind).copied().unwrap_or(0) > 0,

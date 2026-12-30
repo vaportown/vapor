@@ -191,11 +191,45 @@ fn a_prompt_from_elsewhere_keeps_its_choice() {
     sent(&t, API, false);
 }
 
+// Enter takes the lit name first. That brings the picked folder back, which a mission has none of.
+// [prompt.choice]
+#[test]
+fn a_lit_name_already_shows_where_a_closed_request_starts() {
+    for closed in [false, true] {
+        let mut t = fresh();
+        if closed {
+            t.give_back("Fix", "old");
+            t.press("ctrl+a ctrl+a ctrl+x");
+        }
+        for text in ["Look", "fix orchard.test"] {
+            t.paste(text);
+            t.press("enter");
+            t.reply(HomeReply::Started { id: "new".into() });
+        }
+        t.press("@mission space");
+        if closed {
+            t.press("ctrl+y");
+        } else {
+            t.paste("Fix");
+        }
+        t.press("space @sonnet");
+        let shown = t.prompt.shown(&t.home).choice(&t.home).folder;
+        assert_eq!(shown.as_deref() == Some(ORCHARD), !closed, "{closed}");
+        t.press("enter");
+        sent(&t, &shown.unwrap(), !closed);
+    }
+}
+
 // A start in a folder that Vapor picked can't carry these limits.
 // [prompt.choice] [prompt.start] [screen.select]
 #[test]
 fn the_limits_of_a_closed_session_win_over_a_folder_that_vapor_picks() {
     const REQUEST: &str = "Fix the upload";
+    let send = |t: &mut Try, text: &str| {
+        t.paste(text);
+        t.press("enter");
+        t.reply(HomeReply::Started { id: "new".into() });
+    };
     // What goes out before the request comes back, and what stands around it.
     for (sent, before, after) in [
         (&[][..], "In orchard.test, ", ""),
@@ -217,9 +251,7 @@ fn the_limits_of_a_closed_session_win_over_a_folder_that_vapor_picks() {
             t.give_back(REQUEST, "old");
             t.press("ctrl+a ctrl+a ctrl+x");
             for text in sent {
-                t.paste(text);
-                t.press("enter");
-                t.reply(HomeReply::Started { id: "new".into() });
+                send(&mut t, text);
             }
             if !before.is_empty() {
                 t.paste(before);
@@ -253,14 +285,25 @@ fn the_limits_of_a_closed_session_win_over_a_folder_that_vapor_picks() {
     let mut t = fresh();
     t.give_back(REQUEST, "old");
     t.press("ctrl+a ctrl+a ctrl+x");
-    t.paste("Look");
-    t.press("enter");
-    t.reply(HomeReply::Started { id: "new".into() });
+    send(&mut t, "Look");
     t.paste("In orchard.test, ");
     t.press("ctrl+y");
     assert_ne!(folder(&t), ORCHARD);
     t.press("ctrl+z");
     assert_eq!(folder(&t), ORCHARD);
+    // A mission hides the folder of the start before. The Enter that takes a model shows it again.
+    let mut t = fresh();
+    t.give_back(REQUEST, "old");
+    t.press("ctrl+a ctrl+a ctrl+x");
+    send(&mut t, "Look");
+    send(&mut t, "fix orchard.test");
+    t.press("@mission space ctrl+y space @sonnet enter");
+    let start = t.sent.last();
+    assert!(
+        matches!(start, Some(HomeRequest::Start { prompt, from, .. })
+            if prompt == REQUEST && from.as_deref() == Some("old")),
+        "{start:?}"
+    );
 }
 
 // [prompt.start]

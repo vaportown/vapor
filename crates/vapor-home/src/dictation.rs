@@ -325,13 +325,13 @@ impl Dictation {
 
     /// True when an Enter waits for the last words. The paste belongs to the next text then, and
     /// the field stays as it is.
-    pub fn paste(&mut self, text: &str) -> bool {
+    pub fn paste(&mut self, text: &str, whole: bool) -> bool {
         let Some(spoken) = self.spoken.as_mut().filter(|spoken| spoken.send) else {
             return false;
         };
-        // A long one comes in pieces.
         match spoken.next.last_mut() {
-            Some(Later::Paste(before)) => before.push_str(text),
+            // The rest of a paste that stopped on its way.
+            Some(Later::Paste(before)) if !whole => before.push_str(text),
             _ => spoken.next.push(Later::Paste(text.into())),
         }
         true
