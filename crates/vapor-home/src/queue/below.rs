@@ -14,7 +14,9 @@
 //! A click can be a whole answer, so it counts when the button goes up, as everywhere in Vapor.
 //! Whoever slides off an answer has changed their mind.
 
-use super::{CLOSE_FINISHED, Choice, Queue, called, is, pills, sign, ticks, under, version, wait};
+use super::{
+    CLOSE_FINISHED, Choice, Left, Queue, called, is, pills, sign, ticks, under, version, wait,
+};
 use crate::cursor::Field;
 use crate::fit::Token;
 use crate::keys::Input;
@@ -24,7 +26,7 @@ use crate::screen::selection::{Selection, puts_back, text_rows};
 use crate::targets::{self, HOLD, Hit, Targets};
 use crate::theme::{Depth, Theme};
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, Head, Key, Line, Part, Piece, Then, Tone, Which,
+    CellWidth, Code, Cx, Did, Foot, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
 };
 use vapor_proto::below::is_part_of_form;
 use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
@@ -161,7 +163,7 @@ impl Below {
         if needs == self.home.needs {
             return;
         }
-        let (was, height) = (self.on(), self.height);
+        let (was, height) = (self.stands(), self.height);
         self.home.needs = needs;
         if let Some((_, until)) = &mut self.said {
             until.get_or_insert(self.now + READ);
@@ -169,16 +171,16 @@ impl Below {
         let needs = &self.home.needs;
         self.later.retain(|v| needs.iter().any(|need| is(need, v)));
         let cx = self.cx();
+        self.queue.come_back(&self.home, &cx);
         self.queue.changed(&self.home, &cx);
-        let done = self.is_done();
-        if !done {
+        if self.is_asked() {
             self.next = None;
         }
         if self.next.is_none() {
             self.height = 0;
         }
-        let on = self.on();
-        if self.queue.finished().is_none() && (on.is_none() || on != was) {
+        let stands = self.stands();
+        if stands.is_none() || stands != was {
             self.goes_away(ms);
         }
         self.place_news(height);
@@ -203,9 +205,10 @@ impl Below {
         }
     }
 
-    /// The questions that stand here.
+    /// The questions that stand here. Words whose question is gone can stand in front of them.
     pub fn needs(&self) -> impl Iterator<Item = &Need> {
-        self.home.needs.iter().filter(|_| self.height > 0)
+        let stand = self.height > 0 && self.queue.finished().is_none();
+        self.home.needs.iter().filter(move |_| stand)
     }
 
     /// The rows that the client can't have. Without a question there are none.
@@ -235,6 +238,11 @@ impl Below {
             // Only a message stands here, and it has no use for a key.
             return;
         }
+        // Whoever comes for this question gets it before the words that another one left here.
+        let cx = self.cx();
+        let items = self.queue.items(&self.home, &cx);
+        let opens = need.is_some_and(|id| items.iter().any(|need| need.id == id));
+        self.queue.behind = opens || self.queue.finished().is_none();
         self.here = true;
         if need.is_some() {
             self.pressed = Some(ms);
@@ -422,7 +430,10 @@ impl Below {
             back = self.home.needs.iter().find(|n| n.id == *need).map(version);
         }
         let cx = self.cx();
-        if let Did::And(Then::Say(words)) = self.queue.reply_to(to, reply, &self.home, &cx) {
+        let did = self.queue.reply_to(to, reply, &self.home, &cx);
+        self.queue.come_back(&self.home, &cx);
+        self.sort();
+        if let Did::And(Then::Say(words)) = did {
             let stays = back.is_some() && self.on() == back;
             self.said = Some((words, (!stays).then_some(self.now + READ)));
             // Then its form doesn't go on.
@@ -479,6 +490,14 @@ impl Below {
         self.queue.opened(&self.home, &self.cx()).0.map(version)
     }
 
+    /// The version of the question that stands here, or of the one whose words do.
+    fn stands(&self) -> Option<(String, String)> {
+        match self.queue.finished() {
+            Some(left) => left.of.clone(),
+            None => self.on(),
+        }
+    }
+
     /// Everything here was put off, and nobody has come back to it.
     fn is_folded(&self) -> bool {
         !self.here && self.next.is_none() && self.is_done()
@@ -486,10 +505,23 @@ impl Below {
 
     /// Nothing is left that somebody hasn't answered or put off.
     fn is_done(&self) -> bool {
+        self.queue.finished().is_none() && !self.is_asked()
+    }
+
+    /// The session waits for an answer that nobody has given or put off.
+    fn is_asked(&self) -> bool {
         let cx = self.cx();
         let items = self.queue.items(&self.home, &cx);
         let off = |need: &&Need| self.later.iter().any(|v| is(need, v));
-        self.queue.finished().is_none() && items.iter().all(off)
+        !items.iter().all(off)
+    }
+
+    /// What the session asks comes first. Words without a question wait behind it, unless
+    /// somebody is at them.
+    fn sort(&mut self) {
+        if !self.here {
+            self.queue.behind = self.is_asked();
+        }
     }
 
     fn is_again(&self, ms: u64) -> bool {
@@ -502,6 +534,7 @@ impl Below {
 
     /// Lays the rows out after any change, so that the guard always knows what stands there.
     fn place(&mut self, by_daemon: bool) {
+        self.sort();
         let folded = self.is_folded();
         if std::mem::replace(&mut self.folded, folded) != folded {
             self.height = 0;
@@ -541,6 +574,13 @@ impl Below {
         let mut lines = self.queue.lines(&self.home, &cx);
         // The line has the words of the title.
         lines.splice(..1.min(lines.len()), [rule]);
+        if !self.here {
+            // Whoever isn't at these words yet can only turn to them.
+            let taps = lines.iter_mut().filter_map(|line| line.tap.as_mut());
+            for tap in taps.filter(|tap| tap.0 == CLOSE_FINISHED) {
+                *tap = Tap(TURN.into());
+            }
+        }
         let has = |line: &Line| line.marked || line.cursor.is_some();
         if self.here && !lines.iter().any(has) {
             let lit = |piece: &Piece| matches!(piece, Piece::Text { tone: Tone::On, .. });
@@ -572,7 +612,7 @@ impl Below {
             let sign = Piece::new(Tone::Text, "?");
             return line(Head::about(sign, vec![Token::new(tone, "Question")]));
         }
-        if let Some((from, _)) = self.queue.finished() {
+        if let Some(Left { from, .. }) = self.queue.finished() {
             let right = if !self.here {
                 turn("open")
             } else if selected.right.is_empty() {
@@ -676,12 +716,33 @@ impl Below {
         if puts_back(&Input::Key(key)) {
             self.selection.lend(&mut self.queue);
         }
+        let kept = self.queue.finished.len();
         let did = self.queue.key(key, &self.home, &cx);
+        if self.queue.finished.len() < kept {
+            self.closed();
+            return None;
+        }
         if did == Did::Pass && key.code == Code::Esc {
             self.leave();
             return None;
         }
         self.done(did)
+    }
+
+    /// Somebody closed words without a question. Whatever stands there next is new to them.
+    fn closed(&mut self) {
+        (self.targets, self.scroll) = (Targets::default(), Scroll::default());
+        self.height = 0;
+        self.queue.behind = self.is_asked();
+        if self.queue.finished().is_none() {
+            let cx = under(&self.cx());
+            self.queue.stand(self.queue.index, &self.home, &cx);
+        }
+        if self.is_done() {
+            self.leave();
+        } else {
+            self.place(false);
+        }
     }
 
     /// The rows of a long request that somebody has had in view. Its answers count after that.
@@ -691,13 +752,16 @@ impl Below {
         }
     }
 
-    /// The row with the highlight is in view, and it hasn't come or changed by itself a moment
-    /// ago.
+    /// The row with the highlight is in view, the terminal has had it, and it hasn't come or
+    /// changed by itself a moment ago.
     fn can_enter(&self, free: bool, ms: u64) -> bool {
         let Some(at) = self.frame.target() else {
             return false;
         };
-        !(free && self.frame.rows[at].cut.hides()) && self.targets.steady(ms)
+        // Each letter changes the row that somebody writes in, and they know what they wrote.
+        let writes = self.queue.writing || self.queue.finished().is_some();
+        let hides = free && self.frame.rows[at].cut.hides();
+        !hides && (writes || self.targets.is_out()) && self.targets.steady(ms)
     }
 
     /// The wheel left the highlight behind. The arrows go on from what is in view.
@@ -842,7 +906,16 @@ impl Below {
         self.said = None;
         let was = std::mem::replace(&mut self.here, true);
         let cx = self.cx();
+        let kept = self.queue.finished.len();
         let did = self.queue.tap_at(&tap, hit.cell, &self.home, &cx);
+        if self.queue.finished.len() < kept {
+            self.closed();
+            return None;
+        }
+        if !was && self.queue.at.is_none() {
+            // With the keys here, the question has the rows for its answers.
+            self.queue.come_to(None, &self.home, &cx);
+        }
         let request = self.done(did);
         // One click is a whole answer. What somebody types next is for the client, as before.
         if request.is_some() && !was {
@@ -900,6 +973,39 @@ impl Queue {
         let at = self.current(&items);
         let need = items.get(at).copied();
         (need.filter(|_| self.finished().is_none()), at, items.len())
+    }
+
+    /// The daemon was away for a while, and its question is back. So are the words that somebody
+    /// had begun for it, and whoever is at them writes on.
+    fn come_back(&mut self, home: &Home, cx: &Cx) {
+        let front = cx.focused && self.finished().is_some();
+        for at in 0..self.finished.len() {
+            let Some(left) = self.finished.pop_front() else {
+                break;
+            };
+            let need = home.needs.iter().find(|need| {
+                left.of.as_ref().is_some_and(|of| is(need, of))
+                    && self.written.get(&version(need)).is_none_or(Field::is_empty)
+                    // While an answer to it is on its way, the question is hidden.
+                    && !self.sent.iter().any(|sent| is(need, &sent.version))
+            });
+            let Some(need) = need else {
+                self.finished.push_back(left);
+                continue;
+            };
+            self.written.insert(version(need), left.field);
+            if front && at == 0 {
+                let cx = &under(cx);
+                (self.at, self.from) = (Some(version(need)), left.from);
+                (self.on, self.page) = (Some(Choice::Write), None);
+                (self.writing, self.behind) = (true, true);
+                let shown = self.shown(need, home, cx);
+                // The field of a long question stands at its end.
+                let long = !shown.choices.contains(&Choice::Write);
+                let end = shown.text.len();
+                self.page = long.then_some((end, cx.width));
+            }
+        }
     }
 
     /// Somebody turns to this item, or to the first one.

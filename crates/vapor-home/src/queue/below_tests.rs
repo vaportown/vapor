@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::keys::Parser;
+use crate::queue::HIDE;
 use proptest::prelude::*;
 use std::collections::HashMap;
 use vapor_proto::below::part_of_form;
@@ -221,6 +222,14 @@ fn store() -> Need {
         answers: answers(&labels),
     };
     need("store", "Which store should hold the counters?", reply)
+}
+
+/// A third question of the same session.
+fn colour() -> Need {
+    let reply = Reply::One {
+        answers: answers(&["Red", "Blue", "Other…"]),
+    };
+    need("colour", "Which colour should it have?", reply)
 }
 
 /// One answer in each row.
@@ -693,41 +702,32 @@ fn words_that_outlive_their_question_take_every_key() {
 // [queue.person-answers]
 #[test]
 fn a_begun_answer_stays_when_its_question_goes_behind_somebodys_back() {
-    for next in [Vec::new(), vec![store()]] {
-        let mut pane = wrote(104, "my words");
-        pane.types(CTRL_Q);
-        assert!(!pane.below.here());
-        pane.set(next.clone());
-        assert!(pane.text().contains("my words"), "{}", pane.text());
-        assert!(pane.text().contains("Ctrl+Q open"), "{}", pane.text());
-        assert!(!pane.below.here() && pane.below.busy());
-        pane.wait();
-        pane.types(CTRL_Q);
-        pane.types("\x01\x01\x03");
-        assert_eq!(pane.copied(), "my words");
-        pane.types(ESC);
-        assert!(!pane.text().contains("my words"), "{}", pane.text());
-        assert_eq!(pane.text().contains("Which store"), !next.is_empty());
-    }
-    // Somebody looks at another question of the same session.
-    let mut pane = Pane::new(104, 39, vec![store(), long()]);
-    pane.types(CTRL_Q);
-    pane.types("my words");
-    pane.types(ESC);
-    pane.types(&DOWN.repeat(3));
-    assert!(pane.text().contains("Keep both"), "{}", pane.text());
-    pane.set(vec![long()]);
-    pane.wait();
+    let mut pane = kept("my words");
     assert!(pane.text().contains("my words"), "{}", pane.text());
-
-    // Whoever chooses another answer has given the words up.
-    let mut pane = Pane::new(104, 39, vec![store()]);
+    assert!(pane.text().contains("Ctrl+Q open"), "{}", pane.text());
+    assert!(!pane.below.here() && pane.below.busy());
     pane.types(CTRL_Q);
-    pane.types("my words");
-    let asked = pane.click("Redis").unwrap();
-    pane.set(Vec::new());
-    pane.hears(&asked, HomeReply::Done);
+    pane.types("\x01\x01\x03");
+    assert_eq!(pane.copied(), "my words");
+    pane.types(ESC);
     assert_eq!(pane.stands(), (false, 0), "{}", pane.text());
+
+    // Whoever chooses another answer has given the words up, once the daemon has that one.
+    for (reply, stay) in [
+        (HomeReply::Done, false),
+        (refused(Refusal::Failed, "Vapor didn't reply."), true),
+    ] {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        pane.types("my words");
+        let asked = pane.click("Redis").unwrap();
+        pane.set(Vec::new());
+        pane.hears(&asked, reply);
+        let text = pane.text();
+        assert_eq!(text.contains("Vapor didn't reply."), stay, "{text}");
+        assert_eq!(text.contains("my words"), stay, "{text}");
+        assert_eq!(pane.stands().1 > 0, stay, "{text}");
+    }
 
     // An empty field keeps nothing.
     let mut pane = wrote(104, "x");
@@ -735,6 +735,283 @@ fn a_begun_answer_stays_when_its_question_goes_behind_somebodys_back() {
     pane.types(CTRL_Q);
     pane.set(Vec::new());
     assert_eq!(pane.stands(), (false, 0), "{}", pane.text());
+}
+
+// [queue.first] [queue.person-answers]
+#[test]
+fn what_a_session_asks_comes_before_words_without_a_question() {
+    let to_later = format!("{RIGHT}{RIGHT}{RIGHT}\r");
+    let first = answer("store", Given::One("0".into()));
+    for (keys, sent, stays) in [("\r", first, 0), (&to_later, later("store"), 1)] {
+        // It takes the place of the other question, or comes after that has gone.
+        for later in [false, true] {
+            let mut pane = if later {
+                kept("my words")
+            } else {
+                let mut pane = wrote(104, "my words");
+                pane.types(CTRL_Q);
+                pane
+            };
+            pane.set(vec![store()]);
+            let text = pane.text();
+            assert!(text.contains("Which store"), "{text}");
+            assert!(!text.contains("my words"), "{text}");
+            assert_eq!(pane.below.needs().count(), 1);
+            assert!(!pane.below.here() && pane.below.busy());
+            pane.wait();
+            pane.types(CTRL_Q);
+            assert_eq!(pane.types(keys), std::slice::from_ref(&sent));
+            // Then they have their turn, and the client has the keys.
+            let text = pane.text();
+            assert!(text.contains("my words"), "{text}");
+            assert!(text.contains("Ctrl+Q open"), "{text}");
+            assert!(!pane.below.here());
+            assert_eq!(pane.below.needs().count(), 0);
+            pane.types(CTRL_Q);
+            pane.types(ESC);
+            assert_eq!(pane.stands(), (false, stays), "{}", pane.text());
+        }
+    }
+
+    // Whoever is at the words goes on there.
+    let mut pane = wrote(104, "my words");
+    pane.set(Vec::new());
+    pane.set(vec![store()]);
+    pane.types(" and more");
+    assert!(pane.text().contains("my words and more"), "{}", pane.text());
+    assert_eq!(pane.below.needs().count(), 0);
+    pane.types(ESC);
+    assert!(pane.text().contains("Which store"), "{}", pane.text());
+    assert!(pane.below.here());
+
+    // So does somebody at another question. The words come after both.
+    let mut pane = Pane::new(104, 39, vec![store(), long(), colour()]);
+    pane.types(CTRL_Q);
+    pane.types("my words");
+    pane.types(ESC);
+    for _ in 0..3 {
+        if !pane.text().contains("Which folder") {
+            pane.types(DOWN);
+        }
+    }
+    for (id, words) in [("long", "Which folder"), ("colour", "Which colour")] {
+        pane.set(match id {
+            "long" => vec![long(), colour()],
+            _ => vec![colour()],
+        });
+        pane.wait();
+        assert!(pane.text().contains(words), "{}", pane.text());
+        assert!(pane.below.here());
+        assert_eq!(pane.types("\r"), [answer(id, Given::One("0".into()))]);
+    }
+    assert!(pane.text().contains("my words"), "{}", pane.text());
+}
+
+// [queue.first]
+#[test]
+fn whoever_opens_a_question_gets_it_before_words_without_one() {
+    for here in [false, true] {
+        let mut pane = kept("my words");
+        if here {
+            pane.types(CTRL_Q);
+        }
+        pane.set(vec![store(), long()]);
+        pane.below.take(Some("long"), pane.ms);
+        pane.below.shown(pane.ms);
+        let text = pane.text();
+        assert!(text.contains("Which folder"), "{text}");
+        assert!(!text.contains("my words"), "{text}");
+        assert!(pane.below.here());
+        pane.wait();
+        let sent = answer("long", Given::Text("neither".into()));
+        assert_eq!(pane.types("neither\r"), [sent]);
+        assert!(pane.below.queue.has_draft());
+    }
+}
+
+// [screen.guard] [queue.person-answers]
+#[test]
+fn escape_closes_only_the_words_that_somebody_saw() {
+    let escape = |pane: &mut Pane| {
+        let key = Input::Key(Key::plain(Code::Esc));
+        assert_eq!(pane.below.input(key, pane.ms), None);
+    };
+    for (clicks, later) in [(false, 0), (false, 30), (false, HOLD - 1), (true, 30)] {
+        // Two of them are left without their questions.
+        let mut pane = Pane::new(104, 39, vec![store(), long()]);
+        pane.types(CTRL_Q);
+        pane.types("other words");
+        pane.types(ESC);
+        pane.types(&DOWN.repeat(3));
+        pane.types("some words");
+        pane.types(CTRL_Q);
+        pane.set(Vec::new());
+        pane.wait();
+        pane.types(CTRL_Q);
+        assert!(pane.text().contains("some words"), "{}", pane.text());
+        if clicks {
+            pane.tap("close", HOLD);
+        } else {
+            escape(&mut pane);
+        }
+        if later > 0 {
+            // Otherwise both came in one read.
+            pane.below.shown(pane.ms);
+        }
+        pane.ms += later;
+        escape(&mut pane);
+        pane.below.shown(pane.ms);
+        let text = pane.text();
+        assert!(text.contains("other words"), "{clicks} {later}: {text}");
+        assert!(pane.below.here());
+        pane.types(ESC);
+        assert!(pane.text().contains("other words"), "{}", pane.text());
+        pane.types(ESC);
+        assert_eq!(pane.stands(), (false, 0), "{}", pane.text());
+    }
+}
+
+// [screen.tap] [queue.person-answers]
+#[test]
+fn a_click_on_words_without_a_question_only_turns_somebody_to_them() {
+    for on in ["Question", "no longer", "my words"] {
+        let mut pane = kept("my words");
+        assert_eq!(pane.click(on), None);
+        assert!(pane.below.here(), "{on:?}");
+        assert!(pane.text().contains("my words"), "{on:?}");
+        // From there, the notice does what it says.
+        pane.wait();
+        assert_eq!(pane.click(on), None);
+        assert_eq!(pane.below.here(), on == "my words", "{}", pane.text());
+    }
+}
+
+// [queue.person-answers] [queue.answer-once]
+#[test]
+fn words_written_after_an_answer_went_out_stay() {
+    // The daemon takes its time, so the question is back before its word.
+    let back = |begun: &str| {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        pane.types(CTRL_Q);
+        let asked = pane.types(&format!("{begun}\r"));
+        assert_eq!(asked.len(), 1);
+        pane.below.tick(NOW + HIDE, pane.ms);
+        pane.below.shown(pane.ms);
+        pane.wait();
+        assert!(pane.text().contains("Which store"), "{}", pane.text());
+        (pane, asked)
+    };
+    for (begun, more, left) in [
+        ("", "ask Ann first", Some("ask Ann first")),
+        (
+            "use Redis",
+            ", ask Ann first",
+            Some("use Redis, ask Ann first"),
+        ),
+        // What went out as it stands is done, and nobody misses an empty field.
+        ("use Redis", "x\x7f", None),
+        ("a", "\x7f\x7f", None),
+        ("", "a\x7f", None),
+    ] {
+        for before in [false, true] {
+            let (mut pane, asked) = back(begun);
+            pane.types(CTRL_Q);
+            if !begun.is_empty() {
+                pane.types(&format!("{RIGHT}{RIGHT}"));
+            }
+            pane.types(more);
+            pane.types(CTRL_Q);
+            if before {
+                pane.set(Vec::new());
+            }
+            pane.hears(&asked[0], HomeReply::Done);
+            pane.set(Vec::new());
+            let text = pane.text();
+            assert_eq!(pane.stands().1 > 0, left.is_some(), "{more:?}: {text}");
+            if let Some(left) = left {
+                assert!(text.contains(left), "{text}");
+            }
+        }
+    }
+}
+
+// [queue.person-answers]
+#[test]
+fn a_question_that_comes_back_has_its_begun_words() {
+    let name = text("What should it be called?");
+    for (need, cols) in [(store(), 104), (long(), 60), (name, 104), (folders(), 40)] {
+        let first = need.text.split(' ').next().unwrap();
+        // The daemon was away for so long that nobody knew what is asked.
+        let mut pane = Pane::new(cols, 39, vec![need.clone()]);
+        pane.types(CTRL_Q);
+        pane.types("my words");
+        pane.types(CTRL_Q);
+        pane.set(Vec::new());
+        assert!(pane.text().contains("no longer"), "{}", pane.text());
+        pane.wait();
+        pane.set(vec![need.clone()]);
+        let text = pane.text();
+        assert!(!text.contains("no longer"), "{text}");
+        assert!(text.contains(first) && text.contains("my words"), "{text}");
+        assert!(!pane.below.here());
+
+        // Whoever writes on in the meantime loses no letter.
+        let mut pane = Pane::new(cols, 39, vec![need.clone()]);
+        pane.types(CTRL_Q);
+        pane.types("my");
+        for needs in [Vec::new(), vec![need.clone()]] {
+            pane.set(needs);
+            for letter in " own".chars() {
+                pane.ms += 10;
+                let key = Input::Key(Key::plain(Code::Char(letter)));
+                assert_eq!(pane.below.input(key, pane.ms), None);
+                pane.below.shown(pane.ms);
+            }
+        }
+        assert!(!pane.text().contains("no longer"), "{}", pane.text());
+        pane.wait();
+        let sent = answer(&need.id, Given::Text("my own own words".into()));
+        assert_eq!(pane.types(" words\r"), [sent]);
+    }
+
+    // One that somebody has answered meanwhile stays away.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    assert!(pane.click("Redis").is_some());
+    pane.set(Vec::new());
+    pane.set(vec![store()]);
+    assert!(pane.text().contains("Which store"), "{}", pane.text());
+}
+
+// [queue.first]
+#[test]
+fn a_low_window_leads_to_the_answers() {
+    let mut pane = Pane::new(60, 9, vec![long()]);
+    let shows = pane.text();
+    assert!(shows.contains("Which folder may I remove?"), "{shows}");
+    assert!(shows.contains("Show answers    Later"), "{shows}");
+    assert_eq!(pane.click("Show answers"), None);
+    assert!(pane.below.here());
+    assert!(pane.text().contains("▸   Keep both"), "{}", pane.text());
+    pane.wait();
+    let sent = answer("long", Given::One("0".into()));
+    assert_eq!(pane.types("\r"), [sent]);
+
+    // The words of this one fill the rows, and the way to its field comes after them.
+    let mut pane = Pane::new(60, 9, vec![text("What should\nit be\ncalled?")]);
+    pane.points(
+        Input::Wheel {
+            by: 9,
+            col: 9,
+            row: 2,
+        },
+        0,
+    );
+    pane.wait();
+    assert!(pane.text().contains("Answer    Later"), "{}", pane.text());
+    assert_eq!(pane.click("Answer"), None);
+    pane.wait();
+    let sent = answer("name", Given::Text("moss".into()));
+    assert_eq!(pane.types("moss\r"), [sent]);
 }
 
 // [queue.person-answers]
@@ -1231,6 +1508,15 @@ fn the_rows_can_belong_to_the_thread_that_reads_the_keys() {
     can_move::<Below>();
 }
 
+/// Somebody has left these words, and then their question went away.
+fn kept(words: &str) -> Pane {
+    let mut pane = wrote(104, words);
+    pane.types(CTRL_Q);
+    pane.set(Vec::new());
+    pane.wait();
+    pane
+}
+
 /// Somebody has written this below the question.
 fn wrote(cols: u16, words: &str) -> Pane {
     let mut pane = Pane::new(cols, 40, vec![text("What should it be called?")]);
@@ -1548,6 +1834,23 @@ fn a_wheel_that_turns_during_a_drag_does_not_end_it() {
     assert_eq!(pane.marked(), "upl");
     pane.up((col + 2, row), 50);
     assert_eq!(pane.marked(), "upl");
+
+    // In a low pane, it brings other words under a pointer that stands still.
+    let asks = "What should it be called?\nIt is new.\nIt stands in a menu.\nIt has no name.";
+    let mut pane = Pane::new(60, 12, vec![text(asks)]);
+    pane.types(CTRL_Q);
+    pane.types("\x1b[200~one\ntwo\nthree\nfour\nfive\x1b[201~");
+    let (col, row) = pane.find("four");
+    let last = pane.find("five");
+    pane.down((last.0 + 4, last.1), HOLD);
+    pane.drag((col, row), 200);
+    // The blank after a word stands for the end of its line.
+    assert_eq!(pane.marked(), "four |five", "{}", pane.text());
+    pane.points(Input::Wheel { by: -1, col, row }, 100);
+    assert_eq!(pane.marked(), "three |four ", "{}", pane.text());
+    pane.up((col, row), 50);
+    pane.types("\x03");
+    assert_eq!(pane.copied(), "three\nfour\nfive");
 }
 
 // [screen.select] [queue.answer-once]
@@ -1619,6 +1922,8 @@ enum Step {
     Take(usize),
     Leave,
     Pause(u64),
+    /// The daemon's word on the oldest request that waits for it.
+    Reply(bool),
 }
 
 fn samples() -> Vec<Need> {
@@ -1683,12 +1988,23 @@ fn step() -> impl Strategy<Value = Step> {
         1 => (0..7usize).prop_map(Step::Take),
         1 => Just(Step::Leave),
         2 => (0..2 * HOLD).prop_map(Step::Pause),
+        1 => any::<bool>().prop_map(Step::Reply),
     ]
+}
+
+/// Everything that somebody has written here and that can still be read or sent.
+fn written(queue: &Queue) -> Vec<String> {
+    let left = queue.finished.iter().map(|left| &left.field);
+    let sent = queue.sent.iter().filter_map(|sent| sent.field.as_ref());
+    let fields = queue.written.values().chain(left).chain(sent);
+    let texts = fields.map(|field| field.text().to_owned());
+    texts.filter(|text| !text.is_empty()).collect()
 }
 
 /// Whatever happens, the client keeps rows, the keys go to something that is on screen, and an
 /// answer is for a question that this session asks. A click that sends anything is on a row of
-/// the terminal that has shown the same words for a moment.
+/// the terminal that has shown the same words for a moment. Only the person, or an answer that
+/// the daemon took, ends what somebody wrote.
 fn walk(cases: u32) {
     let config = ProptestConfig {
         cases,
@@ -1707,7 +2023,7 @@ fn walk(cases: u32) {
             let lines = screen.visible_lines();
             assert!(lines[1].trim().is_empty(), "{cols}: {row:?}");
             // The highlight goes from row to row, and their words stay where they are.
-            lines[0].trim_end().replace('▸', " ")
+            lines[0].trim_end().replace(['▸', '❯'], " ")
         };
         // What each row of the terminal shows, which words these are, and since when.
         let mut stood: HashMap<u16, (String, String, u64)> = (rows - pane.below.height()..)
@@ -1718,8 +2034,17 @@ fn walk(cases: u32) {
             })
             .collect();
         let mut pressed = None;
+        let mut requests = Vec::new();
         for step in steps {
             let first = rows - pane.below.height();
+            let mut lost = written(&pane.below.queue);
+            // One key or click is about one text. An answer that has arrived takes its own along.
+            let mut takes = 0;
+            let done = pane.below.queue.sent.iter().filter(|sent| sent.taken);
+            let mut done: Vec<_> = done.map(|sent| sent.words.clone()).collect();
+            if let Step::Types(_) | Step::Tap(..) | Step::Lift(..) = step {
+                takes = 1;
+            }
             if let Step::Tap(_, row) | Step::Press(_, row) = step {
                 pressed = Some((first + row, pane.ms));
             }
@@ -1772,6 +2097,19 @@ fn walk(cases: u32) {
                     pane.below.tick(NOW + pane.ms / 1000, pane.ms);
                     None
                 }
+                Step::Reply(_) if requests.is_empty() => None,
+                Step::Reply(takes) => {
+                    let request: HomeRequest = requests.remove(0);
+                    let reply = if takes {
+                        let sent = pane.below.queue.sent.iter();
+                        done.extend(sent.map(|sent| sent.words.clone()));
+                        HomeReply::Done
+                    } else {
+                        refused(Refusal::Failed, "Vapor didn't reply.")
+                    };
+                    pane.below.reply(&request, reply, pane.ms);
+                    None
+                }
             };
             let asked = input.and_then(|input| pane.below.input(input, pane.ms));
             if let (Some(up), Some((down, at)), Some(_)) = (lifted, pressed, &asked) {
@@ -1792,6 +2130,14 @@ fn walk(cases: u32) {
                 }
                 Some(_) => prop_assert!(false, "{asked:?}"),
             }
+            requests.extend(asked);
+            for text in written(&pane.below.queue) {
+                if let Some(at) = lost.iter().position(|lost| *lost == text) {
+                    lost.swap_remove(at);
+                }
+            }
+            lost.retain(|text| !done.contains(text));
+            prop_assert!(lost.len() <= takes, "{lost:?}");
             prop_assert!(pane.below.copied().is_none_or(|text| !text.is_empty()));
             // The rows show everything that has changed.
             let shows = pane.below.print();
@@ -1801,7 +2147,9 @@ fn walk(cases: u32) {
             prop_assert!(height == 0 || rows >= LOWEST && height <= rows - 2);
             prop_assert!(!pane.below.here() || height > 0);
             prop_assert_eq!(shows.len(), usize::from(height));
-            prop_assert_eq!(pane.below.needs().count() > 0, height > 0 && !asks.is_empty());
+            // The daemon hears of a question only while that stands there.
+            let stand = height > 0 && pane.below.queue.finished().is_none();
+            prop_assert_eq!(pane.below.needs().count() > 0, stand && !asks.is_empty());
             stood.retain(|row, _| (rows - height..rows).contains(row));
             for (at, row) in (rows - height..rows).zip(shows) {
                 let was = stood.get(&at);

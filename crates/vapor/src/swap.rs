@@ -4296,6 +4296,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     ) -> Result<SessionOutcome, String> {
         let below = self.approval_control.below.clone();
         let mut host_out = dock::Docked::new(host_out, below.clone());
+        host_out.size.clone_from(&self.size_source);
         if let Some(modes) = handover.as_ref().and_then(|h| h.host.modes.as_ref()) {
             host_out.adopt(modes);
         }

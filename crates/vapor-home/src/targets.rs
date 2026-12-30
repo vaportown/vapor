@@ -256,6 +256,12 @@ impl Targets {
         item.all(|s| s.came.is_none_or(|came| came.held(ms))) && self.has_read(self.target, ms)
     }
 
+    /// The terminal has had the row that Enter is about.
+    pub(crate) fn is_out(&self) -> bool {
+        let row = self.rows.get(self.target);
+        row.is_some_and(|row| !matches!(row.since, Since::Pending))
+    }
+
     /// Someone who answers the item of this row can have read all of its words. When some of
     /// them are only in the preview, all of them have to have stood there for a moment.
     pub fn has_read(&self, row: usize, ms: u64) -> bool {

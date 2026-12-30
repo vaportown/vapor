@@ -217,6 +217,15 @@ impl Rows {
         }
     }
 
+    /// The terminal has another size than these rows were laid out for, so nobody can tell where
+    /// they are. Until the next look, a click there answers nothing.
+    pub(crate) fn lost(&self) {
+        let mut state = self.state();
+        if state.above.take().is_some() {
+            self.tell(&state);
+        }
+    }
+
     /// Whether somebody is at an answer, so that another program can't take over here.
     pub(crate) fn busy(&self) -> bool {
         let state = self.state();
@@ -433,6 +442,10 @@ impl State {
                 // The card counts from its own first row, also before the terminal shows that it
                 // has more of them.
                 let top = self.size.1.saturating_sub(self.card.height());
+                if row <= top && !at.up && !wheel && !moves {
+                    // It has fewer rows than the terminal still keeps for it.
+                    return;
+                }
                 let at = Pointer {
                     row: row.saturating_sub(top).max(1),
                     col: at.col.saturating_sub(1) / width + 1,

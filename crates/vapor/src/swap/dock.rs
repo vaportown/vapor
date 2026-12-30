@@ -40,6 +40,8 @@ pub(super) struct Docked<W: Write> {
     bytes: Vec<u8>,
     /// Whether the terminal got anything since its last flush.
     unflushed: bool,
+    /// The size of the terminal as it is, also while no [`Self::fit`] can follow it.
+    pub(super) size: Option<SizeSource>,
 }
 
 /// What the client has of the terminal.
@@ -66,6 +68,7 @@ impl<W: Write> Docked<W> {
             taken: None,
             bytes: Vec::new(),
             unflushed: false,
+            size: None,
         }
     }
 
@@ -182,11 +185,15 @@ impl<W: Write> Docked<W> {
             self.host.flush()?;
             self.unflushed = false;
         }
-        // Nobody can answer what they see only a part of.
-        if let Some((whole, rows)) = self.laid
-            && lines <= rows
-            && !self.dock.waits()
-        {
+        let Some((whole, rows)) = self.laid else {
+            return Ok(());
+        };
+        let size = self.size.as_ref().and_then(|size| size());
+        if size.is_some_and(|size| size != whole) {
+            // The terminal has moved the rows, and nobody can tell how far.
+            self.rows.lost();
+        } else if lines <= rows && !self.dock.waits() {
+            // Nobody can answer what they see only a part of.
             let above = self.has_rows().then(|| whole.rows - self.dock.rows());
             self.rows.shown(self.drawn, above, self.dock.pixels());
         }
@@ -230,6 +237,8 @@ impl<W: Write> Write for Docked<W> {
 mod tests {
     use super::*;
     use crate::below::tests::{PAUSE, answered, question};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
     use vapor_proto::below::{Asks, part_of_form};
     use vapor_proto::home::{Given, Need};
 
@@ -582,6 +591,142 @@ mod tests {
         assert_eq!(pane.shows(), ["long"]);
         pane.key(b"\r");
         assert!(answered(requests.try_recv().ok()).is_some());
+    }
+
+    // [screen.guard] [queue.person-answers]
+    #[test]
+    fn enter_sends_an_answer_once_the_terminal_has_it() {
+        // In a low terminal, these words take all the rows until somebody turns to them.
+        let need = Need {
+            text: "Which one may I remove\nto get more room\non this machine?".into(),
+            ..question("q", &FOLDERS)
+        };
+        for (begun, switches) in [
+            ("", false),
+            ("\x1b[?2026hhalf a frame", false),
+            ("\x1b]0;half a ti", false),
+            ("", true),
+        ] {
+            let mut sent = 0;
+            for wait in [30, 90, 270, 330, 900, 3000] {
+                let mut pane = Pane::new();
+                let mut requests = pane.rows.requests().unwrap();
+                pane.whole = TermSize { rows: 9, cols: 60 };
+                pane.terminal.resize(9, 60);
+                pane.rows.set(Asks {
+                    needs: vec![need.clone()],
+                    ..Asks::default()
+                });
+                pane.turn(0);
+                pane.arrives();
+                assert!(!pane.text().contains("The old builds"), "{}", pane.text());
+                pane.draw(begun);
+                pane.key(b"\x11");
+                for _ in (0..wait).step_by(30) {
+                    pane.rows.wait(30);
+                    if switches {
+                        pane.switch(30);
+                    } else {
+                        pane.turn(30);
+                        pane.arrives();
+                    }
+                }
+                let has = pane.text().contains("The old builds");
+                pane.rows.sort(b"\r", false);
+                let given = answered(requests.try_recv().ok());
+                assert!(given.is_none() || has, "{begun:?} {switches} {wait}");
+                sent += u8::from(given.is_some());
+            }
+            // A frame gets a moment to end. In the other two, the question never has all of its
+            // rows.
+            let most = match begun {
+                "" if !switches => 6,
+                "\x1b[?2026hhalf a frame" => 3,
+                _ => 0,
+            };
+            assert_eq!(sent, most, "{begun:?} {switches}");
+        }
+    }
+
+    // [screen.tap] [queue.person-answers]
+    #[test]
+    fn a_click_on_rows_that_a_card_has_left_does_nothing() {
+        const LONG: &str = "A much longer answer that leaves no room for another one beside it";
+        for words in ["", "use the ledger"] {
+            let mut pane = Pane::new();
+            pane.draw("Building");
+            pane.asks("long", [LONG, LONG]);
+            pane.turn(0);
+            if !words.is_empty() {
+                pane.key(b"\x11");
+                pane.key(words.as_bytes());
+            }
+            let above = pane.turn(0).size.rows;
+            pane.arrives();
+            // During a change of login, the client doesn't get the rows that are left over.
+            if words.is_empty() {
+                pane.asks("short", FOLDERS);
+            } else {
+                pane.rows.set(Asks::default());
+            }
+            pane.switch(0);
+            pane.switch(300);
+            let (here, was) = (pane.rows.here(), pane.text());
+            assert!(was.contains(words) && !was.contains(LONG), "{was}");
+            let rows = pane.terminal.visible_lines();
+            assert_eq!(rows[usize::from(above)], "", "{was}");
+            let row = above + 1;
+            pane.key(format!("\x1b[<0;10;{row}M\x1b[<0;10;{row}m").as_bytes());
+            pane.switch(0);
+            assert_eq!((pane.rows.here(), pane.text()), (here, was));
+        }
+    }
+
+    // [screen.guard] [queue.person-answers]
+    #[test]
+    fn a_click_gives_no_answer_while_the_terminal_has_another_size() {
+        let answers = [
+            "Remove the old builds of last year and keep the rest of the folder",
+            "Remove the archive with all of its photos and keep the rest of it",
+        ];
+        for (n, answer) in answers.iter().enumerate() {
+            for less in 1..=3 {
+                let mut pane = Pane::new();
+                let mut requests = pane.rows.requests().unwrap();
+                let high = Arc::new(AtomicU16::new(WHOLE.rows));
+                let rows = Arc::clone(&high);
+                pane.docked.size = Some(Arc::new(move || {
+                    let rows = rows.load(Ordering::Relaxed);
+                    Some(TermSize { rows, ..WHOLE })
+                }));
+                pane.draw(&"line\r\n".repeat(30));
+                pane.asks("q", answers);
+                pane.turn(0);
+                pane.arrives();
+                // The window gets a bar of tabs while the login changes.
+                pane.whole.rows -= less;
+                high.store(pane.whole.rows, Ordering::Relaxed);
+                pane.terminal
+                    .resize(pane.whole.rows.into(), WHOLE.cols.into());
+                pane.switch(500);
+                assert!(pane.shows().is_empty());
+                for follows in [false, true] {
+                    if follows {
+                        pane.turn(500);
+                        pane.arrives();
+                    }
+                    let rows = pane.terminal.visible_lines();
+                    let at = rows.iter().position(|row| row.contains(answer)).unwrap() + 1;
+                    pane.rows.wait(PAUSE);
+                    let click = format!("\x1b[<0;10;{at}M\x1b[<0;10;{at}m");
+                    let rest = pane.rows.sort(click.as_bytes(), false);
+                    // Until the rows have followed, the terminal is all the client's.
+                    assert_eq!(rest.is_empty(), follows);
+                    let given = answered(requests.try_recv().ok());
+                    assert_eq!(given, follows.then(|| Given::One(n.to_string())));
+                }
+            }
+        }
     }
 
     // [queue.next]

@@ -633,7 +633,8 @@ impl Dock {
                 }
                 return;
             }
-            (Some([0 | 2 | 22, _]), b'J', _) => self.undone(false),
+            // kitty and the Linux console clear what is in view for 3, too.
+            (Some([0 | 2 | 3 | 22, _]), b'J', _) => self.undone(false),
             (Some(_), b's', _) if begun.is_empty() => *self.client.holds_cursor() = true,
             (Some(_), b'u', _) if begun.is_empty() => *self.client.holds_cursor() = false,
             _ => {}
@@ -851,7 +852,7 @@ mod tests {
                 None,
             ),
             (
-                "\x1b[1J\x1b[3J\x1b[31;1m\x1b[?2026h\x1b[?1000h\x1b[>1u\x1b[<u\x1b[2 q\x1b[6n",
+                "\x1b[1J\x1b[31;1m\x1b[?2026h\x1b[?1000h\x1b[>1u\x1b[<u\x1b[2 q\x1b[6n",
                 None,
             ),
             (
@@ -889,6 +890,7 @@ mod tests {
             ("\x1b[J", Some(format!("\x1b[J{rows}"))),
             ("\x1b[2Jx", Some(format!("\x1b[2J{rows}x"))),
             ("\x1b[22J", Some(format!("\x1b[22J{rows}"))),
+            ("\x1b[3J", Some(format!("\x1b[3J{rows}"))),
             ("\x1b[?1049h", Some(format!("{gone}\x1b[?1049h{both}"))),
             (
                 "\x1b[?25;1049l",
