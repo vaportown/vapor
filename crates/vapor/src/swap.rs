@@ -2723,8 +2723,13 @@ impl LivePty {
             pixel_width: 0,
             pixel_height: 0,
         });
+        let unanswered = self.asked_on.get() == Some(self.screen.screen_epoch());
         self.screen
             .resize(usize::from(size.rows.max(1)), usize::from(size.cols.max(1)));
+        if unanswered {
+            // Only the window has changed. The client hasn't drawn anything.
+            self.asked_on.set(Some(self.screen.screen_epoch()));
+        }
     }
 
     /// Makes the client repaint its whole screen, in colour, over whatever the host shows:

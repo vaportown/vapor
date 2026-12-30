@@ -2110,6 +2110,12 @@ fn an_old_refusal_stays_history_until_claude_code_draws_after_an_enter() {
     assert_eq!(delivery, PromptDelivery::Unconfirmed);
     // Neither full nor ready for another line.
     assert_eq!(state(&pty), (false, false));
+    // Another size of the window is no answer.
+    pty.resize(TermSize {
+        rows: 26,
+        cols: 100,
+    });
+    assert_eq!(state(&pty), (false, false));
     // The next release of Vapor couldn't tell what the client drew since.
     assert!(!pty.client_carry().only_opened);
     // This login refuses the turn, too. No later Enter turns that into history.
