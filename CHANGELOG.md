@@ -2,6 +2,20 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.24 (prerelease)
+
+- **Resume a mission after a scheduled report.** Run `vapor mission show ID` to see why it paused. For an automatic pause, use the resume command it prints to keep the brief, schedule, and separate stop limits. A manual pause stays in effect until you resume the mission.
+- **See what remains after an audit.** Run `vapor mission show ID --json` to see the findings and which mission owns each repair. A report can finish with repairs open. A repair mission stays open until it accounts for its findings.
+- **Find the worker's report.** When a worker reports a problem, the reason the mission woke names the log entry. For four or more reports, it gives the count and points to the latest entry.
+- **Find Shepherd's missions faster.** Home uses the index to find them. Earlier versions searched the entire mission log at each refresh.
+- **See when a pull request leaves the merge queue.** Vapor reports the missing entry and checks again when the watch resumes. A watch for check results alone cannot authorize a merge.
+- **Shorten the interruption during a Mac update.** The service can start the new version in its own process. Starting it through macOS could leave a ten-second gap.
+- **Keep reading a mission through a service update.** In a session or an open log stream, Vapor retries a refused connection to the local service for up to 15 seconds. It leaves edits and requests with an uncertain outcome alone.
+- **Continue a conversation while a job runs.** When Claude Code finishes its turn and the editor is empty, Vapor can deliver a queued message even if a background job is running. If the screen leaves delivery uncertain, Vapor waits for confirmation before sending again.
+- **Preview unused build caches.** In your own terminal, run `vapor shepherd reclaim --dry-run` at the root of a Git checkout. The preview lists paths, estimated sizes, and reasons for skipping a cache. Cleanup starts off on each machine.
+- **Choose Kimi K3.1 Pro for OpenCode.** Vapor suggests it for new work. Reopening a saved draft keeps the model you chose.
+- **See which turn failed.** Trail 0.6.24 records Claude Code API errors as failures and ignores late Codex replies that name a different turn. Before syncing a shared index, run `vapor trail --version` on every host. Wait for each to report Trail 0.6.24 or later and let older sessions and daemons finish. Older readers refuse to sync sources after the first upgrade.
+
 ## 0.8.23 (prerelease)
 
 - **Copy text from the screen.** Drag over an answer, a mission, a row of a list, or the keys under `?`. Vapor copies the words when you let go, and a command or path that needed several rows arrives as one line. Rex and other terminals that let programs set the clipboard take the copy. In any terminal, Ctrl+Y puts it into one of Vapor's inputs. A click counts when the button goes up, so you can slide off a button that you didn't mean.
