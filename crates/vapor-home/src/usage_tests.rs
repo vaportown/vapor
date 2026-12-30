@@ -3721,8 +3721,9 @@ fn home_and_each_subscription_have_independent_choices() {
             })
         );
         click(&mut part, "Codex");
+        let automatic = asks(click(&mut part, "Automatic"));
         assert_eq!(
-            asks(click(&mut part, "Automatic")),
+            automatic,
             change(DefaultEdit::Model {
                 client: Client::Codex,
                 model: None,
@@ -3730,6 +3731,17 @@ fn home_and_each_subscription_have_independent_choices() {
                 ultra: false,
                 previous: None
             })
+        );
+        // This person is in New sessions. F4 would tell them to reopen it.
+        let Did::And(Then::Say(message)) = part.reply_to(&automatic, HomeReply::Done, &home, &pane)
+        else {
+            panic!("missing confirmation");
+        };
+        assert!(
+            message.contains("Home starts with Claude")
+                && message.contains("select “Home starts with”")
+                && !message.contains("F4"),
+            "{message}"
         );
         click(&mut part, "Default effort");
         assert_eq!(

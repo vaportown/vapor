@@ -584,17 +584,25 @@ mod tests {
         row.label = "ana@example.test".into();
         row.readiness = hold_readiness(DEFAULT_HOLD_REASON.into(), None);
         state.upsert_account(row.clone()).await.unwrap();
-        let check = |name: &str| {
+        let check = |names: &[&str]| {
             look(&state, now).unwrap();
-            let need = needs::read(&state).remove(0);
-            assert_eq!(need.from, name);
-            assert!(need.text.starts_with(&format!("{name} is paused.")));
+            let needs = needs::read(&state);
+            let mut shown = Vec::new();
+            for need in &needs {
+                assert!(need.text.starts_with(&format!("{} is paused.", need.from)));
+                shown.push(need.from.as_str());
+            }
+            shown.sort_unstable();
+            assert_eq!(shown, names);
         };
-        check("Antigravity ana");
+        check(&["Antigravity ana"]);
         row.id.0 = "antigravity:other".into();
         row.label = "ana@example.org".into();
         state.upsert_account(row).await.unwrap();
-        check("Antigravity ana@example.test");
+        check(&[
+            "Antigravity ana@example.org",
+            "Antigravity ana@example.test",
+        ]);
     }
 
     #[test]

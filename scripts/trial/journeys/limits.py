@@ -540,7 +540,7 @@ def free_reset_silent(home):
 
 def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     """The person claims a reset at the maker, and Vapor sees it in its next reading. The session that waited goes on, hours before the old reset."""
-    home.login(client, **{key: 90, key + "_resets": hours})
+    folder = home.login(client, **{key: 90, key + "_resets": hours})
     home.begin()
     home.plan(**{"Fix the upload": [["work", 1], ["limit", key]]})
     me = home.screen()
@@ -550,7 +550,13 @@ def reset_elsewhere(home, client, model, login, key, hours, **claimed):
     home.act(do="login", id=login, act="read_again")
     me.sees("No login has room until")
     time.sleep(2)  # Vapor counts in whole seconds, and a person needs more than one to claim a reset.
-    home.meter(client, **claimed)
+    home.meter(folder, **claimed)
+    if client == "agy":
+        # An unnamed limit needs both groups' five-hour and weekly windows to
+        # start over a minute after the refusal. The trial meter rounds up.
+        meter = json.loads((folder / "trial.json").read_text())
+        reset = max(meter["five_resets"], meter["week_resets"])
+        time.sleep(max(0, reset + 1 - time.time()))
     home.act(do="login", id=login, act="read_again")
     since = time.time()
     until(lambda: home.calls("prompt")[1:], "the session doesn't go on after the reset", 60)
@@ -571,6 +577,6 @@ def codex_reset_elsewhere(home):
     reset_elsewhere(home, "codex", "sol", "codex:ana-example", "five", 4, five=8, five_resets=5)
 
 
-@journey("limit.wait", limit=150)
+@journey("limit.wait", limit=270)
 def agy_reset_elsewhere(home):
-    reset_elsewhere(home, "agy", "neon", "agy:local", "five", 4, five=8, five_resets=5)
+    reset_elsewhere(home, "agy", "neon", "agy:local", "five", 4, five_resets=65 / 3600, week_resets=65 / 3600)

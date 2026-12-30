@@ -9,7 +9,7 @@
 
 use crate::chooser::Chooser;
 use crate::cursor::{Cut, Field, Typed};
-use crate::defaults::{self, Review};
+use crate::defaults::{self, Review, SavedIn};
 use crate::dictation::{self, Dictation, End, Later, Taps};
 use crate::ends::{self, Enter};
 use crate::files::{Files, Found};
@@ -1132,6 +1132,13 @@ impl Prompt {
         Did::Done
     }
 
+    fn saving_in(&self) -> SavedIn {
+        match self.under {
+            Under::Models(_) => SavedIn::Models,
+            _ => SavedIn::Prompt,
+        }
+    }
+
     fn make_default(&mut self, home: &Home) -> Did {
         let choice = self.pick.choice(home);
         if let Target::Connection(client) = choice.target {
@@ -1180,7 +1187,7 @@ impl Prompt {
         if !self.pick.differs(home) {
             let words = match self.pick.default_model(home) {
                 Some(model) if home.choices.personal.models.contains(&model) => {
-                    defaults::already(home, model)
+                    defaults::already(home, model, self.saving_in())
                 }
                 _ => format!("{} is the default.", named(&self.pick.wanted(home))),
             };
@@ -2446,7 +2453,8 @@ impl Part for Prompt {
             }
             // A start that came after it has the newer words.
             (Some(Ask::Change { edit, .. }), HomeReply::Done) if self.starting().is_none() => {
-                self.say(Tone::Done, defaults::result(home, &edit), until);
+                let words = defaults::result(home, &edit, self.saving_in());
+                self.say(Tone::Done, words, until);
                 self.flash = true;
             }
             (Some(Ask::Default(choice)), HomeReply::Done) if self.starting().is_none() => {
@@ -2858,10 +2866,10 @@ mod tests {
                 }]
             ));
             t.reply(HomeReply::Done);
+            let said = t.line();
             assert!(
-                t.line().contains("F4") && t.line().contains("Home"),
-                "{}",
-                t.line()
+                said.contains("Esc") && said.contains("F4") && said.contains("Home"),
+                "{said}"
             );
             assert_eq!(t.text(), TEXT);
         }
@@ -2879,7 +2887,8 @@ mod tests {
             assert!(
                 said.contains("Codex")
                     && said.contains("Home starts with Claude")
-                    && said.contains("F4"),
+                    && said.contains("F4")
+                    && !said.contains("Esc"),
                 "{keys}: {said}"
             );
         }

@@ -2617,14 +2617,9 @@ impl DaemonState {
                 }
                 account.keep_sharing_of(saved);
             }
-            // The person or provider may have put this login on hold since the
-            // client last read it. Recheck under the lock even for renamed logins.
+            // Recheck under the lock even for renamed logins.
             if let Some(live) = ledger.get_account(&account_id)
-                && live.provider == account.provider
-                && (live.config_dir.as_deref().is_none_or(str::is_empty)
-                    || live.config_dir == account.config_dir)
-                && (vapor_core::ranking::operator_hold(&live.readiness)
-                    || vapor_providers::interrupted::account_held(live))
+                && vapor_providers::onboarding::keep_login_restriction(live, &account)
             {
                 account.readiness.clone_from(&live.readiness);
             }

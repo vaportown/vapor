@@ -420,9 +420,14 @@ def settings(home):
     home.act(do="login", id="claude:bea", act="resume")
     # What was read during a hold no longer counts. The next round comes within three minutes, and the row offers “Read again”.
     home.act(do="login", id="claude:bea", act="read_again")
-    home.act(do="set_default", choice={"target": {"model": "astra"}, "folder": str(home.root / "work"), "effort": "high"})
+    for edit in (dict(kind="model", client="codex", model="astra", effort="high", ultra=False),
+                 dict(kind="home", client="codex")):
+        home.act(do="change_default", revision=me.feed()["choices"]["personal"]["revision"], edit=edit)
     until(lambda: kept()["claude:bea"]["is"] == "ready", lambda: f"Bea did not resume: {kept()}", 30)
     mine = kept()
+    home.check(mine["default"]["target"] == {"model": "astra"}, f"Home starts with {mine['default']}")
+    home.check(config.read_bytes().startswith(files[0]), "saving the default changed unrelated settings")
+    files = config.read_bytes(), files[1]
     home.say("under the new version:", mine)
     screen.end()
     me.go_back()

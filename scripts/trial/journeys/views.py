@@ -14,7 +14,8 @@ def open_login(me):
     """The provider can be an icon. Tap the first ana row under Usage."""
     rows = [row[:52] for row in me.rows()]
     heading = next(i for i, row in enumerate(rows) if "USAGE" in row)
-    if not any("ana" in line for line in rows[heading + 1:]):
+    # The prompt can name ana even when the login rows are folded.
+    if not any("Login" in line for line in rows[heading + 1:]):
         me.tap("USAGE", cols=52)
         me.sees("Login")
         rows = [row[:52] for row in me.rows()]
@@ -57,7 +58,7 @@ def still(me, columns):
     release that the daemon finds out, when the mission in the folder “work” goes on, what it used
     and says, and how much of its name fits beside that time. Beside the first column stands a
     preview, and it follows the highlight."""
-    rows = [re.sub(r"^ +wor\b.*|(?<=Keep the test).*", "", row[:first(columns)]) for row in me.rows()]
+    rows = [re.sub(r"^ +wor\b.*|(?<=Keep the test).*|^ +(?:any model|Nothing to do right now\.)", "", row[:first(columns)]) for row in me.rows()]
     above = " ".join(rows).partition("USAGE")[0]
     return re.sub(r"Usage (last )?read.*|\b(\d+(:\d+)?(s|m|h|d|am|pm|a|p|f| fuel)|now|in|waiting)\b|(?<=Opus )[\d.]+|[◐◓◑◒⠁-⣿▎▸❯─━▕]|\s", "", above)
 
@@ -74,7 +75,7 @@ def all_sizes(home):
     for prompt, model in (("Compare the two map libraries", "neon"), ("Draft the release notes", "sonnet"), *zip(DAY, ("opus", "sol", "opus"))):
         home.start_session(prompt, model)
     home.act(do="start", key="views", prompt="Keep the test suite green", choice={"target": "mission", "folder": str(home.root / "work")})
-    me.sees("1 active", "NEEDS YOU · 2", "1 working", "2 idle", "59%", within=40)
+    me.sees("1 active", "NEEDS YOU · 2", "1 work", "2 idle", "59%", within=40)
     # The first-run guide takes the mission row at 104 columns.
     if "Turn on Remote Control in Rex" in me.text(52):
         me.tap("Not now", cols=52)

@@ -165,7 +165,14 @@ pub(crate) fn request(home: &Home, edit: DefaultEdit) -> HomeRequest {
     }
 }
 
-pub(crate) fn result(home: &Home, edit: &DefaultEdit) -> String {
+/// [prompt.default] Give the next step from the screen that shows the reply.
+pub(crate) enum SavedIn {
+    Prompt,
+    Models,
+    NewSessions,
+}
+
+pub(crate) fn result(home: &Home, edit: &DefaultEdit, place: SavedIn) -> String {
     let (which, what) = match edit {
         DefaultEdit::Model { client, model, .. } => {
             (*client, model.map_or("Automatic", Family::name))
@@ -196,26 +203,43 @@ pub(crate) fn result(home: &Home, edit: &DefaultEdit) -> String {
         );
     }
     let model = matches!(edit, DefaultEdit::Model { .. }).then_some(which);
-    with_home(home, model, format!("{what} saved for {}.", name(which)))
+    with_home(
+        home,
+        model,
+        place,
+        format!("{what} saved for {}.", name(which)),
+    )
 }
 
-pub(crate) fn already(home: &Home, model: Family) -> String {
+pub(crate) fn already(home: &Home, model: Family, place: SavedIn) -> String {
     let which = model.client();
     with_home(
         home,
         Some(which),
+        place,
         format!("{} is your {} default.", model.name(), name(which)),
     )
 }
 
-fn with_home(home: &Home, model_client: Option<Client>, mut result: String) -> String {
+fn with_home(
+    home: &Home,
+    model_client: Option<Client>,
+    place: SavedIn,
+    mut result: String,
+) -> String {
     let starts = match home.choices.default.target {
         Target::Model(Family::Local) => "Local",
         _ => client(home).map_or("a mission", name),
     };
     result.push_str(&format!(" Home starts with {starts}."));
     if model_client.is_some() && client(home) != model_client {
-        result.push_str(" Press F4 then N to change Home.");
+        match place {
+            SavedIn::Models => result.push_str(" Press Esc, F4, then N to change Home."),
+            SavedIn::Prompt => result.push_str(" Press F4 then N to change Home."),
+            SavedIn::NewSessions => {
+                result.push_str(&format!(" To change it, select “{}”.", Page::Home.title()));
+            }
+        }
     }
     result
 }

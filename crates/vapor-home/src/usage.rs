@@ -2328,7 +2328,7 @@ impl Part for Usage {
         self.waits.retain(|request| request != to);
         if let HomeRequest::ChangeDefault { edit, .. } = to {
             let say = match reply {
-                HomeReply::Done => defaults::result(home, edit),
+                HomeReply::Done => defaults::result(home, edit, defaults::SavedIn::NewSessions),
                 HomeReply::Refused { say, .. } => say,
                 _ => return Did::Done,
             };

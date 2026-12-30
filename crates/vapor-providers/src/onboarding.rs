@@ -20,6 +20,16 @@ pub enum Addition {
     New { promoted: Option<AccountRecord> },
 }
 
+/// [usage.actions] Check under the ledger lock. A sign-in can finish after a
+/// provider restriction arrives, or while a pause from an earlier release applies.
+pub fn keep_login_restriction(live: &AccountRecord, edit: &AccountRecord) -> bool {
+    live.provider == edit.provider
+        && (live.config_dir.as_deref().is_none_or(str::is_empty)
+            || live.config_dir == edit.config_dir)
+        && (vapor_core::ranking::operator_hold(&live.readiness)
+            || crate::interrupted::account_held(live))
+}
+
 /// Match a local folder or pick the first available ID under the same ledger write lock.
 /// A new exclusive slot must not displace a live peer on its host.
 pub fn prepare_add(

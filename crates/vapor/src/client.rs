@@ -522,10 +522,7 @@ impl LocalPoolStore {
             }
         } else if matches!(edit, AccountEdit::SignIn)
             && let Some(live) = guard.ledger.get_account(&account.id)
-            && live.provider == account.provider
-            && (live.config_dir.as_deref().is_none_or(str::is_empty)
-                || live.config_dir == account.config_dir)
-            && vapor_core::ranking::operator_hold(&live.readiness)
+            && vapor_providers::onboarding::keep_login_restriction(live, &account)
         {
             account.readiness.clone_from(&live.readiness);
         }
@@ -611,6 +608,10 @@ impl LocalPoolStore {
                 return Ok(row.clone());
             }
             let profile = std::env::var_os("HOME").and_then(|home| {
+                // A provider restriction can outlast the pause that covers it.
+                if vapor_providers::interrupted::account_held(row) {
+                    return None;
+                }
                 let home = Path::new(&home);
                 let path = claude_auth::enrolled_profile(row, home)?;
                 let host = vapor_providers::host_identity::load_host_id(home);
@@ -3365,7 +3366,6 @@ mod tests {
         assert!(stopped.service_message().contains("daemon start"));
     }
 
-    #[cfg(unix)]
     // [usage.actions] A second sign-in can finish after the person chose Resume.
     #[tokio::test]
     async fn a_stale_sign_in_cannot_restore_a_pause() {
@@ -3411,6 +3411,30 @@ mod tests {
         }
     }
 
+    // [usage.actions] An older screen may finish saving the paused row after
+    // Resume has restored a restriction reported by the provider.
+    #[tokio::test]
+    async fn a_late_sign_in_keeps_the_provider_restriction_after_resume() {
+        let store = LocalPoolStore::in_memory();
+        let mut row = sample_account("claude:work");
+        row.readiness = AccountReadiness::Limited {
+            reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+            resets_at_secs: None,
+        };
+        store.upsert_account(row.clone()).unwrap();
+        let paused = store
+            .hold_account_until(&row.id, "travel".into(), Some(now_secs() + 3600))
+            .unwrap();
+        let client = VaporClient::standalone(store);
+        assert_eq!(
+            client.unhold_account(&row.id).await.unwrap().readiness,
+            row.readiness
+        );
+        let saved = client.upsert_account(&paused).await.unwrap();
+        assert_eq!(saved.readiness, row.readiness);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn standalone_unhold_checks_native_claude_without_changing_other_profiles() {
         use std::{env, process::Command};
@@ -3451,6 +3475,20 @@ exit 1
         let store = LocalPoolStore::in_memory();
         let mut local = sample_account("claude:default");
         local.config_dir = Some(home.join(".claude").to_string_lossy().into_owned());
+        // [usage.actions] A temporary pause can cover a provider restriction.
+        // Resume must leave that restriction alone, even on an enrolled profile.
+        local.readiness = AccountReadiness::Limited {
+            reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+            resets_at_secs: None,
+        };
+        store.upsert_account(local.clone()).unwrap();
+        store
+            .hold_account_until(&local.id, "travel".into(), Some(now_secs() + 3600))
+            .unwrap();
+        let resumed = store.unhold_account(&local.id).unwrap();
+        assert_eq!(resumed.readiness, local.readiness);
+        assert!(!home.join(".claude/entered").exists());
+
         local.readiness = AccountReadiness::Held {
             reason: "maintenance".into(),
         };
