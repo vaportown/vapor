@@ -1427,30 +1427,12 @@ impl Prompt {
         self.ask(Ask::Default(choice))
     }
 
-    /// Puts the oldest prompt that didn't start back into the empty box, also above an open list.
-    fn bring_back(&mut self, until: Secs) {
-        if !self.waits() {
-            return;
-        }
-        let (start, why) = self.unsent.remove(0);
-        // Undo still leads to what was cleared before it.
-        self.field.bring(start.field.clone());
-        self.keep_as_sent();
-        self.history.edited();
-        self.give_back(start.pick());
-        self.keep_folder = true;
-        self.field.belongs_to(start.from.clone());
-        self.again = Some(start);
-        self.started = None;
-        self.say(Tone::Low, why, until);
-    }
-
     /// The choice of a prompt that comes back. A model picked meanwhile in the open list stays,
     /// and Esc there leads to the prompt's own.
-    fn give_back(&mut self, own: Pick) {
+    fn give_back(&mut self, own: Pick, home: &Home) {
         let models = self.under.models();
         let before = models.map(|models| mem::replace(&mut models.before, own.clone()));
-        let picked = before.is_some_and(|before| !self.pick.same_model(&before));
+        let picked = before.is_some_and(|before| !self.pick.same_model(&before, home));
         let theirs = mem::replace(&mut self.pick, own);
         if picked {
             self.pick.keep_folder(theirs);
@@ -2144,8 +2126,9 @@ impl Part for Prompt {
             _ => None,
         };
         if let Some(rows) = instead {
-            // [prompt.models] The draft stays in view above them.
-            if shown.is_empty() {
+            // [prompt.models] The draft stays in view above them, and so does the place for a
+            // prompt that is about to come back.
+            if shown.is_empty() && self.unsent.is_empty() {
                 lines.clear();
             }
             lines.extend(rows);
@@ -2563,8 +2546,22 @@ impl Part for Prompt {
         !self.unsent.is_empty() && self.field.is_empty() && !self.voice.is_open()
     }
 
+    /// The oldest prompt that didn't start comes back into the empty box, also above an open list.
     fn put_back(&mut self, home: &Home, cx: &Cx) {
-        self.bring_back(cx.now + READ);
+        if !self.waits() {
+            return;
+        }
+        let (start, why) = self.unsent.remove(0);
+        // Undo still leads to what was cleared before it.
+        self.field.bring(start.field.clone());
+        self.keep_as_sent();
+        self.history.edited();
+        self.give_back(start.pick(), home);
+        self.keep_folder = true;
+        self.field.belongs_to(start.from.clone());
+        self.again = Some(start);
+        self.started = None;
+        self.say(Tone::Low, why, cx.now + READ);
         self.keep_choice(home, Check::Preview);
         if let Some(models) = self.under.models() {
             models.follow(&self.pick, home);
@@ -2816,7 +2813,6 @@ impl Part for Prompt {
         if let Some(shell) = shell {
             self.come_from(&shell);
         }
-        self.bring_back(0);
     }
 }
 

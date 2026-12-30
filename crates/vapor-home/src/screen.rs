@@ -547,9 +547,7 @@ impl Screen {
             self.look.due,
             self.letters.wake_at(),
             self.selection.wake_at(),
-            self.parts[Which::Prompt as usize]
-                .waits()
-                .then_some(self.still_until),
+            self.prompt_due(),
         ]
         .into_iter();
         all.flatten().min()
@@ -903,13 +901,25 @@ impl Screen {
         }
         let since = [&mut self.prompt_returned, &mut self.unread];
         since.into_iter().flatten().for_each(|since| since.show(ms));
-        // A page can still cover it.
-        if let Some(since) = &mut self.came_back
-            && self.help.is_none()
-            && self.frame.rows.iter().any(|r| r.which == Which::Prompt)
+        if self.prompt_in_view()
+            && let Some(since) = &mut self.came_back
         {
             since.show(ms);
         }
+    }
+
+    /// Whether the text of the prompt has a row in this frame, or the hint while it is empty. A
+    /// page can cover it and leave other rows of the prompt.
+    fn prompt_in_view(&self) -> bool {
+        let mut rows = self.frame.rows.iter();
+        rows.any(|r| r.which == Which::Prompt && r.key == "prompt")
+    }
+
+    /// [prompt.start] When a prompt that didn't start can come back into the empty box. Out of
+    /// view, or right after a key, it would run into what somebody types next.
+    fn prompt_due(&self) -> Option<u64> {
+        let waits = self.parts[Which::Prompt as usize].waits() && self.prompt_in_view();
+        waits.then(|| self.still_until.max(self.last_key + HOLD))
     }
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
@@ -2648,10 +2658,16 @@ impl Screen {
                 arrived < at + HOLD
                     && (last.which, last.row, last.tap) == (hit.which, hit.row, hit.tap.clone())
             });
-        // Typing and the board never wait. Elsewhere a double tap is one tap, except in a text
-        // input. A row that has just moved under the finger is not what the person aimed at.
+        // Typing and the board never wait, except for a board that a prompt has moved by coming
+        // back. Elsewhere a double tap is one tap, except in a text input. A row that has just
+        // moved under the finger is not what the person aimed at.
         let types = crate::cursor::Field::row_of(&hit.tap).is_some();
-        if hit.which != Which::Prompt && (again && !types || !settled) {
+        let came = self.came_back.is_some_and(|since| !since.held(arrived));
+        let waits = match hit.which {
+            Which::Prompt => came && !types && !settled,
+            _ => again && !types || !settled,
+        };
+        if waits {
             return;
         }
         let Some(at) = now else {
@@ -3049,17 +3065,19 @@ impl Screen {
         self.pull();
         if ms >= self.still_until {
             self.take_in(ms);
-            // [prompt.start] It never runs into what somebody types, and an Enter that was meant
-            // for something else doesn't send it.
-            if self.parts[Which::Prompt as usize].waits() {
+        }
+        self.poll_detail();
+        self.try_show_need();
+        if self.prompt_due().is_some_and(|due| ms >= due) {
+            // Something may be about to cover it.
+            self.catch_up();
+            if self.prompt_in_view() {
                 let cx = self.cx(Which::Prompt);
                 self.parts[Which::Prompt as usize].put_back(&self.home, &cx);
                 self.came_back = Some(Since::Pending);
                 (self.by_daemon, self.stale) = (true, true);
             }
         }
-        self.poll_detail();
-        self.try_show_need();
         if ms >= self.still_until && self.words_due.is_some_and(|due| ms >= due) {
             (self.by_daemon, self.stale) = (true, true);
         }

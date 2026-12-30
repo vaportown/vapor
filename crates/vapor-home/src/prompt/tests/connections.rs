@@ -112,7 +112,7 @@ fn the_last_row_names_keys_that_work_while_no_connection_is_chosen() {
     assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
     t.prompt.say(Tone::Low, "Nothing changed.", 0);
     assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
-    // Tab takes a listed name, and in the list of folders it does nothing.
+    // In the list of folders, Enter needs a match.
     let mut t = fresh(120);
     t.press("@folder");
     assert_eq!(t.foot().trim(), "Enter choose");
@@ -491,7 +491,7 @@ fn keeping_a_connection_returns_to_the_draft_and_escape_restores_it_next_time() 
     }
 }
 
-fn set_connection_default(t: &mut Try, index: usize, admin: bool) {
+pub(super) fn set_connection_default(t: &mut Try, index: usize, admin: bool) {
     let connection = &t.home.choices.connections[index];
     let policy = &mut t.home.choices.connection_policy;
     policy.defaults.insert(

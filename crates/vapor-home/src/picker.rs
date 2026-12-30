@@ -559,10 +559,17 @@ impl Pick {
         self.route = Some(route);
     }
 
-    /// Both ask for the same model in the same way, wherever it works.
-    pub(crate) fn same_model(&self, other: &Self) -> bool {
-        (self.target, self.effort, self.ultra, &self.login)
-            == (other.target, other.effort, other.ultra, &other.login)
+    /// The heading shows the same model as before, wherever it works, so nobody has picked
+    /// another one. The open list forgets which model of OpenRouter it was, and that is no pick.
+    pub(crate) fn same_model(&self, before: &Self, home: &Home) -> bool {
+        let shown = |pick: &Self| {
+            let choice = pick.choice(home);
+            let model = (choice.target, choice.effort, choice.ultra);
+            (model, choice.login, pick.unselected(home))
+        };
+        let forgotten = self.openrouter_model.is_none();
+        (forgotten || self.openrouter_model == before.openrouter_model)
+            && shown(self) == shown(before)
     }
 
     pub(crate) fn keep_folder(&mut self, mut pick: Self) {

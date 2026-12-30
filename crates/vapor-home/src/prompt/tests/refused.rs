@@ -4,6 +4,7 @@
 //! A prompt that Vapor couldn't start comes back into the empty box, whatever list is open there.
 //! It never runs into what somebody types, and a stray Enter doesn't send it.
 
+use super::connections::set_connection_default;
 use super::draft::{all_words, listing};
 use super::openrouter::Offers;
 use super::*;
@@ -110,6 +111,77 @@ fn a_prompt_has_its_own_model_if_the_list_was_closed_before_it_returns() {
             assert_eq!(starts[1..], starts[..1], "{what}");
         }
     }
+}
+
+/// The highlight can pass other models and end where it was.
+// [prompt.start] [prompt.models]
+#[test]
+fn a_highlight_that_moved_away_and_back_picks_nothing() {
+    for moves in ["down up", "up down", "right left", "u u"] {
+        let mut t = Try::new();
+        t.press("@sol space @high space enter tab");
+        let opened = t.chosen();
+        t.press(moves);
+        assert!(listing(&t), "{moves}");
+        assert_eq!(t.chosen(), opened, "{moves}");
+        t.refuse(WHY);
+        assert_eq!((t.text(), &*t.chosen()), (TEXT, "Sol high"), "{moves}");
+        t.press("tab enter");
+        let starts = t.starts();
+        assert_eq!(starts[1..], starts[..1], "{moves}");
+    }
+}
+
+/// The list opens without the model that somebody found in OpenRouter before.
+// [prompt.start] [prompt.models]
+#[test]
+fn another_model_from_openrouter_is_a_pick_but_the_open_list_alone_is_none() {
+    for (picks, stays) in [("", false), ("2", true)] {
+        let mut t = Try::new();
+        crate::sample::name_models(&mut t.home);
+        let found = |id: &str| Choice {
+            openrouter_model: Some(id.to_owned().try_into().unwrap()),
+            target: Target::Model(Family::OpenRouter),
+            effort: None,
+            ultra: false,
+            folder: None,
+            login: None,
+        };
+        t.home.choices.recent = ["lab/first", "lab/coder"].map(found).into();
+        t.press("@sol space @high space enter tab 1 enter");
+        assert_eq!(t.chosen(), "lab/first");
+        t.press("tab");
+        t.press(picks);
+        let picked = t.chosen();
+        assert_eq!(picked == "lab/coder", stays, "{picked}");
+        t.refuse(WHY);
+        let wanted = if stays { &*picked } else { "Sol high" };
+        assert_eq!((t.text(), &*t.chosen()), (TEXT, wanted));
+        t.press("esc");
+        assert_eq!((t.text(), &*t.chosen()), (TEXT, "Sol high"));
+    }
+}
+
+/// A paid default names a model too, but nobody has chosen that one yet.
+// [prompt.start] [prompt.models]
+#[test]
+fn the_model_of_a_default_that_waits_for_a_choice_is_a_pick_too() {
+    let mut t = Try::new();
+    t.home.choices.connections = crate::sample::connections().choices.connections;
+    set_connection_default(&mut t, 0, false);
+    t.home.choices.personal.home = Some(Client::Codex);
+    t.home.choices.default.target = Target::Model(Family::Astra);
+    t.press("@sol space @high space enter tab");
+    assert!(t.prompt.pick.unselected(&t.home));
+    let opened = t.chosen();
+    let astra = Tap(Hit::Pick(Word::Target(Target::Model(Family::Astra))).tap());
+    t.prompt.tap(&astra, &t.home, &t.cx);
+    assert!(!t.prompt.pick.unselected(&t.home));
+    assert_eq!(t.chosen(), opened);
+    t.refuse(WHY);
+    assert_eq!((t.text(), &*t.chosen()), (TEXT, &*opened));
+    t.press("esc");
+    assert_eq!((t.text(), &*t.chosen()), (TEXT, "Sol high"));
 }
 
 /// Another login for the same model is a choice too.
@@ -268,9 +340,44 @@ fn the_reason_beside_an_open_list_never_names_the_key_that_closes_it() {
     assert_eq!(all_words(&t), shown);
 }
 
+/// The one before it started, and Enter would have opened that.
+// [prompt.start]
+#[test]
+fn the_last_row_is_about_the_prompt_that_came_back() {
+    let mut t = Try::new();
+    t.press("enter");
+    t.paste("Then write the notes.");
+    t.refuse(WHY);
+    t.press("enter");
+    t.reply(HomeReply::Started { id: "s2".into() });
+    assert_eq!(t.text(), TEXT);
+    // The reason has been there long enough.
+    t.cx.now += 60;
+    t.prompt.unsay(&t.cx);
+    assert!(t.foot().ends_with("Enter start"), "{}", t.foot());
+    t.press("enter");
+    let starts = t.starts();
+    assert_eq!(starts[2..], starts[..1]);
+}
+
+/// Other words in the same place promise nothing.
+// [prompt.start]
+#[test]
+fn only_its_reason_says_that_a_prompt_comes_back() {
+    let mut t = Try::new();
+    t.press("enter next ctrl+s");
+    t.refuse(WHY);
+    let promise = format!("{WHY} Your prompt comes back after this one.");
+    assert_eq!(t.line(), promise);
+    t.refuse("The settings are locked.");
+    assert_eq!(t.line(), "The settings are locked.");
+}
+
 /// A screen with a prompt, its clock, and every start that it asked for.
 struct Shown {
     screen: Screen,
+    home: Home,
+    rows: u16,
     ms: u64,
     starts: Vec<Asked>,
 }
@@ -280,6 +387,7 @@ struct Asked {
     number: u64,
     key: String,
     prompt: String,
+    choice: String,
 }
 
 /// What the prompt keeps for the next screen.
@@ -301,30 +409,69 @@ impl Shown {
         let mut screen = Screen::new(with_prompt(Prompt::default()), saved, None);
         screen.clock(NOW, 0);
         screen.resize(80, 24);
-        let home = HomeEvent::All(Box::new(sample()));
-        screen.daemon(FromDaemon::Event(home), 0);
         let mut shown = Self {
             screen,
-            ms: 1_000,
+            home: sample(),
+            rows: 24,
+            ms: 0,
             starts: Vec::new(),
         };
-        shown.turn();
+        shown.hears();
+        shown.wait(1_000);
         shown
     }
 
-    /// What the loop does after everything that happens.
+    fn resize(&mut self, cols: u16, rows: u16) {
+        self.rows = rows;
+        self.screen.resize(cols, rows);
+        self.turn();
+    }
+
+    /// The service says what it knows.
+    fn hears(&mut self) {
+        let home = HomeEvent::All(Box::new(self.home.clone()));
+        self.screen.daemon(FromDaemon::Event(home), self.ms);
+        self.turn();
+    }
+
+    /// Sessions and missions stand under the prompt.
+    fn has_work(&mut self) {
+        self.home = crate::sample::busy();
+        self.home.needs.clear();
+        self.wait(400);
+        self.hears();
+        self.wait(5_000);
+    }
+
+    /// What the loop does after everything that happens, until nothing more is due.
     fn turn(&mut self) {
-        self.screen.settle(self.ms);
-        self.screen.frame();
-        for effect in self.screen.effects() {
-            if let Effect::Ask(number, HomeRequest::Start { key, prompt, .. }) = effect {
-                self.starts.push(Asked {
+        for _ in 0..5 {
+            self.screen.settle(self.ms);
+            self.screen.frame();
+            for effect in self.screen.effects() {
+                if let Effect::Ask(
                     number,
-                    key,
-                    prompt,
-                });
+                    HomeRequest::Start {
+                        key,
+                        prompt,
+                        choice,
+                        ..
+                    },
+                ) = effect
+                {
+                    self.starts.push(Asked {
+                        number,
+                        key,
+                        prompt,
+                        choice: names::words(&choice),
+                    });
+                }
+            }
+            if self.screen.wake_at().is_none_or(|due| due > self.ms) {
+                return;
             }
         }
+        panic!("the loop never sleeps");
     }
 
     /// Presses these keys, each so many milliseconds after the one before.
@@ -376,44 +523,88 @@ impl Shown {
         self.kept().text
     }
 
+    /// The model, the level, and Ultra in the heading.
+    fn chosen(&self) -> String {
+        let pick = &self.screen.saved_parts()["prompt"]["pick"];
+        let pick: Pick = serde_json::from_value(pick.clone()).unwrap();
+        names::words(&pick.choice(&self.home))
+    }
+
     /// Every word on the screen.
     fn words(&mut self) -> String {
-        let text = Canvas::new(self.screen.frame(), 24, &Theme::default());
+        let text = Canvas::new(self.screen.frame(), self.rows, &Theme::default());
         let text = text.grid.text();
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
-    /// The page with every key covers the prompt. Arrows scroll it.
-    fn helps(&mut self) -> bool {
-        self.words().contains(" ? KEYS ")
+    /// The box is empty and in view.
+    fn boxed(&mut self) -> bool {
+        self.words().contains(HINT)
     }
 
-    /// Taps what starts the prompt, if that is in view.
-    fn tap_start(&mut self) -> bool {
-        let start = Some(Tap(Hit::Start.tap()));
-        let rows = &self.screen.frame().rows;
-        let cell = rows.iter().find_map(|row| {
-            let spot = row.spots.iter().find(|spot| spot.tap == start)?;
-            Some((spot.x, row.y))
-        });
-        if let Some((col, row)) = cell {
-            self.screen.input(Input::Tap { col, row }, self.ms);
-            self.turn();
+    /// Where a tap does this.
+    fn cell(&mut self, does: &str) -> Option<(u16, u16)> {
+        let does = |tap: &Option<Tap>| tap.as_ref().is_some_and(|tap| tap.0 == does);
+        self.screen.frame().rows.iter().find_map(|row| {
+            let spot = row.spots.iter().find(|spot| does(&spot.tap));
+            let whole = does(&row.tap).then_some(row.margins.from);
+            Some((spot.map(|spot| spot.x).or(whole)?, row.y))
+        })
+    }
+
+    fn tap(&mut self, (col, row): (u16, u16)) {
+        self.screen.input(Input::Tap { col, row }, self.ms);
+        self.turn();
+    }
+
+    /// Taps what does this, if that is in view.
+    fn tap_on(&mut self, does: &str) -> bool {
+        let cell = self.cell(does);
+        if let Some(cell) = cell {
+            self.tap(cell);
         }
         cell.is_some()
     }
 
-    /// Opens the page of a session, which covers the prompt here.
-    fn read_a_session(&mut self) {
-        let mut home = crate::sample::busy();
-        home.needs.clear();
-        let home = HomeEvent::All(Box::new(home));
-        self.screen.daemon(FromDaemon::Event(home), self.ms);
-        self.wait(5_000);
-        self.press("down enter", 500);
-        assert!(self.screen.reading_session().is_some());
-        let rows = &self.screen.frame().rows;
-        assert!(rows.iter().all(|row| row.which != Which::Prompt));
+    fn tap_start(&mut self) -> bool {
+        self.tap_on(&Hit::Start.tap())
+    }
+
+    fn reads(&self) -> bool {
+        self.screen.reading_session().is_some()
+    }
+
+    /// A prompt went out, and one of [`PAGES`] is open now.
+    fn behind(page: &str, (cols, rows): (u16, u16)) -> Self {
+        let mut s = Self::new();
+        s.resize(cols, rows);
+        s.paste(TEXT);
+        s.press("enter", 500);
+        s.has_work();
+        assert!(s.boxed(), "{}", s.words());
+        if page == "mission" {
+            for _ in 0..40 {
+                if s.tap_on("mission m0") {
+                    break;
+                }
+                s.press("down", 500);
+            }
+        } else {
+            s.press(page, 500);
+        }
+        s.wait(500);
+        assert!(!s.boxed(), "{page}, {cols}x{rows}: {}", s.words());
+        s
+    }
+
+    /// Where this word starts on the screen.
+    fn find(&mut self, word: &str) -> (u16, u16) {
+        let text = Canvas::new(self.screen.frame(), self.rows, &Theme::default());
+        let text = text.grid.text();
+        let mut lines = text.lines().enumerate();
+        let (y, line) = lines.find(|(_, line)| line.contains(word)).expect(word);
+        let x = line[..line.find(word).unwrap()].chars().count();
+        (x.try_into().unwrap(), y.try_into().unwrap())
     }
 
     /// Whether the list of models is open.
@@ -444,8 +635,8 @@ fn a_prompt_comes_back_above_the_question_about_a_default() {
         let mut s = Shown::new();
         s.paste(TEXT);
         s.press("enter", 500);
-        let home = HomeEvent::All(Box::new(crate::sample::connections()));
-        s.screen.daemon(FromDaemon::Event(home), s.ms);
+        s.home = crate::sample::connections();
+        s.hears();
         s.wait(5_000);
         s.press("tab down ctrl+s", 500);
         s.refuse(0);
@@ -581,64 +772,309 @@ fn an_enter_for_something_else_never_sends_the_prompt_that_came_back() {
     }
 }
 
-/// It can come back while the highlight or a whole page is somewhere else.
+/// It can come back while the highlight is somewhere else.
 // [prompt.start] [screen.guard]
 #[test]
 fn an_enter_sends_the_prompt_that_came_back_only_once_it_was_in_view() {
-    for (away, back) in [("down", "esc"), ("?", "esc")] {
-        for (stays, sends) in [(0, false), (399, away == "down"), (400, away == "down")] {
-            let mut s = Shown::new();
-            s.paste(TEXT);
-            s.press("enter", 500);
-            s.press(away, 500);
-            assert_eq!(s.helps(), away == "?", "{}", s.words());
-            s.wait(700);
+    for (stays, sends) in [(0, false), (398, false), (399, true)] {
+        let mut s = Shown::new();
+        s.paste(TEXT);
+        s.press("enter down", 500);
+        s.wait(700);
+        s.refuse(0);
+        assert_eq!(s.text(), TEXT);
+        s.wait(stays);
+        s.press("esc", 0);
+        s.press("enter", 1);
+        assert_eq!(s.starts.len(), 1 + usize::from(sends), "{stays}");
+        s.press("enter", 400);
+        assert_eq!(s.starts.len(), 2, "{stays}");
+    }
+}
+
+/// How each page opens that covers the text of the prompt, and the keys back to it. Letters on
+/// the first ones begin a prompt.
+const PAGES: [(&str, &str); 8] = [
+    ("?", ""),
+    ("mission", ""),
+    ("?", "esc"),
+    ("? ctrl+b", "esc esc"),
+    ("mission", "esc esc"),
+    ("down enter", "esc esc"),
+    ("ctrl+t", "esc"),
+    ("ctrl+o", "esc"),
+];
+const SIZES: [(u16, u16); 3] = [(40, 24), (60, 30), (80, 30)];
+
+/// Nobody would see it there, and the next words would run into it.
+// [prompt.start] [screen.guard]
+#[test]
+fn a_prompt_waits_behind_a_page_until_its_box_is_in_view() {
+    for ((page, closes), size) in PAGES.into_iter().flat_map(|page| SIZES.map(|s| (page, s))) {
+        if closes.is_empty() {
+            continue;
+        }
+        let what = format!("{page}, {size:?}");
+        let mut s = Shown::behind(page, size);
+        s.refuse(0);
+        s.wait(5_000);
+        assert_eq!((&*s.text(), s.kept().unsent.len()), ("", 1), "{what}");
+        // An Enter on the way back is about nothing here.
+        s.press(closes, 10);
+        s.press("enter", 10);
+        s.wait(399);
+        assert_eq!((&*s.text(), s.starts.len()), ("", 1), "{what}");
+        assert!(s.boxed(), "{what}: {}", s.words());
+        s.wait(1);
+        let words = s.words();
+        let seen = [TEXT.trim(), WHY].map(|part| words.contains(part));
+        assert_eq!(seen, [true, true], "{what}: {words}");
+        s.press("enter", 399);
+        assert_eq!((&*s.text(), s.starts.len()), (TEXT, 1), "{what}");
+        s.press("enter", 400);
+        assert_eq!((&*s.text(), s.starts.len()), ("", 2), "{what}");
+    }
+}
+
+// [prompt.start]
+#[test]
+fn words_typed_from_a_page_never_run_into_the_prompt_that_waits_behind_it() {
+    for ((page, closes), size) in PAGES.into_iter().flat_map(|page| SIZES.map(|s| (page, s))) {
+        for pastes in [false, true] {
+            let what = format!("{page}, {closes}, {size:?}, pastes: {pastes}");
+            let mut s = Shown::behind(page, size);
             s.refuse(0);
-            assert_eq!(s.text(), TEXT, "{away}");
-            // Nobody sees it behind the page.
-            s.wait(stays);
-            s.press(back, 0);
-            s.press("enter", 1);
-            assert_eq!(s.starts.len(), 1 + usize::from(sends), "{away}, {stays}");
-            s.press("enter", 400);
-            assert_eq!(s.starts.len(), 2, "{away}, {stays}");
+            s.wait(5_000);
+            s.press(closes, 10);
+            if pastes {
+                s.ms += 10;
+                s.paste("Next task");
+            } else {
+                s.press("Next space task", 50);
+            }
+            assert_eq!(
+                (&*s.text(), s.kept().unsent.len()),
+                ("Next task", 1),
+                "{what}"
+            );
+            s.press("enter", 500);
+            assert_eq!(s.starts[1].prompt, "Next task", "{what}");
+            s.wait(400);
+            assert_eq!(s.text(), TEXT, "{what}");
+            assert!(s.words().contains(TEXT.trim()), "{what}: {}", s.words());
         }
     }
 }
 
+/// The key that opens a page, or a window that gets smaller, can come right when the prompt is
+/// about to come back.
 // [prompt.start] [screen.guard]
 #[test]
-fn an_enter_right_after_the_page_of_a_session_never_sends_the_prompt_that_came_back() {
+fn a_prompt_never_comes_back_into_a_box_that_is_just_going_out_of_view() {
+    let small = |s: &mut Shown| {
+        s.ms += 400;
+        s.resize(80, 1);
+    };
+    let page = |s: &mut Shown| {
+        s.press("enter", 400);
+        assert!(s.reads(), "{}", s.words());
+    };
+    let covers: [(&str, fn(&mut Shown), fn(&mut Shown)); 2] = [
+        ("tab", small, |s| s.resize(80, 24)),
+        ("down", page, |s| s.press("esc esc", 10)),
+    ];
+    for (goes, covers, uncovers) in covers {
+        let mut s = Shown::new();
+        s.paste(TEXT);
+        s.press("enter", 500);
+        s.has_work();
+        s.press(goes, 500);
+        s.refuse(0);
+        assert_eq!((&*s.text(), s.boxed()), ("", true), "{goes}");
+        covers(&mut s);
+        assert_eq!((&*s.text(), s.boxed()), ("", false), "{goes}");
+        s.wait(5_000);
+        assert_eq!(s.text(), "", "{goes}");
+        uncovers(&mut s);
+        s.wait(400);
+        assert_eq!(s.text(), TEXT, "{goes}");
+        assert!(s.words().contains(TEXT.trim()), "{goes}: {}", s.words());
+    }
+}
+
+/// The loop takes several events before it draws, so a page can open before anybody saw the prompt.
+// [prompt.start] [screen.guard]
+#[test]
+fn an_enter_never_sends_a_prompt_that_came_back_right_before_a_page_opened() {
+    for (goes, opens) in [("down", "enter"), ("tab", "ctrl+t"), ("tab", "ctrl+o")] {
+        let mut s = Shown::new();
+        s.paste(TEXT);
+        s.press("enter", 500);
+        s.has_work();
+        s.press(goes, 500);
+        s.refuse(0);
+        s.ms += 400;
+        s.screen.settle(s.ms);
+        assert_eq!(s.text(), TEXT, "{opens}");
+        let key = keys(opens).remove(0);
+        s.screen.input_at(Input::Key(key), s.ms, s.ms);
+        s.turn();
+        s.wait(5_000);
+        let words = s.words();
+        assert!(!words.contains(TEXT.trim()), "{opens}: {words}");
+        s.press("esc esc enter", 10);
+        let words = s.words();
+        assert!(words.contains(TEXT.trim()), "{opens}: {words}");
+        assert_eq!((s.starts.len(), &*s.text()), (1, TEXT), "{opens}");
+        s.press("enter", 400);
+        assert_eq!((s.starts.len(), &*s.text()), (2, ""), "{opens}");
+    }
+}
+
+/// Typing never waits, so a tap puts the cursor there at once.
+// [prompt.start] [screen.tap]
+#[test]
+fn a_tap_into_the_prompt_that_came_back_never_waits() {
     let mut s = Shown::new();
-    s.paste(TEXT);
+    s.paste("Fix the upload.\nRun the tests.");
     s.press("enter", 500);
-    s.read_a_session();
-    s.refuse(0);
     s.wait(5_000);
+    s.refuse(0);
+    let tests = s.find("tests");
+    s.tap(tests);
+    s.press("new space", 50);
+    assert_eq!(s.text(), "Fix the upload.\nRun the new tests.");
+}
+
+/// The return is one step to undo.
+// [prompt.start]
+#[test]
+fn undo_leads_to_what_was_cleared_before_the_prompt_came_back() {
+    let mut s = Shown::refused_behind("next");
+    s.press("ctrl+u", 500);
+    s.wait(400);
     assert_eq!(s.text(), TEXT);
-    // From the page to the sessions, and on to the prompt.
-    s.press("esc esc enter", 10);
-    assert!(s.words().contains(TEXT.trim()), "{}", s.words());
-    assert_eq!(s.starts.len(), 1);
-    s.press("enter", 400);
-    assert_eq!(s.starts.len(), 2);
+    s.press("ctrl+z ctrl+z", 500);
+    assert_eq!(s.text(), "next");
+}
+
+/// An open list can leave no row for the text. No key may stop working because of that.
+// [prompt.start] [prompt.models] [screen.guard]
+#[test]
+fn a_prompt_comes_back_beside_or_after_an_open_list_in_every_window() {
+    let sizes = [10, 20, 40, 60, 130]
+        .into_iter()
+        .flat_map(|cols| (1..25).map(move |rows| (cols, rows)));
+    for ((cols, rows), text) in sizes.flat_map(|size| [1, 20].map(|n| (size, TEXT.repeat(n)))) {
+        let what = format!("{cols}x{rows}, {}", text.len());
+        let mut s = Shown::new();
+        s.resize(cols, rows);
+        s.paste(&text);
+        s.press("enter tab", 500);
+        s.wait(5_000);
+        s.refuse(0);
+        s.wait(5_000);
+        // The cursor is at the end, so a narrow box shows only that.
+        let seen = |s: &mut Shown| s.words().contains("test");
+        assert_eq!(s.text() == text, seen(&mut s), "{what}: {}", s.words());
+        // The list hears the key, and the prompt is back at the latest after that.
+        s.press("enter", 0);
+        s.wait(400);
+        assert_eq!(s.starts.len(), 1, "{what}");
+        assert_eq!((&s.text(), seen(&mut s)), (&text, true), "{what}");
+        s.press("enter", 400);
+        assert_eq!(s.starts.len(), 2, "{what}: {}", s.words());
+    }
+}
+
+/// Several of them come back in the order in which they went out.
+// [prompt.start]
+#[test]
+fn the_oldest_prompt_comes_back_first() {
+    let mut s = Shown::new();
+    for words in ["one", "two", "three"] {
+        s.press(words, 50);
+        s.press("enter", 500);
+    }
+    s.press("four", 50);
+    for nth in 0..3 {
+        s.refuse(nth);
+    }
+    assert_eq!(s.kept().unsent, ["one", "two", "three"]);
+    for words in ["one", "two", "three"] {
+        s.press("ctrl+u", 500);
+        s.wait(400);
+        assert_eq!(s.text(), words);
+    }
+    assert_eq!((s.kept().unsent.len(), s.starts.len()), (0, 3));
+}
+
+/// Where Enter started it once, Enter starts it again.
+// [prompt.start] [screen.guard]
+#[test]
+fn a_prompt_that_came_back_starts_in_the_smallest_window_too() {
+    for (cols, rows) in [10, 20, 40, 60, 130]
+        .into_iter()
+        .flat_map(|cols| (1..12).map(move |rows| (cols, rows)))
+    {
+        let what = format!("{cols}x{rows}");
+        let mut s = Shown::new();
+        s.resize(cols, rows);
+        s.paste(TEXT);
+        s.press("enter", 500);
+        assert_eq!(s.starts.len(), 1, "{what}");
+        s.wait(500);
+        s.refuse(0);
+        assert_eq!(s.text(), TEXT, "{what}");
+        s.press("enter", 399);
+        assert_eq!(s.starts.len(), 1, "{what}");
+        s.press("enter", 400);
+        assert_eq!(s.starts.len(), 2, "{what}");
+    }
+}
+
+/// A prompt of several lines moves the open list down, maybe right under a finger.
+// [prompt.start] [prompt.models] [screen.tap] [screen.guard]
+#[test]
+fn a_tap_right_after_the_open_list_moved_down_picks_nothing() {
+    let glm = Hit::Pick(Word::Target(Target::Model(Family::Glm))).tap();
+    let long = "Fix the upload.\nRun the tests.\nWrite the notes.\nThen stop.";
+    for (text, moves) in [(long, true), (TEXT, false)] {
+        for (pause, held) in [(0, true), (399, true), (400, false)] {
+            let what = format!("moves: {moves}, {pause}");
+            let mut s = Shown::new();
+            s.resize(80, 30);
+            s.paste(text);
+            s.press("enter tab", 500);
+            s.wait(5_000);
+            let aimed = s.cell(&glm).expect("the list is open");
+            s.refuse(0);
+            assert_eq!(s.text(), text, "{what}");
+            assert_eq!(s.cell(&glm) != Some(aimed), moves, "{what}");
+            let own = s.chosen();
+            s.wait(pause);
+            s.tap(aimed);
+            assert_eq!(s.chosen() == own, moves && held, "{what}");
+            assert_eq!((s.starts.len(), &*s.text()), (1, text), "{what}");
+        }
+    }
 }
 
 /// Only the prompt that came back waits. Somebody else's Enter goes on.
 // [screen.guard]
 #[test]
-fn a_prompt_that_comes_back_behind_a_page_never_holds_up_that_page() {
+fn a_prompt_that_comes_back_beside_a_list_never_holds_up_that_list() {
     let mut s = Shown::new();
     s.paste(TEXT);
     s.press("enter", 500);
-    s.wait(5_000);
-    s.press("?", 0);
+    s.has_work();
+    s.press("down", 500);
     s.wait(700);
     s.refuse(0);
     assert_eq!(s.text(), TEXT);
-    // Enter closes the help.
+    assert!(s.words().contains(TEXT.trim()), "{}", s.words());
     s.press("enter", 1);
-    assert!(s.words().contains("Fix the flaky upload test"));
+    assert!(s.reads(), "{}", s.words());
     assert_eq!(s.starts.len(), 1);
 }
 
@@ -693,15 +1129,35 @@ fn a_prompt_never_comes_back_between_two_keys() {
 }
 
 /// Two quick Ctrl+C clear the box and quit.
-// [prompt.start] [screen.restart]
+/// The next screen is new to whoever pressed the key.
+// [prompt.start] [screen.restart] [screen.guard]
 #[test]
 fn quitting_keeps_the_prompt_that_did_not_start() {
-    let mut s = Shown::refused_behind("next");
-    s.press("ctrl+c ctrl+c", 100);
-    let parts = s.screen.saved_parts();
-    let saved = Saved::new(Some(sample()), parts, None);
-    let s = Shown::with(Some(saved));
-    assert_eq!(s.text(), TEXT);
+    for (pause, sends) in [(0, false), (399, false), (400, true)] {
+        let mut s = Shown::refused_behind("next");
+        s.press("ctrl+c ctrl+c", 100);
+        let parts = s.screen.saved_parts();
+        let saved = Saved::new(Some(sample()), parts, None);
+        let mut screen = Screen::new(with_prompt(Prompt::default()), Some(saved), None);
+        screen.clock(NOW, 0);
+        screen.resize(80, 24);
+        // The first frame, and then the first turn of the loop.
+        screen.frame();
+        let starts = Vec::new();
+        s = Shown {
+            screen,
+            starts,
+            ms: 1,
+            ..s
+        };
+        s.turn();
+        assert_eq!((&*s.text(), s.boxed()), ("", true));
+        s.wait(399);
+        assert_eq!((&*s.text(), s.words().contains(WHY)), (TEXT, true));
+        s.press("enter", pause);
+        let left = if sends { "" } else { TEXT };
+        assert_eq!((s.starts.len(), &*s.text()), (usize::from(sends), left));
+    }
 }
 
 /// What can happen while prompts go out and come back.
@@ -710,8 +1166,8 @@ enum Act {
     Keys(&'static str),
     /// Another prompt is written, or pasted into what is there.
     Paste,
-    /// What starts the prompt gets a tap.
-    Tap,
+    /// What does this gets a tap, if it is in view.
+    Tap(String),
     /// The answer to the oldest start: whether it runs.
     Answer(bool),
     /// The service or a thread has news.
@@ -743,11 +1199,22 @@ fn any_act() -> impl Strategy<Value = Act> {
         "up",
         "ctrl+s",
         "?",
+        // With another model than the default, or only on the way there and back.
+        "tab down tab enter",
+        "down up",
+        "right left",
+        // To a page, or from any page to the prompt.
+        "down enter",
+        "ctrl+t",
+        "ctrl+o",
+        "? ctrl+b",
+        "esc esc enter",
     ]);
+    let taps = [Hit::Start.tap(), "mission m0".to_owned()];
     prop_oneof![
         8 => keys.prop_map(Act::Keys),
         3 => Just(Act::Paste),
-        2 => Just(Act::Tap),
+        2 => proptest::sample::select(taps.to_vec()).prop_map(Act::Tap),
         4 => proptest::sample::select(vec![true, false, false, false]).prop_map(Act::Answer),
         1 => Just(Act::Event),
         1 => Just(Act::Learned),
@@ -755,35 +1222,68 @@ fn any_act() -> impl Strategy<Value = Act> {
     ]
 }
 
-fn any_acts() -> impl Strategy<Value = Vec<Act>> {
-    proptest::collection::vec(any_act(), 1..40)
+#[derive(Debug, Clone)]
+struct Walk {
+    size: (u16, u16),
+    /// Whether sessions and missions stand under the prompt.
+    work: bool,
+    acts: Vec<Act>,
 }
 
-fn no_prompt_is_lost(acts: Vec<Act>) -> Result<(), TestCaseError> {
+fn any_walk() -> impl Strategy<Value = Walk> {
+    let sizes = [
+        (40, 12),
+        (40, 24),
+        (60, 30),
+        (80, 9),
+        (80, 24),
+        (80, 50),
+        (140, 40),
+    ];
+    let size = proptest::sample::select(sizes.to_vec());
+    let acts = proptest::collection::vec(any_act(), 1..40);
+    (size, any::<bool>(), acts).prop_map(|(size, work, acts)| Walk { size, work, acts })
+}
+
+fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
     let mut s = Shown::new();
+    s.resize(walk.size.0, walk.size.1);
+    if walk.work {
+        s.has_work();
+    }
     let (mut written, mut answered) = (0, 0);
-    let (mut keyed, mut returned) = (0, None);
+    // No prompt comes back before this.
+    let mut still = 0;
+    // The last prompt that came back, and when.
+    let mut returned: Option<(String, u64)> = None;
+    // The heading when the list opened, and the choice of each prompt that waits.
+    let (mut opened, mut own) = (String::new(), Vec::new());
+    // A letter counts a moment later.
+    let mut letter = false;
+    let acts = walk.acts.into_iter().flat_map(|act| match act {
+        Act::Keys(keys) => keys.split(' ').map(Act::Keys).collect(),
+        act => vec![act],
+    });
     for act in acts {
         let before = s.kept();
         let what = format!("{act:?} at {}", s.ms);
+        let listed = s.listing() && before.text.is_empty();
+        let chosen = s.chosen();
         let mut refused = None;
+        let by_hand = matches!(act, Act::Keys(_) | Act::Paste | Act::Tap(_));
         match act {
-            Act::Keys(words) => {
-                let scrolls = s.helps();
-                s.press(words, 30);
-                if !(scrolls && s.helps()) {
-                    keyed = s.ms;
-                }
+            Act::Keys(key) => {
+                s.press(key, 30);
+                letter = key == "u";
             }
             Act::Paste => {
                 s.ms += 30;
-                keyed = s.ms;
                 written += 1;
-                s.paste(&format!("Prompt {written}."));
+                s.paste(&format!("Prompt {written}. "));
             }
-            Act::Tap => {
-                if s.tap_start() {
-                    keyed = s.ms;
+            Act::Tap(does) => {
+                if !s.tap_on(&does) {
+                    continue;
                 }
             }
             Act::Answer(runs) => {
@@ -795,6 +1295,7 @@ fn no_prompt_is_lost(acts: Vec<Act>) -> Result<(), TestCaseError> {
                     HomeReply::Started { id: "s0".into() }
                 } else {
                     refused = Some(start.prompt);
+                    own.push(start.choice);
                     HomeReply::Refused {
                         why: Refusal::Rex,
                         say: WHY.into(),
@@ -802,18 +1303,23 @@ fn no_prompt_is_lost(acts: Vec<Act>) -> Result<(), TestCaseError> {
                 };
                 s.reply(start.number, reply);
             }
-            Act::Event => {
-                let home = HomeEvent::All(Box::new(sample()));
-                s.screen.daemon(FromDaemon::Event(home), s.ms);
-                s.turn();
-            }
+            Act::Event => s.hears(),
             Act::Learned => {
                 s.screen.learned(s.ms);
                 s.turn();
             }
             Act::Wait(ms) => s.wait(ms),
         }
+        if by_hand {
+            still = s.ms + 400;
+        }
         let after = s.kept();
+        if after.pending > before.pending {
+            let read = returned.as_ref().is_none_or(|(text, since)| {
+                !before.text.contains(text.trim()) || s.ms >= since + 400
+            });
+            prop_assert!(read, "{what} sent it unread");
+        }
         // Every one that waited still waits, or it is the whole text of a box that was empty.
         let mut waited = before.unsent.clone();
         waited.extend(refused);
@@ -821,17 +1327,25 @@ fn no_prompt_is_lost(acts: Vec<Act>) -> Result<(), TestCaseError> {
             prop_assert_eq!(&after.unsent[..], &waited[1..], "{}", what);
             prop_assert_eq!(after.text.trim_end(), &waited[0], "{}", what);
             prop_assert_eq!(&before.text, "", "{}", what);
-            prop_assert!(s.ms >= keyed + 400, "{what}: between two keys");
-            returned = Some(s.ms);
+            prop_assert!(s.ms >= still, "{what}: between two keys");
+            // It has the model that it was sent with, unless the open list has another one.
+            let own = own.remove(0);
+            let picked = listed && chosen != opened;
+            let wanted = if picked { chosen } else { own.clone() };
+            prop_assert!(letter || s.chosen() == wanted, "{what}: not {wanted}");
+            opened = own;
+            // The cursor is at the end, so that is what the box shows of a long one.
+            let word = waited[0].split_whitespace().last().unwrap_or_default();
+            let words = s.words();
+            let seen = words.split(' ').any(|on_screen| on_screen.ends_with(word));
+            prop_assert!(seen, "{what}: {word} is out of view in {words}");
+            returned = Some((waited[0].clone(), s.ms));
+        } else if !listed && s.listing() && after.text.is_empty() {
+            opened = s.chosen();
         }
-        if s.ms >= keyed + 600 && after.text.is_empty() {
+        // An acting letter takes a little longer.
+        if s.ms >= still + 200 && after.text.is_empty() && s.boxed() {
             prop_assert!(after.unsent.is_empty(), "{what}: {after:?}");
-        }
-        if after.pending > before.pending {
-            prop_assert!(
-                returned.is_none_or(|at| s.ms >= at + 400),
-                "{what} sent it unread"
-            );
         }
     }
     Ok(())
@@ -841,8 +1355,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     // [prompt.start]
     #[test]
-    fn no_refused_prompt_is_lost_mixed_or_sent_unread(acts in any_acts()) {
-        no_prompt_is_lost(acts)?;
+    fn no_refused_prompt_is_lost_mixed_or_sent_unread(walk in any_walk()) {
+        no_prompt_is_lost(walk)?;
     }
 }
 
@@ -850,7 +1364,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(10_000))]
     #[test]
     #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
-    fn no_refused_prompt_is_lost_on_thousands_of_walks(acts in any_acts()) {
-        no_prompt_is_lost(acts)?;
+    fn no_refused_prompt_is_lost_on_thousands_of_walks(walk in any_walk()) {
+        no_prompt_is_lost(walk)?;
     }
 }
