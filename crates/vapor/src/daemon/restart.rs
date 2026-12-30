@@ -8,6 +8,7 @@ use crate::client::{
 use serde::Deserialize;
 use std::time::Duration;
 
+use vapor_events::{Feature, RESTART_IN_PLACE_FEATURE};
 use vapor_os::service::{ManagedService, managed_service};
 use vapor_os::terminal_input::enter_within;
 use vapor_update::version::Version;
@@ -23,27 +24,52 @@ const UNKNOWN: &str = "the running job count is unknown";
 struct Meta {
     version: Option<String>,
     running_jobs: Option<u32>,
+    #[serde(default)]
+    features: Vec<Feature>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+impl Meta {
+    fn restart(&self, pid: u32) -> ServiceAction {
+        let listed = |feature: &Feature| feature.name == RESTART_IN_PLACE_FEATURE;
+        let in_place = self.features.iter().any(listed);
+        ServiceAction::Restart { pid, in_place }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ServiceAction {
     Start,
-    Restart(u32),
+    /// Restart the daemon in this process. It may be able to start its command again itself.
+    Restart {
+        pid: u32,
+        in_place: bool,
+    },
     ForceRestart,
 }
 
-async fn restart_activity() -> Result<ServiceAction, String> {
+async fn restart_activity(force: bool) -> Result<ServiceAction, String> {
     let ManagedService::Running(pid) = managed_service()? else {
         return Ok(ServiceAction::Start);
     };
     let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
     let endpoint =
         DaemonEndpoint::parse(&url).map_err(|_| "could not verify the local service endpoint")?;
-    inspect_activity(&meta(&endpoint, pid).await?)?;
+    let meta = meta(&endpoint, pid).await?;
+    let action = meta.restart(pid);
+    if let Err(reason) = inspect_activity(&meta) {
+        // Such a daemon answers, and doesn't need launchd to end it.
+        let ServiceAction::Restart { in_place: true, .. } = action else {
+            return Err(reason);
+        };
+        if !force {
+            return Err(reason);
+        }
+        warn(&reason);
+    }
     if managed_service()? != ManagedService::Running(pid) {
         return Err("could not verify the same local service after reading activity".into());
     }
-    Ok(ServiceAction::Restart(pid))
+    Ok(action)
 }
 
 /// Asks the daemon at this address, if it is the process that the service runs.
@@ -69,20 +95,24 @@ fn unless_forced(reason: &str) -> String {
     format!("{reason}. Run `vapor daemon restart --force` to restart vapord anyway.")
 }
 
+fn warn(reason: &str) {
+    eprintln!("warning: {reason}. Restarting vapord interrupts them.");
+}
+
 pub(super) async fn requested_action(force: bool) -> Result<ServiceAction, String> {
-    match restart_activity().await {
+    match restart_activity(force).await {
         Ok(action) => Ok(action),
         Err(reason) if force => {
-            eprintln!("warning: {reason}. Restarting vapord interrupts them.");
+            warn(&reason);
             Ok(ServiceAction::ForceRestart)
         }
         Err(reason) => Err(unless_forced(&reason)),
     }
 }
 
-/// Starts the updated daemon in the place of one with the version `old`, which can run on for
-/// days after an update: the system starts the new program only when the old one ends. It waits
-/// until the daemon's own work is done or the person presses Enter. An error says what to do.
+/// Starts the updated daemon in the place of one with the version `old`, which runs on after an
+/// update for as long as it has work to do. This waits until that work is done or the person
+/// presses Enter. An error says what to do.
 pub(crate) async fn replace(endpoint: &DaemonEndpoint, old: &Version) -> Result<(), String> {
     let (mut waited, mut now) = (false, false);
     loop {
@@ -101,7 +131,7 @@ pub(crate) async fn replace(endpoint: &DaemonEndpoint, old: &Version) -> Result<
         let jobs = meta.running_jobs.ok_or_else(|| unless_forced(UNKNOWN))?;
         if jobs == 0 || now {
             println!("Vapor was updated. Starting its new service. Your sessions go on.");
-            return super::restart_service(ServiceAction::Restart(pid), false).map_err(|why| {
+            return super::restart_service(meta.restart(pid), false).map_err(|why| {
                 let why = why.trim_end_matches('.');
                 format!("The service didn't restart: {why}. Run `vapor daemon restart`.")
             });

@@ -193,6 +193,55 @@ pub fn is_root() -> Option<bool> {
     }
 }
 
+/// Starts the next release of a daemon in its own place, as [`exec`] does. The new program gets
+/// the standard streams, and no other file that this one has open. With `end_group`, the rest of
+/// this process's group is asked to end first, as launchd does it when a daemon has ended.
+/// Returns only when the start fails, with the reason.
+pub fn start_over(command: &mut Command, end_group: bool) -> io::Error {
+    #[cfg(unix)]
+    {
+        if end_group {
+            end_rest_of_group();
+        }
+        close_files_on_exec();
+    }
+    #[cfg(not(unix))]
+    let _ = end_group;
+    exec(command)
+}
+
+/// Asks the other programs in the group that this process leads to end.
+#[cfg(unix)]
+fn end_rest_of_group() {
+    // SAFETY: these calls take plain integers. They change only how this process takes one signal.
+    unsafe {
+        let own = libc::getpid();
+        // For process 1, the call below would mean every program.
+        if own > 1 && libc::getpgrp() == own {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+            libc::killpg(own, libc::SIGTERM);
+            // The next program would ignore it, too.
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
+    }
+}
+
+/// Rust opens files so that the next program doesn't get them. The system and libraries don't
+/// always do that.
+#[cfg(unix)]
+fn close_files_on_exec() {
+    let open: Vec<libc::c_int> = std::fs::read_dir("/dev/fd")
+        .into_iter()
+        .flatten()
+        .filter_map(|file| file.ok()?.file_name().to_str()?.parse::<libc::c_int>().ok())
+        .filter(|file| *file > libc::STDERR_FILENO)
+        .collect();
+    for file in open {
+        // SAFETY: this sets one flag, or fails when another thread has closed the file.
+        unsafe { libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+}
+
 /// Replaces this process with `command`, keeping its process id. Returns only when that
 /// fails, with the reason.
 pub fn exec(command: &mut Command) -> io::Error {
