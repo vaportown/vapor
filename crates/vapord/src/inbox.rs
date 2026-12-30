@@ -29,7 +29,8 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+mod peers;
 
 use axum::{
     Json, Router,
@@ -45,22 +46,24 @@ use vapor_core::messaging::{
     mode_in_session,
 };
 use vapor_proto::{
-    InboxMessage, InboxSettle, MessageDeliveryMode, ReplySessionMessageRequest,
+    InboxMessage, InboxSettle, MessageDeliveryMode, MessageResolution, ReplySessionMessageRequest,
     SendSessionMessageRequest, SendSessionMessageResponse, SessionDeliveryState, TaskState,
+    valid_correlation_id,
 };
 use vapor_store::landings::{InboxPut, LandingNotice};
 use vapor_store::notifications::NotificationRow;
+use vapor_store::peers::Condition;
 use vapor_store::shepherd::InboxMessageMeta;
 
 use crate::DaemonState;
 use crate::events_v2::Guard;
 use crate::tokens::Writer;
 
-static MSG_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn next_correlation_id(now_secs: u64) -> String {
-    let seq = MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("m-{now_secs:x}-{seq}")
+/// Keep the numeric suffix across protocol versions. A sequence starting
+/// over at one could reuse a reply's receipt after a daemon restart.
+fn message_number() -> Result<u64, (StatusCode, String)> {
+    let id = crate::local_auth::generate().map_err(store_error)?;
+    u64::from_str_radix(&id[..16], 16).map_err(store_error)
 }
 
 /// The longest key, in bytes.
@@ -333,6 +336,18 @@ impl DaemonState {
         text: &str,
         meta: InboxMessageMeta,
     ) -> io::Result<Queued> {
+        self.queue_peer(session_id_or_wrapper, key, text, meta, None)
+            .map(|(state, _)| state)
+    }
+
+    fn queue_peer(
+        &self,
+        session_id_or_wrapper: &str,
+        key: &str,
+        text: &str,
+        meta: InboxMessageMeta,
+        condition: Option<&Condition>,
+    ) -> io::Result<(Queued, Option<MessageResolution>)> {
         let text = validate_exact_inline_line(text, meta.delivery_mode)?;
         if !valid_key(key) || text.is_empty() {
             return Err(io::Error::new(
@@ -341,7 +356,7 @@ impl DaemonState {
             ));
         }
         let Some((record_id, wrapper)) = self.resolve_live_session(session_id_or_wrapper) else {
-            return Ok(Queued::NoSession);
+            return Ok((Queued::NoSession, None));
         };
         let now = Self::now_secs();
         let put = InboxPut {
@@ -353,20 +368,25 @@ impl DaemonState {
         };
         let db = self.vapor_store()?;
         let Some(delivery) = self.admit_delivery(&record_id, Some(&wrapper)) else {
-            return Ok(Queued::NoSession);
+            return Ok((Queued::NoSession, None));
         };
-        let added = db
-            .inbox_put_with_meta(&put, Some(&meta), now)
-            .map_err(io::Error::other)?;
+        let result = db
+            .inbox_put_peer(&put, &meta, condition, now)
+            .map_err(|error| {
+                use vapor_store::peers::{ADDRESS_USED, QUESTION_GONE, WORK_CHANGED};
+                match error.as_str() {
+                    ADDRESS_USED | WORK_CHANGED => {
+                        io::Error::new(io::ErrorKind::AlreadyExists, error)
+                    }
+                    QUESTION_GONE => io::Error::new(io::ErrorKind::NotFound, error),
+                    _ => io::Error::other(error),
+                }
+            })?;
         drop(delivery);
-        if added {
-            if InboxMessage::is_live(key, meta.delivery_mode) {
-                self.approval_controls().wake_inbox(&record_id, &wrapper);
-            }
-            Ok(Queued::Queued)
-        } else {
-            Ok(Queued::AlreadyQueued)
+        if result.0 == Queued::Queued && InboxMessage::is_live(key, meta.delivery_mode) {
+            self.approval_controls().wake_inbox(&record_id, &wrapper);
         }
+        Ok(result)
     }
 
     /// Older clients send the wrapper id or its task id. Neither can
@@ -401,12 +421,14 @@ impl DaemonState {
         writer: Writer,
         session_id_or_wrapper: &str,
         req: SendSessionMessageRequest,
+        condition: Option<Condition>,
     ) -> Result<SendSessionMessageResponse, (StatusCode, String)> {
         let sender = self
             .message_sender(writer, req.from_session.as_deref())?
             .map(|(_, wrapper)| wrapper);
         let expects_reply = sender.is_some() && req.expects_reply;
         let now = Self::now_secs();
+        let number = message_number()?;
         let corr = match req.correlation_id.as_deref().map(str::trim) {
             Some(raw) if !raw.is_empty() => {
                 if !valid_correlation_id(raw) {
@@ -417,9 +439,9 @@ impl DaemonState {
                 }
                 raw.to_owned()
             }
-            _ => next_correlation_id(now),
+            _ => format!("m-{number:x}"),
         };
-        let key = format!("msg/{corr}/{}", MSG_SEQ.fetch_add(1, Ordering::Relaxed));
+        let key = format!("msg/{corr}/{number}");
         let formatted = format_courteous_message(
             &req.text,
             Some(sender.as_deref().unwrap_or("the person")),
@@ -435,8 +457,14 @@ impl DaemonState {
             reply_to_id: None,
             created: now,
         };
-        let queued = self
-            .queue_session_message_with_meta(session_id_or_wrapper, &key, &formatted, meta)
+        let (queued, resolution) = self
+            .queue_peer(
+                session_id_or_wrapper,
+                &key,
+                &formatted,
+                meta,
+                condition.as_ref(),
+            )
             .map_err(io_error_status)?;
         if matches!(queued, Queued::NoSession) {
             return Err((
@@ -449,6 +477,7 @@ impl DaemonState {
             correlation_id: corr,
             queued: matches!(queued, Queued::Queued),
             delivery_mode: req.delivery_mode,
+            resolution,
         })
     }
 
@@ -497,10 +526,7 @@ impl DaemonState {
             ));
         };
         let now = Self::now_secs();
-        let key = format!(
-            "reply/{correlation_id}/{}",
-            MSG_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
+        let key = format!("reply/{correlation_id}/{}", message_number()?);
         let formatted = format_courteous_message(
             &format!("[reply {correlation_id}] {}", req.text.trim()),
             Some(&sender),
@@ -516,8 +542,14 @@ impl DaemonState {
             reply_to_id: Some(orig.message_id),
             created: now,
         };
-        let queued = self
-            .queue_session_message_with_meta(&target, &key, &formatted, meta)
+        let (queued, resolution) = self
+            .queue_peer(
+                &target,
+                &key,
+                &formatted,
+                meta,
+                Some(&Condition::Reply { recipient: record }),
+            )
             .map_err(io_error_status)?;
         if matches!(queued, Queued::NoSession) {
             return Err((
@@ -530,6 +562,7 @@ impl DaemonState {
             correlation_id: correlation_id.to_owned(),
             queued: matches!(queued, Queued::Queued),
             delivery_mode: req.delivery_mode,
+            resolution,
         })
     }
 
@@ -570,11 +603,22 @@ impl DaemonState {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn claim_session_message(
         &self,
         wrapper_session: &str,
         readiness: SessionDeliveryState,
         supports_btw: bool,
+    ) -> io::Result<Option<InboxMessage>> {
+        self.claim_messages(wrapper_session, readiness, supports_btw, false)
+    }
+
+    fn claim_messages(
+        &self,
+        wrapper_session: &str,
+        readiness: SessionDeliveryState,
+        supports_btw: bool,
+        peer_batch: bool,
     ) -> io::Result<Option<InboxMessage>> {
         // An idle wrapper types a queued line as a new turn. Leave the line
         // unclaimed while this computer disallows subscription work.
@@ -625,6 +669,9 @@ impl DaemonState {
                 }
                 let mut plan = crate::landing::plan_inbox(&deliverable, landing)?;
                 plan.drop.extend(refused);
+                if peer_batch {
+                    peers::batch(&mut plan, waiting);
+                }
                 Ok(plan)
             })
             .map_err(io::Error::other)?;
@@ -670,6 +717,9 @@ fn store_error(err: impl std::fmt::Display) -> (StatusCode, String) {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct InboxClaimQuery {
+    /// Remembers all companion IDs across a lost acknowledgement or update.
+    #[serde(default)]
+    peer_batch: bool,
     /// A wrapper that can check this session's follow-up settings at delivery.
     #[serde(default)]
     merge_summary: bool,
@@ -731,7 +781,8 @@ async fn claim(
         if !query.supports_leave && state.inbox_reserved(&session) {
             return Ok(None);
         }
-        let mut claimed = state.claim_session_message(&session, readiness, supports_btw)?;
+        let mut claimed =
+            state.claim_messages(&session, readiness, supports_btw, query.peer_batch)?;
         if query.merge_summary
             && readiness == SessionDeliveryState::IdlePrompt
             && let Some(message) = &mut claimed
@@ -787,20 +838,12 @@ fn merge_summary(state: &DaemonState, wrapper: &str, message: &mut InboxMessage)
     }
 }
 
-/// Validates a caller-supplied correlation identifier: 1..=64 ASCII `[A-Za-z0-9._-]`.
-fn valid_correlation_id(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 64
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
 fn io_error_status(err: io::Error) -> (StatusCode, String) {
-    let code = if err.kind() == io::ErrorKind::InvalidInput {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::INTERNAL_SERVER_ERROR
+    let code = match err.kind() {
+        io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
+        io::ErrorKind::NotFound => StatusCode::GONE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (code, err.to_string())
 }
@@ -809,6 +852,9 @@ fn io_error_status(err: io::Error) -> (StatusCode, String) {
 pub(crate) fn messaging_routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/sessions/{id}/messages", post(send_message))
+        .route("/v1/sessions/{id}/messages/until", post(peers::send))
+        .route("/v1/messages/read", post(peers::read))
+        .route("/v1/messages/status", post(peers::status))
         .route("/v1/messages/{correlation_id}/reply", post(reply_message))
 }
 /// `POST /v1/sessions/{id}/messages`: queues a courteous message for a live session.
@@ -834,7 +880,7 @@ pub(crate) async fn send_message(
                 )
             })?;
         }
-        state.send_courteous_message(writer, &session, body)
+        state.send_courteous_message(writer, &session, body, None)
     })
     .await
     .map_err(store_error)??;
@@ -907,6 +953,7 @@ async fn reset(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod peers;
     use axum::{
         Router,
         body::{Body, to_bytes},

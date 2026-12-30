@@ -60,7 +60,11 @@ impl Fixture {
     }
 
     pub(super) async fn send(&self, who: &str, body: Value, expected: StatusCode) -> Value {
-        let req = Request::post(ROUTE)
+        self.post(ROUTE, who, body, expected).await
+    }
+
+    async fn post(&self, route: &str, who: &str, body: Value, expected: StatusCode) -> Value {
+        let req = Request::post(route)
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {who}"))
             .body(Body::from(body.to_string()))
@@ -92,6 +96,46 @@ pub(super) fn start() -> Value {
 const OK: StatusCode = StatusCode::OK;
 const NO: StatusCode = StatusCode::FORBIDDEN;
 const CONFLICT: StatusCode = StatusCode::CONFLICT;
+
+// [sessions.open] An idle owner or a different session in the project
+// cannot retire a request. Finishing or cancelling that exact request can.
+#[tokio::test]
+async fn a_message_can_wait_only_on_work_the_sender_can_read() {
+    let send = "/v1/sessions/peer/messages/until";
+    for (edit, outcome) in [
+        (json!({"finish":{"result":"Done"}}), "finished"),
+        (json!("cancel"), "cancelled"),
+    ] {
+        let f = Fixture::new();
+        let (_, author) = f.session("author", "app", None);
+        let (_, peer) = f.session("peer", "app", None);
+        f.send(&author, start(), OK).await;
+        let request = json!({"message":{"text":"Can you help?"},"until":{"work":1}});
+        f.post(send, &peer, request.clone(), NO).await;
+        let sent = f.post(send, &author, request.clone(), OK).await;
+        let status = "/v1/messages/status";
+        let key = json!({"id":sent["id"]});
+        assert_eq!(
+            f.post(status, &author, key.clone(), OK).await["delivery"],
+            "queued"
+        );
+        f.send(&author, change(1, edit), OK).await;
+        let result = f.post(status, &author, key, OK).await;
+        assert_eq!(result["delivery"], "resolved");
+        assert_eq!(result["resolution"], outcome);
+        let late = f.post(send, &author, request, OK).await;
+        assert_eq!(late["queued"], false);
+        assert_eq!(late["resolution"], outcome);
+        assert!(
+            f.state
+                .vapor_store()
+                .unwrap()
+                .inbox_claim("peer", DaemonState::now_secs())
+                .unwrap()
+                .is_none()
+        );
+    }
+}
 
 // [sessions.open] [work.request] A closing session cannot take a new review.
 #[tokio::test]

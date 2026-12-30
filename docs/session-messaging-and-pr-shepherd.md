@@ -54,7 +54,7 @@ vapor msg send "$SESSION_ID" "Which empty input failed?" --expect-reply
 
 Vapor identifies the sender by the session key. If you use `--from`, name your own session. Outside a session, you send as the person and have no session to receive replies.
 
-The command reports a queue entry. A queued message can be waiting for the recipient's prompt. With `--expect-reply`, Vapor puts the reply command and a correlation ID ahead of the question so a shortened message keeps the return address.
+The command reports a message ID. A queued message can be waiting for the recipient's prompt. With `--expect-reply`, Vapor puts a reply command with a separate correlation ID ahead of the question.
 
 Only the receiving session can reply. Use the ID from that message. Vapor routes the answer back to the session that asked.
 
@@ -64,12 +64,37 @@ vapor msg reply "$CORRELATION_ID" "The empty string failed. A single newline pas
 
 Put flags before `--` when the message begins with a dash, as in `vapor msg send "$SESSION_ID" -- "-v reproduces it"`.
 
+### Stop a question when its answer no longer matters
+
+Suppose you only need to know whether to hold a release for the parser fix. Check `vapor land --list` first. If the release is still open, set `RELEASE_URL` to the full URL of the release pull request.
+
+```sh
+vapor msg send "$SESSION_ID" "Should we hold the release for the parser fix?" \
+  --until-merged "$RELEASE_URL" --expect-reply
+```
+
+The question and any queued replies stop when `vapor land` on this host records that merge. The watch can start after you send the message. Sending alone starts no watch. Passing checks, a stopped watch, and a different pull request leave the question open. Leave the flag off if the recipient should still test the parser after the merge.
+
+For a request you can read in `vapor work`, use `--until-done "$WORK_ID"` instead. Finishing or cancelling the request stops its queued messages. Vapor cannot recall a message a wrapper already took to type.
+
+Set `MESSAGE_ID` to the ID from `send` or `reply`. Check it before sending a reminder.
+
+```sh
+vapor msg status "$MESSAGE_ID"
+```
+
+Only the sender can check that ID. Delivery and resolution appear separately. For example, the recipient can receive the question before the merge, while the reply is still queued. After the merge, the question shows `delivered`, the resolution shows `merged`, and the reply shows `resolved`. Vapor keeps these receipts with inbox messages for about seven days.
+
+Up to six consecutive main messages from sessions can share a prompt. Vapor keeps each sender and reply command. When the full text won't fit, the prompt gives the recipient a `vapor msg read` command. Until the recipient opens it, the sender sees `notified`. Reading again shows the messages that still matter.
+
+Resetting either conversation closes the reply address. If the sender resets first, the recipient can still read a pending request without the reply command. Resetting the recipient's conversation closes access to earlier batches.
+
 ### Delivery modes
 
 | Mode | When to use it | When the message can arrive |
 | --- | --- | --- |
-| `btw` (default) | A question the other session can answer during a turn | During a turn, via `/btw` in Codex and Antigravity and as an ordinary message in Claude Code. |
-| `main` | A new instruction that should wait its turn | After the foreground turn finishes, even if background work continues. |
+| `btw` (default without a condition) | A question the other session can answer during a turn | During a turn, via `/btw` in Codex and Antigravity and as an ordinary message in Claude Code. |
+| `main` (default with either condition on `send`) | A new instruction that should wait its turn | After the foreground turn finishes, even if background work continues. |
 | `urgent` | A blocker that requires attention during a turn | During foreground work when the person is free. |
 
 For `btw` and `urgent`, the host wakes the recipient when it queues a message. The wrapper can type into the first free editor it recognizes during a turn. It checks the full draft before pressing Enter. Both modes expire two minutes after the host queues the message, even if a side question falls back to a main prompt. The inbox records the outcome as `expired`. Use `--mode main` for work that can wait longer.

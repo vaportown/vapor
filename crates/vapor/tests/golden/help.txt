@@ -100,7 +100,7 @@ USAGE:
   vapor guide                             Print the reference for agents in a Vapor session
   vapor ask <question...>                 From a session: ask the person and wait for the answer
   vapor notification --help               Read and answer what needs you on this host
-  vapor msg send|reply --help             Ask a question or reply to another session on this host
+  vapor msg send|reply|status|read --help Message another session or check delivery on this host
   vapor land [<number|url>] [--no-merge | --merge] [--wait]
       Watch checks by default. Add --wait for the result in this terminal.
       After review and permission, use --merge with the full pull request URL.

@@ -130,6 +130,111 @@ pub struct SendSessionMessageRequest {
     pub correlation_id: Option<String>,
 }
 
+/// [sessions.open] A sender chooses when a request stops needing a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum MessageUntil {
+    Merged(String),
+    Work(u64),
+}
+
+/// A separate endpoint prevents an older host from ignoring the condition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedMessage {
+    pub message: SendSessionMessageRequest,
+    pub until: MessageUntil,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageResolution {
+    Merged,
+    Finished,
+    Cancelled,
+}
+
+impl MessageResolution {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Merged => "merged",
+            Self::Finished => "finished",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageDelivery {
+    Queued,
+    Claimed,
+    /// The prompt names a batch the recipient has yet to open.
+    Notified,
+    Delivered,
+    /// The request ended before this message needed delivery.
+    Resolved,
+    Expired,
+    Failed,
+}
+
+impl MessageDelivery {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Claimed => "claimed",
+            Self::Notified => "notified",
+            Self::Delivered => "delivered",
+            Self::Resolved => "resolved",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Delivery and resolution are independent. A request can finish after delivery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageStatus {
+    pub id: String,
+    pub delivery: MessageDelivery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<MessageUntil>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<MessageResolution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<MessageDelivery>,
+}
+
+pub const MAX_PEER_BATCH: usize = 6;
+
+/// A reply address can appear in a command the recipient copies.
+pub fn valid_correlation_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Only individual session messages and their replies may share a prompt.
+pub fn valid_peer_message_id(id: &str) -> bool {
+    let mut parts = id.split('/');
+    matches!(parts.next(), Some("msg" | "reply"))
+        && parts.next().is_some_and(valid_correlation_id)
+        && parts.next().is_some_and(|n| {
+            !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit())
+        })
+        && parts.next().is_none()
+}
+
+/// Only the receiving session can open a batch that didn't fit in the editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageBatch {
+    pub lines: Vec<String>,
+}
+
 /// Response payload for `POST /v1/sessions/{id}/messages` and
 /// `POST /v1/messages/{correlation_id}/reply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +243,8 @@ pub struct SendSessionMessageResponse {
     pub correlation_id: String,
     pub queued: bool,
     pub delivery_mode: MessageDeliveryMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<MessageResolution>,
 }
 
 /// Request payload for `POST /v1/messages/{correlation_id}/reply`.

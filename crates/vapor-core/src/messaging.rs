@@ -27,6 +27,12 @@ pub const SENDERS: [&str; 11] = [
     "work",
 ];
 
+/// Keep a message's stopping point within the range a landing can watch.
+pub fn message_pull_request(raw: &str) -> Option<String> {
+    let pr = crate::forge::parse_change_request_url(raw, None).ok()?;
+    u32::try_from(pr.number).ok().map(|_| pr.url)
+}
+
 /// Whether a line that Vapor typed only tells the session something. Every other
 /// line is work, and a session goes on with it after a limit. A merge is the one
 /// piece of news that asks for no action beyond reporting the result.
@@ -151,25 +157,20 @@ pub fn format_courteous_message(
         None
     };
     let mut out = String::new();
-    match (sender, corr) {
-        (Some(sender), Some(corr)) => {
-            out.push_str("[from ");
-            out.push_str(sender);
-            out.push_str(" | reply: vapor msg reply ");
-            out.push_str(corr);
-            out.push_str(" \"<answer>\"] ");
+    if let Some(sender) = sender {
+        out.push_str("[from ");
+        out.push_str(sender);
+        out.push_str(if corr.is_some() { " | " } else { "] " });
+    } else if corr.is_some() {
+        out.push('[');
+    }
+    if let Some(corr) = corr {
+        out.push_str("reply: vapor msg reply ");
+        if corr.starts_with('-') {
+            out.push_str("-- ");
         }
-        (Some(sender), None) => {
-            out.push_str("[from ");
-            out.push_str(sender);
-            out.push_str("] ");
-        }
-        (None, Some(corr)) => {
-            out.push_str("[reply: vapor msg reply ");
-            out.push_str(corr);
-            out.push_str(" \"<answer>\"] ");
-        }
-        (None, None) => {}
+        out.push_str(corr);
+        out.push_str(" \"<answer>\"] ");
     }
     out.push_str(body);
     out

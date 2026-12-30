@@ -29,7 +29,7 @@ fn record(row: &SqlRow) -> Result<Record, String> {
         .map_err(|_| "Vapor could not read this work.".into())
 }
 
-fn read(conn: &SqliteConn, id: u64) -> Result<Record, String> {
+pub(crate) fn read(conn: &SqliteConn, id: u64) -> Result<Record, String> {
     let rows = conn.query_cached("SELECT state FROM work_records WHERE id=?1", &[id.into()])?;
     record(rows.first().ok_or("No work has that number.")?)
 }
@@ -290,6 +290,11 @@ impl VaporStore {
                     AND state IN ('queued','claimed')
                     AND (?5 IS NULL OR state='queued' OR source<>'landing' OR session<>?2
                       OR wrapper_session<>?3 OR coalesce(carrier,id)<>?5))
+                  OR EXISTS (SELECT 1 FROM peer_batches b
+                    JOIN session_inbox i ON i.id=b.message
+                    LEFT JOIN peer_conditions c ON c.message=i.id
+                    WHERE i.session=?2 AND i.wrapper_session=?3 AND i.state='delivered' AND i.outcome='notified'
+                      AND b.opened IS NULL AND b.revoked IS NULL AND c.resolution IS NULL)
                   OR EXISTS (SELECT 1 FROM _vapor_session_input WHERE host=?1 AND phase IN ('queued','unknown')
                     AND (json_extract(subject,'$.session_id')=?3
                         OR (phase='queued' AND json_extract(subject,'$.task_id')=?2)))

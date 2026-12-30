@@ -12,7 +12,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use vapor_proto::{InboxMessage, InboxSettle, MessageDeliveryMode};
+use vapor_proto::{InboxMessage, InboxSettle, MessageDeliveryMode, MessageResolution};
 
 use super::VaporStore;
 use crate::shepherd::InboxMessageMeta;
@@ -184,9 +184,11 @@ fn clear_queue_warning(conn: &SqliteConn, host: &str, id: &str) -> Result<(), St
     crate::notifications::clear_in(conn, &write, &key)
 }
 
-const INBOX_COLUMNS: &str = "id, session, wrapper_session, text, source, state, created, \
-    claimed_at, settled_at, outcome";
-const INBOX_MODE: &str = "(SELECT delivery_mode FROM session_inbox_meta WHERE message_id = i.id)";
+const INBOX_ROWS: &str =
+    "SELECT i.id,i.session,i.wrapper_session,i.text,i.source,i.state,i.created,
+    i.claimed_at,i.settled_at,i.outcome,m.delivery_mode,m.from_session<>'',
+    m.expects_reply AND m.correlation_id IS NULL
+    FROM session_inbox i LEFT JOIN session_inbox_meta m ON m.message_id=i.id";
 
 /// Registrations and waiters share this identity until a successful reset.
 /// The store holds it weakly, so cancelled requests need no cleanup.
@@ -396,6 +398,8 @@ pub struct InboxPlan {
     pub drop: Vec<(String, String)>,
     /// The message to hand to the wrapper, if any.
     pub claim: Option<InboxClaim>,
+    /// The selected prompt invites the session to open the full messages.
+    pub read_batch: bool,
 }
 
 /// The message a wrapper session is handed.
@@ -429,6 +433,8 @@ pub struct InboxRow {
     pub outcome: Option<String>,
     /// Read with the text so a concurrent insert cannot turn a side question into a main turn.
     pub delivery_mode: MessageDeliveryMode,
+    /// A person's direct message has the same source, but comes without a session.
+    pub from_session: bool,
 }
 
 impl InboxRow {
@@ -540,7 +546,7 @@ fn inbox_row(row: &SqlRow) -> InboxRow {
         id,
         session: row.get_string(1),
         wrapper_session: row.get_string(2),
-        text: row.get_string(3),
+        text: crate::peers::visible_text(row.text(3), row.get_i64(12) != 0),
         source: source.to_owned(),
         state: row.get_string(5),
         created: row.get_u64(6),
@@ -551,6 +557,7 @@ fn inbox_row(row: &SqlRow) -> InboxRow {
             .get_opt_string(10)
             .and_then(|mode| MessageDeliveryMode::parse(&mode))
             .unwrap_or_default(),
+        from_session: row.get_i64(11) != 0,
     }
 }
 
@@ -1520,9 +1527,31 @@ impl VaporStore {
         landing: Option<LandingNotice<'_>>,
         now: u64,
     ) -> Result<Queued, String> {
+        self.put_message(put, meta, landing, None, now)
+            .map(|(state, _)| state)
+    }
+
+    pub fn inbox_put_peer(
+        &self,
+        put: &InboxPut<'_>,
+        meta: &InboxMessageMeta,
+        condition: Option<&crate::peers::Condition>,
+        now: u64,
+    ) -> Result<(Queued, Option<MessageResolution>), String> {
+        self.put_message(put, Some(meta), None, condition, now)
+    }
+
+    fn put_message(
+        &self,
+        put: &InboxPut<'_>,
+        meta: Option<&InboxMessageMeta>,
+        landing: Option<LandingNotice<'_>>,
+        condition: Option<&crate::peers::Condition>,
+        now: u64,
+    ) -> Result<(Queued, Option<MessageResolution>), String> {
         self.write_tx(|conn| {
             if put.source == "mission" && !crate::missions::may_tell(conn, put.session, put.id, now)? {
-                return Ok(Queued::NoSession);
+                return Ok((Queued::NoSession, None));
             }
             let mut message_id = put.id.to_owned();
             if let Some(notice) = landing {
@@ -1534,7 +1563,7 @@ impl VaporStore {
                         &[notice.id.into(), put.session.into()],
                     )?.is_empty()
                 {
-                    return Ok(Queued::NoSession);
+                    return Ok((Queued::NoSession, None));
                 }
                 message_id = Self::landing_message_id(conn, put.id, put.session)?;
             }
@@ -1574,9 +1603,32 @@ impl VaporStore {
             if added > 0
                 && let Some(meta) = meta
             {
+                // Even after reset clears the reply address, the exact
+                // msg/<address>/ prefix reserves it until inbox pruning.
+                if put.source == "msg"
+                    && let Some(corr) = &meta.correlation_id
+                    && !conn.query_cached(
+                        "SELECT 1 FROM session_inbox WHERE id >= ?1 AND id < ?2 AND id <> ?3 LIMIT 1",
+                        &[
+                            format!("msg/{corr}/").into(),
+                            format!("msg/{corr}0").into(),
+                            message_id.as_str().into(),
+                        ],
+                    )?.is_empty()
+                {
+                    return Err(crate::peers::ADDRESS_USED.into());
+                }
                 crate::shepherd::put_inbox_meta(conn, &message_id, meta, now)?;
+                if let Some(condition) = condition
+                    && let Some(done) = crate::peers::attach(
+                        conn, &self.device.host, put, meta, condition, now,
+                    )?
+                {
+                    return Ok((Queued::AlreadyQueued, Some(done)));
+                }
             }
-            Ok(if added > 0 { Queued::Queued } else { Queued::AlreadyQueued })
+            let result = if added > 0 { Queued::Queued } else { Queued::AlreadyQueued };
+            Ok((result, None))
         })
     }
 
@@ -1593,6 +1645,7 @@ impl VaporStore {
     ) -> Result<Option<(String, String)>, String> {
         self.inbox_claim_with(wrapper_session, now, |waiting, _| {
             Ok(InboxPlan {
+                read_batch: false,
                 drop: Vec::new(),
                 claim: waiting.first().map(|first| InboxClaim {
                     id: first.id.clone(),
@@ -1666,8 +1719,8 @@ impl VaporStore {
             let mut waiting: Vec<InboxRow> = conn
                 .query(
                     &format!(
-                        "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM session_inbox AS i \
-                         WHERE wrapper_session = ?1 AND state = 'queued' ORDER BY created, rowid"
+                        "{INBOX_ROWS} WHERE i.wrapper_session = ?1 AND i.state = 'queued'
+                         ORDER BY i.created,i.rowid"
                     ),
                     &[wrapper_session.into()],
                 )?
@@ -1763,10 +1816,25 @@ impl VaporStore {
                 )?;
             }
             let meta = crate::shepherd::get_inbox_meta(conn, &claim.id)?.unwrap_or_default();
+            let peer_ids = if vapor_proto::valid_peer_message_id(&claim.id) {
+                if decided.read_batch {
+                    for id in std::iter::once(&claim.id).chain(&claim.carries) {
+                        conn.execute_cached(
+                            "INSERT INTO peer_batches(message,batch) VALUES(?1,?2)",
+                            &[id.as_str().into(), claim.id.as_str().into()],
+                        )?;
+                    }
+                }
+                claim.carries
+            } else {
+                Vec::new()
+            };
             // A claim that ran out leaves its time.
             let offered = |row: &InboxRow| row.id == claim.id && row.claimed_at.is_some();
             Ok(Some(InboxMessage {
                 offered_before: waiting.iter().any(offered),
+                peer_ids,
+                read_batch: decided.read_batch,
                 expires_at_secs: InboxMessage::live_deadline(
                     &claim.id,
                     meta.delivery_mode,
@@ -1776,22 +1844,22 @@ impl VaporStore {
                 text: claim.text,
                 selection_binding: None,
                 from_session: meta.from_session,
+                expects_reply: meta.expects_reply && meta.correlation_id.is_some(),
                 correlation_id: meta.correlation_id,
                 delivery_mode: meta.delivery_mode,
-                expects_reply: meta.expects_reply,
                 reply_to_id: meta.reply_to_id,
             }))
         })
     }
 
     /// Records what became of a message its wrapper session claimed: `delivered`
-    /// for [`InboxSettle::SENT`], the one outcome in which the session received it,
+    /// for [`InboxSettle::SENT`] or a batch prompt [`InboxSettle::NOTIFIED`],
     /// and `failed` for any other, [`InboxSettle::LEFT_IN_EDITOR`] included: a
     /// message that sits unsent in the composer has reached nobody. The outcome is
     /// kept beside the state. Returns `false` when that session has no such message
     /// waiting. A claim that timed out can still be settled, so a slow wrapper
     /// does not type its message twice. The messages the claim carried end in the
-    /// same state, as [`INBOX_COALESCED`].
+    /// same state, as [`INBOX_COALESCED`] or with the same batch notice.
     pub fn inbox_settle(
         &self,
         wrapper_session: &str,
@@ -1799,12 +1867,23 @@ impl VaporStore {
         outcome: &str,
         now: u64,
     ) -> Result<bool, String> {
-        let state = if outcome == InboxSettle::SENT {
+        let notice = outcome == InboxSettle::NOTIFIED;
+        let state = if outcome == InboxSettle::SENT || notice {
             "delivered"
         } else {
             "failed"
         };
         self.write_tx(|conn| {
+            if notice
+                && conn
+                    .query_cached(
+                        "SELECT 1 FROM peer_batches WHERE message=?1 AND revoked IS NULL",
+                        &[id.into()],
+                    )?
+                    .is_empty()
+            {
+                return Ok(false);
+            }
             let changed = conn.execute(
                 "UPDATE session_inbox SET state = ?3, outcome = ?4, settled_at = ?5 \
                  WHERE id = ?1 AND wrapper_session = ?2 AND state IN ('queued', 'claimed')",
@@ -1828,7 +1907,7 @@ impl VaporStore {
                         id.into(),
                         wrapper_session.into(),
                         state.into(),
-                        INBOX_COALESCED.into(),
+                        if notice { outcome } else { INBOX_COALESCED }.into(),
                         now.into(),
                     ],
                 )?;
@@ -1877,6 +1956,18 @@ impl VaporStore {
                     crate::missions::tell_changed(conn, id)?;
                 }
             }
+            conn.execute(
+                "UPDATE session_inbox_meta SET correlation_id=NULL
+                 WHERE message_id GLOB 'msg/*' AND correlation_id IS NOT NULL AND
+                    (from_session=?1 OR message_id IN
+                    (SELECT id FROM session_inbox WHERE wrapper_session=?1))",
+                &[wrapper_session.into()],
+            )?;
+            conn.execute(
+                "UPDATE peer_batches SET revoked=?2 WHERE revoked IS NULL AND message IN
+                 (SELECT id FROM session_inbox WHERE wrapper_session=?1)",
+                &[wrapper_session.into(), now.into()],
+            )?;
             conn.execute(
                 "DELETE FROM landing_wait_messages WHERE wrapper_session = ?1 OR session = ?2",
                 &[wrapper_session.into(), opt_text(session_record)],
@@ -1943,10 +2034,7 @@ impl VaporStore {
         self.read(|conn| {
             Ok(conn
                 .query(
-                    &format!(
-                        "SELECT {INBOX_COLUMNS}, {INBOX_MODE} FROM session_inbox AS i
-                         WHERE session=?1 ORDER BY created,rowid"
-                    ),
+                    &format!("{INBOX_ROWS} WHERE i.session=?1 ORDER BY i.created,i.rowid"),
                     &[session.into()],
                 )?
                 .iter()
@@ -1998,6 +2086,94 @@ mod tests {
             text,
             source: "landing",
         }
+    }
+
+    // [land.commit]
+    #[test]
+    fn a_peer_condition_needs_the_confirmed_head_and_survives_a_lost_claim() {
+        use crate::peers::Condition;
+        use vapor_proto::MessageDelivery;
+        let dir = crate::TestDir::new("peer-claim");
+        let path = dir.join("vapor.db");
+        let watch = new("release", 84, "owner");
+        let id = "msg/q/1";
+        let db = VaporStore::open(&path, HOST).unwrap();
+        db.landing_register(&watch, 10).unwrap();
+        db.inbox_put_peer(
+            &InboxPut {
+                source: "msg",
+                ..put(id, "Ready?")
+            },
+            &InboxMessageMeta::default(),
+            Some(&Condition::Merged(watch.url.into())),
+            11,
+        )
+        .unwrap();
+        let head = "a".repeat(40);
+        let update = |phase: &str, state: serde_json::Value| {
+            assert!(
+                db.landing_save(
+                    &LandingSave {
+                        head_sha: Some(&head),
+                        merge_sha: Some(&head),
+                        state_json: &state.to_string(),
+                        ..save(watch.id, phase, None)
+                    },
+                    13
+                )
+                .unwrap()
+            );
+        };
+        let mut observed = serde_json::json!({"repo":watch.repo,"url":watch.url,"pr":watch.pr,
+            "head_sha":head,"merged_head":head,"phase":"advisory"});
+        for (field, bad) in [
+            ("merged_head", serde_json::Value::Null),
+            ("repo", "different/repo".into()),
+            ("pr", 85.into()),
+            ("phase", "failed".into()),
+            ("head_sha", "b".repeat(40).into()),
+        ] {
+            let mut changed = observed.clone();
+            changed[field] = bad;
+            update("advisory", changed);
+        }
+        for phase in ["checking", "merging", "abandoned", "failed"] {
+            observed["phase"] = phase.into();
+            update(phase, observed.clone());
+        }
+        assert_eq!(
+            db.peer_status(id, None, 13).unwrap().unwrap().resolution,
+            None
+        );
+        assert_eq!(db.inbox_claim("wrapper-1", 14).unwrap().unwrap().0, id);
+        observed["phase"] = "advisory".into();
+        update("advisory", observed);
+        assert_eq!(
+            db.peer_status(id, None, 14).unwrap().unwrap().delivery,
+            MessageDelivery::Claimed
+        );
+        db.landing_remove(watch.id).unwrap();
+        drop(db);
+
+        let db = VaporStore::open(&path, HOST).unwrap();
+        assert!(
+            db.inbox_claim("wrapper-1", 14 + INBOX_CLAIM_SECS)
+                .unwrap()
+                .is_none()
+        );
+        let receipt = db
+            .peer_status(id, None, 14 + INBOX_CLAIM_SECS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.delivery, MessageDelivery::Resolved);
+        assert_eq!(receipt.resolution, Some(MessageResolution::Merged));
+        db.inbox_put(&put("later", "Ready?"), 15 + INBOX_KEEP_SECS)
+            .unwrap();
+        assert!(
+            db.peer_status(id, None, 15 + INBOX_KEEP_SECS)
+                .unwrap()
+                .is_none()
+        );
     }
 
     // [land.commit]
@@ -2605,6 +2781,10 @@ mod tests {
             add("msg/main", MainTurn, 100);
             add("landing/review", BtwSideChat, 100);
             let now = 100 + INBOX_CLAIM_SECS;
+            // The sender need not wait for the next wrapper poll.
+            let delivery = |at| store.peer_status(id, None, at).unwrap().unwrap().delivery;
+            assert_eq!(delivery(now - 1), vapor_proto::MessageDelivery::Queued);
+            assert_eq!(delivery(now), vapor_proto::MessageDelivery::Expired);
             for expected in ["msg/main", "landing/review"] {
                 let (key, _) = store.inbox_claim("wrapper-1", now).unwrap().unwrap();
                 assert_eq!(key, expected);
@@ -2613,6 +2793,7 @@ mod tests {
             let rows = store.inbox("record-1").unwrap();
             assert_eq!((&*rows[0].text, &*rows[0].state), ("Status?", "failed"));
             assert_eq!(rows[0].outcome.as_deref(), Some("expired"));
+            assert_eq!(delivery(now + 1), vapor_proto::MessageDelivery::Expired);
             assert_eq!(rows[0].claimed_at, None);
         }
     }
@@ -2632,7 +2813,11 @@ mod tests {
                     carries: Vec::new(),
                 });
                 let drop = Vec::new();
-                Ok(InboxPlan { drop, claim })
+                Ok(InboxPlan {
+                    drop,
+                    claim,
+                    read_batch: false,
+                })
             });
             message.unwrap().map(|message| message.offered_before)
         };
@@ -2859,6 +3044,7 @@ mod tests {
                 assert_eq!(landing("l1")?.unwrap().repo, "o/r");
                 assert!(landing("l9")?.is_none());
                 Ok(InboxPlan {
+                    read_batch: false,
                     drop: vec![("k/1".into(), INBOX_STALE.into())],
                     claim: Some(InboxClaim {
                         id: "k/2".into(),
@@ -2897,6 +3083,7 @@ mod tests {
         store.inbox_put(&put("k/5", "k/5"), 206).unwrap();
         let stale = store.inbox_claim_with("wrapper-1", 207, |_, _| {
             Ok(InboxPlan {
+                read_batch: false,
                 drop: Vec::new(),
                 claim: Some(InboxClaim {
                     id: "k/3".into(),
@@ -2920,6 +3107,7 @@ mod tests {
         let carry =
             |_: &[InboxRow], _: &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>| {
                 Ok(InboxPlan {
+                    read_batch: false,
                     drop: Vec::new(),
                     claim: Some(InboxClaim {
                         id: "k/1".into(),
@@ -2952,6 +3140,7 @@ mod tests {
         let carry =
             |_: &[InboxRow], _: &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>| {
                 Ok(InboxPlan {
+                    read_batch: false,
                     drop: Vec::new(),
                     claim: Some(InboxClaim {
                         id: "k/2".into(),

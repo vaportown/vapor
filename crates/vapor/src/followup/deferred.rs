@@ -348,7 +348,7 @@ impl AutoFollowup {
         if let Some(d) = &mut self.deferred
             && d.message_id == id
         {
-            if outcome == InboxSettle::SENT {
+            if matches!(outcome, InboxSettle::SENT | InboxSettle::NOTIFIED) {
                 d.sent = true;
             } else {
                 self.deferred = None;
