@@ -518,7 +518,7 @@ mod tests {
                 stamp: None,
             });
             assert!(restarts_in_place());
-            let _ = restart_process();
+            assert_eq!(restart_process(), ExitCode::from(RESTART_EXIT));
             std::process::exit(RESTART_EXIT.into());
         }
         let folder = tempfile::tempdir().unwrap();
