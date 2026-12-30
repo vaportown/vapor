@@ -2491,8 +2491,9 @@ async fn a_pane_that_opens_into_a_pause_is_fenced_while_timing_storage_stalls() 
     };
     let stalled = stall();
     let home = state.effective_home_dir();
-    Trace::for_opening(&home, "other-worker").prepare();
-    let claimed = mission_receipts::hold(&home, "other-worker", "other-worker", 1)
+    let other = "other-worker";
+    Trace::for_opening(&home, other).prepare();
+    let claimed = mission_receipts::hold(&home, other, other, 1)
         .unwrap()
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), actions::begin(&state, new))
@@ -2511,21 +2512,33 @@ async fn a_pane_that_opens_into_a_pause_is_fenced_while_timing_storage_stalls() 
     );
     assert_eq!(actions::settle(&state, &key).await, Settled::Never);
     claimed.unlock().unwrap();
-    drop(stalled);
-    drain();
     let timing = home.join(".local/state/vapor/starts/.timing");
     let digest = format!("{:x}", Sha256::digest(&key));
-    for stage in [
-        "rex-dispatched",
-        "rex-pane",
-        "rex-reply",
-        "fenced",
-        "claim-denied",
-    ] {
-        assert!(
-            timing.join(format!("{digest}.{stage}")).is_file(),
-            "{stage}"
-        );
+    let other_digest = format!("{:x}", Sha256::digest(other));
+    let markers = [
+        ("prepared", &digest),
+        ("rex-dispatched", &digest),
+        ("rex-pane", &digest),
+        ("rex-reply", &digest),
+        ("fenced", &digest),
+        ("claim-denied", &digest),
+        ("prepared", &other_digest),
+        ("claimed", &other_digest),
+    ]
+    .map(|(stage, digest)| (stage, timing.join(format!("{digest}.{stage}"))));
+    let early: Vec<_> = markers
+        .iter()
+        .filter_map(|(stage, marker)| marker.try_exists().unwrap().then_some(*stage))
+        .collect();
+    assert!(
+        early.is_empty(),
+        "timing markers published while the writer was paused: {early:?}"
+    );
+
+    drop(stalled);
+    drain();
+    for (stage, marker) in markers {
+        assert!(marker.is_file(), "missing {stage} marker after resuming");
     }
     let asked = rex.lock().unwrap();
     let closed = asked.iter().filter(|ask| ask["run"] == "close");
