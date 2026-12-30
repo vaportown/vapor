@@ -19,6 +19,22 @@ pub struct LaunchctlStatus {
     pub execs: Option<u32>,
 }
 
+/// The program that a service runs. One that starts again in its own place keeps the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Program {
+    pub pid: u32,
+    /// Only launchd counts them: see [`LaunchctlStatus::execs`].
+    pub execs: Option<u32>,
+}
+
+impl LaunchctlStatus {
+    /// None while launchd waits to start one.
+    pub fn program(&self) -> Option<Program> {
+        let (pid, execs) = (self.pid?, self.execs);
+        Some(Program { pid, execs })
+    }
+}
+
 /// Parses key fields from `launchctl print gui/<uid>/town.vapor.vapord` output.
 pub fn parse_launchctl_print_output(stdout: &str) -> LaunchctlStatus {
     let mut state = None;
@@ -65,18 +81,16 @@ pub fn parse_launchctl_print_output(stdout: &str) -> LaunchctlStatus {
 #[cfg(target_os = "macos")]
 const IN_PLACE_WITHIN: Duration = Duration::from_secs(20);
 
-/// Asks the daemon behind `target`, which launchd described as `before`, to start its command
-/// again in its own place, and waits until it did. launchd isn't asked for a start, because it
-/// refuses the first one of a new release. False when the daemon goes on as it is, and also when
-/// launchd doesn't say enough to tell.
+/// Asks the daemon behind `target`, which ran as `before`, to start its command again in its own
+/// place, and waits until it did. launchd isn't asked for a start, because it refuses the first
+/// one of a new release. False when the daemon goes on as it is, and also when launchd doesn't say
+/// enough to tell.
 #[cfg(target_os = "macos")]
-pub fn restart_in_place(target: &str, before: &LaunchctlStatus) -> bool {
+pub fn restart_in_place(target: &str, before: Program) -> bool {
     let print = || {
         let printed = run_launchctl(&["print", target]).ok()?;
         let printed = printed.status.success().then_some(printed.stdout)?;
-        Some(parse_launchctl_print_output(&String::from_utf8_lossy(
-            &printed,
-        )))
+        parse_launchctl_print_output(&String::from_utf8_lossy(&printed)).program()
     };
     before.execs.is_some()
         && run_launchctl(&["kill", "SIGUSR2", target]).is_ok_and(|asked| asked.status.success())
@@ -86,17 +100,13 @@ pub fn restart_in_place(target: &str, before: &LaunchctlStatus) -> bool {
 /// Looks until the service runs another program than `before`, or for as long as `patience` says.
 #[cfg(any(target_os = "macos", test))]
 fn runs_another_program(
-    before: &LaunchctlStatus,
+    before: Program,
     patience: Duration,
-    mut look: impl FnMut() -> Option<LaunchctlStatus>,
+    mut look: impl FnMut() -> Option<Program>,
 ) -> bool {
     let end = Instant::now() + patience;
     loop {
-        let now = look();
-        // There is no process while launchd waits to start one.
-        if now.is_some_and(|now| {
-            now.pid.is_some() && (now.pid, now.execs) != (before.pid, before.execs)
-        }) {
+        if look().is_some_and(|now| now != before) {
             return true;
         }
         if Instant::now() >= end {
@@ -158,7 +168,7 @@ pub fn systemctl(args: &[&str]) -> Result<std::process::Output, String> {
 #[derive(Debug, PartialEq)]
 pub enum ManagedService {
     Stopped,
-    Running(u32),
+    Running(Program),
 }
 
 pub fn managed_service() -> Result<ManagedService, String> {
@@ -175,8 +185,8 @@ pub fn managed_service() -> Result<ManagedService, String> {
         }
         let info = String::from_utf8_lossy(&output.stdout);
         let service = parse_launchctl_print_output(&info);
-        match (service.state.as_deref(), service.pid) {
-            (Some("running"), Some(pid)) if pid > 0 => Ok(ManagedService::Running(pid)),
+        match (service.state.as_deref(), service.program()) {
+            (Some("running"), Some(runs)) if runs.pid > 0 => Ok(ManagedService::Running(runs)),
             (Some("not running" | "waiting"), None) => Ok(ManagedService::Stopped),
             _ => Err(unknown.into()),
         }
@@ -199,7 +209,7 @@ pub fn managed_service() -> Result<ManagedService, String> {
             value("MainPID=").and_then(|v| v.parse::<u32>().ok()),
         ) {
             (Some("loaded"), Some("active"), Some(pid)) if pid > 0 => {
-                Ok(ManagedService::Running(pid))
+                Ok(ManagedService::Running(Program { pid, execs: None }))
             }
             (Some("loaded" | "not-found"), Some("inactive" | "failed"), Some(0)) => {
                 Ok(ManagedService::Stopped)
@@ -217,40 +227,30 @@ pub fn managed_service() -> Result<ManagedService, String> {
 mod tests {
     use super::*;
 
-    fn runs(pid: Option<u32>, execs: Option<u32>) -> LaunchctlStatus {
-        LaunchctlStatus {
-            loaded: true,
-            state: None,
-            pid,
-            execs,
-        }
-    }
-
     // [screen.restart]
     #[test]
     fn a_service_has_started_again_when_its_process_runs_another_program() {
-        let before = runs(Some(7), Some(1));
-        let follows = |looks: &[Option<LaunchctlStatus>], patience| {
-            let mut looks = looks.iter().cloned();
+        let runs = |pid, execs| {
+            let execs = Some(execs);
+            Some(Program { pid, execs })
+        };
+        let before = runs(7, 1);
+        let follows = |looks: &[Option<Program>], patience| {
+            let mut looks = looks.iter().copied();
             // The last look counts for good.
             let mut last = None;
-            runs_another_program(&before, patience, || {
-                last = looks.next().or_else(|| last.clone());
-                last.clone().flatten()
+            runs_another_program(before.unwrap(), patience, || {
+                last = looks.next().or(last);
+                last.flatten()
             })
         };
         let soon = Duration::from_secs(20);
         // It replaced itself.
-        assert!(follows(
-            &[Some(before.clone()), Some(runs(Some(7), Some(2)))],
-            soon
-        ));
+        assert!(follows(&[before, runs(7, 2)], soon));
         // It ended, and launchd started it after its wait.
-        let ended = runs(None, None);
-        let started = runs(Some(8), Some(1));
-        assert!(follows(&[Some(ended.clone()), None, Some(started)], soon));
-        // It goes on, it is gone, or launchd doesn't answer.
-        for look in [Some(before.clone()), Some(ended), None] {
+        assert!(follows(&[None, None, runs(8, 1)], soon));
+        // It goes on, or it is gone.
+        for look in [before, None] {
             assert!(!follows(&[look], Duration::ZERO));
         }
     }

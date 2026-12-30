@@ -672,6 +672,28 @@ pub fn clear_inherited() {
     }
 }
 
+/// From here on, a signal that stops this process ends it at once, with this status. It is for a
+/// daemon that is about to start again and doesn't read those signals any more. The next program
+/// has the defaults.
+pub fn end_when_stopped(status: u8) {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static STATUS: AtomicI32 = AtomicI32::new(0);
+        extern "C" fn end(_: libc::c_int) {
+            // SAFETY: a signal handler may call this. It ends the process and does nothing else.
+            unsafe { libc::_exit(STATUS.load(Ordering::Relaxed)) }
+        }
+        STATUS.store(status.into(), Ordering::Relaxed);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: the handler has the type that the system calls.
+            unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+}
+
 /// The programs that `pid` started, with those that ended and that it hasn't cleared away.
 pub(crate) fn children(pid: u32) -> Vec<i32> {
     #[cfg(target_os = "linux")]

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use std::time::Duration;
 
 use vapor_events::{Feature, RESTART_IN_PLACE_FEATURE};
-use vapor_os::service::{ManagedService, managed_service};
+use vapor_os::service::{ManagedService, Program, managed_service};
 use vapor_os::terminal_input::enter_within;
 use vapor_update::version::Version;
 
@@ -29,33 +29,39 @@ struct Meta {
 }
 
 impl Meta {
-    fn restart(&self, pid: u32) -> ServiceAction {
+    fn restart(&self, program: Program, force: bool) -> ServiceAction {
         let listed = |feature: &Feature| feature.name == RESTART_IN_PLACE_FEATURE;
         let in_place = self.features.iter().any(listed);
-        ServiceAction::Restart { pid, in_place }
+        ServiceAction::Restart {
+            program,
+            in_place,
+            force,
+        }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ServiceAction {
     Start,
-    /// Restart the daemon in this process. It may be able to start its command again itself.
+    /// Restart this daemon. It may be able to start its command again itself. Only with `force`
+    /// is another one restarted that the service runs by then.
     Restart {
-        pid: u32,
+        program: Program,
         in_place: bool,
+        force: bool,
     },
     ForceRestart,
 }
 
 async fn restart_activity(force: bool) -> Result<ServiceAction, String> {
-    let ManagedService::Running(pid) = managed_service()? else {
+    let ManagedService::Running(program) = managed_service()? else {
         return Ok(ServiceAction::Start);
     };
     let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.into());
     let endpoint =
         DaemonEndpoint::parse(&url).map_err(|_| "could not verify the local service endpoint")?;
-    let meta = meta(&endpoint, pid).await?;
-    let action = meta.restart(pid);
+    let meta = meta(&endpoint, program.pid).await?;
+    let action = meta.restart(program, force);
     if let Err(reason) = inspect_activity(&meta) {
         // Such a daemon answers, and doesn't need launchd to end it.
         let ServiceAction::Restart { in_place: true, .. } = action else {
@@ -66,7 +72,7 @@ async fn restart_activity(force: bool) -> Result<ServiceAction, String> {
         }
         warn(&reason);
     }
-    if managed_service()? != ManagedService::Running(pid) {
+    if managed_service()? != ManagedService::Running(program) {
         return Err("could not verify the same local service after reading activity".into());
     }
     Ok(action)
@@ -116,7 +122,7 @@ pub(super) async fn requested_action(force: bool) -> Result<ServiceAction, Strin
 pub(crate) async fn replace(endpoint: &DaemonEndpoint, old: &Version) -> Result<(), String> {
     let (mut waited, mut now) = (false, false);
     loop {
-        let (pid, meta) = service_at(endpoint).await?;
+        let (program, meta) = service_at(endpoint).await?;
         let running = meta.version.as_deref().and_then(Version::parse);
         if running.is_some_and(|running| running != *old) {
             return Ok(());
@@ -131,7 +137,7 @@ pub(crate) async fn replace(endpoint: &DaemonEndpoint, old: &Version) -> Result<
         let jobs = meta.running_jobs.ok_or_else(|| unless_forced(UNKNOWN))?;
         if jobs == 0 || now {
             println!("Vapor was updated. Starting its new service. Your sessions go on.");
-            return super::restart_service(meta.restart(pid), false).map_err(|why| {
+            return super::restart_service(meta.restart(program, false), false).map_err(|why| {
                 let why = why.trim_end_matches('.');
                 format!("The service didn't restart: {why}. Run `vapor daemon restart`.")
             });
@@ -148,26 +154,26 @@ pub(crate) async fn replace(endpoint: &DaemonEndpoint, old: &Version) -> Result<
     }
 }
 
-/// The service's process and what it says about itself, if it is the daemon at this address.
-async fn service_at(endpoint: &DaemonEndpoint) -> Result<(u32, Meta), String> {
+/// What the service runs and says about itself, if it is the daemon at this address.
+async fn service_at(endpoint: &DaemonEndpoint) -> Result<(Program, Meta), String> {
     let elsewhere = || {
         format!(
             "{OLDER}, and Vapor's service didn't start it. Stop that `vapord`, then start it again."
         )
     };
-    let Ok(ManagedService::Running(pid)) = managed_service() else {
+    let Ok(ManagedService::Running(program)) = managed_service() else {
         return Err(elsewhere());
     };
-    let mut said = meta(endpoint, pid).await;
+    let mut said = meta(endpoint, program.pid).await;
     for _ in 0..20 {
         // Whose connection it is shows only once a busy daemon has picked it up.
         if said.as_ref().err() != Some(&unverified_service()) {
             break;
         }
-        said = meta(endpoint, pid).await;
+        said = meta(endpoint, program.pid).await;
     }
     match said {
-        Ok(meta) => Ok((pid, meta)),
+        Ok(meta) => Ok((program, meta)),
         Err(why) if why == unverified_service() => Err(elsewhere()),
         Err(why) => Err(format!(
             "{OLDER}, and it doesn't answer: {why}. Run `vapor daemon restart`."

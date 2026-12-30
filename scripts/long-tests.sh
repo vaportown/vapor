@@ -33,6 +33,7 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path
+  command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon
   home::reclaim::tests::schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement
   missions::desk::tests::a_failed_git_probe_never_starts_a_worker_in_the_original_folder
   missions::desk::tests::a_mission_requires_the_latest_field_pass_across_a_restart

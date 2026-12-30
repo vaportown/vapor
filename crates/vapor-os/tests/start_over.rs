@@ -56,15 +56,20 @@ fn new(before: i32, near: i32, far: i32, unmarked: i32, end_group: bool) {
     };
     assert_eq!(flags, -1, "a file of the old daemon is still open");
     assert_eq!(term, libc::SIG_DFL, "the next daemon would ignore a stop");
+    // Somebody can ask for a restart before this daemon takes that signal. The default ends it.
+    // SAFETY: this signals only this thread.
+    assert_eq!(unsafe { libc::raise(libc::SIGUSR2) }, 0);
 
     let term = end_group.then_some(libc::SIGTERM);
     assert_eq!(ended_by(near, end_group), term, "the helper in the group");
     assert_eq!(ended_by(far, false), None, "the helper in its own group");
     // What the old daemon left is cleared away when it ends.
     process::clear_inherited();
-    for helper in [near, far] {
-        // SAFETY: this signals a program that this test started, and that nobody has cleared yet.
-        unsafe { libc::kill(helper, libc::SIGKILL) };
+    // Another program can have the number of the one that has ended.
+    let running = if end_group { &[far][..] } else { &[near, far] };
+    for helper in running {
+        // SAFETY: this signals a program that this test started. It ran a moment ago, and sleeps.
+        unsafe { libc::kill(*helper, libc::SIGKILL) };
     }
     let end = Instant::now() + Duration::from_secs(10);
     while !process::direct_children().is_empty() {

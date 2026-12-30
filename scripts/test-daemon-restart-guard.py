@@ -24,8 +24,8 @@ routes = {}
 class Host(BaseHTTPRequestHandler):
     def do_GET(self):
         requests.append(self.path)
-        if self.path == '/v2/meta' and self.server.replace_after_meta is not None:
-            self.server.replace_after_meta.write_text('4294967295\n')
+        if self.path == '/v2/meta' and self.server.after_meta is not None:
+            self.server.after_meta()
         status, payload = routes.get(self.path, (404, {}))
         data = json.dumps(payload).encode()
         self.send_response(status)
@@ -39,7 +39,7 @@ class Host(BaseHTTPRequestHandler):
 
 with tempfile.TemporaryDirectory(prefix='vapor-restart-guard-') as temp, ThreadingHTTPServer(('127.0.0.1', 0), Host) as server:
     root = pathlib.Path(temp)
-    server.replace_after_meta = None
+    server.after_meta = None
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     for manager in ('systemctl', 'launchctl'):
@@ -51,9 +51,8 @@ case "$*" in
     if [ -f "$RESTART_LOG.sequence" ]; then
       echo observed >> "$RESTART_LOG.reads"
       n=$(wc -l < "$RESTART_LOG.reads")
-      row=$(sed -n "${n##* }p" "$RESTART_LOG.sequence")
-      MANAGED_STATE=${row%%:*}
-      MANAGED_PID=${row#*:}
+      sed -n "${n##* }p" "$RESTART_LOG.sequence" > "$RESTART_LOG.row"
+      IFS=: read -r MANAGED_STATE MANAGED_PID MANAGED_EXECS < "$RESTART_LOG.row"
     fi;;
 esac
 case "$*" in
@@ -62,7 +61,8 @@ case "$*" in
       unloaded) echo 'Could not find service "town.vapor.vapord" in domain for user gui' >&2; exit 113;;
       stopped) echo 'synthetic = {'; echo '  state = not running'; echo '}';;
       *) echo 'synthetic = {'; echo "  state = running"; echo "  pid = $MANAGED_PID"
-        if [ -f "$RESTART_LOG.execs" ]; then echo "  execs = $(wc -l < "$RESTART_LOG.execs")"; fi
+        if [ -f "$RESTART_LOG.execs" ]; then MANAGED_EXECS=$(wc -l < "$RESTART_LOG.execs"); fi
+        if [ -n "$MANAGED_EXECS" ]; then echo "  execs = $MANAGED_EXECS"; fi
         echo '}';;
     esac;;
   *show*) echo LoadState=loaded
@@ -191,17 +191,35 @@ esac
                 asked = check(True, ('warning',) if jobs else (), force=bool(jobs))
                 assert asked == (calls if mac else ['--user restart vapord.service']), (says, counts, hears, jobs, asked)
         execs.unlink(missing_ok=True)
+        # Between the answer and the signal, the process can have started another program, and the signal would end one that
+        # doesn't know it. With `--force` the service starts again whatever it runs by then.
+        me, sequence, reads = os.getpid(), root / 'actions.sequence', root / 'actions.reads'
+        if mac:
+            routes['/v2/meta'] = (200, {**able, 'runningJobs': 0})
+            execs.write_text('the first program\n')
+            server.after_meta = lambda: execs.write_text('the first program\nanother program\n')
+            check(False, ('same local service',))
+            server.after_meta = None
+            execs.unlink()
+            sequence.write_text(f'running:{me}:1\nrunning:{me}:1\nrunning:{me}:2\n')
+            check(False, ('same local service',))
+            reads.unlink()
+        routes['/v2/meta'] = (200, {**able, 'runningJobs': 1})
+        sequence.write_text(f'running:{me}:1\nrunning:{me}:1\nrunning:4294967295:1\n')
+        asked = check(True, ('warning',), force=True)
+        assert asked == ([again] if mac else ['--user restart vapord.service']), asked
+        sequence.unlink()
+        reads.unlink()
         routes['/v2/meta'] = (200, {'liveSessions': 0, 'runningJobs': 0})
         pid_override = root / 'actions.pid'
-        server.replace_after_meta = pid_override
+        server.after_meta = lambda: pid_override.write_text('4294967295\n')
         check(False, ('same local service',))
-        server.replace_after_meta = None
+        server.after_meta = None
         pid_override.unlink()
-        sequence = root / 'actions.sequence'
-        sequence.write_text(f'running:{os.getpid()}\nrunning:{os.getpid()}\nrunning:4294967295\n')
+        sequence.write_text(f'running:{me}\nrunning:{me}\nrunning:4294967295\n')
         check(False, ('same local service',))
-        (root / 'actions.reads').unlink()
-        sequence.write_text(f'stopped:0\nrunning:{os.getpid()}\n')
+        reads.unlink()
+        sequence.write_text(f'stopped:0\nrunning:{me}\n')
         log = root / 'actions'
         log.unlink(missing_ok=True)
         changed = subprocess.run([binary, 'daemon', 'restart'], env=env, capture_output=True, text=True, timeout=12)
@@ -237,7 +255,7 @@ esac
                 alternate.append((ipv6, f'http://[::1]:{ipv6.server_address[1]}'))
         for host, url in alternate:
             with host:
-                host.replace_after_meta = None
+                host.after_meta = None
                 worker = threading.Thread(target=host.serve_forever, daemon=True)
                 worker.start()
                 try:

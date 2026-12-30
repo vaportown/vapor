@@ -188,14 +188,18 @@ mod shutdown {
 
     #[cfg(test)]
     mod tests {
+        use crate::update::{RESTART_EXIT, SUPERVISOR_ENV, SYSTEMD_MAIN_ENV};
+        use nix::sys::signal::{Signal, raise};
+
+        const CHILD: &str = "VAPORD_SHUTDOWN_SIGNAL_CHILD";
+
         /// A signal raised right after the calls, before a future is first polled, still
         /// ends its own future: the handler was in place. Run in a child copy of the test
-        /// binary, since without a handler the signal ends the process.
+        /// binary, since without a handler the signal ends the process, or is ignored, as
+        /// SIGUSR2 by a daemon that started in the place of another.
         #[test]
         #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
         fn a_signal_right_after_registration_reaches_the_shutdown_path() {
-            use nix::sys::signal::{Signal, raise};
-            const CHILD: &str = "VAPORD_SHUTDOWN_SIGNAL_CHILD";
             const NAME: &str = "command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path";
             if let Ok(signal) = std::env::var(CHILD) {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -214,7 +218,9 @@ mod shutdown {
                 std::process::exit(heard);
             }
             for (signal, heard) in [("SIGTERM", 42), ("SIGINT", 42), ("SIGUSR2", 43)] {
-                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                let out = std::process::Command::new("/bin/sh")
+                    .args(["-c", "trap '' USR2; exec \"$0\" \"$@\""])
+                    .arg(std::env::current_exe().unwrap())
                     .args(["--exact", NAME, "--include-ignored", "--test-threads=1"])
                     .env(CHILD, signal)
                     .stdin(std::process::Stdio::null())
@@ -222,6 +228,54 @@ mod shutdown {
                     .unwrap();
                 let said = String::from_utf8_lossy(&out.stderr);
                 assert_eq!(out.status.code(), Some(heard), "{signal}: {said}");
+            }
+        }
+
+        // [screen.restart]
+        /// Whoever stops a daemon while it ends its work to start again doesn't want the next
+        /// one. The last look finds a stop that came before it. A later one ends the process.
+        #[test]
+        #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
+        fn a_stop_in_the_last_moments_of_a_restart_ends_the_daemon() {
+            const NAME: &str =
+                "command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon";
+            const LATER: &str = "nobody stopped it so far";
+            if let Ok(part) = std::env::var(CHILD) {
+                let late = part.starts_with("late ");
+                let signal: Signal = part.trim_start_matches("late ").parse().unwrap();
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let stopped = runtime.block_on(async {
+                    let stop = super::stop();
+                    if !late {
+                        raise(signal).unwrap();
+                    }
+                    crate::command::stopped_meanwhile(stop).await
+                });
+                if late && !stopped {
+                    println!("{LATER}");
+                    raise(signal).unwrap();
+                }
+                std::process::exit(if stopped && !late { 42 } else { 1 });
+            }
+            let late = i32::from(RESTART_EXIT);
+            for signal in ["SIGTERM", "SIGINT"] {
+                for (part, manager, code) in [
+                    (signal.to_owned(), "", 42),
+                    (format!("late {signal}"), "", 0),
+                    (format!("late {signal}"), "systemd", late),
+                ] {
+                    let out = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", NAME, "--include-ignored", "--nocapture"])
+                        .env(CHILD, &part)
+                        .env(SUPERVISOR_ENV, manager)
+                        .env_remove(SYSTEMD_MAIN_ENV)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .unwrap();
+                    let said = String::from_utf8_lossy(&out.stdout);
+                    assert_eq!(out.status.code(), Some(code), "{part}: {said}");
+                    assert_eq!(said.contains(LATER), code != 42, "{part}: {said}");
+                }
             }
         }
     }
@@ -553,10 +607,15 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     // Threads that still run may write. The system gives the lock back when the process ends
     // or becomes the next daemon.
     std::mem::forget(profile);
-    // Whoever stops the daemon by now, as `vapor daemon stop` does, doesn't want another one.
+    Ok(restarting && !stopped_meanwhile(stop).await)
+}
+
+/// Whether someone stopped the daemon, as `vapor daemon stop` does, while it ended its work to
+/// start again. This is the last look: a stop that comes later ends the process itself.
+async fn stopped_meanwhile(stop: impl Future<Output = ()>) -> bool {
+    crate::update::end_when_stopped();
     let moment = Duration::from_millis(1);
-    let stopped = restarting && tokio::time::timeout(moment, stop).await.is_ok();
-    Ok(restarting && !stopped)
+    tokio::time::timeout(moment, stop).await.is_ok()
 }
 
 /// Until the next daemon starts, every session is without one. So this one doesn't wait for

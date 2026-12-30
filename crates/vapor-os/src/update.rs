@@ -194,8 +194,9 @@ pub fn is_root() -> Option<bool> {
 }
 
 /// Starts the next release of a daemon in its own place, as [`exec`] does. The new program gets
-/// the standard streams, and no other file that this one has open. With `end_group`, the rest of
-/// this process's group is asked to end first, as launchd does it when a daemon has ended.
+/// the standard streams, and no other file that this one has open. Until it takes the signal that
+/// asks for a restart ([`crate::service::restart_in_place`]), it ignores it. With `end_group`, the
+/// rest of this process's group is asked to end first, as launchd does it when a daemon has ended.
 /// Returns only when the start fails, with the reason.
 pub fn start_over(command: &mut Command, end_group: bool) -> io::Error {
     #[cfg(unix)]
@@ -204,6 +205,8 @@ pub fn start_over(command: &mut Command, end_group: bool) -> io::Error {
             end_rest_of_group();
         }
         close_files_on_exec();
+        // SAFETY: this changes only how this process and the next program take one signal.
+        unsafe { libc::signal(libc::SIGUSR2, libc::SIG_IGN) };
     }
     #[cfg(not(unix))]
     let _ = end_group;

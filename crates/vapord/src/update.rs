@@ -365,7 +365,7 @@ pub const SUPERVISOR_ENV: &str = "VAPOR_SUPERVISOR";
 const LAUNCHD_JOB_ENV: &str = "XPC_SERVICE_NAME";
 
 /// The variable systemd sets to the process id of a unit's main process.
-const SYSTEMD_MAIN_ENV: &str = "SYSTEMD_EXEC_PID";
+pub(crate) const SYSTEMD_MAIN_ENV: &str = "SYSTEMD_EXEC_PID";
 
 /// The service manager that runs this process as the daemon's own job. It then decides
 /// what follows the exit.
@@ -423,6 +423,12 @@ fn stop_status(supervised: bool) -> u8 {
 /// Ends this daemon after a stop signal, with the status from [`stop_status`].
 pub fn stopped_by_signal() -> ExitCode {
     ExitCode::from(stop_status(under_service()))
+}
+
+/// From here on, a stop signal ends this daemon at once, with the status from [`stop_status`].
+/// Nobody reads the signals any more, and whoever stops the daemon doesn't want the next one.
+pub(crate) fn end_when_stopped() {
+    vapor_os::process::end_when_stopped(stop_status(under_service()));
 }
 
 /// Starts the installed release in the place of this process: the command the daemon was
