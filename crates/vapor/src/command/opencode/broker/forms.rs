@@ -167,7 +167,7 @@ impl Server {
         let provider = target.provider();
         let model = target.model();
         // A paid handoff can be canceled while the original terminal is live.
-        if !matches!(target, Target::Cloud(cloud) if cloud.fallback) {
+        if !matches!(target, Target::Cloud(cloud) if cloud.fallback.is_some()) {
             eprintln!("Starting OpenCode with {provider}/{model}…");
         }
         tokio::select! {

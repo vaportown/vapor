@@ -473,6 +473,7 @@ impl Offer {
     /// release, raise the allowed rates, or relax the retention policy.
     pub fn allows_fallback(&self) -> bool {
         self.zdr
+            && self.strict_zdr
             && self
                 .reviewed()
                 .is_some_and(|model| model.id == MISTRAL_FLASH.id)
@@ -648,6 +649,26 @@ mod tests {
     const KIMI: &str = KIMI_PRO.id;
     const GLM: &str = "z-ai/glm-5.3-flash";
     const MISTRAL: &str = "mistralai/mistral-5-flash";
+
+    // [limit.other-client] A provider must rule out safety logging explicitly.
+    #[test]
+    fn fallback_requires_strict_retention_on_every_selected_endpoint() {
+        let raw = Catalog::parse(&json!({"data":[fixture(MISTRAL, "1e-7")]})).unwrap();
+        for safety in [Some(false), Some(true), None] {
+            let mut item = zdr_fixture(MISTRAL, "mistral/zdr", "1e-7", "3e-7", true);
+            if let Some(value) = safety {
+                item["safety_retention"] = json!(value);
+            } else {
+                item.as_object_mut().unwrap().remove("safety_retention");
+            }
+            let directory = ZdrDirectory::parse(&json!({"data":[item]})).unwrap();
+            let catalog = raw.apply_zdr(&directory, true);
+            assert_eq!(
+                catalog.get(MISTRAL).unwrap().allows_fallback(),
+                safety == Some(false)
+            );
+        }
+    }
 
     // [prompt.models] The full search and direct starts use this same catalog.
     #[test]

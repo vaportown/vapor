@@ -58,7 +58,7 @@ const DUPLICATE: &str =
 const START: &str = "Could not start the private OpenCode connection.";
 
 pub(super) struct Cloud {
-    pub fallback: bool,
+    pub fallback: Option<super::fallback::Limits>,
     pub router: Router,
     pub wallet: Wallet,
     pub login: Login,
@@ -203,7 +203,7 @@ impl Cloud {
         .flatten()
     }
 
-    async fn reserve(&self, model: &str) -> Result<Debit, &'static str> {
+    async fn reserve(&self, model: &str, first_request: bool) -> Result<Debit, &'static str> {
         let exclusive = self.wallet.exclusive()?;
         self.reconcile().await?;
         ready(&self.wallet.read()?, self.login.id())?;
@@ -218,13 +218,21 @@ impl Cloud {
                 "The model selection or prices changed. Start OpenCode again to review them.",
             );
         }
+        // [limit.other-client] Loading OpenCode and refreshing prices can
+        // outlast a subscription limit. Check after both waits. A rejected
+        // or unsent first request leaves last_paid empty for the next try.
+        if first_request && let Some(check) = &self.fallback {
+            check().await.map_err(
+                |_| "Paid fallback stopped. Check subscription usage and switching settings.",
+            )?;
+        }
         self.wallet.update(|ledger| {
             ready(ledger, self.login.id())?;
             let funds = available(ledger, usage, balance);
             let offer = eligible.affordable(model, funds).ok_or(EXHAUSTED)?;
             // [limit.other-client] Removing the cap or turning off fallback applies
             // to the next request, including retries in a running session.
-            if self.fallback && (!ledger.may_fallback() || !offer.allows_fallback()) {
+            if self.fallback.is_some() && (!ledger.may_fallback() || !offer.allows_fallback()) {
                 return Err("Paid fallback is unavailable. Check the weekly limit in Settings.");
             }
             let number = ledger.reserve(
@@ -701,7 +709,10 @@ impl Session {
         let model = turn.model.as_str();
         let (upstream, debit) = match &self.target {
             Target::Cloud(cloud) => {
-                let d = cloud.reserve(model).await.map_err(Failure::unsent)?;
+                let d = cloud
+                    .reserve(model, turn.history.last_paid.is_none())
+                    .await
+                    .map_err(Failure::unsent)?;
                 let data = serde_json::to_vec(&prompt.body(&d.offer.id, Some(&d.offer)))
                     .map_err(|_| REFUSED)?;
                 let check = turn

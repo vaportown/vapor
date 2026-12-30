@@ -3937,6 +3937,52 @@ fn new_sessions_lists_models_in_the_selected_subscription_order() {
     }
 }
 
+// [screen.select] [limit.other-client] A paste or cursor edit must replace the
+// selected suggestion, and only the reviewed amount may reach the daemon.
+#[test]
+fn the_weekly_limit_accepts_a_paste_and_an_edit_before_review() {
+    use vapor_proto::home::{DefaultEdit, PaidFallback};
+    let mut home = busy();
+    home.choices.paid_fallback = Some(PaidFallback {
+        enabled: false,
+        weekly: None,
+        revision: [5; 32],
+    });
+    for width in [40, 120] {
+        let pane = cx(width);
+        let mut part = settings(&home, &pane);
+        press(&mut part, &home, &pane, &[Code::Char('n')]);
+        let tap = part
+            .lines(&home, &pane)
+            .into_iter()
+            .find(|l| l.text().contains("Weekly limit"))
+            .unwrap()
+            .tap
+            .unwrap();
+        assert_eq!(part.tap(&tap, &home, &pane), Did::Done);
+        assert_eq!(part.paste("$7.35", &home, &pane), Did::Done);
+        assert_eq!(part.field().unwrap().text(), "$7.35");
+        press(
+            &mut part,
+            &home,
+            &pane,
+            &[Code::Left, Code::Backspace, Code::Char('2')],
+        );
+        assert_eq!(part.field().unwrap().text(), "$7.25");
+        assert_eq!(press(&mut part, &home, &pane, &[Code::Enter]), Did::Done);
+        assert!(part.field().is_none());
+        assert!(text(&part.lines(&home, &pane)).contains("$7.25?"));
+        press(&mut part, &home, &pane, &[Code::Esc]);
+        assert_eq!(part.field().unwrap().text(), "$7.25");
+        press(&mut part, &home, &pane, &[Code::Enter]);
+        assert!(matches!(
+            asks(press(&mut part, &home, &pane, &[Code::Enter])),
+            HomeRequest::ChangeDefault {edit:DefaultEdit::WeeklyAllowance {amount,..},..} if amount=="7.25"
+        ));
+        assert!(part.field().is_none());
+    }
+}
+
 // [limit.other-client] [screen.widths] [screen.guard]
 #[test]
 fn paid_fallback_and_weekly_allowance_have_independent_reviews() {

@@ -263,6 +263,14 @@ fn login_for(
 }
 
 pub(super) fn connected(check: Check) -> Result<(Account, Login), String> {
+    connected_with(check, Login::load_unattended)
+}
+
+pub(super) fn for_handoff() -> Result<(Account, Login), String> {
+    connected_with(Check::Preview, Login::load_for_fallback)
+}
+
+fn connected_with(check: Check, silent: Lookup) -> Result<(Account, Login), String> {
     crate::client::require_person_context("OpenCode")?;
     vapor_providers::connections::allow_subscriptions()?;
     let _ = secrets::protect_process();
@@ -270,7 +278,7 @@ pub(super) fn connected(check: Check) -> Result<(Account, Login), String> {
         wallet: assist::inspect_wallet(&profile_path()?)?,
         router: Router::OpenRouter,
     };
-    let login = login_for(&account, check, Login::load_unattended, Login::load)?;
+    let login = login_for(&account, check, silent, Login::load)?;
     Ok((account, login))
 }
 
@@ -388,12 +396,14 @@ pub(super) async fn start_with(
         return Err(CHANGED.into());
     }
     crate::command::check_project(task)?;
-    if selection.fallback {
-        super::fallback::recheck(home, &crate::client::VaporClient::local_from_env()?, None)
-            .await?;
+    let fallback = selection
+        .fallback
+        .then(|| super::fallback::limits(home, None));
+    if let Some(check) = &fallback {
+        check().await?;
     }
     let target = Target::Cloud(Cloud {
-        fallback: selection.fallback,
+        fallback,
         router: account.router,
         wallet: account.wallet,
         login,

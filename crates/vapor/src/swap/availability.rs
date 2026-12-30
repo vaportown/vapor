@@ -432,6 +432,7 @@ pub(super) struct Watch {
     /// deserves another try when fewer are left, or once it had no room in between.
     out: BTreeMap<AccountId, (u32, u32)>,
     own_only: bool,
+    paid_available: bool,
     pub(super) reserve: bool,
     limited_models: Vec<String>,
     next: Instant,
@@ -465,6 +466,7 @@ impl Watch {
             claim: None,
             out: out.collect(),
             own_only: before.own_only,
+            paid_available: runner.paid_available(current, before),
             reserve: false,
             limited_models: before.limited_models.clone(),
             same_client: before.same_client,
@@ -539,7 +541,13 @@ impl Watch {
                         .is_some_and(|(all, frontier)| all >= before.0 && frontier >= before.1);
                     as_many && question.would_take(id)
                 });
-                self.ask(&question)
+                // [limit.other-client] A refusal can arrive before the full
+                // meter. Wake once when it catches up, never on every poll
+                // after a failed OpenCode start. The walk checks again.
+                let paid = runner.paid_available(current, &sample);
+                let new_offer = paid && !self.paid_available;
+                self.paid_available = paid;
+                self.ask(&question) || new_offer
             });
             self.next = now + self.interval(runner.config.pace);
             return changed;
@@ -655,6 +663,36 @@ mod tests {
         wallet.update(|l| l.set_fallback(true)).unwrap();
         let mut ready = load();
         assert!(runner.paid_candidate(&own, &ready));
+        // A refusal can precede the usage reading. Wait for the meter, then
+        // wake the ordinary walk once, even if OpenCode can't start.
+        let runner = runner.with_paid_fallback(mpsc::channel().0, |_| async {
+            panic!("a meter update must only request a new walk")
+        });
+        let mut earlier = load();
+        let reading = earlier
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == own.id)
+            .unwrap();
+        reading
+            .usage
+            .as_mut()
+            .unwrap()
+            .weekly
+            .as_mut()
+            .unwrap()
+            .used = BasisPoints(9500);
+        let mut watch = Watch::new(&runner, &own, false, &earlier);
+        let poll = |watch: &mut Watch, sample| {
+            let (tx, rx) = mpsc::channel();
+            tx.send(sample).unwrap();
+            watch.pending = Some(rx);
+            watch.changed(Instant::now(), &runner, &own)
+        };
+        assert!(!poll(&mut watch, earlier));
+        assert!(poll(&mut watch, load()));
+        assert!(!poll(&mut watch, load()));
+        assert!(!poll(&mut Watch::new(&runner, &own, false, &ready), load()));
         // An unpinned login the lease walk can try comes before spending.
         // A login pinned to another machine cannot take this session.
         let mut remote = account("codex:remote");

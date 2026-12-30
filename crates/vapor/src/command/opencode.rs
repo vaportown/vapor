@@ -828,7 +828,7 @@ async fn start_cloud(
         return Ok(None);
     };
     let target = Target::Cloud(Cloud {
-        fallback: false,
+        fallback: None,
         router,
         wallet,
         login,

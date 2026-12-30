@@ -51,6 +51,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         self
     }
 
+    pub(super) fn paid_available(
+        &self,
+        account: &AccountRecord,
+        pool: &availability::Snapshot,
+    ) -> bool {
+        self.paid.is_some() && self.config.auto_continue && self.paid_candidate(account, pool)
+    }
+
     pub(super) fn paid_candidate(
         &self,
         account: &AccountRecord,
@@ -162,7 +170,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             wait?;
             if current() {
                 host.write_all(
-                    b"\r\nPaid fallback could not start. Check OpenCode and your weekly limit.\r\n",
+                    b"\r\nPaid fallback could not start. Check OpenCode, your password store, and your weekly limit.\r\n",
                 )
                 .map_err(|e| e.to_string())?;
             }

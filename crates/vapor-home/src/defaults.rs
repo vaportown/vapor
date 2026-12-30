@@ -4,6 +4,7 @@
 //! Personal choices for new sessions. The picker and Settings use the same
 //! confirmation and send the exact revision the person reviewed.
 
+use crate::cursor::Field;
 use crate::fit::Token;
 use crate::picker::{self, Pick};
 use crate::view::{Code, Cx, Did, Foot, Line, Piece, Tap, Then, Tone, flow};
@@ -780,10 +781,36 @@ pub(crate) struct Menu {
     page: Page,
     selected: Option<String>,
     review: Option<Review>,
-    usd: Option<String>,
+    usd: Option<Box<Field>>,
 }
 
 impl Menu {
+    pub(super) fn editing(&self) -> bool {
+        self.usd.is_some() && self.review.is_none()
+    }
+
+    pub(super) fn paste(&mut self, text: &str) -> bool {
+        let Some(field) = self.usd.as_mut() else {
+            return false;
+        };
+        // A paste during review starts another edit. Neither the old
+        // approval nor the paste should fall through to the draft.
+        if self.review.take().is_some() {
+            field.select_all();
+        }
+        if !field.paste(text) {
+            field.set("");
+        }
+        true
+    }
+
+    pub(super) fn field(&mut self) -> Option<&mut Field> {
+        if self.review.is_some() {
+            return None;
+        }
+        self.usd.as_deref_mut()
+    }
+
     fn rows(&self, home: &Home) -> Vec<Row> {
         match self.page {
             Page::Main => main_options(home),
@@ -818,17 +845,20 @@ impl Menu {
                         })
                         .collect();
                 }
-                let amount = self.usd.as_deref().unwrap_or_else(|| {
-                    seen.weekly
-                        .as_deref()
-                        .unwrap_or(SUGGESTED_WEEKLY_USD)
-                        .trim_start_matches('$')
-                });
+                // [screen.select] Keep an invalid paste in the editor. Never
+                // put arbitrary text into a tap target or price confirmation.
+                let amount = self
+                    .usd
+                    .as_ref()
+                    .and_then(|f| vapor_core::choice::weekly_usd(f.text()));
                 vec![Row::save(
-                    format!("${amount} per week"),
+                    amount.map_or_else(
+                        || "Review weekly limit".into(),
+                        |a| format!("Review ${a} per week"),
+                    ),
                     DefaultEdit::WeeklyAllowance {
                         seen: seen.clone(),
-                        amount: amount.into(),
+                        amount: amount.unwrap_or_default().into(),
                     },
                     false,
                 )]
@@ -847,6 +877,9 @@ impl Menu {
     }
 
     fn index(&self, rows: &[Row]) -> Option<usize> {
+        if self.page == Page::Weekly {
+            return (!rows.is_empty()).then_some(0);
+        }
         if let Some(key) = &self.selected {
             return rows.iter().position(|r| r.key == *key);
         }
@@ -918,21 +951,21 @@ impl Menu {
                 cx,
             ));
         }
-        if self.page == Page::Weekly {
-            out.extend(lines("Type a new USD amount. OpenRouter use in Vapor shares this limit on this computer. It resets Monday at 00:00 UTC.", Tone::Dim, cx));
-            if self.usd.is_none()
+        if let Some(field) = &self.usd {
+            let suggested = field.text() == SUGGESTED_WEEKLY_USD
                 && home
                     .choices
                     .paid_fallback
                     .as_ref()
-                    .is_some_and(|s| s.weekly.is_none())
-            {
-                out.extend(lines(
-                    &format!("Suggested limit · ${SUGGESTED_WEEKLY_USD}"),
-                    Tone::Dim,
-                    cx,
-                ));
-            }
+                    .is_some_and(|s| s.weekly.is_none());
+            let label = if suggested {
+                "Suggested limit in USD"
+            } else {
+                "Weekly amount in USD"
+            };
+            out.extend(lines(label, Tone::Dim, cx));
+            out.extend(field.lines_in("weekly", "Enter an amount", cx));
+            out.extend(lines("All Vapor use of OpenRouter on this computer counts. The limit resets Monday at 00:00 UTC.", Tone::Dim, cx));
         }
         if self.page == Page::Paid {
             out.extend(lines("When Codex, Claude Code, and Antigravity are full, Home asks before sending your prompt. Running personal sessions can continue automatically in OpenCode. OpenRouter charges count toward your weekly limit.", Tone::Dim, cx));
@@ -975,7 +1008,7 @@ impl Menu {
                 out.extend(lines(group, Tone::Dim, cx));
             }
             let start = out.len();
-            let mark = if self.page == Page::Main {
+            let mark = if matches!(self.page, Page::Main | Page::Weekly) {
                 ""
             } else if row.on {
                 "(•) "
@@ -1040,36 +1073,6 @@ impl Menu {
             }
             return Some(Did::Done);
         }
-        if self.page == Page::Weekly {
-            match code {
-                Code::Char(c) if c.is_ascii_graphic() => {
-                    let usd = self.usd.get_or_insert_with(String::new);
-                    // Leave room for an invalid digit. Never truncate a long
-                    // entry to a valid amount that the person didn't type.
-                    if usd.len() < 14 && !(c == '$' && usd.is_empty()) {
-                        usd.push(c);
-                        self.selected = None;
-                    }
-                    return Some(Did::Done);
-                }
-                Code::Backspace => {
-                    self.usd
-                        .get_or_insert_with(|| {
-                            home.choices
-                                .paid_fallback
-                                .as_ref()
-                                .and_then(|s| s.weekly.as_deref())
-                                .unwrap_or(SUGGESTED_WEEKLY_USD)
-                                .trim_start_matches('$')
-                                .to_owned()
-                        })
-                        .pop();
-                    self.selected = None;
-                    return Some(Did::Done);
-                }
-                _ => (),
-            }
-        }
         let rows = self.rows(home);
         let at = self.index(&rows);
         let to = match code {
@@ -1094,6 +1097,18 @@ impl Menu {
                     Action::Open(page) => {
                         self.page = page;
                         self.selected = None;
+                        if page == Page::Weekly {
+                            let mut field = Field::one_line();
+                            let initial = home
+                                .choices
+                                .paid_fallback
+                                .as_ref()
+                                .and_then(|s| s.weekly.as_deref())
+                                .unwrap_or(SUGGESTED_WEEKLY_USD);
+                            field.set(initial.trim_start_matches('$'));
+                            field.select_all();
+                            self.usd = Some(Box::new(field));
+                        }
                     }
                     Action::Save(_) if code == Code::Right => {}
                     Action::Save(_) if row.on => self.back(),

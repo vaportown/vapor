@@ -85,7 +85,11 @@ Paid fallback starts off. Setting a weekly limit or signing in to OpenRouter lea
 
 With login and client switching on, Vapor checks that Codex, Claude Code, and Antigravity have all reached their limits. A missing sign-in or an unknown reset time keeps fallback off for that turn. Home shows the paid choice for review before you send a new draft. With **Continue incomplete turns** on, a running personal session can hand its unfinished request and recent conversation to OpenCode in the same terminal. OpenRouter can bill you without another confirmation.
 
-Fallback uses Mistral 5 Flash with Zero Data Retention. Vapor requires rates at or below $1 per million input tokens and $3 per million output tokens. If the model is unavailable or the next request won’t fit the allowance, Vapor waits.
+Fallback uses Mistral 5 Flash. Vapor requires Zero Data Retention and an endpoint that rules out keeping prompts for safety checks. Rates must be at or below $1 per million input tokens and $3 per million output tokens.
+
+Vapor checks subscription usage again before the first paid request. If a subscription recovers while OpenCode loads, Vapor cancels that request. If the model is unavailable or the next request won’t fit the allowance, Vapor waits.
+
+For automatic continuation, keep the system password store unlocked. Vapor skips the handoff if Keychain on macOS or Secret Service on Linux would need a password prompt.
 
 To stop automatic paid requests, choose **Off** under **Paid fallback**. This keeps your weekly limit. To change the limit from the terminal, run `vapor opencode budget 10` for ten US dollars a week. `vapor opencode budget off` removes the limit for manual starts and turns off paid fallback. Requests already sent can incur charges.
 

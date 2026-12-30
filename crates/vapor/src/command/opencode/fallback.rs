@@ -8,8 +8,10 @@
 use super::{Account, Cloud, Conversation, Target, broker, launch, saved_settings, task, wallet};
 use crate::approvals::ApprovalMode;
 use crate::client::VaporClient;
+use futures_util::future::BoxFuture;
 use std::path::{Path, PathBuf};
-use vapor_home::openrouter::launch::{Check, Selection};
+use std::sync::Arc;
+use vapor_home::openrouter::launch::Selection;
 use vapor_os::secrets::openrouter::Login;
 use vapor_proto::{AccountId, AccountRecord, HandoffBundle, HostId, ProviderKind};
 use vapor_providers::{
@@ -73,9 +75,27 @@ pub(crate) fn exhausted(
     }) && at_limit::subscriptions_exhausted(local, now)
 }
 
+/// [limit.other-client] The same live check runs at launch and before the
+/// first billable request, even if loading OpenCode takes a while.
+pub(super) type Limits =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<VaporClient, String>> + Send + Sync>;
+
+pub(super) fn limits(home: &Path, origin: Option<AccountId>) -> Limits {
+    let home = home.to_owned();
+    Arc::new(move || {
+        let home = home.clone();
+        let origin = origin.clone();
+        Box::pin(async move {
+            let client = VaporClient::local_from_env()?;
+            recheck(&home, &client, origin.as_ref()).await?;
+            Ok(client)
+        })
+    })
+}
+
 // The fallback file for a disconnected daemon may omit a new login.
 // Require the local daemon itself to confirm all three limits.
-pub(super) async fn recheck(
+async fn recheck(
     home: &Path,
     client: &VaporClient,
     origin: Option<&AccountId>,
@@ -83,6 +103,7 @@ pub(super) async fn recheck(
     let saved = saved_settings(Some(home));
     if saved.switch_logins == Some(false)
         || saved.other_clients == Some(false)
+        || origin.is_some() && saved.continue_turns == Some(false)
         || client.session_access_endpoint().is_none()
     {
         return Err(CHANGED.into());
@@ -98,19 +119,14 @@ pub(super) async fn recheck(
 pub(crate) async fn prepare(request: Request) -> Result<Ready, String> {
     super::require_terminal()?;
     let home = super::home()?;
-    let client = VaporClient::local_from_env()?;
     // Check consent before even looking up the saved connection.
     let wallet = wallet::Wallet::for_home(&home)?;
     if !wallet.snapshot()?.may_fallback() || wallet.busy()? {
         return Err(CHANGED.into());
     }
-    let (account, login) = launch::connected(Check::Preview)?;
-    let origin = request.origin.clone();
-    prepare_with(request, &home, account, login, async {
-        recheck(&home, &client, Some(&origin)).await?;
-        Ok(client)
-    })
-    .await
+    let (account, login) = launch::for_handoff()?;
+    let confirm = limits(&home, Some(request.origin.clone()));
+    prepare_with(request, &home, account, login, confirm).await
 }
 
 pub(super) async fn prepare_with(
@@ -118,7 +134,7 @@ pub(super) async fn prepare_with(
     home: &Path,
     account: Account,
     login: Login,
-    confirm_limits: impl Future<Output = Result<VaporClient, String>>,
+    confirm_limits: Limits,
 ) -> Result<Ready, String> {
     let cwd = Path::new(&request.cwd);
     if !cwd.is_absolute() || std::env::current_dir().ok().as_deref() != Some(cwd) {
@@ -162,7 +178,7 @@ pub(super) async fn prepare_with(
         prompt: Some(handoff.prompt(&request.cwd)),
     });
     let target = Target::Cloud(Cloud {
-        fallback: true,
+        fallback: Some(confirm_limits.clone()),
         router: account.router,
         wallet: account.wallet.clone(),
         login,
@@ -172,7 +188,7 @@ pub(super) async fn prepare_with(
         zdr: true,
     });
     let server = broker::prepare(home, profile, target, policy).await?;
-    let client = confirm_limits.await?;
+    let client = confirm_limits().await?;
     crate::command::connection_session::check_unbound(home, None, &[])?;
     let latest = account.wallet.snapshot()?;
     if checkout != vapor_os::paths::checkout_identity(cwd)

@@ -5101,6 +5101,55 @@ fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enable
     );
 }
 
+// [screen.select] [screen.guard] [limit.other-client] A paste belongs to the
+// amount, even during review. Enter must never send it to a client.
+#[test]
+fn the_weekly_limit_keeps_a_paste_out_of_the_prompt() {
+    use vapor_proto::home::{DefaultEdit, PaidFallback};
+    for (cols, rows) in [(40, 12), (60, 24), (120, 32)] {
+        let mut home = sample::quiet();
+        home.choices.paid_fallback = Some(PaidFallback {
+            enabled: false,
+            weekly: None,
+            revision: [1; 32],
+        });
+        let mut screen = opened(home, true, cols, rows);
+        screen.input(Input::Paste("Keep my draft".into()), 1_000);
+        let mut ms = 1_000;
+        let key = |screen: &mut Screen, ms: &mut u64, code| {
+            screen.frame();
+            screen.shown(*ms);
+            *ms += 500;
+            press(screen, code, *ms)
+        };
+        for code in [Code::F4, Code::Char('n'), Code::Home]
+            .into_iter()
+            .chain([Code::Down; 5])
+            .chain([Code::Enter])
+        {
+            assert!(key(&mut screen, &mut ms, code).is_empty());
+        }
+        for amount in ["$7.25", "5.00"] {
+            screen.input(Input::Paste(amount.into()), ms + 100);
+            assert_eq!(draft(&screen), "Keep my draft", "{}", text(&mut screen));
+            assert!(key(&mut screen, &mut ms, Code::Enter).is_empty());
+            let shown = text(&mut screen);
+            assert!(
+                shown.contains("Set weekly limit") && shown.contains(amount),
+                "{shown}"
+            );
+        }
+        let save = key(&mut screen, &mut ms, Code::Enter);
+        assert!(matches!(
+            save.as_slice(),
+            [Effect::Ask(_, HomeRequest::ChangeDefault {
+                edit: DefaultEdit::WeeklyAllowance {amount,..}, ..
+            })] if amount=="5.00"
+        ));
+        assert_eq!(draft(&screen), "Keep my draft");
+    }
+}
+
 // [settings.now] [limit.other-client] [screen.guard] [screen.widths]
 #[test]
 fn paid_fallback_shows_the_cap_and_automatic_spending_before_confirmation() {
