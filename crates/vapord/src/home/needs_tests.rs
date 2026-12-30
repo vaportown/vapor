@@ -2146,3 +2146,54 @@ async fn independent_questions_disappear_on_disconnect_and_cannot_exchange_answe
     assert_eq!(data, br#"["Phone"]"#);
     assert!(read(&state).is_empty());
 }
+
+// [shepherd.disk] A session can't submit a plan or change the person's schedule,
+// even with a copy of the local credential.
+#[tokio::test]
+async fn reclaim_requires_the_person_outside_a_session() {
+    use vapor_proto::reclaim::{Action, Project, Report};
+    let state = state();
+    session(&state, "s1").await;
+    let project = Project {
+        directory: "/checkout".into(),
+        idle_days: 7,
+    };
+    for action in [
+        Action::Preview {
+            project: project.clone(),
+        },
+        Action::Apply {
+            project: project.clone(),
+            plan: "a".repeat(64),
+        },
+        Action::Schedule {
+            project,
+            plan: "b".repeat(64),
+            below_bytes: 123,
+        },
+        Action::Pause { directory: None },
+        Action::Status,
+    ] {
+        let body = HomeRequest::Reclaim { action };
+        for peer in [wrapper(), Peer::Unknown] {
+            assert_eq!(
+                post(&state, peer, "person", ACT, &body).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    let body = HomeRequest::Reclaim {
+        action: Action::Status,
+    };
+    let (status, reply) = post(&state, OUTSIDE, "person", ACT, &body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<HomeReply>(&reply).unwrap(),
+        HomeReply::Reclaim {
+            report: Box::new(Report::Status {
+                schedules: vec![],
+                last_apply: None
+            })
+        }
+    );
+}

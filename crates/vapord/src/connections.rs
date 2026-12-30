@@ -28,6 +28,14 @@ use crate::tokens::Writer;
 pub(crate) struct Wrappers(Mutex<HashMap<String, (u32, String)>>);
 
 impl Wrappers {
+    /// A disk check must account for a wrapper whose task has ended. Leave
+    /// registrations alone and check process lifetimes outside the lock.
+    pub(crate) fn live_ids(&self) -> Option<std::collections::HashSet<String>> {
+        let mut known = self.0.lock().ok()?.clone();
+        known.retain(|_, (pid, birth)| runs(*pid, birth));
+        Some(known.into_keys().collect())
+    }
+
     /// The wrappers that run. One that ended is forgotten, because its number can belong to
     /// another program by now.
     fn running(&self) -> MutexGuard<'_, HashMap<String, (u32, String)>> {

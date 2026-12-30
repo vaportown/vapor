@@ -1819,12 +1819,12 @@ set -eu
 echo "$id" > ran
 project="$CLAUDE_CONFIG_DIR/projects/{slug}"
 session="$CLAUDE_CONFIG_DIR/sessions/$$.json"
+echo '{{"pid":'$$',"sessionId":"wrong","cwd":"{cwd}","status":"idle"}}' > "$session"
 now=$({STAMP})
 echo '{{"type":"user","message":{{"role":"user","content":"Finish the export."}}}}' > "$project/$id.jsonl"
 {exchange}
 echo '{{"type":"assistant","timestamp":"'"$now"'","sessionId":"'"$id"'","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","message":{{"model":"<synthetic>","content":"You have reached a usage limit."}}}}' >> "$project/$id.jsonl"
 echo '{{"type":"user","message":{{"role":"user","content":"Different session."}}}}' > "$project/other.jsonl"
-echo '{{"pid":'$$',"sessionId":"wrong","cwd":"{cwd}","status":"idle"}}' > "$session"
 cat '{idle}'
 sleep 0.7
 touch matched

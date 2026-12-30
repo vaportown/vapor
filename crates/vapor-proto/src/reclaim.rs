@@ -1,0 +1,118 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! Local, person-only requests. A preview grants no permission to delete.
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_DAYS: u16 = 7;
+pub const MAX_DAYS: u16 = 365;
+pub const HOUR: u64 = 3600;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Preview {
+        project: Project,
+    },
+    Apply {
+        project: Project,
+        plan: String,
+    },
+    Schedule {
+        project: Project,
+        plan: String,
+        below_bytes: u64,
+    },
+    Status,
+    Pause {
+        directory: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    pub directory: String,
+    pub idle_days: u16,
+}
+
+impl Project {
+    pub fn valid(&self) -> bool {
+        self.directory.starts_with('/')
+            && self.directory.len() <= 4096
+            && !self.directory.chars().any(char::is_control)
+            && (1..=MAX_DAYS).contains(&self.idle_days)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub project: Project,
+    /// The exact cache names the person saw. An update cannot add another.
+    pub caches: Vec<String>,
+    pub below_bytes: u64,
+    pub next_check_secs: u64,
+    pub last: Option<Run>,
+}
+
+impl Schedule {
+    /// A missing result is not permission to repeat a removal.
+    pub fn suspended(&self) -> bool {
+        self.last.as_ref().is_some_and(|run| {
+            run.caches
+                .iter()
+                .any(|c| matches!(c.outcome, Outcome::Removing | Outcome::Stopped))
+        })
+    }
+
+    pub fn due(&self, now: u64) -> bool {
+        self.next_check_secs <= now && !self.suspended()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Eligible,
+    Skipped,
+    Removing,
+    Removed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cache {
+    pub relative: String,
+    pub can_schedule: bool,
+    pub outcome: Outcome,
+    pub reason: Option<String>,
+    pub estimated_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub project: Project,
+    pub checked_at_secs: u64,
+    pub available_bytes: Option<u64>,
+    pub after_bytes: Option<u64>,
+    pub caches: Vec<Cache>,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Report {
+    Preview {
+        run: Run,
+        plan: Option<String>,
+    },
+    Apply {
+        run: Run,
+    },
+    Status {
+        schedules: Vec<Schedule>,
+        last_apply: Option<Run>,
+    },
+}
