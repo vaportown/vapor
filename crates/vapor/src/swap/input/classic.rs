@@ -96,6 +96,7 @@ pub(super) struct Draft {
     shortcut: Option<Shortcut>,
     /// The person closed the panel. A different dialog or turn cancels the paste.
     returning: Option<Instant>,
+    redrawing: Option<Instant>,
     working: bool,
     progress: u64,
     epoch: u64,
@@ -116,6 +117,7 @@ impl Draft {
         self.refused = false;
         self.shortcut = None;
         self.returning = None;
+        self.redrawing = None;
         self.discard_paste = self.paste.is_some();
     }
 
@@ -239,15 +241,24 @@ impl Draft {
             || (!self.working && working)
             || self
                 .returning
-                .is_some_and(|at| at.elapsed() >= RETURN_WINDOW);
+                .into_iter()
+                .chain(self.redrawing)
+                .any(|at| at.elapsed() >= RETURN_WINDOW);
         let mut editor = false;
-        if !changed && self.returning.is_some() && panel.is_none() {
+        if !changed && panel.is_none() && (self.returning.is_some() || self.holding()) {
             match destination(client, view) {
-                Destination::Redrawing => return false,
-                Destination::Editor => editor = true,
+                Destination::Redrawing => {
+                    // The panel itself can repaint before Esc. Keep the
+                    // words, but a shortcut needs a visible offer again.
+                    self.redrawing.get_or_insert_with(Instant::now);
+                    self.shortcut = None;
+                    return false;
+                }
+                Destination::Editor => editor = self.returning.is_some(),
                 Destination::Other => {}
             }
         }
+        self.redrawing = None;
         if changed || (!editor && (self.panel != panel || panel.is_none())) {
             self.clear();
             self.owner = Some(client.started);
@@ -274,6 +285,8 @@ impl Draft {
             Some("Draft refused. Ctrl+U to clear.")
         } else if self.returning.is_some() {
             Some("Waiting for the editor.")
+        } else if self.redrawing.is_some() {
+            None
         } else if self.holding() && self.panel.is_some() {
             Some("Esc to edit draft. Ctrl+U clears it.")
         } else if self.panel.is_some() {
@@ -286,6 +299,10 @@ impl Draft {
 
 /// Reject an intervening menu even if the same read ends at the expected editor.
 impl InputProgress {
+    pub(in crate::swap) fn watches_panel(&self) -> bool {
+        self.counts().panel.watches()
+    }
+
     pub(in crate::swap) fn absorb_panel(
         &self,
         client: &mut LivePty,
@@ -294,7 +311,7 @@ impl InputProgress {
     ) -> bool {
         let mut frames = 128;
         client.absorb_observing(chunk, answer, &mut |pty| {
-            if !self.counts().panel.watches() || pty.screen_erased() {
+            if !self.watches_panel() || pty.screen_erased() {
                 return;
             }
             if frames == 0 {

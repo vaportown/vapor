@@ -503,6 +503,40 @@ fn the_first_rows_of_a_redraw_cannot_discard_a_classic_draft() {
     assert_eq!(written.text(), "\x1ba draft");
 }
 
+// [queue.changed] A panel can repaint above the draft before the person presses Esc.
+#[test]
+fn a_classic_panel_can_redraw_while_holding_the_first_word() {
+    let (mut client, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut notice = renewal::SwitchNotice::new();
+    let mut sync = |client: &LivePty| {
+        router
+            .classic_panel(
+                client,
+                &ScreenView::read(client),
+                &mut notice,
+                &mut io::sink(),
+            )
+            .unwrap();
+    };
+    let panel = after_turn(100, ASIDE);
+    client.draw(panel.as_bytes());
+    sync(&client);
+    router.forward(b"f");
+    sync(&client);
+    let (top, rest) = panel.split_at(panel.find('\n').unwrap() + 1);
+    client.draw(top.as_bytes());
+    sync(&client);
+    router.forward(b"ix");
+    client.draw(rest.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "");
+    router.forward(b"\x1b");
+    client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "\x1bfix");
+}
+
 // [queue.changed] Neither a long pause nor Enter before seeing the shortcut is a choice.
 #[test]
 fn a_classic_panel_shortcut_needs_enter_after_the_offer() {
@@ -650,37 +684,55 @@ fn a_classic_draft_needs_the_same_editor_after_escape() {
 // [queue.changed] One read can replace a dialog before the next poll.
 #[test]
 fn a_dialog_and_an_editor_in_one_read_cancel_the_classic_draft() {
-    let (mut client, _reader, written, pace) = idle_handoff_client();
-    let router = InputRouter::new(Arc::clone(&client.writer));
-    let mut notice = renewal::SwitchNotice::new();
-    let mut approver = Approver::new(
-        crate::approvals::ApprovalMode::Off,
-        SessionId("s".into()),
-        pace,
-    );
-    let mut turns = LimitTurns::default();
-    client.draw(after_turn(100, ASIDE).as_bytes());
-    let view = ScreenView::read(&client);
-    router
-        .classic_panel(&client, &view, &mut notice, &mut io::sink())
-        .unwrap();
-    router.forward(b"hold this");
-    router.forward(b"\x1b");
-    turns.observe_screen(router.typing(), &view, &client, false);
-    let frames = held("", DIALOG, SERVER) + vapor_vt::samples::CLAUDE_IDLE;
-    client.reads.fetch_add(1, Ordering::Release);
-    turns.absorb_output(&mut client, frames.as_bytes(), false, &mut approver);
-    let view = ScreenView::read(&client);
-    assert!(view.at_empty_prompt);
-    router
-        .classic_panel(&client, &view, &mut notice, &mut io::sink())
-        .unwrap();
-    router.forward(b"\x1b");
-    router
-        .classic_panel(&client, &view, &mut notice, &mut io::sink())
-        .unwrap();
-    assert_eq!(written.text(), "\x1b\x1b");
-    assert!(!router.has_draft());
+    for prefix in ["", "\x1b[2J\x1b[H⏺ Done.\r\n", "\x1b[?2026h"] {
+        let (mut client, _reader, written, pace) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut approver = Approver::new(
+            crate::approvals::ApprovalMode::Off,
+            SessionId("s".into()),
+            pace,
+        );
+        let mut turns = LimitTurns::default();
+        client.draw(after_turn(100, ASIDE).as_bytes());
+        let view = ScreenView::read(&client);
+        router
+            .classic_panel(&client, &view, &mut notice, &mut io::sink())
+            .unwrap();
+        router.forward(b"hold this");
+        router.forward(b"\x1b");
+        if !prefix.is_empty() {
+            client.draw(prefix.as_bytes());
+            router
+                .classic_panel(
+                    &client,
+                    &ScreenView::read(&client),
+                    &mut notice,
+                    &mut io::sink(),
+                )
+                .unwrap();
+        }
+        let view = ScreenView::read(&client);
+        turns.observe_screen(router.typing(), &view, &client, false);
+        let mut frames = held("", DIALOG, SERVER);
+        if prefix == "\x1b[?2026h" {
+            frames.push_str("\x1b[?2026l");
+        }
+        frames.push_str(vapor_vt::samples::CLAUDE_IDLE);
+        client.reads.fetch_add(1, Ordering::Release);
+        turns.absorb_output(&mut client, frames.as_bytes(), false, &mut approver);
+        let view = ScreenView::read(&client);
+        assert!(view.at_empty_prompt);
+        router
+            .classic_panel(&client, &view, &mut notice, &mut io::sink())
+            .unwrap();
+        router.forward(b"\x1b");
+        router
+            .classic_panel(&client, &view, &mut notice, &mut io::sink())
+            .unwrap();
+        assert_eq!(written.text(), "\x1b\x1b", "{prefix:?}");
+        assert!(!router.has_draft());
+    }
 }
 
 #[test]

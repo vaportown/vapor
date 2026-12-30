@@ -44,8 +44,10 @@ impl LimitTurns {
         active: &LivePty,
         already_answered: bool,
     ) -> bool {
+        // A partial redraw can have no dialog at all. Keep observing while
+        // the router has a panel or is waiting for its editor to return.
         self.panel = (active.provider == ProviderKind::Claude
-            && view.dialog == Some(vapor_vt::ClientDialog::Other))
+            && before.router.input.watches_panel())
         .then(|| Arc::clone(&before.router.input));
         if before.read != self.seen {
             self.shortcut = None;
