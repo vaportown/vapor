@@ -894,6 +894,36 @@ fn escape_closes_only_the_words_that_somebody_saw() {
     }
 }
 
+// [queue.next]
+#[test]
+fn a_question_behind_closed_words_is_ready_for_its_answer() {
+    let turned = |needs: Vec<Need>| {
+        let mut pane = Pane::new(104, 39, needs);
+        pane.types(CTRL_Q);
+        pane
+    };
+    for need in [text("What should it be called?"), long(), colour()] {
+        let one = turned(vec![store(), need.clone()]);
+        // Here, words for another question already wait behind this one.
+        let mut two = turned(vec![folders(), store(), need.clone()]);
+        two.types("other words");
+        two.types(CTRL_Q);
+        two.set(vec![store(), need.clone()]);
+        two.types(CTRL_Q);
+        for mut pane in [one, two] {
+            pane.types("my words");
+            pane.set(vec![need.clone()]);
+            assert!(pane.text().contains("no longer"), "{}", pane.text());
+            assert!(pane.text().contains("my words"), "{}", pane.text());
+            pane.wait();
+            pane.types(ESC);
+            // It looks as for anybody who turns to it.
+            let other = turned(vec![need.clone()]);
+            assert_eq!(pane.below.print(), other.below.print(), "{}", pane.text());
+        }
+    }
+}
+
 // [screen.tap] [queue.person-answers]
 #[test]
 fn a_click_on_words_without_a_question_only_turns_somebody_to_them() {
@@ -915,12 +945,16 @@ fn back(answer: &str) -> (Pane, Vec<HomeRequest>) {
     let mut pane = Pane::new(104, 39, vec![store()]);
     pane.types(CTRL_Q);
     let asked = pane.types(&format!("{answer}\r"));
-    assert_eq!(asked.len(), 1);
+    comes_back(&mut pane, "Which store");
+    (pane, asked)
+}
+
+fn comes_back(pane: &mut Pane, question: &str) {
+    assert!(!pane.text().contains(question), "{}", pane.text());
     pane.below.tick(NOW + HIDE, pane.ms);
     pane.below.shown(pane.ms);
     pane.wait();
-    assert!(pane.text().contains("Which store"), "{}", pane.text());
-    (pane, asked)
+    assert!(pane.text().contains(question), "{}", pane.text());
 }
 
 // [queue.person-answers] [queue.answer-once]
@@ -1014,6 +1048,56 @@ fn each_reply_is_about_its_own_answer() {
             assert!(!pane.below.busy(), "{more:?} {own} {goes}: {text}");
         }
     }
+}
+
+// [queue.answer-once]
+#[test]
+fn an_answer_waits_for_the_daemon_also_in_an_open_field() {
+    let name = text("What should it be called?");
+    let again = format!("{CTRL_Q}{RIGHT}{RIGHT}\r");
+    // The field of a question that takes only words is always open.
+    for (need, opens) in [(name.clone(), ""), (name, CTRL_Q), (store(), &again)] {
+        for (taken, goes_first) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut pane = Pane::new(104, 39, vec![need.clone()]);
+            pane.types(CTRL_Q);
+            let asked = pane.types("ask Ann\r");
+            assert_eq!(asked, [answer(&need.id, Given::Text("ask Ann".into()))]);
+            comes_back(&mut pane, &need.text);
+            assert_eq!(pane.types(opens), []);
+            let reply = match taken {
+                true => HomeReply::Done,
+                false => refused(Refusal::Gone, "Already answered."),
+            };
+            if goes_first {
+                pane.set(Vec::new());
+                assert!(!pane.text().contains("ask Ann"), "{}", pane.text());
+            }
+            pane.hears(&asked[0], reply);
+            pane.set(Vec::new());
+            let text = pane.text();
+            assert_eq!(text.contains("ask Ann"), !taken, "{goes_first}: {text}");
+            assert_eq!(pane.below.busy(), !taken);
+        }
+    }
+}
+
+// [queue.answer-once] [queue.person-answers]
+#[test]
+fn words_sent_after_a_chosen_answer_stay_when_they_are_refused() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.types("ask Ann");
+    pane.types(ESC);
+    let chosen = pane.types(&format!("{LEFT}{LEFT}\r"));
+    assert_eq!(chosen, [answer("store", Given::One("0".into()))]);
+    comes_back(&mut pane, "Which store");
+    pane.types(CTRL_Q);
+    let words = pane.types(&format!("{RIGHT}{RIGHT}\r\r"));
+    assert_eq!(words, [answer("store", Given::Text("ask Ann".into()))]);
+    pane.hears(&chosen[0], HomeReply::Done);
+    pane.hears(&words[0], refused(Refusal::Gone, "Already answered."));
+    pane.set(Vec::new());
+    assert!(pane.text().contains("ask Ann"), "{}", pane.text());
 }
 
 // [queue.person-answers] [queue.answer-once]

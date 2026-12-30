@@ -160,6 +160,11 @@ impl Sent {
     fn awaits_text(&self) -> bool {
         !self.taken && matches!(self.given, Given::Text(_))
     }
+
+    /// Whether these words went out as this answer.
+    fn gave(&self, version: &(String, String), words: &str) -> bool {
+        matches!(self.given, Given::Text(_)) && self.version == *version && self.words == words
+    }
 }
 
 /// What somebody wrote for a question that is gone.
@@ -2414,7 +2419,12 @@ impl Part for Queue {
             }
             // Without any words, a field below a session would only stand in the way.
             let nothing = self.below && field.is_empty();
-            if keeps(self.below, at) && !nothing {
+            // A question that takes only words has its field open when nobody is there, too.
+            let went = |sent: &Sent| sent.gave(at, field.text());
+            if self.below && self.sent.iter().any(went) {
+                // The daemon's word decides about them.
+                self.written.insert(at.clone(), field);
+            } else if keeps(self.below, at) && !nothing {
                 let from = std::mem::take(&mut self.from);
                 self.finished.push_front(Left::new(from, field, at.clone()));
                 // Whoever was writing is at these words, whatever else is asked.
