@@ -120,12 +120,6 @@ impl Sessions {
         tiles::low(session, rows, cx)
     }
 
-    /// A text of a session, with the letters that the search found.
-    fn marks(&self, session: &Session, text: &str, kind: Text, tone: Tone) -> Vec<Piece> {
-        let line = self.searched(Marked::default(), session, text, kind);
-        line.pieces(tone, usize::MAX)
-    }
-
     /// The chapters of one session, the current one first.
     fn chapters_of<'a>(&'a self, session: &Session, home: &'a Home) -> Vec<&'a Chapter> {
         let all = home.chapters.iter().chain(&self.closed_chapters);
@@ -154,7 +148,7 @@ impl Sessions {
             At::Title | At::Summary => None,
         });
         let chapters = (&chapters[..], at.unwrap_or_default());
-        let mark = |text: &str, kind, tone| self.marks(session, text, kind, tone);
+        let mark = |text: &str, kind| self.searched(Marked::default(), session, text, kind);
         tiles::found(session, recent, chapters, home, cx, &mark)
     }
 }

@@ -205,6 +205,10 @@ pub trait Computer: Debug + Send + Sync {
     fn sign_in(&self, client: Client) -> Result<(), String>;
     /// Opens an installation guide or an issue draft in the person's browser.
     fn show_page(&self, program: Program) -> Result<(), String>;
+    /// Open the web address the person reviewed on the screen.
+    fn show_link(&self, _link: &crate::markdown::WebLink) -> Result<(), String> {
+        Err("This computer can’t open a browser.".into())
+    }
     /// This screen runs in Rex, and Rex has no key that goes to it.
     fn lacks_key(&self) -> bool;
     /// Adds that key to the person's settings for Rex.

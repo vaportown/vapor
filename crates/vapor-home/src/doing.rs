@@ -44,7 +44,7 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
             let mut left = pulls(session, live);
             if let (SessionState::Done, Some(end)) = (session.state, session.turn_end) {
                 if tiles::has_landing_summary(session) {
-                    left.push(words(&session.summary));
+                    left.push(words(&tiles::plain(&session.summary)));
                 }
                 let label =
                     Token::title(handoff(end).0, end.label(), end.label().width().min(LEAST));
@@ -52,7 +52,13 @@ pub(crate) fn line(session: &Session, live: &[Live], home: &Home, cx: &Cx, width
             } else {
                 let summary = tiles::summary(session, home);
                 if !summary.is_empty() {
-                    left.push(words(&summary));
+                    if left.is_empty()
+                        && let Some(line) =
+                            crate::markdown::preview(&summary, width.into(), 1, Tone::Dim).pop()
+                    {
+                        return line;
+                    }
+                    left.push(words(&tiles::plain(&summary)));
                 }
             }
             (left, Vec::new())

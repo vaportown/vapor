@@ -87,6 +87,123 @@ fn control(screen: &mut Screen, letter: char, ms: u64) -> Vec<Effect> {
     screen.effects()
 }
 
+// [sessions.chapters] [screen.widths] The reader and Done use different caches.
+#[test]
+fn markdown_answers_keep_the_same_words_and_weight_in_both_readers() {
+    let answer = "## Checks\n\n**Passed** on `main`.\n\n- [Review](https://github.com/demo/app/pull/42)\n- https://example.org/news\n\n```sh\necho '**raw**'\n```";
+    for cols in [40, 60, 80, 120, 240] {
+        let mut live = pinned(true, cols);
+        let mut done = finished_with(cols, answer);
+        live.home.recent.clone_from(&done.home.recent);
+        live.input(Input::Paste("Keep `my` draft".into()), 1_100);
+        for screen in [&mut live, &mut done] {
+            let rows = screen.rows;
+            let grid = Canvas::new(screen.frame(), rows, &Theme::default()).grid;
+            let shown = grid.text();
+            for words in [
+                "Checks",
+                "Passed",
+                "Review",
+                "#42",
+                "example.org/news",
+                "echo '**raw**'",
+            ] {
+                assert!(shown.contains(words), "{cols}: {words}\n{shown}");
+            }
+            for syntax in [
+                "## Checks",
+                "**Passed**",
+                "`main`",
+                "[Review]",
+                "https://github.com",
+                "https://example.org",
+                "```",
+            ] {
+                assert!(!shown.contains(syntax), "{cols}: {syntax}\n{shown}");
+            }
+            for bold in ["Checks", "Passed"] {
+                assert!(
+                    grid.runs()
+                        .iter()
+                        .any(|run| run.look.bold && run.text.contains(bold)),
+                    "{cols}: {bold}\n{shown}"
+                );
+            }
+        }
+        assert!(text(&mut live).contains("Keep `my` draft"));
+    }
+}
+
+// [sessions.chapters] [screen.widths]
+#[test]
+fn markdown_in_history_activity_and_the_summary_leaves_prompts_and_commands_alone() {
+    use vapor_proto::home::Chapter;
+    for cols in [40, 60, 80] {
+        let mut s = pinned(true, cols);
+        s.home.recent.clear();
+        s.home
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == "s0")
+            .unwrap()
+            .summary = "**Shipped** `v2`".into();
+        s.home.chapters = vec![Chapter {
+            session: "s0".into(),
+            number: 1,
+            title: "Release".into(),
+            summary: "All **tests** passed".into(),
+            at: sample::NOW,
+        }];
+        s.home.version += 1;
+        s.resize(cols, 42);
+        let latest = text(&mut s);
+        assert!(latest.contains("Shipped v2"), "{cols}\n{latest}");
+        let literal = "echo '**literal**' `pwd`";
+        let mut notes = vec![];
+        for (kind, words) in [
+            (MomentKind::Asked, "Keep `my question`"),
+            (MomentKind::Ran, literal),
+            (MomentKind::ReasoningSummary, "**Weighing** `a`"),
+            (MomentKind::Update, "Read [the guide](https://example.org)"),
+            (MomentKind::Said, "**Solved** in `test.rs`"),
+        ] {
+            notes.push(
+                serde_json::from_value(serde_json::json!({
+                    "kind":kind,"text":words, "at":sample::NOW
+                }))
+                .unwrap(),
+            );
+        }
+        s.home.recent.push(Recent {
+            session: "s0".into(),
+            seq: 214,
+            more: false,
+            moments: notes,
+        });
+        for (page, words) in [
+            (
+                "History",
+                &[
+                    "Shipped v2",
+                    "All tests passed",
+                    "Solved in test.rs",
+                    "Keep `my question`",
+                ][..],
+            ),
+            ("Activity", &["Weighing a", "Read the guide", literal][..]),
+            ("Latest", &["Solved in test.rs", "Keep `my question`"][..]),
+        ] {
+            let ms = s.ms + 1000;
+            press(&mut s, Code::Tab, ms);
+            let shown = text(&mut s);
+            for word in words {
+                assert!(shown.contains(word), "{cols} {page} {word}\n{shown}");
+            }
+            assert!(!shown.contains("https://"), "{cols} {page}\n{shown}");
+        }
+    }
+}
+
 // [sessions.open] [screen.widths] [screen.tap]
 #[test]
 fn archive_from_detail_closes_only_the_selected_session_without_opening_rex() {

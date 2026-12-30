@@ -15,6 +15,7 @@ use std::io::Read;
 use std::time::Duration;
 use vapor_core::missions::{findings, grouped};
 use vapor_core::usage_outlook::{clock, when};
+use vapor_home::markdown;
 use vapor_home::missions::doing;
 use vapor_home::view::age;
 use vapor_proto::home::{Effort, Family, MissionAct, MissionFuel, Secs, SessionState};
@@ -1279,7 +1280,7 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
     }
     lines.extend(used(mission.limit, shown.fuel));
     if !mission.status_line.is_empty() {
-        lines.push(mission.status_line.clone());
+        lines.push(markdown::report(&mission.status_line));
     }
     if !shown.findings.is_empty() {
         lines.extend([String::new(), "Findings".into()]);
@@ -1308,7 +1309,7 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
                 item.title,
                 findings::label(item.state)
             ));
-            lines.push(format!("    {}", item.detail));
+            lines.push(format!("    {}", markdown::report(&item.detail)));
         }
     }
     if !shown.workers.is_empty() {
@@ -1391,7 +1392,18 @@ fn entry(entry: &Entry, mission: &str, now: Secs) -> String {
     if entry.kind == EntryKind::Brief {
         return head;
     }
-    let text = entry.text.lines().map(|line| format!("\n     {line}"));
+    let prose;
+    let message = if matches!(
+        entry.author,
+        vapor_proto::missions::Author::Person | vapor_proto::missions::Author::Vapor
+    ) || entry.kind == EntryKind::Answer
+    {
+        &entry.text
+    } else {
+        prose = markdown::report(&entry.text);
+        &prose
+    };
+    let text = message.lines().map(|line| format!("\n     {line}"));
     format!("{head}{}", text.collect::<String>())
 }
 

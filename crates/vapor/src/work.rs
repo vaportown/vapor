@@ -366,9 +366,12 @@ fn render(report: &Report, details: bool) -> String {
         card.title,
         card.owner.key()
     ));
-    line(format!("  {}", card.status));
+    line(format!("  {}", vapor_home::markdown::report(&card.status)));
     if !card.next.is_empty() {
-        line(format!("  Next  {}", card.next));
+        line(format!(
+            "  Next  {}",
+            vapor_home::markdown::report(&card.next)
+        ));
     }
     if !record.open()
         && let Some(goal) = &record.until
@@ -399,7 +402,10 @@ fn render(report: &Report, details: bool) -> String {
         }
         line(format!("  Updated  {}", rfc3339(record.updated)));
         if record.next != card.next {
-            line(format!("  Planned  {}", record.next));
+            line(format!(
+                "  Planned  {}",
+                vapor_home::markdown::report(&record.next)
+            ));
         }
         if let Some(wait) = &record.wait {
             line(format!("  Waiting  {wait}"));
@@ -423,7 +429,10 @@ fn render(report: &Report, details: bool) -> String {
                 } else {
                     "Changes requested"
                 };
-                line(format!("  {verdict}  {}", review.finding));
+                line(format!(
+                    "  {verdict}  {}",
+                    vapor_home::markdown::report(&review.finding)
+                ));
             } else if record.key.is_empty()
                 && record.open()
                 && vapor_core::landing::valid_sha(&target.head)

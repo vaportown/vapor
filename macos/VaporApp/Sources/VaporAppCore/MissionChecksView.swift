@@ -447,6 +447,76 @@ extension MissionSummary.ReportPause {
     }
 }
 
+/// Status cards and banners show captions. Only Home offers actions on links.
+func reportText(_ source: String) -> AttributedString {
+    guard let text = try? AttributedString(markdown: source) else { return AttributedString(source) }
+    var result = AttributedString()
+    var previous: PresentationIntent?
+    for (link, block, range) in text.runs[\.link, \.presentationIntent] {
+        if block != previous {
+            previous = block
+            var separator = "\n", marker = ""
+            var ordered = false
+            for component in (block?.components ?? []).reversed() {
+                switch component.kind {
+                case .tableCell(let column) where column > 0: separator = " │ "
+                case .orderedList: ordered = true
+                case .unorderedList: ordered = false
+                case .listItem(let n): marker = ordered ? "\(n). " : "• "
+                case .blockQuote: marker = "│ "
+                default: break
+                }
+            }
+            if !result.characters.isEmpty { result += AttributedString(separator) }
+            result += AttributedString(marker)
+        }
+        var span = AttributedString()
+        for run in text[range].runs {
+            var inline = run.inlinePresentationIntent ?? []
+            var words = String(text[run.range].characters)
+            switch block?.components.first?.kind {
+            case .header: inline.insert(.stronglyEmphasized)
+            case .codeBlock:
+                inline.insert(.code)
+                if words.hasSuffix("\n") { words.removeLast() }
+            default: break
+            }
+            if inline.contains(.softBreak) || inline.contains(.lineBreak) { words = "\n" }
+            var styled = AttributedString(words)
+            styled.inlinePresentationIntent = inline
+            span += styled
+        }
+        result += link.map { reportCaption(span, $0) } ?? span
+    }
+    return result
+}
+
+private func reportCaption(_ caption: AttributedString, _ url: URL) -> AttributedString {
+    let label = String(caption.characters)
+    guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+          url.user == nil, url.password == nil, let host = url.host else { return caption }
+    let raw = label == url.absoluteString
+    let path = url.pathComponents
+    if scheme == "https", host.lowercased() == "github.com", url.port == nil, path.count >= 5,
+       path[3] == "pull", let number = UInt64(path[4]), number > 0 {
+        if raw { return AttributedString("\(path[1])/\(path[2])#\(number)") }
+        let pattern = "#\(number)(?![0-9])"
+        if label != "PR \(number)", label.range(of: pattern, options: .regularExpression) == nil {
+            return caption + AttributedString(" #\(number)")
+        }
+    }
+    guard raw else { return caption }
+    let site = (scheme == "http" ? "http://" : "") + host + (url.port.map { ":\($0)" } ?? "")
+    let pathText = url.path(percentEncoded: true)
+    var shown = site + (pathText == "/" ? "" : pathText)
+    if shown.count > 48, site.count + 9 <= 48, let last = pathText.split(separator: "/").last {
+        shown = "\(site)/…/\(last)"
+    }
+    if url.query != nil || url.fragment != nil { shown.append("…") }
+    if site.count + 9 <= 48, shown.count > 48 { shown = String(shown.prefix(47)) + "…" }
+    return AttributedString(shown)
+}
+
 struct MissionRequirementCard: View {
     let mission: MissionSummary
     let checks: MissionSummary.Checks
@@ -515,7 +585,7 @@ struct MissionRequirementCard: View {
             }
 
             if !mission.status.isEmpty {
-                Text(mission.status)
+                Text(reportText(mission.status))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

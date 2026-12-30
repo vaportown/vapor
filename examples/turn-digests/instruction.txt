@@ -1,5 +1,10 @@
-Return one JSON object with seven fields. Each title and summary must fit
-both limits and use one nonempty line.
+Return only one JSON object with seven fields and no code fences.
+Each title and summary must fit both limits on one nonempty line,
+including markup. Keep titles unformatted.
+
+Use inline Markdown in turn_summary, chapter_summary, and
+finalized_chapter.summary. Use **bold** for a key result or blocker and
+backticks for `code`. Keep PR numbers when given. Omit URLs.
 
 Compare the request with current_chapter. Continue for a follow-up about
 the same work, including a detail in the result, its status, verification,

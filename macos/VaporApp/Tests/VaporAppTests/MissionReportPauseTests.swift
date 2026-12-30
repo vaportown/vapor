@@ -49,6 +49,40 @@ final class MissionReportPauseTests: XCTestCase {
         XCTAssertEqual(report, try mission(state: "done", findings: #"[{"unexpected":1}]"#))
     }
 
+    func testMissionStatusKeepsFormattingWithoutLinkOrImageActions() {
+        let status = reportText("**Built** *on* `main`.\n[Details](https://example.org/report)")
+        XCTAssertEqual(String(status.characters), "Built on main.\nDetails")
+        XCTAssertTrue(status.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
+        XCTAssertTrue(status.runs.contains { $0.inlinePresentationIntent?.contains(.emphasized) == true })
+        XCTAssertTrue(status.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
+        XCTAssertTrue(status.runs.allSatisfy { $0.link == nil })
+
+        let media = reportText("[File](file:///tmp/report) ![Chart](https://example.org/chart.png)")
+        XCTAssertTrue(media.runs.allSatisfy { $0.link == nil && $0.imageURL == nil })
+        XCTAssertFalse(String(media.characters).contains("example.org"))
+        XCTAssertEqual(String(reportText("`**literal**` and **unfinished").characters), "**literal** and **unfinished")
+
+        let report = reportText("""
+        ## Checks
+
+        - [Review](https://github.com/demo/app/pull/42/files)
+        - https://example.org/notes?version=2
+
+        ```sh
+        echo '**raw**'
+        ```
+        """)
+        XCTAssertEqual(String(report.characters), "Checks\n• Review #42\n• example.org/notes…\necho '**raw**'")
+        XCTAssertTrue(report.runs.allSatisfy { $0.link == nil && $0.imageURL == nil })
+        let url = "https://github.com/demo/app/pull/42"
+        let named = reportText("[**Review** `main`](\(url)) and [#420](\(url))")
+        XCTAssertEqual(String(named.characters), "Review main #42 and #420 #42")
+        let local = reportText("http://127.0.0.1:8080/report?view=details#checks")
+        XCTAssertEqual(String(local.characters), "http://127.0.0.1:8080/report…")
+        let long = reportText("https://example.org/long/path/that/goes/on/through/several/parts/test.rs")
+        XCTAssertEqual(String(long.characters), "example.org/…/test.rs")
+    }
+
     func testUnknownOrMalformedPauseKeepsTheOrdinaryCard() throws {
         let ordinary = try mission()
         XCTAssertNil(ordinary.reportPause)

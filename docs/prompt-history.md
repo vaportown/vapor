@@ -21,6 +21,10 @@ An idle session keeps its pane open. **Landing** means Vapor is watching a pull 
 
 Tap a live session or press Enter to read the latest answer. Scroll with the wheel, Page Up, or Page Down. Tab switches between the answer, history, and activity. Press Esc to go back. Each session keeps its draft until you close Vapor.
 
+Answers, updates, and summaries show Markdown in the terminal, menu bar, and app window. Code blocks keep their contents. A GitHub pull request shows its number, and a long web address can show just the site and part of the path.
+
+Click an underlined link to see its full address. From the reader, Ctrl+P shows the first link on screen. Tab and Shift+Tab move between links. Press Enter to open the address, Ctrl+C to copy it, or Esc to return to your draft. Vapor contacts no site when it draws a link.
+
 Type a reply and press Enter. At an idle prompt, the agent receives it on its next poll. While the agent works, Enter queues the reply for the next turn. Choose **Steer** to change the current Codex turn when it offers that action. Choose **Review request** to answer a pending question under **Needs you**.
 
 Use one line of up to 500 UTF-8 bytes. Press Ctrl+R to open the pane in Rex for longer messages, commands, or text containing `@`. If delivery is uncertain, choose **Check** to look up the same message before writing another one.

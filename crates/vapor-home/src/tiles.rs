@@ -14,6 +14,8 @@
 use crate::ends;
 use crate::find::{self, Marked};
 use crate::fit::{self, Token};
+use crate::markdown;
+pub(crate) use crate::markdown::plain;
 use crate::picker::{self, short};
 use crate::view::{
     self, CellWidth, Cx, Ground, Head, Join, Line, Piece, Tap, Tone, age, cut, flow,
@@ -44,7 +46,7 @@ const AGE: usize = 8;
 const LONG: usize = 6;
 
 /// Puts a text into pieces, such as with the letters that a search found.
-pub(crate) type Mark<'a> = dyn Fn(&str, Text, Tone) -> Vec<Piece> + 'a;
+pub(crate) type Mark<'a> = dyn Fn(&str, Text) -> Marked + 'a;
 
 /// A session among the others, in at most `cx.rows` rows.
 pub fn tile(session: &Session, recent: Option<&Recent>, home: &Home, cx: &Cx) -> Vec<Line> {
@@ -263,7 +265,7 @@ pub fn preview(
     home: &Home,
     cx: &Cx,
 ) -> Vec<Line> {
-    let plain = |text: &str, _: Text, tone: Tone| vec![Piece::new(tone, text)];
+    let plain = |text: &str, _: Text| Marked::default().plain(text);
     let name = begin(&session.title, under(cx).saturating_sub(AGE), 3, 0);
     let mut name = joined(Tone::Title, name);
     let mut title = title(session, name.next().unwrap_or_default().left, home, cx);
@@ -287,9 +289,9 @@ pub(crate) fn found(
     if session.title.width() > headroom(session, home, cx) {
         name = begin(&session.title, under(cx), 3, 0);
     }
-    let name = name
-        .iter()
-        .map(|(text, join)| row(mark(text, Text::Title, Tone::Title)).joined(*join));
+    let name = name.iter().map(|(text, join)| {
+        row(mark(text, Text::Title).pieces(Tone::Title, usize::MAX)).joined(*join)
+    });
     about(name.collect(), session, recent, chapters, home, cx, mark)
 }
 
@@ -346,8 +348,7 @@ fn about(
                     || !session.summary.ends_with(&chapters[0].summary))
             {
                 chapter.push(Line::heading("", "Latest summary"));
-                let summary = begin(&session.summary, under(cx), 2, 0);
-                chapter.extend(joined(Tone::Text, summary));
+                chapter.extend(prose(&session.summary, under(cx), 2, Tone::Text));
             }
             chapter
         }
@@ -444,7 +445,10 @@ pub fn record(moments: &[Moment], width: u16, most: usize, more: bool) -> Vec<Li
     }
     let before = &moments[first.saturating_sub(free.saturating_sub(1))..first];
     if !before.is_empty() {
-        let mut part: Vec<_> = before.iter().map(|m| one_row(m, Tone::Text)).collect();
+        let mut part: Vec<_> = before
+            .iter()
+            .map(|m| one_row(m, width, Tone::Text))
+            .collect();
         part.push(Line::blank());
         parts.push(part);
     }
@@ -470,7 +474,10 @@ pub(crate) fn has_landing_summary(session: &Session) -> bool {
 pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
     match session.state {
         SessionState::NeedsYou => {
-            let text = need(session, home).map_or(&*session.summary, |need| &need.text);
+            let Some(need) = need(session, home) else {
+                return plain(&session.summary);
+            };
+            let text = &need.text;
             text.split_whitespace().collect::<Vec<_>>().join(" ")
         }
         SessionState::WaitingForUsage { until } => match until.filter(|at| *at > cx.now) {
@@ -481,13 +488,12 @@ pub fn doing(session: &Session, home: &Home, cx: &Cx) -> String {
             None => "No usage left.".into(),
         },
         SessionState::Done if has_landing_summary(session) => {
-            format!("Landing · {}", session.summary)
+            format!("Landing · {}", plain(&session.summary))
         }
-        SessionState::Done => session.turn_end.map_or_else(
-            || summary(session, home).into_owned(),
-            |end| end.label().into(),
-        ),
-        _ => summary(session, home).into_owned(),
+        SessionState::Done => session
+            .turn_end
+            .map_or_else(|| plain(&summary(session, home)), |end| end.label().into()),
+        _ => plain(&summary(session, home)),
     }
 }
 
@@ -741,6 +747,12 @@ pub(crate) fn subtitle(
     tone: Tone,
 ) -> Vec<Line> {
     let need = need(session, home).filter(|need| need.kind == NeedKind::Permission);
+    if !current_subtitle(session) {
+        return markdown::excerpt(&summary(session, home), under(cx), most, tone)
+            .into_iter()
+            .map(|line| Line { indent: 2, ..line })
+            .collect();
+    }
     let rows = match need {
         Some(need) if session.state == SessionState::NeedsYou => {
             begin(&need.text, under(cx), most, 4)
@@ -784,87 +796,6 @@ pub(crate) fn begin(text: &str, width: usize, most: usize, hang: usize) -> Vec<(
         }
     }
     rows
-}
-
-/// An agent writes Markdown. This leaves out the signs around bold words and code, before a
-/// heading, around the cells of a table, and at the ends of a block of code, the address of a
-/// link, and lines that only draw a line.
-pub(crate) fn plain(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut block = false;
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            block = !block;
-            continue;
-        }
-        let drawn = line.contains("--") && line.chars().all(|c| "|-: ".contains(c));
-        let second = line.trim().is_empty() && (out.is_empty() || out.ends_with("\n\n"));
-        if block {
-            out.push_str(line);
-        } else if drawn || second {
-            continue;
-        } else {
-            let heading = line.trim_start_matches('#').strip_prefix(' ');
-            let heading = heading.filter(|_| line.starts_with('#'));
-            unmark(&cells(heading.unwrap_or(line)), &mut out);
-        }
-        out.push('\n');
-    }
-    out.truncate(out.trim_end().len());
-    out
-}
-
-/// The words in a row of a table, or the line as it is.
-fn cells(line: &str) -> Cow<'_, str> {
-    let row = line.trim().strip_prefix('|');
-    let Some(row) = row.and_then(|row| row.strip_suffix('|')) else {
-        return line.into();
-    };
-    let cells = row.split('|').map(str::trim);
-    let cells: Vec<_> = cells.filter(|cell| !cell.is_empty()).collect();
-    cells.join("   ").into()
-}
-
-/// The words of the link that `text` starts with, and what follows it.
-fn link(text: &str) -> Option<(&str, &str)> {
-    let (words, rest) = text.strip_prefix('[')?.split_once("](")?;
-    let (address, rest) = rest.split_once(')')?;
-    let link = !words.contains(['[', ']']) && !address.contains(char::is_whitespace);
-    link.then_some((words, rest))
-}
-
-/// Adds a line without the signs around bold words and code, and without the addresses of
-/// its links.
-fn unmark(line: &str, out: &mut String) {
-    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    let space = |c: Option<char>| c.is_none_or(char::is_whitespace);
-    let (mut code, mut before) = (false, None);
-    let mut rest = line;
-    while let Some(c) = rest.chars().next() {
-        let bold = rest.strip_prefix("**").filter(|tail| {
-            // `src/**/*.rs` and `2**3` have two stars, too.
-            let after = tail.chars().next();
-            let path = [before, after].contains(&Some('/'));
-            let inside = word(before) && word(after) || space(before) && space(after);
-            !code && !path && !inside
-        });
-        if let Some(tail) = bold {
-            (rest, before) = (tail, Some('*'));
-            continue;
-        }
-        // `handlers[0](event)` is no link.
-        if let Some((words, tail)) = link(rest).filter(|_| !code && !word(before)) {
-            unmark(words, out);
-            (rest, before) = (tail, Some(')'));
-            continue;
-        }
-        if c == '`' {
-            code = !code;
-        } else {
-            out.push(c);
-        }
-        (rest, before) = (&rest[c.len_utf8()..], Some(c));
-    }
 }
 
 // ---- Moments ----
@@ -963,18 +894,21 @@ fn a_refused_or_failed_tool_names_the_target_in_the_tile_and_preview() {
 }
 
 /// A moment in one row.
-fn one_row(moment: &Moment, ink: Tone) -> Line {
+fn one_row(moment: &Moment, width: usize, ink: Tone) -> Line {
     if let Some((verb, target)) = skipped_tool(moment) {
         let target = target.lines().next().unwrap_or_default();
         return words(ink, format!("{verb} {target}"));
+    }
+    if matches!(
+        moment.kind,
+        MomentKind::Said | MomentKind::Update | MomentKind::ReasoningSummary
+    ) {
+        return prose(&moment.text, width, 1, ink).pop().unwrap_or_default();
     }
     let mut lines = moment.text.lines();
     let mut text = lines.next().unwrap_or_default().to_owned();
     if lines.next().is_some() {
         text.push('…');
-    }
-    if matches!(moment.kind, MomentKind::Said | MomentKind::Update) {
-        return words(ink, plain(&text));
     }
     // Among many tiles, red is for the ones that need someone.
     step(verb(moment), ink, text).right(outcome(moment, Tone::Dim))
@@ -982,10 +916,14 @@ fn one_row(moment: &Moment, ink: Tone) -> Line {
 
 /// The first rows of what an agent said.
 fn said(moment: &Moment, width: usize, most: usize, ink: Tone) -> Vec<Line> {
-    // An agent can write pages, and a tile is drawn often. Nobody sees more of them than this.
-    let near = moment.text.chars().take(4 * width * most);
-    let near = plain(&near.collect::<String>());
-    joined(ink, begin(&near, width, most, 0)).collect()
+    prose(&moment.text, width, most, ink)
+}
+
+pub(crate) fn prose(text: &str, width: usize, most: usize, tone: Tone) -> Vec<Line> {
+    markdown::preview(text, width, most, tone)
+        .into_iter()
+        .map(|line| Line { indent: 2, ..line })
+        .collect()
 }
 
 /// The rows of a text under a title.
@@ -1015,7 +953,7 @@ fn gist(moments: &[Moment], width: usize, most: usize, height: usize, ink: Tone)
     if steps > 0 {
         rows.extend(std::iter::repeat_n(Line::blank(), gap));
         let steps = &since[since.len() - steps..];
-        rows.extend(steps.iter().map(|m| one_row(m, ink)));
+        rows.extend(steps.iter().map(|m| one_row(m, width, ink)));
         rows.extend(newest.map(|line| step("", Tone::Dim, line.text.trim())));
     }
     rows
@@ -1027,7 +965,10 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
         let rows = begin(&format!("{verb} {target}"), width, LONG, 0);
         return (joined(Tone::Text, rows).collect(), 0);
     }
-    if matches!(moment.kind, MomentKind::Said | MomentKind::Update) {
+    if matches!(
+        moment.kind,
+        MomentKind::Said | MomentKind::Update | MomentKind::ReasoningSummary
+    ) {
         let mut rows = Vec::new();
         // Keep a model hint in the reader. It cannot interrupt work or add a reply action.
         if moment.kind == MomentKind::Said
@@ -1035,10 +976,18 @@ fn told(moment: &Moment, width: usize) -> (Vec<Line>, usize) {
         {
             rows.push(words(
                 Tone::Dim,
-                cut(&format!("Possible question · {ask}"), width),
+                cut(&format!("Possible question · {}", plain(ask)), width),
             ));
         }
-        rows.extend(joined(Tone::Text, flow(&plain(&moment.text), width, 0)));
+        rows.extend(
+            markdown::lines(&moment.text, width)
+                .into_iter()
+                .map(|line| Line { indent: 2, ..line }),
+        );
+        // Even an empty answer has a place in the sequence of steps.
+        if rows.is_empty() {
+            rows.push(words(Tone::Text, ""));
+        }
         return (rows, 0);
     }
     let hang = if moment.kind == MomentKind::Ran { 4 } else { 0 };
@@ -1415,22 +1364,22 @@ fn newest(chapters: &[&Chapter], cx: &Cx, mark: &Mark<'_>) -> (Vec<Line>, usize)
     let mut rows = Vec::new();
     for (i, chapter) in chapters.iter().enumerate() {
         let number = format!("{:>digits$}  ", chapter.number);
-        let mut title = row(mark(&chapter.title, Text::Title, Tone::Text));
+        let mut title = row(mark(&chapter.title, Text::Title).pieces(Tone::Text, usize::MAX));
         title.left.insert(0, Piece::new(Tone::Dim, number));
         title.label = 1;
         title.right = vec![Piece::new(Tone::Dim, age(cx.now, chapter.at))];
         // The first one is what the session works on.
         let tone = if i == 0 { Tone::Text } else { Tone::Dim };
         let width = under(cx).saturating_sub(digits + 2);
-        let summary = begin(&chapter.summary, width, 3, 0);
+        let summary = markdown::preview(&chapter.summary, width, 3, tone);
         if i > 0 && rows.len() + 1 + summary.len() > most {
             return (rows, i);
         }
         rows.push(title);
-        rows.extend(summary.iter().map(|(text, join)| Line {
-            indent: (digits + 4) as u16,
-            join: *join,
-            ..row(mark(text, Text::Summary, tone))
+        rows.extend(summary.into_iter().map(|mut line| {
+            line.indent = (digits + 4) as u16;
+            mark(&line.text(), Text::Summary).highlight(&mut line.left);
+            line
         }));
     }
     (rows, chapters.len())

@@ -211,7 +211,14 @@ public final class NotificationCoordinator {
         }
 
         let privatePrompt = need.kind == .checkSession || need.seen.hasPrefix("question-")
-        var summary = privatePrompt ? subtitle : compactSingleLine(need.text)
+        var summary: String
+        if privatePrompt {
+            summary = subtitle
+        } else if !need.care, !need.unchecked, need.kind == .missionResult || need.kind == .review {
+            summary = compactSingleLine(String(reportText(need.text).characters))
+        } else {
+            summary = compactSingleLine(need.text)
+        }
         if let held = need.held?.trimmingCharacters(in: .whitespacesAndNewlines),
            !held.isEmpty,
            !summary.localizedCaseInsensitiveContains(held)

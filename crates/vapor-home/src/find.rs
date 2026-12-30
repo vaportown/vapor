@@ -206,6 +206,30 @@ impl Marked {
         row
     }
 
+    /// Highlight a formatted row without replacing its emphasis or link targets
+    /// on either side of the match. A match can cross multiple pieces.
+    pub(crate) fn highlight(&self, pieces: &mut Vec<Piece>) {
+        if self.marks.is_empty() {
+            return;
+        }
+        let mut at = 0;
+        for piece in std::mem::take(pieces) {
+            let Piece::Text { text, tone, tap } = piece else {
+                pieces.push(piece);
+                continue;
+            };
+            let next = at + text.len();
+            debug_assert_eq!(self.text.get(at..next), Some(text.as_str()));
+            for mut part in self.between(at..next, tone) {
+                if let Piece::Text { tap: target, .. } = &mut part {
+                    target.clone_from(&tap);
+                }
+                pieces.push(part);
+            }
+            at = next;
+        }
+    }
+
     /// A part of the line in pieces.
     fn between(&self, part: Range<usize>, tone: Tone) -> Vec<Piece> {
         let mut pieces = Vec::new();

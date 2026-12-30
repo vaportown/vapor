@@ -12,8 +12,8 @@
 use super::{GONE, Item, NONE, OUTSIDE, Row, Sessions, Show};
 use crate::find::{Chapters, Marked};
 use crate::fit::{self, Token};
-use crate::view::{CellWidth, Cx, Join, Line, Piece, Stick, Tap, Tone, cut, flow};
-use crate::{doing, tiles};
+use crate::view::{CellWidth, Cx, Line, Piece, Stick, Tap, Tone, cut};
+use crate::{doing, markdown, tiles};
 use std::collections::HashMap;
 use vapor_core::find::{At, How, Text};
 use vapor_core::usage_outlook::short;
@@ -505,9 +505,19 @@ impl Sessions {
                     line = self.searched(line, session, &chapter.title, Text::Title);
                 }
                 let line = line.plain(". ");
-                Some(self.searched(line, session, &chapter.summary, Text::Summary))
+                Some(self.searched(
+                    line,
+                    session,
+                    &markdown::plain(&chapter.summary),
+                    Text::Summary,
+                ))
             }
-            At::Summary => Some(self.searched(line, session, &session.summary, Text::Summary)),
+            At::Summary => Some(self.searched(
+                line,
+                session,
+                &markdown::plain(&session.summary),
+                Text::Summary,
+            )),
             At::Title => None,
         }
     }
@@ -538,16 +548,20 @@ impl Sessions {
             };
             let number = format!("{:>digits$}  ", chapter.number);
             let mut head = vec![Piece::new(Tone::Dim, number)];
-            let mut summary = flow(&chapter.summary, room - column, 0);
-            summary.retain(|(text, _)| !text.is_empty());
-            if !self.open {
-                summary = match summary.len() {
-                    _ if column == 0 => Vec::new(),
-                    0 | 1 => summary,
-                    _ => vec![(cut(&chapter.summary, room - column), Join::Line)],
-                };
-            }
-            let mut summary = summary.into_iter();
+            let count = if self.open {
+                usize::MAX
+            } else {
+                usize::from(column > 0)
+            };
+            let mut summary = markdown::preview(&chapter.summary, room - column, count, Tone::Dim)
+                .into_iter()
+                .map(|mut line| {
+                    if !self.query.is_empty() {
+                        self.searched(Marked::default(), session, &line.text(), Text::Summary)
+                            .highlight(&mut line.left);
+                    }
+                    line
+                });
             if column == 0 {
                 head.extend(find(&chapter.title, Text::Title, Tone::Text));
             } else {
@@ -555,16 +569,14 @@ impl Sessions {
                 let gap = " ".repeat(column - title.width());
                 head.extend(find(&title, Text::Title, Tone::Text));
                 head.push(Piece::new(Tone::Text, gap));
-                let (first, _) = summary.next().unwrap_or_default();
-                head.extend(find(&first, Text::Summary, Tone::Dim));
+                if let Some(first) = summary.next() {
+                    head.extend(first.left);
+                }
             }
             let item = Item::Chapter(session.id.clone(), chapter.number);
             rows.push((Some(item), new(2, head)));
             let indent = 2 + digits + 2 + column;
-            rows.extend(summary.map(|(text, join)| {
-                let text = find(&text, Text::Summary, Tone::Dim);
-                (None, new(indent, text).joined(join))
-            }));
+            rows.extend(summary.map(|line| (None, new(indent, line.left).joined(line.join))));
         }
     }
 }

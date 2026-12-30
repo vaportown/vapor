@@ -228,6 +228,23 @@ The log is in /var/folders/zz/zyxvpxvq6csfxvn_n0000000000000/T/upload-two-writer
 
 // [screen.select] [screen.widths]
 #[test]
+fn a_path_in_a_narrow_table_copies_as_one_word() {
+    let path = "/project/notes/2026/components/a-long-name-for-the-last-directory/file.rs";
+    for answer in [
+        format!("| Path |\n| --- |\n| {path} |"),
+        format!("| Path | Result |\n| --- | --- |\n| {path} | **OK** |"),
+    ] {
+        let mut screen = finished_with(40, &answer);
+        let (at, _) = cells(&mut screen, Region::Main, "/project");
+        for ms in [21_000, 21_150] {
+            click(&mut screen, at, ms);
+        }
+        assert_eq!(copied(&mut screen), [path], "{}", text(&mut screen));
+    }
+}
+
+// [screen.select]
+#[test]
 fn wrapped_words_are_copied_as_the_lines_they_were() {
     for cols in [40, 60, 80, 120, 240, 360] {
         let mut screen = finished_with(cols, ANSWER);
@@ -238,7 +255,8 @@ fn wrapped_words_are_copied_as_the_lines_they_were() {
         let (from, _) = cells(screen, region, "The retry");
         let (_, to) = cells(screen, region, "here.");
         select(screen, (from, to), 20_000);
-        assert_eq!(copied(screen), [ANSWER], "{cols}");
+        // Copy the visible bullets, keeping the original line breaks and command indent.
+        assert_eq!(copied(screen), [ANSWER.replace("\n- ", "\n• ")], "{cols}");
         let lines = format!("Copied {} lines", ANSWER.lines().count());
         assert!(text(screen).contains(&lines), "{cols}\n{}", text(screen));
         let lit = lit(screen);

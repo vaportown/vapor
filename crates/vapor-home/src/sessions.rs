@@ -647,12 +647,15 @@ impl Part for Sessions {
                 let chapters = home.chapters.iter().chain(&self.closed_chapters);
                 let mut chapters = chapters.filter(|c| c.session == *id && c.number == *number);
                 // A narrow row has only the title.
-                let words = chapters.next().map_or("", |c| match &*c.summary {
-                    "" => &c.title,
-                    summary => summary,
-                });
+                let words = chapters
+                    .next()
+                    .map(|c| match &*c.summary {
+                        "" => c.title.clone(),
+                        summary => tiles::plain(summary),
+                    })
+                    .unwrap_or_default();
                 (
-                    vec![whole(Tone::Dim, words)],
+                    vec![whole(Tone::Dim, &words)],
                     enter(home.session(id).map_or("open again", does)),
                 )
             }

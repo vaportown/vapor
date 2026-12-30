@@ -318,6 +318,23 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(banner.subtitle, "Needs an answer")
     }
 
+    func testReportsFlattenMarkdownInBannersAndPermissionsStayLiteral() {
+        let text = "**Passed** on `main`.\n[Details](https://example.org/report)"
+        func banner(_ kind: NeedKind, seen: String = "1", care: Bool = false, unchecked: Bool = false) -> NotificationPayload {
+            let need = Need(id: "report", kind: kind, from: "Build", mission: "m", text: text,
+                            care: care, unchecked: unchecked, seen: seen)
+            return NotificationCoordinator.makePayload(for: need)
+        }
+        let result = banner(.missionResult)
+        XCTAssertEqual(result.body, "Passed on main. Details")
+        XCTAssertEqual(result.target, "m")
+        XCTAssertEqual(banner(.missionResult, seen: "question-private").body, "Mission result")
+        XCTAssertEqual(banner(.permission).body, text.replacingOccurrences(of: "\n", with: " "))
+        XCTAssertEqual(banner(.review).body, "Passed on main. Details")
+        XCTAssertEqual(banner(.review, unchecked: true).body, banner(.permission).body)
+        XCTAssertEqual(banner(.review, care: true).body, banner(.permission).body)
+    }
+
     // [queue.changed] Losing a form and waiting for a receipt both retire its banner.
     func testAnAnswerOrDisconnectWithdrawsTheQuestionWithoutAnotherAlert() {
         for answered in [true, false] {

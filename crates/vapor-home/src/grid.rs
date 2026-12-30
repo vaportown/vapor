@@ -74,6 +74,9 @@ const BLANK: Cell = Cell {
         paper: None,
         bold: false,
         faint: false,
+        italic: false,
+        underline: false,
+        strike: false,
         swap: false,
     },
 };
@@ -353,7 +356,14 @@ impl Pen {
 /// look each time, so nothing carries over.
 pub fn sgr(look: Look, out: &mut String) {
     out.push_str("\x1b[0");
-    for (on, code) in [(look.bold, ";1"), (look.faint, ";2"), (look.swap, ";7")] {
+    for (on, code) in [
+        (look.bold, ";1"),
+        (look.faint, ";2"),
+        (look.italic, ";3"),
+        (look.underline, ";4"),
+        (look.swap, ";7"),
+        (look.strike, ";9"),
+    ] {
         if on {
             out.push_str(code);
         }
@@ -417,7 +427,10 @@ pub(crate) mod tests {
                 0 => look = Look::default(),
                 1 => look.bold = true,
                 2 => look.faint = true,
+                3 => look.italic = true,
+                4 => look.underline = true,
                 7 => look.swap = true,
+                9 => look.strike = true,
                 38 | 48 => {
                     let paint = if codes.next() == Some(5) {
                         Paint::Index(codes.next().unwrap() as u8)
@@ -526,15 +539,18 @@ pub(crate) mod tests {
             any::<[u8; 3]>().prop_map(|c| Paint::Rgb(Rgb(c))),
             any::<u8>().prop_map(Paint::Index),
         ]);
-        (paint.clone(), paint, any::<bool>(), any::<bool>()).prop_map(|(ink, paper, bold, swap)| {
-            Look {
+        (paint.clone(), paint, any::<[bool; 6]>()).prop_map(
+            |(ink, paper, [bold, faint, italic, underline, swap, strike])| Look {
                 ink,
                 paper,
                 bold,
-                faint: false,
+                faint,
+                italic,
+                underline,
+                strike,
                 swap,
-            }
-        })
+            },
+        )
     }
 
     fn any_grid() -> impl Strategy<Value = Grid> {

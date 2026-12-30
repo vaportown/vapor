@@ -254,11 +254,11 @@ fn fill(card: &mut Vec<Line>, session: &Session, home: &Home, cx: &Cx, height: u
     // below it for the rest of the watches instead of repeating the summary.
     let watches_only = message.is_none() && tiles::has_landing_summary(session);
     let (label, body) = match message {
-        Some(m) if m.kind == MomentKind::Asked => ("You asked", m.text.clone()),
-        Some(m) if m.kind == MomentKind::Update => ("Update", tiles::plain(&m.text)),
-        Some(m) => ("Answer", tiles::plain(&m.text)),
-        None if watches_only => ("", String::new()),
-        None => ("Summary", session.summary.clone()),
+        Some(m) if m.kind == MomentKind::Asked => ("You asked", m.text.as_str()),
+        Some(m) if m.kind == MomentKind::Update => ("Update", m.text.as_str()),
+        Some(m) => ("Answer", m.text.as_str()),
+        None if watches_only => ("", ""),
+        None => ("Summary", session.summary.as_str()),
     };
     let tag = (!body.is_empty()).then(|| Token::new(Tone::Dim, label));
     card.push(Line {
@@ -284,10 +284,17 @@ fn fill(card: &mut Vec<Line>, session: &Session, home: &Home, cx: &Cx, height: u
         card.push(Line { indent: 2, ..line });
     }
     let room = height.saturating_sub(card.len());
-    let words = tiles::begin(&body, usize::from(width.saturating_sub(1)), room, 0);
-    card.extend(words.into_iter().map(|(word, join)| Line {
+    let width = usize::from(width.saturating_sub(1));
+    let lines = if message.is_some_and(|m| m.kind == MomentKind::Asked) {
+        tiles::begin(body, width, room, 0)
+            .into_iter()
+            .map(|(word, join)| tiles::row(vec![Piece::new(Tone::Text, word)]).joined(join))
+            .collect()
+    } else {
+        tiles::prose(body, width, room, Tone::Text)
+    };
+    card.extend(lines.into_iter().map(|line| Line {
         ground: Ground::Soft,
-        join,
-        ..tiles::row(vec![Piece::new(Tone::Text, word)])
+        ..line
     }));
 }

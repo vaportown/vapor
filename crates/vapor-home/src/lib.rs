@@ -9,6 +9,7 @@
 
 pub mod bug;
 pub mod link;
+pub mod markdown;
 pub mod view;
 pub mod views;
 mod work;
