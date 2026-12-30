@@ -28,8 +28,8 @@ const PACE: Duration = Duration::from_millis(50);
 const LONGEST: Duration = Duration::from_millis(250);
 
 /// The pause after a reading is three times as long as the reading took. All open screens share
-/// each reading, so together they take at most a quarter of a processor core. Readings of more
-/// than 83 ms take a larger share, because `LONGEST` ends the pause.
+/// each reading, so reading takes at most a quarter of a processor core, however many are open.
+/// Readings of more than 83 ms take a larger share, because `LONGEST` ends the pause.
 fn pause(took: Duration) -> Duration {
     (took * 3).clamp(PACE, LONGEST)
 }
@@ -324,6 +324,22 @@ mod tests {
         assert_eq!((change.version, change.sessions.len()), (2, 5));
         assert!(change.sessions.iter().all(|s| s.title == "Round 99"));
         assert!(quiet(&mut feed).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_change_a_moment_later_travels_along() {
+        let state = daemon();
+        let mut feed = Feed::new(state.clone(), None);
+        feed.next().await.unwrap();
+        // After a quiet moment, only `SETTLE` holds the first change back.
+        tokio::time::advance(LONGEST).await;
+        put(&state, "a", "First");
+        let later = async {
+            tokio::time::sleep(SETTLE / 2).await;
+            put(&state, "b", "Second");
+        };
+        let (change, ()) = tokio::join!(change(&mut feed), later);
+        assert_eq!(change.sessions.len(), 2);
     }
 
     #[tokio::test(start_paused = true)]
