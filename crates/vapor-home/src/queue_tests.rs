@@ -4568,7 +4568,7 @@ fn the_worker_and_mission_share_a_heading_before_the_task_wraps() {
 // [queue.first] [missions.list] [screen.tap] [screen.widths]
 #[test]
 fn a_mission_question_opens_its_own_details_without_starting_a_chat() {
-    for cols in [40, 60, 80, 122] {
+    for cols in [40, 60, 80, 92, 122, 218, 219] {
         let mut home = sample::busy();
         // Include an archived row and a list that has too little room for every mission.
         let mission = if cols == 80 {
@@ -4593,7 +4593,7 @@ fn a_mission_question_opens_its_own_details_without_starting_a_chat() {
         let all = FromDaemon::Event(HomeEvent::All(Box::new(home)));
         let mut screen = at_the_queue((cols, 30), all);
         let (col, row) = place(screen.frame(), "Open mission").expect("mission action");
-        if matches!(cols, 40 | 80) {
+        if matches!(cols, 40 | 80 | 218) {
             screen.input(Input::Tap { col, row }, 3_000);
         } else {
             for n in 0..4 {
