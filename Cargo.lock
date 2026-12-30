@@ -1723,12 +1723,14 @@ name = "vapord"
 version = "0.8.24"
 dependencies = [
  "axum",
+ "base64",
  "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",
  "miniz_oxide 0.9.1",
  "nix",
+ "percent-encoding",
  "portable-pty",
  "proptest",
  "ring",

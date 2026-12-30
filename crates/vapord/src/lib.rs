@@ -105,6 +105,7 @@ mod standstill;
 pub mod state;
 pub mod tasks;
 mod telemetry;
+mod tls;
 mod tokens;
 mod trail;
 mod untracked;

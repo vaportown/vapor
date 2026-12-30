@@ -8,15 +8,13 @@
 //! for the next attempt. Nothing is sent while telemetry is off or the first-run notice is unshown.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::Arc;
 use std::time::Duration;
 
+use crate::tls::{Stream, secure};
 use axum::body::Bytes;
 use axum::http::Uri;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use vapor_proto::{PoolEvent, ProviderKind};
@@ -225,9 +223,6 @@ async fn exchange(
     send(connect(&uri).await?, authority.as_str(), method, path, body).await
 }
 
-trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
-
 /// Connects to the server in `uri` over TLS. Plain HTTP reaches only this machine.
 async fn connect(uri: &Uri) -> Result<Box<dyn Stream>, String> {
     let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
@@ -245,23 +240,10 @@ async fn connect(uri: &Uri) -> Result<Box<dyn Stream>, String> {
         .map_err(|e| e.to_string())?;
     if tls {
         let trusted = vapor_tls::client_config().map_err(|e| e.to_string())?;
-        secure(socket, host, trusted).await
+        secure(Box::new(socket), host, trusted).await
     } else {
         Ok(Box::new(socket))
     }
-}
-
-async fn secure(
-    socket: TcpStream,
-    host: &str,
-    trusted: Arc<rustls::ClientConfig>,
-) -> Result<Box<dyn Stream>, String> {
-    let name = ServerName::try_from(host.to_owned()).map_err(|e| e.to_string())?;
-    let stream = tokio_rustls::TlsConnector::from(trusted)
-        .connect(name, socket)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(Box::new(stream))
 }
 
 async fn send(
@@ -309,6 +291,7 @@ async fn send(
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use vapor_proto::{AccountId, HandoffReceipt, SessionId, SwapEpoch};
     use vapor_telemetry::{Context, Paths};
@@ -478,33 +461,12 @@ mod tests {
     /// whose certificate it doesn't trust.
     #[tokio::test]
     async fn a_batch_goes_over_tls_to_a_trusted_server_only() {
-        let provider = || Arc::new(vapor_tls::crypto_provider());
-        let leaf = include_bytes!("../../vapor-tls/tests/fixtures/turn-test-leaf.der");
-        let key = include_bytes!("../../vapor-tls/tests/fixtures/turn-test-leaf.key.der");
-        let server = rustls::ServerConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf.to_vec().into()],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.to_vec().into()),
-            )
-            .unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        let ca = include_bytes!("../../vapor-tls/tests/fixtures/turn-test-ca.der");
-        roots.add(ca.to_vec().into()).unwrap();
-        let trusting = rustls::ClientConfig::builder_with_provider(provider())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-
+        let (acceptor, trusting) = crate::tls::turn_test();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Seen::default();
         let log = seen.clone();
         tokio::spawn(async move {
-            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
             while let Ok((sock, _)) = listener.accept().await {
                 if let Ok(sock) = acceptor.accept(sock).await {
                     answer(sock, "", &log).await;
@@ -514,10 +476,14 @@ mod tests {
 
         let socket = TcpStream::connect(addr).await.unwrap();
         let release = vapor_tls::client_config().unwrap();
-        assert!(secure(socket, "turn.test", release).await.is_err());
+        assert!(
+            secure(Box::new(socket), "turn.test", release)
+                .await
+                .is_err()
+        );
 
         let socket = TcpStream::connect(addr).await.unwrap();
-        let io = secure(socket, "turn.test", Arc::new(trusting))
+        let io = secure(Box::new(socket), "turn.test", trusting)
             .await
             .unwrap();
         let reply = send(io, "turn.test", "POST", "/t/batch", b"events".to_vec()).await;

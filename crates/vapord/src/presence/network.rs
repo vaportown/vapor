@@ -4,7 +4,10 @@
 //! A route can lead to a captive portal. A waiting Codex session needs a
 //! separate check against its subscription host before an interruption.
 
+mod proxy;
+
 use crate::DaemonState;
+use crate::tls::Stream;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::time::Duration;
@@ -166,25 +169,22 @@ fn combine(v4: State, v6: State) -> State {
     }
 }
 
-// Verify the certificate for the fixed host, then close without an HTTP request.
+// Verify the certificate for the fixed host, then close without an HTTP request to it.
 async fn codex_tls() -> bool {
     const HOST: &str = "chatgpt.com";
     if vapor_os::secrets::TEST_BUILD {
         return false;
     }
-    let Ok(socket) = TcpStream::connect((HOST, 443)).await else {
+    let Ok(trusted) = vapor_tls::client_config() else {
         return false;
     };
-    let Ok(name) = rustls::pki_types::ServerName::try_from(HOST) else {
-        return false;
-    };
-    let Ok(config) = vapor_tls::client_config() else {
-        return false;
-    };
-    tokio_rustls::TlsConnector::from(config)
-        .connect(name, socket)
-        .await
-        .is_ok()
+    let var = |name: &str| std::env::var(name).ok();
+    proxy::verify(HOST, var, trusted, connect).await.is_some()
+}
+
+async fn connect(host: &str, port: u16) -> Option<Box<dyn Stream>> {
+    let socket = TcpStream::connect((host, port)).await.ok()?;
+    Some(Box::new(socket))
 }
 
 #[cfg(test)]

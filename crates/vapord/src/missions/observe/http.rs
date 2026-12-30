@@ -59,6 +59,7 @@ pub(super) fn endpoint(s: &Source) -> Result<Uri, &'static str> {
     if uri.scheme_str() != Some("https")
         || uri.authority().map(|a| a.as_str()) != Some(host)
         || host.parse::<IpAddr>().is_ok_and(|ip| !public(ip))
+        || ServerName::try_from(host).is_err()
         || uri.query().is_some()
         || !uri.path().starts_with('/')
         || uri.path().starts_with("//")
@@ -71,7 +72,6 @@ pub(super) fn endpoint(s: &Source) -> Result<Uri, &'static str> {
 async fn get(s: &Source) -> Reading {
     let uri = endpoint(s)?;
     let host = uri.host().ok_or(INVALID)?;
-    let name = ServerName::try_from(host.to_owned()).map_err(|_| INVALID)?;
     let addr = lookup_host((host, 443))
         .await
         .map_err(|_| UNAVAILABLE)?
@@ -79,8 +79,7 @@ async fn get(s: &Source) -> Reading {
         .ok_or("HTTPS requires a public address.")?;
     let tcp = TcpStream::connect(addr).await.map_err(|_| UNAVAILABLE)?;
     let config = vapor_tls::client_config().map_err(|_| UNAVAILABLE)?;
-    let tls = tokio_rustls::TlsConnector::from(config)
-        .connect(name, tcp)
+    let tls = crate::tls::secure(Box::new(tcp), host, config)
         .await
         .map_err(|_| UNAVAILABLE)?;
     exchange(s, &uri, tls).await

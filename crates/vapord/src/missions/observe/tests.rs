@@ -124,6 +124,7 @@ fn https_disallows_local_networks_and_compares_a_scalar_only_on_success() {
         "https://public.example/status#anchor",
         "https://public.example//another.example",
         "https://127.0.0.1/",
+        "https://127.1/",
     ] {
         assert!(
             http::endpoint(&source(Kind::Http, target)).is_err(),
