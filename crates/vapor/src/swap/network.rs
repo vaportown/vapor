@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! A stuck Codex turn needs Escape. A failed workspace lookup already
-//! ended the turn. Both wait for two answers from the subscription host.
+//! ended the turn. Both wait for several answers in a row from the subscription host.
 
 use super::{
     CodexState, FailureKind, FailureRead, FailureReader, Observed, ScreenClassification,
@@ -14,6 +14,12 @@ use vapor_proto::network::State;
 use vapor_vt::{CodexEditor, codex_editor_at_width};
 
 pub(super) type Probe = dyn Fn() -> Receiver<State> + Send + Sync;
+
+// Answers in a row, 20 seconds apart. Two are enough for a turn that has already ended.
+const ANSWERS_BEFORE_RETRY: u32 = 2;
+// A waiting Codex tries again by itself, with pauses of at most 60 seconds. Interrupt it only
+// if it still waits after its host has answered for longer than that.
+const ANSWERS_BEFORE_ESCAPE: u32 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Frame {
@@ -124,8 +130,10 @@ enum Phase {
 struct Checks {
     next: Instant,
     request: Option<(u64, Receiver<State>)>,
-    // First and most recent successful check in one uninterrupted run.
-    online_since: Option<(u64, u64)>,
+    // An unbroken run of successful checks: the first, the latest, and how many there are.
+    online: Option<(u64, u64, u32)>,
+    // How many of them it takes.
+    needed: u32,
 }
 
 fn confirmed_interrupt(records: &str) -> bool {
@@ -178,13 +186,13 @@ impl Recovery {
         self.phase = Phase::Routing {
             id,
             eligible_ms,
-            checks: Checks::new(now),
+            checks: Checks::new(now, ANSWERS_BEFORE_RETRY),
             verified_ms: None,
         };
     }
 
     /// The input generation, client, and automatic-help revision must all
-    /// match through the two checks, Escape, the echo, and Enter.
+    /// match through the checks, Escape, the echo, and Enter.
     pub(super) fn observe(
         &mut self,
         owner: (Instant, u64, u64),
@@ -257,7 +265,7 @@ impl Recovery {
             self.phase = Phase::Leave;
         }
         if matches!(self.phase, Phase::Idle) {
-            self.phase = Phase::Checking(Checks::new(now + interval));
+            self.phase = Phase::Checking(Checks::new(now + interval, ANSWERS_BEFORE_ESCAPE));
         }
         let Phase::Checking(checks) = &mut self.phase else {
             return None;
@@ -338,11 +346,12 @@ fn fresh(now: u64, sent: u64) -> bool {
 }
 
 impl Checks {
-    fn new(next: Instant) -> Self {
+    fn new(next: Instant, needed: u32) -> Self {
         Self {
             next,
             request: None,
-            online_since: None,
+            online: None,
+            needed,
         }
     }
 
@@ -362,16 +371,17 @@ impl Checks {
         self.request = None;
         self.next = seen.now + interval;
         if !online {
-            self.online_since = None;
+            self.online = None;
             return None;
         }
         // A successful check from before sleep doesn't count after wake.
-        let first = self.online_since.take().and_then(|(first, last)| {
+        let earlier = self.online.take().and_then(|(first, last, count)| {
             let gap = Duration::from_millis(seen.now_ms.checked_sub(last)?);
-            (gap <= interval + Duration::from_secs(10)).then_some(first)
+            (gap <= interval + Duration::from_secs(10)).then_some((first, count))
         });
-        self.online_since = Some((first.unwrap_or(seen.now_ms), seen.now_ms));
-        first
+        let (first, count) = earlier.map_or((seen.now_ms, 1), |(first, n)| (first, n + 1));
+        self.online = Some((first, seen.now_ms, count));
+        (count >= self.needed).then_some(first)
     }
 }
 
@@ -380,6 +390,8 @@ mod tests {
     use super::*;
     use Frame::{Interrupted, Other, Waiting};
     use State::{Offline, Online, Unknown};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     const WAIT: &str = "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\n  └ Connection failed: error sending request";
     const EDITOR: &str = "» Ask Codex to do anything\n\n  GPT-6.3 Astra max · ~/work · Review build · Main [default]\n  ← for agents · ? for shortcuts · ⌃/ for side";
@@ -467,33 +479,99 @@ mod tests {
         recovery: &mut Recovery,
         owner: (Instant, u64, u64),
         at: u64,
-        (frame, working): (Frame, bool),
+        status: (Frame, bool),
         allowed: bool,
         result: State,
     ) -> Option<TurnFailure> {
+        observe_clocks(recovery, owner, (at, at), status, allowed, &move || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(result).unwrap();
+            rx
+        })
+    }
+
+    /// Both clocks in seconds. Only the second one goes on while the computer sleeps.
+    fn observe_clocks(
+        recovery: &mut Recovery,
+        owner: (Instant, u64, u64),
+        (awake, clock): (u64, u64),
+        (frame, working): (Frame, bool),
+        allowed: bool,
+        check: &Probe,
+    ) -> Option<TurnFailure> {
         let seen = Observed {
-            now: owner.0 + Duration::from_secs(at),
-            now_ms: at * 1000,
+            now: owner.0 + Duration::from_secs(awake),
+            now_ms: clock * 1000,
             at_empty_prompt: frame != Waiting,
             working,
             last_typed_ms: None,
             clear_to_submit: !working,
         };
-        recovery.observe(
-            owner,
-            frame,
-            allowed,
-            seen,
-            Duration::from_secs(20),
-            &move || {
-                let (tx, rx) = std::sync::mpsc::channel();
-                tx.send(result).unwrap();
-                rx
-            },
-        )
+        recovery.observe(owner, frame, allowed, seen, Duration::from_secs(20), check)
     }
 
-    // [settings.now] Even the second success grants no permission to send
+    /// A turn that waits for the network from second 0.
+    struct Wait {
+        recovery: Recovery,
+        owner: (Instant, u64, u64),
+        /// Checks that Vapor has started.
+        started: Arc<AtomicU32>,
+        /// How far the clock is ahead of the seconds awake.
+        ahead: u64,
+    }
+
+    impl Wait {
+        fn new() -> Self {
+            let mut wait = Self {
+                recovery: Recovery::default(),
+                owner: (Instant::now(), 1, 1),
+                started: Arc::default(),
+                ahead: 0,
+            };
+            assert!(wait.look(0, None).is_none());
+            wait
+        }
+
+        /// Looks at the waiting turn once. Without an answer, a check never ends.
+        fn look(&mut self, at: u64, answer: Option<State>) -> Option<TurnFailure> {
+            let started = Arc::clone(&self.started);
+            let (clocks, wait) = ((at, at + self.ahead), (Waiting, true));
+            observe_clocks(
+                &mut self.recovery,
+                self.owner,
+                clocks,
+                wait,
+                true,
+                &move || {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    match answer {
+                        Some(state) => tx.send(state).unwrap(),
+                        None => std::mem::forget(tx),
+                    }
+                    rx
+                },
+            )
+        }
+
+        /// The next check starts at this second, and not before.
+        fn check(&mut self, at: u64, answer: Option<State>) -> Option<TurnFailure> {
+            let before = self.started.load(Ordering::Relaxed);
+            for (at, started) in [(at - 1, before), (at, before + 1)] {
+                assert!(self.look(at, answer).is_none());
+                assert_eq!(self.started.load(Ordering::Relaxed), started, "at {at}");
+            }
+            self.look(at, answer)
+        }
+
+        fn four_answers(&mut self, from: u64) {
+            for at in [from, from + 20, from + 40, from + 60] {
+                assert!(self.check(at, Some(Online)).is_none());
+            }
+        }
+    }
+
+    // [settings.now] Even enough answers grant no permission to send
     // Escape to an idle editor or to submit a different turn.
     #[test]
     fn lookup_checks_belong_to_one_untouched_turn() {
@@ -534,39 +612,64 @@ mod tests {
         assert!(!stale.route_ready());
     }
 
-    // [settings.now]
+    // [sessions.by-hand] Codex usually goes on by itself before the fifth answer.
     #[test]
-    fn only_two_fresh_successes_can_authorize_a_single_escape() {
-        let mut recovery = Recovery::default();
-        let owner = (Instant::now(), 1, 1);
-        let mut wait = |at, result| observe(&mut recovery, owner, at, Waiting, true, result);
-        assert!(wait(0, Online).is_none());
-        for (at, result) in [
-            (20, Online),
-            (40, Unknown),
-            (60, Online),
-            (80, Offline),
-            (100, Online),
-            (200, Online),
-        ] {
-            assert!(wait(at, result).is_none());
-            assert!(wait(at, result).is_none());
+    fn only_five_fresh_answers_in_a_row_can_authorize_a_single_escape() {
+        let apart = crate::autopilot::Pace::default().idle_recheck;
+        assert_eq!(apart * (ANSWERS_BEFORE_ESCAPE - 1), Duration::from_secs(80));
+        let mut wait = Wait::new();
+        wait.four_answers(20);
+        assert!(wait.check(100, Some(Unknown)).is_none());
+        wait.four_answers(120);
+        assert!(wait.check(200, Some(Offline)).is_none());
+        wait.four_answers(220);
+        // No answer comes within ten seconds.
+        assert!(wait.check(300, None).is_none());
+        assert!(wait.look(311, None).is_none());
+        wait.four_answers(331);
+        // The computer sleeps for eight hours between two checks.
+        wait.ahead += 8 * 3600;
+        wait.four_answers(411);
+        // It sleeps during a check. That answer doesn't count.
+        assert!(wait.look(491, Some(Online)).is_none());
+        wait.ahead += 8 * 3600;
+        assert!(wait.look(492, Some(Online)).is_none());
+        wait.four_answers(512);
+        // Someone sets the clock back by an hour.
+        wait.ahead -= 3600;
+        wait.four_answers(592);
+        // An answer 31 seconds after the last one is the first of a new run.
+        assert!(wait.look(673, Some(Online)).is_none());
+        assert!(wait.look(683, Some(Online)).is_none());
+        // One 30 seconds after the last one still belongs to the run.
+        assert!(wait.look(703, Some(Online)).is_none());
+        assert!(wait.look(713, Some(Online)).is_none());
+        for at in [733, 753] {
+            assert!(wait.check(at, Some(Online)).is_none());
         }
-        assert!(wait(220, Online).is_none());
-        let failure = wait(220, Online).unwrap();
-        assert_eq!(failure.at_ms, 200_000);
-        recovery.escaped(failure, true, owner.0 + Duration::from_secs(220));
+        // The retry policy can turn down the fifth answer. Each later one counts too.
+        let first = (683 + wait.ahead) * 1000;
+        assert_eq!(wait.check(773, Some(Online)).unwrap().at_ms, first);
+        let failure = wait.check(793, Some(Online)).unwrap();
+        assert_eq!(failure.at_ms, first);
+
+        let Wait {
+            mut recovery,
+            owner,
+            ..
+        } = wait;
+        recovery.escaped(failure, true, owner.0 + Duration::from_secs(793));
         for working in [true, false] {
             let seen = (Waiting, working);
-            assert!(observe_status(&mut recovery, owner, 221, seen, true, Online).is_none());
+            assert!(observe_status(&mut recovery, owner, 794, seen, true, Online).is_none());
         }
-        assert!(observe(&mut recovery, owner, 222, Interrupted, true, Online).is_none());
+        assert!(observe(&mut recovery, owner, 795, Interrupted, true, Online).is_none());
         assert!(matches!(recovery.phase, Phase::Interrupted { .. }));
-        observe(&mut recovery, owner, 223, Other, true, Online);
+        observe(&mut recovery, owner, 796, Other, true, Online);
         assert!(!recovery.pending());
     }
 
-    // [settings.now]
+    // [sessions.by-hand]
     #[test]
     fn after_escape_the_notice_has_30_seconds_to_appear() {
         let start = Instant::now();
@@ -611,30 +714,40 @@ mod tests {
         let mut late = escaped();
         assert!(observe(&mut late, owner, 31, Interrupted, true, Online).is_none());
         assert!(!matches!(late.phase, Phase::Interrupted { .. }));
+        // Without the notice, Vapor doesn't press Escape again.
+        let mut never = escaped();
+        for at in 1..300 {
+            assert!(observe(&mut never, owner, at, Waiting, true, Online).is_none());
+        }
     }
 
-    // [settings.now]
+    // [settings.now] [sessions.by-hand]
     #[test]
     fn input_settings_and_a_natural_recovery_discard_an_in_flight_check() {
-        let start = Instant::now();
-        let owner = (start, 1, 1);
-        for (at, seen, input, revision, allowed) in [
-            (40, (Waiting, true), 2, 1, true),
-            (40, (Waiting, true), 1, 2, true),
-            (40, (Waiting, true), 1, 1, false),
-            (40, (Waiting, false), 1, 1, true),
-            (40, (Other, false), 1, 1, true),
-            (51, (Waiting, true), 1, 1, true),
-            (40, (Interrupted, false), 1, 1, true),
+        for (at, seen, input, revision, allowed, escape) in [
+            (100, (Waiting, true), 2, 1, true, None),
+            (100, (Waiting, true), 1, 2, true, None),
+            (100, (Waiting, true), 1, 1, false, None),
+            (100, (Waiting, false), 1, 1, true, None),
+            (100, (Interrupted, false), 1, 1, true, None),
+            // The next wait, and a wait whose check took too long, need five new answers.
+            (100, (Other, false), 1, 1, true, Some(206)),
+            (111, (Waiting, true), 1, 1, true, Some(216)),
         ] {
-            let mut recovery = Recovery::default();
-            for t in [0, 20, 20, 40] {
-                assert!(observe(&mut recovery, owner, t, Waiting, true, Online).is_none());
-            }
-            let owner = (start, input, revision);
-            assert!(observe_status(&mut recovery, owner, at, seen, allowed, Online).is_none());
-            observe(&mut recovery, owner, 52, Interrupted, true, Online);
-            assert!(!matches!(recovery.phase, Phase::Interrupted { .. }));
+            let mut wait = Wait::new();
+            wait.four_answers(20);
+            assert!(wait.look(100, Some(Online)).is_none());
+            wait.owner = (wait.owner.0, input, revision);
+            let (recovery, owner) = (&mut wait.recovery, wait.owner);
+            assert!(observe_status(recovery, owner, at, seen, allowed, Online).is_none());
+            let next = (at + 1..400).find(|at| wait.look(*at, Some(Online)).is_some());
+            assert_eq!(next, escape);
+            // This notice doesn't come from Vapor's Escape.
+            observe(&mut wait.recovery, owner, 400, Interrupted, true, Online);
+            assert!(!matches!(wait.recovery.phase, Phase::Interrupted { .. }));
+            // Once this wait is over, Vapor watches the next one.
+            assert!(observe(&mut wait.recovery, owner, 401, Other, true, Online).is_none());
+            assert!((402..600).any(|at| wait.look(at, Some(Online)).is_some()));
         }
     }
 }

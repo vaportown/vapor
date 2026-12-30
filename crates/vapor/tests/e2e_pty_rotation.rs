@@ -7205,18 +7205,18 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         }
     }
 
-    // [settings.now] Codex may keep drawing its timer indefinitely without
+    // [sessions.by-hand] Codex may keep drawing its timer indefinitely without
     // ending the turn or writing a terminal API failure to its conversation.
     fn real_pty_recovers_a_codex_network_wait_once() {
         check_codex_network_retry(NetworkCase::Waiting);
     }
 
-    // [settings.now] Codex can draw "Working" once more before it shows the interruption.
+    // [sessions.by-hand] Codex can draw "Working" once more before it shows the interruption.
     fn real_pty_continues_a_codex_turn_that_seems_to_work_after_escape() {
         check_codex_network_retry(NetworkCase::WorkingAgain);
     }
 
-    // [sessions.by-hand] This turn has already ended. Esc would interrupt the editor.
+    // [settings.now] This turn has already ended. Esc would interrupt the editor.
     fn real_pty_retries_a_failed_codex_workspace_lookup_without_escape() {
         check_codex_network_retry(NetworkCase::Failed);
     }
@@ -7277,7 +7277,7 @@ sleep 0.1"#,
                 read_key("esc"),
             )
         };
-        let ready = dir.join("online-twice");
+        let ready = dir.join("answered");
         let draft = frame_file(&dir, "draft", &screen(stopped, CONTINUE_PROMPT));
         let after_paste = if matches!(case, NetworkCase::NewRequest) {
             format!(
@@ -7322,25 +7322,32 @@ test -z "$text"
         let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy());
         config.cols = 160;
         config.pace = fast_pace();
-        config.pace.idle_settle = Duration::from_millis(60);
-        config.pace.idle_recheck = Duration::from_millis(80);
+        config.pace.idle_settle = Duration::from_millis(10);
+        let apart = Duration::from_millis(80);
+        config.pace.idle_recheck = apart;
         config.continue_policy.first_wait_ms = 0;
         let (events, sink) = event_log();
         let host = SharedBuf::default();
-        let probes = AtomicU64::new(0);
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let checks = Arc::clone(&times);
+        // The third check fails. After it, a turn that has ended needs two answers in a
+        // row, and one that waits needs five.
+        let enough = if ended { 5 } else { 8 };
         let outcome = PtySessionRunner::new(config, store)
             .with_network_check(move || {
                 use vapor_proto::network::State;
                 let (tx, rx) = mpsc::channel();
-                let sample = match probes.fetch_add(1, Ordering::Relaxed) {
-                    0 => State::Offline,
-                    1 => State::Online,
-                    2 => State::Unknown,
-                    4 => {
-                        fs::write(&ready, []).unwrap();
+                let mut checks = checks.lock().unwrap();
+                checks.push(std::time::Instant::now());
+                let sample = match checks.len() {
+                    1 => State::Offline,
+                    3 => State::Unknown,
+                    check => {
+                        if check == enough {
+                            fs::write(&ready, []).unwrap();
+                        }
                         State::Online
                     }
-                    _ => State::Online,
                 };
                 tx.send(sample).unwrap();
                 rx
@@ -7357,6 +7364,13 @@ test -z "$text"
             PoolEvent::SessionStatus { detail: Some(label), .. }
                 if label == vapor_proto::LiveActivity::WaitingForNetwork.label()
         )));
+        // Codex gets its time only if the checks are this far apart. A slow computer can
+        // only make them rarer.
+        let times = times.lock().unwrap();
+        assert!(
+            ended || times.windows(2).all(|two| two[1] - two[0] >= apart),
+            "{times:?}"
+        );
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
