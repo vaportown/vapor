@@ -1283,6 +1283,65 @@ async fn each_live_session_gets_its_own_answer_and_none_is_started() {
     assert_eq!(world.state.list_tasks().len(), sessions);
 }
 
+// [land.commit] The receipt can reach disk before the poll that sent it.
+// Losing either the reply or the process cannot authorize another write.
+#[tokio::test]
+async fn a_restart_before_saving_the_merging_phase_keeps_the_request() {
+    for confirmed in [true, false] {
+        let mut world = World::on_disk("merge-receipt").await;
+        let record = world.session("w1").await;
+        let id = world.land("w1").await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        {
+            let db = world.state.vapor_store().unwrap();
+            let before = db.landing(&id).unwrap().unwrap();
+            world.tick().await;
+            let accepted = db.landing(&id).unwrap().unwrap();
+            assert!(accepted.merge_event.is_some());
+            // Rewind only the poll. The side-effect record survived.
+            db.landing_save(
+                &LandingSave {
+                    id: &id,
+                    phase: &before.phase,
+                    head_sha: before.head_sha.as_deref(),
+                    merge_sha: accepted.merge_sha.as_deref(),
+                    state_json: &before.state_json,
+                    next_poll: Some(world.now),
+                },
+                world.now,
+            )
+            .unwrap();
+            if !confirmed {
+                db.landing_merge_sha(&id, Some(SHA_A)).unwrap();
+            }
+            assert_eq!(
+                db.landing(&id).unwrap().unwrap().merge_event.is_some(),
+                confirmed
+            );
+        }
+        world.forge.head(SHA_A, Bucket::Pass);
+        for i in 1..=3 {
+            let now = world.now;
+            world = world.restart().await;
+            world.now = now + 120;
+            world.tick().await;
+            assert_eq!(
+                world.forge.merges().len(),
+                1,
+                "poll {i}, confirmed {confirmed}"
+            );
+            let notices = world.inbox(&record);
+            assert_eq!(notices.len(), usize::from(i > 1));
+            if i > 1 {
+                assert!(notices[0].text.contains("queue entry"));
+            }
+        }
+        world.review("w1", SHA_A, "main").await;
+        world.tick().await;
+        assert_eq!(world.forge.merges().len(), 2);
+    }
+}
+
 #[tokio::test]
 async fn a_daemon_started_again_repeats_no_message_and_no_merge() {
     let dir = temp_dir("restart");

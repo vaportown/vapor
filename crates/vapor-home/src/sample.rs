@@ -218,6 +218,7 @@ fn live() -> Vec<Now> {
         of,
     };
     let pull = |number, state, passed, checks| Live::Pull {
+        repo: None,
         number,
         state,
         passed,

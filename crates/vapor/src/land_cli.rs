@@ -41,8 +41,10 @@ Use clear to remove it. A preference never queues a merge.
 Without a target, gh pr view finds the pull request for this branch.
 Vapor lands GitHub and GitHub Enterprise pull requests.
 
-vapord reports failures and follows new commits on the same branch. A draft
-or hold label on GitHub prevents Vapor from requesting a merge.
+vapord reports failures and follows new commits on the same branch. A watch
+without a merge request reports passing checks once per commit and destination.
+A hold or blocking review defers that notice. A draft or hold label prevents
+Vapor from requesting a merge.
 The default method is squash.
 
 On GitHub, Vapor can merge the passing head directly when auto-merge is
@@ -707,6 +709,16 @@ fn cancelled(left: &Value, merging: bool) -> String {
 /// registered all the same, and the second line says to watch the checks.
 fn registered(reply: &Value) -> String {
     let landing = &reply["landing"];
+    if landing["phase"] == "checking"
+        && landing["detail"]
+            .as_str()
+            .is_some_and(vapor_core::landing::merge_retry_detail)
+    {
+        return format!(
+            "Last poll  {}\nVapor waits for a new merge request. Check for a withdrawal and confirm permission, review, and the destination first.",
+            line(landing)
+        );
+    }
     if landing["phase"] == "failed" {
         let commit = landing["head_sha"]
             .as_str()
@@ -723,13 +735,7 @@ fn registered(reply: &Value) -> String {
         .ok()
         .map(|target| target.forge);
     let first = if landing["merge"] == false {
-        if reply["created"] == false && forge.is_some() {
-            format!(
-                "vapord is watching {url}. It queues no merge. After review, if authorized, use `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID."
-            )
-        } else {
-            format!("vapord is watching {url}. It queues no merge.")
-        }
+        format!("vapord is watching {url}. It queues no merge.")
     } else {
         match landing["merge_method"].as_str() {
             Some("merge") => format!(
@@ -755,7 +761,23 @@ fn registered(reply: &Value) -> String {
             "{first}\nThis session cannot receive updates from vapord. Watch the checks with `gh pr checks {pr} -R {repo} --watch --required --fail-fast`."
         );
     }
-    format!("{first}\nEnd your turn. Vapor reports a failed check or a merge in this session.")
+    if landing["merge"] == false {
+        let last = if reply["created"] == false && landing["phase"].is_string() {
+            format!("\nLast poll  {}", line(landing))
+        } else {
+            String::new()
+        };
+        let next = if forge.is_some() {
+            vapor_core::landing::WATCH_NEXT
+        } else {
+            "Check the requested stopping point and any outstanding review."
+        };
+        format!("{first}{last}\n{next} Use `vapor land --list` to check progress.")
+    } else {
+        format!(
+            "{first}\nVapor reports a failed check or a merge in this session. Confirm the merge before reporting completion."
+        )
+    }
 }
 
 /// Whether this session's wrapper said it types the lines the daemon holds for
@@ -1470,6 +1492,41 @@ mod tests {
         assert_eq!(reason(" plain text\n"), "plain text");
     }
 
+    // [land.commit]
+    #[test]
+    fn a_watch_keeps_the_next_step_with_the_session() {
+        let reply = json!({"created": true, "landing": {
+            "url": "https://github.com/o/r/pull/7", "phase":"checking", "merge":false
+        }});
+        let text = registered(&reply);
+        assert!(!text.contains("End your turn"), "{text}");
+        assert!(
+            text.contains("review")
+                && text.contains("queues no merge")
+                && text.contains("--head <commit> --base <branch>"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn joining_a_blocked_merge_keeps_the_reason_and_requires_another_request() {
+        for detail in [
+            vapor_core::landing::MERGE_MISSING,
+            vapor_core::landing::MERGE_REFUSED,
+        ] {
+            let reply = json!({"created": false, "landing": {
+                "url": "https://github.com/o/r/pull/7", "repo":"o/r", "pr":7,
+                "phase":"checking", "merge":true, "detail":detail
+            }});
+            let text = registered(&reply);
+            assert!(
+                text.contains(detail) && text.contains("permission") && text.contains("review"),
+                "{text}"
+            );
+            assert!(!text.contains("queues the merge"));
+        }
+    }
+
     #[test]
     fn joining_a_failed_watch_never_promises_a_merge_or_tells_the_agent_to_stop() {
         for merge in [true, false] {
@@ -1665,7 +1722,7 @@ mod tests {
         let text = registered(&reply);
         assert_eq!(
             text,
-            "vapord is watching https://github.com/a/b/pull/1[2J and queues the merge when the required checks pass.\nEnd your turn. Vapor reports a failed check or a merge in this session."
+            "vapord is watching https://github.com/a/b/pull/1[2J and queues the merge when the required checks pass.\nVapor reports a failed check or a merge in this session. Confirm the merge before reporting completion."
         );
         let watch = json!({"landing": {"url": "u", "merge": false}});
         assert!(registered(&watch).starts_with("vapord is watching u. It queues no merge.\n"));

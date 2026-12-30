@@ -54,6 +54,7 @@ impl Label {
             state,
             passed,
             checks,
+            ..
         } = pulls.next()?
         else {
             return None;
