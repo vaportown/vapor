@@ -17,6 +17,8 @@ pub(super) struct LimitTurns {
     /// A shortcut delivered to the visible Codex menu. Retire its draft
     /// only when the client has confirmed an empty editor on a reread.
     shortcut: Option<Box<ApprovalShortcut>>,
+    /// The current read can replace a panel and then draw an editor over it.
+    panel: Option<Arc<InputProgress>>,
 }
 
 struct ApprovalShortcut {
@@ -42,6 +44,9 @@ impl LimitTurns {
         active: &LivePty,
         already_answered: bool,
     ) -> bool {
+        self.panel = (active.provider == ProviderKind::Claude
+            && view.dialog == Some(vapor_vt::ClientDialog::Other))
+        .then(|| Arc::clone(&before.router.input));
         if before.read != self.seen {
             self.shortcut = None;
             if !already_answered
@@ -83,6 +88,9 @@ impl LimitTurns {
         approver: &mut Approver,
     ) -> bool {
         if self.shortcut.is_none() && approver.offered_menu().is_none() {
+            if let Some(input) = self.panel.take() {
+                return input.absorb_panel(active, chunk, answer_query);
+            }
             return active.absorb(chunk, answer_query);
         }
         let mut frames = 128;

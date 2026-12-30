@@ -940,7 +940,9 @@ impl AutoFollowup {
                     return FollowupAction::Nothing;
                 }
                 FollowupVerdict::NeedsPerson { .. } => {
-                    self.needs_input = reviewed;
+                    if self.verified(&latest) {
+                        self.needs_input = transcript;
+                    }
                     return FollowupAction::Nothing;
                 }
                 FollowupVerdict::Followup { prompt, .. } => prompt,
@@ -1030,6 +1032,14 @@ impl AutoFollowup {
             }
         };
         self.finished.observe(&turn);
+        // A client can append to the same message without another busy frame.
+        // A verified inbox reply has its own check in resume_message.
+        if self.deferred.is_none()
+            && self.needs_input.is_some()
+            && (turn.has_active_background || self.needs_input != Some(turn.evidence()))
+        {
+            self.needs_input = None;
+        }
         if let Some((expected, _)) = &self.retry
             && (turn.id != *expected
                 || turn.has_active_background
@@ -1097,9 +1107,9 @@ impl AutoFollowup {
         }
 
         let evidence = turn.evidence();
-        if !self.resume_message(&mut turn, evidence) {
+        let Some(progress) = self.resume_message(&mut turn, evidence) else {
             return FollowupAction::Nothing;
-        }
+        };
         // A merge alone has no work of its own.
         if only_news(turn.user_prompt.as_deref(), &turn.earlier_requests) {
             self.clear_review();
@@ -1170,6 +1180,7 @@ impl AutoFollowup {
             recent_turns: &recent,
             user_prompt: turn.user_prompt.as_deref(),
             assistant_response: &turn.assistant_response,
+            progress: &progress,
             from_screen_tail: turn.from_screen_tail,
             auto_followups_so_far: self.consecutive,
             max_auto_followups: self.max_consecutive,
@@ -1295,6 +1306,8 @@ mod tests {
             "input",
             "busy",
             "changed",
+            "amended",
+            "screen",
             "replaced",
             "setting",
             "interrupted",
@@ -1313,6 +1326,7 @@ mod tests {
                 Some("Check both builds."),
                 "Which build should I use?",
             );
+            turn.from_screen_tail = case == "screen";
             let tick = |af: &mut AutoFollowup, frame, turn: &TurnSnapshot| {
                 tick_turn(
                     af,
@@ -1362,17 +1376,31 @@ mod tests {
                 frame.selection_generation += 1;
             }
             assert_eq!(tick(&mut af, frame, &turn), FollowupAction::Nothing);
-            if matches!(case, "done" | "changed" | "interrupted") {
+            if matches!(case, "done" | "changed" | "interrupted" | "screen") {
                 assert_eq!(af.turn_end(frame.seen.now), None);
                 continue;
             }
             assert_eq!(af.turn_end(frame.seen.now), Some(TurnEnd::Input));
             tracker.turn_end(af.turn_end(frame.seen.now));
+            // [queue.unsure] Expose the decision without a control that
+            // could submit the judge's own words to the client.
+            let held = fast_pace().needs_you_hold;
+            assert!(tracker.poll(frame.seen.now, 13, false).is_none());
+            frame.seen.now += held;
             assert!(matches!(tracker.poll(frame.seen.now, 13, false),
-               Some(vapor_proto::PoolEvent::SessionStatus { activity: vapor_proto::SessionActivity::Idle,
-                    attention: None, detail: Some(label), .. }) if label == TurnEnd::Input.label()));
+               Some(vapor_proto::PoolEvent::SessionStatus { activity: vapor_proto::SessionActivity::NeedsYou,
+                    attention: Some(a), .. }) if a.kind == vapor_proto::AttentionKind::Question
+                       && !a.message.contains("Private reasoning")));
+            assert!(tracker.is_idle());
+            assert!(tracker.poll(frame.seen.now, 13, false).is_none());
             match case {
                 "busy" => frame.seen.working = true,
+                "amended" => {
+                    // The first idle tick after the verdict starts a fresh settle period.
+                    assert_eq!(tick(&mut af, frame, &turn), FollowupAction::Nothing);
+                    frame.seen.now += fast_pace().idle_settle;
+                    turn.assistant_response = "Both builds passed.".into();
+                }
                 "setting" => frame.policy.enabled = false,
                 "replaced" => af.client_replaced(14_000, 0),
                 _ => frame.selection_generation += 1,

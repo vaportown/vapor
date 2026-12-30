@@ -11,6 +11,7 @@ use vapor_proto::{InboxMessage, InboxSettle, work::Answer};
 
 pub(super) struct Deferred {
     source: TurnSnapshot,
+    progress: String,
     before: [u8; 32],
     prior_prompt: [u8; 32],
     prior_answer: [u8; 32],
@@ -53,7 +54,7 @@ impl Deferred {
 
     /// Preserve all of the person's conditions together. Help from another
     /// session counts only as progress, and cannot add instructions.
-    fn join(&self, turn: &mut TurnSnapshot) -> bool {
+    fn join(&self, turn: &mut TurnSnapshot) -> Option<String> {
         // Native readers append matched form replies after the history.
         // Keep all of those choices, but compare only the preceding exchange.
         let history_len = turn
@@ -71,7 +72,7 @@ impl Deferred {
             || turn.from_screen_tail
             || !self.matches_history(&turn.recent_turns[..history_len])
         {
-            return false;
+            return None;
         }
         let source = &self.source;
         turn.user_prompt.clone_from(&source.user_prompt);
@@ -79,11 +80,16 @@ impl Deferred {
         let choices = turn.recent_turns.split_off(history_len);
         turn.recent_turns.clone_from(&source.recent_turns);
         turn.recent_turns.extend(choices);
-        turn.assistant_response = format!(
-            "{}\n\nLater reply to a Vapor message (progress only)\n{}",
-            source.assistant_response, turn.assistant_response
+        // Do not use a delimiter that an answer can supply itself.
+        let reply = std::mem::replace(
+            &mut turn.assistant_response,
+            source.assistant_response.clone(),
         );
-        true
+        Some(if self.progress.is_empty() {
+            reply
+        } else {
+            format!("{}\n\n{reply}", self.progress)
+        })
     }
 }
 
@@ -303,11 +309,13 @@ impl AutoFollowup {
         };
         let prior_prompt = Sha256::digest(prompt.as_bytes()).into();
         let prior_answer = Sha256::digest(turn.assistant_response.as_bytes()).into();
+        let mut progress = String::new();
         if let Some(previous) = previous {
-            if !previous.join(&mut turn) {
+            let Some(joined) = previous.join(&mut turn) else {
                 self.remember_evaluated(turn.id);
                 return false;
-            }
+            };
+            progress = joined;
         } else if self.needs_input != Some(evidence)
             && (prompt.trim().is_empty()
                 || vapor_providers::stage::is_recap_prompt(prompt)
@@ -326,13 +334,19 @@ impl AutoFollowup {
         }
         self.remember_evaluated(turn.id.clone());
         if self.consecutive >= self.max_consecutive
-            || turn.assistant_response.chars().count() > vapor_core::followup::MAX_REVIEW_CHARS
+            || turn
+                .assistant_response
+                .chars()
+                .chain(progress.chars())
+                .count()
+                > vapor_core::followup::MAX_REVIEW_CHARS
         {
             return false;
         }
         self.remember_progress(&message.text);
         self.deferred = Some(Box::new(Deferred {
             source: turn,
+            progress,
             before: evidence,
             prior_prompt,
             prior_answer,
@@ -356,26 +370,27 @@ impl AutoFollowup {
         }
     }
 
-    pub(super) fn resume_message(&mut self, turn: &mut TurnSnapshot, latest: [u8; 32]) -> bool {
+    pub(super) fn resume_message(
+        &mut self,
+        turn: &mut TurnSnapshot,
+        latest: [u8; 32],
+    ) -> Option<String> {
         if let Some(deferred) = &self.deferred {
-            if deferred.join(turn) {
-                if self.needs_input.is_some() {
-                    // A status message can't make a decision for the person.
-                    self.needs_input = Some(latest);
-                    self.remember_evaluated(turn.id.clone());
-                    self.deferred = None;
-                    return false;
+            if let Some(progress) = deferred.join(turn) {
+                if self.needs_input.is_none() {
+                    return Some(progress);
                 }
+                // A status message can't make a decision for the person.
+                self.needs_input = Some(latest);
+                self.deferred = None;
             } else {
                 self.clear_review();
                 self.needs_input = None;
-                self.remember_evaluated(turn.id.clone());
-                return false;
             }
-        } else if self.progress_only(turn) {
-            self.remember_evaluated(turn.id.clone());
-            return false;
+        } else if !self.progress_only(turn) {
+            return Some(String::new());
         }
-        true
+        self.remember_evaluated(turn.id.clone());
+        None
     }
 }

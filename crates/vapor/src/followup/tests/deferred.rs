@@ -128,6 +128,10 @@ fn inbox_before_or_during_review_preserves_the_request_through_two_replies() {
         let latest = sample_turn("merge", 15_000, Some(MERGED), "Merge confirmed.");
         let (prompt, fresh) = judge(&mut af, &mut f, &latest);
         assert!(!prompt.contains("Stale prompt."));
+        let data: serde_json::Value =
+            serde_json::from_str(prompt.split_once("\nDATA:\n").unwrap().1).unwrap();
+        assert_eq!(data["assistant_response"], ANSWER);
+        assert_eq!(data["progress"], "No conflicts.\n\nMerge confirmed.");
         for text in [
             REQUEST,
             "superseded draft",
@@ -146,6 +150,43 @@ fn inbox_before_or_during_review_preserves_the_request_through_two_replies() {
         assert_eq!(step(&mut af, &mut f, &latest), FollowupAction::Enter);
         assert_eq!(af.consecutive_sent(), 1);
     }
+}
+
+// [work.request] [settings.now] A success report after an interrupted
+// review can't turn an offer to finish the requested repairs into a merge task.
+#[test]
+fn a_merge_keeps_the_unfinished_repairs_and_the_original_question() {
+    let request = "Fix the two ways the preview loses edits.";
+    let reply = "The import works. I found two bugs and haven't fixed them:\n\
+        - The file resets on close.\n- The field clears on focus.\n\nWant me to fix both?";
+    let note = InboxMessage::simple(
+        "landing/41/merged",
+        "Vapor: Pull requests demo/app#8, demo/app#9, and demo/app#10 merged.",
+    );
+    let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
+    af.capture_answers(true);
+    af.turn_seen = true;
+    let mut frame = base_frame(Instant::now(), 12_000);
+    let source = sample_turn("source", 11_000, Some(request), reply);
+    interrupt(&mut af, &mut frame, &source, &note);
+    assert_eq!(af.take_answer().unwrap().items.len(), 2);
+    let ack = "All merged. Nothing is running. The editor bugs remain unfixed.";
+    let latest = sample_turn("ack", 13_000, Some(&note.text), ack);
+    let (prompt, tx) = judge(&mut af, &mut frame, &latest);
+    let data: serde_json::Value =
+        serde_json::from_str(prompt.split_once("\nDATA:\n").unwrap().1).unwrap();
+    assert_eq!(data["user_prompt"], request);
+    assert_eq!(data["assistant_response"], reply);
+    assert_eq!(data["progress"], ack);
+    assert!(af.take_answer().is_none());
+    send(&tx, "Repair both cases of lost edits and test each one.");
+    assert!(matches!(
+        step(&mut af, &mut frame, &latest),
+        FollowupAction::Paste { .. }
+    ));
+    frame.seen.at_empty_prompt = false;
+    assert_eq!(step(&mut af, &mut frame, &latest), FollowupAction::Enter);
+    assert_eq!(af.consecutive_sent(), 1);
 }
 
 // Codex answers it in a side chat, so the same answer stays the last one in its conversation. The

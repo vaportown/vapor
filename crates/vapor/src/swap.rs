@@ -4410,6 +4410,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         active.heartbeat = Some(Arc::clone(&heartbeat.shared));
         let mut reserve_notice = renewal::ReserveNotice::default();
+        let mut panel_notice = renewal::SwitchNotice::new();
         let mut pending_pty: Option<LivePty> = None;
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status = None;
@@ -4640,6 +4641,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if active.screen.frame_complete() && active.screen.drawn_since_resize() {
                 router.asks.store(view.asks(), Ordering::Relaxed);
                 router.set_side_question(view.side_question);
+                router.classic_panel(&active, &view, &mut panel_notice, &mut host_out)?;
             }
             let output = pending_output.take().map_or_else(
                 || {
@@ -11022,6 +11024,20 @@ impl ScreenView {
             {
                 pty.declinable.set(Some(declinable));
             }
+        }
+        // The classic renderer can keep a panel above a prompt that looks ready. A
+        // "done" report ends the turn, but only closing the panel frees the editor.
+        if pty.provider == ProviderKind::Claude
+            && (view.at_empty_prompt || view.at_empty_working_composer)
+            && let Some(panel) = pty.screen.claude_panel_over_editor(&lines)
+        {
+            return Self {
+                dialog: Some(vapor_vt::ClientDialog::Other),
+                panel: Some(panel),
+                at_empty_prompt: false,
+                at_empty_working_composer: false,
+                ..view
+            };
         }
         let known = view.approval.is_some()
             || view.folder_question.is_some()

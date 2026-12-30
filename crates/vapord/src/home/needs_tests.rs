@@ -1909,6 +1909,85 @@ async fn only_the_current_client_question_can_receive_a_choice() {
     tokio::join!(person, reply);
 }
 
+// [queue.changed] [queue.answer-once] Claude Code can ask twice in one message.
+// The wrapper publishes the second form before the status hold expires.
+#[tokio::test]
+async fn a_late_status_preserves_only_the_second_questions_exact_form() {
+    let state = state();
+    session(&state, "q1").await;
+    let (token, _) = state.tokens().issue("q1", "report").unwrap().unwrap();
+    let path = vapor_notify::question::PATH;
+    let first = json!({"session_id":"q1","instance":INSTANCE,"form":{
+        "id":1,"original":"Which color?\n\nRed\n\nBlue","input":{"choices":["Red","Blue"]}
+    }});
+    let second = json!({"session_id":"q1","instance":INSTANCE,"form":{
+        "id":2,"original":"Which size?\n\nSmall\n\nLarge","input":{"choices":["Small","Large"]}
+    }});
+    let question =
+        |words, since| client_prompt(&state, "q1", AttentionKind::Question, words, since);
+    question("answer: Which color? (Red · Blue)", 1);
+    let mut poll = Box::pin(post(&state, wrapper(), &token, path, &first));
+    let old = tokio::select! {
+        _ = &mut poll => panic!("the poll ended without an answer"),
+        mut needs = until(&state, |ns| ns[0].kind == NeedKind::Question) => needs.remove(0),
+    };
+    let choose = |n: &Need| {
+        answer(
+            &state,
+            n.id.clone(),
+            n.seen.clone(),
+            Given::One("pick-1".into()),
+        )
+    };
+    let receipt = async {
+        let (status, body) = poll.await;
+        assert_eq!(status, StatusCode::OK);
+        let reply: vapor_notify::question::Reply = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply.answer.unwrap().id, 1);
+        let took = json!({"session_id":"q1","instance":INSTANCE,"took":{"id":1,"pressed":true}});
+        assert_eq!(
+            post(&state, wrapper(), &token, path, &took).await.0,
+            StatusCode::OK
+        );
+    };
+    assert_eq!(tokio::join!(choose(&old), receipt).0, Ok(HomeReply::Done));
+
+    let mut early = Box::pin(post(&state, wrapper(), &token, path, &second));
+    let next = tokio::select! {
+        _ = &mut early => panic!("the second poll ended before the status"),
+        mut needs = until(&state, |ns| ns[0].kind == NeedKind::Question) => needs.remove(0),
+    };
+    assert_eq!(next.id, old.id);
+    assert_ne!(next.seen, old.seen);
+    assert_eq!(labels(&next.reply), ["Small", "Large"]);
+    question("answer: Which size? (Small · Large)", 2);
+    let paused = read(&state).remove(0);
+    assert_eq!(paused.reply, wire::Reply::Pane);
+    assert_eq!(
+        paused.seen, next.seen,
+        "Home keys the draft by this version"
+    );
+    assert_eq!(choose(&next).await, Err(changed()));
+    let (status, body) = early.await;
+    assert_eq!(status, StatusCode::OK);
+    let reply: vapor_notify::question::Reply = serde_json::from_slice(&body).unwrap();
+    assert!(reply.answer.is_none());
+
+    let mut different = second.clone();
+    different["form"]["input"] = json!("text");
+    assert_eq!(
+        post(&state, wrapper(), &token, path, &different).await.0,
+        StatusCode::CONFLICT
+    );
+    let mut renewed = Box::pin(post(&state, wrapper(), &token, path, &second));
+    let live = tokio::select! {
+        _ = &mut renewed => panic!("the renewed poll ended without an answer"),
+        mut needs = until(&state, |ns| ns[0].kind == NeedKind::Question) => needs.remove(0),
+    };
+    assert_eq!(live, next);
+    assert_eq!(choose(&old).await, Err(changed()));
+}
+
 // [queue.changed] The call withdrawing a form can disconnect while the
 // daemon processes its last report. No further feed event is guaranteed.
 #[tokio::test]

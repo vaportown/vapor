@@ -1475,8 +1475,8 @@ impl StatusTracker {
         self.switching = active;
     }
 
-    /// Add context to an idle prompt without changing input eligibility,
-    /// opening a permission request, or overriding a client or wrapper notice.
+    /// Keep the editor idle for the person's reply. Report a decision separately
+    /// so it cannot replace a live prompt or change input eligibility.
     pub(crate) fn turn_end(&mut self, end: Option<vapor_proto::home::TurnEnd>) {
         if let Some(base) = self
             .base
@@ -1656,12 +1656,21 @@ impl StatusTracker {
         // accept input, including a message that cancels this retry.
         let network =
             (checking_route && self.is_idle()).then(|| Status::working().waiting_for_network());
+        // [queue.first] Only a review of this answer can request a decision.
+        // Never publish the reviewer's rationale or a copy of the conversation.
+        let input = vapor_proto::home::TurnEnd::Input;
+        let decision = self
+            .base
+            .as_ref()
+            .filter(|base| base.detail == Some(LiveActivity::TurnEnd(input)))
+            .map(|_| Status::needs_you(AttentionKind::Question, input.label()));
         let desired = switching
             .as_ref()
             .or(self.hold.as_ref())
             .or(notice)
             .or(question)
             .or(network.as_ref())
+            .or(decision.as_ref())
             .or(self.base.as_ref());
         if desired != self.desired.as_ref() {
             self.desired = desired.cloned();
