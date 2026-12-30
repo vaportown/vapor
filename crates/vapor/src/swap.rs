@@ -6961,10 +6961,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 let status = if view.network == network::Frame::Waiting {
                     status.waiting_for_network()
-                } else if active.screen.frame_complete() && active.screen.drawn_since_resize() {
-                    status.with_working_frame(active.provider, active.screen.grid())
                 } else {
-                    status
+                    tracker.name_work(status, active.provider, &active.screen)
                 };
                 tracker.set_base(status);
             }
