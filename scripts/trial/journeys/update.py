@@ -229,10 +229,10 @@ def other_sessions(home):
 
 @journey("sessions.count", limit=290)
 def real_service(home):
-    """The same with the machine's own launchd or systemd, on the port that everybody uses."""
+    """The same with the machine's own launchd or systemd, on the port that everybody uses. At the end the service goes back by itself."""
     home.approvals("off")
     home.plan(**{"Write the text": [["work", 60, "Writing"], ["say", "Here is the text."], ["wait"]], "Say hello": [["say", "Hello."], ["wait"]]})
-    me = Person(home, clients=("claude", "codex"), system=True)
+    me = Person(home, clients=("claude", "codex"), system=True, moves=True)
     try:
         every = [me.session("writer", "Write the text"), me.session("idle", "Say hello", "codex")]
         screen = me.update()
@@ -246,6 +246,7 @@ def real_service(home):
         me.has(*every)
         me.update()
         me.has(*every)
+        me.starts_over(*every)
         me.all_well()
     finally:
         home.run("vapor", "daemon", "stop")

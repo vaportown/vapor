@@ -10,7 +10,7 @@
 It reads the file that `vapor daemon install` wrote, gives the daemon the environment that the system would give it, and starts
 it again by the rules of that file. A trial has several homes at once, so it adds the socket of this home, and the variables
 that keep the daemon from calling out."""
-import json, os, platform, plistlib, shlex, signal, socket, subprocess, sys, threading, time
+import ctypes, json, os, platform, plistlib, shlex, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 
 MAC = platform.system() == "Darwin"
@@ -27,6 +27,13 @@ def say(*words):
     print(time.strftime("%H:%M:%S"), *words, flush=True)
 
 
+def running(pid):
+    """The number that macOS gives to what runs in this process. Each program that starts there gets another one."""
+    about = (ctypes.c_uint64 * 7)()
+    ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo(pid, 17, ctypes.c_uint64(0), about, ctypes.sizeof(about))  # PROC_PIDUNIQIDENTIFIERINFO
+    return about[4] & 0xFFFFFFFF  # p_idversion
+
+
 def told():
     """What the service file says: the program with its arguments, and its variables."""
     if MAC:
@@ -41,6 +48,7 @@ class Service:
     def __init__(self):
         self.lock = threading.RLock()
         self.loaded, self.program, self.began, self.stopping, self.waits, self.runs = False, None, 0, False, False, 0
+        self.programs = set()  # what ran in its process whenever somebody asked
 
     def start(self):
         with self.lock:
@@ -54,7 +62,7 @@ class Service:
                 self.program = subprocess.Popen([*command, "--socket", str(HOME / ".trial/d.sock")], cwd=HOME, stdin=subprocess.DEVNULL,
                                                 stdout=log, stderr=log, start_new_session=True,
                                                 env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", **system, **ours, **more})
-            self.began, self.stopping, self.waits, self.runs = time.monotonic(), False, False, self.runs + 1
+            self.began, self.stopping, self.waits, self.runs, self.programs = time.monotonic(), False, False, self.runs + 1, set()
             say(f"starts {os.path.realpath(command[0])} as {self.program.pid}")
             threading.Thread(target=self.watch, args=(self.program,), daemon=True).start()
             kills = json.loads(KILLS.read_text()) if KILLS.exists() else []
@@ -102,7 +110,7 @@ class Service:
             self.loaded = True
             self.start()
             return 0, "", ""
-        if verb not in ("print", "kickstart", "bootout"):
+        if verb not in ("print", "kickstart", "kill", "bootout"):
             return 64, "", f"The stand-in doesn't know {verb}.\n"
         if not self.loaded:
             return (3, "", "Boot-out failed: 3: No such process\n") if verb == "bootout" else (
@@ -110,8 +118,17 @@ class Service:
         if verb == "print":
             with self.lock:
                 state = "SIGTERMed" if self.program and self.stopping else "running" if self.program else "not running"
-                pid = f"\tpid = {self.program.pid}\n" if self.program else ""
+                pid = ""
+                if self.program:
+                    self.programs.add(running(self.program.pid))
+                    pid = f"\tpid = {self.program.pid}\n\texecs = {len(self.programs)}\n"
             return 0, f"{args[0]} = {{\n\tpath = {FILE}\n\ttype = LaunchAgent\n\tstate = {state}\n\n\truns = {self.runs}\n{pid}\tlast exit code = 0\n}}\n", ""
+        if verb == "kill":
+            with self.lock:
+                if not self.program:
+                    return 3, "", "No process to signal.\n"
+                self.program.send_signal(signal.Signals[args[0]])
+            return 0, "", ""
         if verb == "bootout" or "-k" in args:
             self.stop()
         if verb == "bootout":

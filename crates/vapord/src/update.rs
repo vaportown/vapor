@@ -520,7 +520,7 @@ mod tests {
         let old = |script: &str| {
             vapor_test_support::write_executable(&next, script, 0o755);
             let old = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--include-ignored", "--test-threads=1"])
+                .args(["--exact", NAME, "--include-ignored", "--nocapture"])
                 .env(NEXT, &next)
                 .env(SUPERVISOR_ENV, "systemd")
                 .env_remove(SYSTEMD_MAIN_ENV)
