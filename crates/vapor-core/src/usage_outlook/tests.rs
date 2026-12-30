@@ -1419,7 +1419,8 @@ proptest! {
         for (meter, (_, client)) in meters.iter_mut().zip(&logins) {
             meter.client = Client::ALL[*client];
         }
-        if let Some(work) = demands(&meters, NOW, true) {
+        let shared = demands(&meters, NOW, true);
+        if let Some(work) = &shared {
             let (recent, usual) = speeds(&meters, NOW).unwrap();
             let sum = |of: fn(&Demand) -> f64| work.iter().map(of).sum::<f64>();
             prop_assert!((sum(|work| work.recent) - recent).abs() < NOTHING);
@@ -1467,11 +1468,20 @@ proptest! {
                 prop_assert!(said.clients.len() > 1 || *own == said.all);
             }
         }
-        if apart {
-            prop_assert!(end(&moves.all) <= end(&stays.all));
-        }
+        // Independent clients measure their own pace. An empty login can
+        // have a shorter measurement window. Hold the pace fixed to test
+        // what changes when a client takes over another client's work.
+        let read = super::pool(&meters, NOW);
+        let fixed = shared.map(|mut work| {
+            for demand in &mut work {
+                demand.stays = true;
+            }
+            Walk::new(super::pool(&meters, NOW), NOW, &work, false)
+        });
+        let without_handoffs = |of| say(of, &read, &meters, fixed.as_ref(), NOW, false);
+        prop_assert!(end(&moves.all) <= end(&without_handoffs(None)));
         for (client, own) in &moves.clients {
-            prop_assert!(end(own) <= end(&stays.clients[client]), "{client:?}");
+            prop_assert!(end(own) <= end(&without_handoffs(Some(*client))), "{client:?}");
         }
     }
 
