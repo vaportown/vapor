@@ -338,6 +338,10 @@ impl Call {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // [missions.stop] A turn can be cancelled while preparing the command.
+        if stop() {
+            return None;
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => return failed(&format!("The client didn't start: {e}")),
@@ -351,6 +355,10 @@ impl Call {
         let (Some(mut stdin), Some(stdout), Some(mut stderr)) = pipes else {
             return failed("The client didn't start");
         };
+        // If cancellation raced with spawn, reap the child without sending the prompt.
+        if stop() {
+            return None;
+        }
         // These threads end with the client.
         let (send, heard) = mpsc::channel();
         let noise = send.clone();

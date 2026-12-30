@@ -3581,6 +3581,25 @@ fn a_long_schedule_keeps_its_first_judgment_after_an_earlier_bound() {
         assert_eq!(mission.check_at, Some(bound));
         assert_eq!(manager["check_at"], bound);
         assert_eq!(manager["look_at"], next);
+        if report {
+            let mut report = step(&mission);
+            report.status = Status::Paused;
+            report.check_at = None;
+            report.run_at = Some(next);
+            let mut stored = manager;
+            stored["wake"] = serde_json::json!({"reported_at":bound});
+            report.manager = stored.to_string();
+            assert!(db.step_mission(HOST, &report, bound).unwrap());
+            let revision = db.mission_record(&mission.id).unwrap().unwrap().revision;
+            let act = MissionAct::ResumeAfterReport { revision };
+            let resumed = db.set_mission(HOST, &mission.id, act, bound + 1).unwrap();
+            let saved = db.managed_mission(&mission.id).unwrap().unwrap();
+            let manager: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+            assert_eq!(resumed.check_at, Some(bound + 1));
+            assert_eq!(manager["check_at"], bound + 1);
+            assert_eq!(manager["look_at"], next);
+            assert_eq!(resumed.run_at, Some(next));
+        }
     }
 }
 
@@ -3607,6 +3626,186 @@ fn a_queued_wake_at_the_report_deadline_does_not_need_a_scheduler_pass() {
     };
     assert!(db.inbox_put(&put, NOW).unwrap());
     assert!(db.inbox_claim("worker", NOW + 60).unwrap().is_none());
+}
+
+// [missions.stop] A waiting worker must not slip past a separate stop limit.
+#[test]
+fn resume_after_report_keeps_queued_messages_behind_auto_stop() {
+    for (resume, claim, checks, allowed) in [
+        (119, 119, 0, true),
+        (119, 120, 0, true),
+        (119, 121, 0, true),
+        (120, 120, 0, false),
+        (121, 121, 0, false),
+        (61, 61, 3, false),
+    ] {
+        let db = store();
+        let new = NewMission {
+            key: "limits".into(),
+            title: "Verify".into(),
+            brief: "Check a build.".into(),
+            folder: "/work".into(),
+            by: Author::Person,
+            auto_stop: Some(StopPolicy {
+                until: Some(NOW + 120),
+                max_checks: Some(3),
+            }),
+        };
+        let (mission, _) = db.create_mission(&new, NOW).unwrap();
+        let id = &mission.id;
+        let key = format!("mission/{id}/1");
+        let mut manager = serde_json::json!({
+            "plan": {"report_at":NOW + 60}, "stop":{"checks":checks},
+            "workers":[{"session":"worker","stage":"open","owes":true,
+                        "tell":{"key": key, "at":NOW, "text":"Check the build."}}]
+        });
+        let mut active = step(&mission);
+        active.manager = manager.to_string();
+        assert!(db.step_mission(HOST, &active, NOW).unwrap());
+        for (role, name) in [(Role::Worker, "worker"), (Role::Chat, "chat")] {
+            db.upsert_task(&session(id, role, name)).unwrap();
+            let put = crate::landings::InboxPut {
+                id: &format!("landing/{name}/report"),
+                session: name,
+                wrapper_session: name,
+                text: "A check failed.",
+                source: "landing",
+            };
+            assert!(db.inbox_put(&put, NOW).unwrap());
+        }
+        let tell = crate::landings::InboxPut {
+            id: &key,
+            session: "worker",
+            wrapper_session: "instruction",
+            text: "Check the build.",
+            source: "mission",
+        };
+        assert!(db.inbox_put(&tell, NOW).unwrap());
+        let current = || db.mission_record(id).unwrap().unwrap();
+        let mut report = step(&current());
+        report.status = Status::Paused;
+        report.check_at = None;
+        manager["wake"] = serde_json::json!({"reported_at":NOW + 60});
+        report.manager = manager.to_string();
+        assert!(db.step_mission(HOST, &report, NOW + 60).unwrap());
+        let paused = current();
+        let act = MissionAct::ResumeAfterReport {
+            revision: paused.revision,
+        };
+        assert_eq!(db.set_mission(HOST, id, act, NOW + resume).is_ok(), allowed);
+        if !allowed {
+            assert_eq!(current(), paused);
+        }
+        // The wrapper can poll before the next scheduler pass.
+        let arrives = |target| db.inbox_claim(target, NOW + claim).unwrap().is_some();
+        let deliver = allowed && claim < 120;
+        assert_eq!(
+            (arrives("worker"), arrives("instruction"), arrives("chat")),
+            (deliver, deliver, true),
+            "resumed at {resume}, claimed at {claim}"
+        );
+    }
+}
+
+// [missions.stop] [missions.turn] A new brief invalidates observations, not the report.
+#[test]
+fn a_watched_mission_can_resume_after_report_with_a_revised_brief() {
+    let db = store();
+    let m = start(&db, "watched");
+    let mut report = step(&m);
+    report.status = Status::Paused;
+    report.check_at = None;
+    report.manager = serde_json::json!({
+        "plan":{"report_at":NOW, "watches":{"wait":[{"key":"later","after_secs":3600}]}},
+        "turns":{"watched":3},
+        "watches":{"approved_folder":m.folder,"rules":{"later":{"message":"Old result"}}},
+        "wake":{"reported_at":NOW,"reason":"Old brief.","judging":true}
+    })
+    .to_string();
+    assert!(db.step_mission(HOST, &report, NOW).unwrap());
+    let saved = || db.managed_mission(&m.id).unwrap().unwrap();
+    let revision = saved().mission.revision;
+    let edit = Edit {
+        brief: Some("Review the upload.".into()),
+        ..Edit::default()
+    };
+    let changed = db
+        .edit_mission(&m.id, &edit, Author::Person, None, NOW + 1)
+        .unwrap();
+    let resume = |revision| {
+        db.set_mission(
+            HOST,
+            &m.id,
+            MissionAct::ResumeAfterReport { revision },
+            NOW + 2,
+        )
+    };
+    assert!(resume(revision).is_err());
+    let after: serde_json::Value = serde_json::from_str(&saved().manager).unwrap();
+    assert_eq!(after["wake"], serde_json::json!({"reported_at":NOW}));
+    assert!(after["watches"]["rules"].is_null());
+    assert_eq!(after["watches"]["approved_folder"], m.folder);
+    assert_eq!(resume(changed.revision).unwrap().status, Status::Active);
+    let resumed: serde_json::Value = serde_json::from_str(&saved().manager).unwrap();
+    assert_eq!(resumed["watches"], after["watches"]);
+    assert_eq!(resumed["plan"]["watches"], after["plan"]["watches"]);
+}
+
+// [missions.stop] [missions.turn] A stale click cannot extend a different plan.
+#[test]
+fn resume_after_report_preserves_other_settings_and_consumed_events() {
+    let db = store();
+    let mission = start(&db, "resume");
+    let id = &mission.id;
+    let mut pause = step(&mission);
+    pause.status = Status::Paused;
+    pause.check_at = None;
+    let manager = serde_json::json!({
+        "plan":{"report_at":NOW + 60, "github_run":"team/project#7"},
+        "turns":{"watched":9},
+        "watches":{"ignore_through":18},
+        "wake":{"observed_at":NOW, "reported_at":NOW + 60, "reason":"Report"},
+        "turn":{"id":9}, "queued":true, "look_at":NOW + 3600,
+        "workers":[{"name":"w1"}]
+    });
+    pause.manager = manager.to_string();
+    assert!(db.step_mission(HOST, &pause, NOW + 60).unwrap());
+    let saved = || db.managed_mission(id).unwrap().unwrap();
+    let old = saved();
+    let revision = old.mission.revision;
+    let resume =
+        |revision, at| db.set_mission(HOST, id, MissionAct::ResumeAfterReport { revision }, at);
+    assert!(
+        db.set_mission(HOST, id, MissionAct::Resume, NOW + 60)
+            .is_err()
+    );
+    assert!(resume(revision - 1, NOW + 60).is_err());
+    assert!(resume(revision, NOW + 59).is_err());
+    assert_eq!(saved().manager, old.manager);
+    assert_eq!(saved().mission, old.mission);
+    let resumed = resume(revision, NOW + 60).unwrap();
+    assert_eq!(resumed.status, Status::Active);
+    assert_eq!(resumed.check_at, Some(NOW + 60));
+    assert!(resumed.status_line.is_empty());
+    assert!(!resumed.done);
+    let after: serde_json::Value = serde_json::from_str(&saved().manager).unwrap();
+    assert!(after["plan"]["report_at"].is_null());
+    assert_eq!(after["plan"]["github_run"], manager["plan"]["github_run"]);
+    assert_eq!(after["wake"]["observed_at"], NOW);
+    assert!(after["wake"]["reported_at"].is_null());
+    for field in ["turns", "watches", "workers"] {
+        assert_eq!(after[field], manager[field]);
+    }
+    assert_eq!(after["look_at"], NOW + 3600);
+    for field in ["turn", "queued"] {
+        assert!(after[field].is_null());
+    }
+    let paused = db
+        .set_mission(HOST, id, MissionAct::Pause, NOW + 61)
+        .unwrap();
+    assert!(resume(revision, NOW + 62).is_err());
+    assert!(resume(paused.revision, NOW + 62).is_err());
+    assert_eq!(saved().mission, paused);
 }
 
 // [missions.stop] [missions.turn]

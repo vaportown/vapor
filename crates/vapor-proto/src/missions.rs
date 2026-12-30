@@ -469,6 +469,28 @@ pub struct StopPolicy {
     pub until: Option<Secs>,
 }
 
+impl StopPolicy {
+    /// The last second of a mission is the one before its deadline.
+    pub fn expired(self, now: Secs) -> bool {
+        self.until.is_some_and(|at| at <= now)
+    }
+
+    /// A report cannot release a separate stop or a question about that stop.
+    pub fn holds_report(self, checks: u64, decided_or_asked: bool) -> bool {
+        decided_or_asked || self.max_checks.is_some_and(|max| checks >= u64::from(max))
+    }
+
+    /// The command reads the same stop counters the store checks on resume.
+    pub fn blocks_report_resume(self, progress: &serde_json::Value, now: Secs) -> bool {
+        let stop = &progress["stop"];
+        self.expired(now)
+            || self.holds_report(
+                stop["checks"].as_u64().unwrap_or(0),
+                !stop["asked"].is_null() || !stop["outcome"].is_null(),
+            )
+    }
+}
+
 /// A change to an optional auto-stop bound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -652,6 +674,14 @@ impl Launch {
 }
 
 impl Plan {
+    /// [missions.stop] A manual pause can outlast a deadline. A completed
+    /// notification also writes a report, but it finishes the GitHub wait.
+    pub fn reported_deadline(&self, reported_at: Option<Secs>, observed: bool) -> Option<Secs> {
+        let report = reported_at?;
+        self.report_at
+            .filter(|at| *at <= report && !(self.notify_only && observed))
+    }
+
     pub fn quiet_start(&self) -> bool {
         self.notify_only
             || self

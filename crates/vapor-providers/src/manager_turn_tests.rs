@@ -204,6 +204,7 @@ impl Bench {
             checks: None,
             auto_stop: None,
             failed: false,
+            report_pause: None,
         };
         let missions = [
             other("m-1", MissionState::Working),
@@ -541,6 +542,42 @@ fn the_manager_reads_why_a_worker_isnt_open() {
     assert_eq!(says(&opens, true, false, 0), held_up);
     let no_usage = "can't start before a login has room for its model";
     assert_eq!(says(&opens, true, true, 0), no_usage);
+}
+
+// [missions.recover] The original notice can be older than the log in this turn.
+#[test]
+fn the_manager_sees_a_start_wait_without_the_original_notice() {
+    let mut bench = Bench::new();
+    let worker = &mut bench.manager.workers[1];
+    worker.stage = Stage::Queued;
+    worker.silent = true;
+    worker.start_wait = Some("The worktree needs a 300 MiB reserve. TOKEN=hunter2".into());
+    let report = "The worktree needs a 300 MiB reserve. TOKEN=[redacted]";
+    let prompt = bench.prompt();
+    assert_eq!(prompt.matches(report).count(), 1);
+    assert!(!prompt.contains("hunter2"));
+    assert!(!prompt.contains("and the log says why"));
+    bench.manager.workers[1].stage = Stage::Open;
+    assert!(!bench.prompt().contains(report));
+}
+
+// [missions.recover] The counter remains until the first result. It describes the earlier pane.
+#[test]
+fn a_working_retry_keeps_the_prior_failure_in_the_past() {
+    let mut bench = Bench::new();
+    let worker = &mut bench.manager.workers[1];
+    worker.failed = 1;
+    worker.failure = Some("The pane never opened.".into());
+    let prompt = bench.prompt();
+    assert!(prompt.contains("works\n\n1 earlier failure."));
+    assert_eq!(prompt.matches("The pane never opened.").count(), 1);
+    assert!(!prompt.contains("1 consecutive failures"));
+    bench.seen.sessions.get_mut("m-1-w2").unwrap().silent = 900;
+    let prompt = bench.prompt();
+    assert!(prompt.contains("no sign of life"));
+    assert!(prompt.contains("1 earlier failure."));
+    bench.seen.sessions.get_mut("m-1-w2").unwrap().doing = Doing::Opening;
+    assert!(!bench.prompt().contains("earlier failure"));
 }
 
 #[test]
@@ -1221,6 +1258,15 @@ fn a_limit_is_told_from_a_failure() {
         panic!("{outcome:?}");
     };
     assert!(!why.contains(&key[..6]), "{why}");
+}
+
+// [missions.stop] A spawn attempt would fail even before a client could read the prompt.
+#[test]
+fn a_cancelled_turn_never_attempts_to_spawn_its_client() {
+    let dir = test_dir();
+    let missing = dir.join("missing-client");
+    let client = call(ProviderKind::Claude, &missing, &dir, &[], &dir);
+    assert_eq!(client.run(PLENTY, &|| true).outcome, None);
 }
 
 /// The stand-in would run for hours. The turn ends it at once.

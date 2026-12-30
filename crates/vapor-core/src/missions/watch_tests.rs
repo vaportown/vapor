@@ -547,6 +547,51 @@ fn an_early_timer_on_an_unplanned_mission_defers_the_first_review() {
     assert!(b.turn().why.contains("review"));
 }
 
+// [missions.stop] A saved progress report is not a worker finishing a task.
+#[test]
+fn resume_after_report_keeps_a_quiet_wait_until_the_timer_or_a_worker_result() {
+    for worker in [false, true] {
+        let mut b = Bed::new();
+        b.manager.plan.watches = Some(Box::new(Watches {
+            wait: vec![Rule {
+                key: "inspect".into(),
+                after_secs: HOUR,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        b.manager.plan.report_at = Some(T0 + 5 * MINUTE);
+        b.wait(MINUTE);
+        b.wait(4 * MINUTE);
+        assert_eq!(b.mission.status, Status::Paused);
+        assert_eq!(b.count(EntryKind::Result), 1);
+        b.manager.plan.report_at = None;
+        b.manager.wake.reported_at = None;
+        b.manager.look_at = None;
+        b.now += MINUTE;
+        if worker {
+            b.write_about(
+                Author::Worker,
+                EntryKind::Result,
+                "Build passed.",
+                Some(W1.into()),
+            );
+        }
+        b.set(Status::Active);
+        if worker {
+            // The person's resume note gets the usual writing interval.
+            assert_eq!(b.mission.check_at, Some(b.now + WRITING));
+            b.wait(WRITING);
+            assert_eq!(b.manager.turns, 1);
+        } else {
+            assert_eq!(b.manager.turns, 0);
+            assert_eq!(b.mission.check_at, Some(T0 + HOUR));
+            b.wait(HOUR - 6 * MINUTE);
+            assert!(b.turn().why.contains("inspect"));
+        }
+    }
+}
+
 // [missions.chat] Check now moves the check without writing a log entry.
 #[test]
 fn check_now_wakes_a_quiet_mission_without_moving_its_timer() {

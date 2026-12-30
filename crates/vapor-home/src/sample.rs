@@ -950,6 +950,7 @@ fn missions() -> Vec<Mission> {
                 checks: None,
                 auto_stop: None,
                 failed: false,
+                report_pause: None,
             }
         })
         .collect();

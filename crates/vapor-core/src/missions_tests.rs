@@ -1222,6 +1222,24 @@ fn setting_the_clock_back_cannot_buy_a_seventh_turn() {
     assert_eq!(bed.turn().id, 7);
 }
 
+// [missions.stop]
+#[test]
+fn a_queued_manager_rechecks_until_before_spending_a_turn() {
+    let mut bed = Bed::new();
+    bed.now += 120;
+    bed.mission.auto_stop = Some(vapor_proto::missions::StopPolicy {
+        until: Some(bed.now + 1),
+        max_checks: None,
+    });
+    bed.store(bed.view().plan().unwrap());
+    let id = bed.turn().id;
+    bed.seen.turn = Some(id);
+    assert!(bed.view().begin(id).is_some());
+    bed.now += 1;
+    assert!(bed.view().begin(id).is_none());
+    assert!(bed.manager.began.is_empty());
+}
+
 #[test]
 fn a_turn_queued_on_fable_before_an_update_cannot_start() {
     let mut bed = Bed::new();
@@ -1386,6 +1404,62 @@ fn a_worker_without_a_login_waits_and_the_manager_hears_of_it_once() {
         (bed.worker("w1").failed, bed.worker("w1").silent),
         (0, false)
     );
+}
+
+// [missions.recover]
+#[test]
+fn the_first_start_wait_is_safe_in_the_log_too() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    bed.opened(W1, Pane::Stuck("No room.\nTOKEN=synthetic".into()));
+    let problem = bed
+        .log
+        .iter()
+        .find(|e| e.kind == EntryKind::Problem)
+        .unwrap();
+    assert!(problem.text.contains("No room. TOKEN=[redacted]"));
+    assert!(!problem.text.contains("synthetic"));
+    assert_eq!(problem.text.lines().count(), 1);
+}
+
+/// [missions.recover] The reason stays with the worker after its one notice leaves the log window.
+#[test]
+fn a_start_wait_keeps_the_latest_reason_until_the_worker_opens() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    let disk = "The worktree needs 20 MiB plus a 300 MiB reserve.";
+    bed.opened(W1, Pane::Stuck(disk.into()));
+    let saved = |bed: &Bed| serde_json::to_value(bed.worker("w1")).unwrap();
+    assert_eq!(saved(&bed)["start_wait"], disk);
+    bed.wait(30);
+    bed.answer(bed.now + DAY, false, Vec::new());
+    bed.manager = serde_json::from_value(serde_json::to_value(&bed.manager).unwrap()).unwrap();
+    bed.wait(30);
+    assert_eq!(saved(&bed)["start_wait"], disk);
+    bed.opened(W1, Pane::Later("No login.\nTOKEN=hunter2".into()));
+    assert_eq!(saved(&bed)["start_wait"], "No login. TOKEN=[redacted]");
+    bed.opened(W1, Pane::Later("界".repeat(HEADLINE + 1)));
+    let kept = saved(&bed);
+    let reason = kept["start_wait"].as_str().unwrap();
+    assert_eq!(reason.chars().count(), HEADLINE);
+    assert!(reason.ends_with('…'));
+    assert_eq!(bed.count(EntryKind::Problem), 1);
+    assert_eq!(bed.worker("w1").failed, 0);
+    bed.open("w1");
+    assert!(saved(&bed).get("start_wait").is_none());
+}
+
+#[test]
+fn a_failed_launch_does_not_repeat_an_old_start_wait() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    bed.opened(W1, Pane::Later("No login has room.".into()));
+    bed.opened(W1, Pane::Never("The client quit.".into()));
+    assert_eq!(
+        bed.worker("w1").failure.as_deref(),
+        Some("The client quit.")
+    );
+    assert!(bed.worker("w1").start_wait.is_none());
 }
 
 #[test]
