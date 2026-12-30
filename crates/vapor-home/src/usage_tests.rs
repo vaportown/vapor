@@ -944,6 +944,11 @@ fn a_missing_pace_leaves_the_combined_balance_visible() {
         left: missing.left.unwrap(),
     };
     assert_eq!(missing.client, Client::Codex);
+    for login in &mut home.usage.logins {
+        if login.client == Client::Codex {
+            login.speed = None;
+        }
+    }
     for width in [40, 60, 80, 104] {
         let shown = text(&Usage::default().lines(&home, &tall(width, 24)));
         for label in [
@@ -962,6 +967,20 @@ fn a_missing_pace_leaves_the_combined_balance_visible() {
     home.usage.clients[1].outlook = Outlook::TooSoon { left: 38 };
     let shown = text(&Usage::default().lines(&home, &tall(104, 24)));
     assert!(shown.contains("Chart needs 3h of readings"), "{shown}");
+
+    // An idle week with no scheduled reset can have a measured speed of zero.
+    // A different client may have been empty for its whole history.
+    home.usage.clients[0].left = Some(100);
+    home.usage.clients[0].outlook = Outlook::TooSoon { left: 100 };
+    home.usage.logins[0].speed = Some(0);
+    home.usage.clients[1].left = Some(0);
+    home.usage.clients[1].outlook = Outlook::Empty {
+        resets: None,
+        to_claim: 0,
+    };
+    let shown = text(&Usage::default().lines(&home, &tall(104, 24)));
+    assert!(shown.contains("Chart needs 3h of readings"), "{shown}");
+    assert!(!shown.contains("Codex needs"), "{shown}");
 }
 
 // [usage.line] [usage.login]

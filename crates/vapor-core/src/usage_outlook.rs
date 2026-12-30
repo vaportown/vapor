@@ -450,43 +450,69 @@ struct Consumption {
     high: f64,
     /// A poll can omit the reset while the previous limit is still in force.
     reset: Option<u64>,
-    /// The reset and high before a provisional zero with a different reset.
+    /// The reset and high before a zero that might belong to a new limit.
     interrupted: Option<(u64, f64)>,
 }
 
 impl Consumption {
-    fn step(&mut self, mut before: Point, after: Point) -> Option<f64> {
+    fn step(
+        &mut self,
+        mut before: Point,
+        mut after: Point,
+        later: impl Iterator<Item = Point>,
+    ) -> Option<f64> {
         if before.at >= after.at {
             return None;
         }
         before.resets = before.resets.or(self.reset);
         self.high = self.high.max(before.used);
-        if !same_window(before, after) {
+        let same = same_window(before, after);
+        if before.used > 0.0
+            && after.used == 0.0
+            && let Some(old) = before.resets.filter(|&at| at > after.at)
+            && (same || after.resets.is_some_and(|new| old.abs_diff(new) > HOUR))
+        {
+            self.interrupted = Some((old, self.high));
+            self.high = 0.0;
+            self.reset = after.resets.or(Some(old));
+            return same.then_some(0.0);
+        }
+        if !same {
             self.reset = after.resets;
-            self.interrupted = before
-                .resets
-                .zip(after.resets)
-                .filter(|&(old, new)| {
-                    after.used == 0.0 && old > after.at && old.abs_diff(new) > HOUR
-                })
-                .map(|(old, _)| (old, self.high));
+            self.interrupted = None;
             self.high = after.used;
             return None;
         }
-        self.reset = after.resets.or(before.resets);
-        // An unused week can briefly report a moving reset. If the previous
-        // week comes back, the use already measured in it counts only once.
+        // A zero can move the reset before a poll tells us which limit came
+        // back. Attribute a rise to its original time, even if only a later
+        // reading dates it. Look through this run of positive readings once.
         if after.used > 0.0
             && let Some((old, high)) = self.interrupted.take()
             && old > after.at
-            && after.resets.is_some_and(|new| old.abs_diff(new) <= HOUR)
         {
-            self.high = self.high.max(high);
+            let reset = after.resets.get_or_insert_with(|| {
+                later
+                    .take_while(|p| p.used > 0.0 && p.at < old)
+                    .find_map(|p| p.resets)
+                    .unwrap_or(old)
+            });
+            if old.abs_diff(*reset) <= HOUR {
+                self.high = self.high.max(high);
+            }
         }
+        self.reset = after.resets.or(before.resets);
         let rise = (after.used - self.high).max(0.0);
         self.high = self.high.max(after.used);
         Some(rise)
     }
+}
+
+fn rises(points: &[Point]) -> impl Iterator<Item = (Point, Point, f64)> {
+    let mut limit = Consumption::default();
+    points.windows(2).enumerate().filter_map(move |(i, pair)| {
+        let rise = limit.step(pair[0], pair[1], points[i + 2..].iter().copied())?;
+        Some((pair[0], pair[1], rise))
+    })
 }
 
 /// Points used in the last `look` seconds, and the seconds in which some login had room.
@@ -507,12 +533,10 @@ fn used_and_open<'a>(
     for meter in meters {
         let points = points(meter, now, |r| Some(&r.weekly));
         let mut measured = false;
-        let mut use_so_far = Consumption::default();
-        for pair in points.windows(2) {
-            let (before, after) = (pair[0], pair[1]);
-            let Some(rise) = use_so_far.step(before, after).filter(|_| after.at > since) else {
+        for (before, after, rise) in rises(&points) {
+            if after.at <= since {
                 continue;
-            };
+            }
             let from = before.at.max(since);
             let share = (after.at - from) as f64 / (after.at - before.at) as f64;
             used += rise * share * meter.size;
@@ -581,20 +605,26 @@ fn five_per_week(readings: &[UsageReading]) -> f64 {
     let (mut five, mut week) = (0.0, 0.0);
     let mut short = Consumption::default();
     let mut long = Consumption::default();
-    for pair in readings.windows(2) {
+    for (i, pair) in readings.windows(2).enumerate() {
         let (before, after) = (&pair[0], &pair[1]);
-        let step = |limit: &mut Consumption, a, b| {
-            limit.step(
-                Point::new(before.to_secs, a),
-                Point::new(after.from_secs, b),
-            )
-        };
-        let w = step(&mut long, &before.weekly, &after.weekly);
+        let later = &readings[i + 2..];
+        let w = long.step(
+            Point::new(before.to_secs, &before.weekly),
+            Point::new(after.from_secs, &after.weekly),
+            later.iter().map(|r| Point::new(r.from_secs, &r.weekly)),
+        );
         let (Some(a), Some(b)) = (&before.five_hour, &after.five_hour) else {
             short = Consumption::default();
             continue;
         };
-        if let (Some(f), Some(w)) = (step(&mut short, a, b), w)
+        let f = short.step(
+            Point::new(before.to_secs, a),
+            Point::new(after.from_secs, b),
+            later
+                .iter()
+                .map_while(|r| Some(Point::new(r.from_secs, r.five_hour.as_ref()?))),
+        );
+        if let (Some(f), Some(w)) = (f, w)
             && after.from_secs.saturating_sub(before.to_secs) <= HOUR
         {
             five += f;

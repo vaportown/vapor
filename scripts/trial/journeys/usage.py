@@ -63,7 +63,9 @@ def history(home, *logins):
         for login, resets, used in logins:
             ends = now + int(resets * 3600)
             for begin, end, total in ((ends - 14 * DAY, ends - 7 * DAY, 80), (ends - 7 * DAY, now - 200, used)):
-                times = [t for t in range(max(begin, now - 8 * DAY), end, 1800) if 8 <= time.gmtime(t).tm_hour < 20]
+                # End each workday at the trial's clock. The rate column needs
+                # use in the last three hours, even if the trial runs at night.
+                times = [t for t in range(max(begin, now - 8 * DAY), end, 1800) if (now - t) % DAY < DAY // 2]
                 for n, at in enumerate(times):
                     db.execute("insert into usage_readings values (?,?,?,?,?,?,?,?)",
                                (login, at, at + 1740, round(100 * total * (n + 1) / len(times)), begin + 7 * DAY, 7 * DAY, None, None))

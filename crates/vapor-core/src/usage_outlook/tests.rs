@@ -825,6 +825,80 @@ fn an_idle_reading_between_reports_of_the_same_week_cannot_spend_it_twice() {
 
 // [usage.forecast]
 #[test]
+fn an_undated_return_after_zero_counts_again_only_in_a_new_week() {
+    let old = NOW + 4 * DAY;
+    let new = NOW + WEEK;
+    let used = |zero, confirmed, look| {
+        let mut blank = reading(NOW - HOUR, 0.0, new);
+        blank.weekly.resets_at_secs = zero;
+        let mut back = reading(NOW - HOUR / 2, 1.0, old);
+        back.weekly.resets_at_secs = None;
+        let login = meter(
+            "Codex",
+            vec![
+                reading(NOW - RECENT, 0.0, old),
+                reading(NOW - 2 * HOUR, 1.0, old),
+                blank,
+                back,
+                reading(NOW, 1.0, confirmed),
+            ],
+        );
+        used_and_open(&[login], NOW, look).0
+    };
+    for zero in [Some(new), None, Some(old)] {
+        assert_eq!(used(zero, old, RECENT), 1.0);
+        assert_eq!(used(zero, new, RECENT), 2.0);
+        // The date confirms the earlier rise. It adds nothing in the last half hour.
+        assert_eq!(used(zero, new, HOUR / 2), 0.0);
+    }
+
+    let mut blank = reading(NOW - HOUR, 0.0, old);
+    blank.weekly.resets_at_secs = None;
+    for (next, expected) in [(old, 1.0), (new, 2.0)] {
+        let samples = vec![
+            reading(NOW - RECENT, 1.0, old),
+            blank.clone(),
+            reading(NOW, 2.0, next),
+        ];
+        assert_eq!(
+            used_and_open(&[meter("Codex", samples)], NOW, RECENT).0,
+            expected
+        );
+    }
+}
+
+// [usage.forecast]
+#[test]
+fn undated_corrections_do_not_skew_the_five_hour_ratio() {
+    let start = NOW - 5 * HOUR;
+    let samples = [
+        (0.0, 0.0),
+        (1.0, 3.0),
+        (0.0, 0.0),
+        (1.0, 2.0),
+        (4.0, 12.0),
+        (7.0, 21.0),
+    ];
+    let mut readings = Vec::new();
+    for (n, (weekly, short)) in samples.into_iter().enumerate() {
+        let mut r = reading(start + n as u64 * HOUR, weekly, NOW + DAY);
+        let mut five = window(short, NOW + HOUR, FIVE_HOURS);
+        if n == 2 {
+            r.weekly.resets_at_secs = Some(NOW + WEEK);
+            five.resets_at_secs = Some(NOW + FIVE_HOURS);
+        }
+        if n == 3 {
+            r.weekly.resets_at_secs = None;
+            five.resets_at_secs = None;
+        }
+        r.five_hour = Some(five);
+        readings.push(r);
+    }
+    assert_eq!(five_per_week(&readings), 3.0);
+}
+
+// [usage.forecast]
+#[test]
 fn an_undated_reading_cannot_extend_the_previous_window_past_its_reset() {
     let due = NOW - 90 * MINUTE;
     let mut readings = Vec::new();
@@ -848,13 +922,9 @@ fn an_undated_reading_cannot_extend_the_previous_window_past_its_reset() {
         used_and_open(from_ref(&login), NOW, RECENT),
         (3.0, 2 * HOUR)
     );
-    let mut limit = Consumption::default();
     let short = points(&login, NOW, |r| r.five_hour.as_ref());
-    let rises: Vec<_> = short
-        .windows(2)
-        .filter_map(|w| limit.step(w[0], w[1]))
-        .collect();
-    assert_eq!(rises, [0.0, 3.0]);
+    let changes: Vec<_> = rises(&short).map(|(_, _, rise)| rise).collect();
+    assert_eq!(changes, [0.0, 3.0]);
 
     // If the gap spans the reset, the first observation after it cannot
     // establish the new pace on either limit.

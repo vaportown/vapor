@@ -1029,8 +1029,19 @@ fn too_soon(home: &Home, cells: u16) -> Vec<Line> {
         };
         rows = words(Tone::Quiet, &balance, cells.into());
         let mut waiting = clients().filter(|c| matches!(c.outlook, Outlook::TooSoon { .. }));
+        // An idle client with a measured rate but no reset can also lack a date.
+        let measured = |client| {
+            home.usage
+                .logins
+                .iter()
+                .any(|l| l.client == client && l.speed.is_some())
+        };
         let who = match (waiting.next(), waiting.next()) {
-            (Some(c), None) if c.client.name().width() + 6 <= cells.into() => c.client.name(),
+            (Some(c), None)
+                if !measured(c.client) && c.client.name().width() + 6 <= cells.into() =>
+            {
+                c.client.name()
+            }
             _ => "Chart",
         };
         format!("{who} needs {hours}h of readings")

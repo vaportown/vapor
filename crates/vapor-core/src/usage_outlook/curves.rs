@@ -8,8 +8,8 @@
 //! is none while the history is too short for a forecast, because it would be one dot.
 
 use super::{
-    Consumption, DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, WEEK, Walk,
-    five_per_week, points, pool, speed,
+    DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, WEEK, Walk, five_per_week, points,
+    pool, rises, speed,
 };
 use vapor_proto::home::{Curve, Refill, Secs};
 
@@ -26,10 +26,7 @@ const QUARTER: u64 = HOUR / 4;
 
 fn measured(points: &[Point], now: u64) -> bool {
     let since = now.saturating_sub(RECENT);
-    let mut limit = Consumption::default();
-    points
-        .windows(2)
-        .any(|pair| limit.step(pair[0], pair[1]).is_some() && pair[1].at > since)
+    rises(points).any(|(_, after, _)| after.at > since)
 }
 
 /// The limit that covers every model, over the last days.
