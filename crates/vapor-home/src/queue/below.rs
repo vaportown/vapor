@@ -732,25 +732,27 @@ impl Below {
     /// The button went up in this cell. That is a click where it went down, unless the pointer
     /// has left what stood there.
     fn click(&mut self, press: &Waiting, cell: (u16, u16), ms: u64) -> Option<HomeRequest> {
-        let button = |hit: &Option<Hit>| hit.as_ref().is_some_and(|hit| hit.button);
+        let button = press.hit.as_ref().is_some_and(|hit| hit.button);
         // A hand slips on a row of words. Whoever goes further drags over them.
         let slips = press.cell.0.abs_diff(cell.0) <= 3 && press.cell.1.abs_diff(cell.1) <= 1;
-        let (col, row) = if button(&press.hit) || !slips {
-            cell
-        } else {
-            press.cell
-        };
+        if !button && !slips {
+            return None;
+        }
+        let (col, row) = if button { cell } else { press.cell };
         let hit = targets::hit(&self.frame, col, row);
-        let same = hit.as_ref().map(|hit| &hit.tap) == press.hit.as_ref().map(|hit| &hit.tap);
-        if !same || !button(&hit) && !slips {
+        if hit.as_ref().map(|hit| &hit.tap) != press.hit.as_ref().map(|hit| &hit.tap) {
             return None;
         }
         // Whoever taps twice hasn't read yet what stands there since the first tap.
-        let said = !self.is_again(press.at) && self.selection.moves_on();
-        let request = self.tap(hit, press.at, ms);
-        if said {
-            self.place(false);
+        if !self.is_again(press.at) {
+            self.selection.moves_on();
         }
+        let request = self.tap(hit, press.at, ms);
+        // A click on its label opens a folded paste.
+        if let Some(field) = self.queue.field() {
+            field.release(true);
+        }
+        self.place(false);
         request
     }
 

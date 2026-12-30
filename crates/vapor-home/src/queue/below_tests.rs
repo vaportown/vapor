@@ -849,7 +849,8 @@ fn a_click_counts_when_the_button_goes_up() {
         assert_eq!(pane.lifts((on.0 + 7, on.1), later), sent());
     }
     // Whoever slides off an answer has changed their mind. The client still has the keys.
-    for off in [other, words, (4, 0), (on.0 + 40, on.1), (100, 30)] {
+    let near = (on.0 - 2, on.1);
+    for off in [near, other, words, (4, 0), (on.0 + 40, on.1), (100, 30)] {
         let mut pane = pane();
         pane.down(on, 0);
         pane.drag(off, 100);
@@ -946,6 +947,15 @@ fn a_second_click_right_after_a_slow_one_does_nothing() {
     pane.down(on, HOLD);
     pane.up(on, 80);
     assert_eq!(ticks(&pane), 0);
+
+    // Nor does an Enter right after it go to the client.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    let on = pane.find("Postgres");
+    pane.down(on, 0);
+    assert!(pane.lifts(on, 2 * HOLD).is_some());
+    let enter = Key::plain(Code::Enter);
+    assert!(pane.below.drops(enter, pane.ms + 80));
+    assert!(!pane.below.drops(enter, pane.ms + 80 + HOLD));
 }
 
 #[test]
@@ -1123,6 +1133,62 @@ fn what_was_copied_comes_back_with_its_key() {
     );
 }
 
+// [screen.select] [screen.tap]
+#[test]
+fn a_click_ends_the_note_about_a_copy() {
+    let mut pane = wrote(104, "fix the upload");
+    let notes = |pane: &Pane| pane.text().contains("Copied 6 letters");
+    pane.select("upload");
+    pane.types("\x03");
+    assert!(notes(&pane), "{}", pane.text());
+    let on = pane.find("What should");
+    pane.down(on, HOLD);
+    assert!(notes(&pane), "{}", pane.text());
+    pane.up(on, 80);
+    assert!(!notes(&pane), "{}", pane.text());
+
+    // Whoever taps twice hasn't read it yet, however long the second tap takes.
+    let mut pane = wrote(104, "fix the upload");
+    pane.select("upload");
+    let (col, row) = pane.find("copy");
+    pane.tap("copy", HOLD);
+    assert!(notes(&pane), "{}", pane.text());
+    pane.down((col + 1, row), 150);
+    pane.up((col + 1, row), 2 * HOLD);
+    assert!(notes(&pane), "{}", pane.text());
+}
+
+// [screen.select]
+#[test]
+fn a_click_on_a_folded_paste_opens_it() {
+    let mut pane = wrote(104, "see ");
+    let long = "a line of the log\n".repeat(20);
+    pane.types(&format!("\x1b[200~{long}\x1b[201~"));
+    let label = "[paste · 20 lines]";
+    // It stays folded while the button is down.
+    let (col, row) = pane.find(label);
+    let at = (col + 3, row);
+    pane.down(at, 2 * HOLD);
+    assert!(pane.text().contains(label), "{}", pane.text());
+    pane.up(at, 60);
+    assert!(!pane.text().contains("[paste"), "{}", pane.text());
+    assert!(pane.text().contains("a line of the log"), "{}", pane.text());
+    // Other letters stand there now, so the next click is no second one.
+    pane.down(at, 100);
+    assert_eq!(pane.marked(), "", "{}", pane.text());
+}
+
+// [screen.select]
+#[test]
+fn a_button_that_goes_up_elsewhere_selects_up_to_there() {
+    let mut pane = wrote(104, "fix the upload");
+    let (from, to) = (pane.find("the"), pane.find("load"));
+    pane.down(from, HOLD);
+    // The steps in between never arrived.
+    pane.up(to, 200);
+    assert_eq!(pane.marked(), "the upl");
+}
+
 // [screen.select]
 #[test]
 fn a_press_ends_when_the_words_can_move() {
@@ -1134,7 +1200,8 @@ fn a_press_ends_when_the_words_can_move() {
         pane.cols = 99;
         pane.below.resize(99, 40);
     };
-    for moves in [&key as &dyn Fn(&mut Pane), &size] {
+    let leave = |pane: &mut Pane| pane.below.leave();
+    for moves in [&key as &dyn Fn(&mut Pane), &size, &leave] {
         let mut pane = wrote(104, "fix the upload");
         let (col, row) = pane.find("the");
         pane.down((col, row), HOLD);

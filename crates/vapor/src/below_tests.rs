@@ -486,28 +486,42 @@ fn a_drag_over_own_words_goes_on_above_the_question() {
 // [screen.select]
 #[test]
 fn a_selection_beyond_the_rows_in_view_goes_on_while_the_pointer_rests() {
-    let rows = folders();
-    rows.read(b"\x11");
-    rows.wait(PAUSE);
-    rows.read(b"\x1b[200~1\n2\n3\n4\n5\n6\n7\n8 the end\x1b[201~");
-    rows.wait(PAUSE);
-    let (col, row) = rows.find("8 the end");
-    rows.read(format!("\x1b[<0;{col};{row}M").as_bytes());
-    rows.wait(200);
-    rows.read(format!("\x1b[<32;{col};2M").as_bytes());
     // The clock on the wall hasn't moved, and the rows come nevertheless.
-    let mut drawn = 0;
-    for _ in 0..20 {
-        rows.wait(60);
-        let before = rows.latest().version;
-        rows.tick(NOW);
-        drawn += u32::from(rows.latest().version > before);
-        rows.draw();
+    let come = |rows: &Rows, times: u32| {
+        let mut drawn = 0;
+        for _ in 0..times {
+            rows.wait(60);
+            let before = rows.latest().version;
+            rows.tick(NOW);
+            drawn += u32::from(rows.latest().version > before);
+            rows.draw();
+        }
+        drawn
+    };
+    for goes_up in [false, true] {
+        let rows = folders();
+        rows.read(b"\x11");
+        rows.wait(PAUSE);
+        rows.read(b"\x1b[200~1\n2\n3\n4\n5\n6\n7\n8 the end\x1b[201~");
+        rows.wait(PAUSE);
+        let (col, row) = rows.find("8 the end");
+        rows.read(format!("\x1b[<0;{col};{row}M").as_bytes());
+        rows.wait(200);
+        rows.read(format!("\x1b[<32;{col};2M").as_bytes());
+        if goes_up {
+            // The button goes up above the question, and that ends it.
+            assert_eq!(come(&rows, 1), 1);
+            rows.read(format!("\x1b[<0;{col};2m").as_bytes());
+            rows.draw();
+            assert_eq!(come(&rows, 20), 0);
+            continue;
+        }
+        let drawn = come(&rows, 20);
+        assert!((1..=7).contains(&drawn), "{drawn}");
+        rows.find("1");
+        assert_eq!(rows.read(b"\x03"), "");
+        assert_eq!(rows.copied().as_deref(), Some("1\n2\n3\n4\n5\n6\n7\n8"));
     }
-    assert!((1..=7).contains(&drawn), "{drawn}");
-    rows.find("1");
-    assert_eq!(rows.read(b"\x03"), "");
-    assert_eq!(rows.copied().as_deref(), Some("1\n2\n3\n4\n5\n6\n7\n8"));
 }
 
 #[test]
