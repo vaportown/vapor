@@ -16,6 +16,8 @@ use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Cost, OpenRouterReview};
 use vapor_proto::{SessionId, TaskRecord, TaskState};
 
+pub mod timing;
+
 /// What the file of a stopped opening holds. A claimed one holds its wrapper's process ID.
 const VOID: &str = "void";
 /// Before the key of the only opening that may still be claimed.
@@ -296,6 +298,7 @@ fn release(file: &File) -> io::Result<()> {
 
 /// Removes what sessions left here that nobody has started for `age`.
 pub fn sweep(home: &Path, age: Duration) -> io::Result<()> {
+    timing::sweep(home, age);
     let old = |info: &fs::Metadata| -> io::Result<bool> {
         Ok(info.modified()?.elapsed().unwrap_or_default() >= age)
     };
@@ -347,6 +350,23 @@ pub fn hold(home: &Path, session: &str, opening: &str, pid: u32) -> io::Result<O
 }
 
 fn take(
+    home: &Path,
+    session: &str,
+    opening: &str,
+    pid: u32,
+    first_opencode: bool,
+) -> io::Result<Option<OpenCodeClaim>> {
+    let result = claim_locked(home, session, opening, pid, first_opencode);
+    let stage = match &result {
+        Ok(Some(_)) => timing::Stage::Claimed,
+        Ok(None) => timing::Stage::ClaimDenied,
+        Err(_) => timing::Stage::ClaimError,
+    };
+    timing::Trace::for_opening(home, opening).record(stage);
+    result
+}
+
+fn claim_locked(
     home: &Path,
     session: &str,
     opening: &str,

@@ -20,12 +20,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{oneshot, watch};
 use tokio::time;
 use vapor_os::private_file;
 use vapor_proto::home::{Group, Refusal, Rex};
 use vapor_providers::antigravity::parse_rfc3339_to_unix_secs;
+use vapor_providers::mission_receipts::timing::{Stage as LaunchStage, Trace as LaunchTrace};
 use vapor_store::locks::{Mutex, MutexGuard};
 
 mod screen;
@@ -246,7 +247,7 @@ async fn bring(
 /// Opens a pane in the background, in a tab of its own. An error means that nothing opened and
 /// nothing will. Hold [`DaemonState::session_turn`] around it.
 pub(crate) async fn open(state: &DaemonState, pane: NewPane) -> Result<Opened, No> {
-    open_if(state, pane, |send| send()).await
+    open_if(state, pane, None, |send| send()).await
 }
 
 /// Opens the sign-in of `login`, or finds the pane in which an earlier one still waits. One that
@@ -343,8 +344,14 @@ impl NewPane {
 pub(crate) async fn open_if(
     state: &DaemonState,
     pane: NewPane,
+    timing: Option<&LaunchTrace<'_>>,
     wanted: impl Fn(&mut dyn FnMut()),
 ) -> Result<Opened, No> {
+    let record = |stage| {
+        if let Some(timing) = timing {
+            timing.record(stage);
+        }
+    };
     ready(state).await?;
     let link = state.rex_link();
     let file = marks_file(&state.effective_home_dir());
@@ -357,13 +364,30 @@ pub(crate) async fn open_if(
             .request(state, &group, &before, waiting.as_deref())
             .await;
         let mut sent = None;
-        wanted(&mut || sent = Some(link.send(OPEN, "open", ask.take())));
+        wanted(&mut || {
+            let at = timing.map(|_| SystemTime::now());
+            sent = Some((link.send(OPEN, "open", ask.take()), at));
+        });
         let done = match sent {
-            Some(Ok(due)) => link.answer(due).await,
-            Some(Err(miss)) => Err(miss),
+            Some((Ok(due), at)) => {
+                if let Some((timing, at)) = timing.zip(at) {
+                    timing.record_at(LaunchStage::RexDispatched, at);
+                }
+                link.answer(due).await
+            }
+            Some((Err(miss), _)) => {
+                record(LaunchStage::RexUnsent);
+                Err(miss)
+            }
             // An earlier request with this key may have opened it.
             None => return Ok(Opened::Unsure),
         };
+        match &done {
+            Ok(_) => record(LaunchStage::RexReply),
+            Err(Miss::No(_)) => record(LaunchStage::RexErrorReply),
+            Err(Miss::Lost) => record(LaunchStage::RexNoReply),
+            Err(Miss::Unsent) => {}
+        }
         match done {
             Ok(done) => {
                 // A screen that survived an upgrade may be reconnecting.
@@ -378,6 +402,12 @@ pub(crate) async fn open_if(
                 }
                 let text = |key: &str| done[key].as_str().map(str::to_owned);
                 let opened = text("group").zip(text("block"));
+                if opened
+                    .as_ref()
+                    .is_some_and(|(group, block)| !group.is_empty() && !block.is_empty())
+                {
+                    record(LaunchStage::RexPane);
+                }
                 return Ok(
                     opened.map_or(Opened::Unsure, |(group, block)| Opened::Pane {
                         group,
@@ -1029,6 +1059,7 @@ struct Said {
     labeled: Option<String>,
     layout: Option<Seen>,
     session_pane: Option<SessionPane>,
+    opening_key: Option<String>,
     /// The command that `done` or `no` answers.
     to: Option<u64>,
     done: Option<Value>,
@@ -1348,7 +1379,12 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
         && !pane.group.is_empty()
         && !pane.block.is_empty()
     {
-        link.mark(&marks_file(&state.effective_home_dir()), |marks| {
+        let home = state.effective_home_dir();
+        if let Some(key) = said.opening_key {
+            let opening = crate::home::actions::session_id(&key);
+            LaunchTrace::for_opening(&home, &opening).record(LaunchStage::RexPane);
+        }
+        link.mark(&marks_file(&home), |marks| {
             marks
                 .session_panes
                 .insert(pane.block, (pane.group, DaemonState::now_secs()));

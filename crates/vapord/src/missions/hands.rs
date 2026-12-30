@@ -13,6 +13,7 @@ use vapor_core::missions::{Login, Manager, Room, Stage};
 use vapor_proto::home::{Client, Family, ModelRow, Rex, Secs};
 use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::manager_turn::{Call, Job, installed};
+use vapor_providers::mission_receipts::{self, timing};
 use vapor_store::sqlite_ffi::SqliteConn;
 
 pub(super) enum Attempt {
@@ -124,7 +125,11 @@ impl DaemonState {
                     send,
                 )
             };
-            let open = rex_link::open_if(&state, pane, |send| {
+            let home = state.effective_home_dir();
+            let opening = actions::session_id(&pane.key);
+            let trace = timing::Trace::for_opening(&home, &opening);
+            trace.prepare();
+            let open = rex_link::open_if(&state, pane, Some(&trace), |send| {
                 if let Err(why) = send_if_wanted(wanted, send) {
                     eprintln!("vapord: {why}");
                 }
@@ -135,8 +140,9 @@ impl DaemonState {
                     // The request may have gone out before a pause. Stop its
                     // wrapper before it can take a turn. The record gets the pane,
                     // so whoever settles this opening closes it.
-                    let home = state.effective_home_dir();
-                    vapor_providers::mission_receipts::fence(&home, &session);
+                    if mission_receipts::fence(&home, &session) {
+                        trace.record(timing::Stage::Fenced);
+                    }
                 }
                 Err(_) => eprintln!("vapord: could not recheck worker pane permission"),
                 Ok(Some(())) => {}

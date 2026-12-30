@@ -86,8 +86,18 @@ local function start(panes, groups, sessions)
     if p.method == "process" then return pane end
     return p.method == "format" and { content = pane.text } or {}
   end
-  answer["session.new_window"] = function() return { block_ids = { "new tab" } } end
-  answer["session.new_split"] = function() return { block_ids = { "in its place" } } end
+  answer["session.new_window"] = function()
+    if server.open_error then return nil, server.open_error end
+    return { block_ids = { "new tab" } }
+  end
+  answer["session.new_split"] = function()
+    if server.open_error then return nil, server.open_error end
+    return { block_ids = { "in its place" } }
+  end
+  answer["session.disown_block"] = function()
+    if server.lose_open_reply then error("connection lost after the pane opened") end
+    return {}
+  end
   rex = {
     args = { oldest = 26, pipe = "pipe", groups = groups or {} }, json = { encode = encode, decode = decode },
     on = function(event, run) heard[event] = run end,
@@ -309,6 +319,36 @@ for _, message in ipairs(rex_3.said) do
   if message.session_pane then recorded[#recorded + 1] = message.session_pane end
 end
 assert(#recorded == 2 and recorded[1].group == "g" and recorded[1].block == "new tab")
+-- [missions.recover] Both a fresh window and a follow-up split can appear
+-- before the reply is lost. A failed retry carries its own key.
+rex_3.panes["old"] = ended
+for _, follow_up in ipairs({ false, true }) do
+  local prefix = follow_up and "follow-up" or "fresh"
+  local first, retry = prefix .. "-first", prefix .. "-retry"
+  local method = follow_up and "session.new_split" or "session.new_window"
+  local block = follow_up and "in its place" or "new tab"
+  local function ask(key)
+    return {
+      run = "open", group = "g", kind = "Missions", closes = "never", key = key,
+      instead = follow_up and { group = "g", block = "old" } or nil,
+    }
+  end
+  rex_3.lose_open_reply = true
+  assert(not pcall(rex_3.ask, ask(first)), prefix)
+  local notice = table.remove(rex_3.said)
+  assert(not notice.to and notice.session_pane.block == block and notice.opening_key == first, prefix)
+  assert(rex_3.did(method).idempotency_key == first, prefix)
+
+  rex_3.lose_open_reply = false
+  rex_3.open_error = "request timed out"
+  local before = #rex_3.said
+  local missed = rex_3.ask(ask(retry))
+  assert(missed.no and not missed.done and #rex_3.said == before, prefix)
+  assert(rex_3.did(method).idempotency_key == retry, prefix)
+  assert(rex_3.did("session.new_window").idempotency_key == retry, prefix)
+  assert(not rex_3.did("block.close"), prefix)
+  rex_3.open_error = nil
+end
 -- A label from Vapor would count as the person's own, so a tab without a title gets none.
 for title, label in pairs({ ["Fix it"] = "Fix it", [""] = false }) do
   rex_3.ask({ run = "open", group = "g", closes = "never", title = title })

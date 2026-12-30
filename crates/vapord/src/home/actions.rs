@@ -744,6 +744,11 @@ pub(crate) fn session_id(key: &str) -> String {
     format!("task-{digits}")
 }
 
+pub(crate) fn opening_id(task: &TaskRecord) -> String {
+    let key = task.facets.get(OPENING).and_then(Value::as_str);
+    session_id(key.unwrap_or(&task.id))
+}
+
 fn check_prompt(prompt: &str) -> Result<(), No> {
     if prompt.trim().is_empty() {
         return Err(No::new(Refusal::Failed, "Type a prompt first."));
@@ -1035,7 +1040,7 @@ async fn launch(
         Client::OpenCode => "opencode",
     };
     let key = task.facets.get(OPENING).and_then(|key| key.as_str());
-    let opening = session_id(key.unwrap_or(&task.id));
+    let opening = opening_id(task);
     let pane = NewPane {
         key: key.unwrap_or(&task.id).to_owned(),
         instead,
@@ -1217,6 +1222,10 @@ async fn settle_locked(state: &DaemonState, task: TaskRecord, close_unclaimed: b
         return Settled::Started(id);
     }
     let stopped = fence(state, &id).await;
+    if stopped && matches!(mission_of(&task), Some((_, Role::Worker))) {
+        use mission_receipts::timing::{Stage, Trace};
+        Trace::for_opening(&state.effective_home_dir(), &opening_id(&task)).record(Stage::Fenced);
+    }
     if !stopped && runs(state, &id).await {
         return Settled::Started(id);
     }

@@ -2299,6 +2299,122 @@ async fn a_start_ran_when_its_client_registered_or_its_wrapper_runs() {
     assert!(!mission_receipts::claim(&home, "late", 1), "it starts late");
 }
 
+// [missions.recover]
+#[tokio::test]
+async fn worker_timing_records_the_fence_and_the_retry_registration_separately() {
+    use mission_receipts::timing::Trace;
+    use vapor_proto::{AttachTaskRequest, SessionId};
+
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    let id = "mission-worker";
+    let retry = "mission-worker-2";
+    let new = NewSession {
+        mission: Some(("mission".into(), Role::Worker)),
+        ..session(id, "Review the fixture")
+    };
+    let task = record(&state, id.into(), new).unwrap();
+    state.hold_tasks().upsert(task);
+    Trace::for_opening(&home, id).prepare();
+    assert_eq!(settle(&state, id).await, Settled::Never);
+    assert!(!mission_receipts::try_claim(&home, id, id, 1).unwrap());
+
+    let mut task = state.get_task(id).unwrap();
+    open_again(&mut task, retry, Some("Review the fixture".into()));
+    state.hold_tasks().upsert(task);
+    assert!(mission_receipts::allow(&home, id, retry).unwrap());
+    Trace::for_opening(&home, retry).prepare();
+    let pid = std::process::id();
+    let claim = mission_receipts::hold(&home, id, retry, pid)
+        .unwrap()
+        .unwrap();
+    let request = AttachTaskRequest {
+        pid,
+        host_id: Some(state.host_id().clone()),
+        session_id: SessionId("synthetic-session".into()),
+        account_id: AccountId("claude:a".into()),
+        rex_block: None,
+        native_session_id: None,
+    };
+    assert!(state.attach_task(id, request).await.unwrap().is_some());
+    claim.unlock().unwrap();
+
+    let timing_dir = home.join(".local/state/vapor/starts/.timing");
+    let exists = |opening: &str, stage| {
+        let digest = format!("{:x}", Sha256::digest(opening));
+        timing_dir.join(format!("{digest}.{stage}")).is_file()
+    };
+    assert!(exists(id, "fenced"));
+    assert!(exists(id, "claim-denied"));
+    assert!(!exists(id, "registered"));
+    assert!(!exists(retry, "fenced"));
+    assert!(exists(retry, "registered"));
+}
+
+// [missions.recover]
+#[tokio::test]
+async fn worker_timing_keeps_both_failed_attempts_for_fresh_and_follow_up_launches() {
+    use mission_receipts::timing::Trace;
+
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let home = state.effective_home_dir();
+    let timing_dir = home.join(".local/state/vapor/starts/.timing");
+    let exists = |opening: &str, stage| {
+        let digest = format!("{:x}", Sha256::digest(opening));
+        timing_dir.join(format!("{digest}.{stage}")).is_file()
+    };
+    for (id, first, retry) in [
+        ("fresh-worker", "fresh-worker", "fresh-worker-2"),
+        ("prior-worker", "prior-worker-2", "prior-worker-3"),
+    ] {
+        let new = NewSession {
+            mission: Some(("mission".into(), Role::Worker)),
+            ..session(id, "Review the fixture")
+        };
+        let mut task = record(&state, id.into(), new).unwrap();
+        if first != id {
+            task.facets.insert(
+                NATIVE_SESSION_FACET.into(),
+                json!({"id": "synthetic-conversation", "account_id": "claude:a"}),
+            );
+            open_again(&mut task, first, Some("Review the follow-up".into()));
+            assert_eq!(task.facets[RESUME_FACET]["id"], "synthetic-conversation");
+            assert!(mission_receipts::allow(&home, id, first).unwrap());
+        }
+        let first_key = task.facets.get(OPENING).cloned();
+        state.hold_tasks().upsert(task);
+        Trace::for_opening(&home, first).prepare();
+        settle_timeout(&state, id, first_key.as_ref()).await;
+        assert!(exists(first, "fenced"));
+
+        let mut task = state.get_task(id).unwrap();
+        open_again(&mut task, retry, Some("Review the retry".into()));
+        let retry_key = task.facets.get(OPENING).cloned();
+        state.hold_tasks().upsert(task);
+        assert!(mission_receipts::allow(&home, id, retry).unwrap());
+        Trace::for_opening(&home, retry).prepare();
+        settle_timeout(&state, id, first_key.as_ref()).await;
+        assert!(
+            !exists(retry, "fenced"),
+            "the old deadline cannot fence the retry"
+        );
+        assert!(!mission_receipts::try_claim(&home, id, first, 1).unwrap());
+
+        settle_timeout(&state, id, retry_key.as_ref()).await;
+        assert!(exists(retry, "fenced"));
+        assert!(!mission_receipts::try_claim(&home, id, retry, 1).unwrap());
+        for opening in [first, retry] {
+            assert!(exists(opening, "claim-denied"));
+            assert!(!exists(opening, "registered"));
+        }
+        if first != id {
+            assert!(!exists(id, "fenced"), "a follow-up has its own opening key");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_start_that_nobody_registers_fails_by_itself() {
     let fake = FakeRex::new();

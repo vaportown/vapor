@@ -1856,6 +1856,18 @@ impl DaemonState {
                 .is_some_and(|task| state.registration_changed_needs(task, prior.as_ref()));
             drop(store);
             drop(report);
+            if local_wrapper
+                && holds
+                && let Some(task) = &attached
+                && matches!(
+                    vapor_proto::missions::mission_of(task),
+                    Some((_, vapor_proto::home::Role::Worker))
+                )
+            {
+                use vapor_providers::mission_receipts::timing::{Stage, Trace};
+                let opening = crate::home::actions::opening_id(task);
+                Trace::for_opening(&home, &opening).record(Stage::Registered);
+            }
             if invalidated {
                 crate::notifications_v2::refresh_session(&state, &id);
             }
