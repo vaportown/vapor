@@ -577,6 +577,7 @@ fn an_answer_beyond_the_first_page_wins_even_as_the_manager_saves_its_result() {
             now,
         };
         let answer = ManagerAnswer {
+            totals: Some(Default::default()),
             status: "Finished.".into(),
             next_check: String::new(),
             done: true,

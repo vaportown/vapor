@@ -928,6 +928,7 @@ fn missions() -> Vec<Mission> {
                 chat: (!archived).then(|| format!("m{i}-chat")),
                 workers: (0..workers).map(|w| format!("m{i}-w{w}")).collect(),
                 waiting: Vec::new(),
+                findings: Vec::new(),
                 log: if i == 1 {
                     billing()
                 } else {

@@ -1087,6 +1087,7 @@ impl Week {
 
     fn answer(&mut self, actions: Vec<Act>) -> Outcome {
         let answer = ManagerAnswer {
+            totals: Some(Default::default()),
             status: format!("It goes on, says turn {}.", self.within(0, 9)),
             next_check: String::new(),
             done: self.faults && self.chance(20),
@@ -1349,6 +1350,72 @@ fn archiving_again_finds_a_chat_reopened_while_a_worker_was_closing() -> Result<
 }
 
 // [missions.turn]
+// [missions.stop] An earlier manager's verdict cannot close work the
+// chat accepted during its turn, even after a crash and a lost reply.
+#[test]
+fn a_restarted_manager_must_verify_the_new_finding() -> Result<(), String> {
+    use vapor_proto::missions::{Disposition, FindingTotals, Priority};
+    let mut week = Week::new(8421, true);
+    week.faults = false;
+    week.missions.truncate(1);
+    week.missions[0].record.auto_stop = Some(Default::default());
+    week.now += 2 * MINUTE;
+    week.keeps()?;
+    let (first, _) = week.missions[0].run.expect("initial review");
+    let finding = |state, detail: &str| Act::Finding {
+        key: "upload".into(),
+        priority: Some(Priority::P1),
+        title: Some("Two uploads on retry".into()),
+        state,
+        detail: detail.into(),
+    };
+    week.asks(0, &finding(Disposition::Open, "Reproduce the duplicate."));
+    week.stops();
+    week.now = week.daemon;
+    week.keeps()?;
+    let (retry, _) = week.missions[0].run.expect("repeat the lost review");
+    assert_ne!(first, retry);
+    let complete = |actions, next| {
+        Outcome::Answer(
+            ManagerAnswer {
+                totals: Some(FindingTotals { p0: 0, p1: 1 }),
+                status: "Review finished.".into(),
+                next_check: String::new(),
+                done: true,
+                actions,
+            },
+            next,
+        )
+    };
+    let stale = complete(
+        vec![finding(Disposition::Verified, "Earlier run.")],
+        week.now + HOUR,
+    );
+    assert!(!week.look(0, |v| v.ended(first, stale))?.0);
+    let premature = complete(vec![], week.now + HOUR);
+    week.look(0, |v| v.ended(retry, premature))?;
+    week.keeps()?;
+    let m = &week.missions[0];
+    assert!(m.active() && !m.record.done);
+    assert_eq!(m.manager.findings["upload"].state, Disposition::Open);
+    week.now += HOUR;
+    week.keeps()?;
+    let (last, _) = week.missions[0].run.expect("check again");
+    let verified = complete(
+        vec![finding(Disposition::Verified, "One upload in run 42.")],
+        week.now + DAY,
+    );
+    week.look(0, |v| v.ended(last, verified))?;
+    week.stops();
+    week.now = week.daemon + DAY;
+    week.keeps()?;
+    let m = &week.missions[0];
+    assert_eq!(m.record.status, Status::Paused);
+    assert!(m.record.done && m.record.check_at.is_none() && m.run.is_none());
+    assert_eq!(m.manager.findings["upload"].detail, "One upload in run 42.");
+    Ok(())
+}
+
 // [missions.stop] The daemon loses the manager turn after a scheduled run.
 #[test]
 fn a_scheduled_result_survives_a_restart_without_repeating_the_job() -> Result<(), String> {
@@ -1374,6 +1441,7 @@ fn a_scheduled_result_survives_a_restart_without_repeating_the_job() -> Result<(
     let (retry, _) = week.missions[0].run.expect("retry the review");
     assert_ne!(first, retry);
     let answer = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "Approved.".into(),
         next_check: String::new(),
         done: true,

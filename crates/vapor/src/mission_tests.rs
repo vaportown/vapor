@@ -108,6 +108,121 @@ async fn reconnect_never_replays_an_edit_or_a_request_that_reached_the_daemon() 
     assert_eq!(began.elapsed(), Duration::ZERO);
 }
 
+// [missions.stop]
+#[test]
+fn a_finding_and_its_receiving_mission_have_separate_requests() {
+    let record = request(&[
+        "finding",
+        "retry",
+        "--priority",
+        "P1",
+        "--title",
+        "Lost reply",
+        "--state",
+        "reported",
+        "--detail",
+        "Retry once.",
+        "--mission",
+        "m-audit",
+        "--json",
+    ]);
+    assert_eq!(
+        serde_json::to_value(record).unwrap(),
+        serde_json::json!({
+            "do":"arrange", "mission":"m-audit", "action":{
+                "do":"finding","key":"retry","priority":"P1","title":"Lost reply",
+                "state":"reported","detail":"Retry once."
+            }
+        })
+    );
+    assert_eq!(
+        request(&[
+            "take",
+            "retry",
+            "pause",
+            "--from",
+            "m-audit",
+            "--mission",
+            "m-fix"
+        ]),
+        Request::Take {
+            from: "m-audit".into(),
+            mission: Some("m-fix".into()),
+            replace_owner: None,
+            keys: vec!["retry".into(), "pause".into()]
+        }
+    );
+    assert!(matches!(
+        request(&["take", "retry", "--from", "m-audit", "--replace-owner", "m-fix", "--mission", "m-next"]),
+        Request::Take { replace_owner: Some(old), .. } if old == "m-fix"
+    ));
+    for args in [
+        &["take", "retry"][..],
+        &["take", "--from", "m-audit"],
+        &["take", "retry", "retry", "--from", "m-audit"],
+        &[
+            "finding",
+            "retry",
+            "--state",
+            "transferred",
+            "--detail",
+            "No receipt.",
+        ],
+        &["finding", "retry", "--state", "verified"],
+        &[
+            "finding",
+            "retry",
+            "--state",
+            "complete",
+            "--detail",
+            "Not tested",
+        ],
+        &[
+            "finding",
+            "retry",
+            "--state",
+            "open",
+            "--detail",
+            "Check",
+            "--priority",
+            "P7",
+        ],
+    ] {
+        assert!(plan(args, "").is_err(), "{args:?}");
+    }
+}
+
+proptest::proptest! {
+    // [missions.stop] A handoff cannot lose a key or switch owners when
+    // options appear among the keys. A duplicate invalidates the batch.
+    #[test]
+    fn a_handoff_preserves_the_named_findings(
+        prefix in "[A-Za-z0-9][A-Za-z0-9._-]{0,42}",
+        count in 1usize..=129,
+        offset in 0usize..=129,
+    ) {
+        let keys: Vec<_> = (0..count).map(|n| format!("{prefix}-{n}")).collect();
+        let split = offset.min(count);
+        let mut args = vec!["take"];
+        args.extend(keys[..split].iter().map(String::as_str));
+        args.extend(["--mission", "m-next", "--from", "m-report", "--replace-owner", "m-fix"]);
+        args.extend(keys[split..].iter().map(String::as_str));
+        if count <= 128 {
+            let expected = Request::Take {
+                mission: Some("m-next".into()),
+                from: "m-report".into(),
+                replace_owner: Some("m-fix".into()),
+                keys: keys.clone(),
+            };
+            proptest::prop_assert_eq!(request(&args), expected);
+        } else {
+            proptest::prop_assert!(plan(&args, "").is_err());
+        }
+        args.push(&keys[offset % count]);
+        proptest::prop_assert!(plan(&args, "").is_err());
+    }
+}
+
 // [missions.start-once]
 #[test]
 fn shepherd_mission_sends_the_preview_and_an_old_daemon_cannot_drop_the_schedule() {
@@ -528,6 +643,9 @@ fn a_mission_reads_from_top_to_bottom() {
         key: None,
     };
     let shown = Shown {
+        findings: Default::default(),
+        expected_findings: None,
+        links: Default::default(),
         plan: None,
         progress: None,
         mission: MissionRecord {
@@ -666,6 +784,46 @@ Log
     };
     let row = "m-0a1b2c3d  Ship 0.8  1 worker, check in 20m";
     assert_eq!(list(shown.clone()), row);
+    let mut partial = shown.clone();
+    partial.expected_findings = Some(vapor_proto::missions::FindingTotals { p0: 3, p1: 21 });
+    assert!(show(&partial, NOW, 0).contains("3 P0 and 21 P1"));
+    assert!(list(partial).contains("3 P0 and 21 P1"));
+    // [missions.stop] A finalized report can still contain a P1 without
+    // an owner. A planned run must not be presented as the next check.
+    let mut report = shown.clone();
+    report.mission.check_at = None;
+    report.mission.done = true;
+    report.mission.status = Status::Paused;
+    report.mission.auto_stop = Some(Default::default());
+    report.plan = Some(MissionPlan {
+        report_at: Some(NOW + 155),
+        ..MissionPlan::default()
+    });
+    report.state = MissionState::Done;
+    report.findings = serde_json::from_value(serde_json::json!({
+        "links":{"priority":"P1","title":"Bad link","state":"reported","detail":"Check the example."},
+        "upload":{"priority":"P0","title":"Lost upload","state":"open","detail":"One retry.","to":"m-fix"},
+        "dns":{"priority":"P2","title":"Old address","state":"verified","detail":"Run 42.","to":"m-dns"}
+    })).unwrap();
+    report.links.insert("m-fix".into(), MissionState::Paused);
+    let output = show(&report, NOW, 0);
+    for words in [
+        "brief complete, scheduled checks stopped",
+        "1 unassigned, 1 open, 1 verified",
+        "P1 links · Bad link · unassigned",
+        "P0 upload · Lost upload · open · owner m-fix (paused)",
+        "P2 dns · Old address · verified · owner m-dns (unavailable)",
+        "Run 42.",
+    ] {
+        assert!(output.contains(words), "{words}: {output}");
+    }
+    assert!(!output.contains("A worker starts"));
+    assert!(!output.contains("Checks stop when"));
+    assert!(!output.contains("Pause and report at"));
+    assert!(!output.contains("--after-report"));
+    assert!(!list(report.clone()).contains("pauses for a report"));
+    assert!(output.find("P0 upload").unwrap() < output.find("P1 links").unwrap());
+    assert!(list(report).contains("1 unassigned, 1 open"));
     let create = request(&["create", "Ship the new version."]);
     let reply = Reply::Mission {
         mission: Box::new(shown.clone()),
@@ -886,6 +1044,9 @@ fn auto_stop_create_edit_validation_and_show_output() {
     }
 
     let shown = Shown {
+        findings: Default::default(),
+        expected_findings: None,
+        links: Default::default(),
         plan: None,
         progress: None,
         mission: MissionRecord {
@@ -923,7 +1084,9 @@ fn auto_stop_create_edit_validation_and_show_output() {
     };
     let output = show(&shown, NOW, 0);
     assert!(
-        output.contains("Stops automatically when done, at most 3 manager checks, deadline 6:30pm"),
+        output.contains(
+            "Checks stop when the brief is complete, at most 3 manager checks, deadline 6:30pm"
+        ),
         "{output}"
     );
 }
@@ -1018,11 +1181,18 @@ fn preview_calls_out_early_stops_and_dependencies_without_running_them() {
     let notice = "Vapor pauses the mission automatically";
     assert!(preview(&["--for", "12h"]).contains(notice));
     assert!(!preview(&["--until-done"]).contains(notice));
+    // [missions.stop] Distinguish repairs from a report before the first turn.
+    let report = preview(&["--until-done", "--for", "12h"]);
+    assert!(report.contains("marks the brief complete"));
+    assert!(report.contains("unassigned findings"));
+    assert!(report.contains(notice));
+    assert!(!preview(&["--for", "12h"]).contains("marks the brief complete"));
     let scheduled = preview(&["--every", "6h", "--until-done", "--max-checks", "3"]);
     assert!(scheduled.contains("manager checks"));
     assert!(!preview(&["--every", "6h", "--for", "1d"]).contains("manager checks"));
     let watch = preview(&["--github-run", "example/project#42", "--notify-only"]);
     assert!(watch.contains("gh api repos/example/project/actions/runs/42"));
+    assert!(!watch.contains("unassigned findings"));
     assert!(!watch.contains("worker folder"));
 }
 

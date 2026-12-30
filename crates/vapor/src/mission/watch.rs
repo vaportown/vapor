@@ -3,7 +3,7 @@
 
 //! [missions.start-once] Expand short source names into the same plan used by a file.
 use super::*;
-use vapor_proto::missions::Act;
+use vapor_proto::missions::{Act, Disposition};
 use vapor_proto::watches::{Kind, Rule, Source, Test, Watches, valid_name};
 
 const MAX_BYTES: usize = 64 * 1024;
@@ -107,6 +107,7 @@ pub(super) fn arrange(verb: &str, rest: &[String]) -> Result<(Request, bool), St
         "cancel" => &["--mission"],
         "signal" => &["--mission", "--key"],
         "track" => &["--mission", "--state", "--evidence", "--next"],
+        "finding" => &["--mission", "--state", "--title", "--priority", "--detail"],
         _ => &[
             "--mission",
             "--any",
@@ -123,13 +124,33 @@ pub(super) fn arrange(verb: &str, rest: &[String]) -> Result<(Request, bool), St
     };
     let args = Args::read(rest, &["--json"], options)?;
     let [name] = args.words.as_slice() else {
-        return Err("Write one watch or objective key.".into());
+        return Err("Write one watch, objective, or finding key.".into());
     };
     if !valid_name(name) {
         return Err("Choose a short name starting with a letter or digit.".into());
     }
     let key = (*name).to_owned();
     let action = match verb {
+        "finding" => Act::Finding {
+            key,
+            state: match args.get("--state") {
+                Some("reported") => Disposition::Reported,
+                Some("open") => Disposition::Open,
+                Some("verified") => Disposition::Verified,
+                Some("deferred") => Disposition::Deferred,
+                _ => return Err("Choose --state reported, open, verified, or deferred.".into()),
+            },
+            priority: serde_json::from_value(serde_json::json!(args.get("--priority")))
+                .map_err(|_| "Choose --priority P0, P1, P2, or P3.")?,
+            title: args.get("--title").map(Into::into),
+            detail: args
+                .get("--detail")
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(
+                    "Give a next step, verification evidence, or deferral reason with --detail.",
+                )?
+                .into(),
+        },
         "cancel" => Act::Cancel { key },
         "signal" => {
             let receipt = args
