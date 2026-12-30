@@ -224,21 +224,22 @@ impl Questions {
             input: local.generation,
             size: (pty.screen.rows(), pty.screen.cols()),
         };
-        // What follows an answer to Claude Code confirms it. A look starts at a request that the
-        // pane has no room for. Only one for a folder can start at half of the same question.
+        // What follows an answer to Claude Code confirms it below.
         let answered = self
             .live
             .as_ref()
             .is_some_and(|l| l.panel.kind == Kind::Claude && matches!(l.phase, Phase::Sent(_)));
-        let looks = pty.looks.on() && !pty.looks.question();
         if self.live.as_ref().is_some_and(|l| l.owner != owner)
             || !local.current()
             || pty.screen_reset
             || pty.eof_seen
             || pty.reserved()
-            || looks
+            || (pty.looks.on() && !pty.looks.question())
         {
-            self.close(link, answered && looks && !pty.looks.folder());
+            // So does a request that the pane has no room for. A look at a question about a
+            // folder doesn't wait until the screen stands, so half of the same question can
+            // start one.
+            self.close(link, answered && pty.looks.request());
             return;
         }
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() || !pty.output_current()

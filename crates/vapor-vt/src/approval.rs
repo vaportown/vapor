@@ -187,6 +187,14 @@ impl ApprovalRequest {
         self.choice_count.saturating_sub(1)
     }
 
+    /// What a person can answer without seeing the client: a request that was read whole, with
+    /// several choices and the pointer on the one that allows only this call.
+    #[must_use]
+    pub fn answerable(&self) -> Option<&Shown> {
+        let ready = self.choice_count > 1 && self.once_choice() == Some(self.selected);
+        self.shown.as_ref().filter(|_| ready)
+    }
+
     /// Whether `other` asks for the same thing in the same way, wherever its pointer is.
     #[must_use]
     pub fn same_request(&self, other: &Self) -> bool {
