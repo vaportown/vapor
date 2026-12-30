@@ -626,6 +626,7 @@ impl Screen {
         if let Some(h) = &mut home {
             h.views.clear();
             h.work.clear();
+            h.work_status = Default::default();
         }
         Saved::new(home, parts, look)
     }
@@ -3123,14 +3124,15 @@ impl Screen {
         self.live_needs = LiveNeeds::Waiting;
         // [work.request] Only a live feed can say what to do next.
         self.home.work.clear();
+        self.home.work_status = Default::default();
         self.replies.disconnected();
         self.idle.cancel();
         if self.home.needs.iter().any(client_form) {
             hide_client_forms(&mut self.home.needs);
             let cx = self.cx(Which::Queue);
             self.parts[Which::Queue as usize].changed(&self.home, &cx);
-            (self.by_daemon, self.stale) = (true, true);
         }
+        (self.by_daemon, self.stale) = (true, true);
     }
 
     fn receive(&mut self, event: FromDaemon, ms: u64) {
@@ -3609,6 +3611,7 @@ fn only_words(from: &FromDaemon) -> bool {
         missions: None,
         views: None,
         work: None,
+        work_status: None,
         usage: None,
         models: None,
         choices: None,

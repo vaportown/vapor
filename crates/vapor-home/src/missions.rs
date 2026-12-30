@@ -675,7 +675,8 @@ fn work(mission: &Mission, home: &Home, width: usize) -> Vec<Line> {
         .work
         .iter()
         .filter(|card| matches!(&card.owner, Subject::Mission(id) if id == &mission.id));
-    crate::work::details(cards, width)
+    crate::work::unavailable(&home.work_status, &Subject::Mission(mission.id.clone()))
+        .unwrap_or_else(|| crate::work::details(cards, width))
         .into_iter()
         .map(|(tone, text, join)| under(vec![Piece::new(tone, text)]).joined(join))
         .collect()

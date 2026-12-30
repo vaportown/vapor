@@ -1653,6 +1653,108 @@ fn update_work(screen: &mut Screen, work: Vec<vapor_proto::work::Card>, ms: u64)
     text(screen)
 }
 
+// [work.request] An outage never presents previous instructions as current.
+#[test]
+fn work_outage_preserves_the_draft_and_expires_on_recovery() {
+    use vapor_proto::{home::WorkStatus, work::Subject};
+    for width in [27, 80, 219] {
+        let mut screen = pinned(true, width);
+        screen.input(Input::Paste("Draft".into()), 10);
+        for (i, ids) in [
+            vec![],
+            vec![
+                (Subject::Session("s0".into()), 7),
+                (Subject::Mission("s0".into()), 8),
+            ],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let next = HomeChange {
+                version: screen.home.version + 1,
+                work_status: Some(WorkStatus::Unavailable(ids)),
+                ..Default::default()
+            };
+            screen.daemon(
+                FromDaemon::Event(HomeEvent::Change(Box::new(next))),
+                100 + i as u64,
+            );
+            let shown = text(&mut screen);
+            assert!(
+                shown.contains("Work unavailable") && shown.contains("Draft"),
+                "{width}: {shown}"
+            );
+            assert_eq!(shown.contains("Last seen · #7"), i == 1, "{shown}");
+            assert!(!shown.contains("#8"));
+            assert_eq!(
+                screen.save(None).home.unwrap().work_status,
+                WorkStatus::Current
+            );
+        }
+        let next = HomeChange {
+            version: screen.home.version + 1,
+            work_status: Some(WorkStatus::Current),
+            ..Default::default()
+        };
+        screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(next))), 200);
+        let shown = text(&mut screen);
+        assert!(
+            !shown.contains("Work unavailable") && !shown.contains("#7") && shown.contains("Draft")
+        );
+    }
+}
+
+// [work.request] A disconnected screen cannot link a draft to last-seen work.
+#[test]
+fn losing_the_feed_forgets_last_seen_work() {
+    use vapor_proto::{home::WorkStatus, work::Subject};
+    let with_work = || {
+        let mut screen = pinned(true, 80);
+        screen.input(Input::Paste("Draft".into()), 200);
+        let next = HomeChange {
+            version: screen.home.version + 1,
+            work_status: Some(WorkStatus::Unavailable(vec![(
+                Subject::Session("s0".into()),
+                7,
+            )])),
+            ..Default::default()
+        };
+        screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(next))), 1000);
+        assert!(text(&mut screen).contains("Last seen · #7"));
+        screen.effects();
+        screen
+    };
+    let check = |screen: &mut Screen| {
+        assert_eq!(screen.home.work_status, WorkStatus::Current);
+        let shown = text(screen);
+        assert!(shown.contains("Draft") && !shown.contains("#7"), "{shown}");
+    };
+
+    let mut screen = with_work();
+    screen.daemon(
+        FromDaemon::Offline {
+            words: "Offline".into(),
+            stuck: true,
+        },
+        2000,
+    );
+    check(&mut screen);
+
+    let mut screen = with_work();
+    let gap = HomeChange {
+        version: screen.home.version + 2,
+        ..Default::default()
+    };
+    screen.daemon(FromDaemon::Event(HomeEvent::Change(Box::new(gap))), 2000);
+    check(&mut screen);
+
+    // A full backlog interrupts the feed after the terminal drew its last frame.
+    let mut screen = with_work();
+    screen.missed_feed();
+    assert_eq!(screen.wake_at(), Some(0));
+    check(&mut screen);
+}
+
 // [work.request] Keep an answer cached while a review changes, then remove the work.
 #[test]
 fn session_work_follows_its_owner_without_replacing_a_reply() {

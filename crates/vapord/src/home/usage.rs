@@ -1276,6 +1276,11 @@ mod tests {
         let now = DaemonState::now_secs();
         let mut row = login("codex:a", 5_000, 3_600);
         state.upsert_account(row.clone()).await.unwrap();
+        // A busy first read has no previous rows to show, even with a saved login.
+        let (unread, ..) = screen(&state, now, None);
+        assert_eq!(unread.outlook, Outlook::NotRead);
+        assert!(unread.logins.is_empty());
+
         let ready = state.logins_now(now);
         // A sign-out arrives between reading the logins and drawing the screen.
         row.readiness = AccountReadiness::SignedOut;

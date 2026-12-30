@@ -4,7 +4,7 @@
 import Foundation
 
 /// Wire format version for `GET /v1/home/feed?format=...`, matching `vapor_proto::home::FORMAT`.
-public let homeWireFormat: UInt32 = 16
+public let homeWireFormat: UInt32 = 17
 
 public enum RexState: String, Codable, Equatable, Sendable {
     case connected
@@ -371,6 +371,37 @@ public struct WorkSummary: Equatable, Sendable, Decodable {
     public let next: String
 }
 
+/// [work.request] Only a current read supplies instructions. Previous references identify the owner and request.
+public enum WorkStatus: Equatable, Sendable, Decodable {
+    case current
+    case unavailable([Reference])
+
+    public struct Reference: Equatable, Sendable, Decodable {
+        public let owner: WorkSummary.Owner
+        public let id: UInt64
+
+        public init(from decoder: Decoder) throws {
+            var pair = try decoder.unkeyedContainer()
+            owner = try pair.decode(WorkSummary.Owner.self)
+            id = try pair.decode(UInt64.self)
+            guard pair.isAtEnd else {
+                throw DecodingError.dataCorruptedError(in: pair, debugDescription: "Expected an owner and a request number")
+            }
+        }
+    }
+
+    enum CodingKeys: String, CodingKey { case unavailable }
+
+    public init(from decoder: Decoder) throws {
+        if (try? decoder.singleValueContainer().decode(String.self)) == "current" {
+            self = .current
+        } else {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self = .unavailable(try container.decode([Reference].self, forKey: .unavailable))
+        }
+    }
+}
+
 public struct HomeSnapshot: Equatable, Sendable, Decodable {
     public let version: UInt64
     public let rex: RexState
@@ -378,6 +409,7 @@ public struct HomeSnapshot: Equatable, Sendable, Decodable {
     public let needs: [Need]
     public let missions: [MissionSummary]
     public let work: [WorkSummary]
+    public let workStatus: WorkStatus
 
     public init(
         version: UInt64,
@@ -385,7 +417,8 @@ public struct HomeSnapshot: Equatable, Sendable, Decodable {
         wake: WakeState? = nil,
         needs: [Need] = [],
         missions: [MissionSummary] = [],
-        work: [WorkSummary] = []
+        work: [WorkSummary] = [],
+        workStatus: WorkStatus = .current
     ) {
         self.version = version
         self.rex = rex
@@ -393,10 +426,12 @@ public struct HomeSnapshot: Equatable, Sendable, Decodable {
         self.needs = needs
         self.missions = missions
         self.work = work
+        self.workStatus = workStatus
     }
 
     enum CodingKeys: String, CodingKey {
         case version, rex, wake, needs, missions, work
+        case workStatus = "work_status"
     }
 
     public init(from decoder: Decoder) throws {
@@ -407,6 +442,7 @@ public struct HomeSnapshot: Equatable, Sendable, Decodable {
         needs = try container.decode([Need].self, forKey: .needs)
         missions = try container.decodeIfPresent([MissionSummary].self, forKey: .missions) ?? []
         work = try container.decodeIfPresent([WorkSummary].self, forKey: .work) ?? []
+        workStatus = try container.decodeIfPresent(WorkStatus.self, forKey: .workStatus) ?? .current
     }
 }
 
@@ -417,6 +453,12 @@ public struct HomeChange: Equatable, Sendable, Decodable {
     public let needs: [Need]?
     public let missions: [MissionSummary]?
     public let work: [WorkSummary]?
+    public let workStatus: WorkStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case version, rex, wake, needs, missions, work
+        case workStatus = "work_status"
+    }
 
     public init(
         version: UInt64,
@@ -424,7 +466,8 @@ public struct HomeChange: Equatable, Sendable, Decodable {
         wake: WakeState? = nil,
         needs: [Need]? = nil,
         missions: [MissionSummary]? = nil,
-        work: [WorkSummary]? = nil
+        work: [WorkSummary]? = nil,
+        workStatus: WorkStatus? = nil
     ) {
         self.version = version
         self.rex = rex
@@ -432,6 +475,7 @@ public struct HomeChange: Equatable, Sendable, Decodable {
         self.needs = needs
         self.missions = missions
         self.work = work
+        self.workStatus = workStatus
     }
 }
 
@@ -470,6 +514,7 @@ public struct HomeFeedState: Equatable, Sendable {
     public var needs: [Need]
     public var missions: [MissionSummary]
     public var work: [WorkSummary]
+    public var workStatus: WorkStatus
     public var wake: WakeState?
     public var hasSnapshot: Bool
 
@@ -479,6 +524,7 @@ public struct HomeFeedState: Equatable, Sendable {
         self.needs = []
         self.missions = []
         self.work = []
+        self.workStatus = .current
         self.hasSnapshot = false
     }
 
@@ -492,7 +538,8 @@ public struct HomeFeedState: Equatable, Sendable {
             wake = snapshot.wake
             needs = snapshot.needs
             missions = snapshot.missions
-            work = snapshot.work
+            workStatus = snapshot.workStatus
+            work = workStatus == .current ? snapshot.work : []
             hasSnapshot = true
             return true
         case .change(let delta):
@@ -507,7 +554,12 @@ public struct HomeFeedState: Equatable, Sendable {
             if let needs = delta.needs {
                 self.needs = needs
             }
-            if let work = delta.work { self.work = work }
+            if let status = delta.workStatus { workStatus = status }
+            if workStatus != .current {
+                work = []
+            } else if let cards = delta.work {
+                work = cards
+            }
             if let missions = delta.missions {
                 self.missions = missions
             }

@@ -14,6 +14,7 @@ pub(super) struct Cache {
     stamp: Option<(u64, u64, Page, u16)>,
     prompt: Option<(String, Option<String>)>,
     work: Vec<Card>,
+    work_status: vapor_proto::home::WorkStatus,
     outcomes: Vec<Live>,
     rows: Vec<(Tone, String, Join)>,
 }
@@ -116,6 +117,7 @@ impl Cache {
                 )
         });
         if self.stamp == Some(stamp)
+            && self.work_status == home.work_status
             && self.work.iter().eq(work.clone())
             && self.outcomes.iter().eq(outcomes.clone())
         {
@@ -123,11 +125,14 @@ impl Cache {
         }
         self.outcomes.clear();
         self.outcomes.extend(outcomes.cloned());
+        self.work_status.clone_from(&home.work_status);
         self.work.clear();
         self.work.extend(work.cloned());
         self.stamp = Some(stamp);
         self.rows.clear();
         let width = usize::from(cx.width).saturating_sub(1);
+        let unavailable =
+            || crate::work::unavailable(&home.work_status, &Subject::Session(session.id.clone()));
         let moments = tiles::conversation(session, recent);
         let said = moments.iter().rposition(|m| m.kind == MomentKind::Said);
         let asked = moments.iter().rposition(|m| m.kind == MomentKind::Asked);
@@ -190,9 +195,14 @@ impl Cache {
                 }
                 // Requests stay first. The activity tab has room for every detail.
                 let tab = if cx.width < 35 { "Log" } else { "Activity" };
-                let work = crate::work::summary(&self.work, width, tab).into_iter();
-                self.rows
-                    .extend(work.map(|(tone, text)| (tone, text, Join::Line)));
+                self.rows.extend(
+                    unavailable()
+                        .map(|mut rows| {
+                            rows.truncate(3);
+                            rows
+                        })
+                        .unwrap_or_else(|| crate::work::summary(&self.work, width, tab)),
+                );
                 let start = asked.max(said).map_or(0, |i| i + 1);
                 if let Some(update) = moments[start..]
                     .iter()
@@ -256,7 +266,9 @@ impl Cache {
                 }
             }
             Page::Activity => {
-                self.rows.extend(crate::work::details(&self.work, width));
+                self.rows.extend(
+                    unavailable().unwrap_or_else(|| crate::work::details(&self.work, width)),
+                );
                 for m in moments.iter().rev() {
                     let label = match m.kind {
                         MomentKind::Said | MomentKind::Asked => continue,
