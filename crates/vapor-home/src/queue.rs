@@ -2421,7 +2421,10 @@ impl Part for Queue {
             let sent = self.sent.remove(index);
             let message = format!("{}: {say}", sent.from);
             if sent.awaiting_text_reply {
-                let ended = matches!(why, Refusal::Gone | Refusal::Changed);
+                // [queue.changed] Enter can cross a poll renewal. Keep a
+                // private draft only while this exact form is in the feed.
+                let private = sent.version.1.starts_with("question-");
+                let ended = why == Refusal::Gone || (why == Refusal::Changed && !private);
                 // A field already taken out of the list stays with the old question.
                 if !ended && sent.field.is_none() && home.needs.iter().any(|n| is(n, &sent.version))
                 {
@@ -2432,7 +2435,7 @@ impl Part for Queue {
                     if self.at.as_ref() == Some(&sent.version) {
                         self.writing = false;
                     }
-                    if !sent.version.1.starts_with("question-") {
+                    if !private {
                         self.finished.push_back((sent.from, field));
                     }
                 }

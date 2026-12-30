@@ -84,7 +84,7 @@ fn sentence(text: &str, start: &str) -> bool {
 pub fn safe_reply(text: &str) -> bool {
     if text.trim().is_empty()
         || text.len() > MAX_FINAL_BYTES
-        || text.contains('?')
+        || text.contains(['?', '？', '؟'])
         || text
             .lines()
             .any(|s| !s.is_empty() && !vapor_proto::views::valid_text(s, MAX_FINAL_BYTES))
@@ -117,6 +117,7 @@ pub fn safe_reply(text: &str) -> bool {
         " failed",
         " stalled",
         " unfinished",
+        " unfixed",
         " unresolved",
         " next steps",
         " follow-up",
@@ -234,6 +235,9 @@ mod tests {
             "#8 remains held until #7 merges.",
             "No tag was created. Vapor owns the watches.",
             "PR #7 is on hold.",
+            "Two bugs remain unfixed.",
+            "Two unfixed bugs affect the editor.",
+            "Want me to finish？",
         ] {
             let response = format!("All requested work is complete. Checks passed.\n{residue}");
             assert!(

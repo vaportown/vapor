@@ -7,6 +7,8 @@
 //! the same way as the keys. A look at the pane must not call off a move or a wait, so
 //! each check says whether it asks for keys alone, or also for the pointer.
 
+mod classic;
+
 use super::*;
 use vapor_vt::{InputJoiner, TerminalInput, terminal_inputs};
 
@@ -40,6 +42,7 @@ struct InputCounts {
     /// The client draws for another size than the person's terminal has. A click would land
     /// on something that they don't see, so nothing of the pointer goes to the client.
     pointer_held: bool,
+    panel: classic::Draft,
     /// Half a sequence that came meanwhile. The client gets it with its rest.
     kept: Vec<u8>,
     /// The read of keys that last submitted a draft. That starts a new turn even if the
@@ -67,7 +70,7 @@ impl HostInput {
     }
 
     fn count(&self, reads: &mut [u64; 3]) {
-        if !self.bytes.is_empty() || !self.whole.is_empty() {
+        if !self.bytes.is_empty() || !self.whole.is_empty() || self.kind == TerminalInput::Keys {
             reads[..=self.kind as usize]
                 .iter_mut()
                 .for_each(|n| *n += 1);
@@ -81,15 +84,25 @@ impl InputCounts {
         bytes.extend_from_slice(read);
         let mut whole = self.joiner.push(read);
         self.split_at = self.joiner.waits().then(Instant::now);
-        if self.pointer_held {
+        if self.pointer_held || self.panel.watches() && bytes.starts_with(&whole) {
             self.kept = bytes.split_off(whole.len());
+        }
+        if self.pointer_held {
             whole = terminal_inputs(&bytes)
                 .filter(|(kind, _)| *kind != TerminalInput::Pointer)
                 .flat_map(|(_, part)| part.iter().copied())
                 .collect();
             bytes.clone_from(&whole);
         }
-        let input = HostInput::new(bytes, whole);
+        self.filter(bytes, whole)
+    }
+
+    fn filter(&mut self, bytes: Vec<u8>, whole: Vec<u8>) -> HostInput {
+        let mut input = HostInput::new(bytes, whole);
+        if self.panel.watches() && input.bytes == input.whole {
+            input.whole = self.panel.pass(&input.whole);
+            input.bytes.clone_from(&input.whole);
+        }
         input.count(&mut self.read);
         input
     }
@@ -97,9 +110,9 @@ impl InputCounts {
     /// What waited for its rest was a key, such as Escape. The client has got that already,
     /// unless it was kept.
     fn give_up(&mut self) -> HostInput {
-        let input = HostInput::new(std::mem::take(&mut self.kept), self.joiner.give_up());
-        input.count(&mut self.read);
-        input
+        let bytes = std::mem::take(&mut self.kept);
+        let whole = self.joiner.give_up();
+        self.filter(bytes, whole)
     }
 }
 
@@ -524,7 +537,7 @@ impl InputRouter {
 
     /// Whether the person has typed text or pasted lines since the last submitted turn.
     pub(super) fn has_draft(&self) -> bool {
-        self.keys.lock().is_ok_and(|keys| keys.drafted)
+        self.keys.lock().is_ok_and(|keys| keys.drafted) || self.input.counts().panel.holding()
     }
 
     /// Antigravity leaves its live editor under the refusal. The client can

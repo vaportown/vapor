@@ -98,16 +98,68 @@ pub fn claude_reported_panel(rows: &[String], cols: usize) -> Option<ClaudePanel
     claude_panel(rows, cols).or_else(|| {
         let (top, ..) = composer_bounds(rows).filter(|(top, ..)| is_draft(&rows[top + 1]))?;
         // Without its keys at the end, this is conversation.
-        let mut end = rows[..top]
-            .iter()
-            .rev()
-            .skip_while(|row| is_blank(row))
-            .take_while(|row| !is_blank(row))
-            .flat_map(|row| row.split_whitespace().rev());
-        end.any(|word| word == "esc")
+        panel_keys(&rows[..top])
             .then(|| claude_panel(&rows[..top], cols))
             .flatten()
     })
+}
+
+impl crate::VtScreen {
+    /// Between erasing the classic panel and drawing its editor, the turn can stand alone.
+    #[must_use]
+    pub fn claude_panel_erased(&self) -> bool {
+        self.visible_lines()
+            .iter()
+            .rev()
+            .find(|r| !is_blank(r))
+            .is_some_and(|r| finished_turn(r))
+    }
+
+    /// The visible rows above the classic editor that end with the panel's controls.
+    #[must_use]
+    pub fn claude_panel_rows(lines: &[String]) -> Option<&[String]> {
+        let (top, ..) = composer_bounds(lines)?;
+        let above = &lines[..top];
+        (is_draft(&lines[top + 1]) && panel_keys(above)).then_some(above)
+    }
+
+    /// A panel opened during a turn in Claude Code's classic renderer can keep the keyboard
+    /// even after the client reports that it finished. Its keys sit above the editor and its
+    /// title follows the turn's progress or duration. A quote ends before the duration.
+    #[must_use]
+    pub fn claude_panel_over_editor(&self, lines: &[String]) -> Option<ClaudePanel> {
+        if self.alternate() || !self.frame_complete() || !self.drawn_since_resize() {
+            return None;
+        }
+        Self::claude_panel_rows(lines)?;
+        // A tall panel can have both the turn and the title above the visible rows.
+        let text = self.tail_text(self.scrollback_len() + self.rows());
+        let rows: Vec<_> = text.lines().map(str::to_owned).collect();
+        let (top, ..) = composer_bounds(&rows)?;
+        let above = &rows[..top];
+        let turn = above.iter().rev().find(|row| {
+            at_left_edge(row) && !is_frame_rule(row.trim_end(), '─') && !says_work_waits(row)
+        })?;
+        if finished_turn(turn) || crate::claude_progress_row(turn) {
+            claude_panel(above, self.cols())
+        } else {
+            None
+        }
+    }
+}
+
+fn finished_turn(row: &str) -> bool {
+    row.starts_with("✻ ") && row.contains(" for ")
+}
+
+fn panel_keys(above: &[String]) -> bool {
+    above
+        .iter()
+        .rev()
+        .skip_while(|row| is_blank(row))
+        .take_while(|row| !is_blank(row))
+        .flat_map(|row| row.split_whitespace())
+        .any(|word| word == "esc")
 }
 
 /// Whether `row`, the first under the editor's rule, has its mark.
@@ -438,6 +490,43 @@ mod tests {
         }
         let idle: Vec<_> = samples::CLAUDE_IDLE.lines().map(str::to_owned).collect();
         assert_eq!(claude_reported_panel(&idle, 40), None);
+    }
+
+    // [queue.unsure] The keyboard belongs to the panel after the turn ends. The
+    // conversation can quote the whole panel before the turn's last row.
+    #[test]
+    fn a_classic_panel_follows_the_turn_even_when_its_title_scrolled_off() {
+        for cols in [40, 60, 80] {
+            let rule = "─".repeat(cols);
+            let footer = ["", &rule, "❯ ", &rule, "  ? for shortcuts"];
+            let at = |top: &[&str], panel: &[&str], mode: &str| {
+                let mut screen = crate::VtScreen::new(10, cols, 50);
+                let all = [&TALK[..], top, panel, &footer].concat().join("\r\n");
+                let bytes = format!("{mode}{all}");
+                for chunk in bytes.as_bytes().chunks(7) {
+                    screen.feed(chunk);
+                }
+                screen.claude_panel_over_editor(&screen.visible_lines())
+            };
+            for turn in ["✻ Brewed for 3s · done 4:05 PM", "✳ Thinking…"] {
+                for (panel, expected) in [
+                    (QUESTION.to_vec(), opened("/btw")),
+                    (
+                        [&[rule.as_str()][..], &MODEL].concat(),
+                        titled("Select model"),
+                    ),
+                ] {
+                    assert_eq!(at(&[turn, ""], &panel, ""), expected);
+                    assert_eq!(at(&[turn, ""], &panel, "\x1b[?1049h"), None);
+                    assert_eq!(at(&[turn, ""], &panel, "\x1b[?2026h"), None);
+                    assert_eq!(
+                        at(&[turn, "", "⏺ It looks like this.", ""], &panel, ""),
+                        None
+                    );
+                    assert_eq!(at(&[], &panel, ""), None);
+                }
+            }
+        }
     }
 
     /// What is lowest has the keyboard.

@@ -8190,6 +8190,49 @@ test -z "$text"
         );
     }
 
+    // [queue.changed] The panel gets Esc. The editor gets the draft once,
+    // without the earlier Enter or the queued message.
+    fn real_pty_classic_panel_returns_the_draft_to_the_editor() {
+        let dir = unique_temp_dir("classic-panel-draft");
+        let rule = "─".repeat(80);
+        let panel = frame_file(
+            &dir,
+            "panel",
+            &format!(
+                "\x1b[2J\x1b[H❯ Check the parser.\r\n\r\n⏺ It accepts an empty list.\r\n\r\n\
+                 ✻ Worked for 5s · done 1:30 PM\r\n\r\n  /btw Which input?\r\n\r\n    The empty one.\r\n\r\n  \
+                 c to copy · f to fork · esc to close\r\n\r\n{rule}\r\n❯ \r\n{rule}\r\n  ? for shortcuts\
+                 \x1b]7501;state=done:app=claude-code:msg=\x07"
+            ),
+        );
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        let script = format!(
+            "#!/bin/sh\n\
+             {WATCHDOG}\n\
+             stty raw -echo min 0 time 50\n\
+             cat '{panel}'\n\
+             {first}\n\
+             [ \"$first\" = 1b ] || exit 2\n\
+             cat '{idle}'\n\
+             {READ_TEXT}\n\
+             [ \"$text\" = 'fix this' ] || exit 3\n\
+             stty raw -echo min 0 time 7\n\
+             {extra}\n\
+             test -z \"$extra\"\n",
+            first = read_key("first"),
+            extra = read_key("extra"),
+        );
+        run_inbox_message(
+            &dir,
+            &script,
+            (ProviderKind::Claude, None),
+            80,
+            Duration::from_millis(60),
+            InboxMessage::simple(INBOX_E2E_ID, "A message for the next empty prompt."),
+            Some(("Panel open. Esc returns to prompt.", b"fix this\r\x1b")),
+        );
+    }
+
     /// A message the daemon holds for the session is typed and submitted once the prompt
     /// is empty, not into the approval menu that stood before it, and not a second time
     /// when the daemon offers it again.
@@ -19460,6 +19503,7 @@ exec perl -e '
         real_pty_a_codex_side_tab_keeps_the_keyboard_when_settings_change_keys,
         real_pty_inbox_types_a_question_for_claude_code_into_its_turn,
         real_pty_inbox_goes_on_after_the_person_closes_a_side_question,
+        real_pty_classic_panel_returns_the_draft_to_the_editor,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,
         real_pty_inbox_types_a_message_in_place_of_the_clients_suggestion,
         real_pty_rotation_sends_a_handoff_that_the_replacement_folds,

@@ -5150,6 +5150,85 @@ fn a_suspended_question_keeps_its_draft_only_until_withdrawal_or_replacement() {
     }
 }
 
+// [queue.next] [screen.letters] Claude Code's terminal choices have no text field.
+// A new question and its poll renewal must leave typing in the prompt.
+#[test]
+fn a_second_client_question_leaves_the_prompt_with_its_writer() {
+    let choices = |seen: &str, text: &str| Need {
+        client: Some(Client::Claude),
+        text: text.into(),
+        seen: seen.into(),
+        reply: Reply::One {
+            answers: answers(&[("pick-1", "Yes"), ("pick-2", "No")]),
+        },
+        ..client_question()
+    };
+    for cols in [40, 60, 80] {
+        let first = choices("question-1", "Save?");
+        let next = choices("question-2", "Build?");
+        let mut screen = at_the_queue((cols, 32), feed([first]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), ["name"]);
+        typed(&mut screen, "Keep", 3_010, 25);
+        screen.daemon(feed([next.clone()]), 3_150);
+        screen.settle(3_500);
+        assert!(in_queue(screen.frame(), "Build?").is_some());
+        screen.input(Input::Paste(" my".into()), 3_550);
+        screen.daemon(feed([suspended(&next)]), 3_600);
+        typed(&mut screen, " draft", 3_620, 25);
+        screen.daemon(feed([next]), 3_800);
+        screen.settle(4_200);
+        assert!(in_prompt(&mut screen, "Keep my draft"), "{cols}");
+        assert!(
+            !asked(&mut screen)
+                .iter()
+                .any(|req| matches!(req, HomeRequest::Answer { .. }))
+        );
+    }
+}
+
+// [queue.changed] A submit can reach the daemon while the wrapper renews
+// the second form, before Home sees that its controls went away.
+#[test]
+fn a_refused_draft_survives_only_the_same_client_form() {
+    let question = client_question();
+    let live = home([question.clone()]);
+    let away = home([suspended(&question)]);
+    for width in [40, 60, 80] {
+        let cx = cx(width);
+        for refusal_first in [false, true] {
+            let mut queue = entered(&live);
+            read(&mut queue, &live, &cx);
+            queue.paste("Garden", &live, &cx);
+            let Did::And(Then::Ask(to)) = press_in(&mut queue, &live, &[Code::Enter], &cx) else {
+                panic!("no answer went out");
+            };
+            let refuse = |queue: &mut Queue, home: &Home| {
+                let reply = HomeReply::Refused {
+                    why: Refusal::Changed,
+                    say: "It changed.".into(),
+                };
+                queue.reply_to(&to, reply, home, &cx);
+            };
+            if refusal_first {
+                refuse(&mut queue, &live);
+            }
+            queue.changed(&away, &cx);
+            if !refusal_first {
+                refuse(&mut queue, &away);
+            }
+            queue.changed(&live, &cx);
+            assert!(draw(&queue, &live, width).contains("Garden"));
+            assert!(!queue.save().to_string().contains("Garden"));
+            let next = home([Need {
+                seen: "question-2".into(),
+                ..question.clone()
+            }]);
+            queue.changed(&next, &cx);
+            assert!(!draw(&queue, &next, width).contains("Garden"));
+        }
+    }
+}
+
 // [queue.changed] Even an Enter waiting on the last dictated words expires with the form.
 #[test]
 fn a_suspended_question_cancels_a_pending_voice_send() {

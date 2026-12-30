@@ -315,6 +315,449 @@ fn a_wait_in_the_classic_renderer_is_told_by_its_title_too() {
     assert_eq!(told, Vec::from_iter(waits(AttentionKind::Question, error)));
 }
 
+/// The classic renderer leaves these panels above an editor that has no keyboard.
+fn after_turn(cols: usize, panel: &str) -> String {
+    let rule = DIALOG.repeat(cols);
+    let top = if panel.starts_with("  /btw") {
+        String::new()
+    } else {
+        format!("{rule}\n")
+    };
+    shown(&format!(
+        "✻ Worked for 5s · done 1:30 PM\n\n{top}{panel}\n\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on"
+    )) + &report("done", "")
+}
+
+const ASIDE: &str =
+    "  /btw Which input?\n\n    The empty one.\n\n  c to copy · f to fork · esc to close";
+
+// [queue.unsure] [queue.changed] Even Claude Code's own "done" report leaves the panel open.
+#[test]
+fn a_classic_panel_never_takes_a_message_or_its_enter() {
+    for panel in [ASIDE, MODEL, SETTINGS] {
+        let (mut client, _reader, written, pace) = idle_handoff_client();
+        let session = SessionId("test".into());
+        let approver = Approver::new(crate::approvals::ApprovalMode::Off, session.clone(), pace);
+        let tracker = StatusTracker::new(session, Instant::now(), pace);
+        client.draw(after_turn(100, panel).as_bytes());
+        let view = ScreenView::read(&client);
+        assert!(!view.at_empty_prompt, "{panel}");
+        assert!(!view.inbox_open(&tracker, &approver));
+        assert!(!view.allows_review(false));
+        for typed in [false, true] {
+            assert!(client.delivery_refusal(typed, false).is_some());
+        }
+        assert!(written.text().is_empty());
+
+        client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        let back = ScreenView::read(&client);
+        assert!(back.at_empty_prompt && back.inbox_open(&tracker, &approver));
+        assert!(client.delivery_refusal(false, false).is_none());
+    }
+}
+
+// [queue.changed] Enter typed with a draft can't select the model or send the draft.
+#[test]
+fn the_person_closes_the_classic_panel_to_edit_their_words() {
+    for panel in [ASIDE, MODEL, SETTINGS] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut host = Vec::new();
+        let mut sync = |client: &LivePty| {
+            let view = ScreenView::read(client);
+            router
+                .classic_panel(client, &view, &mut notice, &mut host)
+                .unwrap();
+        };
+        client.draw(b"\x1b[?2004h");
+        client.draw(after_turn(100, panel).as_bytes());
+        sync(&client);
+        for part in ["f", "ix ", "the ", "draft", "\r"] {
+            router.forward(part.as_bytes());
+        }
+        sync(&client);
+        assert!(router.has_draft());
+        assert_eq!(written.text(), "", "{panel}");
+        router.forward(b"\x1b");
+        sync(&client);
+        assert_eq!(written.text(), "\x1b", "{panel}");
+        client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        sync(&client);
+        sync(&client);
+        assert!(String::from_utf8(host).unwrap().contains("Esc"));
+        assert_eq!(
+            written.text(),
+            "\x1b\x1b[200~fix the draft\x1b[201~",
+            "{panel}"
+        );
+        assert!(router.has_draft());
+        assert_eq!(router.enters(), 0);
+        router.forward(b"\r");
+        assert_eq!(router.enters(), 1);
+    }
+}
+
+// [queue.changed] Esc can reach the panel before the next word, and a mouse
+// report can arrive while the editor is redrawing.
+#[test]
+fn a_classic_draft_survives_the_return_to_the_editor() {
+    for (before, after, pointer) in [
+        ("", "next words", ""),
+        ("next words", "", "\x1b[<35;10;5M"),
+        ("next ", "words", "\x1b[<35;10;5M"),
+        ("", "", ""),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut sync = |client: &LivePty| {
+            router
+                .classic_panel(
+                    client,
+                    &ScreenView::read(client),
+                    &mut notice,
+                    &mut io::sink(),
+                )
+                .unwrap();
+        };
+        client.draw(after_turn(100, ASIDE).as_bytes());
+        sync(&client);
+        router.forward(before.as_bytes());
+        router.forward(b"\x1b");
+        router.forward(pointer.as_bytes());
+        router.forward(after.as_bytes());
+        assert_eq!(written.text(), format!("\x1b{pointer}"));
+        client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        sync(&client);
+        router.forward(b".");
+        assert_eq!(written.text(), format!("\x1b{pointer}{before}{after}."));
+        assert_eq!(router.enters(), 0);
+    }
+}
+
+// [queue.changed] Esc can close the panel while the original turn is working.
+#[test]
+fn a_classic_draft_can_return_before_the_turn_finishes() {
+    for frame in [
+        vapor_vt::samples::CLAUDE_WORKING,
+        vapor_vt::samples::CLAUDE_IDLE,
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut sync = |client: &LivePty| {
+            router
+                .classic_panel(
+                    client,
+                    &ScreenView::read(client),
+                    &mut notice,
+                    &mut io::sink(),
+                )
+                .unwrap();
+        };
+        let panel = after_turn(100, ASIDE)
+            .replace("✻ Worked for 5s · done 1:30 PM", "✳ Thinking…")
+            .replace("⏵⏵ auto mode on", "esc to interrupt")
+            .replace(&report("done", ""), &report("working", ""));
+        client.draw(panel.as_bytes());
+        sync(&client);
+        router.forward(b"draft\r");
+        assert_eq!(written.text(), "");
+        router.forward(b"\x1b");
+        client.draw(frame.as_bytes());
+        sync(&client);
+        assert_eq!(written.text(), "\x1bdraft");
+        assert_eq!(router.enters(), 0);
+        assert!(router.has_draft());
+    }
+}
+
+// [queue.changed] A classic redraw need not use synchronized output.
+#[test]
+fn the_first_rows_of_a_redraw_cannot_discard_a_classic_draft() {
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    let (mut client, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut notice = renewal::SwitchNotice::new();
+    let mut sync = |client: &LivePty| {
+        router
+            .classic_panel(
+                client,
+                &ScreenView::read(client),
+                &mut notice,
+                &mut io::sink(),
+            )
+            .unwrap();
+    };
+    client.draw(after_turn(100, ASIDE).as_bytes());
+    sync(&client);
+    router.forward(b"a draft");
+    router.forward(b"\x1b");
+    let (top, editor) = idle.split_at(idle.find('\n').unwrap() + 1);
+    client.draw(top.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "\x1b");
+    client.draw(editor.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "\x1ba draft");
+}
+
+// [queue.changed] A panel can repaint above the draft before the person presses Esc.
+#[test]
+fn a_classic_panel_can_redraw_while_holding_the_first_word() {
+    let (mut client, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut notice = renewal::SwitchNotice::new();
+    let mut sync = |client: &LivePty| {
+        router
+            .classic_panel(
+                client,
+                &ScreenView::read(client),
+                &mut notice,
+                &mut io::sink(),
+            )
+            .unwrap();
+    };
+    let panel = after_turn(100, ASIDE);
+    client.draw(panel.as_bytes());
+    sync(&client);
+    router.forward(b"f");
+    sync(&client);
+    let (top, rest) = panel.split_at(panel.find('\n').unwrap() + 1);
+    client.draw(top.as_bytes());
+    sync(&client);
+    router.forward(b"ix");
+    client.draw(rest.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "");
+    router.forward(b"\x1b");
+    client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "\x1bfix");
+}
+
+// [queue.changed] Neither a long pause nor Enter before seeing the shortcut is a choice.
+#[test]
+fn a_classic_panel_shortcut_needs_enter_after_the_offer() {
+    let several = ASIDE.replace("esc to close", "x to clear history · esc to close");
+    let session = MODEL.replace(
+        "enter to save",
+        "s to use this session only · enter to save",
+    );
+    for (panel, key, offered) in [
+        (ASIDE, "f", true),
+        (ASIDE, "c", true),
+        (ASIDE, "x", false),
+        (&several, "x", true),
+        (MODEL, "s", false),
+        (&session, "s", true),
+        (MODEL, "2", true),
+        (MODEL, "9", false),
+        (SETTINGS, "f", false),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        client.draw(after_turn(100, panel).as_bytes());
+        let mut sync = || {
+            let mut host = Vec::new();
+            router
+                .classic_panel(&client, &ScreenView::read(&client), &mut notice, &mut host)
+                .unwrap();
+            String::from_utf8(host).unwrap()
+        };
+        sync();
+        router.forward(format!("{key}\r").as_bytes());
+        sync();
+        assert_eq!(written.text(), "");
+        router.forward(b"\x15");
+        router.forward(key.as_bytes());
+        let hint = sync();
+        assert_eq!(
+            hint.contains(&format!("Enter uses {key}")),
+            offered,
+            "{hint:?}"
+        );
+        for _ in 0..4 {
+            sync();
+        }
+        assert_eq!(written.text(), "");
+        router.forward(b"\r");
+        sync();
+        assert_eq!(written.text(), if offered { key } else { "" });
+        assert_eq!(router.enters(), 0);
+    }
+}
+
+#[test]
+fn a_classic_panel_keeps_a_slow_word_and_cancels_a_stale_shortcut() {
+    for changed in [false, true] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut sync = |client: &LivePty| {
+            router
+                .classic_panel(
+                    client,
+                    &ScreenView::read(client),
+                    &mut notice,
+                    &mut io::sink(),
+                )
+                .unwrap();
+        };
+        client.draw(after_turn(100, ASIDE).as_bytes());
+        sync(&client);
+        router.forward(b"f");
+        sync(&client);
+        if changed {
+            router.forward(b"\r");
+            client.draw(after_turn(100, SETTINGS).as_bytes());
+        } else {
+            router.forward(b"ix this\r");
+        }
+        sync(&client);
+        assert_eq!(written.text(), "");
+        router.forward(b"\x1b");
+        // Claude Code can erase the panel and redraw its editor in separate reads.
+        client.draw(b"\x1b[6;1H\x1b[J");
+        sync(&client);
+        client.draw(b"\x1b[2J\x1b[H");
+        sync(&client);
+        assert_eq!(written.text(), "\x1b");
+        client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        sync(&client);
+        assert_eq!(
+            written.text(),
+            if changed { "\x1b" } else { "\x1bfix this" }
+        );
+    }
+}
+
+// [queue.changed] Neither a different client nor a different dialog gets a pending draft.
+#[test]
+fn a_classic_draft_needs_the_same_editor_after_escape() {
+    for interruption in ["dialog", "client", "turn", "resize", "split", "malformed"] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut sync = |pty: &LivePty| {
+            let view = ScreenView::read(pty);
+            router
+                .classic_panel(pty, &view, &mut notice, &mut io::sink())
+                .unwrap();
+        };
+        client.draw(b"\x1b[?2004h");
+        client.draw(after_turn(100, ASIDE).as_bytes());
+        sync(&client);
+        let word = if interruption == "malformed" {
+            b"\xff".as_slice()
+        } else {
+            "文".as_bytes()
+        };
+        for chunk in [&b"\x1b[20"[..], b"0~", word, b"\x1b[2", b"01~"] {
+            router.forward_observed(router.input.observe(chunk));
+        }
+        router.forward(b"\x1b");
+        sync(&client);
+        match interruption {
+            "dialog" => client.draw(held("", DIALOG, SERVER).as_bytes()),
+            "client" => client.started += Duration::from_secs(1),
+            "turn" => client.draw(report("working", "").as_bytes()),
+            "resize" => client.screen.resize(20, 80),
+            "split" => client.draw(b"\x1b[?2026h"),
+            _ => {}
+        }
+        sync(&client);
+        assert_eq!(written.text(), "\x1b", "{interruption}");
+        client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        sync(&client);
+        assert_eq!(written.text(), "\x1b", "{interruption}");
+        if interruption == "split" {
+            client.draw(b"\x1b[?2026l");
+            sync(&client);
+            assert_eq!(written.text(), "\x1b\x1b[200~文\x1b[201~");
+        }
+    }
+}
+
+// [queue.changed] One read can replace a dialog before the next poll.
+#[test]
+fn a_dialog_and_an_editor_in_one_read_cancel_the_classic_draft() {
+    for prefix in ["", "\x1b[2J\x1b[H⏺ Done.\r\n", "\x1b[?2026h"] {
+        let (mut client, _reader, written, pace) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut approver = Approver::new(
+            crate::approvals::ApprovalMode::Off,
+            SessionId("s".into()),
+            pace,
+        );
+        let mut turns = LimitTurns::default();
+        client.draw(after_turn(100, ASIDE).as_bytes());
+        let view = ScreenView::read(&client);
+        router
+            .classic_panel(&client, &view, &mut notice, &mut io::sink())
+            .unwrap();
+        router.forward(b"hold this");
+        router.forward(b"\x1b");
+        if !prefix.is_empty() {
+            client.draw(prefix.as_bytes());
+            router
+                .classic_panel(
+                    &client,
+                    &ScreenView::read(&client),
+                    &mut notice,
+                    &mut io::sink(),
+                )
+                .unwrap();
+        }
+        let view = ScreenView::read(&client);
+        turns.observe_screen(router.typing(), &view, &client, false);
+        let mut frames = held("", DIALOG, SERVER);
+        if prefix == "\x1b[?2026h" {
+            frames.push_str("\x1b[?2026l");
+        }
+        frames.push_str(vapor_vt::samples::CLAUDE_IDLE);
+        client.reads.fetch_add(1, Ordering::Release);
+        turns.absorb_output(&mut client, frames.as_bytes(), false, &mut approver);
+        let view = ScreenView::read(&client);
+        assert!(view.at_empty_prompt);
+        router
+            .classic_panel(&client, &view, &mut notice, &mut io::sink())
+            .unwrap();
+        router.forward(b"\x1b");
+        router
+            .classic_panel(&client, &view, &mut notice, &mut io::sink())
+            .unwrap();
+        assert_eq!(written.text(), "\x1b\x1b", "{prefix:?}");
+        assert!(!router.has_draft());
+    }
+}
+
+#[test]
+fn a_classic_panel_with_its_own_text_field_keeps_every_key() {
+    let settings = SETTINGS.replace(
+        "←/→ to switch · esc to close",
+        "↓ to navigate · ↑ to switch tabs · esc to go back",
+    );
+    let (mut client, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    client.draw(after_turn(100, &settings).as_bytes());
+    let view = ScreenView::read(&client);
+    assert!(!view.at_empty_prompt);
+    router
+        .classic_panel(
+            &client,
+            &view,
+            &mut renewal::SwitchNotice::new(),
+            &mut io::sink(),
+        )
+        .unwrap();
+    router.forward(b"/model\r");
+    assert_eq!(written.text(), "/model\r");
+}
+
 /// What scrolled off can belong to a dialog that is long gone.
 #[test]
 fn an_old_title_is_no_name_for_the_next_menu() {
