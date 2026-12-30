@@ -14,7 +14,7 @@ use crate::layout::is_blank;
 use crate::settings::{self, Chosen, Item, List, What};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
-    cut, wrap,
+    cut, flow,
 };
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
@@ -1462,10 +1462,8 @@ impl Page<'_> {
     }
 
     fn words(&mut self, tone: Tone, words: &str) {
-        for row in wrap(words, self.cx.width.into(), 0) {
-            let line = Line::new("words", vec![Piece::new(tone, row)]);
-            self.lines.push(line);
-        }
+        let rows = Line::flow("words", tone, words, self.cx.width.into());
+        self.lines.extend(rows);
     }
 
     /// Inline visual keycap cue for the Rex `Cmd+J` and `Option+Cmd+[` shortcuts.
@@ -1585,19 +1583,20 @@ impl Page<'_> {
                 left.push(Piece::new(detail_tone, detail));
             }
             let mut line = Line::new(row_key.as_str(), left);
-            line.right = vec![Piece::new(action_tone, action)];
+            line.right = vec![Piece::tap(action_tone, action, act.key())];
             line.tap = Some(tap);
             self.lines.push(line);
         } else {
             let shown_id = cut(id, width.saturating_sub(right_reserved));
             let mut line = Line::new(row_key.as_str(), vec![Piece::new(Tone::Text, shown_id)]);
-            line.right = vec![Piece::new(action_tone, action)];
+            line.right = vec![Piece::tap(action_tone, action, act.key())];
             line.tap = Some(tap.clone());
             self.lines.push(line);
             if !detail.is_empty() {
-                for wrapped in wrap(detail, width.saturating_sub(2).max(1), 0) {
+                for (wrapped, join) in flow(detail, width.saturating_sub(2).max(1), 0) {
                     let mut sub =
-                        Line::new(row_key.as_str(), vec![Piece::new(detail_tone, wrapped)]);
+                        Line::new(row_key.as_str(), vec![Piece::new(detail_tone, wrapped)])
+                            .joined(join);
                     sub.indent = 2;
                     sub.tap = Some(tap.clone());
                     self.lines.push(sub);
@@ -1877,7 +1876,11 @@ impl Page<'_> {
         ];
         let mut line = Line::new(name(client), left);
         if let Some(act) = act {
-            line.right = vec![Piece::new(Tone::Text, act.words(word, self.running))];
+            line.right = vec![Piece::tap(
+                Tone::Text,
+                act.words(word, self.running),
+                act.key(),
+            )];
             line.tap = Some(Tap(act.key()));
             self.stops.push(Stop {
                 act,

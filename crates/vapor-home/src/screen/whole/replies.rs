@@ -1094,7 +1094,13 @@ fn session_tap(screen: &mut Screen, id: &str) -> Input {
     }
 }
 
-fn finished_screen(cols: u16) -> Screen {
+pub(super) fn finished_screen(cols: u16) -> Screen {
+    let more = "More detail\n".repeat(600);
+    finished_with(cols, &format!("First sentence\n{more}Last sentence"))
+}
+
+/// A finished session, open at its answer.
+pub(super) fn finished_with(cols: u16, answer: &str) -> Screen {
     let mut home = sample::busy();
     home.needs.clear();
     home.sessions.truncate(1);
@@ -1119,9 +1125,12 @@ fn finished_screen(cols: u16) -> Screen {
         session: "s0".into(),
         seq: 91,
         more: false,
-        moments: vec![serde_json::from_value(serde_json::json!({
-            "kind":MomentKind::Said,"text":format!("First sentence\n{}Last sentence", "More detail\n".repeat(600)), "at":sample::NOW
-        })).unwrap()],
+        moments: vec![
+            serde_json::from_value(serde_json::json!({
+                "kind":MomentKind::Said,"text":answer, "at":sample::NOW
+            }))
+            .unwrap(),
+        ],
     };
     screen.daemon(
         FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {

@@ -10,8 +10,8 @@
 use crate::controls::{ChoiceRows, pill_rows};
 use crate::fit::{self, Token};
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, From, Group, HEAD, Head, Key, Line, Part, Piece, Tap, Then,
-    Tiles, Tone, Which, age, cut, wrap,
+    CellWidth, Code, Cx, Did, Foot, From, Group, HEAD, Head, Join, Key, Line, Part, Piece, Tap,
+    Then, Tiles, Tone, Which, age, cut, flow,
 };
 use crate::{queue, tiles};
 use vapor_core::usage_outlook::{clock, short, until, when};
@@ -582,7 +582,7 @@ fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
         } else {
             Tone::Dim
         };
-        lines.extend(words_in(tone, wrap(&checks.summary(), width, 0)));
+        lines.extend(words_in(tone, flow(&checks.summary(), width, 0)));
     }
     let Some((week, all)) = used(mission) else {
         return lines;
@@ -590,10 +590,10 @@ fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
     lines.extend(tiles::in_rows([week, all], width));
     if let Some((used, limit)) = close(mission).zip(mission.limit) {
         let words = format!("{used}% of its limit of {} in 7 days", exact(limit));
-        lines.extend(words_in(Tone::Caution, wrap(&words, width, 0)));
+        lines.extend(words_in(Tone::Caution, flow(&words, width, 0)));
     }
     let price = "One fuel is one US cent at API prices.";
-    lines.extend(words_in(Tone::Dim, wrap(price, width, 0)));
+    lines.extend(words_in(Tone::Dim, flow(price, width, 0)));
     lines
 }
 
@@ -605,8 +605,8 @@ fn under(left: Vec<Piece>) -> Line {
     }
 }
 
-fn words_in(tone: Tone, rows: Vec<String>) -> impl Iterator<Item = Line> {
-    let words = move |row| under(vec![Piece::new(tone, row)]);
+fn words_in(tone: Tone, rows: Vec<(String, Join)>) -> impl Iterator<Item = Line> {
+    let words = move |(row, join)| under(vec![Piece::new(tone, row)]).joined(join);
     rows.into_iter().map(words)
 }
 
@@ -619,7 +619,7 @@ fn work(mission: &Mission, home: &Home, width: usize) -> Vec<Line> {
         .filter(|card| matches!(&card.owner, Subject::Mission(id) if id == &mission.id));
     crate::work::details(cards, width)
         .into_iter()
-        .map(|(tone, text)| under(vec![Piece::new(tone, text)]))
+        .map(|(tone, text, join)| under(vec![Piece::new(tone, text)]).joined(join))
         .collect()
 }
 
@@ -653,12 +653,15 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
             lines.push(under(std::mem::take(&mut head)));
         }
         let tone = voice(entry);
-        for row in tiles::start(&tiles::plain(&entry.text), width, ENTRY) {
+        for (row, join) in tiles::begin(&tiles::plain(&entry.text), width, ENTRY, 0) {
             let indent = if head.is_empty() { column } else { 2 };
             let mut left = std::mem::take(&mut head);
+            let label = left.len();
             left.push(Piece::new(tone, row));
             lines.push(Line {
                 indent,
+                join,
+                label,
                 ..Line::new("", left)
             });
         }
@@ -907,7 +910,7 @@ impl Missions {
         }
         let width = Self::detail_width(cx);
         let status = status(mission);
-        let mut lines: Vec<_> = words_in(Tone::Text, wrap(&status, width, 0)).collect();
+        let mut lines: Vec<_> = words_in(Tone::Text, flow(&status, width, 0)).collect();
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty();
@@ -920,7 +923,7 @@ impl Missions {
         let brief = brief(mission);
         let brief = brief.lines().filter(|line| !line.trim().is_empty());
         let brief = brief.skip(known).collect::<Vec<_>>().join("\n");
-        lines.extend(words_in(Tone::Dim, tiles::start(&brief, width, BRIEF)));
+        lines.extend(words_in(Tone::Dim, tiles::begin(&brief, width, BRIEF, 0)));
         lines.extend(facts(mission, width, cx));
         lines.extend(self.workers(mission, home, cx));
         lines.extend(
@@ -1402,20 +1405,20 @@ impl Part for Missions {
         if head.is_some_and(|rows| !rows[0].left.contains(&title)) {
             lines.extend(words_in(
                 Tone::Title,
-                tiles::start(&mission.title, width, 3),
+                tiles::begin(&mission.title, width, 3, 0),
             ));
         }
         lines.extend(work(mission, home, width));
         lines.extend(facts(mission, width, cx));
         lines.push(Line::blank());
-        let brief = tiles::start(&brief(mission), width, usize::from(cx.rows / 3));
+        let brief = tiles::begin(&brief(mission), width, usize::from(cx.rows / 3), 0);
         if !brief.is_empty() {
             lines.extend(words_in(Tone::Dim, brief));
             lines.push(Line::blank());
         }
         let status = tiles::plain(&mission.status);
         if !status.trim().is_empty() {
-            lines.extend(words_in(Tone::Text, wrap(status.trim(), width, 0)));
+            lines.extend(words_in(Tone::Text, flow(status.trim(), width, 0)));
             lines.push(Line::blank());
         }
         let most = if workers.len() > 1 {

@@ -30,6 +30,16 @@ impl Grain {
     }
 }
 
+/// What is selected once the pointer went from what a press took to what is `here` now: all of
+/// both, and what lies between them. The second place is the one that moves.
+pub fn span<P: Ord + Copy>(press: &Range<P>, here: &Range<P>) -> (P, P) {
+    if here.start < press.start {
+        (press.end, here.start)
+    } else {
+        (press.start, here.end.max(press.end))
+    }
+}
+
 /// Signs that belong to a path, an address, a name, or a flag when no space parts them from it.
 const JOINS: &str = "/\\-.~@#%+=&?:_$";
 

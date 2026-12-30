@@ -279,18 +279,15 @@ fn fill(card: &mut Vec<Line>, session: &Session, home: &Home, cx: &Cx, height: u
         } else {
             1
         };
-        card.extend(
-            tiles::subtitle(session, home, cx, rows, Tone::Dim)
-                .into_iter()
-                .map(tiles::row),
-        );
+        card.extend(tiles::subtitle(session, home, cx, rows, Tone::Dim));
     } else if let Some(line) = crate::doing::above(session, home, width) {
         card.push(Line { indent: 2, ..line });
     }
     let room = height.saturating_sub(card.len());
-    let words = tiles::start(&body, usize::from(width.saturating_sub(1)), room);
-    card.extend(words.into_iter().map(|word| Line {
+    let words = tiles::begin(&body, usize::from(width.saturating_sub(1)), room, 0);
+    card.extend(words.into_iter().map(|(word, join)| Line {
         ground: Ground::Soft,
+        join,
         ..tiles::row(vec![Piece::new(Tone::Text, word)])
     }));
 }

@@ -208,6 +208,8 @@ Scroll **Sessions** and **Missions** separately. Each card shows a title and a s
 
 Tap the arrow beside a heading or press Ctrl+L to fold or expand that list. On a phone, tap **Sessions**, **Missions**, or **Usage** at the bottom to give that list the space under the prompt.
 
+Drag over an answer, a mission, or a row of a list to copy its text. A command that wraps over several rows is copied as one line.
+
 The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset times, and how much of a weekly allowance may expire unused. [Vapor Trail](https://vapor.town/trail) shows what past sessions used at reference API prices.
 
 ### At a usage limit

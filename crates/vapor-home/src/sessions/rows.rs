@@ -12,7 +12,7 @@
 use super::{GONE, Item, NONE, OUTSIDE, Row, Sessions, Show};
 use crate::find::{Chapters, Marked};
 use crate::fit::{self, Token};
-use crate::view::{CellWidth, Cx, Line, Piece, Stick, Tap, Tone, cut, wrap};
+use crate::view::{CellWidth, Cx, Join, Line, Piece, Stick, Tap, Tone, cut, flow};
 use crate::{doing, tiles};
 use std::collections::HashMap;
 use vapor_core::find::{At, How, Text};
@@ -301,7 +301,10 @@ impl Sessions {
             let (first, continuation) = title.title(Tone::Title, width, next);
             row.left.splice(at..=at, first);
             *spare -= usize::from(continuation.is_some());
-            (row, continuation.map(tiles::row))
+            (
+                row,
+                continuation.map(|(rest, join)| tiles::row(rest).joined(join)),
+            )
         };
         sessions.iter().zip(rows).map(fit).collect()
     }
@@ -535,13 +538,13 @@ impl Sessions {
             };
             let number = format!("{:>digits$}  ", chapter.number);
             let mut head = vec![Piece::new(Tone::Dim, number)];
-            let mut summary = wrap(&chapter.summary, room - column, 0);
-            summary.retain(|text| !text.is_empty());
+            let mut summary = flow(&chapter.summary, room - column, 0);
+            summary.retain(|(text, _)| !text.is_empty());
             if !self.open {
                 summary = match summary.len() {
                     _ if column == 0 => Vec::new(),
                     0 | 1 => summary,
-                    _ => vec![cut(&chapter.summary, room - column)],
+                    _ => vec![(cut(&chapter.summary, room - column), Join::Line)],
                 };
             }
             let mut summary = summary.into_iter();
@@ -552,15 +555,15 @@ impl Sessions {
                 let gap = " ".repeat(column - title.width());
                 head.extend(find(&title, Text::Title, Tone::Text));
                 head.push(Piece::new(Tone::Text, gap));
-                let first = summary.next().unwrap_or_default();
+                let (first, _) = summary.next().unwrap_or_default();
                 head.extend(find(&first, Text::Summary, Tone::Dim));
             }
             let item = Item::Chapter(session.id.clone(), chapter.number);
             rows.push((Some(item), new(2, head)));
             let indent = 2 + digits + 2 + column;
-            rows.extend(summary.map(|text| {
+            rows.extend(summary.map(|(text, join)| {
                 let text = find(&text, Text::Summary, Tone::Dim);
-                (None, new(indent, text))
+                (None, new(indent, text).joined(join))
             }));
         }
     }

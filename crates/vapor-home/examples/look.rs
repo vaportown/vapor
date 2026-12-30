@@ -56,7 +56,8 @@ const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
      [--state connections|mixed|bound|blocked|managed|managed-empty|managed-invalid|managed-stale|mixed-defaults]
-     [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--svg FILE] [--overlay FILE]
+     [--type TEXT] [--tap WORDS] [--keys \"tab right ctrl+f\"] [--point WORDS] [--drag \"FROM|TO\"]
+     [--svg FILE] [--overlay FILE]
 look --all FOLDER";
 
 struct Shot {
@@ -79,6 +80,8 @@ struct Shot {
     keys: String,
     /// Words that the pointer comes to in the end.
     point: String,
+    /// Words that the pointer drags over in the end. A `|` stands between the first and the last.
+    drag: String,
 }
 
 impl Default for Shot {
@@ -98,6 +101,7 @@ impl Default for Shot {
             tap: String::new(),
             keys: String::new(),
             point: String::new(),
+            drag: String::new(),
         }
     }
 }
@@ -121,6 +125,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--tap" => shot.tap = value()?,
             "--keys" => shot.keys = value()?,
             "--point" => shot.point = value()?,
+            "--drag" => shot.drag = value()?,
             "--overlay" => shot.overlay = Some(value()?),
             "--svg" => svg = Some(value()?),
             "--all" => return all(Path::new(&value()?)),
@@ -892,6 +897,18 @@ impl Shot {
             && !self.point.is_empty()
         {
             give(&mut screen, Input::Point { col, row });
+        }
+        if !self.drag.is_empty() {
+            let (from, to) = self
+                .drag
+                .split_once('|')
+                .unwrap_or((&self.drag, &self.drag));
+            let (col, row) = find(&mut screen, self.rows, from)?;
+            give(&mut screen, Input::Press { col, row });
+            let (col, row) = find(&mut screen, self.rows, to)?;
+            let col = col + to.width() as u16 - 1;
+            give(&mut screen, Input::Drag { col, row });
+            give(&mut screen, Input::Release { col, row });
         }
         let (ink, paper) = if self.light {
             ([28, 28, 30], [255, 255, 255])

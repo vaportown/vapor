@@ -12,8 +12,8 @@
 //! stands only where a person would put it: never inside a letter made of several code
 //! points, and never inside a folded paste.
 
-use crate::select::{Grain, word_at};
-use crate::view::{Code, Cx, FIELD, Key, Line, Piece, Tap, Tone, letters};
+use crate::select::{Grain, span, word_at};
+use crate::view::{Code, Cx, FIELD, Join, Key, Line, Piece, Tap, Tone, letters};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{borrow::Cow, collections::VecDeque, mem, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
@@ -131,6 +131,14 @@ impl Cut {
     pub(crate) fn plain(text: impl Into<String>) -> Self {
         Self {
             bit: Bit::plain(text),
+            ..Self::default()
+        }
+    }
+
+    /// Words that were copied from somewhere else on the screen. A long quote is a label.
+    pub(crate) fn quote(text: String) -> Self {
+        Self {
+            bit: Bit::folded(text),
             ..Self::default()
         }
     }
@@ -826,11 +834,7 @@ impl Field {
         let Held { part, grain, .. } = held.clone();
         self.hold(self.view.width, self.view.rows);
         let here = self.taken(self.under(to, cell), grain);
-        let (from, at) = if here.start < part.start {
-            (part.end, here.start)
-        } else {
-            (part.start, here.end.max(part.end))
-        };
+        let (from, at) = span(&part, &here);
         let was = (self.from, self.at);
         (self.from, self.at, self.column) = (Some(from), at, None);
         was != (self.from, self.at)
@@ -965,12 +969,19 @@ impl Field {
             if here && held.is_some() {
                 selected.get_or_insert(0..0);
             }
+            let begins = self.begins(&rows[r]);
+            let join = match self.all.text[..begins].chars().next_back() {
+                None | Some('\n') => Join::Line,
+                Some(last) if last.is_whitespace() => Join::Space,
+                Some(_) => Join::Word,
+            };
             Line {
                 cursor: here.then_some(col.min(width) as u16),
                 selected: selected.map(|cells| cells.start as u16..cells.end as u16),
                 marked: here,
                 edge: (r == top).then_some(FIELD),
-                tap: Some(Tap(format!("row:{}", self.begins(&rows[r])))),
+                tap: Some(Tap(format!("row:{begins}"))),
+                join,
                 ..Line::new(name, left)
             }
         };
