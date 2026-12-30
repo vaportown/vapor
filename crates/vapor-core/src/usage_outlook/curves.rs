@@ -9,7 +9,7 @@
 
 use super::{
     DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, WEEK, Walk, five_per_week, points,
-    pool, rise, speed,
+    pool, rises, speed,
 };
 use vapor_proto::home::{Curve, Refill, Secs};
 
@@ -26,9 +26,7 @@ const QUARTER: u64 = HOUR / 4;
 
 fn measured(points: &[Point], now: u64) -> bool {
     let since = now.saturating_sub(RECENT);
-    points
-        .windows(2)
-        .any(|pair| pair[1].at > since && rise(pair[0], pair[1]).is_some())
+    rises(points).any(|(_, after, _)| after.at > since)
 }
 
 /// The limit that covers every model, over the last days.

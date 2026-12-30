@@ -57,7 +57,9 @@ def history(home, *logins):
         for login, resets, used in logins:
             ends = now + int(resets * 3600)
             for begin, end, total in ((ends - 14 * DAY, ends - 7 * DAY, 80), (ends - 7 * DAY, now - 200, used)):
-                times = [t for t in range(max(begin, now - 8 * DAY), end, 1800) if 8 <= time.gmtime(t).tm_hour < 20]
+                # End each workday at the trial's clock. The rate column needs
+                # use in the last three hours, even if the trial runs at night.
+                times = [t for t in range(max(begin, now - 8 * DAY), end, 1800) if (now - t) % DAY < DAY // 2]
                 for n, at in enumerate(times):
                     db.execute("insert into usage_readings values (?,?,?,?,?,?,?,?)",
                                (login, at, at + 1740, round(100 * total * (n + 1) / len(times)), begin + 7 * DAY, 7 * DAY, None, None))
@@ -67,7 +69,7 @@ def history(home, *logins):
 @journey("usage.line", "usage.forecast", limit=120)
 def one_week(home):
     """The panel with a week behind it: the login lasts until its reset, or it runs out before. The heading and the login's row both say so."""
-    for name, resets, used, words, heading in (("lasts", 30, 60, "lasts to", r"(\d+)% expires \w"), ("runs-out", 120, 75, "empty ~", r"Empty ~\w.*, back \w")):
+    for name, resets, used, words, heading in (("lasts", 30, 60, r"to \w{3} reset", r"(\d+)% expires \w"), ("runs-out", 120, 75, "empty ~", r"Empty ~\w.*, back \w")):
         home.login("claude", week=used, week_resets=resets, five=20)
         if name == "lasts":
             home.begin()
@@ -77,7 +79,9 @@ def one_week(home):
         home.start_daemon()
         home.act(do="login", id="claude:ana-example", act="read_again")
         me = home.screen(name)
-        me.sees(" ana ", words, "%/h")
+        me.sees(" ana ", "%/h")
+        until(lambda: any(" ana " in row and re.search(words, row) for row in me.rows()),
+              lambda: f"the login should say {words!r} on {me.text()}")
         me.picture(name)
 
         def line():
