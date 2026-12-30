@@ -693,6 +693,28 @@ fn an_answer_that_doesnt_fit_is_refused() {
     }
 }
 
+// [missions.recover] The manager can retry a smaller batch after an oversized answer.
+#[test]
+fn a_thirteenth_action_keeps_the_whole_batch_for_the_next_turn() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    let messages = |n| {
+        (0..n)
+            .map(|i| Act::Message {
+                mission: "m-2".into(),
+                text: format!("Result {i}"),
+            })
+            .collect()
+    };
+    bed.answer(T0 + DAY, false, messages(13));
+    assert_eq!(bed.manager.trouble.why, "More than 12 actions.");
+    assert_eq!(bed.mission.read_to, 0);
+    assert!(bed.messages.is_empty());
+    bed.answer(T0 + DAY, false, messages(12));
+    assert_eq!(bed.manager.trouble.failed, 0);
+    assert_eq!(bed.messages.len(), 12);
+}
+
 // [missions.any-client]
 #[test]
 fn a_worker_runs_on_any_client() {
@@ -3231,6 +3253,30 @@ fn a_worker_that_was_done_stays_closed_when_rex_comes_back() {
     bed.does(W1, Doing::Closed(How::Lost));
     bed.look();
     assert!(bed.todo().is_empty());
+}
+
+// [missions.stop] The settings write precedes the manager's withdrawal of the old question.
+#[test]
+fn removing_a_check_limit_keeps_the_mission_paused_before_the_next_look() {
+    let mut bed = Bed::new();
+    bed.mission.auto_stop = Some(vapor_proto::missions::StopPolicy {
+        max_checks: Some(1),
+        until: None,
+    });
+    bed.wait(120);
+    bed.answer(T0 + DAY, false, Vec::new());
+    assert_eq!(bed.mission.status, Status::Paused);
+    assert_eq!(bed.shown(true, SessionState::Done), MissionState::NeedsYou);
+    assert!(bed.manager.stop.asked.is_some());
+
+    bed.mission.auto_stop = None;
+    for asked in [true, false] {
+        assert_eq!(bed.shown(asked, SessionState::Done), MissionState::Paused);
+    }
+    bed.look();
+    assert!(bed.manager.stop.asked.is_none());
+    assert_eq!(bed.shown(false, SessionState::Done), MissionState::Paused);
+    assert_eq!(bed.mission.check_at, None);
 }
 
 // [missions.stop]

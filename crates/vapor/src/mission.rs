@@ -1099,7 +1099,17 @@ fn id_and_state(shown: &Shown, now: Secs, offset: i32) -> String {
 // [missions.stop] Show the planned pause on creation and in the list.
 // The detail view already gives the schedule and both limits separately.
 fn list_state(shown: &Shown, now: Secs, offset: i32) -> String {
-    let state = state(shown, now, offset);
+    let mut state = state(shown, now, offset);
+    if shown.mission.status == vapor_proto::missions::Status::Active
+        && let Some(limit) = shown
+            .progress
+            .as_ref()
+            .and_then(|p| p["rejected_action_limit"].as_u64())
+    {
+        state.push_str(&format!(
+            ", last answer exceeded {limit} actions (none ran)"
+        ));
+    }
     if shown.mission.status == vapor_proto::missions::Status::Active
         && let Some(at) = shown.plan.as_ref().and_then(|plan| plan.report_at)
         && at > now
@@ -1141,6 +1151,19 @@ fn state(shown: &Shown, now: Secs, offset: i32) -> String {
             && shown.mission.check_at.is_none() =>
         {
             ("brief complete, scheduled checks stopped".into(), "check")
+        }
+        None if shown.state == vapor_proto::home::MissionState::NeedsYou
+            || (shown.state == vapor_proto::home::MissionState::Paused
+                && shown
+                    .progress
+                    .as_ref()
+                    .is_some_and(|p| p["open_request"] == true)) =>
+        {
+            let active = shown.mission.status == vapor_proto::missions::Status::Active;
+            (
+                vapor_home::missions::request_status(active).into(),
+                "next check",
+            )
         }
         None => match doing(shown.state, workers, now, offset) {
             Some(action) => (action, "check"),

@@ -162,6 +162,13 @@ fn worker_state(
     Some(activity)
 }
 
+// [missions.recover] Show only the known limit. The next check can be for
+// a worker or a watch, before another manager turn is allowed.
+fn rejected_action_limit(mission: &MissionRecord, manager: &Manager) -> Option<usize> {
+    (mission.status == Status::Active && manager.trouble.too_many_actions())
+        .then_some(vapor_core::missions::MAX_ACTIONS)
+}
+
 /// Only the list and the command see a pause. Keep the saved schedule and
 /// the person's choice intact for a version that can read this manager.
 fn for_display<'a>(
@@ -213,7 +220,16 @@ fn for_display<'a>(
         });
         let count = manager.limit.count.words().map(str::to_owned);
         let pacing = manager.pace.waiting.then(|| manager.pace.reason.clone());
-        for why in weaker.into_iter().chain(full).chain(count).chain(pacing) {
+        let rejected = rejected_action_limit(&mission, &manager).map(|limit| {
+            format!("The manager proposed more than {limit} actions in its last answer. None ran.")
+        });
+        for why in weaker
+            .into_iter()
+            .chain(full)
+            .chain(count)
+            .chain(pacing)
+            .chain(rejected)
+        {
             let line = format!("{why} {}", mission.status_line);
             mission.to_mut().status_line = line.trim_end().into();
         }
@@ -266,7 +282,7 @@ fn on_the_screen(
         title: mission.title.clone(),
         brief: start_of(&mission.brief, brief),
         folder: mission.folder.clone(),
-        state: state_of(mission, &manager, sessions, needs),
+        state: shown(mission, &manager, has_open_request(mission, needs), state),
         status: start_of(&mission.status_line, WORDS),
         findings: manager
             .expected_findings
@@ -318,16 +334,10 @@ fn on_the_screen(
     (row, manager.findings)
 }
 
-fn state_of(
-    mission: &MissionRecord,
-    manager: &Manager,
-    sessions: &[Session],
-    needs: &[Need],
-) -> MissionState {
-    let asked = needs
+fn has_open_request(mission: &MissionRecord, needs: &[Need]) -> bool {
+    needs
         .iter()
-        .any(|n| n.kind.waits_for_person() && n.mission.as_ref() == Some(&mission.id));
-    shown(mission, manager, asked, session_state(sessions))
+        .any(|n| n.kind.waits_for_person() && n.mission.as_ref() == Some(&mission.id))
 }
 
 /// What a worker waits for that isn't open, such as `waits for w1`.
@@ -1733,12 +1743,13 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     reader.mission_memory().show_checks(&mut listed.mission);
                 }
                 let (mission, mut manager) = for_display(&listed, &sessions, &needs);
-                let state = state_of(&mission, &manager, &sessions, &needs);
+                let open_request = has_open_request(&mission, &needs);
+                let doing = session_state(&sessions);
+                let state = shown(&mission, &manager, open_request, doing);
                 reports.remember(&mission.id, state, std::mem::take(&mut manager.findings));
                 if !requested {
                     return None;
                 }
-                let doing = session_state(&sessions);
                 let workers = manager.workers.iter().map(|w| Worker {
                     waits: waits(w, &mission, &manager, doing),
                     state: worker_state(w, doing),
@@ -1767,6 +1778,8 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                         "decisions": manager.decisions.len(),
                         "retry_at": manager.trouble.retry_at,
                         "failures": manager.trouble.failed,
+                        "open_request": open_request,
+                        "rejected_action_limit": rejected_action_limit(&mission, &manager),
                         "worker_retries": manager.workers.iter().filter(|w| w.failed > 0).map(|w| serde_json::json!({
                             "worker": w.name, "failures": w.failed, "retry_at":w.retry_at
                         })).collect::<Vec<_>>(),

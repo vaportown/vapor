@@ -784,6 +784,46 @@ Log
     };
     let row = "m-0a1b2c3d  Ship 0.8  1 worker, check in 20m";
     assert_eq!(list(shown.clone()), row);
+    // [missions.stop] The same question can stay open when the check limit pauses the mission.
+    let mut asking = shown.clone();
+    asking.state = MissionState::NeedsYou;
+    asking.mission.auto_stop = Some(Default::default());
+    let running = "active, needs you, next check in 20m";
+    assert!(list(asking.clone()).ends_with(running));
+    assert!(show(&asking, NOW, 0).contains(running));
+    asking.mission.check_at = None;
+    asking.mission.status = Status::Paused;
+    assert!(list(asking.clone()).ends_with("paused, needs you"));
+    let detail = show(&asking, NOW, 0);
+    assert!(detail.contains("paused, needs you"));
+    assert!(!detail.contains("next check"));
+    let mut paused = asking.clone();
+    paused.state = MissionState::Paused;
+    paused.mission.auto_stop = None;
+    paused.progress = Some(serde_json::json!({"open_request":true}));
+    assert!(list(paused.clone()).ends_with("paused, needs you"));
+    assert!(show(&paused, NOW, 0).contains("paused, needs you"));
+    paused.progress = None;
+    assert!(list(paused).ends_with("paused"));
+    asking.mission.status = Status::Active;
+    asking.mission.check_at = Some(NOW + 60);
+    let active = "active, needs you, next check in 1m";
+    assert!(list(asking.clone()).ends_with(active));
+    // A worker or watch can be due before the manager can try again.
+    asking.mission.status_line = "At the hourly limit of six turns.".into();
+    asking.progress = Some(serde_json::json!({
+        "failures": 1, "rejected_action_limit": 12, "why": "private log line"
+    }));
+    let refusal = "last answer exceeded 12 actions (none ran)";
+    assert!(list(asking.clone()).ends_with(&format!("{active}, {refusal}")));
+    asking.state = MissionState::Working;
+    let retry = list(asking.clone());
+    assert!(retry.ends_with(refusal) && !retry.contains("private log line"));
+    asking.mission.status = Status::Paused;
+    assert!(!list(asking.clone()).contains(refusal));
+    asking.mission.status = Status::Active;
+    asking.progress = Some(serde_json::json!({"failures": 0, "rejected_action_limit": null}));
+    assert!(!list(asking).contains(refusal));
     let mut partial = shown.clone();
     partial.expected_findings = Some(vapor_proto::missions::FindingTotals { p0: 3, p1: 21 });
     assert!(show(&partial, NOW, 0).contains("3 P0 and 21 P1"));

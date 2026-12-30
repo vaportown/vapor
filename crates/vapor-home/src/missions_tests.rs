@@ -658,9 +658,79 @@ fn a_mission_that_needs_you_has_the_sign_of_its_request() {
         home.needs = vec![review.clone(), need.clone()];
         assert_eq!(sign(&home.missions[3], &home), tiles::sign(&chat, &home));
         let rows = text(&Missions::default().lines(&home, &tall(48, 6)));
-        let first = format!(" {mark} Ship 0.8  needs you\n");
+        let first = format!(" {mark} Ship 0.8  active, needs you\n");
         assert!(rows.starts_with(&first), "{rows}");
     }
+}
+
+// [missions.list] A request can outlive the last scheduled check.
+#[test]
+fn a_question_shows_whether_checks_continue() {
+    let mut home = many(1);
+    let part = Missions::default();
+    home.missions[0].state = MissionState::NeedsYou;
+    home.missions[0].auto_stop = Some(Default::default());
+    for (next, state, action) in [
+        (Some(NOW + 300), "active", MissionAct::Pause),
+        (None, "paused", MissionAct::Resume),
+        (Some(NOW + 60), "active", MissionAct::Pause),
+    ] {
+        home.missions[0].next_check = next;
+        for width in [32, 40, 60, 80] {
+            let lines = part.lines(&home, &tall(width, 6));
+            let rows = text(&lines);
+            assert!(rows.contains(&format!("{state}, needs you")), "{rows}");
+            assert!(Action::of(&home.missions[0]).contains(&Action::Set(action)));
+            for row in lines {
+                let cells: usize = row.left.iter().chain(&row.right).map(Piece::width).sum();
+                let gap = 2 * usize::from(!row.left.is_empty() && !row.right.is_empty());
+                assert!(usize::from(row.indent) + cells + gap <= usize::from(width));
+            }
+        }
+        let compact = text(&part.lines(&home, &tall(24, 1)));
+        assert!(compact.contains("needs you"), "{compact}");
+    }
+}
+
+// [missions.list] Pausing does not dismiss a question.
+#[test]
+fn a_manual_pause_keeps_a_request_and_offers_resume() {
+    let mut home = many(1);
+    let mut need = crate::sample::busy().needs.remove(0);
+    need.kind = NeedKind::Question;
+    need.mission = Some(home.missions[0].id.clone());
+    home.needs.push(need);
+    let part = Missions::default();
+    for (current, next, label, action) in [
+        (
+            MissionState::NeedsYou,
+            Some(NOW + 60),
+            "active",
+            MissionAct::Pause,
+        ),
+        (MissionState::Paused, None, "paused", MissionAct::Resume),
+        (
+            MissionState::NeedsYou,
+            Some(NOW + 60),
+            "active",
+            MissionAct::Pause,
+        ),
+    ] {
+        home.missions[0].state = current;
+        home.missions[0].next_check = next;
+        home.missions[0].auto_stop = None;
+        for width in [40, 60, 80] {
+            let rows = text(&part.lines(&home, &tall(width, 6)));
+            assert!(rows.contains(&format!("{label}, needs you")), "{rows}");
+            assert_eq!(sign(&home.missions[0], &home), queue::sign(&home.needs[0]));
+        }
+        assert!(Action::of(&home.missions[0]).contains(&Action::Set(action)));
+        assert_eq!(any_active(&home), next.is_some());
+    }
+    home.missions[0].state = MissionState::Paused;
+    home.missions[0].next_check = None;
+    home.needs[0].kind = NeedKind::Review;
+    assert!(!text(&part.lines(&home, &tall(80, 6))).contains("needs you"));
 }
 
 /// The row has fewer cells for it.

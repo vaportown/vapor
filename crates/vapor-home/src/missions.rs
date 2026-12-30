@@ -225,14 +225,27 @@ fn any(home: &Home, now: Secs) -> bool {
     home.missions.iter().any(shows)
 }
 
+// [missions.stop] A manual pause can leave a question open. Keep the Resume action.
+fn request<'a>(mission: &Mission, home: &'a Home) -> Option<&'a Need> {
+    if mission.state != MissionState::NeedsYou
+        && (mission.state != MissionState::Paused
+            || mission.failed
+            || mission.report_pause.is_some())
+    {
+        return None;
+    }
+    home.needs
+        .iter()
+        .find(|need| need.mission.as_ref() == Some(&mission.id) && queue::stops(need))
+}
+
 /// The sign of a session in the same state, as `tiles::sign` has it.
 fn sign(mission: &Mission, home: &Home) -> Piece {
-    let own = |need: &&Need| need.mission.as_ref() == Some(&mission.id) && queue::stops(need);
+    if let Some(need) = request(mission, home) {
+        return queue::sign(need);
+    }
     let (tone, sign) = match mission.state {
-        MissionState::NeedsYou => match home.needs.iter().find(own) {
-            Some(need) => return queue::sign(need),
-            None => (Tone::Caution, "!"),
-        },
+        MissionState::NeedsYou => (Tone::Caution, "!"),
         MissionState::Working => (Tone::Working, "●"),
         MissionState::WaitingForUsage { .. } => (Tone::Dim, "%"),
         MissionState::Done => (Tone::Done, "○"),
@@ -240,6 +253,15 @@ fn sign(mission: &Mission, home: &Home) -> Piece {
         MissionState::Resting | MissionState::Paused | MissionState::Archived => (Tone::Dim, "○"),
     };
     Piece::new(tone, sign)
+}
+
+/// [missions.stop] An open request can belong to an active or a paused mission.
+pub const fn request_status(active: bool) -> &'static str {
+    if active {
+        "active, needs you"
+    } else {
+        "paused, needs you"
+    }
 }
 
 /// What a mission does, such as `2 workers`, `waits until 3pm`, or `paused`. Absent while it
@@ -366,14 +388,15 @@ fn report_pause(mission: &Mission, now: Secs) -> Option<ReportPause> {
 }
 
 /// What it does, or when Vapor looks at it again, and shorter words for a narrow row.
-fn state(mission: &Mission, cx: &Cx) -> Token {
+fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
     let time = |at| match at <= cx.now {
         true => "now".into(),
         false => short(at, cx.now, cx.utc_offset),
     };
     let dim = |words: String| Token::new(Tone::Dim, words);
+    let asking = || Token::new(Tone::Caution, request_status(active(mission))).or(8, "needs you");
     match (mission.state, close(mission)) {
-        (MissionState::NeedsYou, _) => Token::new(Tone::Caution, "needs you"),
+        (MissionState::NeedsYou, _) => asking(),
         (MissionState::WaitingForUsage { until: Some(at) }, _) if at > cx.now => {
             let at = time(at);
             let words = dim(format!("waits until {at}"));
@@ -388,6 +411,7 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
                 dim("paused at report time".into()).or(5, "report pause")
             }
         }
+        (MissionState::Paused, _) if request(mission, home).is_some() => asking(),
         (MissionState::Paused, _) => dim("paused".into()),
         (MissionState::Archived, _) => dim(age(cx.now, mission.updated)),
         (_, Some(used)) => {
@@ -473,7 +497,7 @@ fn table(missions: &[&Mission], scale: Scale, home: &Home, cx: &Cx) -> Vec<Line>
             fuel.unwrap_or_else(Token::none)
                 .gap(scale.most.map_or("  ", |_| " ")),
         ];
-        (left, vec![state(mission, cx).cells(STATE).ends()])
+        (left, vec![state(mission, home, cx).cells(STATE).ends()])
     };
     fit::table(missions.iter().map(row).collect(), cx.width)
 }
@@ -486,7 +510,7 @@ fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     let least = usize::from(cx.width).saturating_sub(2 + DOES);
     let mut least = title.width().min(least);
     let mut right = Vec::new();
-    let mut state = state(mission, cx);
+    let mut state = state(mission, home, cx);
     if cx.tiles {
         let project = match crate::names::last(&mission.folder) {
             "" | "~" | "/" => mission.code.as_str(),
@@ -1477,7 +1501,7 @@ impl Part for Missions {
         }
         left.push(Token::title(Tone::Title, &title, title.width().min(least)));
         let head = Head::about(sign(mission, home), left).tap(format!("details {key}"));
-        Some(head.right(vec![state(mission, cx)]))
+        Some(head.right(vec![state(mission, home, cx)]))
     }
 
     fn preview(&self, key: &str, home: &Home, cx: &Cx) -> Vec<Line> {
