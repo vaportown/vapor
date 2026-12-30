@@ -42,7 +42,11 @@ impl VaporStore {
         replace_owner: Option<&str>,
         by: Author,
         now: Secs,
-        apply: impl FnOnce(&str, &str, Option<&str>) -> Result<Option<Handoff>, String>,
+        apply: impl FnOnce(
+            (&MissionRecord, &str),
+            (&MissionRecord, &str),
+            Option<&str>,
+        ) -> Result<Option<Handoff>, String>,
     ) -> Result<bool, String> {
         self.write_missions(|conn| {
             let source = get(conn, from)?;
@@ -60,7 +64,7 @@ impl VaporStore {
                 Ok(manager_text(rows.first().ok_or("The mission is missing.")?, 0).into())
             };
             let saved = replace_owner.map(read).transpose()?;
-            let Some(change) = apply(&read(from)?, &read(to)?, saved.as_deref())? else {
+            let Some(change) = apply((&source, &read(from)?), (&target, &read(to)?), saved.as_deref())? else {
                 return Ok(false);
             };
             if by == Author::Chat && source.status == Status::Active {
@@ -90,21 +94,30 @@ impl VaporStore {
                     session: None, key: None,
                 }, now)?;
             }
-            conn.execute_cached("UPDATE missions SET manager=?2 WHERE id=?1",
-                &[from.into(), change.source.into()])?;
-            // A receipt updates the revision without resuming the audit or
-            // withdrawing its report. An in-flight answer must see the link.
+            let review = |id: &str, manager: String| {
+                conn.execute_cached(
+                    "UPDATE missions SET manager=?2, status_line=CASE WHEN done THEN '' ELSE status_line END,
+                     done=0, check_at=CASE WHEN status='active' THEN min(check_at,?3) ELSE check_at END WHERE id=?1",
+                    &[id.into(), manager.into(), now.into()],
+                )
+            };
+            // A person changing an active report invalidates an in-flight
+            // answer, even beyond the usual log page. A stopped report
+            // only needs a receipt. Keep its original notice and schedule.
+            let (author, kind) = if source.status == Status::Active {
+                review(from, change.source)?;
+                (by.clone(), EntryKind::Decision)
+            } else {
+                conn.execute_cached("UPDATE missions SET manager=?2 WHERE id=?1",
+                    &[from.into(), change.source.into()])?;
+                (Author::Vapor, EntryKind::Note)
+            };
             append(conn, from, &NewEntry {
-                author: Author::Vapor,
-                kind: EntryKind::Note,
+                author, kind,
                 text: format!("Mission {to} accepted findings {keys}."),
                 session: None, key: None,
             }, now)?;
-            conn.execute_cached(
-                "UPDATE missions SET manager=?2, status_line=CASE WHEN done THEN '' ELSE status_line END,
-                 done=0, check_at=CASE WHEN status='active' THEN min(check_at,?3) ELSE check_at END WHERE id=?1",
-                &[to.into(), change.target.into(), now.into()],
-            )?;
+            review(to, change.target)?;
             withdraw_result(conn, &self.device.host, to, now)?;
             append(conn, to, &NewEntry {
                 author: by, kind: EntryKind::Decision,

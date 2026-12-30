@@ -1088,6 +1088,46 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
     }
 }
 
+// [missions.stop] A committed transfer can beat an answer that is
+// already on its way. Retrying the transfer must not void the new turn.
+#[tokio::test]
+async fn a_finding_handoff_discards_only_the_preceding_review() {
+    let (_home, state) = state();
+    let source = new_mission(&state, "report").await;
+    let owner = new_mission(&state, "repair").await;
+    let add = Request::Arrange {
+        mission: Some(source.clone()),
+        action: Act::Finding {
+            key: "upload".into(),
+            title: Some("Duplicate upload".into()),
+            priority: Some(wire::Priority::P1),
+            state: wire::Disposition::Reported,
+            detail: "Check one retry.".into(),
+        },
+    };
+    let Said::Mission { mission } = ask(&state, "person", &add).await else {
+        panic!("could not record the finding");
+    };
+    let now = mission.mission.created + 120;
+    let db = state.vapor_store().unwrap();
+    assert_eq!(look(&db, &source, now, None), 1);
+    let take = Request::Take {
+        mission: Some(owner),
+        from: source.clone(),
+        replace_owner: None,
+        keys: vec!["upload".into()],
+    };
+    for accepted in [false, true] {
+        assert!(matches!(
+            ask(&state, "person", &take).await,
+            Said::Mission { .. }
+        ));
+        assert_eq!(look(&db, &source, now, Some(now + 86400)), 2);
+        let record = db.mission_record(&source).unwrap().unwrap();
+        assert_eq!(record.status_line == "Fine.", accepted);
+    }
+}
+
 fn pause_for_report(state: &DaemonState, id: &str) {
     let db = state.vapor_store().unwrap();
     let at = DaemonState::now_secs() - 1;

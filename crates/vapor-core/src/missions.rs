@@ -1435,10 +1435,14 @@ impl<'a> View<'a> {
             );
         }
         let name = work.act(by, act)?;
-        // [missions.stop] A failed stop can already have unfinished work. Only a
-        // new assignment retires its Archive action. A repeated rule adds no line.
-        let assigned = match act {
-            Act::Finding { state, .. } => *state == vapor_proto::missions::Disposition::Open,
+        // [missions.stop] Reconcile a provisional answer against a changed
+        // report. Once published, the report keeps its date and actions
+        // until someone assigns new work. A repeated rule adds no line.
+        let invalidates_answer = match act {
+            Act::Finding { state, .. } => {
+                *state == vapor_proto::missions::Disposition::Open
+                    || (work.active() && work.step.done)
+            }
             Act::Start { .. } | Act::Tell { .. } | Act::Wait { .. } => true,
             Act::Track { key, .. } => work
                 .step
@@ -1449,7 +1453,10 @@ impl<'a> View<'a> {
                 .is_some_and(watches::Objective::open),
             _ => false,
         };
-        if assigned && !work.step.lines.is_empty() {
+        if invalidates_answer && !work.step.lines.is_empty() {
+            if matches!(act, Act::Finding { .. }) {
+                work.step.manager.request_check(self.mission, self.now);
+            }
             work.retire_completion();
         }
         let step = work.finish().ok_or(NO_CHANGE)?;
@@ -2859,11 +2866,6 @@ impl<'a> Work<'a> {
                     detail,
                 )?;
                 if let Some(line) = line {
-                    if *by != Author::Manager && *state == vapor_proto::missions::Disposition::Open
-                    {
-                        self.step.manager.look_at = Some(self.view.now);
-                        self.step.manager.watches.quiet = false;
-                    }
                     self.line(by.clone(), EntryKind::Decision, line, None);
                 }
             }

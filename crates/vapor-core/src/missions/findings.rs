@@ -244,13 +244,15 @@ impl Manager {
 /// work, even if it has since been verified.
 pub fn take(
     source: &mut Manager,
-    source_id: &str,
+    report: &MissionRecord,
     target: &mut Manager,
-    target_id: &str,
+    owner: &MissionRecord,
     mut previous: Option<(&str, &mut Manager)>,
     keys: &[String],
     now: Secs,
 ) -> Result<Vec<String>, String> {
+    let source_id = report.id.as_str();
+    let target_id = owner.id.as_str();
     if source_id == target_id || !(1..=MAX_FINDINGS).contains(&keys.len()) {
         return Err("Choose findings from another mission.".into());
     }
@@ -333,9 +335,12 @@ pub fn take(
         item.to = Some(target_id.into());
     }
     if !taken.is_empty() {
+        if report.status == Status::Active {
+            source.done = 0;
+            source.request_check(report, now);
+        }
         target.done = 0;
-        target.look_at = Some(now);
-        target.watches.quiet = false;
+        target.request_check(owner, now);
         if target.stop.outcome == Some(StopOutcome::Finished) {
             target.stop.outcome = None;
         }

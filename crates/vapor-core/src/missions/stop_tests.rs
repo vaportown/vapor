@@ -438,9 +438,13 @@ fn a_finding_batch_has_one_owner_and_never_evicts_an_older_entry() {
     assert!(insert(&mut report, "extra").is_err());
     assert!(insert(&mut report, "bad key").is_err());
     assert!(report.findings.contains_key("case-0"));
+    let mut source = Bed::new(StopPolicy::default()).mission;
+    source.id = "m-report".into();
+    let mut target = source.clone();
+    target.id = "m-fix".into();
     let accept = |a: &mut Manager, b: &mut Manager, keys: &[&str]| {
         let keys = keys.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        findings::take(a, "m-report", b, "m-fix", None, &keys, T0)
+        findings::take(a, &source, b, &target, None, &keys, T0)
     };
     insert(&mut owner, "case-1").unwrap();
     for keys in [
@@ -491,6 +495,42 @@ fn a_finding_batch_has_one_owner_and_never_evicts_an_older_entry() {
             )
             .is_err()
     );
+}
+
+// [missions.stop] [missions.chat] An answer waiting for the chat has not
+// reached the person. Once published it keeps its own time and counts.
+#[test]
+fn a_finding_in_the_chat_requires_a_fresh_answer_until_publication() {
+    for state in ["reported", "deferred", "verified"] {
+        let mut bed = Bed::new(StopPolicy::default());
+        bed.wait(120);
+        bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Working;
+        bed.answer_turn("No findings.", true, DAY, vec![]);
+        assert!(bed.mission.done && bed.notices.is_empty());
+        let add = finding(1, state, "See run 42.");
+        let (step, _) = bed.view().act(&Author::Chat, &add).unwrap();
+        bed.apply_step(Some(step));
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+        bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Idle { since: bed.now };
+        bed.look();
+        assert!(!bed.mission.done && bed.notices.is_empty());
+        assert_eq!(bed.mission.status, Status::Active);
+        assert_eq!(bed.mission.check_at, Some(bed.now + WRITING));
+        bed.wait(WRITING);
+        assert_eq!(bed.manager.turns, 2);
+        bed.answer_turn("One finding.", true, DAY, vec![]);
+        assert_eq!(bed.notices.len(), 1);
+        let dated = bed.notices[0].body.clone();
+        assert!(dated.contains("One finding."));
+        let later = finding(2, "reported", "Inspect the next upload.");
+        let (step, _) = bed.view().act(&Author::Chat, &later).unwrap();
+        bed.apply_step(Some(step));
+        bed.look();
+        assert_eq!(bed.notices[0].body, dated);
+        assert_eq!(bed.manager.findings.len(), 2);
+        assert!(finished(&bed.mission, &bed.manager));
+        assert!(bed.mission.check_at.is_none());
+    }
 }
 
 // [missions.stop] [missions.chat] The chat may be acting on the person's

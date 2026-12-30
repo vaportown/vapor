@@ -86,6 +86,45 @@ fn finding_handoff_rolls_back_both_rows_and_preserves_pauses() {
     }
 }
 
+// [missions.stop] An active report can have a manager reading the previous
+// owner, or a provisional answer waiting for the chat to finish.
+#[test]
+fn a_finding_handoff_is_a_decision_for_an_active_source() {
+    let db = store();
+    let source = start(&db, "audit").id;
+    let target = start(&db, "repair").id;
+    db.write_missions(|conn| {
+        conn.execute_cached(
+            "UPDATE missions SET check_at=?2,done=1,status_line='Unassigned.' WHERE id=?1",
+            &[source.as_str().into(), (NOW + 86_400).into()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.take_findings(
+        &source,
+        &target,
+        None,
+        Author::Person,
+        NOW + 1,
+        |_, _, _| {
+            Ok(Some(Handoff {
+                previous: None,
+                source: "{}".into(),
+                target: "{}".into(),
+                keys: vec!["retry".into()],
+            }))
+        },
+    )
+    .unwrap();
+    let entry = db.mission_log(&source, 1).unwrap().pop().unwrap();
+    assert_eq!(entry.author, Author::Person);
+    assert_eq!(entry.kind, EntryKind::Decision);
+    let report = db.mission_record(&source).unwrap().unwrap();
+    assert!(!report.done && report.status_line.is_empty());
+    assert_eq!(report.check_at, Some(NOW + 1));
+}
+
 // [missions.stop] An active owner may have backed off for several days.
 // Accepting a repair asks for a fresh look without moving a schedule.
 #[test]

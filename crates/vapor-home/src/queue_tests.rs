@@ -4506,6 +4506,28 @@ fn a_finished_mission_distinguishes_a_later_idle_chat_from_the_result() {
             HomeRequest::Open { .. } | HomeRequest::Answer { .. }
         )));
     }
+    // [missions.stop] A later chat does not replace the verdict when
+    // current findings leave the dated explanation below Show all.
+    home.needs[0].detail = Some("Current findings · 1 open · 1 P1 pending".into());
+    for cols in [40, 80, 122] {
+        let all = FromDaemon::Event(HomeEvent::All(Box::new(home.clone())));
+        let mut screen = at_the_queue((cols, 30), all);
+        let frame = screen.frame();
+        for words in ["Brief complete", "13h"] {
+            assert!(place(frame, words).is_some(), "{cols}: {words}");
+        }
+        let text = spots(frame)
+            .map(|spot| says(&spot.what))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            text.contains("Current findings · 1 open · 1 P1 pending"),
+            "{cols}: {text}"
+        );
+        if cols >= 80 {
+            assert!(place(frame, "Chat idle").is_some());
+        }
+    }
     home.sessions[pos].state = SessionState::Working;
     assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
     home.sessions[pos].state = SessionState::Done;

@@ -591,7 +591,7 @@ fn report_with_findings(need: &Need) -> bool {
 /// Who asks, for the right end of a row. What Vapor itself asks about a login has no client.
 fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
     // [missions.chat] Keep the age of the report when its chat had a later turn.
-    if need.kind == NeedKind::MissionResult
+    let idle = if need.kind == NeedKind::MissionResult
         && !need.failed
         && let Some(id) = need.mission.as_deref()
         && let Some(mission) = home.missions.iter().find(|m| m.id == id)
@@ -599,17 +599,22 @@ fn who(need: &Need, home: &Home, cx: &Cx) -> [Token; 2] {
         && chat.updated > need.since
         && chat.section() == SessionSection::Idle
     {
-        return [Token::new(Tone::Dim, "Chat idle").or(1, ""), Token::none()];
-    }
+        Some(Token::new(Tone::Dim, "Chat idle").or(1, ""))
+    } else {
+        None
+    };
     // [missions.stop] The explanation in the saved report can be below
     // the fold when ownership has changed since the report.
     if report_with_findings(need) {
         return [
             Token::new(Tone::Dim, BRIEF_COMPLETE)
-                .or(1, "complete")
-                .or(2, ""),
-            Token::none(),
+                .or(2, "complete")
+                .or(3, ""),
+            idle.unwrap_or_else(Token::none),
         ];
+    }
+    if let Some(idle) = idle {
+        return [idle, Token::none()];
     }
     let account = |client| tiles::account(client, login(need, home), cx);
     let nobody = || [Token::none(), Token::none()];

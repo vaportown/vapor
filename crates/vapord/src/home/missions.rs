@@ -1534,15 +1534,15 @@ async fn answer(
                     replace_owner.as_deref(),
                     by,
                     now,
-                    |a, b, saved| {
+                    |(report, a), (owner, b), saved| {
                         let mut source = Manager::decode(a)?;
                         let mut target = Manager::decode(b)?;
                         let mut previous = saved.map(Manager::decode).transpose()?;
                         let keys = vapor_core::missions::findings::take(
                             &mut source,
-                            &from,
+                            report,
                             &mut target,
-                            &to,
+                            owner,
                             replace_owner.as_deref().zip(previous.as_mut()),
                             &keys,
                             now,
