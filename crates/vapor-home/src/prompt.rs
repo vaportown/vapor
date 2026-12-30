@@ -975,8 +975,7 @@ impl Prompt {
 
     /// Lists what fits the word at the cursor, unless it is ordinary text.
     fn offer(&mut self, home: &Home) {
-        let text = |word: &Range<usize>| self.field.kept().any(|(at, _)| at.start == word.start);
-        let word = names::typing(&self.field).filter(|word| !text(word));
+        let word = names::typing(&self.field).filter(|word| !names::is_text(&self.field, word));
         if word.is_none() || !ready(home) {
             return;
         }
@@ -1201,6 +1200,8 @@ impl Prompt {
         if why.is_none() && !lacks && self.asks(&self.field, &self.pick, home) {
             (self.under, self.said) = (Under::Nothing, None);
             self.anyway = Some((self.field.text().into(), self.pick.wanted(home)));
+            // In a low pane, the words about a selection would hide the question.
+            self.field.let_go();
             return Did::Done;
         }
         let prompt = self.field.text().trim_end().trim_start_matches('\n');
@@ -1979,10 +1980,13 @@ impl Part for Prompt {
                 Enter::Search
             }
             _ if models => Enter::Choose,
-            _ if self.asks(&field, &pick, home) => match goes {
-                true => Enter::Choose,
-                false => Enter::Check,
-            },
+            // A reason why the model can't start comes before the question.
+            _ if picker::refusal(&pick, home, cx).is_none() && self.asks(&field, &pick, home) => {
+                match goes {
+                    true => Enter::Choose,
+                    false => Enter::Check,
+                }
+            }
             _ if open && (blank || self.paid_choice(&choice, home).is_some()) => Enter::Choose,
             _ => Enter::Start,
         };

@@ -64,10 +64,7 @@ fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
     let Target::Model(family) = choice.target else {
         return vec![
             Token::new(tone(usual.target == choice.target), "Mission"),
-            Token::new(Tone::Dim, "a manager picks the models")
-                .or(10, "a manager picks models")
-                .or(20, "a manager picks")
-                .or(30, ""),
+            manager(),
         ];
     };
     let client = family.client();
@@ -718,6 +715,14 @@ fn payer(c: &Selection, room: u16) -> Vec<Token> {
     ]
 }
 
+/// What a mission has in place of a model.
+fn manager() -> Token {
+    Token::new(Tone::Dim, "a manager picks the models")
+        .or(10, "a manager picks models")
+        .or(20, "a manager picks")
+        .or(30, "")
+}
+
 fn written_out(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
     if matches!(choice.target, Target::Connection(_)) {
         let Some(c) = picker::selected(choice, home) else {
@@ -726,7 +731,7 @@ fn written_out(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
         return payer(c, cx.width.saturating_sub(13));
     }
     let Target::Model(family) = choice.target else {
-        return vec![Token::new(Tone::Dim, "a manager picks the models")];
+        return vec![manager()];
     };
     let login = login(choice, home);
     whole(

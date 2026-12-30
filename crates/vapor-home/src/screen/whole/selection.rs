@@ -1099,3 +1099,36 @@ fn an_input_that_has_just_moved_takes_no_click() {
     let (_, shown) = click_and_type(11_000, 'o');
     assert!(shown.contains("fix othe uploadn"), "{shown}");
 }
+
+// [prompt.names] [screen.select]
+#[test]
+fn the_question_about_a_name_is_in_view_at_every_size() {
+    let draft_text = "/model sonet Fix it";
+    for (cols, rows) in [30, 40, 80, 120, 180]
+        .into_iter()
+        .flat_map(|cols| (6..=44).step_by(6).map(move |rows| (cols, rows)))
+    {
+        for (home, letters) in [
+            (sample::quiet(), 0),
+            (sample::quiet(), 4),
+            (sample::busy(), 0),
+            (sample::busy(), 4),
+        ] {
+            let mut screen = opened(home, true, cols, rows);
+            let screen = &mut screen;
+            screen.input(Input::Paste(draft_text.into()), 1_000);
+            for n in 0..letters {
+                let left = Key {
+                    shift: true,
+                    ..Key::plain(Code::Left)
+                };
+                screen.input(Input::Key(left), 2_000 + n);
+            }
+            press(screen, Code::Enter, 3_000);
+            let shown = text(screen);
+            let at = format!("{cols}x{rows}, {letters} letters selected\n{shown}");
+            assert_eq!(draft(screen), draft_text, "{at}");
+            assert!(shown.contains("doesn't know sonet"), "{at}");
+        }
+    }
+}

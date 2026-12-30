@@ -376,11 +376,24 @@ pub(crate) fn untaken(field: &Field) -> Option<(Range<usize>, String)> {
 
 /// The name that begins here is ordinary text, for as long as its first word stands here.
 pub(crate) fn keep(field: &mut Field, name: Range<usize>) {
-    let asked = asked(field).filter(|(at, _)| at.start == name.start);
     let typed = field.text()[name.clone()].trim_end();
     let word = typed.find(char::is_whitespace).unwrap_or(typed.len());
-    let command = asked.map_or_else(|| typed.to_lowercase(), |(_, command)| command);
+    let command = spelled(field, &name);
     field.keep(name.start..name.start + word, command);
+}
+
+/// Whether Esc made the name that somebody types here ordinary text. A command that is no longer
+/// about the name from then, or about the start of it, is a new one.
+pub(crate) fn is_text(field: &Field, name: &Range<usize>) -> bool {
+    let mut here = field.kept().filter(|(at, _)| at.start == name.start);
+    here.any(|(_, kept)| !kept.contains(' ') || spelled(field, name).starts_with(kept))
+}
+
+/// The name that begins here, as [`matches`] reads it.
+fn spelled(field: &Field, name: &Range<usize>) -> String {
+    let asked = asked(field).filter(|(at, _)| at.start == name.start);
+    let typed = || field.text()[name.clone()].trim_end().to_lowercase();
+    asked.map_or_else(typed, |(_, command)| command)
 }
 
 /// What the name in [`asked`] stands for, if anybody has it.

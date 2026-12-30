@@ -714,6 +714,7 @@ fn a_reason_and_a_list_come_before_the_question_about_a_name() {
     let said = t.line();
     assert!(said.contains("back at 6pm"), "{said}");
     assert!(!said.contains("again"), "{said}");
+    assert!(!t.foot().contains("check name"), "{}", t.foot());
 
     let mut t = Try::new();
     search_is_chosen(&mut t);
@@ -769,6 +770,64 @@ fn a_name_without_room_says_so_when_enter_takes_it() {
     t.press("enter");
     waits(&t, TEXT, "a model without room");
     assert!(t.prompt.said.is_some() && t.line().contains("back at 6pm"));
+}
+
+// [prompt.names]
+#[test]
+fn a_corrected_name_gets_its_list_again() {
+    for (keys, name) in [
+        ("/model space sonet esc back back", "/model son"),
+        ("/model space sonet esc back back back back", "/model s"),
+        ("/effort space hihg esc back back g", "/effort hig"),
+    ] {
+        let mut t = Try::empty();
+        t.press(keys);
+        assert_eq!(t.text(), name);
+        assert!(t.foot().ends_with("Enter choose"), "{name}: {}", t.foot());
+    }
+    // Text in one place says nothing about a name in another.
+    let mut t = Try::empty();
+    t.press("@as esc space or space @as");
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    // Whoever goes on with the same name still means text.
+    for keys in [
+        "/model space son esc n",
+        "@son esc n",
+        "@sonnet esc back",
+        "/ esc mo",
+    ] {
+        let mut t = Try::empty();
+        t.press(keys);
+        assert!(
+            matches!(t.prompt.under, Under::Nothing),
+            "{keys}: {}",
+            t.foot()
+        );
+    }
+}
+
+// [screen.foot]
+#[test]
+fn a_mission_in_a_narrow_pane_leaves_room_for_what_enter_does() {
+    for (tall, cols) in [false, true]
+        .into_iter()
+        .flat_map(|tall| (32..=100).map(move |n| (tall, n)))
+    {
+        for (text, enter) in [
+            ("/model sonet Fix it", "check name"),
+            ("/effort high Fix it", "choose"),
+        ] {
+            let mut t = Try::empty();
+            (t.cx.width, t.cx.tall) = (Margins::of(cols).width, tall);
+            t.press("@mission space");
+            t.paste(text);
+            assert!(
+                t.foot().ends_with(enter),
+                "{cols} columns, {text}: {}",
+                t.foot()
+            );
+        }
+    }
 }
 
 // [prompt.names]
