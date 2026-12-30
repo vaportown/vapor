@@ -1,7 +1,11 @@
-Check space for a job, sweep orphaned sessions, or schedule a local health check.
+Check disk space, preview cache cleanup, or look for unfinished work.
 
   vapor shepherd check --scratch <size|unknown> --reserve <size> [--pending <size>] [--dir <folder>] [--json]
   vapor shepherd watch --reserve <size> --recover <size> [--dir <folder>] [--json]
+  vapor shepherd reclaim [--dry-run | --apply PLAN | --schedule PLAN --below <size>]
+                         [--dir <checkout>] [--idle 7d] [--json]
+  vapor shepherd reclaim --status [--json]
+  vapor shepherd reclaim --pause [--dir <checkout>] [--json]
   vapor shepherd status [--json]
   vapor shepherd pause [--json]
   vapor shepherd mission [--enable] [--folder PATH] [--every 2h]
@@ -25,7 +29,33 @@ Choose a folder that exists, a positive reserve, and a larger recovery
 threshold. The daemon samples once a minute. Needs you shows one item
 below the reserve. Two readings at or above --recover close it. Dismiss
 hides it for this incident. Run pause to stop and forget the watch.
-Vapor never deletes files to make room.
+The watch never deletes files.
+
+Disk cleanup starts off. In your own terminal at a Git checkout root, run
+vapor shepherd reclaim --dry-run. Review each path, the estimated size,
+and the reasons for skips. Use --idle 1d to 365d (default 7d). Run again
+with --apply PLAN and the same folder and idle period to delete eligible
+caches. Use the plan ID in the preview. A changed plan needs a new preview.
+
+Shepherd looks for ignored Cargo incremental caches, Swift module caches,
+node_modules/.cache, .next/cache, .pytest_cache, .mypy_cache, and
+.ruff_cache. It checks project markers, Git, sessions, missions, pending
+work, file ages, and open handles. It skips links, tracked files, and
+uncertain results. Keep personal files out of these cache directories.
+Open-file checks require system lsof and cover only visible handles.
+
+Use --schedule PLAN --below 10GiB to check the listed cache paths hourly
+on this computer, including future builds. Pick your own threshold. The
+daemon removes at most one eligible cache per checkout per hour when
+free space falls below it. A schedule starts with the next hour.
+Use --status for schedules and recent results. Use --pause --dir . to
+stop one schedule, or --pause alone for all. These commands leave the
+disk watch and health checks alone.
+
+A stopped or unconfirmed removal suspends that schedule. Pause it and
+preview again before scheduling. Stop builds and inspect the sibling folder
+named .vapor-reclaim- followed by the cache name. Restore it only if the
+original path is absent. Shepherd never replaces a new cache on recovery.
 
 Run mission to preview one worker on Sol at low effort every two hours.
 Use --instructions-stdin to append project instructions to the brief.

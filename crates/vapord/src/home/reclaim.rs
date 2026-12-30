@@ -1,0 +1,453 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! One local pass at a time. A preview writes nothing. Persist the intent
+//! before moving a cache and never replay an interrupted removal.
+
+mod activity;
+mod rules;
+
+use super::{No, Reply};
+use crate::state::DaemonState;
+use rules::{CACHES, Checkout, Rule};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, UNIX_EPOCH};
+use tokio::sync::{Mutex, oneshot};
+use vapor_os::reclaim::{Candidate, inspect};
+use vapor_proto::home::{HomeReply, Refusal};
+use vapor_proto::reclaim::{Action, Cache, HOUR, Outcome, Project, Report, Run, Schedule};
+use vapor_store::reclaim::{Job, Settings};
+
+const MAX_PROJECTS: usize = 16;
+const LIMIT: Duration = Duration::from_secs(120);
+const UNAVAILABLE: &str = "Vapor couldn't read or save cleanup settings. Check vapor.db.";
+const STOPPED: &str = "The check stopped. Run `vapor shepherd reclaim --status` before retrying.";
+const CHANGED: &str = "The preview changed. Run `vapor shepherd reclaim --dry-run` again.";
+const ENOUGH: &str = "Free space meets the threshold.";
+const PAUSED: &str = "The cleanup schedule changed.";
+const INCOMPLETE: &str = "Vapor couldn't restore all sessions. Restart the daemon before cleanup.";
+
+type Check<T> = Result<T, &'static str>;
+
+#[derive(Debug, Default)]
+pub(super) struct Monitor {
+    busy: Arc<Mutex<()>>,
+    missing_wrappers: std::sync::OnceLock<()>,
+}
+
+pub(crate) fn missing_wrappers(state: &DaemonState) {
+    let _ = state.home_signal().reclaim.missing_wrappers.set(());
+}
+
+fn settings(state: &DaemonState) -> Check<Settings> {
+    state
+        .vapor_store()
+        .map_err(|_| UNAVAILABLE)?
+        .reclaim(&state.host_id().0)
+        .map_err(|_| UNAVAILABLE)
+}
+
+fn save(state: &DaemonState, before: &Settings, after: &Settings) -> Check<()> {
+    if !state
+        .vapor_store()
+        .map_err(|_| UNAVAILABLE)?
+        .save_reclaim(&state.host_id().0, before, after)
+        .map_err(|_| UNAVAILABLE)?
+    {
+        return Err(PAUSED);
+    }
+    Ok(())
+}
+
+fn status(settings: Settings) -> Report {
+    Report::Status {
+        schedules: settings.jobs.into_iter().map(|job| job.schedule).collect(),
+        last_apply: settings.last_apply,
+    }
+}
+
+fn pause(state: &DaemonState, directory: Option<&str>) -> Check<Report> {
+    let before = settings(state)?;
+    let mut next = before.clone();
+    next.jobs
+        .retain(|j| directory.is_some_and(|p| p != j.schedule.project.directory));
+    next.pause_revision = before.pause_revision.checked_add(1).ok_or(UNAVAILABLE)?;
+    save(state, &before, &next)?;
+    Ok(status(next))
+}
+
+struct Plan {
+    run: Run,
+    checkout: Checkout,
+    ready: Vec<(&'static Rule, usize, Candidate)>,
+}
+
+impl Plan {
+    /// Bind the decision to this host, policy, checkout, and each eligible
+    /// file. Free space and the clock may change between preview and apply.
+    fn id(&self, host: &str) -> Check<Option<String>> {
+        if !self.run.caches.iter().any(|c| c.can_schedule) {
+            return Ok(None);
+        }
+        let mut digest = Sha256::new();
+        digest.update(
+            serde_json::to_vec(&(
+                "shepherd-reclaim-v1",
+                host,
+                &self.run.project,
+                self.checkout.identity,
+                self.checkout.shared,
+                &self.run.caches,
+            ))
+            .map_err(|_| CHANGED)?,
+        );
+        for (_, _, candidate) in &self.ready {
+            digest.update(candidate.fingerprint());
+        }
+        Ok(Some(format!("{:x}", digest.finalize())))
+    }
+
+    fn enroll(self, state: &DaemonState, before: &Settings, below_bytes: u64) -> Check<Report> {
+        if below_bytes == 0 {
+            return Err("Choose a positive free-space threshold.");
+        }
+        let mut next = before.clone();
+        if next.jobs.len() >= MAX_PROJECTS {
+            return Err("Pause a checkout first. Shepherd can watch up to 16 checkouts.");
+        }
+        if next.jobs.iter().any(|j| {
+            j.schedule.project.directory == self.run.project.directory
+                || j.checkout == self.checkout.identity
+        }) {
+            return Err(
+                "Run `vapor shepherd reclaim --pause --dir .` in that checkout before changing its schedule.",
+            );
+        }
+        next.jobs.push(Job {
+            checkout: self.checkout.identity,
+            repository: self.checkout.shared,
+            schedule: Schedule {
+                project: self.run.project,
+                caches: self
+                    .run
+                    .caches
+                    .into_iter()
+                    .filter(|c| c.can_schedule)
+                    .map(|c| c.relative)
+                    .collect(),
+                below_bytes,
+                next_check_secs: DaemonState::now_secs().saturating_add(HOUR),
+                last: None,
+            },
+        });
+        save(state, before, &next)?;
+        Ok(status(next))
+    }
+}
+
+fn empty(project: Project, now: u64) -> Run {
+    Run {
+        project,
+        checked_at_secs: now,
+        available_bytes: None,
+        after_bytes: None,
+        caches: vec![],
+        reason: None,
+    }
+}
+
+fn scan(
+    state: &DaemonState,
+    project: Project,
+    now: u64,
+    job: Option<&Job>,
+    alive: &dyn Fn() -> Check<()>,
+) -> Check<Plan> {
+    if state.home_signal().reclaim.missing_wrappers.get().is_some() {
+        return Err(INCOMPLETE);
+    }
+    let (checkout, space) = Checkout::open(&project)?;
+    let age = Duration::from_secs(u64::from(project.idle_days) * 24 * HOUR);
+    let cutoff = UNIX_EPOCH
+        .checked_add(Duration::from_secs(now))
+        .and_then(|t| t.checked_sub(age))
+        .ok_or("Shepherd couldn't check the idle period. Check the system clock.")?;
+    let mut run = empty(project, now);
+    run.available_bytes = Some(space.available_bytes);
+    if let Some(job) = job {
+        if job.checkout != checkout.identity || job.repository != checkout.shared {
+            return Err("The checkout changed. Pause this schedule and review the new checkout.");
+        }
+        if space.available_bytes >= job.schedule.below_bytes {
+            run.reason = Some(ENOUGH.into());
+            return Ok(Plan {
+                checkout,
+                run,
+                ready: vec![],
+            });
+        }
+    }
+    let root = &checkout.root;
+    let idle = activity::idle(state, root, &checkout.repository);
+    let mut ready = vec![];
+    for rule in CACHES {
+        alive()?;
+        if job.is_some_and(|j| !j.schedule.caches.iter().any(|name| name == rule.0)) {
+            continue;
+        }
+        let present = rule.present(root);
+        if present == Ok(false) {
+            continue;
+        }
+        let mut row = Cache {
+            relative: rule.0.into(),
+            outcome: Outcome::Skipped,
+            reason: None,
+            can_schedule: false,
+            estimated_bytes: None,
+        };
+        let verified = present.and_then(|_| rule.confirm(root));
+        row.can_schedule = verified.is_ok();
+        match verified
+            .and(idle)
+            .and_then(|_| inspect(root, Path::new(rule.0), checkout.identity, cutoff))
+        {
+            Err(reason) => row.reason = Some(reason.into()),
+            Ok(candidate) => {
+                row.estimated_bytes = Some(candidate.bytes());
+                row.outcome = Outcome::Eligible;
+                ready.push((rule, run.caches.len(), candidate));
+            }
+        }
+        run.caches.push(row);
+    }
+    if run.caches.is_empty() {
+        run.reason = Some("No supported caches found at this checkout root.".into());
+    }
+    Ok(Plan {
+        checkout,
+        run,
+        ready,
+    })
+}
+
+fn record(
+    state: &DaemonState,
+    current: &mut Settings,
+    index: Option<usize>,
+    run: &Run,
+) -> Check<()> {
+    let mut next = current.clone();
+    if let Some(i) = index {
+        let schedule = &mut next.jobs[i].schedule;
+        schedule.next_check_secs = run.checked_at_secs.saturating_add(HOUR);
+        schedule.last = Some(run.clone());
+    }
+    // A pause can remove a schedule while the directory is staged. Leave
+    // the most recent intent visible even if we lose the final write.
+    if run.caches.iter().any(|c| {
+        matches!(
+            c.outcome,
+            Outcome::Removing | Outcome::Removed | Outcome::Stopped
+        )
+    }) {
+        next.last_apply = Some(run.clone());
+    }
+    save(state, current, &next)?;
+    *current = next;
+    Ok(())
+}
+
+fn apply(
+    state: &DaemonState,
+    mut current: Settings,
+    index: Option<usize>,
+    plan: Plan,
+    alive: &dyn Fn() -> Check<()>,
+) -> Check<Run> {
+    let Plan {
+        mut run,
+        checkout,
+        mut ready,
+    } = plan;
+    let below = index.map(|i| current.jobs[i].schedule.below_bytes);
+    if below.is_some() {
+        // Avoid a burst of I/O. Take at most one cache per hour per checkout.
+        ready.sort_by_key(|(_, _, c)| std::cmp::Reverse(c.bytes()));
+        for (_, i, _) in ready.drain(ready.len().min(1)..) {
+            run.caches[i].outcome = Outcome::Skipped;
+            run.caches[i].reason = Some("The hourly run takes one cache per checkout.".into());
+        }
+    }
+    for (rule, i, candidate) in ready {
+        alive()?;
+        run.caches[i].outcome = Outcome::Removing;
+        record(state, &mut current, index, &run)?;
+        let result = candidate.apply(|| {
+            alive()?;
+            let free = checkout.verify(&run.project)?;
+            if below.is_some_and(|limit| free >= limit) {
+                return Err(ENOUGH);
+            }
+            rule.confirm(&checkout.root)?;
+            activity::idle(state, &checkout.root, &checkout.repository)?;
+            if settings(state)? != current {
+                return Err(PAUSED);
+            }
+            alive()
+        });
+        match result {
+            Ok(()) => run.caches[i].outcome = Outcome::Removed,
+            Err(why) => {
+                run.caches[i].outcome = Outcome::Stopped;
+                run.caches[i].reason = Some(why.into());
+            }
+        }
+        run.after_bytes = checkout.verify(&run.project).ok();
+        record(state, &mut current, index, &run)?;
+        if result.is_err() {
+            break;
+        }
+    }
+    if run
+        .caches
+        .iter()
+        .all(|c| c.outcome != Outcome::Removed && c.outcome != Outcome::Stopped)
+    {
+        record(state, &mut current, index, &run)?;
+    }
+    Ok(run)
+}
+
+fn manual(state: &DaemonState, action: Action, alive: &dyn Fn() -> Check<()>) -> Check<Report> {
+    let project = match &action {
+        Action::Preview { project }
+        | Action::Apply { project, .. }
+        | Action::Schedule { project, .. } => project.clone(),
+        Action::Pause { directory } => return pause(state, directory.as_deref()),
+        Action::Status => return settings(state).map(status),
+    };
+    let before = settings(state)?;
+    let plan = scan(state, project, DaemonState::now_secs(), None, alive)?;
+    let id = plan.id(&state.host_id().0)?;
+    alive()?;
+    match action {
+        Action::Preview { .. } => Ok(Report::Preview {
+            run: plan.run,
+            plan: id,
+        }),
+        Action::Schedule {
+            plan: seen,
+            below_bytes,
+            ..
+        } if id.as_ref() == Some(&seen) => plan.enroll(state, &before, below_bytes),
+        Action::Apply { plan: seen, .. } if id.as_ref() == Some(&seen) => {
+            if plan.ready.is_empty() {
+                return Err("The preview has no eligible caches.");
+            }
+            let run = apply(state, before, None, plan, alive)?;
+            Ok(Report::Apply { run })
+        }
+        _ => Err(CHANGED),
+    }
+}
+
+fn scheduled(
+    state: &DaemonState,
+    mut current: Settings,
+    now: u64,
+    alive: &dyn Fn() -> Check<()>,
+) -> Check<()> {
+    let Some((index, job)) = current
+        .jobs
+        .iter()
+        .enumerate()
+        .filter(|(_, j)| j.schedule.due(now))
+        .min_by_key(|(_, j)| j.schedule.next_check_secs)
+    else {
+        return Ok(());
+    };
+    let project = job.schedule.project.clone();
+    match scan(state, project.clone(), now, Some(job), alive) {
+        Ok(plan) => apply(state, current, Some(index), plan, alive).map(drop),
+        Err(why) => {
+            let mut run = empty(project, now);
+            run.reason = Some(why.into());
+            record(state, &mut current, Some(index), &run)
+        }
+    }
+}
+
+// A stalled mount must not keep the runtime alive or allow another
+// concurrent scan. The detached thread keeps the permit until it exits.
+async fn worker<T: Send + 'static>(
+    state: &DaemonState,
+    work: impl FnOnce(DaemonState, &dyn Fn() -> Check<()>) -> Check<T> + Send + 'static,
+) -> Check<T> {
+    let permit = state
+        .home_signal()
+        .reclaim
+        .busy
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "Shepherd is checking a checkout. Try again when it finishes.")?;
+    let (tx, rx) = oneshot::channel();
+    let state = state.clone();
+    let deadline = Instant::now() + LIMIT;
+    std::thread::Builder::new()
+        .spawn(move || {
+            let result = work(state, &|| {
+                if tx.is_closed() || Instant::now() >= deadline {
+                    Err(STOPPED)
+                } else {
+                    Ok(())
+                }
+            });
+            drop(permit);
+            let _ = tx.send(result);
+        })
+        .map_err(|_| STOPPED)?;
+    tokio::time::timeout(LIMIT, rx)
+        .await
+        .map_err(|_| STOPPED)?
+        .map_err(|_| STOPPED)?
+}
+
+pub(super) async fn act(state: &DaemonState, action: Action) -> Reply {
+    // Status and pause must remain available even during a slow scan.
+    let result = if matches!(action, Action::Status | Action::Pause { .. }) {
+        let state = state.clone();
+        crate::blocking::run(move || manual(&state, action, &|| Ok(())))
+            .await
+            .unwrap_or(Err(STOPPED))
+    } else {
+        worker(state, move |state, alive| manual(&state, action, alive)).await
+    };
+    result
+        .map(|report| HomeReply::Reclaim {
+            report: Box::new(report),
+        })
+        .map_err(|why| No::new(Refusal::Failed, why))
+}
+
+pub(crate) async fn run(state: DaemonState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let copy = state.clone();
+        let Ok(Ok(current)) = crate::blocking::run(move || settings(&copy)).await else {
+            continue;
+        };
+        let now = DaemonState::now_secs();
+        if current.jobs.iter().any(|j| j.schedule.due(now)) {
+            let _ = worker(&state, move |state, alive| {
+                scheduled(&state, current, now, alive)
+            })
+            .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
