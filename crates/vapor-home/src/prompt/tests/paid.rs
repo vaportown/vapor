@@ -517,7 +517,7 @@ fn a_name_after_a_command_comes_before_the_payment() {
 
 // [prompt.names] [prompt.start]
 #[test]
-fn the_question_about_a_name_promises_a_start_only_beside_its_price() {
+fn the_question_about_a_name_leaves_the_start_to_the_price_below_it() {
     let (mut screen, events) = fresh(80, unlock);
     for (at, letter) in " @kimi ".chars().enumerate() {
         let key = Input::Key(Key::plain(Code::Char(letter)));
@@ -536,14 +536,13 @@ fn the_question_about_a_name_promises_a_start_only_beside_its_price() {
         let shown = shown(screen);
         assert!(shown.contains("/model doesn't know sonet."), "{shown}");
         assert!(!shown.contains("Enter again"), "{now}: {shown}");
+        shown.contains("start paid")
     };
-    only(&mut screen, "no price");
+    assert!(!only(&mut screen, "no price"));
     screen.input(enter(), 4_000);
-    only(&mut screen, "no price yet");
+    assert!(!only(&mut screen, "no price yet"));
     learned(&mut screen, &events, 4_500);
-    let with_price = shown(&mut screen);
-    let asks = "sonet. Press Enter again to send it anyway.";
-    assert!(with_price.contains(asks), "{with_price}");
+    assert!(only(&mut screen, "the price says it"));
     assert!(starts(&mut screen).is_empty());
     screen.input(enter(), 6_000);
     let sent = starts(&mut screen);

@@ -616,13 +616,16 @@ impl Prompt {
         let (command, true) = self.unknown(field, &self.pick, home)? else {
             return None;
         };
-        let (verb, name) = command.split_once(' ').filter(|_| ready(home))?;
+        let (verb, name) = command.split_once(' ')?;
         // A pasted word can be a whole page, and a folded one shows as a label.
         let name = match name.chars().count() {
             1..=24 => name,
             _ => "that name",
         };
-        let again = match self.can_start(home, cx) {
+        // The model can have run out of room since. A paid one says below what its price waits for.
+        let starts = picker::refusal(&self.pick, home, cx).is_none()
+            && self.paid_choice(&self.pick.choice(home), home).is_none();
+        let again = match starts {
             true => " Press Enter again to send it anyway.",
             false => "",
         };

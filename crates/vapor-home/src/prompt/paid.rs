@@ -356,22 +356,6 @@ impl Prompt {
         Some(draft)
     }
 
-    /// Another Enter starts the session. It lacks nothing, and a paid one has its price.
-    pub(super) fn can_start(&self, home: &Home, cx: &Cx) -> bool {
-        let choice = self.pick.choice(home);
-        let priced = |draft| match draft {
-            Draft::Selected(selection) => {
-                self.paid.selection == Some(selection)
-                    && matches!(self.paid.answer, Some(Ok(Preview::Ready(_))))
-            }
-            Draft::NeedsModel | Draft::NeedsFolder => false,
-        };
-        !self.pick.unselected(home)
-            && !picker::needs_connection(&choice, home)
-            && picker::refusal(&self.pick, home, cx).is_none()
-            && self.paid_choice(&choice, home).is_none_or(priced)
-    }
-
     /// A long ID wraps below the prompt. Shorter IDs fit the heading in full.
     pub(super) fn paid_head(&self, home: &Home, cx: &Cx) -> Option<Head> {
         let Draft::Selected(selection) = self.paid_panel(home, cx)? else {

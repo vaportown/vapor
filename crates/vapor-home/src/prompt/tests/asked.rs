@@ -241,6 +241,10 @@ fn esc_takes_the_question_back_and_then_makes_the_name_text() {
             t.press("enter");
             asks(&t, &whole, "sonet", "Enter");
             assert!(t.foot().ends_with("Enter start"), "{}", t.foot());
+            // A tall pane has its own row for the question. Esc doesn't make the name text yet.
+            t.cx.tall = true;
+            assert!(!t.foot().contains("Esc text"), "{}", t.foot());
+            t.cx.tall = false;
             t.press("esc");
             assert!(!t.line().contains("doesn't know"), "{}", t.line());
         }
@@ -274,11 +278,22 @@ fn a_command_counts_in_any_case() {
         let starts = t.starts();
         assert_eq!((&*starts[0].1, &*starts[0].2), ("fix it", wanted));
     }
-    // The list opens for it, too.
+    // The list opens for it, too. A space after a typed command writes it as Vapor does.
+    for (pasted, name, wanted) in [("/Model ", "son", "Sonnet"), ("/EFFORT ", "hi", "high")] {
+        let mut t = Try::empty();
+        t.paste(pasted);
+        t.press(name);
+        assert!(matches!(t.prompt.under, Under::Names { .. }), "{pasted}");
+        t.press("enter");
+        waits(&t, "", pasted);
+        assert!(t.head().contains(wanted), "{}", t.head());
+    }
+    // Esc on the command alone counts for the name after it.
     let mut t = Try::empty();
-    t.press("/Model space son enter");
-    waits(&t, "", "an unfinished name");
-    assert!(t.head().contains("Sonnet"), "{}", t.head());
+    t.press("/Model esc");
+    write(&mut t, " sonet fix it");
+    t.press("enter");
+    assert_eq!(t.starts()[0].1, "/Model sonet fix it");
 }
 
 // [screen.foot] [screen.tap] [prompt.names]
@@ -343,6 +358,64 @@ fn the_question_promises_a_start_only_when_enter_gives_one() {
     t.home = crate::sample::connections();
     only_says_it(&mut t);
     assert!(matches!(t.prompt.under, Under::Models(_)));
+}
+
+// [prompt.names]
+#[test]
+fn the_question_takes_the_place_of_what_was_said_before() {
+    let mut t = Try::empty();
+    let draft = "/model sonet fix it";
+    t.paste(draft);
+    let why = "The microphone stopped.";
+    t.prompt.say(Tone::Text, why, t.cx.now + READ);
+    assert_eq!(t.line(), why);
+    t.press("enter");
+    asks(&t, draft, "sonet", "Enter");
+}
+
+// [prompt.names]
+#[test]
+fn a_command_with_a_letter_typed_anew_counts_again() {
+    for (at, letter) in [(0, "/"), (3, "d"), (5, "l")] {
+        let mut t = Try::empty();
+        let draft = "/model sonet fix it";
+        t.paste(draft);
+        t.press("esc home");
+        for _ in 0..=at {
+            t.press("right");
+        }
+        let did = t.prompt.key(Key::plain(Code::Backspace), &t.home, &t.cx);
+        t.note(did);
+        write(&mut t, letter);
+        t.press("enter");
+        asks(&t, draft, "sonet", letter);
+    }
+}
+
+// [prompt.names]
+#[test]
+fn a_name_at_the_end_of_a_prompt_that_comes_back_is_text() {
+    let mut t = Try::empty();
+    t.prompt.history.started("ask @sonne");
+    t.press("up");
+    write(&mut t, "t");
+    assert!(matches!(t.prompt.under, Under::Nothing));
+    t.press("enter");
+    let starts = t.starts();
+    assert_eq!((&*starts[0].1, &*starts[0].2), ("ask @sonnet", "Opus max"));
+}
+
+// [prompt.names]
+#[test]
+fn esc_marks_each_name_with_its_own_letters() {
+    let mut t = Try::empty();
+    t.paste("/model sonet ask ");
+    t.press("@sonn esc");
+    let kept = t.prompt.field.kept().map(|(_, name)| name);
+    assert_eq!(kept.collect::<Vec<_>>(), ["@sonn"]);
+    // The command still counts.
+    t.press("enter");
+    asks(&t, "/model sonet ask @sonn", "sonet", "Esc on another name");
 }
 
 // [prompt.names]
