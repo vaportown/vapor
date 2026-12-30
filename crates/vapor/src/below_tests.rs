@@ -192,6 +192,29 @@ fn the_chord_turns_to_the_question_and_escape_goes_back() {
     }
 }
 
+// [queue.person-answers]
+/// Codex asks the terminal to say so.
+#[test]
+fn a_key_that_goes_up_again_does_nothing_below() {
+    let rows = folders();
+    let mut requests = rows.requests().unwrap();
+    assert_eq!(rows.read(b"\x11\x1b[113;5:3u"), "");
+    for up in [
+        "\x1b[13;1:3u",
+        "\x1b[27;1:3u",
+        "\x1b[1;1:3C",
+        "\x1b[120;1:3u",
+    ] {
+        rows.wait(PAUSE);
+        assert_eq!(rows.read(up.as_bytes()), "");
+    }
+    assert!(rows.here());
+    assert!(requests.try_recv().is_err());
+    assert_eq!(rows.read(b"\r"), "");
+    let given = answered(requests.try_recv().ok());
+    assert_eq!(given, Some(Given::One("0".into())));
+}
+
 // [queue.answer-once]
 #[test]
 fn an_answer_goes_out_once_and_the_client_hears_none_of_its_keys() {
@@ -620,6 +643,7 @@ pub(crate) const PARTS: &[&[u8]] = &[
     b"\x1b[1;5C",
     b"\x1bOP",
     b"\x1b[97;5u",
+    b"\x1b[97;1:3u",
     b"\x1b[I",
     b"\x1b[24;1R",
     b"\x1b[<35;10;5M",
