@@ -406,7 +406,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2_000))]
+    #![proptest_config(ProptestConfig::with_cases(2_100))]
     /// Now and then the few walks above miss something, and somebody else finds it.
     #[test]
     #[ignore = "It takes too long in a debug build. The speed test's build runs it."]

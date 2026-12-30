@@ -362,7 +362,7 @@ fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that() {
 #[test]
 #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
 fn a_terminal_shows_the_frame_on_thousands_of_days() {
-    walk(1_500, ways());
+    walk(1_600, ways());
 }
 
 /// It once kept a row about a session that the new day no longer had.

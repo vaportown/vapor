@@ -1543,34 +1543,23 @@ fn whoever_closes_words_and_types_on_answers_no_other_question() {
 /// Whoever has turned the wheel over a question sees the next one from its first line.
 #[test]
 fn another_question_begins_at_its_first_line() {
-    let asks = |id: &str, lines: usize| {
-        let lines: Vec<_> = (1..=lines).map(|nth| format!("{id} {nth}")).collect();
-        let answers = answers(&[
-            "Remove all of them and keep no copy",
-            "Remove only what is older than a year",
-            "Move all of them to the archive first",
-            "Move only what is older than a year",
-            "Keep all of them for another month",
-            "Keep all of them for another year",
-            "Ask me again before the next release",
-        ]);
-        need(id, &lines.join("\n"), Reply::One { answers })
+    let asks = |id: &str| {
+        let lines: Vec<_> = (1..=4).map(|nth| format!("{id} {nth}")).collect();
+        need(id, &lines.join("\n"), long().reply)
     };
-    let rows = |pane: &Pane| -> Vec<String> {
-        let text = pane.text();
-        text.lines().skip(1).map(str::to_owned).collect()
-    };
+    // The heading counts the questions, so compare the rows below it.
+    let rows = |pane: &Pane| pane.text().split_once('\n').unwrap().1.to_owned();
     let mut wrong = Vec::new();
-    // Without the keys, a long text needs more rows than there are. With them, many answers do.
-    for (here, lines) in [(false, 4), (true, 1)] {
-        let (first, other) = (asks("Folder", lines), asks("Shelf", lines));
+    // A focused card gets more rows. At 20 columns "Show all (4 lines)" wraps, so it scrolls.
+    for (here, cols, height) in [(false, 60, 9), (true, 20, 8)] {
+        let (first, other) = (asks("Folder"), asks("Shelf"));
         let again = Need {
             seen: "2".into(),
             text: other.text.clone(),
             ..first.clone()
         };
         let card = |need: &Need| {
-            let mut pane = Pane::new(60, 9, vec![need.clone()]);
+            let mut pane = Pane::new(cols, height, vec![need.clone()]);
             if here {
                 assert_eq!(pane.types(CTRL_Q), []);
             }
@@ -1579,15 +1568,17 @@ fn another_question_begins_at_its_first_line() {
         for next in [&other, &again] {
             let mut pane = card(&first);
             let begins = rows(&pane);
+            assert!(begins.trim_start().starts_with("Folder 1"), "{begins}");
             let (by, col, row) = (9, 9, 2);
             pane.points(Input::Wheel { by, col, row }, 100);
             let turned = rows(&pane);
-            assert_ne!(turned, begins, "{here}");
+            assert!(turned.trim_start().starts_with("Folder 2"), "{turned}");
             // One that waits behind it moves nothing.
             pane.set(vec![first.clone(), other.clone()]);
             assert_eq!(rows(&pane), turned);
             pane.set(vec![next.clone()]);
             let (has, wants) = (pane.text(), card(next).text());
+            assert!(wants.contains("Shelf 1"), "{wants}");
             if has != wants {
                 wrong.push(format!("{here} {}\n{has}\n{wants}", next.id));
             }
@@ -2581,6 +2572,7 @@ fn walk(cases: u32) {
                 Step::Tap(_, row) | Step::Lift(_, row) => Some(first + row),
                 _ => None,
             };
+            let resized = matches!(step, Step::Size(..));
             let input = match step {
                 Step::Types(keys) => {
                     let mut inputs = Vec::new();
@@ -2602,8 +2594,6 @@ fn walk(cases: u32) {
                     (cols, rows) = (to_cols, to_rows);
                     pane.cols = cols;
                     pane.below.resize(cols, rows, pane.ms);
-                    // No row may run over the new edge, also one that hasn't changed.
-                    stood.values_mut().for_each(|(row, ..)| row.clear());
                     None
                 }
                 Step::Needs(at) => {
@@ -2682,7 +2672,8 @@ fn walk(cases: u32) {
             stood.retain(|row, _| (rows - height..rows).contains(row));
             for (at, row) in (rows - height..rows).zip(shows) {
                 let was = stood.get(&at);
-                if was.is_some_and(|(was, ..)| *was == row) {
+                // The same bytes can wrap at a new width.
+                if !resized && was.is_some_and(|(was, ..)| *was == row) {
                     continue;
                 }
                 let words = line(&row, cols);
