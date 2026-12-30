@@ -9,6 +9,7 @@
 mod watch;
 
 use crate::VaporClient;
+use crate::client::{DaemonEndpoint, RequestFailure};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Duration;
@@ -234,6 +235,9 @@ fn parse(
                     );
                 }
                 let until = auto_stop.and_then(|p| p.until);
+                if launch.plan.report_at.is_some() {
+                    review.push("With --for, Vapor pauses the mission automatically at the report time, even if work remains.".into());
+                }
                 if launch.schedule.is_some() && auto_stop.is_some_and(|p| p.max_checks.is_some()) {
                     review.push(
                         "--max-checks counts manager checks. Scheduled worker runs can differ."
@@ -381,15 +385,32 @@ fn parse(
             request
         }
         "worker" => worker(rest, text)?,
-        "pause" | "resume" | "archive" | "reopen" => Request::Set {
-            mission: Args::read(rest, &[], &[])?.mission(),
-            act: match verb {
-                "pause" => MissionAct::Pause,
-                "resume" => MissionAct::Resume,
-                "archive" => MissionAct::Archive,
-                _ => MissionAct::Reopen,
-            },
-        },
+        "pause" | "resume" | "archive" | "reopen" => {
+            let options = if verb == "resume" {
+                &["--after-report"][..]
+            } else {
+                &[]
+            };
+            let args = Args::read(rest, &[], options)?;
+            let mission = args.mission();
+            let act = match args.get("--after-report") {
+                Some(value) => {
+                    let revision = value
+                        .parse()
+                        .ok()
+                        .filter(|_| mission.is_some())
+                        .ok_or("Use the ID and report revision from vapor mission show ID.")?;
+                    MissionAct::ResumeAfterReport { revision }
+                }
+                None => match verb {
+                    "pause" => MissionAct::Pause,
+                    "resume" => MissionAct::Resume,
+                    "archive" => MissionAct::Archive,
+                    _ => MissionAct::Reopen,
+                },
+            };
+            Request::Set { mission, act }
+        }
         "ask-question" => {
             let args = Args::read(rest, &[], &["--text"])?;
             let words = args.get("--text").map_or(args.words, |text| vec![text]);
@@ -812,7 +833,7 @@ async fn run_plan(plan: Plan, now: Secs) -> Result<i32, String> {
         }
         Plan::Send { request, json } => (*request, json),
     };
-    let reply = send(&request).await?;
+    let reply = send(&request, false).await?;
     let text = if json {
         json_reply(&reply)?
     } else {
@@ -829,7 +850,9 @@ async fn follow(mut mission: Option<String>, mut log: u32) -> Result<i32, String
     use std::io::Write;
     let mut after: Option<(u64, Option<Checks>)> = None;
     loop {
-        let Reply::Mission { mission: shown } = send(&Request::Show { mission, log }).await? else {
+        let Reply::Mission { mission: shown } =
+            send(&Request::Show { mission, log }, after.is_some()).await?
+        else {
             return Err("Vapor didn't return the mission. Run vapor mission list.".into());
         };
         let id = &shown.mission.id;
@@ -896,12 +919,56 @@ fn json_reply(reply: &Reply) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
-async fn send(request: &Request) -> Result<Reply, String> {
+async fn send(request: &Request, following: bool) -> Result<Reply, String> {
     let client = VaporClient::from_env()?;
     let body = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-    let wait = Duration::from_secs(20);
-    let (status, reply) = crate::shared::send(&client, "POST", ROUTE, Some(&body), wait).await?;
+    let (status, reply) = exchange(
+        request,
+        client.endpoint(),
+        crate::client::has_session_credential_env(),
+        following,
+        |wait| crate::shared::try_authenticated(&client, "POST", ROUTE, Some(&body), wait),
+    )
+    .await?;
     answer(request, status, &reply)
+}
+
+// [missions.list] A session or a stream that already printed a snapshot
+// can outlive the service. Let its supervisor start the next copy.
+async fn exchange<F>(
+    request: &Request,
+    endpoint: Option<&DaemonEndpoint>,
+    session: bool,
+    following: bool,
+    mut attempt: impl FnMut(Duration) -> F,
+) -> Result<(u16, Vec<u8>), String>
+where
+    F: Future<Output = Result<(u16, Vec<u8>), RequestFailure>>,
+{
+    use tokio::time::{Instant, sleep, timeout_at};
+    const WAIT: Duration = Duration::from_secs(20);
+    let began = Instant::now();
+    let mut reply = attempt(WAIT).await;
+    // A restart can change the session credential. Authenticate each
+    // attempt afresh, and leave time for the service to answer.
+    while let Err(RequestFailure::Connect(e)) = &reply
+        && e.kind() == std::io::ErrorKind::ConnectionRefused
+        && (session || following)
+        && matches!(request, Request::Show { .. } | Request::List { .. })
+        && endpoint.is_some_and(|at| {
+            DaemonEndpoint::parse(crate::client::DEFAULT_DAEMON_URL).is_ok_and(|local| local == *at)
+        })
+    {
+        sleep(Duration::from_secs(1)).await;
+        if began.elapsed() >= Duration::from_secs(15) {
+            return Err("Vapor couldn't reconnect. Run `vapor daemon status`.".into());
+        }
+        let left = WAIT.saturating_sub(began.elapsed());
+        reply = timeout_at(began + WAIT, attempt(left))
+            .await
+            .map_err(|_| "HTTP request timed out")?;
+    }
+    reply.map_err(RequestFailure::service_message)
 }
 
 fn answer(request: &Request, status: u16, reply: &[u8]) -> Result<Reply, String> {
@@ -952,7 +1019,7 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
             let widest = widest.max().unwrap_or(0).min(48);
             let row = |m: &Shown| {
                 let title = vapor_home::view::cut(&m.mission.title, widest);
-                let state = state(m, now, offset);
+                let state = list_state(m, now, offset);
                 format!("{:<10}  {title:<widest$}  {state}", m.mission.id)
             };
             missions.iter().map(row).collect::<Vec<_>>().join("\n")
@@ -962,7 +1029,7 @@ fn words(request: &Request, reply: &Reply, now: Secs, offset: i32) -> String {
             Reply::Mission { mission },
         ) => {
             let title = vapor_home::view::cut(&mission.mission.title, 48);
-            let state = state(mission, now, offset);
+            let state = list_state(mission, now, offset);
             format!("{}  {title}  {state}", mission.mission.id)
         }
         (Request::Shepherd { .. }, Reply::Mission { mission }) => {
@@ -996,12 +1063,51 @@ fn id_and_state(shown: &Shown, now: Secs, offset: i32) -> String {
     format!("{}  {}", shown.mission.id, state(shown, now, offset))
 }
 
+// [missions.stop] Show the planned pause on creation and in the list.
+// The detail view already gives the schedule and both limits separately.
+fn list_state(shown: &Shown, now: Secs, offset: i32) -> String {
+    let state = state(shown, now, offset);
+    if shown.mission.status == vapor_proto::missions::Status::Active
+        && let Some(at) = shown.plan.as_ref().and_then(|plan| plan.report_at)
+        && at > now
+        && shown
+            .mission
+            .auto_stop
+            .and_then(|stop| stop.until)
+            .is_none_or(|end| at < end)
+    {
+        format!("{state}, pauses for a report at {}", clock(at, now, offset))
+    } else {
+        state
+    }
+}
+
+fn report_pause(shown: &Shown) -> Option<Secs> {
+    if shown.mission.status != vapor_proto::missions::Status::Paused || shown.mission.done {
+        return None;
+    }
+    let wake = &shown.progress.as_ref()?["wake"];
+    shown
+        .plan
+        .as_ref()?
+        .reported_deadline(wake["reported_at"].as_u64(), !wake["observed_at"].is_null())
+}
+
 fn state(shown: &Shown, now: Secs, offset: i32) -> String {
     let open = |s: &Option<SessionState>| s.is_some_and(|s| s != SessionState::Closed);
     let workers = shown.workers.iter().filter(|w| open(&w.state)).count();
-    let (action, label) = match doing(shown.state, workers, now, offset) {
-        Some(action) => (action, "check"),
-        None => ("active".into(), "next check"),
+    let (action, label) = match report_pause(shown) {
+        Some(at) => (
+            format!(
+                "paused automatically at the {} report",
+                clock(at, now, offset)
+            ),
+            "check",
+        ),
+        None => match doing(shown.state, workers, now, offset) {
+            Some(action) => (action, "check"),
+            None => ("active".into(), "next check"),
+        },
     };
     let check = shown
         .mission
@@ -1010,6 +1116,19 @@ fn state(shown: &Shown, now: Secs, offset: i32) -> String {
     let checks = shown.mission.checks.as_ref().map(Checks::summary);
     let parts = [Some(action), check, checks];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+// [missions.recover] The log can end at a failed attempt while the retry works.
+fn earlier_failures(shown: &Shown, name: &str, now: Secs) -> Option<u64> {
+    if shown.mission.status != vapor_proto::missions::Status::Active {
+        return None;
+    }
+    let retries = shown.progress.as_ref()?["worker_retries"].as_array()?;
+    let row = retries.iter().find(|r| r["worker"] == name)?;
+    if row["retry_at"].as_u64()? > now {
+        return None;
+    }
+    row["failures"].as_u64().filter(|&n| n > 0)
 }
 
 fn show(shown: &Shown, now: Secs, offset: i32) -> String {
@@ -1059,8 +1178,27 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         lines.push(parts.join(", "));
     }
     if let Some(plan) = &shown.plan {
-        if let Some(at) = plan.report_at {
+        let paused = report_pause(shown).is_some();
+        if paused
+            && mission
+                .auto_stop
+                .zip(shown.progress.as_ref())
+                .is_some_and(|(policy, progress)| policy.blocks_report_resume(progress, now))
+        {
+            lines.push("This mission also reached a stop limit. Review --until and --max-checks before resuming.".into());
+        } else if paused {
+            lines.push("Resume past report removes only this deadline. You can also run this command in your terminal.".into());
+            lines.push(format!(
+                "  vapor mission resume {} --after-report {}",
+                mission.id, mission.revision
+            ));
+        } else if let Some(at) = plan.report_at.filter(|at| *at > now) {
             lines.push(format!("Pause and report at {}", clock(at, now, offset)));
+        } else if let Some(at) = plan.report_at {
+            lines.push(format!(
+                "Report deadline passed at {}",
+                clock(at, now, offset)
+            ));
         }
         if let Some(run) = &plan.github_run {
             lines.push(format!("GitHub Actions run {run}"));
@@ -1114,7 +1252,19 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
             let model = model.into_iter().flatten().collect::<Vec<_>>().join(" ");
             let brief = worker.brief.lines().find(|l| !l.trim().is_empty());
             let brief = vapor_home::view::cut(brief.unwrap_or_default().trim(), 80);
-            lines.push(format!("  {}  {model}, {doing}: {brief}", worker.name));
+            let history = if worker.waits.is_none()
+                && worker.state == Some(SessionState::Working)
+                && let Some(n) = earlier_failures(shown, &worker.name, now)
+            {
+                let noun = if n == 1 { "failure" } else { "failures" };
+                format!(" ({n} earlier {noun})")
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "  {}  {model}, {doing}{history}: {brief}",
+                worker.name
+            ));
         }
     }
     lines.extend([String::new(), "Brief".into()]);

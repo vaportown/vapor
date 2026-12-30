@@ -146,6 +146,8 @@ vapor mission create "Compare the two parsers on our test corpus. Record failure
 
 At the deadline Vapor stops issuing assignments and posts the last status, worker count, and required check status. Running turns can finish. A report makes no claim that the work passed. With `--until-done`, the mission can finish earlier.
 
+To continue without another report deadline, choose **Resume past report** in Missions. You can also run `vapor mission show ID` and copy its `vapor mission resume ID --after-report REVISION` command into your own terminal. This keeps the brief, schedule, watches, checks, and other limits. If the mission changes, read it again before resuming. Only you can remove the deadline.
+
 With `--until-done`, add `--until` or `--max-checks` if you want Vapor to ask whether to extend unfinished work. The latter counts manager checks that leave the brief unfinished. One check can review several worker results, and a problem can trigger another check between runs. If you leave the question unanswered, Vapor ends the mission as failed.
 
 Inspect `plan` and `progress` with `vapor mission show ID --json`. The next scheduler check is `check_at`. Read `progress.wake.reason` for the last wake, `progress.look_at` for the manager’s next review, `progress.retry_at` for a manager retry, and `progress.worker_retries` for failed workers. Read `progress.pace` for the forecast, reservations, allowance, and reason for a delay. Use `--log 12` to read the last twelve entries.

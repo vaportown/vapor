@@ -4,7 +4,7 @@
 //! What several commands share: tokens for this machine's daemon, safe printing,
 //! and the `vapor sessions` list.
 
-use crate::client::{DEFAULT_DAEMON_URL, VaporClient, session_access::PENDING};
+use crate::client::{DEFAULT_DAEMON_URL, RequestFailure, VaporClient, session_access::PENDING};
 use serde_json::Value;
 use std::{path::Path, time::Duration};
 use tokio::time::{Instant, timeout_at};
@@ -83,10 +83,22 @@ pub(crate) async fn send_authenticated(
     body: Option<&[u8]>,
     wait: Duration,
 ) -> Result<(u16, Vec<u8>), String> {
+    try_authenticated(client, method, path, body, wait)
+        .await
+        .map_err(RequestFailure::service_message)
+}
+
+pub(crate) async fn try_authenticated(
+    client: &VaporClient,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    wait: Duration,
+) -> Result<(u16, Vec<u8>), RequestFailure> {
     let newest = || token(client);
     let dispatch = |tok: String| async move {
         let tok = Some(tok.as_str());
-        client.v2_send(method, path, body, tok, wait).await
+        client.try_send(method, path, body, tok, wait).await
     };
     if crate::client::has_session_credential_env() {
         return send_with_newest(newest, dispatch).await;
@@ -105,13 +117,14 @@ pub(crate) async fn send_authenticated(
 /// A daemon that restarted refuses the tokens it gave out before, and a session's wrapper needs
 /// about a second to get another one. Meanwhile it has none to give. The refused request did
 /// nothing, so it is sent again.
-async fn send_with_newest<T, S>(
+async fn send_with_newest<T, S, E>(
     newest: impl Fn() -> T,
     send: impl Fn(String) -> S,
-) -> Result<(u16, Vec<u8>), String>
+) -> Result<(u16, Vec<u8>), E>
 where
     T: Future<Output = Result<String, String>>,
-    S: Future<Output = Result<(u16, Vec<u8>), String>>,
+    S: Future<Output = Result<(u16, Vec<u8>), E>>,
+    E: From<String>,
 {
     let until = Instant::now() + REJOIN;
     let mut refused: Option<String> = None;
@@ -130,7 +143,9 @@ where
         } else {
             PENDING
         };
-        let token = timeout_at(until, other).await.map_err(|_| late)??;
+        let token = timeout_at(until, other)
+            .await
+            .map_err(|_| late.to_owned())??;
         let (status, reply) = send(token.clone()).await?;
         if status != 401 {
             return Ok((status, reply));
@@ -325,7 +340,7 @@ mod tests {
         let send = |token: String| {
             let status = if token == "new" { 200 } else { 401 };
             sent.borrow_mut().push(token);
-            async move { Ok((status, Vec::new())) }
+            async move { Ok::<_, String>((status, Vec::new())) }
         };
         let done = send_with_newest(newest, send).await;
         assert_eq!(done, Ok((200, Vec::new())));
@@ -351,7 +366,7 @@ mod tests {
 
         // The daemon's own words are for the person.
         let never = || async { Ok("old".to_owned()) };
-        let refuses = |_| async { Ok((401, b"send the local token".to_vec())) };
+        let refuses = |_| async { Ok::<_, String>((401, b"send the local token".to_vec())) };
         let words = send_with_newest(never, refuses).await;
         assert_eq!(words, Err(NO_ACCESS.to_owned()));
     }
