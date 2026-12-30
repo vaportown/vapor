@@ -29,6 +29,7 @@ async fn importing_a_saved_choice_keeps_explicit_toml_history_and_future_deletio
         // Populate the file exactly as the older screen did, including the
         // unselected placeholder Opus Max it copied on the first Codex save.
         old.choices.default = Home::empty().choices.default;
+        old.choices.default.target = Target::Model(Family::Opus);
         choice::make_default(&mut old.choices, &legacy);
         assert!(old.choices.efforts.contains(&(Family::Opus, Effort::Max)));
         choice::remember(&mut old.choices, &legacy);
@@ -68,7 +69,7 @@ async fn importing_a_saved_choice_keeps_explicit_toml_history_and_future_deletio
     change_default(&state, String::new(), DefaultEdit::Home { client: None })
         .await
         .unwrap();
-    assert_eq!(choices(&state).default.target, Target::Model(Family::Opus));
+    assert_eq!(choices(&state).default.target, Target::Model(Family::Astra));
 }
 
 // [settings.now] Never erase old choices if migration is interrupted.
@@ -123,6 +124,7 @@ fn explicit_effort_in_the_file_has_priority_during_import() {
     .unwrap();
     change(&state, |old| {
         old.chosen = true;
+        old.choices.default.target = Target::Model(Family::Opus);
         old.choices.default.ultra = true;
         old.choices
             .efforts

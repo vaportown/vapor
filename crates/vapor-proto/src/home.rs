@@ -11,6 +11,7 @@
 //! A screen may stay open while Vapor updates. When [`FORMAT`] differs, the daemon answers
 //! 426 and the screen restarts itself, so no type here needs to accept unknown values.
 
+use crate::ProviderKind;
 use crate::connection::Selection;
 use crate::session_input::{Availability, InputKey, Receipt, SendInput};
 use crate::settings::{LocalChoice, Quality, Setting, Settings};
@@ -61,11 +62,63 @@ impl Client {
     }
 
     pub fn for_connection(selection: &Selection) -> Self {
-        match selection.source.provider() {
+        Self::subscription(selection.source.provider())
+    }
+
+    pub const fn subscription(provider: ProviderKind) -> Self {
+        match provider {
             crate::ProviderKind::Claude => Self::Claude,
             crate::ProviderKind::Codex => Self::Codex,
             crate::ProviderKind::Antigravity => Self::Antigravity,
         }
+    }
+}
+
+/// [prompt.default] [limit.other-client] Every subscription client appears
+/// once. A paid connection or an OpenCode model cannot occupy a position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "[ProviderKind; 3]")]
+pub struct SubscriptionOrder([ProviderKind; 3]);
+
+impl SubscriptionOrder {
+    pub const ALL: [Self; 6] = {
+        use ProviderKind::{Antigravity, Claude, Codex};
+        [
+            Self([Codex, Claude, Antigravity]),
+            Self([Codex, Antigravity, Claude]),
+            Self([Claude, Codex, Antigravity]),
+            Self([Claude, Antigravity, Codex]),
+            Self([Antigravity, Codex, Claude]),
+            Self([Antigravity, Claude, Codex]),
+        ]
+    };
+
+    pub fn clients(self) -> [Client; 3] {
+        self.0.map(Client::subscription)
+    }
+
+    pub fn position(self, client: ProviderKind) -> usize {
+        self.0
+            .iter()
+            .position(|&p| p == client)
+            .unwrap_or(self.0.len())
+    }
+}
+
+impl Default for SubscriptionOrder {
+    fn default() -> Self {
+        Self::ALL[0]
+    }
+}
+
+impl TryFrom<[ProviderKind; 3]> for SubscriptionOrder {
+    type Error = &'static str;
+
+    fn try_from(providers: [ProviderKind; 3]) -> Result<Self, Self::Error> {
+        Self::ALL
+            .into_iter()
+            .find(|order| order.0 == providers)
+            .ok_or("List each subscription client once.")
     }
 }
 
@@ -244,6 +297,8 @@ impl TryFrom<String> for OpenRouterModel {
 /// neither a credential nor proof that the person pressed Enter.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenRouterReview {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback: bool,
     pub model: OpenRouterModel,
     /// The login shell in Rex may have different defaults from Home.
     pub permissions: crate::session_approval::PermissionMode,
@@ -437,11 +492,33 @@ pub struct ProjectMatch {
     pub identity: String,
 }
 
+/// [limit.other-client] An amount to review, never permission to spend.
+pub const SUGGESTED_WEEKLY_USD: &str = "10";
+
+/// Only the local person sees these settings. Never send the connection
+/// identifier, account balance, or usage history to a picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaidFallback {
+    pub enabled: bool,
+    pub weekly: Option<String>,
+    pub revision: [u8; 32],
+}
+
+impl PaidFallback {
+    /// [limit.other-client] Prices in USD per million tokens. The screen,
+    /// stored consent, and request check must use the same ceilings.
+    pub const MAX_INPUT: &str = "1";
+    pub const MAX_OUTPUT: &str = "3";
+    pub const MODEL: &str = "Mistral 5 Flash";
+}
+
 /// The person's saved subscription choices, independent of the current offer.
 /// [prompt.default] A diagnostic never contains text from the configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Personal {
     pub home: Option<Client>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<SubscriptionOrder>,
     pub models: Vec<Family>,
     pub efforts: Vec<(Family, Effort)>,
     pub ultra: Vec<Family>,
@@ -452,6 +529,19 @@ pub struct Personal {
 }
 
 impl Personal {
+    /// Older settings name one client. Keep it first and use the usual
+    /// order for the other two.
+    pub fn subscription_order(&self) -> SubscriptionOrder {
+        self.order
+            .or_else(|| {
+                let first = self.home?;
+                SubscriptionOrder::ALL
+                    .into_iter()
+                    .find(|order| order.clients()[0] == first)
+            })
+            .unwrap_or_default()
+    }
+
     fn is_empty(&self) -> bool {
         self == &Self::default()
     }
@@ -460,6 +550,17 @@ impl Personal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DefaultEdit {
+    PaidFallback {
+        seen: PaidFallback,
+        enabled: bool,
+    },
+    WeeklyAllowance {
+        seen: PaidFallback,
+        amount: String,
+    },
+    Order {
+        order: SubscriptionOrder,
+    },
     Home {
         client: Option<Client>,
     },
@@ -491,6 +592,8 @@ pub enum DefaultEdit {
 /// What the board opens with. The person changes these with "Make default".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Choices {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid_fallback: Option<PaidFallback>,
     #[serde(default, skip_serializing_if = "Personal::is_empty")]
     pub personal: Personal,
     /// Only the part of each local connection that the person needs to choose a session.
@@ -1713,6 +1816,7 @@ impl Home {
             },
             models: Vec::new(),
             choices: Choices {
+                paid_fallback: None,
                 personal: Personal::default(),
                 connections: Vec::new(),
                 connection_projects: BTreeMap::new(),
@@ -1721,7 +1825,7 @@ impl Home {
                 projects: Vec::new(),
                 default: Choice {
                     openrouter_model: None,
-                    target: Target::Model(Family::Opus),
+                    target: Target::Model(Family::Astra),
                     effort: Some(Effort::Max),
                     ultra: false,
                     folder: None,
@@ -2526,7 +2630,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<HomeRequest>(line).unwrap(), start);
         let mut wanted = start;
         if let HomeRequest::Start { instead_of, .. } = &mut wanted {
-            *instead_of = Some(Home::empty().choices.default);
+            *instead_of = Some(Choice {
+                target: Target::Model(Family::Opus),
+                ..Home::empty().choices.default
+            });
         }
         let default = r#","instead_of":{"target":{"model":"opus"},"effort":"max"}}"#;
         let line = format!("{}{default}", line.strip_suffix('}').unwrap());

@@ -156,6 +156,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             opus: false,
             switch_logins: pool.allows_switch(&self.config, false),
             other_clients: pool.allows_switch(&self.config, true),
+            order: pool.order,
             // The daemon leaves out the resets that Vapor may not claim. A client that only
             // warns has refused nothing.
             claim_resets: self.on_claim_reset.is_some() && own_wait.is_some(),

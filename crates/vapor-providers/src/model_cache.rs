@@ -116,9 +116,9 @@ pub fn opencode(home: &Path) -> Vec<Family> {
     let mut families = Vec::new();
     if setup.and_then(|s| s.connection).is_some() {
         families.extend([
+            Family::Mistral,
             Family::Kimi,
             Family::Glm,
-            Family::Mistral,
             Family::OpenRouter,
         ]);
     }
@@ -716,11 +716,7 @@ fn mark(program: &Path) -> Option<String> {
 
 /// The client that a login belongs to.
 pub const fn client(kind: ProviderKind) -> Client {
-    match kind {
-        ProviderKind::Claude => Client::Claude,
-        ProviderKind::Codex => Client::Codex,
-        ProviderKind::Antigravity => Client::Antigravity,
-    }
+    Client::subscription(kind)
 }
 
 /// The exact name of a release, and its levels.
@@ -1292,6 +1288,17 @@ mod tests {
     }
 
     #[test]
+    fn opencode_offers_mistral_first_without_a_saved_choice() {
+        let place = Place::new();
+        let own = place.0.join(".local/share/vapor-opencode");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("allowance.json"), r#"{"connection":{}}"#).unwrap();
+        let offers = Lists::default().opencode_offers(&place.0, &id("opencode"));
+        assert_eq!(offers[0].family, Family::Mistral);
+        assert_eq!(offers[0].release, MISTRAL_FLASH.id);
+    }
+
+    #[test]
     fn opencode_preferences_order_only_models_the_wrapper_can_start() {
         let place = Place::new();
         let home = &place.0;
@@ -1346,7 +1353,7 @@ mod tests {
         assert!(rows()[4].release.is_empty());
         write(config, r#"{"model":"unfinished"#);
         write(state, "null");
-        assert_eq!(families(), [Kimi, Glm, Mistral, OpenRouter, Local]);
+        assert_eq!(families(), [Mistral, Kimi, Glm, OpenRouter, Local]);
     }
 
     #[test]
@@ -1398,9 +1405,9 @@ mod tests {
         assert_eq!(
             opencode(&place.0),
             [
+                Family::Mistral,
                 Family::Kimi,
                 Family::Glm,
-                Family::Mistral,
                 Family::OpenRouter,
                 Family::Local
             ]

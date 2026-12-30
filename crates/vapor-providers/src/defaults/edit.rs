@@ -18,6 +18,16 @@ fn fields(prefs: &Personal) -> [Fields; 2] {
     if let Some((name, _)) = CLIENTS.into_iter().find(|(_, c)| Some(*c) == prefs.home) {
         defaults.push(("home", quoted(name)));
     }
+    if let Some(order) = prefs.order {
+        let names = order.clients().map(|client| {
+            let (name, _) = CLIENTS
+                .into_iter()
+                .find(|(_, c)| *c == client)
+                .expect("every subscription has a settings key");
+            quoted(name)
+        });
+        defaults.push(("order", format!("[{}]", names.join(", "))));
+    }
     for (name, client) in CLIENTS {
         if let Some(&model) = prefs.models.iter().find(|f| f.client() == client) {
             defaults.push((name, quoted(model_name(model))));

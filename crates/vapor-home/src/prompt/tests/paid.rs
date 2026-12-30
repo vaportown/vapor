@@ -20,6 +20,7 @@ fn quote(selected: Selection, check: Check) -> Result<Preview, String> {
     assert!(!matches!(check, Check::Resolve(_)));
     Ok(Preview::Ready(Quote {
         review: OpenRouterReview {
+            fallback: selected.fallback,
             model: selected.model,
             terms: [13; 32],
             permissions: vapor_proto::session_approval::PermissionMode::Off,
@@ -147,6 +148,57 @@ fn tap(screen: &mut Screen, word: &str) -> Input {
             })
         })
         .unwrap_or_else(|| panic!("Missing {word}"))
+}
+
+// [limit.other-client] [prompt.start] A paid substitute uses the paid review path.
+#[test]
+fn paid_fallback_keeps_a_draft_when_a_subscription_recovers() {
+    for recovered in [false, true] {
+        let (updates, events) = channel();
+        let mut prompt = Prompt::default();
+        prompt.paid.source = Some((quote, updates));
+        let mut screen = Screen::new(with_prompt(prompt), None, None);
+        screen.clock(NOW, 0);
+        screen.resize(92, 24);
+        let mut home = sample();
+        home.choices.folders = vec!["/src/api".into()];
+        crate::sample::name_models(&mut home);
+        home.models
+            .iter_mut()
+            .flat_map(|r| &mut r.models)
+            .find(|m| m.family == Family::Mistral)
+            .unwrap()
+            .release = Some("mistralai/mistral-5-flash".into());
+        let mut choice = home.choices.default.clone();
+        choice.target = Target::Model(Family::Mistral);
+        choice.effort = None;
+        choice.ultra = false;
+        home.choices.instead = Some(vapor_proto::home::Instead {
+            choice,
+            why: "Subscriptions are full".into(),
+        });
+        screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))), 0);
+        screen.input(Input::Paste(WORK.into()), 100);
+        learned(&mut screen, &events, 500);
+        let text = draw(&mut screen);
+        assert!(text.contains("start paid"), "{text}");
+        if recovered {
+            home.choices.instead = None;
+            screen.daemon(FromDaemon::Event(HomeEvent::All(Box::new(home))), 800);
+            draw(&mut screen);
+        }
+        screen.input(enter(), 1_500);
+        let requests = starts(&mut screen);
+        if recovered {
+            assert!(requests.is_empty(), "{requests:?}");
+            assert!(draw(&mut screen).contains(WORK));
+        } else {
+            assert!(
+                matches!(requests.as_slice(), [(_, HomeRequest::StartOpenRouter {review:Some(review),..})] if review.fallback),
+                "{requests:?}"
+            );
+        }
+    }
 }
 
 // [screen.guard] [screen.widths] [screen.tap] [prompt.start]

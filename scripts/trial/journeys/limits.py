@@ -16,11 +16,13 @@ from journeys.usage import ROW
 WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", "five", 7200]]}
 
 
-def begin(home, *more, model="opus"):
+def begin(home, *more, model="opus", logins=None):
     """Rex, Vapor, and a session that will reach its limit, open in front of the person."""
     home.begin()
     for command in more:
         home.vapor(*command)
+    if logins is not None:
+        home.wait_for_logins(logins)
     home.plan(**WORK)
     me = home.screen()
     home.start_session("Fix the upload", model)
@@ -83,6 +85,20 @@ def other_client(home):
     home.check("Codex" in line, f"the line in the pane doesn't name the new client: {line}")
     me.sees("Codex")
     me.picture("after")
+
+
+@journey("limit.other-client", "limit.safe", limit=150)
+def preferred_client(home):
+    """Claude Code fills up. Both other subscriptions have room, and the saved order puts Antigravity next."""
+    for client in ("claude", "codex", "agy"):
+        home.login(client)
+    defaults = home.root / ".config/vapor/config.toml"
+    defaults.parent.mkdir(parents=True, exist_ok=True)
+    defaults.write_text('[defaults]\norder = ["claude", "agy", "codex"]\n')
+    me, first = begin(home, logins=3)
+    moved(home, first, "agy")
+    me.sees("Antigravity")
+    me.picture("preferred-client")
 
 
 def with_a_label(home, client, model):

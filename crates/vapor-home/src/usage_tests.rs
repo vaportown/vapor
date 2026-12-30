@@ -3913,6 +3913,107 @@ fn a_team_policy_closes_login_settings_and_rejects_old_taps() {
     assert!(!part.lines(&home, &pane).is_empty());
 }
 
+// [prompt.default] [screen.widths]
+#[test]
+fn new_sessions_lists_models_in_the_selected_subscription_order() {
+    use vapor_proto::home::SubscriptionOrder;
+    for order in SubscriptionOrder::ALL {
+        let mut home = crate::sample::quiet();
+        home.choices.personal.order = Some(order);
+        for width in [40, 80] {
+            let pane = cx(width);
+            let mut part = settings(&home, &pane);
+            press(&mut part, &home, &pane, &[Code::Char('n')]);
+            let shown = text(&part.lines(&home, &pane));
+            let rows: Vec<_> = shown
+                .lines()
+                .filter(|l| l.contains("Automatic · "))
+                .collect();
+            assert_eq!(rows.len(), 3, "{shown}");
+            for (row, client) in rows.iter().zip(order.clients()) {
+                assert!(row.contains(client.name()), "{order:?}\n{shown}");
+            }
+        }
+    }
+}
+
+// [limit.other-client] [screen.widths] [screen.guard]
+#[test]
+fn paid_fallback_and_weekly_allowance_have_independent_reviews() {
+    use vapor_proto::home::{DefaultEdit, PaidFallback};
+    for width in [40, 60, 80, 120] {
+        let pane = cx(width);
+        let mut home = busy();
+        let seen = PaidFallback {
+            enabled: false,
+            weekly: None,
+            revision: [3; 32],
+        };
+        home.choices.paid_fallback = Some(seen.clone());
+        let mut part = settings(&home, &pane);
+        press(&mut part, &home, &pane, &[Code::Char('n')]);
+        let click = |part: &mut Usage, label: &str| {
+            let lines = part.lines(&home, &pane);
+            let tap = lines
+                .iter()
+                .find(|l| l.text().contains(label) && l.tap.is_some())
+                .and_then(|l| l.tap.as_ref())
+                .unwrap_or_else(|| panic!("missing {label}\n{}", text(&lines)));
+            part.tap(tap, &home, &pane)
+        };
+        assert_eq!(click(&mut part, "Paid fallback"), Did::Done);
+        assert_eq!(click(&mut part, "On · Mistral"), Did::Done);
+        let terms = text(&part.lines(&home, &pane));
+        for word in ["$10", "OpenRouter", "automatically"] {
+            assert!(terms.contains(word), "{terms}");
+        }
+        let mut changed = home.clone();
+        changed.choices.paid_fallback.as_mut().unwrap().revision = [4; 32];
+        assert!(matches!(
+            press(&mut part, &changed, &pane, &[Code::Enter]),
+            Did::And(Then::Say(_))
+        ));
+        assert_eq!(click(&mut part, "On · Mistral"), Did::Done);
+        let request = asks(press(&mut part, &home, &pane, &[Code::Enter]));
+        assert!(matches!(
+            request,
+            HomeRequest::ChangeDefault {
+                edit: DefaultEdit::PaidFallback { enabled: true, .. },
+                ..
+            }
+        ));
+        assert_eq!(click(&mut part, "Weekly limit"), Did::Done);
+        // Neither an empty edit nor a mistyped amount may review a different cap.
+        for bad in ["0", "-5", "7..2", "2.121", "9999999999.991"] {
+            let keys = bad.chars().map(Code::Char).collect::<Vec<_>>();
+            press(&mut part, &home, &pane, &keys);
+            assert!(
+                matches!(
+                    press(&mut part, &home, &pane, &[Code::Enter]),
+                    Did::And(Then::Say(_))
+                ),
+                "{bad}"
+            );
+            press(&mut part, &home, &pane, &vec![Code::Backspace; keys.len()]);
+            assert!(matches!(
+                press(&mut part, &home, &pane, &[Code::Enter]),
+                Did::And(Then::Say(_))
+            ));
+        }
+        let keys: Vec<_> = "7.25"
+            .chars()
+            .map(Code::Char)
+            .chain([Code::Enter])
+            .collect();
+        assert_eq!(press(&mut part, &home, &pane, &keys), Did::Done);
+        assert!(text(&part.lines(&home, &pane)).contains("$7.25"));
+        let request = asks(press(&mut part, &home, &pane, &[Code::Enter]));
+        assert!(
+            matches!(request,HomeRequest::ChangeDefault {edit:DefaultEdit::WeeklyAllowance {amount,seen:before},..} if amount=="7.25" && before==seen)
+        );
+    }
+}
+
 // [settings.now] [prompt.default] [screen.widths]
 #[test]
 fn home_and_each_subscription_have_independent_choices() {
@@ -3940,7 +4041,7 @@ fn home_and_each_subscription_have_independent_choices() {
             .find(|l| l.contains("Home starts with"))
             .unwrap();
         assert!(
-            home_row.contains("Automatic") && home_row.contains("Claude"),
+            home_row.contains("Claude") && shown.contains("Antigravity"),
             "{shown}"
         );
         for word in [
@@ -3958,9 +4059,9 @@ fn home_and_each_subscription_have_independent_choices() {
         };
         click(&mut part, "Home starts with");
         assert_eq!(
-            asks(click(&mut part, "Codex")),
-            change(DefaultEdit::Home {
-                client: Some(Client::Codex)
+            asks(click(&mut part, "Codex → Claude → Antigravity")),
+            change(DefaultEdit::Order {
+                order: Default::default()
             })
         );
         click(&mut part, "Claude Code");
@@ -3974,7 +4075,7 @@ fn home_and_each_subscription_have_independent_choices() {
                 previous: None
             })
         );
-        click(&mut part, "Codex");
+        click(&mut part, "Sol");
         let automatic = asks(click(&mut part, "Automatic"));
         assert_eq!(
             automatic,
@@ -4063,7 +4164,7 @@ fn the_subscription_hint_never_promises_a_substitute_for_a_saved_model() {
     let key = part
         .lines(&home, &pane)
         .into_iter()
-        .find(|row| row.text().contains("Codex"))
+        .find(|row| row.text().trim_start().starts_with("Codex"))
         .unwrap()
         .tap
         .unwrap();

@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
+use vapor_proto::home::PaidFallback;
 
 const SCALE: u64 = 1_000_000_000;
 
@@ -24,19 +25,7 @@ impl Usd {
 
     /// Amounts typed by a person have at most two decimal places.
     pub fn budget(raw: &str) -> Option<Self> {
-        let raw = raw.strip_prefix('$').unwrap_or(raw);
-        let (whole, cents) = raw.split_once('.').unwrap_or((raw, "00"));
-        if whole.is_empty()
-            || whole.len() > 10
-            || !(1..=2).contains(&cents.len())
-            || !whole
-                .bytes()
-                .chain(cents.bytes())
-                .all(|x| x.is_ascii_digit())
-        {
-            return None;
-        }
-        Self::parse(raw, false).filter(|v| *v > Self::ZERO)
+        Self::parse(vapor_core::choice::weekly_usd(raw)?, false)
     }
 
     /// Parse API decimals, including scientific notation. Costs round up and
@@ -216,6 +205,26 @@ pub struct Receipt {
     pub generation: Option<String>,
 }
 
+/// [limit.other-client] A different release or price ceiling needs a new
+/// decision, even if the person's weekly limit has not changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Consent {
+    release: String,
+    input_per_million: String,
+    output_per_million: String,
+}
+
+impl Consent {
+    pub(super) fn current() -> Self {
+        Self {
+            release: super::routing::MISTRAL_FLASH.canonical.into(),
+            input_per_million: PaidFallback::MAX_INPUT.into(),
+            output_per_million: PaidFallback::MAX_OUTPUT.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ledger {
@@ -224,6 +233,9 @@ pub struct Ledger {
     next: u64,
     pub connection: Option<String>,
     pub limit: Option<Usd>,
+    /// An untouched allowance stays readable by older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback: Option<Consent>,
     pub spent: Usd,
     pub pending: Option<Hold>,
     pub last: Option<Receipt>,
@@ -238,6 +250,7 @@ impl Default for Ledger {
             next: 1,
             connection: None,
             limit: None,
+            fallback: None,
             spent: Usd::ZERO,
             pending: None,
             last: None,
@@ -254,6 +267,47 @@ pub const EXHAUSTED: &str =
     "This request would exceed the available credits or allowance. Run vapor opencode usage.";
 
 impl Ledger {
+    pub fn set_limit(&mut self, limit: Option<Usd>) {
+        self.limit = limit;
+        if limit.is_none() {
+            self.fallback = None;
+        }
+    }
+
+    pub fn set_fallback(&mut self, enabled: bool) -> Result<(), &'static str> {
+        if enabled {
+            if self.connection.is_none() || self.limit.is_none_or(|limit| limit == Usd::ZERO) {
+                return Err("Connect OpenRouter and set a weekly limit first.");
+            }
+            if self.pending.is_some() {
+                return Err(PENDING);
+            }
+            if self.paused {
+                return Err(PAUSED);
+            }
+        }
+        self.fallback = enabled.then(Consent::current);
+        Ok(())
+    }
+
+    pub fn fallback_enabled(&self) -> bool {
+        self.connection.is_some()
+            && self.limit.is_some_and(|limit| limit > Usd::ZERO)
+            && self
+                .fallback
+                .as_ref()
+                .is_some_and(|terms| *terms == Consent::current())
+    }
+
+    pub fn may_fallback(&self) -> bool {
+        self.fallback_enabled()
+            && !self.paused
+            && self.pending.is_none()
+            && self
+                .remaining(Usd::ZERO)
+                .is_some_and(|left| left > Usd::ZERO)
+    }
+
     /// A rollover cannot discard the last unconfirmed debit.
     pub fn advance(&mut self, now: u64) -> Result<(), &'static str> {
         if self.version != 1
@@ -367,6 +421,45 @@ impl Ledger {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn paying_for_a_handoff_takes_a_separate_choice_and_a_weekly_limit() {
+        let mut ledger = Ledger::default();
+        let old = serde_json::to_value(&ledger).unwrap();
+        assert!(old.get("fallback").is_none());
+        ledger.connection = Some("af".repeat(16));
+        let cap = Usd::budget("7.25").unwrap();
+        ledger.set_limit(Some(cap));
+        assert!(!ledger.may_fallback());
+        ledger.set_fallback(true).unwrap();
+        assert!(ledger.may_fallback());
+        assert_eq!(ledger.limit, Some(cap));
+        let mut saved: Ledger =
+            serde_json::from_value(serde_json::to_value(&ledger).unwrap()).unwrap();
+        assert!(saved.may_fallback());
+        // The weekly allowance doesn't authorize a different model or prices.
+        for field in ["release", "input_per_million", "output_per_million"] {
+            let mut different = serde_json::to_value(&saved).unwrap();
+            different["fallback"][field] = Value::String("changed".into());
+            let changed: Ledger = serde_json::from_value(different).unwrap();
+            assert!(!changed.fallback_enabled());
+            assert_eq!(changed.limit, Some(cap));
+        }
+        saved.paused = true;
+        assert!(!saved.may_fallback());
+        saved.paused = false;
+        saved.spent = cap;
+        assert!(!saved.may_fallback());
+        saved.set_limit(None);
+        assert!(!saved.fallback_enabled());
+        saved.set_limit(Some(cap));
+        assert!(!saved.fallback_enabled());
+        ledger.set_fallback(false).unwrap();
+        assert!(!ledger.may_fallback());
+        assert_eq!(ledger.limit, Some(cap));
+        ledger.set_limit(None);
+        assert!(ledger.set_fallback(true).is_err());
+    }
 
     #[test]
     fn amounts_and_utc_boundary() {

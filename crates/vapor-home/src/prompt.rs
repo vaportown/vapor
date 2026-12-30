@@ -1191,6 +1191,18 @@ impl Prompt {
         }
         let why = picker::refusal(&self.pick, home, cx);
         let paid = self.paid_choice(&choice, home).filter(|_| why.is_none());
+        // [limit.other-client] A draft keeps its model. A withdrawn substitute
+        // cannot fall through to a regular start or use an earlier quote.
+        let fallback = self.pick.instead(home).is_some()
+            && matches!(choice.target, Target::Model(f) if f.client() == vapor_proto::home::Client::OpenCode);
+        if fallback && paid.is_none() || review.as_ref().is_some_and(|r| r.fallback != fallback) {
+            self.say(
+                Tone::Low,
+                "Paid fallback changed. Press Tab to choose a model.",
+                0,
+            );
+            return Did::Done;
+        }
         // Another Enter answers the question about a name, so what the choice lacks comes first.
         let lacks = matches!(
             paid,
@@ -1924,8 +1936,8 @@ impl Part for Prompt {
     }
 
     fn foot(&self, home: &Home, cx: &Cx) -> Foot {
-        if self.review.is_some() {
-            return Review::foot(cx);
+        if let Some(review) = &self.review {
+            return review.foot(cx);
         }
         if let Under::OpenRouter(search, _) = &self.under {
             return search.foot(cx);
@@ -3538,7 +3550,7 @@ Claude A   1 session                    resets Mon 7pm   71%
             ("@n enter enter", "Neon xhigh"),
             ("@a enter enter", "Astra persistent"),
             ("@c enter enter", "Carbon high"),
-            ("@opencode enter", "Kimi"),
+            ("@opencode enter", "Mistral"),
             ("@f enter enter", "Fable max"),
             ("@h enter enter", "Helium xhigh"),
             ("@k enter enter", "Kimi"),

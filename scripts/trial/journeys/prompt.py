@@ -20,7 +20,7 @@ def models(home):
     for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
         prompt = f"Write a {client} note"
         me.type(prompt)
-        me.sees(prompt, "· Opus", "· max")  # The choice of the last one was for that one alone.
+        me.sees(prompt, "· Astra", "· max")  # The choice of the last one was for that one alone.
         me.key("tab")
         me.sees("MODELS", "Opus", "Astra", "Neon", "Mission", "EFFORT")
         me.picture(f"models-{client}")
@@ -101,8 +101,9 @@ def names(home):
     me.sees("@notes/upload-plan.md")
     me.picture("files")
     me.key("tab", "enter")  # The file stays in the prompt, and the second key starts it.
-    me.sees("Started Opus")
+    me.sees("Started Astra")
     new = home.client("Follow")
+    home.check(new["client"] == "codex", "the one-off model changed the next session")
     home.check(new["first"] == "Follow @notes/upload-plan.md", f"the client got “{new['first']}”")
 
 
@@ -177,7 +178,7 @@ def speak(home):
 
 @journey("prompt.default", "prompt.start", "screen.restart", limit=150, new=True)
 def start_with_astra(home):
-    """Save a Codex model and choose Codex for Home. Start Claude once, reopen Home, and send the next prompt to Astra."""
+    """Change the subscription order, start Claude once, and reopen Home with Astra."""
     home.login("claude")
     home.login("codex")
     home.window = (80, 40)
@@ -185,6 +186,13 @@ def start_with_astra(home):
     home.wait_for_logins(2)
     me = home.screen()
     me.size(*home.window)
+    me.sees("· Astra")
+    me.key("f4", "n")
+    me.tap("Home starts with")
+    me.sees("Default subscription order", "Other orders")
+    me.tap("Claude → Codex → Antigravity")
+    me.sees("Subscription order saved")
+    me.key("esc", "esc")
     me.sees("· Opus")
     me.key("tab")
     me.sees("MODELS", "Astra")
@@ -196,11 +204,11 @@ def start_with_astra(home):
     me.key("esc", "f4")
     me.sees("New sessions")
     me.key("n")
-    me.sees("Home starts with", "Automatic", "Claude")
+    me.sees("Home starts with", "Claude → Codex → Antigravity")
     me.tap("Home starts with", row=-1)
     me.sees("HOME STARTS WITH", "( ) Codex")
-    me.tap("Codex", row=-1)
-    me.sees("Home starts with Codex")
+    me.tap("Codex → Claude → Antigravity")
+    me.sees("Subscription order saved")
     me.picture("changed")
     me.key("esc", "esc")
     me.sees("· Astra")
@@ -227,29 +235,32 @@ def start_with_astra(home):
 @journey("prompt.default", limit=120)
 def stands_in(home):
     """The default has no room. The prompt names an equal model on another client and says why, and Enter starts that one."""
-    home.login("claude", five=100, five_resets=1.5)
-    home.login("codex")
+    home.login("codex", five=100, five_resets=1.5)
+    home.login("claude")
+    home.login("agy")
     home.begin()
+    home.wait_for_logins(3)
     me = home.screen()
-    me.sees("· Astra", "Claude is full until")  # The client name can be an icon. Check the client that starts below.
+    me.sees("· Opus", "Codex is full until")
     me.picture("stands-in")
     me.type("Fix the upload")
     me.key("enter")
-    me.sees("Started Astra")
+    me.sees("Started Opus")
     new = home.client("Fix the upload")
     got = choice(new["args"])
-    home.check(new["client"] == "codex" and "astra" in str(got[0]), f"Astra started {new['client']} with {got}")
+    home.check(new["client"] == "claude" and "opus" in str(got[0]), f"Opus started {new['client']} with {got}")
 
 
 @journey("prompt.default", limit=100)
 def stays(home):
     """With "Switch logins" off, nothing stands in for a default without room. It says so, and Enter starts nothing."""
-    home.login("claude", five=100, five_resets=1.5)
-    home.login("codex")
+    home.login("codex", five=100, five_resets=1.5)
+    home.login("claude")
     home.begin()
+    home.wait_for_logins(2)
     home.vapor("settings", "switch-logins", "off")
     me = home.screen()
-    me.sees("· Opus ·", "back at")
+    me.sees("· Astra", "back at")
     me.picture("stays")
     me.type("Fix the upload")
     me.key("enter")

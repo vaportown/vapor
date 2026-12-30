@@ -3041,6 +3041,7 @@ mod reviewed_openrouter {
                 ultra: false,
             },
             review: Some(OpenRouterReview {
+                fallback: false,
                 model,
                 terms: [7; 32],
                 permissions: vapor_proto::session_approval::PermissionMode::Review,
@@ -3076,6 +3077,75 @@ mod reviewed_openrouter {
         send(app, body, Some(Peer::Process(std::process::id())), "person")
             .await
             .unwrap()
+    }
+
+    // [screen.person-only] [limit.other-client] Changing future paid starts
+    // requires the same local connection as reviewing a single paid start.
+    #[tokio::test]
+    async fn paid_fallback_requires_the_persons_screen_and_current_terms() {
+        use vapor_proto::home::DefaultEdit;
+        use vapor_providers::opencode::wallet::Wallet;
+        let fake = FakeRex::new();
+        let state = fake.daemon();
+        state.set_local_token("person".into());
+        let app = crate::http::router(state.clone());
+        let home = state.clients_home().unwrap();
+        let root = home.join(".local/share/vapor-opencode");
+        vapor_os::private_file::create_dir(&root, true).unwrap();
+        let wallet = Wallet::inspect(&root).unwrap();
+        wallet
+            .update(|ledger| {
+                ledger.connection = Some("ab".repeat(16));
+                Ok(())
+            })
+            .unwrap();
+        let current = || wallet.snapshot().unwrap().settings().unwrap();
+        let body = |edit| {
+            json!(HomeRequest::ChangeDefault {
+                revision: String::new(),
+                edit
+            })
+        };
+        let opt_in = body(DefaultEdit::PaidFallback {
+            seen: current(),
+            enabled: true,
+        });
+        let change = body(DefaultEdit::WeeklyAllowance {
+            seen: current(),
+            amount: "4".into(),
+        });
+        let (_, session) = state.tokens().issue("agent", "report").unwrap().unwrap();
+        for request in [&opt_in, &change] {
+            for peer in [None, Some(Peer::Unknown)] {
+                assert_eq!(
+                    send(&app, request, peer, "person").await,
+                    Err(StatusCode::FORBIDDEN)
+                );
+            }
+            assert_eq!(
+                send(&app, request, Some(Peer::Process(1)), &session).await,
+                Err(StatusCode::FORBIDDEN)
+            );
+            let replay = serde_json::from_value(request.clone()).unwrap();
+            assert!(matches!(
+                crate::home::carry_out(&state, replay).await,
+                HomeReply::Refused { .. }
+            ));
+        }
+        assert!(!current().enabled);
+        assert_eq!(enter(&app, &change).await, HomeReply::Done);
+        assert!(matches!(
+            enter(&app, &opt_in).await,
+            HomeReply::Refused { .. }
+        ));
+        assert!(!current().enabled);
+        let allow = body(DefaultEdit::PaidFallback {
+            seen: current(),
+            enabled: true,
+        });
+        assert_eq!(enter(&app, &allow).await, HomeReply::Done);
+        assert!(current().enabled);
+        assert_eq!(current().weekly.as_deref(), Some("$4.00"));
     }
 
     // [screen.person-only] [prompt.start] A lost reply can only recover the original start.
@@ -3495,6 +3565,13 @@ async fn missing_offers_leave_the_saved_family_intact_and_reject_stale_edits() {
     }
     let bad = "[defaults]\ncodex='opus'\nclaude='sonnet'\n";
     fs::write(&config, bad).unwrap();
+    let choices = models::choices(&state);
+    assert!(choices.personal.problems.contains_key(&Client::Codex));
+    assert_eq!(choices.default.target, Target::Model(Family::Astra));
+    assert!(choices.personal.models.contains(&Family::Sonnet));
+    assert_eq!(fs::read_to_string(&config).unwrap(), bad);
+    let bad = format!("{bad}home='claude'\n");
+    fs::write(&config, &bad).unwrap();
     let choices = models::choices(&state);
     assert!(choices.personal.problems.contains_key(&Client::Codex));
     assert_eq!(choices.default.target, Target::Model(Family::Sonnet));

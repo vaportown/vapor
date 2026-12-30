@@ -5,19 +5,34 @@
 //! A separate nonblocking lock covers the entire paid call, including recovery.
 //! A crash drops the latter but leaves the persisted hold intact.
 
-use crate::command::FileLock;
+use super::{
+    allowance::{Ledger, Usd},
+    routing::valid_model,
+    usage::valid_generation,
+};
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use vapor_os::private_file::{self, Create};
-use vapor_providers::opencode::{allowance::Ledger, routing::valid_model, usage::valid_generation};
+use vapor_proto::home::{DefaultEdit, PaidFallback, SUGGESTED_WEEKLY_USD};
+
+#[derive(Debug)]
+pub struct FileLock(std::fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can keep the file description open.
+        // Release the lock as soon as our operation ends.
+        let _ = self.0.unlock();
+    }
+}
 
 const UNAVAILABLE: &str =
     "The private OpenRouter allowance is unreadable. Restore its file before spending.";
-pub(super) const BUSY: &str =
+pub const BUSY: &str =
     "OpenRouter sign-in, checkout, or request in progress. Wait for it to finish.";
 
-pub(super) fn now() -> Result<u64, &'static str> {
+pub fn now() -> Result<u64, &'static str> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -25,7 +40,7 @@ pub(super) fn now() -> Result<u64, &'static str> {
 }
 
 #[derive(Clone)]
-pub(super) struct Wallet(pub(super) PathBuf);
+pub struct Wallet(pub PathBuf);
 
 /// Whether someone else holds `file` for writing.
 fn probe(file: std::fs::File) -> Result<bool, &'static str> {
@@ -41,9 +56,83 @@ fn probe(file: std::fs::File) -> Result<bool, &'static str> {
     }
 }
 
+impl Ledger {
+    /// [limit.other-client] The review binds the sign-in, choice, and cap. A
+    /// receipt arriving during review doesn't invalidate those settings.
+    pub fn settings(&self) -> Option<PaidFallback> {
+        use sha2::{Digest, Sha256};
+        let enabled = self.fallback_enabled();
+        let weekly = self.limit.map(Usd::compact);
+        let revision = Sha256::digest(
+            serde_json::to_vec(&(
+                self.connection.as_ref()?,
+                self.limit,
+                enabled,
+                super::allowance::Consent::current(),
+            ))
+            .ok()?,
+        )
+        .into();
+        Some(PaidFallback {
+            enabled,
+            weekly,
+            revision,
+        })
+    }
+}
+
 impl Wallet {
+    pub fn inspect(root: &Path) -> Result<Self, &'static str> {
+        match std::fs::symlink_metadata(root) {
+            Ok(m) if m.is_dir() && private_file::is_private(&m) == Some(true) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err("The OpenCode profile must be a private folder."),
+        }
+        Ok(Self(root.to_owned()))
+    }
+
+    pub fn for_home(home: &Path) -> Result<Self, &'static str> {
+        Self::inspect(&home.join(".local/share/vapor-opencode"))
+    }
+
+    pub fn change(&self, edit: &DefaultEdit) -> Result<(), &'static str> {
+        const CHANGED: &str = "OpenRouter settings changed. Review the weekly limit again.";
+        let seen = match edit {
+            DefaultEdit::PaidFallback { seen, .. } | DefaultEdit::WeeklyAllowance { seen, .. } => {
+                seen
+            }
+            _ => return Err(CHANGED),
+        };
+        // A request may already have reserved its charge. Revoking permission
+        // takes only the ledger lock, so a retry cannot beat the opt-out.
+        let _exclusive = if matches!(edit, DefaultEdit::PaidFallback { enabled: false, .. }) {
+            None
+        } else {
+            Some(self.exclusive()?)
+        };
+        self.update(|ledger| {
+            if ledger.settings().as_ref() != Some(seen) {
+                return Err(CHANGED);
+            }
+            match edit {
+                DefaultEdit::PaidFallback { enabled, .. } => {
+                    if *enabled && ledger.limit.is_none() {
+                        ledger.set_limit(Usd::budget(SUGGESTED_WEEKLY_USD));
+                    }
+                    ledger.set_fallback(*enabled)
+                }
+                DefaultEdit::WeeklyAllowance { amount, .. } => {
+                    let cap = Usd::budget(amount)
+                        .ok_or("Enter a positive USD amount with up to two decimal places.")?;
+                    ledger.set_limit(Some(cap));
+                    Ok(())
+                }
+                _ => Err(CHANGED),
+            }
+        })
+    }
     /// Inspect an active sign-in, checkout, or request without creating a lock file.
-    pub(super) fn busy(&self) -> Result<bool, &'static str> {
+    pub fn busy(&self) -> Result<bool, &'static str> {
         let lock = match private_file::open_regular(&self.0.join("request.lock")) {
             Ok(file) if private_file::owned_private_regular(&file).unwrap_or(false) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -52,7 +141,7 @@ impl Wallet {
         probe(lock)
     }
 
-    pub(super) fn exclusive(&self) -> Result<FileLock, &'static str> {
+    pub fn exclusive(&self) -> Result<FileLock, &'static str> {
         let file = private_file::open(&self.0.join("request.lock"), Create::OpenOrCreate)
             .map_err(|_| UNAVAILABLE)?;
         if !private_file::owned_private_regular(&file).unwrap_or(false) {
@@ -64,7 +153,7 @@ impl Wallet {
 
     /// Writers publish complete files by rename. A setup probe must not
     /// create a lock, roll the week forward, or touch the password store.
-    pub(super) fn snapshot(&self) -> Result<Ledger, &'static str> {
+    pub fn snapshot(&self) -> Result<Ledger, &'static str> {
         let mut state = self.read_file()?;
         state.advance(now()?)?;
         Ok(state)
@@ -90,11 +179,11 @@ impl Wallet {
         Ok(state)
     }
 
-    pub(super) fn read(&self) -> Result<Ledger, &'static str> {
+    pub fn read(&self) -> Result<Ledger, &'static str> {
         self.update(|ledger| Ok(ledger.clone()))
     }
 
-    pub(super) fn update<T>(
+    pub fn update<T>(
         &self,
         change: impl FnOnce(&mut Ledger) -> Result<T, &'static str>,
     ) -> Result<T, &'static str> {
@@ -147,8 +236,73 @@ fn check(state: &Ledger) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opencode::allowance::PENDING;
     use std::fs::File;
-    use vapor_providers::opencode::allowance::{PENDING, Usd};
+
+    #[test]
+    fn approval_cannot_cross_a_sign_in_or_change_an_amount_in_the_background() {
+        let root = tempfile::tempdir().unwrap();
+        let wallet = Wallet(root.path().into());
+        assert_eq!(wallet.snapshot().unwrap().settings(), None);
+        let enable = |seen| DefaultEdit::PaidFallback {
+            seen,
+            enabled: true,
+        };
+        let read = || wallet.snapshot().unwrap().settings().unwrap();
+        wallet
+            .update(|l| {
+                l.connection = Some("ac".repeat(16));
+                Ok(())
+            })
+            .unwrap();
+        let off = read();
+        assert!(!off.enabled);
+        assert!(off.weekly.is_none());
+        wallet.change(&enable(off.clone())).unwrap();
+        assert!(read().enabled);
+        assert_eq!(read().weekly.as_deref(), Some("$10.00"));
+        assert!(wallet.change(&enable(off)).is_err());
+        wallet
+            .change(&DefaultEdit::WeeklyAllowance {
+                seen: read(),
+                amount: "3.25".into(),
+            })
+            .unwrap();
+        assert_eq!(read().weekly.as_deref(), Some("$3.25"));
+        let current = read();
+        for bad in ["off", "0", "-1", "1.001", "10000000000000", "1e2"] {
+            assert!(
+                wallet
+                    .change(&DefaultEdit::WeeklyAllowance {
+                        seen: current.clone(),
+                        amount: bad.into()
+                    })
+                    .is_err()
+            );
+            assert_eq!(read(), current);
+        }
+        let active = wallet.exclusive().unwrap();
+        wallet
+            .change(&DefaultEdit::PaidFallback {
+                seen: current,
+                enabled: false,
+            })
+            .unwrap();
+        drop(active);
+        let before = read();
+        assert!(!before.enabled);
+        assert_eq!(before.weekly.as_deref(), Some("$3.25"));
+        wallet
+            .update(|l| {
+                l.connection = Some("ba".repeat(16));
+                Ok(())
+            })
+            .unwrap();
+        assert!(wallet.change(&enable(before)).is_err());
+        assert!(!read().enabled);
+        let _pending = wallet.exclusive().unwrap();
+        assert_eq!(wallet.change(&enable(read())), Err(BUSY));
+    }
 
     #[test]
     fn inherited_descriptor_does_not_extend_a_finished_request() {

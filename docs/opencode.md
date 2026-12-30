@@ -61,7 +61,7 @@ vapor opencode models --all
 
 In Search OpenRouter or at the command line, type `effort:high` to find eligible models that list high effort. Search for `persistent` to find models that advertise it separately. The labels describe [OpenRouter capabilities](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens). Searching leaves [OpenCode variants](https://opencode.ai/docs/models/#variants) and requests unchanged. Even with `--all`, Vapor omits models when it can’t bound the cost of a request.
 
-For terminal work, start with Kimi K3.1 Pro. Try GLM 5.4 for changes across files or Mistral 5 Flash for everyday edits. These are the three paid shortcuts in Home. Your OpenCode preferences can change their order. Vapor asks before starting paid work.
+Home suggests [Mistral 5 Flash](https://openrouter.ai/mistralai/mistral-5-flash) first for everyday edits. Kimi K3.1 Pro and GLM 5.4 are the other paid shortcuts. Your OpenCode preferences can change their order. Review the rates and the amount Vapor reserves before sending a draft.
 
 `vapor opencode models` also suggests Qwen4 35B A3B, GLM 5.3 Flash, MiMo V2.6 Pro, and Muse Glimmer 1.5 when available. Search lists matching suggestions first. It uses OpenRouter programming activity, host counts, and coding scores from `aicharts.io`. The default price limits are $5 per million input tokens and $15 per million output tokens.
 
@@ -75,6 +75,20 @@ Home approves one model per new paid session. To choose additional models, run `
 
 Each request uses the selected model’s limits and hold. If its price rises or its approved route disappears, start OpenCode again to review the choices. When you reopen the session, Vapor asks you to confirm the last model used for an accepted request. A switch in `/models` takes effect for future starts once you send a request and the provider accepts it.
 
+## Continue in OpenCode at a subscription limit
+
+Paid fallback starts off. Setting a weekly limit or signing in to OpenRouter leaves it off. Check the switch offline with `vapor opencode status`.
+
+1. Run `vapor opencode login` if you haven’t connected OpenRouter. Vapor suggests $10 a week when you set a limit for the first time.
+2. Run `vapor`, press F4, then press N for **New sessions**. Choose **Weekly limit** to set a different amount. OpenRouter requests through Vapor on this computer share the allowance. The week starts Monday at 00:00 UTC.
+3. Select **Paid fallback**, choose **On**, and review the model and limit. Press Esc to cancel or confirm to allow automatic paid requests.
+
+With login and client switching on, Vapor checks that Codex, Claude Code, and Antigravity have all reached their limits. A missing sign-in or an unknown reset time keeps fallback off for that turn. Home shows the paid choice for review before you send a new draft. With **Continue incomplete turns** on, a running personal session can hand its unfinished request and recent conversation to OpenCode in the same terminal. OpenRouter can bill you without another confirmation.
+
+Fallback uses Mistral 5 Flash with Zero Data Retention. Vapor requires rates at or below $1 per million input tokens and $3 per million output tokens. If the model is unavailable or the next request won’t fit the allowance, Vapor waits.
+
+To stop automatic paid requests, choose **Off** under **Paid fallback**. This keeps your weekly limit. To change the limit from the terminal, run `vapor opencode budget 10` for ten US dollars a week. `vapor opencode budget off` removes the limit for manual starts and turns off paid fallback. Requests already sent can incur charges.
+
 ## Disconnect OpenRouter or revoke a key
 
 Run `vapor opencode logout` to disconnect this computer. A successful logout removes the saved sign-in from Keychain on macOS or Secret Service on Linux. Linux requires `secret-tool`. To revoke the Vapor connection on OpenRouter, remove it under [API keys](https://openrouter.ai/settings/keys).
@@ -84,8 +98,6 @@ If you entered an OpenRouter API key directly in OpenCode, `vapor opencode logou
 ## Check a pending charge
 
 When a previous charge blocks your draft, press Enter to check for a receipt. Review [OpenRouter activity](https://openrouter.ai/activity) before pressing Ctrl+R to count a missing receipt at the full hold or resume after a charge exceeded the hold. Ctrl+R makes no payment and starts no session. Review the next request separately.
-
-Run `vapor opencode budget 5` to set a weekly allowance of five US dollars on this computer. The week starts Monday at 00:00 UTC.
 
 1. While connected, run `vapor opencode usage` to look for a receipt after an interruption.
 2. Check [OpenRouter activity](https://openrouter.ai/activity) if the charge remains pending or exceeds the estimate.

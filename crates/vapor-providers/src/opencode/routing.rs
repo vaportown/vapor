@@ -7,6 +7,7 @@
 use super::{allowance::Usd, request::Review};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use vapor_proto::home::PaidFallback;
 
 pub const CONTEXT: u64 = 65_536;
 pub const OUTPUT: u64 = 4_096;
@@ -58,9 +59,9 @@ pub(crate) const GLM_5_4: Reviewed = Reviewed {
     inherit_approvals: true,
 };
 
-pub(crate) const MISTRAL_FLASH: Reviewed = Reviewed {
+pub const MISTRAL_FLASH: Reviewed = Reviewed {
     id: "mistralai/mistral-5-flash",
-    name: "Mistral 5 Flash",
+    name: PaidFallback::MODEL,
     canonical: "mistralai/mistral-5-flash-20261217",
     tier: Tier::Daily,
     note: "everyday edits",
@@ -78,9 +79,9 @@ pub const GLIMMER: Reviewed = Reviewed {
 
 // [prompt.models] Start with the three Home shortcuts. An unavailable release drops out.
 pub const REVIEWED: [Reviewed; 7] = [
+    MISTRAL_FLASH,
     KIMI_PRO,
     GLM_5_4,
-    MISTRAL_FLASH,
     Reviewed {
         id: "qwen/qwen4-35b-a3b",
         name: "Qwen4 35B A3B",
@@ -466,6 +467,18 @@ impl Offer {
         REVIEWED
             .iter()
             .find(|model| self.id == model.id && self.canonical == model.canonical)
+    }
+
+    /// [limit.other-client] A catalog change cannot silently select a different
+    /// release, raise the allowed rates, or relax the retention policy.
+    pub fn allows_fallback(&self) -> bool {
+        self.zdr
+            && self
+                .reviewed()
+                .is_some_and(|model| model.id == MISTRAL_FLASH.id)
+            && Usd::per_million_limit(PaidFallback::MAX_INPUT).is_some_and(|max| self.input <= max)
+            && Usd::per_million_limit(PaidFallback::MAX_OUTPUT)
+                .is_some_and(|max| self.output <= max)
     }
 
     pub fn recognizes(&self, model: &str) -> bool {

@@ -19,6 +19,7 @@ mod inbox_recipient;
 use inbox_recipient::InboxRecipient;
 pub(crate) use inbox_recipient::InboxWatch;
 mod input;
+mod paid_fallback;
 use input::{HostInputQueue, InputProgress, InputRouter, MenuSelection};
 mod limit;
 mod limit_record;
@@ -3452,6 +3453,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     /// Reads the report roles this wrapper holds, for handing the session to a newer
     /// release. `None` keeps the session on this release.
     report_carry: Option<ReportCarrySource>,
+    paid: Option<paid_fallback::Route>,
 }
 
 /// Reads the daemon roles a wrapper holds, for the release it hands its session to.
@@ -3536,6 +3538,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             signed_out_claude: RefCell::new(Vec::new()),
             handover: None,
             report_carry: None,
+            paid: None,
         }
     }
 
@@ -3911,7 +3914,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             self.size_source = Some(Arc::new(host_tty::current_size));
         }
 
-        let host_in = HostInputQueue::read_from(|pass_on| {
+        let reader = self.paid.as_mut().and_then(|route| route.reader());
+        let host_in = HostInputQueue::read_from(move |pass_on| {
+            if let Some(reader) = reader {
+                return reader.run(pass_on);
+            }
             let mut stdin = io::stdin();
             let mut buf = [0u8; 1024];
             while let Ok(n @ 1..) = stdin.read(&mut buf)
@@ -5750,6 +5757,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 self.switch_misses.borrow_mut().clear();
                 self.tried.take();
+                let before_paid = BeforeSwap::new(&active);
                 let (outcome, delivery, before_lease) = if self.own_ready(Instant::now()) {
                     emit_osc_force(
                         &mut host_out,
@@ -5794,6 +5802,26 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     )?
                 };
 
+                if outcome == WalkOutcome::Exhausted
+                    && matches!(delivery, SwitchDelivery::Other)
+                    && !login_blocked
+                    && !advisory_only
+                    && turns.retry
+                    && turns.handoff
+                    && !self.own_ready(Instant::now())
+                    && rotation.queued_prompts().is_empty()
+                    && self.continue_in_opencode(
+                        &mut active,
+                        &mut host_out,
+                        &router,
+                        &evidence,
+                        &before_lease,
+                        &before_paid,
+                    )?
+                {
+                    active.kill_and_reap();
+                    break 0;
+                }
                 heartbeat.follow(
                     rotation.active_lease(),
                     &active.account,
@@ -8911,7 +8939,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                             let mut report = match before.check(
                                 active,
-                                pending_pty.as_mut(),
+                                Candidate::Subscription(pending_pty.as_mut()),
                                 host_out,
                                 router,
                                 &evidence,
@@ -11366,6 +11394,11 @@ struct BeforeSwap {
     agy_id: Option<String>,
 }
 
+enum Candidate<'a> {
+    Subscription(Option<&'a mut LivePty>),
+    OpenCode(&'a mut crate::command::paid_fallback::Ready),
+}
+
 impl BeforeSwap {
     fn new(active: &LivePty) -> Self {
         Self {
@@ -11382,7 +11415,7 @@ impl BeforeSwap {
     fn check<'a>(
         &self,
         active: &mut LivePty,
-        mut pending_pty: Option<&mut LivePty>,
+        candidate: Candidate<'_>,
         host_out: &mut impl Write,
         router: &'a InputRouter,
         evidence: &WalkEvidence<'_>,
@@ -11395,7 +11428,13 @@ impl BeforeSwap {
         // The private client can ask about terminal capabilities.
         // Finish that exchange before sampling the original's
         // transcript, pending screen output and watermark.
-        let readiness = if rep_compromised {
+        let (mut pending_pty, mut paid) = match candidate {
+            Candidate::Subscription(pty) => (pty, None),
+            Candidate::OpenCode(server) => (None, Some(server)),
+        };
+        let readiness = if paid.is_some() {
+            SwapReadiness::Ready
+        } else if rep_compromised {
             SwapReadiness::NotReady
         } else {
             match pending_pty.as_deref_mut() {
@@ -11520,13 +11559,14 @@ impl BeforeSwap {
         // No further PTY I/O between these observations and the
         // routing decision. A read may have finished before its
         // bytes are available in either client's event channel.
-        let replacement_current = pending_pty
-            .as_mut()
-            .is_some_and(|rep| matches!(rep.child.try_wait(), Ok(None)) && rep.output_current());
+        let replacement_current = paid.as_mut().is_some_and(|ready| ready.live())
+            || pending_pty.as_mut().is_some_and(|rep| {
+                matches!(rep.child.try_wait(), Ok(None)) && rep.output_current()
+            });
         // The launcher can exit before the reader publishes EOF.
         // Only a confirmed failure at this refusal may outlive it.
         let still_limited = still_limited
-            && pending_pty.is_some()
+            && (pending_pty.is_some() || paid.is_some())
             && (failed_exit
                 || (matches!(active.child.try_wait(), Ok(None)) && active.output_current()))
             && router.input_current(evidence.input_at_detection);
@@ -11547,6 +11587,7 @@ impl BeforeSwap {
     }
 }
 
+#[derive(Clone, Copy)]
 struct WalkEvidence<'a> {
     use_reserve: bool,
     launch_request: Option<&'a str>,

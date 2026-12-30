@@ -81,8 +81,9 @@ impl Place {
             if answer.is_null() {
                 *answer = json!({"folder": "", "program": "", "asked": 1, "read": 1, "offers": []});
             }
+            let highest = if *family == "neon" { "xhigh" } else { "max" };
             let offer = json!({
-                "login": login, "family": family, "release": release, "efforts": ["high", "max"],
+                "login": login, "family": family, "release": release, "efforts": ["high", highest],
             });
             answer["offers"].as_array_mut().unwrap().push(offer);
         }
@@ -537,6 +538,9 @@ async fn a_worker_leaves_a_login_billed_per_token_to_the_person() {
 #[tokio::test]
 async fn a_start_without_a_login_finds_no_room_on_one_billed_per_token() {
     let place = Place::new();
+    set_default(&place.1, choice(Family::Opus, Effort::Max, "/src/api"))
+        .await
+        .unwrap();
     let claude = ProviderKind::Claude;
     place
         .login("claude:paid", claude, AccountReadiness::Ready)
@@ -692,9 +696,9 @@ async fn opencode_has_a_row_once_the_person_set_it_up() {
     assert_eq!(
         families,
         [
+            Family::Mistral,
             Family::Kimi,
             Family::Glm,
-            Family::Mistral,
             Family::OpenRouter
         ]
     );
@@ -774,7 +778,7 @@ async fn best_uses_persistent_only_where_codex_offers_it() {
 async fn the_default_follows_the_logins_until_the_person_sets_one() {
     let place = Place::new();
     let default = |state: &DaemonState| choices(state).default;
-    assert_eq!(default(&place.1).target, Target::Model(Family::Opus));
+    assert_eq!(default(&place.1).target, Target::Model(Family::Astra));
     place
         .login("codex:a", ProviderKind::Codex, AccountReadiness::Ready)
         .await;
@@ -798,8 +802,137 @@ async fn the_default_follows_the_logins_until_the_person_sets_one() {
     assert_eq!(default(&again), want);
 }
 
-// [prompt.default] Saving a Codex model leaves Home automatic until the person
-// chooses Codex. One Claude start doesn't change that choice.
+// [limit.other-client] [prompt.start]
+#[tokio::test]
+async fn paid_fallback_needs_consent_a_limit_and_three_exhausted_subscriptions() {
+    use vapor_proto::home::DefaultEdit;
+    use vapor_providers::opencode::wallet::Wallet;
+    let place = Place::new();
+    let state = &place.1;
+    let root = place.0.path().join(".local/share/vapor-opencode");
+    vapor_os::private_file::create_dir(&root, true).unwrap();
+    let wallet = Wallet::inspect(&root).unwrap();
+    wallet
+        .update(|l| {
+            l.connection = Some("ab".repeat(16));
+            Ok(())
+        })
+        .unwrap();
+    let until = DaemonState::now_secs() + 86_400;
+    for (id, provider) in [
+        ("claude:a", ProviderKind::Claude),
+        ("codex:b", ProviderKind::Codex),
+        ("agy:c", ProviderKind::Antigravity),
+    ] {
+        place.week_for(id, provider, BasisPoints::FULL, until).await;
+    }
+    let choices = || board(state).1;
+    let off = choices();
+    assert_eq!(off.instead, None);
+    assert!(paid_stand_in(state).is_err());
+    let seen = off.paid_fallback.unwrap();
+    assert_eq!(seen.weekly, None);
+    assert!(!seen.enabled);
+    personal::change_default(
+        state,
+        off.personal.revision,
+        DefaultEdit::PaidFallback {
+            seen,
+            enabled: true,
+        },
+    )
+    .await
+    .unwrap();
+    let on = choices();
+    assert_eq!(on.paid_fallback.unwrap().weekly.as_deref(), Some("$10.00"));
+    let offer = on.instead.unwrap();
+    assert_eq!(offer.choice.target, Target::Model(Family::Mistral));
+    assert_eq!(offer.choice.login, None);
+    assert!(paid_stand_in(state).is_ok());
+    place.week("claude:a", BasisPoints(1000), until).await;
+    assert!(paid_stand_in(state).is_err());
+    place.week("claude:a", BasisPoints::FULL, until).await;
+    wallet
+        .update(|l| {
+            l.set_limit(None);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(choices().instead, None);
+    assert!(paid_stand_in(state).is_err());
+}
+
+// [prompt.default] The client list may arrive in a different order from the
+// subscriptions the person wants to use.
+#[tokio::test]
+async fn an_empty_profile_uses_astra_and_a_saved_order_can_prefer_another_subscription() {
+    let place = Place::new();
+    let until = DaemonState::now_secs() + 86_400;
+    for (id, client) in [
+        ("claude:a", ProviderKind::Claude),
+        ("codex:b", ProviderKind::Codex),
+        ("agy:c", ProviderKind::Antigravity),
+    ] {
+        place.week_for(id, client, BasisPoints(2000), until).await;
+    }
+    place.answers(&[
+        ("claude:a", "opus", "claude-opus-5-6"),
+        ("codex:b", "astra", "gpt-6.3-astra"),
+        ("agy:c", "neon", "gemini-4-neon"),
+    ]);
+    let choices = || board(&place.1).1;
+    assert_eq!(choices().default.target, Target::Model(Family::Astra));
+    let file = place.0.path().join(".config/vapor/config.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "[defaults]\norder = ['claude', 'agy', 'codex']\n").unwrap();
+    assert_eq!(choices().personal.error, None);
+    assert_eq!(choices().default.target, Target::Model(Family::Opus));
+    place.week("claude:a", BasisPoints(10_000), until).await;
+    let next = choices().instead.unwrap().choice;
+    assert_eq!(next.target, Target::Model(Family::Neon));
+    assert_eq!(next.login.as_deref(), Some("agy:c"));
+    place
+        .week_for(
+            "agy:c",
+            ProviderKind::Antigravity,
+            BasisPoints(10_000),
+            until,
+        )
+        .await;
+    assert_eq!(
+        choices().instead.unwrap().choice.target,
+        Target::Model(Family::Astra)
+    );
+}
+
+// [prompt.default] Settings can replace one starting client with an order
+// without changing per-client choices or accepting a stale edit.
+#[tokio::test]
+async fn the_order_accepts_each_settings_change_once_and_preserves_the_model() {
+    use vapor_proto::home::{DefaultEdit, SubscriptionOrder};
+    let place = Place::new();
+    let file = place.0.path().join(".config/vapor/config.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "[defaults]\nhome = 'claude'\ncodex = 'sol'\n").unwrap();
+    let before = board(&place.1).1.personal;
+    assert_eq!(before.subscription_order().clients()[0], Client::Claude);
+    let save = |order| {
+        personal::change_default(
+            &place.1,
+            before.revision.clone(),
+            DefaultEdit::Order { order },
+        )
+    };
+    let order = SubscriptionOrder::ALL[1];
+    save(order).await.unwrap();
+    assert!(save(SubscriptionOrder::default()).await.is_err());
+    let loaded = board(&Place::daemon(&place.0)).1.personal;
+    assert_eq!(loaded.order, Some(order));
+    assert_eq!(loaded.home, None);
+    assert_eq!(loaded.models, [Family::Sol]);
+}
+
+// [prompt.default] One Claude start doesn't change a saved choice.
 #[tokio::test]
 async fn home_starts_with_astra_after_one_claude_session_and_a_restart() {
     let place = Place::new();
@@ -816,7 +949,7 @@ async fn home_starts_with_astra_after_one_claude_session_and_a_restart() {
     let config = place.0.path().join(".config/vapor/config.toml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     let home = |state| board(state).1.default.target;
-    std::fs::write(&config, "[defaults]\ncodex = 'astra'\n").unwrap();
+    std::fs::write(&config, "[defaults]\nhome = 'claude'\ncodex = 'astra'\n").unwrap();
     assert_eq!(home(&place.1), Target::Model(Family::Opus));
     std::fs::write(&config, "[defaults]\nhome = 'codex'\ncodex = 'astra'\n").unwrap();
     assert_eq!(home(&place.1), Target::Model(Family::Astra));
@@ -851,6 +984,9 @@ async fn a_saved_default_without_its_login_never_becomes_fable() {
 async fn another_model_stands_in_while_the_default_has_no_room() {
     let place = Place::new();
     let state = &place.1;
+    set_default(state, choice(Family::Opus, Effort::Max, "/src/api"))
+        .await
+        .unwrap();
     let now = DaemonState::now_secs();
     let (soon, late) = (now + 3 * 3_600, now + 90 * 3_600);
     let clock = |at| clock(at, now, vapor_os::terminal::utc_offset(at).unwrap_or(0));
@@ -942,6 +1078,9 @@ async fn another_model_stands_in_while_the_default_has_no_room() {
 async fn a_separate_login_never_stands_in_for_the_default() {
     let place = Place::new();
     let state = &place.1;
+    set_default(state, choice(Family::Opus, Effort::Max, "/src/api"))
+        .await
+        .unwrap();
     let now = DaemonState::now_secs();
     place.answers(&[
         ("claude:a", "opus", "claude-opus-5-6"),

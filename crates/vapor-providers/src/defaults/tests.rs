@@ -21,6 +21,34 @@ fn saved(home: &Path) -> Personal {
 
 // [prompt.default]
 #[test]
+fn the_order_accepts_each_subscription_once_and_never_a_metered_client() {
+    for order in ["['codex', 'agy', 'claude']", "['agy', 'claude', 'codex']"] {
+        let (home, path) = fixture(&format!("[defaults]\norder = {order} # keep\n"));
+        let mut prefs = saved(home.path());
+        assert!(prefs.error.is_none(), "{:?}", prefs.error);
+        prefs.models.push(Astra);
+        save(home.path(), &prefs, Some(&prefs.revision)).unwrap();
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains(&format!("order = {order} # keep"))
+        );
+    }
+    for order in [
+        "'codex'",
+        "['codex', 'claude']",
+        "['codex', 'agy', 'codex']",
+        "['codex', 'claude', 'opencode']",
+        "['codex', 'claude', 'agy', 'openrouter']",
+        "['codex', 'claude', 1]",
+    ] {
+        let (home, _) = fixture(&format!("[defaults]\norder = {order}\n"));
+        assert!(saved(home.path()).error.is_some(), "{order}");
+    }
+}
+
+// [prompt.default]
+#[test]
 fn each_login_client_keeps_its_own_family() {
     let home = tempdir().unwrap();
     assert_eq!(read(home.path()).unwrap(), None);

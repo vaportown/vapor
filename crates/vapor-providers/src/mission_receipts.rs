@@ -465,6 +465,7 @@ mod tests {
         }))
         .unwrap();
         let review = OpenRouterReview {
+            fallback: false,
             model: "lab/model".to_owned().try_into().unwrap(),
             terms: [7; 32],
             permissions: vapor_proto::session_approval::PermissionMode::Review,

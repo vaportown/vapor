@@ -115,6 +115,8 @@ pub(super) struct Snapshot {
     pub(super) at: u64,
     same_client: bool,
     own_only: bool,
+    pub(super) order: vapor_proto::home::SubscriptionOrder,
+    pub(super) paid_fallback: bool,
     pub(super) models: model_cache::Lists,
     /// The Claude models that the limit on the screen is about.
     pub(super) limited_models: Vec<String>,
@@ -168,6 +170,16 @@ impl Snapshot {
         Ok(Self {
             // Keep disk reads off the terminal thread. A login with room can lack the model.
             models: home.map(model_cache::Lists::read).unwrap_or_default(),
+            paid_fallback: home.is_some_and(|dir| {
+                vapor_providers::opencode::wallet::Wallet::for_home(dir)
+                    .and_then(|wallet| wallet.snapshot())
+                    .is_ok_and(|ledger| ledger.may_fallback())
+            }),
+            order: home
+                .and_then(|dir| vapor_providers::defaults::read(dir).ok().flatten())
+                .filter(|p| p.error.is_none())
+                .map(|p| p.subscription_order())
+                .unwrap_or_default(),
             accounts,
             at,
             same_client,
@@ -179,6 +191,7 @@ impl Snapshot {
     pub(super) fn again(&self, transport: &impl PoolTransport) -> Result<Self, String> {
         let mut now = Self::read(transport, None, self.same_client, None)?;
         now.own_only = self.own_only;
+        now.order = self.order;
         Ok(now)
     }
 
@@ -585,6 +598,83 @@ mod tests {
         let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
         config.allow_cross_provider = false;
         PtySessionRunner::new(config, LocalPoolStore::in_memory())
+    }
+
+    // [limit.other-client] Read the same files as the selection worker.
+    #[test]
+    fn paid_fallback_follows_the_saved_order_and_respects_a_separate_login() {
+        use vapor_providers::opencode::{allowance::Usd, wallet::Wallet};
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join(".config/vapor/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "[defaults]\norder = ['codex', 'agy', 'claude']\n").unwrap();
+        let root = home.path().join(".local/share/vapor-opencode");
+        vapor_os::private_file::create_dir(&root, true).unwrap();
+        let wallet = Wallet::inspect(&root).unwrap();
+        wallet
+            .update(|l| {
+                l.connection = Some("ca".repeat(16));
+                l.set_limit(Usd::budget("7"));
+                Ok(())
+            })
+            .unwrap();
+        let mut runner = runner();
+        runner.config.allow_cross_provider = true;
+        let pool = LocalPoolStore::in_memory();
+        let at = now_secs();
+        let login = |id, provider, used| {
+            let mut login = account(id);
+            login.provider = provider;
+            login.usage = Some(UsageSnapshot {
+                observed_at_secs: at,
+                weekly: Some(QuotaWindow {
+                    used,
+                    resets_at_secs: Some(at + 2 * 86_400),
+                    window_secs: 604_800,
+                }),
+                ..Default::default()
+            });
+            pool.upsert_account(login.clone()).unwrap();
+            login
+        };
+        let own = login("codex:a", ProviderKind::Codex, BasisPoints::FULL);
+        let load = || Snapshot::read(&pool, None, false, Some(home.path())).unwrap();
+        let others = |used| {
+            login("claude:b", ProviderKind::Claude, used);
+            login("agy:c", ProviderKind::Antigravity, used)
+        };
+        let first = others(BasisPoints(100));
+        let answer = |sample: &Snapshot| {
+            runner
+                .question(&own.id, own.provider, sample, false)
+                .answer(|_| false, true)
+        };
+        assert_eq!(answer(&load()).step, Step::Move(first.id));
+        others(BasisPoints::FULL);
+        assert!(!runner.paid_candidate(&own, &load()));
+        wallet.update(|l| l.set_fallback(true)).unwrap();
+        let mut ready = load();
+        assert!(runner.paid_candidate(&own, &ready));
+        // An unpinned login the lease walk can try comes before spending.
+        // A login pinned to another machine cannot take this session.
+        let mut remote = account("codex:remote");
+        remote.host_id = Some(vapor_proto::HostId("other-machine".into()));
+        ready.accounts.push(remote.clone());
+        assert!(!runner.paid_candidate(&own, &ready));
+        ready.accounts.pop();
+        remote.pinned_host.clone_from(&remote.host_id);
+        ready.accounts.push(remote);
+        assert!(runner.paid_candidate(&own, &ready));
+        let mut metered = own.clone();
+        metered.usage = Some(UsageSnapshot::default());
+        assert!(!runner.paid_candidate(&metered, &ready));
+        ready.same_client = true;
+        assert!(!runner.paid_candidate(&own, &ready));
+        let mut separate = own.clone();
+        separate.set_sharing(vapor_proto::Sharing::Separate);
+        assert!(!runner.paid_candidate(&separate, &load()));
+        others(BasisPoints(100));
+        assert!(!runner.paid_candidate(&own, &load()));
     }
 
     // [missions.wait]

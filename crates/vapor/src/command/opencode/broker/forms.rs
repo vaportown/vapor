@@ -85,10 +85,10 @@ fn address(line: &[u8]) -> Option<SocketAddr> {
 
 // OpenCode can publish its built-in models before it applies the provider
 // configuration. The TUI submits --prompt as soon as it sees any model.
-async fn wait_for_model(
+async fn wait_for_model<F: Future<Output = Option<Value>>>(
     provider: &str,
     model: &str,
-    mut read: impl AsyncFnMut() -> Option<Value>,
+    mut read: impl FnMut() -> F,
 ) -> Result<(), &'static str> {
     timeout(Duration::from_secs(30), async {
         let mut delay = Duration::from_millis(25);
@@ -156,6 +156,9 @@ impl Server {
     pub(super) fn pid(&self) -> u32 {
         self.endpoint.pid
     }
+    pub(super) fn live(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(None))
+    }
     pub(super) async fn connect(
         &mut self,
         tui: &mut Command,
@@ -163,7 +166,10 @@ impl Server {
     ) -> Result<(), &'static str> {
         let provider = target.provider();
         let model = target.model();
-        eprintln!("Starting OpenCode with {provider}/{model}…");
+        // A paid handoff can be canceled while the original terminal is live.
+        if !matches!(target, Target::Cloud(cloud) if cloud.fallback) {
+            eprintln!("Starting OpenCode with {provider}/{model}…");
+        }
         tokio::select! {
             _ = self.process.wait() => return Err(START),
             ready = wait_for_model(provider, model, || self.endpoint.exchange("/api/model/default", None, DEFAULT_RESPONSE_LIMIT)) => ready?,
@@ -657,15 +663,17 @@ mod tests {
             Some(json!({"providerID":"openrouter","id":"lab/model"})),
         ]
         .into_iter();
-        wait_for_model("openrouter", "lab/model", async || defaults.next().unwrap())
-            .await
-            .unwrap();
+        wait_for_model("openrouter", "lab/model", || {
+            std::future::ready(defaults.next().unwrap())
+        })
+        .await
+        .unwrap();
         assert_eq!(defaults.len(), 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_missing_model_or_a_stalled_server_stops_the_launch() {
-        let malformed = async || Some(json!({"providerID":"ollama","id":1}));
+        let malformed = || std::future::ready(Some(json!({"providerID":"ollama","id":1})));
         assert!(wait_for_model("ollama", "1", malformed).await.is_err());
         assert!(
             wait_for_model("ollama", "local:1", std::future::pending)

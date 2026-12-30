@@ -10,7 +10,6 @@ use crate::doctor::{collect_doctor_report, format_doctor_report};
 use crate::rex::{RexEnv, rex_status_summary};
 use crate::swap::{PtySessionRunner, RunnerConfig, handover::Opening};
 use std::env;
-use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{
@@ -33,7 +32,9 @@ mod harness_login;
 mod local;
 mod opencode;
 pub use opencode::{SummaryRoute, opencode_data};
-pub(crate) use opencode::{launch as openrouter_launch, openrouter_models};
+pub(crate) use opencode::{
+    fallback as paid_fallback, launch as openrouter_launch, openrouter_models,
+};
 mod settings;
 mod shepherd;
 mod subscription;
@@ -48,17 +49,6 @@ use vapor_providers::session_options::Saved;
 mod desktop;
 mod layout;
 mod views;
-
-#[derive(Debug)]
-struct FileLock(fs::File);
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        // A child between fork and exec can keep the file description open.
-        // Release the lock as soon as our operation ends.
-        let _ = self.0.unlock();
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -2763,6 +2753,7 @@ async fn run_provider(
     let saved = crate::rex::recovery::for_registration(&config);
     let left_out = config.left_out.clone();
     let original = config.provider;
+    let (paid_send, paid_ready) = std::sync::mpsc::channel();
     let outcome = tokio::task::spawn_blocking(move || {
         use vapor_providers::session_options::{Choices, WithOptions};
         let register_id = attach_task_id.clone();
@@ -2946,6 +2937,9 @@ async fn run_provider(
             });
         }
         if capture {
+            if moves && recoverable {
+                runner = runner.with_paid_fallback(paid_send, paid_fallback::prepare);
+            }
             runner = runner.on_followup_answer(move |session, answer| {
                 let _ = answer_tx.send(ToDaemon::Followups(session, answer));
             });
@@ -3009,7 +3003,11 @@ async fn run_provider(
 
     // Let pending lifecycle events reach the daemon even when the runner exits with an error.
     to_daemon::finish(event_sender).await;
-    Ok(outcome?.exit_code)
+    let code = outcome?.exit_code;
+    match paid_ready.try_recv() {
+        Ok(ready) => ready.run().await,
+        Err(_) => Ok(code),
+    }
 }
 
 /// A mission's chat stays open for the person. Workers and nested commands end on their own.
@@ -3395,6 +3393,7 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::Path;
 
     // [sessions.by-hand]

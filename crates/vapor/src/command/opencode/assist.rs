@@ -59,17 +59,13 @@ struct Snapshot {
     installed: bool,
     connected: bool,
     limit: bool,
+    paid_fallback: bool,
     busy: bool,
     review: Option<&'static str>,
 }
 
 pub(super) fn inspect_wallet(root: &Path) -> Result<Wallet, String> {
-    match fs::symlink_metadata(root) {
-        Ok(m) if m.is_dir() && private_file::is_private(&m) == Some(true) => (),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        _ => return Err("The OpenCode profile must be a private folder.".into()),
-    }
-    Ok(Wallet(root.to_owned()))
+    Wallet::inspect(root).map_err(Into::into)
 }
 
 impl Snapshot {
@@ -81,6 +77,7 @@ impl Snapshot {
             installed,
             connected: ledger.connection.is_some(),
             limit: ledger.limit.is_some(),
+            paid_fallback: ledger.fallback_enabled(),
             busy: wallet.busy()?,
             review: account::review(&ledger),
         })
@@ -91,6 +88,7 @@ impl Snapshot {
             "version":1, "opencode":install::VERSION, "installed":self.installed,
             "openrouter":if self.connected { "saved" } else { "disconnected" },
             "weekly_limit_set":self.limit, "busy":self.busy,
+            "paid_fallback":self.paid_fallback,
             "review_required":self.review.is_some(),
             "suggested": REVIEWED.map(|m| json!({"id":m.id,"name":m.name})),
         })
@@ -121,6 +119,10 @@ pub(super) fn status(json: bool) -> Result<i32, String> {
              Through an agent        vapor opencode setup local\n\n\
              OpenRouter · {sign_in} · billed per request",
             install::VERSION
+        );
+        println!(
+            "Paid fallback · {}",
+            if state.paid_fallback { "On" } else { "Off" }
         );
         if state.busy {
             println!("{BUSY}");
@@ -564,6 +566,8 @@ mod tests {
         assert_eq!(status["openrouter"], "saved");
         assert_eq!(status["busy"], false);
         assert_eq!(status["weekly_limit_set"], true);
+        assert_eq!(status["paid_fallback"], false);
+        assert_eq!(status["suggested"][0]["id"], "mistralai/mistral-5-flash");
         assert_eq!(status["review_required"], true);
         let text = status.to_string();
         for value in [

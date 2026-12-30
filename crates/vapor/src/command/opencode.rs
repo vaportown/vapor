@@ -10,6 +10,7 @@ mod assist;
 mod broker;
 pub use broker::summary::SummaryRoute;
 mod checkout;
+pub(crate) mod fallback;
 mod install;
 pub(crate) mod launch;
 mod local;
@@ -18,7 +19,7 @@ mod loopback;
 mod models;
 mod prompt;
 mod task;
-mod wallet;
+use vapor_providers::opencode::wallet;
 
 use crate::approvals::{ApprovalMode, ApprovalSettings};
 use crate::swap::settings::Permissions as SessionPermissions;
@@ -827,6 +828,7 @@ async fn start_cloud(
         return Ok(None);
     };
     let target = Target::Cloud(Cloud {
+        fallback: false,
         router,
         wallet,
         login,

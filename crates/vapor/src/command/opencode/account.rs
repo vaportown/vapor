@@ -46,16 +46,19 @@ pub(super) fn choose_limit(current: Option<Usd>) -> Result<LimitChoice, String> 
     eprintln!(
         "\nChoose a weekly allowance in USD for this computer.\nIt resets Monday at 00:00 UTC. Vapor counts OpenRouter\ncharges and any direct provider costs it reports.\nOther apps and devices can spend separately."
     );
+    let suggested = current.or_else(|| Usd::budget(vapor_proto::home::SUGGESTED_WEEKLY_USD));
     if let Some(limit) = current {
         eprintln!("Press Enter to keep {limit} per week.");
+    } else if let Some(limit) = suggested {
+        eprintln!("Press Enter to use the suggested {limit} per week.");
     }
-    eprintln!("Enter an amount such as 5, or off for no limit.");
+    eprintln!("Enter a USD amount, or off for no limit. Off disables paid fallback.");
     loop {
         let Some(raw) = limit_answer("Weekly USD · q cancels")? else {
             return Ok(LimitChoice::Cancel);
         };
-        if raw.is_empty() && current.is_some() {
-            return Ok(LimitChoice::Apply(current));
+        if raw.is_empty() && suggested.is_some() {
+            return Ok(LimitChoice::Apply(suggested));
         }
         match amount(&raw) {
             Ok(None) => {
@@ -615,8 +618,9 @@ impl Account {
             format!("{STORE} Review the new connection at https://openrouter.ai/settings/keys.")
         })?;
         self.wallet.update(|ledger| {
+            ledger.set_fallback(false)?;
             ledger.connection = Some(login.id().into());
-            ledger.limit = limit;
+            ledger.set_limit(limit);
             Ok(())
         })?;
         eprintln!("Connected to OpenRouter.");
@@ -626,6 +630,7 @@ impl Account {
     pub(super) fn logout(&self) -> Result<(), String> {
         let _exclusive = self.wallet.exclusive()?;
         self.wallet.update(|state| {
+            state.set_fallback(false)?;
             state.connection = None;
             Ok(())
         })?;
@@ -640,7 +645,7 @@ impl Account {
     pub(super) fn set_budget(&self, limit: Option<Usd>) -> Result<(), String> {
         let _exclusive = self.wallet.exclusive()?;
         self.wallet.update(|ledger| {
-            ledger.limit = limit;
+            ledger.set_limit(limit);
             Ok(())
         })?;
         print_ledger(&self.wallet.read()?);

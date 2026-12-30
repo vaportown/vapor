@@ -5101,6 +5101,79 @@ fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enable
     );
 }
 
+// [settings.now] [limit.other-client] [screen.guard] [screen.widths]
+#[test]
+fn paid_fallback_shows_the_cap_and_automatic_spending_before_confirmation() {
+    use vapor_proto::home::{DefaultEdit, PaidFallback};
+    for (cols, rows) in [(40, 12), (40, 24), (60, 24), (80, 32), (120, 32)] {
+        let mut home = sample::quiet();
+        home.choices.paid_fallback = Some(PaidFallback {
+            enabled: false,
+            weekly: Some("$7.25".into()),
+            revision: [1; 32],
+        });
+        let mut screen = opened(home, true, cols, rows);
+        let mut at = 1_000;
+        let mut key = |screen: &mut Screen, code| {
+            screen.frame();
+            screen.shown(at);
+            at += 500;
+            press(screen, code, at)
+        };
+        for code in [Code::F4, Code::Char('n'), Code::Home] {
+            key(&mut screen, code);
+        }
+        // The three model rows follow the subscription order.
+        for _ in 0..4 {
+            key(&mut screen, Code::Down);
+        }
+        for code in [Code::Enter, Code::Down, Code::Enter] {
+            assert!(key(&mut screen, code).is_empty());
+        }
+        let shown = text(&mut screen);
+        for word in [
+            "$7.25",
+            "$1",
+            "$3",
+            "OpenRouter",
+            "OpenCode",
+            "Mistral 5 Flash",
+            "automatically",
+            "cancel",
+        ] {
+            assert!(
+                shown.contains(word),
+                "{cols}×{rows} missing {word}\n{shown}"
+            );
+        }
+        assert!(
+            shown.contains("ZDR") || shown.contains("Retention"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Allow paid fallback"),
+            "{cols}×{rows}\n{shown}"
+        );
+        assert!(
+            !shown.contains("Enlarge to review"),
+            "{cols}×{rows}\n{shown}"
+        );
+        assert!(key(&mut screen, Code::Esc).is_empty());
+        assert!(key(&mut screen, Code::Enter).is_empty());
+        let save = key(&mut screen, Code::Enter);
+        assert!(matches!(
+            save.as_slice(),
+            [Effect::Ask(
+                _,
+                HomeRequest::ChangeDefault {
+                    edit: DefaultEdit::PaidFallback { enabled: true, .. },
+                    ..
+                }
+            )]
+        ));
+    }
+}
+
 // [settings.now] [prompt.default] [screen.tap] [screen.widths]
 #[test]
 fn new_sessions_changes_one_client_and_cancel_keeps_the_prompt() {
@@ -5145,7 +5218,7 @@ fn new_sessions_changes_one_client_and_cancel_keeps_the_prompt() {
             screen.frame();
             screen.effects()
         };
-        assert!(click(&mut screen, "Codex", 4_000).is_empty());
+        assert!(click(&mut screen, "Automatic · Astra", 4_000).is_empty());
         let shown = text(&mut screen);
         for label in [
             "Subscription",

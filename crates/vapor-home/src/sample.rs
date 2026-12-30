@@ -437,6 +437,8 @@ fn quiet_day() -> Home {
     };
     home.models = models();
     home.settings = settings();
+    home.choices.default.target = Target::Model(Family::Opus);
+    home.choices.personal.order = Some(vapor_proto::home::SubscriptionOrder::ALL[2]);
     home.choices.default.folder = Some("/src/api".into());
     home.choices.folders = vec!["/src/api".into(), "/src/site".into()];
     home.choices.recent = [

@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use toml_edit::{Document, Item};
 use vapor_os::{paths, private_file};
-use vapor_proto::home::{Client, Effort, Family, Personal};
+use vapor_proto::home::{Client, Effort, Family, Personal, SubscriptionOrder};
 use vapor_proto::settings::Quality;
 
 const CLIENTS: [(&str, Client); 3] = [
@@ -105,6 +105,24 @@ fn family(name: &str) -> Option<Family> {
 
 fn client(key: &str) -> Option<Client> {
     CLIENTS.into_iter().find(|(k, _)| key == *k).map(|(_, c)| c)
+}
+
+fn order(value: &Item) -> Option<SubscriptionOrder> {
+    let list = value.as_array()?;
+    if list.len() != CLIENTS.len() {
+        return None;
+    }
+    let parse = |v: &toml_edit::Value| match v.as_str()? {
+        "antigravity" => Some(Client::Antigravity),
+        key => client(key),
+    };
+    SubscriptionOrder::ALL.into_iter().find(|order| {
+        order
+            .clients()
+            .map(Some)
+            .into_iter()
+            .eq(list.iter().map(parse))
+    })
 }
 
 fn at(raw: &str, span: Option<Range<usize>>, action: &str) -> String {
@@ -211,6 +229,15 @@ fn decode(raw: &str, item: &Item, prefs: &mut Personal) -> Result<(), String> {
         .ok_or_else(|| at(raw, item.span(), "Use a [defaults] table."))?;
     for (key, value) in table.iter() {
         match key {
+            "order" => {
+                prefs.order = Some(order(value).ok_or_else(|| {
+                    at(
+                        raw,
+                        value.span(),
+                        "List codex, claude, and agy once each in order.",
+                    )
+                })?);
+            }
             "home" => {
                 prefs.home = value.as_str().and_then(client);
                 if prefs.home.is_none() {
@@ -246,6 +273,15 @@ fn decode(raw: &str, item: &Item, prefs: &mut Personal) -> Result<(), String> {
                 }
             }
         }
+    }
+    if let (Some(first), Some(order)) = (prefs.home, prefs.order)
+        && first != order.clients()[0]
+    {
+        return Err(at(
+            raw,
+            item.span(),
+            "Remove home or put that client first in order.",
+        ));
     }
     if let Some(list) = table.get("ultra") {
         ultra(raw, list, prefs)?;

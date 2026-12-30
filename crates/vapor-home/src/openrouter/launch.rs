@@ -8,6 +8,7 @@ use vapor_proto::home::{OpenRouterModel, OpenRouterReview};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
+    pub fallback: bool,
     pub model: OpenRouterModel,
     pub folder: String,
 }

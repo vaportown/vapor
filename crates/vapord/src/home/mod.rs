@@ -44,7 +44,7 @@ use axum::{
     routing::{get, post},
 };
 use std::sync::{Arc, Weak};
-use vapor_proto::home::{self as wire, Home, HomeReply, HomeRequest, Refusal, Target};
+use vapor_proto::home::{self as wire, DefaultEdit, Home, HomeReply, HomeRequest, Refusal, Target};
 
 /// Wakes every open feed, and knows what each screen has in view.
 #[derive(Debug, Default)]
@@ -141,20 +141,33 @@ async fn act(
     if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
         return refused;
     }
-    if let HomeRequest::StartOpenRouter {
-        key,
-        prompt,
-        choice,
-        project,
-        review,
-    } = request
-    {
+    if matches!(
+        &request,
+        HomeRequest::StartOpenRouter { .. }
+            | HomeRequest::ChangeDefault {
+                edit: DefaultEdit::PaidFallback { .. } | DefaultEdit::WeeklyAllowance { .. },
+                ..
+            }
+    ) {
         if matches!(peer, None | Some(crate::http::Peer::Unknown)) {
             return axum::http::StatusCode::FORBIDDEN.into_response();
         }
-        let result =
-            actions::start_openrouter(&state, key, prompt, choice, project.map(|p| *p), review)
-                .await;
+        let result = match request {
+            HomeRequest::StartOpenRouter {
+                key,
+                prompt,
+                choice,
+                project,
+                review,
+            } => {
+                actions::start_openrouter(&state, key, prompt, choice, project.map(|p| *p), review)
+                    .await
+            }
+            HomeRequest::ChangeDefault { revision, edit } => {
+                models::change_default(&state, revision, edit).await
+            }
+            _ => unreachable!(),
+        };
         return (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
             Json(reply(&state, result)),
@@ -215,9 +228,12 @@ async fn act(
 pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> HomeReply {
     let result = match request {
         // These actions also require the originating connection, checked in act.
-        HomeRequest::Input { .. } | HomeRequest::StartOpenRouter { .. } => {
-            Err(No::new(Refusal::Failed, "Open this session from Vapor."))
-        }
+        HomeRequest::Input { .. }
+        | HomeRequest::StartOpenRouter { .. }
+        | HomeRequest::ChangeDefault {
+            edit: DefaultEdit::PaidFallback { .. } | DefaultEdit::WeeklyAllowance { .. },
+            ..
+        } => Err(No::new(Refusal::Failed, "Open this session from Vapor.")),
         HomeRequest::View { subject, edit } => views::act(state, subject, edit).await,
         HomeRequest::Reclaim { action } => reclaim::act(state, action).await,
         HomeRequest::DiskWatch { action } => disk::act(state, action).await,

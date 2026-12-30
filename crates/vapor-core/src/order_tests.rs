@@ -31,6 +31,36 @@ fn client(id: &str) -> ProviderKind {
     }
 }
 
+// [limit.other-client] An absence, a refusal, a reserve, or a busy login does not
+// prove that a subscription is exhausted.
+#[test]
+fn a_paid_handoff_requires_full_subscriptions_even_for_the_last_login() {
+    let all = [week("X", 0., 2.), week("A", 0., 2.), week("G", 0., 2.)];
+    assert!(subscriptions_exhausted(&all, NOW));
+    assert!(!subscriptions_exhausted(&all[..2], NOW));
+    assert!(!subscriptions_exhausted(&all, hours(2.)));
+    let mut pool = all.to_vec();
+    for other in [
+        week("Y", 0.1, 2.),
+        week("B", 70., 2.).model(0.),
+        week("Y", 0., 2.).undated(),
+        week("Y", 0., 2.).offer(),
+        week("Y", 0., 2.).door(Door::Shut),
+        week("Y", 70., 2.).door(Door::Refused(Some(hours(2.)))),
+        week("Y", 0., 0.1),
+    ] {
+        pool.push(other);
+        assert!(!subscriptions_exhausted(&pool, NOW));
+        pool.pop();
+    }
+    pool.push(week("Y", 90., 50.).five(0., 3.));
+    assert!(subscriptions_exhausted(&pool, NOW));
+    pool.last_mut().unwrap().per_token = true;
+    assert!(subscriptions_exhausted(&pool, NOW));
+    pool[0].per_token = true;
+    assert!(!subscriptions_exhausted(&pool, NOW));
+}
+
 /// A login by its week.
 fn week(id: &str, left: f64, resets_in: f64) -> Login {
     Login {
@@ -113,7 +143,51 @@ fn on(id: &str) -> Session {
         opus: false,
         switch_logins: true,
         other_clients: true,
+        order: SubscriptionOrder::default(),
         claim_resets: true,
+    }
+}
+
+// [limit.other-client]
+#[test]
+fn when_antigravity_is_full_the_default_order_prefers_codex_over_an_earlier_claude_reset() {
+    let logins = [
+        week("G", 0.0, 40.0),
+        week("A", 80.0, 2.0),
+        week("X", 80.0, 36.0),
+    ];
+    let step = at_limit(&on("G"), &logins, |_| Offered::Same, NOW).step;
+    assert_eq!(step, Step::Move(AccountId("X".into())));
+}
+
+// [limit.other-client] The choice must reach both the full and short-turn paths.
+#[test]
+fn all_six_orders_skip_the_full_client_and_never_promote_a_metered_login() {
+    use ProviderKind::*;
+    for order in SubscriptionOrder::ALL {
+        let mut clients = [("A", Claude), ("X", Codex), ("G", Antigravity)];
+        clients.sort_by_key(|&(_, c)| order.position(c));
+        let [(a, _), (b, _), (c, _)] = clients;
+        for (own, next, last) in [(a, b, c), (b, a, c), (c, a, b)] {
+            let session = Session { order, ..on(own) };
+            for left in [8.0, 95.0] {
+                let mut logins = [
+                    week(own, 0.0, 24.0),
+                    week(last, 85.0, 9.0),
+                    week(next, left, 72.0),
+                ];
+                let answer = |rows: &[Login]| at_limit(&session, rows, |_| Offered::Same, NOW).step;
+                assert_eq!(
+                    answer(&logins),
+                    Step::Move(AccountId(next.into())),
+                    "{order:?}"
+                );
+                logins[2].per_token = true;
+                assert_eq!(answer(&logins), Step::Move(AccountId(last.into())));
+                logins[1].per_token = true;
+                assert!(matches!(answer(&logins), Step::Wait(_)));
+            }
+        }
     }
 }
 
@@ -491,6 +565,19 @@ fn cases() -> Vec<Case> {
                     week("X", 0.0, 90.0),
                     week("G", 90.0, 20.0).five(90.0, 3.0),
                     week("A", 90.0, 60.0),
+                ],
+                "5 go to A",
+            ),
+            from_claude,
+        ),
+        with(
+            at_limit(
+                "return to the original conversation before the preferred client",
+                "G",
+                vec![
+                    week("G", 0.0, 100.0),
+                    week("A", 60.0, 50.0),
+                    week("X", 60.0, 10.0),
                 ],
                 "5 go to A",
             ),
@@ -1011,8 +1098,14 @@ fn some_login() -> impl Strategy<Value = Login> {
 fn some_pool() -> impl Strategy<Value = (Session, Vec<Login>)> {
     let logins = proptest::collection::vec(some_login(), 1..6);
     let on = proptest::bool::weighted(0.8);
-    (logins, any::<bool>(), any::<bool>(), (on, on, on)).prop_map(
-        |(mut logins, away, opus, settings)| {
+    (
+        logins,
+        any::<bool>(),
+        any::<bool>(),
+        (on, on, on),
+        0..SubscriptionOrder::ALL.len(),
+    )
+        .prop_map(|(mut logins, away, opus, settings, rank)| {
             for (login, id) in logins.iter_mut().zip("abcdef".chars()) {
                 login.id = AccountId(id.into());
             }
@@ -1024,11 +1117,11 @@ fn some_pool() -> impl Strategy<Value = (Session, Vec<Login>)> {
                 opus,
                 switch_logins: settings.0,
                 other_clients: settings.1,
+                order: SubscriptionOrder::ALL[rank],
                 claim_resets: settings.2,
             };
             (session, logins)
-        },
-    )
+        })
 }
 
 fn some_offer(login: &Login) -> Offered {
@@ -1040,6 +1133,22 @@ fn some_offer(login: &Login) -> Offered {
 }
 
 proptest! {
+    #[test]
+    fn the_order_accepts_each_subscription_exactly_once_on_the_wire(
+        indices in proptest::collection::vec(0usize..4, 0..6)
+    ) {
+        let clients = ["codex", "claude", "antigravity", "opencode"];
+        let raw: Vec<_> = indices.iter().map(|i| clients[*i]).collect();
+        let value = serde_json::to_value(&raw).unwrap();
+        let parsed = serde_json::from_value::<SubscriptionOrder>(value.clone());
+        let mut sorted = indices;
+        sorted.sort();
+        prop_assert_eq!(parsed.is_ok(), sorted == [0, 1, 2]);
+        if let Ok(order) = parsed {
+            prop_assert_eq!(serde_json::to_value(order).unwrap(), value);
+        }
+    }
+
     #[test]
     fn a_session_goes_only_where_it_may((session, logins) in some_pool()) {
         let answer = at_limit(&session, &logins, some_offer, NOW);

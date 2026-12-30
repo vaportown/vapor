@@ -803,6 +803,12 @@ fn pin_openrouter(
     review: &OpenRouterReview,
 ) -> Result<(), No> {
     let mut started = Started::of(task).ok_or_else(review_again)?;
+    if review.fallback {
+        if started.family != Family::Mistral {
+            return Err(review_again());
+        }
+        models::paid_stand_in(state)?;
+    }
     if started.family != Family::OpenRouter {
         let login = vapor_proto::AccountId(models::OPENCODE.into());
         let offer = model_cache::offer(&state.effective_home_dir(), &login, started.family);
@@ -819,7 +825,8 @@ fn pin_openrouter(
         json!({
             "model": review.model,
             "permissions": review.permissions,
-            "retries": review.continue_turns
+            "retries": review.continue_turns,
+            "paid_fallback": review.fallback
         }),
     );
     task.facets.insert(OPENROUTER_START.into(), json!(started));

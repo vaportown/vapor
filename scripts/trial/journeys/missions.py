@@ -12,6 +12,10 @@ from journeys import journey
 def from_brief_to_archive(home):
     home.login("claude")
     home.login("codex")
+    # Exercise a Claude Code mission chat with a Codex worker.
+    defaults = home.root / ".config/vapor/config.toml"
+    defaults.parent.mkdir(parents=True, exist_ok=True)
+    defaults.write_text('[defaults]\norder = ["claude", "codex", "agy"]\n')
     home.begin()
     home.set("manager", [
         {"when": "Keep the suite green", "status": "One worker fixes a screen test.", "next_check": 1200, "done": False,

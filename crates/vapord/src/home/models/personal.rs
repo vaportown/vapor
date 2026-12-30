@@ -45,7 +45,9 @@ fn inherit(state: &DaemonState, old: &Saved, p: &mut Personal) {
         Target::Model(f) if old.chosen && f.client() != Client::OpenCode => Some(f),
         _ => None,
     };
-    p.home = p.home.or(first.map(Family::client));
+    if p.order.is_none() {
+        p.home = p.home.or(first.map(Family::client));
+    }
     for family in first.into_iter().chain(old.choices.models.iter().copied()) {
         let client = family.client();
         if client != Client::OpenCode
@@ -165,9 +167,9 @@ pub(super) fn current(state: &DaemonState) -> Saved {
     choices.models.sort_unstable();
     choices.efforts.clone_from(&p.efforts);
     if !keep {
-        let client = p.home.unwrap_or(Client::Claude);
+        let client = p.subscription_order().clients()[0];
         let family = choice::first_model(choices, client);
-        old.chosen = p.home.is_some();
+        old.chosen = p.home.is_some() || p.order.is_some();
         choices.default.target = Target::Model(family);
         choices.default.effort = choices
             .efforts
@@ -189,12 +191,24 @@ fn check(home: &Path, revision: &str) -> Result<Personal, String> {
 
 fn apply(state: &DaemonState, revision: &str, edit: DefaultEdit) -> Result<(), String> {
     let home = state.clients_home().ok_or(CHANGED)?;
+    if matches!(
+        edit,
+        DefaultEdit::PaidFallback { .. } | DefaultEdit::WeeklyAllowance { .. }
+    ) {
+        if !matches!(edit, DefaultEdit::PaidFallback { enabled: false, .. }) {
+            state.allow_subscriptions()?;
+        }
+        return vapor_providers::opencode::wallet::Wallet::for_home(&home)?
+            .change(&edit)
+            .map_err(Into::into);
+    }
     let _guard = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let mut p = check(&home, revision)?;
     let old = super::load(state).map_err(|_| HISTORY)?;
     inherit(state, &old, &mut p);
     let mut reset_home = false;
     match edit {
+        DefaultEdit::PaidFallback { .. } | DefaultEdit::WeeklyAllowance { .. } => unreachable!(),
         DefaultEdit::Connection {
             selection,
             previous,
@@ -233,6 +247,12 @@ fn apply(state: &DaemonState, revision: &str, edit: DefaultEdit) -> Result<(), S
                 |_| check(&home, revision).map(|_| ()),
             );
         }
+        DefaultEdit::Order { order } => {
+            state.allow_subscriptions()?;
+            p.home = None;
+            p.order = Some(order);
+            reset_home = special(&old);
+        }
         DefaultEdit::Home { client } => {
             if let Some(client) = client {
                 provider(client)?;
@@ -249,6 +269,7 @@ fn apply(state: &DaemonState, revision: &str, edit: DefaultEdit) -> Result<(), S
                 }
             }
             p.home = client;
+            p.order = None;
             reset_home = special(&old);
         }
         DefaultEdit::Model {
