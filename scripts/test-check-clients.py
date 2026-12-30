@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 """Run check-clients.py over made-up clients: what it must find, and what it must keep to itself."""
-import contextlib, dataclasses, importlib.util, io, json, os, pathlib, signal, socket, sys, tempfile, time
+import contextlib, dataclasses, importlib.util, io, json, os, pathlib, re, signal, socket, subprocess, sys, tempfile, time
 
 spec = importlib.util.spec_from_file_location("check", pathlib.Path(__file__).resolve().with_name("check-clients.py"))
 check = sys.modules["check"] = importlib.util.module_from_spec(spec)
@@ -35,6 +35,20 @@ for key, client in check.CLIENTS.items():
     passed = {text for _, found, about in sources if key in about for _, text in found}
     unknown = {*" ".join(client.commands).split(), *(word for word in client.start if word.startswith("--"))} - passed
     assert not unknown, f"Vapor doesn't pass {unknown} to {client.name}"
+
+# The workflow passes on the files of two systems, and that of one, which GitHub puts a level higher.
+root = pathlib.Path(__file__).resolve().parents[1]
+files = re.search(r"check-clients\.py tell (.+)", (root / ".github/workflows/clients.yml").read_text())[1]
+for places in ("clients-a", "clients-b"), (".",):
+    with tempfile.TemporaryDirectory() as temp:
+        made = {pathlib.Path(temp, "clients", place, "findings.json") for place in places}
+        for file in made:
+            file.parent.mkdir(parents=True)
+            file.touch()
+        ran = subprocess.run(["bash", "-c", f"printf '%s\\n' {files}"], env=os.environ | {"RUNNER_TEMP": temp}, stdout=subprocess.PIPE, text=True)
+        assert {*map(pathlib.Path, ran.stdout.split())} == made, (places, ran)
+ran = subprocess.run([sys.executable, "-IB", root / "scripts/check-clients.py", "tell"], stderr=subprocess.PIPE, text=True)
+assert ran.returncode == 1 and "Usage:" in ran.stderr, "without a file, nothing was looked at"
 
 
 def client(version, words="Press Enter to continue, or say what to do", helps="--model --effort", takes="--model|--effort|--quiet",
