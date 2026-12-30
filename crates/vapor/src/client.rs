@@ -310,6 +310,22 @@ enum AccountEdit {
     Add,
 }
 
+/// A matching login in the pool can confirm a lost response. It cannot
+/// overrule a refusal, regardless of the words the service used.
+#[derive(Debug)]
+pub(crate) enum RegistrationError {
+    Failed(String),
+    Unconfirmed(String),
+}
+
+impl RegistrationError {
+    fn message(self) -> String {
+        match self {
+            Self::Failed(why) | Self::Unconfirmed(why) => why,
+        }
+    }
+}
+
 struct PoolWriter {
     file: fs::File,
     _parent: vapor_os::private_file::profile::Profile,
@@ -1124,13 +1140,22 @@ impl VaporClient {
         path: &str,
         account: &AccountRecord,
         wait: Duration,
-    ) -> Result<(AccountRecord, bool), String> {
-        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
-        let (status, reply) = self.send_login(method, path, Some(&body), wait).await?;
+    ) -> Result<(AccountRecord, bool), RegistrationError> {
+        use RegistrationError::{Failed, Unconfirmed};
+        let body = serde_json::to_vec(account).map_err(|e| Failed(e.to_string()))?;
+        let (status, reply) = self
+            .send_login(method, path, Some(&body), wait)
+            .await
+            .map_err(Unconfirmed)?;
         if matches!(status, 404 | 405) {
-            return Err("Vapor's service is older than this command. When sessions and jobs are idle, run `vapor daemon restart` and try again.".into());
+            return Err(Failed("Vapor's service is older than this command. When sessions and jobs are idle, run `vapor daemon restart` and try again.".into()));
         }
-        Ok((changed_login(status, &reply)?, status == 201))
+        let error = if (200..300).contains(&status) {
+            Unconfirmed
+        } else {
+            Failed
+        };
+        Ok((changed_login(status, &reply).map_err(error)?, status == 201))
     }
 
     /// Saves a login. Only the ledger knows whether an earlier pause still applies.
@@ -1148,15 +1173,18 @@ impl VaporClient {
         self.register_login(method, "/v1/accounts", account, IO_TIMEOUT)
             .await
             .map(|(row, _)| row)
+            .map_err(RegistrationError::message)
     }
 
     /// A new harness may need a suffix. A lost reply cannot be retried as an upsert.
     pub(crate) async fn add_harness(
         &self,
         account: &AccountRecord,
-    ) -> Result<AccountRecord, String> {
+    ) -> Result<AccountRecord, RegistrationError> {
         if let Some(pool) = self.pool_file().await {
-            return pool.save_account(account.clone(), AccountEdit::Add);
+            return pool
+                .save_account(account.clone(), AccountEdit::Add)
+                .map_err(RegistrationError::Failed);
         }
         let wait = Duration::from_secs(30);
         self.register_login("POST", "/v1/accounts/new", account, wait)
@@ -1182,6 +1210,7 @@ impl VaporClient {
         let path = format!("/v1/accounts/add?allocate={allocate}&relabel={relabel}");
         self.register_login("POST", &path, account, Duration::from_secs(30))
             .await
+            .map_err(RegistrationError::message)
     }
 
     /// Finds the logins on this computer and adds the new ones (`POST /v1/accounts/import`).
