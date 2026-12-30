@@ -1158,6 +1158,11 @@ fn the_question_about_a_name_is_in_view_at_every_size() {
             let at = format!("{cols}x{rows}, {letters} letters selected\n{shown}");
             assert_eq!(draft(screen), draft_text, "{at}");
             assert!(shown.contains("doesn't know sonet"), "{at}");
+            // From six rows on, a short question stands in the last one, and the lists keep theirs.
+            if cols == 80 && (6..38).contains(&rows) {
+                let last = shown.lines().last().unwrap_or_default();
+                assert!(last.contains("doesn't know sonet"), "{at}");
+            }
         }
     }
 }
