@@ -18,6 +18,7 @@ mod head;
 mod rows;
 
 use crate::controls::{ChoiceRows, pill_rows};
+use crate::cursor::{Field, Typed};
 use crate::curve;
 use crate::defaults;
 use crate::fit::{self, Token};
@@ -2260,9 +2261,57 @@ impl Part for Usage {
         lines
     }
 
+    // [screen.select] The weekly amount uses the same editing and clipboard
+    // behavior as a one-line search. Confirmation has no active field.
+    fn field(&mut self) -> Option<&mut Field> {
+        self.new_sessions.as_mut()?.field()
+    }
+
+    fn has_input(&self, home: &Home, _cx: &Cx) -> bool {
+        !picker::restricted(home)
+            && self
+                .new_sessions
+                .as_ref()
+                .is_some_and(defaults::Menu::editing)
+    }
+
+    fn focus_input(&mut self, home: &Home, cx: &Cx) -> bool {
+        if !picker::restricted(home)
+            && let Some(field) = self.field()
+        {
+            field.tap_beside(&Cx { rows: 1, ..*cx });
+            return true;
+        }
+        false
+    }
+
+    fn tap_at(&mut self, tap: &Tap, cell: u16, home: &Home, cx: &Cx) -> Did {
+        if !picker::restricted(home)
+            && self
+                .field()
+                .is_some_and(|f| f.tap_in("weekly", tap, cell, cx))
+        {
+            return Did::Done;
+        }
+        self.tap(tap, home, cx)
+    }
+
+    fn paste(&mut self, text: &str, home: &Home, _cx: &Cx) -> Did {
+        if !picker::restricted(home) && self.new_sessions.as_mut().is_some_and(|m| m.paste(text)) {
+            Did::Done
+        } else {
+            Did::Pass
+        }
+    }
+
     fn key(&mut self, key: Key, home: &Home, cx: &Cx) -> Did {
         if picker::restricted(home) {
             return Did::Pass;
+        }
+        if let Some(field) = self.field()
+            && field.key(key, &Cx { rows: 1, ..*cx }) != Typed::Pass
+        {
+            return Did::Done;
         }
         if key.ctrl || key.alt {
             return Did::Pass;

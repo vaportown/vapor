@@ -555,7 +555,7 @@ mod tests {
             [k3, pro]
         );
         assert_eq!(find("kimi-k3", SearchFilter::default()), [pro]);
-        assert_eq!(find("", SearchFilter::default()), [pro, mistral, busy]);
+        assert_eq!(find("", SearchFilter::default()), [mistral, pro, busy]);
         assert_eq!(find(niche, SearchFilter::default()), [niche]);
         assert!(find("lab/nich", SearchFilter::default()).is_empty());
         assert_eq!(

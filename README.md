@@ -51,7 +51,7 @@ For [OpenCode](docs/opencode.md), run `vapor opencode` to set up Ollama or OpenR
 
 ## Choose a model for each client
 
-To start with Astra in Codex and Opus in Claude Code, run `vapor`, press F4, and open **New sessions**. Pick each model, then choose which client Home starts with. Saving Sonnet for Claude Code leaves your Codex choice alone. You can also [set the same defaults in one file](docs/settings.md#use-a-file-instead).
+With all three subscriptions available, Home starts with Astra in Codex. Run `vapor`, press F4, then press N for **New sessions**. Choose your subscription order under **Home starts with**. The default is Codex, Claude Code, then Antigravity. Pick a model for each client or [set the same defaults in one file](docs/settings.md#use-a-file-instead).
 
 Check what a new session would use in the current folder without sending a prompt.
 
@@ -214,7 +214,9 @@ The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset ti
 
 ### At a usage limit
 
-Vapor never uses a [connection](docs/connections.md) as a fallback. If the API or cloud service refuses a request, you decide whether to retry.
+Vapor never switches to a saved [connection](docs/connections.md) at a limit. If the API or cloud service refuses a request, you decide whether to retry.
+
+[Paid fallback through OpenCode](docs/opencode.md#continue-in-opencode-at-a-subscription-limit) starts off. If you enable it and all three subscriptions are full, Home asks before spending. An interrupted personal session can continue automatically with Mistral 5 Flash. Vapor counts the OpenRouter charges toward your weekly limit on this computer.
 
 At a subscription limit, Vapor claims the login's free reset if at least a third of a week comes back and the next reset is more than a day away. Otherwise it moves the session to another login of the same client, soonest reset first. If none has room, Vapor claims a free reset there or tries another client. With nothing left, the session waits, shows which login is back first, and goes on by itself. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. A session on a [separate login](docs/logins.md) stays there, too. OpenCode sessions stay with the model you chose.
 

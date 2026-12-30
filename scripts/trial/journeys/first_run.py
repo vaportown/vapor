@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 """The first start of Vapor, through the first reply."""
+import json
+
 from home import comes, until
 from journeys import journey
 
@@ -39,7 +41,7 @@ def nothing_installed(home):
     home.check("summary" not in [r["is"] for r in home.calls()], "it writes summaries although the person said no")
 
 
-@journey("settings.first-run", "prompt.start", "sessions.open", limit=120)
+@journey("settings.first-run", "prompt.default", "prompt.start", "sessions.open", limit=120)
 def three_clients(home):
     for client in ("claude", "codex", "agy"):
         home.login(client)
@@ -57,10 +59,14 @@ def three_clients(home):
     me.picture("key")
     me.tap("Add the key")
     until((home.root / ".config/rex/init.lua").exists, "the key isn't in Rex's settings", 5)
-    me.sees("Describe the work", "Add a login…")
+    me.sees("Describe the work", "Add a login…", "· Astra")
+    billing = json.loads(home.vapor("opencode", "status", "--json"))
+    home.check(billing["paid_fallback"] is False and billing["weekly_limit_set"] is False,
+               "setup authorized paid work or saved a weekly limit")
     me.type("Fix the flaky upload test")
     me.key("enter")
     me.sees("1 working")
+    home.check(home.client("Fix the flaky upload test")["client"] == "codex", "the first start skipped Codex")
     me.picture("working")
     me.sees("1 idle")
     me.tap("Fix the flaky upload test")

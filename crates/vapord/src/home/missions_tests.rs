@@ -1958,7 +1958,7 @@ async fn the_person_and_the_chat_start_and_stop_workers() {
         .collect();
     let expected = [
         (Author::Chat, "w1 starts with Astra: Write the tests."),
-        (Author::Person, "w2 starts with Opus: Write the docs."),
+        (Author::Person, "w2 starts with Astra: Write the docs."),
         (Author::Chat, "Told w1: Run them too."),
         (Author::Chat, "Stopped w1."),
     ];

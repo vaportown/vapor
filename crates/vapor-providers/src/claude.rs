@@ -2058,6 +2058,11 @@ fn scan_and_stage_transcript(
     }
 }
 
+pub(crate) fn interrupted_history(path: &Path) -> Option<HandoffHistory> {
+    let scan = scan_and_stage_transcript(path, None, MAX_RECENT_TURNS).ok()?;
+    (!scan.pending_question && scan.background.note().is_none()).then_some(scan.history)
+}
+
 impl ClaudeAdapter {
     /// Stage only the transcript identified by the live wrapper.
     pub fn build_session_handoff(

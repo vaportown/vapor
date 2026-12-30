@@ -2,7 +2,7 @@
 
 The person runs `vapor` in a Rex pane to open the Vapor screen in its own group. They can start sessions, answer requests, and check usage there.
 
-Vapor started this session. A harness is one AI subscription set up on this machine. At a subscription limit, Vapor can switch logins in the same pane. With switching off, the session waits for its own login. It never switches to an API or cloud connection.
+Vapor started this session. A harness is one AI subscription set up on this machine. At a subscription limit, Vapor can switch logins in the same pane. With switching off, the session waits for its own login. Vapor never switches to a saved API or cloud connection. Paid fallback through OpenCode requires the person's permission and a weekly limit.
 
 ## Check who would pay for a new session
 
@@ -317,6 +317,10 @@ Leave installation, model pulls, selection, warm-up, and setting changes to the 
 - `vapor local off` turns off `question-hints` and `local-summaries`, and unsets the saved local model without deleting weights from Ollama.
 
 ## OpenCode
+
+In Settings (F4), open New sessions (N) to choose a subscription order. Home starts with Codex, Claude Code, then Antigravity unless you change the order. A session at a limit tries its own client first.
+
+Only the person can enable Paid fallback in New sessions. It starts off. When all three subscriptions are full, Home can offer Mistral 5 Flash through OpenCode and an interrupted personal session can continue there with a handoff. OpenRouter charges count toward the weekly limit on this computer. Vapor suggests $10 when the person has no limit. The person can set it in New sessions or run `vapor opencode budget 10` in their terminal. Removing the limit turns off paid fallback.
 
 On macOS, only the person can allow paid session summaries with `vapor history auto-summaries on`. The `deepseek-flash-zdr` backup sends excerpts to DeepSeek V4 Flash on Cohere through OpenRouter. It requires zero data retention and uses the OpenCode weekly limit and the summary budget. Vapor skips this backup if the password store would need to ask for access. The `opencode` backup uses Ollama on this computer.
 

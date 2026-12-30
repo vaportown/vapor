@@ -717,6 +717,74 @@ pub fn left_unread(bundle: &HandoffBundle) -> bool {
         && (bundle.background_note.as_deref()).is_some_and(|note| note.starts_with(UNREAD))
 }
 
+/// [limit.other-client] OpenCode takes no subscription lease. Keep the public
+/// conversation in a private file for this session only, off the command line.
+pub struct OpenCodeHandoff(tempfile::TempPath);
+
+impl OpenCodeHandoff {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    pub fn prompt(&self, cwd: &str) -> String {
+        HandoffAction::Resume.prompt(cwd, self.path(), &[])
+    }
+}
+
+pub fn opencode_handoff(
+    provider: ProviderKind,
+    dir: &Path,
+    path: &Path,
+    previous: Option<&HandoffBundle>,
+) -> Option<OpenCodeHandoff> {
+    let mut history = match provider {
+        ProviderKind::Claude => crate::claude::interrupted_history(path)?,
+        ProviderKind::Codex => crate::codex::interrupted_history(path)?,
+        ProviderKind::Antigravity => crate::completed_turn::antigravity_asked(path, 20).ok()?,
+    };
+    let mut source = HandoffSource {
+        path: Some(path),
+        action: HandoffAction::Resume,
+        previous,
+    };
+    let mut request = history.join(&history.open());
+    let note = history.inherit(&mut source, &mut request, dir);
+    if source.action != HandoffAction::Resume || note.is_some() {
+        return None;
+    }
+    let redact = |text: &str| {
+        let text = vapor_core::secrets::redact_secrets(text);
+        if provider == ProviderKind::Antigravity {
+            crate::antigravity::without_log_paths(&text)
+        } else {
+            text
+        }
+    };
+    let request = redact(request?.trim());
+    if request.is_empty() {
+        return None;
+    }
+    let (mut turns, last) = history.finish();
+    for turn in &mut turns {
+        turn.text = redact(&turn.text);
+    }
+    fs::create_dir_all(dir).ok()?;
+    let mut file = tempfile::Builder::new()
+        .prefix("opencode-")
+        .suffix(".json")
+        .tempfile_in(dir)
+        .ok()?;
+    serde_json::to_writer(
+        &mut file,
+        &serde_json::json!({
+            "active_prompt":request, "recent_turns":turns, "last_final_answer_index":last,
+        }),
+    )
+    .ok()?;
+    file.flush().ok()?;
+    Some(OpenCodeHandoff(file.into_temp_path()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandoffAction {
     /// The client refused or interrupted a request.
@@ -972,6 +1040,31 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    // [limit.other-client] A paid handoff uses the pinned conversation and has no
+    // recovery path from screen text, a nearby writer, or a completed turn.
+    #[test]
+    fn opencode_gets_only_public_turns_for_an_interrupted_request() {
+        let root = tempfile::tempdir().unwrap();
+        let transcript = root.path().join("active.jsonl");
+        let row = r#"{"type":"user","message":{"role":"user","content":"fix the parser"},"private":"unrelated metadata"}"#;
+        let read = || opencode_handoff(ProviderKind::Claude, root.path(), &transcript, None);
+        assert!(read().is_none());
+        fs::write(&transcript, row).unwrap();
+        let handoff = read().unwrap();
+        let path = handoff.path().to_owned();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(json.contains("fix the parser"));
+        assert!(!json.contains("unrelated metadata"));
+        assert!(!handoff.prompt("/src").contains("fix the parser"));
+        drop(handoff);
+        assert!(!path.exists());
+        let done = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Finished."}]}}"#;
+        fs::write(&transcript, format!("{row}\n{done}\n")).unwrap();
+        assert!(read().is_none());
+        fs::write(&transcript, "broken").unwrap();
+        assert!(read().is_none());
     }
 
     fn sample_bundle(id: &str) -> HandoffBundle {

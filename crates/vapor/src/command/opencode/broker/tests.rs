@@ -609,6 +609,7 @@ impl Fixture {
 
     fn cloud(&self, wallet: Wallet) -> Cloud {
         Cloud {
+            fallback: None,
             wallet,
             router: Router::Fixture(self.host),
             login: Login::new(ID, GRANT.as_bytes()).unwrap(),
@@ -852,6 +853,90 @@ async fn broker_settles_openrouter_trailing_usage_chunk_with_repeated_choice() {
     }
 }
 
+// [limit.other-client] A subscription can recover while the client loads.
+// The next check has to happen after refreshing prices, before reserving.
+#[tokio::test]
+async fn paid_fallback_rechecks_subscription_room_before_the_first_charge() {
+    use crate::client::{LocalPoolStore, VaporClient};
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    wallet.update(|l| l.set_fallback(true)).unwrap();
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let mut paid = fixture.cloud(wallet.clone());
+    let checks = Arc::new(AtomicUsize::new(0));
+    let probe = checks.clone();
+    paid.fallback = Some(Arc::new(move || {
+        let launch = probe.fetch_add(1, Ordering::SeqCst) == 0;
+        Box::pin(async move {
+            if launch {
+                Ok(VaporClient::standalone(LocalPoolStore::in_memory()))
+            } else {
+                Err("Subscription recovered during startup".into())
+            }
+        })
+    }));
+    paid.fallback.as_ref().unwrap()().await.unwrap();
+    let before = wallet.snapshot().unwrap().spent;
+    let (session, listener) = session(Target::Cloud(paid)).await;
+    let reply = request_prompt(&session, &listener, SESSION, "", "continue").await;
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(checks.load(Ordering::SeqCst), 2);
+    assert!(!reply.contains("fixture-result"));
+    let latest = wallet.snapshot().unwrap();
+    assert!(latest.pending.is_none());
+    assert_eq!(latest.spent, before);
+}
+
+// [limit.other-client] A manual OpenCode login and a finite limit are not
+// permission for Vapor to move a subscription session there.
+#[tokio::test]
+async fn paid_fallback_rechecks_consent_and_the_limit_before_every_paid_request() {
+    let root = tempfile::tempdir().unwrap();
+    let wallet = ledger(root.path());
+    let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
+    let mut paid = fixture.cloud(wallet.clone());
+    paid.fallback = Some(Arc::new(|| {
+        Box::pin(async {
+            Ok(crate::client::VaporClient::standalone(
+                crate::client::LocalPoolStore::in_memory(),
+            ))
+        })
+    }));
+    assert!(paid.reserve(MODEL, true).await.is_err());
+    wallet.update(|l| l.set_fallback(true)).unwrap();
+    let (session, listener) = session(Target::Cloud(paid)).await;
+    let first = request_prompt(
+        &session,
+        &listener,
+        SESSION,
+        "",
+        "resume the interrupted task",
+    )
+    .await;
+    assert!(first.contains("fixture-result"), "{first}");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
+
+    for step in ["cancel", "remove limit", "lower limit", "pause"] {
+        wallet
+            .update(|ledger| {
+                ledger.set_limit(Usd::budget("1"));
+                ledger.set_fallback(true)?;
+                match step {
+                    "cancel" => ledger.set_fallback(false)?,
+                    "remove limit" => ledger.set_limit(None),
+                    "lower limit" => ledger.set_limit(Usd::budget("0.01")),
+                    _ => ledger.paused = true,
+                }
+                Ok(())
+            })
+            .unwrap();
+        let reply = request_prompt(&session, &listener, SESSION, "", step).await;
+        assert!(!reply.contains("fixture-result"), "{step} {reply}");
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), 1, "{step}");
+        assert!(wallet.snapshot().unwrap().pending.is_none());
+    }
+}
+
 #[tokio::test]
 async fn auto_continuation_forwards_length_and_honors_weekly_allowance() {
     let root = tempfile::tempdir().unwrap();
@@ -1041,7 +1126,7 @@ async fn a_zero_credit_charge_can_exceed_the_hold_and_pause_routing() {
     assert!(state.pending.is_none());
     assert_eq!(state.spent, Usd::budget("0.03").unwrap());
     assert!(state.paused);
-    assert!(matches!(cloud.reserve(MODEL).await, Err(PAUSED)));
+    assert!(matches!(cloud.reserve(MODEL, true).await, Err(PAUSED)));
     check_review_before_checkout(&wallet, &fixture).await;
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 1);
 }
@@ -1059,17 +1144,17 @@ async fn two_terminals_cannot_both_reserve_the_final_cents() {
     let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
     let left = fixture.cloud(wallet.clone());
     let right = fixture.cloud(wallet.clone());
-    let (a, b) = tokio::join!(left.reserve(MODEL), right.reserve(MODEL));
+    let (a, b) = tokio::join!(left.reserve(MODEL, true), right.reserve(MODEL, true));
     assert_ne!(a.is_ok(), b.is_ok());
     let held = a.or(b).unwrap();
     assert_eq!(wallet.read().unwrap().pending.unwrap().number, held.number);
     let n = held.number;
     drop(held);
-    assert_eq!(right.reserve(MODEL).await.err(), Some(PENDING));
+    assert_eq!(right.reserve(MODEL, true).await.err(), Some(PENDING));
     wallet
         .update(|l| l.settle(n, Usd::budget("0.01").unwrap(), false))
         .unwrap();
-    assert!(matches!(left.reserve(MODEL).await, Err(EXHAUSTED)));
+    assert!(matches!(left.reserve(MODEL, true).await, Err(EXHAUSTED)));
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -1507,7 +1592,7 @@ async fn a_stalled_tool_needs_a_receipt_and_a_connected_client_to_retry() {
         let wallet = ledger(root.path());
         let fixture = Fixture::serve(wallet.clone(), mode).await;
         let cloud = fixture.cloud(wallet.clone());
-        let debit = cloud.reserve(MODEL).await.unwrap();
+        let debit = cloud.reserve(MODEL, true).await.unwrap();
         let (s, _) = session(Target::Cloud(cloud)).await;
         let (socket, mut peer) = tokio::io::duplex(4096);
         let mut sender = crate::http1::sender(Box::new(socket)).await.unwrap();
@@ -1953,6 +2038,7 @@ async fn openrouter_reviews_the_exact_offer_without_spending() {
     let folder = root.path().join("project");
     std::fs::create_dir(&folder).unwrap();
     let selection = Selection {
+        fallback: false,
         model: MODEL.to_owned().try_into().unwrap(),
         folder: folder.to_str().unwrap().into(),
     };
@@ -1967,6 +2053,30 @@ async fn openrouter_reviews_the_exact_offer_without_spending() {
     let offers = launch::Offers::load(&account, &login, true).await.unwrap();
     let policy = SessionPolicy::default();
     let quote = offers.quote(&selection, &before, policy).unwrap();
+    let fallback = Selection {
+        fallback: true,
+        ..selection.clone()
+    };
+    assert!(offers.quote(&fallback, &before, policy).is_err());
+    let mut consent = before.clone();
+    consent.set_fallback(true).unwrap();
+    let paid = offers.quote(&fallback, &consent, policy).unwrap();
+    assert!(paid.review.fallback);
+    assert_ne!(paid.review, quote.review);
+    let mut offer = offers.catalog.get(MODEL).unwrap().clone();
+    assert!(offer.allows_fallback());
+    offer.input = Usd::per_million_limit("1.001").unwrap();
+    assert!(!offer.allows_fallback());
+    offer.input = Usd::per_million_limit("1").unwrap();
+    offer.output = Usd::per_million_limit("3.001").unwrap();
+    assert!(!offer.allows_fallback());
+    offer.output = Usd::per_million_limit("3").unwrap();
+    assert!(offer.allows_fallback());
+    offer.zdr = false;
+    assert!(!offer.allows_fallback());
+    offer.zdr = true;
+    offer.canonical.push_str("-new");
+    assert!(!offer.allows_fallback());
     assert_eq!(quote.review.model, selection.model);
     assert_eq!(quote.weekly_left.as_deref(), Some("$1.00"));
     assert_eq!(
@@ -2283,7 +2393,7 @@ async fn standalone_openrouter() {
     use std::io::IsTerminal as _;
     assert!(std::io::stdin().is_terminal());
     let root = std::path::PathBuf::from(std::env::var_os("VAPOR_TEST_OPENCODE_ROOT").unwrap());
-    std::fs::create_dir(&root).unwrap();
+    vapor_os::private_file::create_dir(&root, true).unwrap();
     // Verify and stage before the menu, so the test never invokes the installer.
     super::super::install::release()
         .unwrap()
@@ -2461,6 +2571,7 @@ async fn standalone_openrouter() {
     use vapor_providers::{host_identity, mission_receipts};
     let login = Login::new(ID, GRANT.as_bytes()).unwrap();
     let selection = Selection {
+        fallback: false,
         folder: std::env::current_dir().unwrap().to_str().unwrap().into(),
         model: MODEL.to_owned().try_into().unwrap(),
     };
@@ -2504,6 +2615,192 @@ async fn standalone_openrouter() {
     );
     assert_eq!(super::super::finish(Some(running)).await.unwrap(), 0);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
+
+    // [limit.other-client] [limit.safe] Load the pinned server with a private
+    // handoff. A subscription that recovers in the meantime cancels the
+    // start before the first model request. The next try can continue.
+    use super::super::fallback::{Request as Handoff, prepare_with};
+    wallet.update(|l| l.set_fallback(true)).unwrap();
+    let transcript = home.join("turn.jsonl");
+    let dir = home.join("handoffs");
+    // The live reader treats an unterminated row as a write in progress.
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","message":{"role":"user","content":"Show the project folder"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let recovered = prepare_with(
+        Handoff {
+            origin: vapor_proto::AccountId("claude:own".into()),
+            cwd: selection.folder.clone(),
+            provider: vapor_proto::ProviderKind::Claude,
+            transcript: transcript.clone(),
+            dir: dir.clone(),
+            previous: None,
+            permissions: crate::approvals::ApprovalMode::Off,
+        },
+        &home,
+        super::super::Account {
+            wallet: wallet.clone(),
+            router: Router::Fixture(fixture.host),
+        },
+        Login::new(ID, GRANT.as_bytes()).unwrap(),
+        Arc::new(|| Box::pin(async { Err("A subscription recovered.".into()) })),
+    );
+    assert!(matches!(recovered.await, Err(why) if why == "A subscription recovered."));
+    let files = || std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(files(), 0);
+    let mut pending = at_subscription_limit(&fixture, &wallet, &dir, &transcript).await;
+    assert!(pending.live());
+    assert_eq!(files(), 1);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(pending.run().await.unwrap(), 0);
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 4);
+    assert_eq!(files(), 0);
+}
+
+// Run the normal input reader and lease walk against three local logins.
+// Only the provider programs, the daemon, and the checkout are synthetic.
+async fn at_subscription_limit(
+    fixture: &Fixture,
+    wallet: &Wallet,
+    dir: &std::path::Path,
+    transcript: &std::path::Path,
+) -> super::super::fallback::Ready {
+    use super::super::fallback::{exhausted, prepare_with};
+    use crate::client::{LocalPoolStore, VaporClient};
+    use crate::swap::{PtySessionRunner, RunnerConfig};
+    use vapor_proto::{
+        AccountId, AccountReadiness, AccountRecord, BasisPoints, ProviderKind, QuotaWindow,
+        UsageSnapshot, dispatch::Started, home::Family,
+    };
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert_eq!(Wallet::for_home(&home).unwrap().0, wallet.0);
+    let cwd = std::env::current_dir()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut config = RunnerConfig::new(ProviderKind::Claude, cwd.clone());
+    config.handoff_dir = dir.into();
+    config.started = Some((home.clone(), Started::new(Family::Opus, None)));
+    let at = now().unwrap();
+    let pool = std::sync::Arc::new(LocalPoolStore::in_memory());
+    let login = |id: &str, provider, used| AccountRecord {
+        id: AccountId(id.into()),
+        provider,
+        label: id.into(),
+        config_dir: Some(home.join(id).to_string_lossy().into_owned()),
+        host_id: None,
+        pinned_host: None,
+        readiness: AccountReadiness::Ready,
+        usage: Some(UsageSnapshot {
+            observed_at_secs: at,
+            weekly: Some(QuotaWindow {
+                used,
+                resets_at_secs: Some(at + 86_400),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        }),
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: true,
+        facets: Default::default(),
+    };
+    for mut account in [
+        login("claude:a", ProviderKind::Claude, BasisPoints(1000)),
+        login("codex:b", ProviderKind::Codex, BasisPoints::FULL),
+        login("agy:c", ProviderKind::Antigravity, BasisPoints::FULL),
+    ] {
+        if account.provider == ProviderKind::Antigravity {
+            let usage = account.usage.as_mut().unwrap();
+            usage.groups = [("gemini", "Gemini Neon"), ("3p", "Claude Opus")]
+                .map(|(name, model)| vapor_proto::QuotaGroup {
+                    name: name.into(),
+                    models: vec![model.into()],
+                    five_hour: None,
+                    weekly: usage.weekly.clone(),
+                })
+                .to_vec();
+        }
+        std::fs::create_dir_all(account.config_dir.as_ref().unwrap()).unwrap();
+        pool.upsert_account(account).unwrap();
+    }
+    let limited = login("claude:a", ProviderKind::Claude, BasisPoints::FULL);
+    let project = home
+        .join("claude:a/projects")
+        .join(vapor_providers::claude::slug_for_cwd(&cwd));
+    std::fs::create_dir_all(&project).unwrap();
+    let script = home.join("subscription");
+    let frame = home.join("limit");
+    std::fs::write(&frame, vapor_vt::samples::CLAUDE_LIMIT_MENU).unwrap();
+    // Only a transcript carrying the launched client's ID belongs to this
+    // session. A file from another conversation must never be sent.
+    vapor_test_support::write_executable(
+        &script,
+        "#!/bin/sh\nset -eu\ntest \"$1\" = --session-id\ncp \"$ASKED\" \"$PROJECT/$2.jsonl\"\ncat \"$REFUSAL\"\nexec sleep 55\n",
+        0o755,
+    );
+    let asked = transcript.to_string_lossy().into_owned();
+    let host = fixture.host;
+    let wallet = wallet.clone();
+    let (send, received) = std::sync::mpsc::channel();
+    let launch = pool.clone();
+    let verify = pool.clone();
+    tokio::task::spawn_blocking(move || {
+        PtySessionRunner::from_shared(config, pool)
+            .with_spawn_customizer(move |account, mut spec| {
+                assert_eq!(account.id, limited.id);
+                launch.upsert_account(limited.clone()).unwrap();
+                spec.program = script.to_string_lossy().into_owned();
+                spec.env.extend([
+                    ("ASKED".into(), asked.clone()),
+                    ("PROJECT".into(), project.to_string_lossy().into_owned()),
+                    ("REFUSAL".into(), frame.to_string_lossy().into_owned()),
+                ]);
+                spec
+            })
+            .with_paid_fallback(send, move |request| {
+                let account = super::super::Account {
+                    wallet: wallet.clone(),
+                    router: Router::Fixture(host),
+                };
+                let (home, verify) = (home.clone(), verify.clone());
+                let origin = request.origin.clone();
+                async move {
+                    prepare_with(
+                        request,
+                        &home,
+                        account,
+                        Login::new(ID, GRANT.as_bytes()).unwrap(),
+                        Arc::new(move || {
+                            let snapshot = verify.snapshot().unwrap();
+                            assert!(exhausted(
+                                &snapshot.accounts,
+                                None,
+                                Some(&origin),
+                                now().unwrap()
+                            ));
+                            Box::pin(async {
+                                Ok(VaporClient::standalone(LocalPoolStore::in_memory()))
+                            })
+                        }),
+                    )
+                    .await
+                }
+            })
+            .run_interactive()
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    received
+        .try_recv()
+        .expect("the interrupted session should continue")
 }
 
 #[tokio::test]
@@ -2538,6 +2835,7 @@ async fn no_zdr_opt_out_omits_zdr_routing_and_allows_non_zdr_models() {
     let non_zdr = router.catalog(&login, false).await.unwrap();
     assert!(non_zdr.get(MODEL).is_some());
     let cloud = Cloud {
+        fallback: None,
         wallet: wallet.clone(),
         router,
         login,
@@ -2795,7 +3093,7 @@ async fn a_pending_hold_keeps_its_model_when_the_next_request_switches() {
         let mut cloud = fixture.cloud(wallet.clone());
         cloud.catalog = cloud.router.catalog(&cloud.login, true).await.unwrap();
         cloud.switches.push(SECOND.to_owned());
-        let old = cloud.reserve(SECOND).await.unwrap();
+        let old = cloud.reserve(SECOND, true).await.unwrap();
         old.generation(generation).unwrap();
         drop(old);
         let before = wallet.read().unwrap();
@@ -2805,7 +3103,7 @@ async fn a_pending_hold_keeps_its_model_when_the_next_request_switches() {
             hold.canonical.as_deref(),
             Some("z-ai/glm-5.3-flash-20260826")
         );
-        let next = cloud.reserve(MODEL).await;
+        let next = cloud.reserve(MODEL, true).await;
         if matches_hold {
             let debit = next.unwrap();
             let after = wallet.read().unwrap();

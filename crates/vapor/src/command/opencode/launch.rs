@@ -95,6 +95,11 @@ impl Offers {
         policy: SessionPolicy,
     ) -> Result<Quote, &'static str> {
         let offer = self.offer(selection.model.as_str())?;
+        if selection.fallback && (!ledger.may_fallback() || !offer.allows_fallback()) {
+            return Err(
+                "Paid fallback needs an active weekly allowance and the reviewed Mistral 5 Flash rates.",
+            );
+        }
         self.check_funds(offer, ledger)?;
         let tools = self.catalog.review(&offer.id);
         let automation = policy.automation;
@@ -125,6 +130,7 @@ impl Offers {
         ));
         Ok(Quote {
             review: OpenRouterReview {
+                fallback: selection.fallback,
                 model: selection.model.clone(),
                 permissions: crate::command::permission_mode(policy.approval_mode),
                 continue_turns: automation.continue_turns,
@@ -257,6 +263,14 @@ fn login_for(
 }
 
 pub(super) fn connected(check: Check) -> Result<(Account, Login), String> {
+    connected_with(check, Login::load_unattended)
+}
+
+pub(super) fn for_handoff() -> Result<(Account, Login), String> {
+    connected_with(Check::Preview, Login::load_for_fallback)
+}
+
+fn connected_with(check: Check, silent: Lookup) -> Result<(Account, Login), String> {
     crate::client::require_person_context("OpenCode")?;
     vapor_providers::connections::allow_subscriptions()?;
     let _ = secrets::protect_process();
@@ -264,7 +278,7 @@ pub(super) fn connected(check: Check) -> Result<(Account, Login), String> {
         wallet: assist::inspect_wallet(&profile_path()?)?,
         router: Router::OpenRouter,
     };
-    let login = login_for(&account, check, Login::load_unattended, Login::load)?;
+    let login = login_for(&account, check, silent, Login::load)?;
     Ok((account, login))
 }
 
@@ -307,7 +321,7 @@ pub(crate) async fn prepare(selection: Selection, check: Check) -> Result<Previe
     Ok(Preview::Ready(quote))
 }
 
-fn installed(root: &Path) -> Result<Profile, String> {
+pub(super) fn installed(root: &Path) -> Result<Profile, String> {
     super::profile(root, super::MissingBinary::Stop)?.ok_or_else(|| INSTALL.into())
 }
 
@@ -315,6 +329,7 @@ fn installed(root: &Path) -> Result<Profile, String> {
 /// Any refusal here restores the original field, including folded pastes.
 pub(crate) async fn recheck(folder: &str, review: &OpenRouterReview) -> Result<(), String> {
     let selection = Selection {
+        fallback: review.fallback,
         folder: folder.into(),
         model: review.model.clone(),
     };
@@ -354,6 +369,11 @@ pub(super) async fn start_with(
         .ok_or(CHANGED)?
         .try_into()?;
     let selection = Selection {
+        fallback: task
+            .facets
+            .get(vapor_providers::session_options::FACET)
+            .and_then(|options| options["paid_fallback"].as_bool())
+            .unwrap_or(false),
         folder: task.cwd.clone(),
         model,
     };
@@ -376,7 +396,14 @@ pub(super) async fn start_with(
         return Err(CHANGED.into());
     }
     crate::command::check_project(task)?;
+    let fallback = selection
+        .fallback
+        .then(|| super::fallback::limits(home, None));
+    if let Some(check) = &fallback {
+        check().await?;
+    }
     let target = Target::Cloud(Cloud {
+        fallback,
         router: account.router,
         wallet: account.wallet,
         login,

@@ -138,13 +138,15 @@ def replay_openrouter(unit, env, home):
     # The fixture offers one model. Decline the pin and the first selection,
     # open checkout twice, then submit one prompt. A partial tool call
     # must recover without typing again and count both receipts. Then
-    # start a separate paid prompt from Home with retries disabled.
+    # start a separate paid prompt from Home with retries disabled, then
+    # let a running subscription reach its limit and continue in OpenCode.
     for width in (60, 120):
-        root = Path(home, f"paid-{width}")
+        profile = Path(home, f"paid-{width}")
+        root = profile / ".local/share/vapor-opencode"
         project = Path(home, f"project-{width}")
         project.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=project, env=env, check=True)
-        paid = dict(env, VAPOR_TEST_OPENCODE_ROOT=str(root))
+        paid = dict(env, HOME=str(profile), VAPOR_TEST_OPENCODE_ROOT=str(root))
         args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
                 "command::opencode::broker::tests::standalone_openrouter"]
         interact(args, paid, project, width, [
@@ -164,9 +166,11 @@ def replay_openrouter(unit, env, home):
             (b"fixture-result", b"\x03\x03"),
             (b"starting opencode with openrouter/mistralai/mistral-5-flash", b""),
             (b"fixture-result", b"\x03\x03"),
+            (b"all subscriptions are full. continuing in opencode with mistral 5 flash", b""),
+            (b"fixture-result", b"\x03\x03"),
         ], 0)
         receipt = json.loads((root / "allowance.json").read_bytes())
-        require(receipt["pending"] is None and receipt["spent"] == 20_000_000 and
+        require(receipt["pending"] is None and receipt["spent"] == 23_000_000 and
                 receipt["limit"] == 1_000_000_000 and
                 receipt["last"]["model"] == "mistralai/mistral-5-flash",
                 "Wrong model or receipt")
@@ -243,9 +247,12 @@ def replay(vapor, opencode, home, unit):
 
     both_sources(check("status").stdout)
     before = json.loads(agent("status", "--json").stdout)
-    require(set(before) == {"version", "opencode", "installed", "openrouter", "weekly_limit_set",
+    require(set(before) == {"version", "opencode", "installed", "openrouter", "weekly_limit_set", "paid_fallback",
                             "busy", "review_required", "suggested"} and before["version"] == 1,
             "Changed the offline agent snapshot")
+    require(not before["paid_fallback"] and not before["weekly_limit_set"] and
+            before["suggested"][0]["id"] == "mistralai/mistral-5-flash",
+            "A fresh profile should suggest Flash without authorizing paid requests")
     require(not before["installed"] and before["openrouter"] == "disconnected",
             "Unexpected state in a fresh profile")
     require(not Path(home, ".local/share/vapor-opencode").exists(),
@@ -271,7 +278,7 @@ def replay(vapor, opencode, home, unit):
     require(state["installed"] and state["suggested"] == before["suggested"]
             and all(set(item) == {"id", "name"} for item in state["suggested"])
             and [item["id"] for item in state["suggested"]] == [
-                "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4", "mistralai/mistral-5-flash",
+                "mistralai/mistral-5-flash", "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4",
                 "qwen/qwen4-35b-a3b", "z-ai/glm-5.3-flash", "xiaomi/mimo-v2.6-pro",
                 "meta/muse-glimmer-1.5",
             ]
@@ -291,6 +298,10 @@ def replay(vapor, opencode, home, unit):
     check("--model", "deepseek/deepseek-v4.1-flash-1214", status=2)
     check("budget", "1.999", status=2)
     check("credits", status=1)
+    play([(b"suggested $10.00 per week", b""), (b"weekly usd", b"\r"),
+          (b"in your browser?", b"n\r")], "login")
+    require(json.loads(agent("status", "--json").stdout) == state,
+            "Declining sign-in saved the suggested amount or enabled fallback")
     play([(b"weekly usd", b"oops\r"), (b"weekly usd", b"8.50\r"),
           (b"in your browser?", b"n\r")], "login")
     require(b"disconnected" in check("models", status=1).stderr,
@@ -314,6 +325,8 @@ def replay(vapor, opencode, home, unit):
     require(b"sign-in saved" in agent("setup").stdout, "Setup replaced a saved login")
     require(json.loads(agent("status", "--json").stdout)["openrouter"] == "saved",
             "Saved sign-in missing from status")
+    require(not json.loads(agent("status", "--json").stdout)["paid_fallback"],
+            "A saved sign-in and allowance enabled automatic spending")
     require(path.read_bytes() == snapshot, "Setup wrote to the saved account")
     hold = dict(number=1, model="fixture/private", maximum=50_000_000,
                 generation="gen-private", canonical=None)

@@ -115,6 +115,18 @@ fn read_public_turns(path: &Path) -> std::io::Result<CodexHistory> {
     Ok(turns)
 }
 
+pub(crate) fn interrupted_history(path: &Path) -> Option<HandoffHistory> {
+    if !crate::conversation::is_primary_codex_rollout(path) {
+        return None;
+    }
+    let history = read_public_turns(path).ok()?;
+    if history.completions.disputed || history.forms.pending() || history.active_prompt().is_none()
+    {
+        return None;
+    }
+    Some(history.public)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReviewRowKind {
     Keep,

@@ -25,11 +25,13 @@ Each summary uses the plan allowance of the login that writes it. Vapor uses Tra
 
 ## Pick a default model for each client
 
-Suppose you want Home to start with Codex, and you want Astra for Codex and Opus for Claude Code. Run `vapor`, press F4, then press N for **New sessions**.
+Home tries **Codex → Claude → Antigravity** by default. With all three subscriptions available, a fresh profile starts with Astra. Run `vapor`, press F4, then press N for **New sessions**.
 
-1. Choose **Codex** under **Home starts with**. With one client, Vapor skips this question.
+1. Under **Home starts with**, choose the order for your subscriptions. Home skips clients you haven’t set up.
 2. Select **Codex**, then **Astra**. Select **Claude Code**, then **Opus**. You can save them in either order.
 3. Press Esc to return. Check the model above the prompt. To use Sonnet once, press Tab and choose it. To keep Sonnet for Claude Code, press Ctrl+S in the picker. Home keeps starting with Codex. Saving never sends your draft.
+
+At a limit, Vapor looks for another login with the same client first. If a session has moved, it can return to the original client. Vapor uses your order for the other clients. [Paid fallback in OpenCode](opencode.md#continue-in-opencode-at-a-subscription-limit) starts off.
 
 For offline hints, summaries, or OpenCode, press L in Settings to [choose a local model](local-models.md). This leaves your subscription choices alone.
 
@@ -55,16 +57,19 @@ Vapor saves these choices in `~/.config/vapor/config.toml`. On Linux, a fresh se
 
 ```toml
 [defaults]
-home = "codex"
+order = ["codex", "claude", "agy"]
 codex = "astra"
 claude = "opus"
-agy = "carbon"
+agy = "neon"
 ```
 
-Change `codex` to `"sol"` and `claude` to `"sonnet"` for a different pair. For Astra, Fable, and Carbon, change only `claude` in the example to `"fable"`. Omit a client to use Automatic for its subscription. Omit `home` to let Vapor choose the starting client.
+List each client once in `order`. A saved `home = "claude"` without `order` puts Claude first and keeps the default order for the other two. If you set both, put the client from `home` first in `order`.
+
+Change `codex` to `"sol"` and `claude` to `"sonnet"` for a different pair. Omit a model setting to use Automatic for that subscription.
 
 | Setting | Choices |
 | --- | --- |
+| `order` | `["codex", "claude", "agy"]` in any order |
 | `home` | `codex`, `claude`, `agy` |
 | `codex` | `astra`, `sol`, `terra` |
 | `claude` | `opus`, `sonnet`, `fable` |
@@ -115,7 +120,7 @@ After you add a login, Vapor suggests **Best** for **Default effort** and select
 | **Summarize sessions** (`summarize-sessions`) | Claude reads session text to write titles and [chapter summaries](prompt-history.md). If no Claude login can write, Codex or Antigravity can take its place with your permission. For a Codex login kept in the Mac's keychain, the summary process gets your home folder so that macOS can open the keychain. Every other login gets an empty one. | No new automatic summaries. Your first request supplies a title. | `automatic_summaries` and `automatic_summary_fallbacks` in `vapor.db` |
 | **Local session summaries** (`local-summaries`) | When **Summarize sessions** is also on, writes titles and chapters with your [local Ollama model](local-models.md) first at zero plan cost. | Summaries use your allowed subscription logins only. | `settings.json` and `automatic_summary_fallbacks` in `vapor.db` |
 | **Local question hints** (`question-hints`) | Sends one possible question line to [Muse Glimmer 1.5](https://ollama.com/library/muse-glimmer-1.5) or your chosen local model in Ollama. The model can confirm whether to highlight it. Only you can answer. | Vapor uses its built-in reader and shows the original question. | `settings.json` |
-| **Also switch to another client** (`other-clients`) | When switching is on and the original client has no room, another client can receive recent turns and screen output. The login whose week resets first takes the session, unless the sessions there would soon use it up. Antigravity comes last. A login without an equal model never takes the session. The session keeps its effort there, and Ultra stays on or off. If you pick another effort in that client, the session keeps it when it comes back. | The session stays with its client. | `policy.allow_cross_provider` in `pool.json` |
+| **Also switch to another client** (`other-clients`) | When switching is on and the original client has no room, another client can receive recent turns and screen output. Vapor tries clients in your subscription order. Among eligible logins for a client, it prefers the one whose week resets first, unless the sessions there would soon use it up. The session keeps its effort there, and Ultra stays on or off. If you pick another effort in that client, the session keeps it when it comes back. | The session stays with its client. | `policy.allow_cross_provider` in `pool.json` |
 | **Close finished sessions** (`close-finished`) | With **Continue incomplete turns** on, closes a background Rex pane after a completion review and one minute at an empty prompt. See the conditions below. | Keeps the pane open. This switch starts off. | `settings.json` |
 | **Renew sign-ins** (`renew-sign-ins`) | Uses the matching Vapor Browser profile to [renew a Claude Code sign-in](harness-sign-in.md) a week before the latest end date or a day before the earliest, whichever comes first. | Vapor warns you and leaves renewal to you. | `settings.json` |
 

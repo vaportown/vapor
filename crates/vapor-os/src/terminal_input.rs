@@ -5,7 +5,88 @@
 //! do not send a hangup signal to this process.
 
 use std::io;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Only one reader may consume the next terminal key. Closing the write end
+/// wakes an idle reader, and the lock covers a read through its delivery.
+#[derive(Clone)]
+pub struct HandoffGate(Arc<Mutex<Option<io::PipeWriter>>>);
+
+impl HandoffGate {
+    pub fn stop_if(&self, current: impl FnOnce() -> bool) -> bool {
+        let Ok(mut gate) = self.0.lock() else {
+            return false;
+        };
+        if gate.is_none() || !current() {
+            return false;
+        }
+        gate.take();
+        true
+    }
+}
+
+pub struct HandoffReader {
+    wake: io::PipeReader,
+    gate: HandoffGate,
+}
+
+pub fn handoff_reader() -> io::Result<(HandoffReader, HandoffGate)> {
+    let (wake, stop) = io::pipe()?;
+    let gate = HandoffGate(Arc::new(Mutex::new(Some(stop))));
+    Ok((
+        HandoffReader {
+            wake,
+            gate: gate.clone(),
+        },
+        gate,
+    ))
+}
+
+impl HandoffReader {
+    pub fn run(mut self, send: &dyn Fn(&[u8]) -> bool) {
+        #[cfg(unix)]
+        {
+            let stdin = io::stdin();
+            let mut buf = [0; 1024];
+            while matches!(self.next(&stdin, &mut buf, send), Ok(true)) {}
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Read;
+            let mut buf = [0; 1024];
+            self.gate.stop_if(|| true);
+            while let Ok(n @ 1..) = io::stdin().read(&mut buf)
+                && send(&buf[..n])
+            {}
+        }
+        self.gate.stop_if(|| true);
+    }
+
+    #[cfg(unix)]
+    fn next(
+        &mut self,
+        input: &impl std::os::fd::AsFd,
+        buf: &mut [u8],
+        send: impl FnOnce(&[u8]) -> bool,
+    ) -> io::Result<bool> {
+        use rustix::event::{PollFd, PollFlags, poll};
+        let mut fds = [
+            PollFd::new(input, PollFlags::IN),
+            PollFd::new(&self.wake, PollFlags::IN),
+        ];
+        match poll(&mut fds, None) {
+            Err(rustix::io::Errno::INTR) => return Ok(true),
+            result => result?,
+        };
+        let guard = self.gate.0.lock().map_err(|_| io::ErrorKind::BrokenPipe)?;
+        if guard.is_none() || !fds[1].revents().is_empty() {
+            return Ok(false);
+        }
+        let n = rustix::io::read(input, &mut *buf)?;
+        Ok(n > 0 && send(&buf[..n]))
+    }
+}
 
 /// A reference to the input selected when the application entered raw mode.
 pub struct RawInput {
@@ -146,6 +227,25 @@ mod tests {
     use rustix::termios::{self, OptionalActions};
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn canceling_a_handoff_keeps_input_and_committing_leaves_the_next_key_for_the_new_client() {
+        use std::io::Write;
+        let (mut source, mut keys) = io::pipe().unwrap();
+        let (mut reader, gate) = handoff_reader().unwrap();
+        assert!(!gate.stop_if(|| false));
+        keys.write_all(b"ab").unwrap();
+        let mut key = [0u8; 1];
+        assert!(reader.next(&source, &mut key, |got| got == b"a").unwrap());
+        assert!(gate.stop_if(|| true));
+        assert!(
+            !reader
+                .next(&source, &mut key, |_| panic!("key after handoff"))
+                .unwrap()
+        );
+        source.read_exact(&mut key).unwrap();
+        assert_eq!(key, *b"b");
+    }
 
     #[test]
     fn raw_wait_keeps_the_key_distinct_from_idle_and_hangup() {

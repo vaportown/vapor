@@ -138,8 +138,19 @@ pub(super) async fn by_hand(action: Action) -> Result<i32, String> {
         return Ok(0);
     };
     let folder = folder.to_string_lossy().into_owned();
-    let (reports, sender) = Reports::new(None, &home, folder, client.clone());
-    let result = run_client(Ok(Some(running)), false, &reports, client, native, None).await;
+    follow_personal(&home, folder, client, native, running, false).await
+}
+
+pub(super) async fn follow_personal(
+    home: &Path,
+    folder: String,
+    client: VaporClient,
+    native: String,
+    running: super::Running,
+    prompted: bool,
+) -> Result<i32, String> {
+    let (reports, sender) = Reports::new(None, home, folder, client.clone());
+    let result = run_client(Ok(Some(running)), prompted, &reports, client, native, None).await;
     reports.ended(&result, sender).await;
     result
 }
@@ -459,7 +470,7 @@ pub(super) fn conversation(task: &TaskRecord) -> Result<Conversation, String> {
     })
 }
 
-fn new_conversation() -> String {
+pub(super) fn new_conversation() -> String {
     let random = vapor_providers::trail::random_conversation_id().replace('-', "");
     format!("ses_{}", &random[..26])
 }

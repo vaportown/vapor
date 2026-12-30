@@ -5103,6 +5103,128 @@ fn local_models_mid_pull_esc_preserves_draft_and_defaults_auto_enter_when_enable
     );
 }
 
+// [screen.select] [screen.guard] [limit.other-client] A paste belongs to the
+// amount, even during review. Enter must never send it to a client.
+#[test]
+fn the_weekly_limit_keeps_a_paste_out_of_the_prompt() {
+    use vapor_proto::home::{DefaultEdit, PaidFallback};
+    for (cols, rows) in [(40, 12), (60, 24), (120, 32)] {
+        let mut home = sample::quiet();
+        home.choices.paid_fallback = Some(PaidFallback {
+            enabled: false,
+            weekly: None,
+            revision: [1; 32],
+        });
+        let mut screen = opened(home, true, cols, rows);
+        screen.input(Input::Paste("Keep my draft".into()), 1_000);
+        let mut ms = 1_000;
+        let key = |screen: &mut Screen, ms: &mut u64, code| {
+            screen.frame();
+            screen.shown(*ms);
+            *ms += 500;
+            press(screen, code, *ms)
+        };
+        for code in [Code::F4, Code::Char('n'), Code::Home]
+            .into_iter()
+            .chain([Code::Down; 5])
+            .chain([Code::Enter])
+        {
+            assert!(key(&mut screen, &mut ms, code).is_empty());
+        }
+        for amount in ["$7.25", "5.00"] {
+            screen.input(Input::Paste(amount.into()), ms + 100);
+            assert_eq!(draft(&screen), "Keep my draft", "{}", text(&mut screen));
+            assert!(key(&mut screen, &mut ms, Code::Enter).is_empty());
+            let shown = text(&mut screen);
+            assert!(
+                shown.contains("Set weekly limit") && shown.contains(amount),
+                "{shown}"
+            );
+        }
+        let save = key(&mut screen, &mut ms, Code::Enter);
+        assert!(matches!(
+            save.as_slice(),
+            [Effect::Ask(_, HomeRequest::ChangeDefault {
+                edit: DefaultEdit::WeeklyAllowance {amount,..}, ..
+            })] if amount=="5.00"
+        ));
+        assert_eq!(draft(&screen), "Keep my draft");
+    }
+}
+
+// [settings.now] [limit.other-client] [screen.guard] [screen.widths]
+#[test]
+fn paid_fallback_shows_the_cap_and_automatic_spending_before_confirmation() {
+    use vapor_proto::home::{DefaultEdit, PaidFallback};
+    for (cols, rows) in [(40, 12), (40, 24), (60, 24), (80, 32), (120, 32)] {
+        let mut home = sample::quiet();
+        home.choices.paid_fallback = Some(PaidFallback {
+            enabled: false,
+            weekly: Some("$7.25".into()),
+            revision: [1; 32],
+        });
+        let mut screen = opened(home, true, cols, rows);
+        let mut at = 1_000;
+        let mut key = |screen: &mut Screen, code| {
+            screen.frame();
+            screen.shown(at);
+            at += 500;
+            press(screen, code, at)
+        };
+        for code in [Code::F4, Code::Char('n'), Code::Home] {
+            key(&mut screen, code);
+        }
+        // The three model rows follow the subscription order.
+        for _ in 0..4 {
+            key(&mut screen, Code::Down);
+        }
+        for code in [Code::Enter, Code::Down, Code::Enter] {
+            assert!(key(&mut screen, code).is_empty());
+        }
+        let shown = text(&mut screen);
+        for word in [
+            "$7.25",
+            "$1",
+            "$3",
+            "OpenRouter",
+            "OpenCode",
+            "Mistral 5 Flash",
+            "automatically",
+            "cancel",
+        ] {
+            assert!(
+                shown.contains(word),
+                "{cols}×{rows} missing {word}\n{shown}"
+            );
+        }
+        assert!(
+            shown.contains("ZDR") || shown.contains("Retention"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("Allow paid fallback"),
+            "{cols}×{rows}\n{shown}"
+        );
+        assert!(
+            !shown.contains("Enlarge to review"),
+            "{cols}×{rows}\n{shown}"
+        );
+        assert!(key(&mut screen, Code::Esc).is_empty());
+        assert!(key(&mut screen, Code::Enter).is_empty());
+        let save = key(&mut screen, Code::Enter);
+        assert!(matches!(
+            save.as_slice(),
+            [Effect::Ask(
+                _,
+                HomeRequest::ChangeDefault {
+                    edit: DefaultEdit::PaidFallback { enabled: true, .. },
+                    ..
+                }
+            )]
+        ));
+    }
+}
+
 // [settings.now] [prompt.default] [screen.tap] [screen.widths]
 #[test]
 fn new_sessions_changes_one_client_and_cancel_keeps_the_prompt() {
@@ -5147,7 +5269,7 @@ fn new_sessions_changes_one_client_and_cancel_keeps_the_prompt() {
             screen.frame();
             screen.effects()
         };
-        assert!(click(&mut screen, "Codex", 4_000).is_empty());
+        assert!(click(&mut screen, "Automatic · Astra", 4_000).is_empty());
         let shown = text(&mut screen);
         for label in [
             "Subscription",

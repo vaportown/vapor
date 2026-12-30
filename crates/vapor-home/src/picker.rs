@@ -650,7 +650,9 @@ impl Pick {
             if (choice.effort, choice.ultra) != (proposed.effort, proposed.ultra) {
                 return None;
             }
-            choice.login = Some(proposed.login.clone()?);
+            if other.client() != Client::OpenCode {
+                choice.login = Some(proposed.login.clone()?);
+            }
         }
         Some(choice)
     }
@@ -1281,7 +1283,7 @@ pub(crate) fn preview(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
     if !home.choices.connections.is_empty() && family.client() != Client::OpenCode {
         lines.extend(about(switching(home)));
         lines.extend(about(
-            "Vapor never switches to an API or cloud connection at a limit.",
+            "Vapor never switches to a saved API or cloud connection at a limit.",
         ));
     }
     lines.extend(less(pick, home).iter().flat_map(|why| about(why)));
@@ -1907,7 +1909,7 @@ pub(crate) mod tests {
             words(&pick.choice(home))
         };
         assert_eq!(pick(&home, Client::Antigravity), "Neon xhigh");
-        assert_eq!(pick(&home, Client::OpenCode), "Kimi");
+        assert_eq!(pick(&home, Client::OpenCode), "Mistral");
         choice::make_default(&mut home.choices, &model(Family::Carbon, Effort::Low));
         assert_eq!(pick(&home, Client::Antigravity), "Carbon low");
         // Only a local model is set up.

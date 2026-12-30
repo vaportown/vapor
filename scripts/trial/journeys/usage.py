@@ -129,6 +129,82 @@ def settings(home):
     me.sees(" ana ", "Add a login…")
 
 
+@journey("limit.other-client", "settings.now", limit=150, new=True)
+def paid_choice(home):
+    """Cancel an offer, choose a weekly amount, then turn paid fallback on and off."""
+    home.login("codex")
+    # Only the synthetic connection ID is present. The test never signs in or sends a prompt.
+    root = home.root / ".local/share/vapor-opencode"
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    account = root / "allowance.json"
+    account.touch(mode=0o600, exist_ok=False)
+    account.write_text(json.dumps({
+        "version": 1, "week": 0, "next": 1, "connection": "ac" * 16,
+        "limit": None, "spent": 0, "pending": None, "last": None, "paused": False,
+    }))
+    home.window = (80, 30)
+    home.begin()
+    home.wait_for_logins(1)
+
+    def verify(enabled, limit):
+        state = json.loads(home.vapor("opencode", "status", "--json"))
+        allowance = json.loads(account.read_text())
+        home.check(state["paid_fallback"] is enabled, "unexpected consent")
+        home.check(state["weekly_limit_set"] is (limit is not None), "unexpected allowance")
+        home.check(allowance["limit"] == limit and allowance["spent"] == 0 and allowance["pending"] is None, "unexpected charge or weekly amount")
+
+    verify(False, None)
+    me = home.screen()
+    me.size(*home.window)
+    me.sees("Astra")
+    me.key("f4", "n")
+    me.sees("Paid fallback", "Weekly limit", "No limit")
+    me.tap("Paid fallback", row=-1)
+    me.sees("Off · Wait for a subscription", "Mistral 5 Flash")
+    me.tap("Mistral 5 Flash", row=-1)
+    me.sees("$10/week", "Mistral 5 Flash", "Esc cancel")
+    me.picture("decline")
+    me.key("esc", "esc")
+    me.sees("Weekly limit")
+    verify(False, None)
+    me.tap("Weekly limit", row=-1)
+    me.sees("Suggested limit", "$10 per week")
+    me.type("0")
+    me.key("enter")
+    me.sees("positive USD amount")
+    verify(False, None)
+    me.key("backspace")
+    me.paste("$7.25")
+    me.key("enter")
+    me.sees("Set weekly limit to $7.25?", "Paid fallback stays off.")
+    me.key("enter")
+    me.sees("limit set to $7.25")
+    verify(False, 7_250_000_000)
+    me.tap("Paid fallback", row=-1)
+    me.sees("Mistral 5 Flash")
+    me.tap("Mistral 5 Flash", row=-1)
+    me.sees("$7.25/week")
+    me.size(40, 24)
+    me.sees("$7.25/week", "automatically", "Mistral 5 Flash", "Esc cancel")
+    me.picture("choice")
+    me.key("enter")
+    me.sees("Paid fallback on.")
+    verify(True, 7_250_000_000)
+    me.end()
+
+    again = home.screen("again")
+    again.size(120, 36)
+    again.sees("Astra")
+    again.key("f4", "n")
+    again.sees("Paid fallback", "On · OpenCode", "$7.25")
+    again.tap("Paid fallback", row=-1)
+    again.sees("Off · Wait for a subscription")
+    again.tap("Off · Wait for a subscription")
+    again.sees("Paid fallback off.", "$7.25")
+    verify(False, 7_250_000_000)
+    again.picture("disabled")
+
+
 @journey("usage.actions", limit=150)
 def free_reset(home):
     """The person has turned off that Vapor claims resets. Vapor asks before the week is used up, and one tap claims the reset."""

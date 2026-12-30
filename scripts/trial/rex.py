@@ -206,6 +206,11 @@ class App:
                 if action == "look":
                     self.look(args["session_id"])
                     continue
+                if action == "client.update.status":
+                    # The stand-in accepts session.select. Report the same
+                    # to Vapor when it checks Remote Control during setup.
+                    self.call("client.reply", call_id=call, result={})
+                    continue
                 known = action in ("session.select", "client.url.open")
                 self.call("client.reply", call_id=call, **({"result": None} if known else {"error": {"code": "refused", "message": "Not in a trial"}}))
                 if action == "client.url.open":

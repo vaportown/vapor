@@ -50,6 +50,10 @@ pub(super) struct Report<G> {
 }
 
 impl<G> Report<G> {
+    pub(super) fn can_continue(&self) -> bool {
+        self.still_limited && !self.transcript_advanced && self.withdrawal == Withdrawal::Keep
+    }
+
     pub(super) fn input(&self, now_secs: u64) -> RotationInput {
         RotationInput::OriginalCheckResult {
             now_secs,

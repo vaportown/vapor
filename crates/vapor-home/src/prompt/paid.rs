@@ -284,7 +284,7 @@ impl Prompt {
             || choice.searches_openrouter()
             || self.pick.unselected(home)
             || self.field.session().is_some()
-            || self.pick.instead(home).is_some()
+            || matches!(self.pick.instead(home), Some((_, None)))
             || picker::needs_connection(choice, home)
         {
             return None;
@@ -305,6 +305,7 @@ impl Prompt {
             return Some(Draft::NeedsFolder);
         };
         Some(Draft::Selected(Selection {
+            fallback: self.pick.instead(home).is_some(),
             model,
             folder: folder.clone(),
         }))

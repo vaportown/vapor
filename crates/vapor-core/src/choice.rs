@@ -14,6 +14,21 @@ use vapor_proto::home::{Choice, Choices, Client, Effort, Family, Target};
 const RECENT: usize = 8;
 pub const FOLDERS: usize = 40;
 
+/// [limit.other-client] Use the same decimal syntax in the editor and the
+/// allowance ledger. Ten whole digits fit in the ledger even at nanodollars.
+pub fn weekly_usd(raw: &str) -> Option<&str> {
+    let raw = raw.strip_prefix('$').unwrap_or(raw);
+    let (whole, cents) = raw.split_once('.').unwrap_or((raw, "00"));
+    ((1..=10).contains(&whole.len())
+        && (1..=2).contains(&cents.len())
+        && whole
+            .bytes()
+            .chain(cents.bytes())
+            .all(|x| x.is_ascii_digit())
+        && raw.bytes().any(|b| matches!(b, b'1'..=b'9')))
+    .then_some(raw)
+}
+
 /// The level that a model runs at when the person wants `want`: that one, or the next lower
 /// one that it offers. A model that offers no levels sets its own. `persistent` is no level,
 /// so only its own name leads there.
@@ -76,7 +91,7 @@ pub fn first_model(choices: &Choices, client: Client) -> Family {
         .iter()
         .find(|&&f| f.client() == client && f != Family::DeepSeek);
     let first = chosen.or(strength::models(client).first());
-    first.copied().unwrap_or(Family::Kimi)
+    first.copied().unwrap_or(Family::Mistral)
 }
 
 /// The same model or mission at the same level, with the same switch, on the same login. The
@@ -359,10 +374,10 @@ mod tests {
     fn a_default_covers_the_client_the_model_and_the_effort() {
         let mut choices = Home::empty().choices;
         let first = Client::ALL.map(|client| first_model(&choices, client));
-        let models = [Family::Opus, Family::Astra, Family::Neon, Family::Kimi];
+        let models = [Family::Opus, Family::Astra, Family::Neon, Family::Mistral];
         assert_eq!(first, models);
         choices.models.push(Family::DeepSeek);
-        assert_eq!(first_model(&choices, Client::OpenCode), Family::Kimi);
+        assert_eq!(first_model(&choices, Client::OpenCode), Family::Mistral);
 
         make_default(&mut choices, &model(Family::Sol, Effort::Persistent));
         assert_eq!(choices.default, model(Family::Sol, Effort::Persistent));

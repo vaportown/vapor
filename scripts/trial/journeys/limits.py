@@ -16,18 +16,26 @@ from journeys.usage import ROW
 WORK = {"Fix the upload": [["work", 2], ["say", "The retry starts too early."], ["did", "read", "src/upload.rs"], ["work", 1], ["limit", "five", 7200]]}
 
 
-def begin(home, *more, model="opus"):
+def begin(home, *more, model="opus", logins=None):
     """Rex, Vapor, and a session that will reach its limit, open in front of the person."""
     home.begin()
     for command in more:
         home.vapor(*command)
+    if logins is not None:
+        home.wait_for_logins(logins)
     home.plan(**WORK)
     me = home.screen()
     home.start_session("Fix the upload", model)
+    return me, open_upload(home, me)
+
+
+def open_upload(home, me):
     first = home.client("Fix the upload")
     me.tap("Fix the upload")
+    me.sees("‹ Back", "Rex")
+    me.key("ctrl+r")
     home.front("Fix the upload")
-    return me, first
+    return first
 
 
 def moved(home, first, client, within=45):
@@ -81,8 +89,20 @@ def other_client(home):
     home.front("Continued", picture="continued")
     line = next(line for line in home.app.text().splitlines() if "Continued" in line)
     home.check("Codex" in line, f"the line in the pane doesn't name the new client: {line}")
-    me.sees("Codex")
+    me.sees("· Astra high")
     me.picture("after")
+
+
+@journey("limit.other-client", "limit.safe", limit=150)
+def preferred_client(home):
+    """Claude Code fills up. Both other subscriptions have room, and the saved order puts Antigravity next."""
+    for client in ("claude", "codex", "agy"):
+        home.login(client)
+    home.subscription_order("claude", "agy", "codex")
+    me, first = begin(home, logins=3)
+    moved(home, first, "agy")
+    me.sees("· Neon high")
+    me.picture("preferred-client")
 
 
 def with_a_label(home, client, model):
@@ -435,9 +455,7 @@ def draft(home):
     home.plan(**WORK)
     me = home.screen()
     home.start_session("Fix the upload", "sol")
-    first = home.client("Fix the upload")
-    me.tap("Fix the upload")
-    home.front("Fix the upload")
+    first = open_upload(home, me)
     home.set("slow", 4)
     until(lambda: any(r["pid"] != first["pid"] and "developer_instructions" in str(r["args"]) for r in home.calls("called")), "no other client starts", 45)
     home.app.type("and look at")

@@ -60,6 +60,27 @@ pub(super) fn board(
     let mut choices = resolve(state, &rows, shelf.choices.clone());
     choices.instead = shelf.instead(state, &choices.default);
     super::connections::offer(state, &mut choices);
+    if let Some(ledger) = state
+        .clients_home()
+        .filter(|_| !choices.connection_policy.connections_only)
+        .and_then(|home| vapor_providers::opencode::wallet::Wallet::for_home(&home).ok())
+        .and_then(|wallet| wallet.snapshot().ok())
+    {
+        choices.paid_fallback = ledger.settings();
+        if ledger.may_fallback() && shelf.may_pay(state, &choices) {
+            choices.instead = Some(Instead {
+                choice: Choice {
+                    target: Target::Model(Family::Mistral),
+                    effort: None,
+                    ultra: false,
+                    folder: None,
+                    login: None,
+                    openrouter_model: None,
+                },
+                why: "All subscriptions are full. OpenRouter charges apply".into(),
+            });
+        }
+    }
     if let Some(client) = choices.personal.home
         && !rows.iter().any(|row| row.client == client)
         && choices
@@ -79,6 +100,27 @@ pub(super) fn board(
         choices.instead = None;
     }
     (rows, choices)
+}
+
+/// [limit.other-client] Check again under the launch lock. The quote covers the
+/// model and money. It cannot tell us whether a subscription recovered.
+pub(super) fn paid_stand_in(state: &DaemonState) -> Result<(), No> {
+    let now = DaemonState::now_secs();
+    let accounts = state
+        .logins_now(now)
+        .ok_or_else(|| No::new(Refusal::Changed, "Check your subscriptions again."))?;
+    let (_, choices) = board(state, now, &accounts);
+    if choices
+        .instead
+        .is_some_and(|i| i.choice.target == Target::Model(Family::Mistral))
+    {
+        Ok(())
+    } else {
+        Err(No::new(
+            Refusal::Changed,
+            "Paid fallback changed. Check the subscriptions before starting.",
+        ))
+    }
 }
 
 /// The model and login verified at Enter while the default has no room.
@@ -220,6 +262,21 @@ struct Shelf {
 }
 
 impl Shelf {
+    fn may_pay(&self, state: &DaemonState, choices: &Choices) -> bool {
+        choices.instead.is_none()
+            && !choices.connections_invalid
+            && choices.connection_policy.defaults.is_empty()
+            && choices.personal.error.is_none()
+            && choices.personal.problems.is_empty()
+            && wish(&choices.default).is_some_and(|wish| {
+                wish.family.client() != Client::OpenCode && self.lacks_room(&wish)
+            })
+            && self.opencode.iter().any(|o| o.family == Family::Mistral)
+            && crate::settings::is_on(state, Setting::SwitchLogins)
+            && crate::settings::is_on(state, Setting::OtherClients)
+            && vapor_providers::at_limit::subscriptions_exhausted(&self.logins, self.now)
+    }
+
     fn read(state: &DaemonState) -> Self {
         let now = DaemonState::now_secs();
         Self::new(state, now, logins(state, now))
@@ -345,6 +402,7 @@ impl Shelf {
             opus: false,
             switch_logins: crate::settings::is_on(state, Setting::SwitchLogins),
             other_clients: crate::settings::is_on(state, Setting::OtherClients),
+            order: self.choices.personal.subscription_order(),
             // The prompt waits for the person, who can claim one themself.
             claim_resets: false,
         };
@@ -860,6 +918,7 @@ pub(super) fn choices_for(state: &DaemonState, rows: &[ModelRow]) -> Choices {
 
 fn resolve(state: &DaemonState, rows: &[ModelRow], mut choices: Choices) -> Choices {
     let chosen = choices.personal.home.is_some()
+        || choices.personal.order.is_some()
         || matches!(
             choices.default.target,
             Target::Mission | Target::Model(Family::Local)
@@ -874,11 +933,12 @@ fn resolve(state: &DaemonState, rows: &[ModelRow], mut choices: Choices) -> Choi
         choices.default.effort = None;
         choices.default.ultra = false;
     } else if let Target::Model(preferred) = choices.default.target {
-        let mut subscriptions = rows.iter().filter(|row| row.client != Client::OpenCode);
-        let own = subscriptions
-            .clone()
-            .find(|row| row.client == preferred.client());
-        let row = own.or_else(|| subscriptions.next());
+        let row = choices
+            .personal
+            .subscription_order()
+            .clients()
+            .into_iter()
+            .find_map(|client| rows.iter().find(|row| row.client == client));
         let client = row.map_or(preferred.client(), |row| row.client);
         // A missing family can temporarily yield to the strongest available
         // model. Never infer an opt-in to Fable or a third-party quota.
@@ -1099,8 +1159,8 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     for family in choices_here {
         assert!(rows[0].models.iter().any(|model| model.family == family));
     }
-    let opus = Target::Model(Family::Opus);
-    assert_eq!(choices(&state).default.target, opus);
+    let astra = Target::Model(Family::Astra);
+    assert_eq!(choices(&state).default.target, astra);
 
     let mut usual = Home::empty().choices.default;
     usual.effort = Some(Effort::High);
@@ -1138,14 +1198,14 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     let again = daemon();
     assert!(saved_start(&again).is_none());
     let restored = choices(&again);
-    assert_eq!(restored.default.target, opus);
+    assert_eq!(restored.default.target, astra);
     assert!(!restored.models.contains(&Family::Kimi));
     assert_eq!(restored.recent, [paid]);
 
     // Adding or losing local weights must never turn a local choice into a paid one.
     let installed = home.path().join(".ollama/models/manifests/one");
     std::fs::create_dir_all(&installed).unwrap();
-    assert_eq!(choices(&again).default.target, opus);
+    assert_eq!(choices(&again).default.target, astra);
     let local = Choice {
         target: Target::Model(Family::Local),
         effort: None,
@@ -1163,7 +1223,7 @@ async fn paid_models_are_choices_for_one_prompt_even_when_they_are_the_only_row(
     )
     .await
     .unwrap();
-    assert_eq!(choices(&again).default.target, opus);
+    assert_eq!(choices(&again).default.target, astra);
 }
 
 #[test]

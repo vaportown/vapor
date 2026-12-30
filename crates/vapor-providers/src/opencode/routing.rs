@@ -7,6 +7,7 @@
 use super::{allowance::Usd, request::Review};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use vapor_proto::home::PaidFallback;
 
 pub const CONTEXT: u64 = 65_536;
 pub const OUTPUT: u64 = 4_096;
@@ -58,9 +59,9 @@ pub(crate) const GLM_5_4: Reviewed = Reviewed {
     inherit_approvals: true,
 };
 
-pub(crate) const MISTRAL_FLASH: Reviewed = Reviewed {
+pub const MISTRAL_FLASH: Reviewed = Reviewed {
     id: "mistralai/mistral-5-flash",
-    name: "Mistral 5 Flash",
+    name: PaidFallback::MODEL,
     canonical: "mistralai/mistral-5-flash-20261217",
     tier: Tier::Daily,
     note: "everyday edits",
@@ -78,9 +79,9 @@ pub const GLIMMER: Reviewed = Reviewed {
 
 // [prompt.models] Start with the three Home shortcuts. An unavailable release drops out.
 pub const REVIEWED: [Reviewed; 7] = [
+    MISTRAL_FLASH,
     KIMI_PRO,
     GLM_5_4,
-    MISTRAL_FLASH,
     Reviewed {
         id: "qwen/qwen4-35b-a3b",
         name: "Qwen4 35B A3B",
@@ -468,6 +469,19 @@ impl Offer {
             .find(|model| self.id == model.id && self.canonical == model.canonical)
     }
 
+    /// [limit.other-client] A catalog change cannot silently select a different
+    /// release, raise the allowed rates, or relax the retention policy.
+    pub fn allows_fallback(&self) -> bool {
+        self.zdr
+            && self.strict_zdr
+            && self
+                .reviewed()
+                .is_some_and(|model| model.id == MISTRAL_FLASH.id)
+            && Usd::per_million_limit(PaidFallback::MAX_INPUT).is_some_and(|max| self.input <= max)
+            && Usd::per_million_limit(PaidFallback::MAX_OUTPUT)
+                .is_some_and(|max| self.output <= max)
+    }
+
     pub fn recognizes(&self, model: &str) -> bool {
         model == self.id || model == self.canonical
     }
@@ -635,6 +649,26 @@ mod tests {
     const KIMI: &str = KIMI_PRO.id;
     const GLM: &str = "z-ai/glm-5.3-flash";
     const MISTRAL: &str = "mistralai/mistral-5-flash";
+
+    // [limit.other-client] A provider must rule out safety logging explicitly.
+    #[test]
+    fn fallback_requires_strict_retention_on_every_selected_endpoint() {
+        let raw = Catalog::parse(&json!({"data":[fixture(MISTRAL, "1e-7")]})).unwrap();
+        for safety in [Some(false), Some(true), None] {
+            let mut item = zdr_fixture(MISTRAL, "mistral/zdr", "1e-7", "3e-7", true);
+            if let Some(value) = safety {
+                item["safety_retention"] = json!(value);
+            } else {
+                item.as_object_mut().unwrap().remove("safety_retention");
+            }
+            let directory = ZdrDirectory::parse(&json!({"data":[item]})).unwrap();
+            let catalog = raw.apply_zdr(&directory, true);
+            assert_eq!(
+                catalog.get(MISTRAL).unwrap().allows_fallback(),
+                safety == Some(false)
+            );
+        }
+    }
 
     // [prompt.models] The full search and direct starts use this same catalog.
     #[test]

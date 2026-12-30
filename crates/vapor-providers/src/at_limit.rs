@@ -55,6 +55,44 @@ pub fn week(usage: &UsageSnapshot) -> Option<&QuotaWindow> {
     usage.weekly.as_ref().or(month)
 }
 
+/// [limit.other-client] A refused model may leave room for another one. Only
+/// subscription-wide meters count toward a paid fallback.
+pub fn subscriptions_exhausted<'a>(
+    accounts: impl IntoIterator<Item = &'a AccountRecord>,
+    now: Secs,
+) -> bool {
+    let mut logins = Vec::new();
+    for account in accounts {
+        if vapor_core::ranking::unread(account)
+            || account
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.observed_at_secs > now)
+        {
+            return false;
+        }
+        if vapor_core::ranking::per_token(account) {
+            continue;
+        }
+        // Antigravity can report independent limits. Its summary shows the
+        // tightest Gemini window, even when another group has room.
+        if account.provider == ProviderKind::Antigravity
+            && let Some(usage) = &account.usage
+            && !usage.groups.iter().all(|group| {
+                group
+                    .five_hour
+                    .iter()
+                    .chain(&group.weekly)
+                    .any(|w| vapor_core::order::full_past_short_wait(w, now))
+            })
+        {
+            return false;
+        }
+        logins.push(describe(account, None, now));
+    }
+    vapor_core::order::subscriptions_exhausted(&logins, now)
+}
+
 /// Describes a login for a session that would run `model` there, such as `opus`.
 pub fn describe(login: &AccountRecord, model: Option<&str>, now: Secs) -> Login {
     let usage = login.usage.as_ref();
@@ -203,6 +241,43 @@ mod tests {
         });
     }
 
+    // [limit.other-client] An unread subscription can have room. A Codex
+    // reading with no limits identifies a per-token login instead.
+    #[test]
+    fn paid_fallback_waits_for_an_unread_subscription() {
+        let full = limit(0, Some(2 * HOUR));
+        let mut pool = ["claude:a", "codex:b", "agy:c"]
+            .map(|id| login(id, None, full.clone()))
+            .to_vec();
+        pool.push(login("codex:d", None, None));
+        assert!(subscriptions_exhausted(&pool, NOW));
+        pool[0].usage.as_mut().unwrap().observed_at_secs = NOW + HOUR;
+        assert!(!subscriptions_exhausted(&pool, NOW));
+        pool[0].usage.as_mut().unwrap().observed_at_secs = NOW;
+        pool[3].usage = None;
+        assert!(!subscriptions_exhausted(&pool, NOW));
+    }
+
+    // [limit.other-client] A full Gemini meter does not speak for another
+    // Antigravity allowance, including the one Claude models can use.
+    #[test]
+    fn paid_fallback_checks_each_antigravity_group() {
+        let full = limit(0, Some(2 * HOUR));
+        let mut pool = ["claude:a", "codex:b", "agy:c"].map(|id| login(id, None, full.clone()));
+        group(&mut pool[2], "gemini", "Gemini Neon", full.clone());
+        group(&mut pool[2], "3p", "Claude Opus", limit(75, Some(DAY)));
+        assert!(!subscriptions_exhausted(&pool, NOW));
+        for (meter, exhausted) in [
+            (None, false),
+            (limit(0, None), false),
+            (limit(0, Some(60)), false),
+            (full, true),
+        ] {
+            pool[2].usage.as_mut().unwrap().groups[1].weekly = meter;
+            assert_eq!(subscriptions_exhausted(&pool, NOW), exhausted);
+        }
+    }
+
     /// What a session on `own` does there, with every login that can run its model.
     fn answer(own: &str, model: &str, logins: &[AccountRecord]) -> (u8, Step) {
         let logins: Vec<_> = logins
@@ -217,6 +292,7 @@ mod tests {
             opus: false,
             switch_logins: true,
             other_clients: true,
+            order: Default::default(),
             claim_resets: true,
         };
         let answer = at_limit(&session, &logins, |_| Offered::Same, NOW);

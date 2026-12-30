@@ -78,10 +78,47 @@ impl Login {
         platform::load(true)?.map(Self::decode).transpose()
     }
 
+    /// [limit.other-client] Only after the person has enabled paid fallback.
+    /// Keep previews and other background work on their own lookup policy.
+    pub fn load_for_fallback() -> io::Result<Option<Self>> {
+        #[cfg(target_os = "linux")]
+        {
+            outside_tests()?;
+            platform::search_unlocked()
+        }
+        #[cfg(not(target_os = "linux"))]
+        Self::load_unattended()
+    }
+
     pub fn forget() -> io::Result<()> {
         outside_tests()?;
         platform::forget()
     }
+}
+
+/// The pipe contains one result from secret-tool search. Parse the fixed
+/// header and the field immediately after our label, never a free text match.
+#[cfg(any(target_os = "linux", test))]
+fn from_search(bytes: &[u8]) -> io::Result<Login> {
+    let mut lines = bytes
+        .strip_suffix(b"\n")
+        .ok_or_else(invalid)?
+        .split(|b| *b == b'\n');
+    let header = lines.next().ok_or_else(invalid)?;
+    if !header.starts_with(b"[")
+        || !header.ends_with(b"]")
+        || lines.next() != Some(b"label = Vapor for OpenRouter".as_slice())
+    {
+        return Err(invalid());
+    }
+    let value = lines
+        .next()
+        .and_then(|line| line.strip_prefix(b"secret = "))
+        .ok_or_else(invalid)?;
+    if lines.any(|line| line.starts_with(b"[") || line.starts_with(b"secret = ")) {
+        return Err(invalid());
+    }
+    Login::decode(Zeroizing::new(value.to_vec()))
 }
 
 #[cfg(target_os = "macos")]
@@ -158,18 +195,30 @@ mod platform {
         if background {
             return Err(io::ErrorKind::Unsupported.into());
         }
-        let mut child = command("lookup").stdout(Stdio::piped()).spawn()?;
-        let mut bytes = Zeroizing::new(Vec::with_capacity(MAX + 1));
+        read("lookup", MAX)
+    }
+
+    pub fn search_unlocked() -> io::Result<Option<Login>> {
+        // search without --unlock skips locked secrets. lookup can prompt.
+        // Reserve room for the item's label, dates, and attributes.
+        read("search", MAX + 4096)?
+            .map(|listing| from_search(&listing))
+            .transpose()
+    }
+
+    fn read(action: &str, limit: usize) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        let mut child = command(action).stdout(Stdio::piped()).spawn()?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(limit + 1));
         let read = child
             .stdout
             .take()
             .ok_or_else(invalid)?
-            .take((MAX + 1) as u64)
+            .take((limit + 1) as u64)
             .read_to_end(&mut bytes);
         let status = child.wait()?;
         read?;
         match status.code() {
-            Some(0) if bytes.len() <= MAX => Ok(Some(bytes)),
+            Some(0) if bytes.len() <= limit => Ok(Some(bytes)),
             Some(1) if bytes.is_empty() => Ok(None),
             _ => Err(invalid()),
         }
@@ -228,6 +277,32 @@ mod tests {
         assert!(Login::decode(Zeroizing::new(vec![0; MAX + 1])).is_err());
         assert!(!Login::store_installed());
         assert!(Login::load_unattended().is_err());
+        assert!(Login::load_for_fallback().is_err());
         assert!(original.save().is_err() && Login::load().is_err() && Login::forget().is_err());
+    }
+
+    // [limit.other-client] A locked Linux item can return metadata without
+    // its value. Never take a label, an attribute, or a second item for it.
+    #[test]
+    fn silent_search_requires_one_unlocked_vapor_item() {
+        let prefix = "[/1]\nlabel = Vapor for OpenRouter\n";
+        let row = format!("secret = {}synthetic-test-value\n", "ab".repeat(16));
+        let listing = format!("{prefix}{row}created = test\nmodified = test\n");
+        let found = from_search(listing.as_bytes()).unwrap();
+        assert_eq!(found.id(), "ab".repeat(16));
+        assert_eq!(found.bearer(), b"synthetic-test-value");
+        for invalid in [
+            format!("{prefix}created = test\n"),
+            format!("{prefix}attribute.example = {row}"),
+            listing.replace("Vapor for OpenRouter", "Other"),
+            listing.repeat(2),
+            format!("{prefix}{row}{row}"),
+            format!("{prefix}secret = {}\n", "a".repeat(MAX + 1)),
+        ] {
+            assert!(from_search(invalid.as_bytes()).is_err());
+        }
+        for end in 0..prefix.len() + row.len() {
+            assert!(from_search(&listing.as_bytes()[..end]).is_err());
+        }
     }
 }

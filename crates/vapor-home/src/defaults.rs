@@ -4,13 +4,17 @@
 //! Personal choices for new sessions. The picker and Settings use the same
 //! confirmation and send the exact revision the person reviewed.
 
+use crate::cursor::Field;
 use crate::fit::Token;
 use crate::picker::{self, Pick};
 use crate::view::{Code, Cx, Did, Foot, Line, Piece, Tap, Then, Tone, flow};
 use vapor_core::strength;
 use vapor_proto::ProviderKind;
 use vapor_proto::connection::{ConnectionDefault, Selection};
-use vapor_proto::home::{Client, DefaultEdit, Family, Home, HomeRequest, Target};
+use vapor_proto::home::{
+    Client, DefaultEdit, Family, Home, HomeRequest, PaidFallback, SUGGESTED_WEEKLY_USD,
+    SubscriptionOrder, Target,
+};
 use vapor_proto::settings::Quality;
 
 pub(crate) const OPEN: &str = "new-sessions";
@@ -174,6 +178,19 @@ pub(crate) enum SavedIn {
 
 pub(crate) fn result(home: &Home, edit: &DefaultEdit, place: SavedIn) -> String {
     let (which, what) = match edit {
+        DefaultEdit::PaidFallback { enabled, .. } => {
+            return if *enabled {
+                "Paid fallback on. OpenCode uses your weekly OpenRouter allowance.".into()
+            } else {
+                "Paid fallback off. Your weekly limit stays in place.".into()
+            };
+        }
+        DefaultEdit::WeeklyAllowance { amount, .. } => {
+            return format!("Weekly OpenRouter limit set to ${amount}.");
+        }
+        DefaultEdit::Order { order } => {
+            return format!("Subscription order saved. {}", order_label(*order));
+        }
         DefaultEdit::Model { client, model, .. } => {
             (*client, model.map_or("Automatic", Family::name))
         }
@@ -265,6 +282,8 @@ impl Review {
         matches!(
             edit,
             DefaultEdit::Connection { .. }
+                | DefaultEdit::PaidFallback { enabled: true, .. }
+                | DefaultEdit::WeeklyAllowance { .. }
                 | DefaultEdit::Model {
                     previous: Some(_),
                     ..
@@ -282,6 +301,9 @@ impl Review {
 
     pub(crate) fn confirm(self, home: &Home) -> Result<DefaultEdit, String> {
         let available = match &self.edit {
+            DefaultEdit::PaidFallback { seen, .. } | DefaultEdit::WeeklyAllowance { seen, .. } => {
+                !picker::restricted(home) && home.choices.paid_fallback.as_ref() == Some(seen)
+            }
             DefaultEdit::Connection {
                 selection,
                 previous,
@@ -318,25 +340,57 @@ impl Review {
         Ok(self.edit)
     }
 
-    pub(crate) fn foot(cx: &Cx) -> Foot {
+    pub(crate) fn foot(&self, cx: &Cx) -> Foot {
+        let (short, full) = match self.edit {
+            DefaultEdit::PaidFallback { .. } => ("↵ allow paid", "Enter allow paid fallback"),
+            DefaultEdit::WeeklyAllowance { .. } => ("↵ set limit", "Enter set weekly limit"),
+            _ => ("↵ save", "Enter save default"),
+        };
         Foot {
             left: vec![Token::new(Tone::Dim, "Esc cancel").tap(CANCEL)],
-            right: vec![
-                Token::new(
-                    Tone::Text,
-                    if cx.narrow() {
-                        "↵ save"
-                    } else {
-                        "Enter save default"
-                    },
-                )
-                .tap(ACCEPT),
-            ],
+            right: vec![Token::new(Tone::Text, if cx.narrow() { short } else { full }).tap(ACCEPT)],
         }
     }
 
     pub(crate) fn lines(&self, cx: &Cx) -> Vec<Line> {
         let (title, detail, button) = match &self.edit {
+            DefaultEdit::PaidFallback {
+                seen,
+                enabled: true,
+            } => {
+                let limit = seen
+                    .weekly
+                    .clone()
+                    .unwrap_or_else(|| format!("${SUGGESTED_WEEKLY_USD}"));
+                let model = PaidFallback::MODEL;
+                let (input, output) = (PaidFallback::MAX_INPUT, PaidFallback::MAX_OUTPUT);
+                let terms = if cx.rows < 8 {
+                    format!(
+                        "All plans full? Home asks first.\nLive sessions automatically send\nturns to OpenCode · {model}\nZDR · Max per 1M · ${input} in, ${output} out"
+                    )
+                } else if cx.narrow() || cx.rows < 12 {
+                    format!(
+                        "All plans full? Home asks first.\nRunning sessions send recent turns\nautomatically to {model}.\nOpenCode · Zero Data Retention\nMax per 1M tokens · ${input} in, ${output} out"
+                    )
+                } else {
+                    format!(
+                        "When all subscriptions are full, Home asks first. Running personal sessions continue automatically in OpenCode. {model} receives recent turns.\nPer million tokens, up to ${input} for input and ${output} for output. Zero Data Retention required.\nAll Vapor use of OpenRouter on this computer shares the limit."
+                    )
+                };
+                (
+                    format!("OpenRouter · {limit}/week"),
+                    terms,
+                    "Allow paid fallback",
+                )
+            }
+            DefaultEdit::WeeklyAllowance { amount, seen } => (
+                format!("Set weekly limit to ${amount}?"),
+                format!(
+                    "All Vapor OpenRouter use on this computer counts toward this limit. It resets Monday at 00:00 UTC.\nPaid fallback stays {}.",
+                    if seen.enabled { "on" } else { "off" }
+                ),
+                "Set weekly limit",
+            ),
             DefaultEdit::Connection { selection: c, .. } => (
                 format!(
                     "Use {} for new {} sessions?",
@@ -405,6 +459,8 @@ enum Page {
     Home,
     Client(Client),
     Effort,
+    Paid,
+    Weekly,
 }
 
 impl Page {
@@ -414,6 +470,8 @@ impl Page {
             Self::Home => "Home starts with",
             Self::Client(c) => name(c),
             Self::Effort => Quality::LABEL,
+            Self::Paid => "Paid fallback",
+            Self::Weekly => "Weekly limit",
         }
     }
 }
@@ -468,16 +526,17 @@ fn connections(home: &Home, client: Client) -> impl Iterator<Item = &Selection> 
 }
 
 fn clients(home: &Home) -> Vec<Client> {
-    Client::ALL
+    home.choices
+        .personal
+        .subscription_order()
+        .clients()
         .into_iter()
         .filter(|&c| {
-            c != Client::OpenCode
-                && (home
-                    .models
-                    .iter()
-                    .any(|r| r.client == c && !r.models.is_empty())
-                    || connections(home, c).next().is_some()
-                    || paid(home, c).is_some())
+            home.models
+                .iter()
+                .any(|r| r.client == c && !r.models.is_empty())
+                || connections(home, c).next().is_some()
+                || paid(home, c).is_some()
         })
         .collect()
 }
@@ -577,11 +636,66 @@ fn client_options(home: &Home, c: Client) -> Vec<Row> {
     rows
 }
 
+fn order_label(order: SubscriptionOrder) -> String {
+    order.clients().map(Client::name).join(" → ")
+}
+
+fn subscription_options(home: &Home) -> bool {
+    !picker::restricted(home) && home.models.iter().any(|r| r.client != Client::OpenCode)
+}
+
+fn home_options(home: &Home) -> Vec<Row> {
+    let personal = &home.choices.personal;
+    let active = !matches!(
+        home.choices.default.target,
+        Target::Mission | Target::Model(Family::Local)
+    );
+    let subscriptions = subscription_options(home);
+    let mut rows = Vec::new();
+    if subscriptions {
+        let on = active && !personal.home.is_some_and(|c| only_connections(home, c));
+        for order in SubscriptionOrder::ALL {
+            let mut row = Row::save(
+                order_label(order),
+                DefaultEdit::Order { order },
+                on && personal.subscription_order() == order,
+            );
+            if order == SubscriptionOrder::default() {
+                row.group = Some("Default subscription order");
+            } else if rows.len() == 1 {
+                row.group = Some("Other orders");
+            }
+            rows.push(row);
+        }
+    } else {
+        rows.push(Row::save(
+            "Automatic",
+            DefaultEdit::Home { client: None },
+            active && personal.home.is_none(),
+        ));
+    }
+    for c in clients(home) {
+        if !subscriptions || only_connections(home, c) {
+            let mut row = Row::save(
+                name(c),
+                DefaultEdit::Home { client: Some(c) },
+                active && personal.home == Some(c),
+            );
+            if subscriptions && rows.len() == SubscriptionOrder::ALL.len() {
+                row.group = Some("API or cloud");
+            }
+            rows.push(row);
+        }
+    }
+    rows
+}
+
 fn main_options(home: &Home) -> Vec<Row> {
     let p = &home.choices.personal;
     let clients = clients(home);
     let mut rows = Vec::new();
-    if clients.len() > 1
+    if subscription_options(home)
+        || clients.len() > 1
         || p.home.is_some_and(|c| !clients.contains(&c))
         || matches!(
             home.choices.default.target,
@@ -592,6 +706,11 @@ fn main_options(home: &Home) -> Vec<Row> {
         let value = match home.choices.default.target {
             Target::Mission => "Mission".into(),
             Target::Model(Family::Local) => "Local".into(),
+            _ if subscription_options(home)
+                && !p.home.is_some_and(|c| only_connections(home, c)) =>
+            {
+                order_label(p.subscription_order())
+            }
             _ if let Some(c) = p.home => name(c).to_owned(),
             _ => client(home).map_or_else(
                 || "Automatic".into(),
@@ -602,6 +721,23 @@ fn main_options(home: &Home) -> Vec<Row> {
     }
     for c in clients {
         rows.push(Row::open(Page::Client(c), &summary(home, c)));
+    }
+    if !picker::restricted(home) {
+        let enabled = home
+            .choices
+            .paid_fallback
+            .as_ref()
+            .is_some_and(|s| s.enabled);
+        rows.push(Row::open(
+            Page::Paid,
+            if enabled { "On · OpenCode" } else { "Off" },
+        ));
+        if let Some(settings) = &home.choices.paid_fallback {
+            rows.push(Row::open(
+                Page::Weekly,
+                settings.weekly.as_deref().unwrap_or("No limit"),
+            ));
+        }
     }
     if home
         .models
@@ -645,28 +781,88 @@ pub(crate) struct Menu {
     page: Page,
     selected: Option<String>,
     review: Option<Review>,
+    usd: Option<Box<Field>>,
 }
 
 impl Menu {
+    pub(super) fn editing(&self) -> bool {
+        self.usd.is_some() && self.review.is_none()
+    }
+
+    pub(super) fn paste(&mut self, text: &str) -> bool {
+        let Some(field) = self.usd.as_mut() else {
+            return false;
+        };
+        // A paste during review starts another edit. Neither the old
+        // approval nor the paste should fall through to the draft.
+        if self.review.take().is_some() {
+            field.select_all();
+        }
+        if !field.paste(text) {
+            field.set("");
+        }
+        true
+    }
+
+    pub(super) fn field(&mut self) -> Option<&mut Field> {
+        if self.review.is_some() {
+            return None;
+        }
+        self.usd.as_deref_mut()
+    }
+
     fn rows(&self, home: &Home) -> Vec<Row> {
         match self.page {
             Page::Main => main_options(home),
             Page::Client(c) => client_options(home, c),
-            Page::Home => std::iter::once(None)
-                .chain(clients(home).into_iter().map(Some))
-                .map(|c| {
-                    let chosen = home.choices.personal.home == c
-                        && !matches!(
-                            home.choices.default.target,
-                            Target::Mission | Target::Model(Family::Local)
-                        );
-                    Row::save(
-                        c.map_or("Automatic", name),
-                        DefaultEdit::Home { client: c },
-                        chosen,
-                    )
-                })
-                .collect(),
+            Page::Home => home_options(home),
+            Page::Paid | Page::Weekly => {
+                let Some(seen) = home
+                    .choices
+                    .paid_fallback
+                    .as_ref()
+                    .filter(|_| !picker::restricted(home))
+                else {
+                    return Vec::new();
+                };
+                if self.page == Page::Paid {
+                    return [false, true]
+                        .into_iter()
+                        .map(|enabled| {
+                            let label = if enabled {
+                                format!("On · {} in OpenCode", PaidFallback::MODEL)
+                            } else {
+                                "Off · Wait for a subscription".into()
+                            };
+                            Row::save(
+                                label,
+                                DefaultEdit::PaidFallback {
+                                    seen: seen.clone(),
+                                    enabled,
+                                },
+                                seen.enabled == enabled,
+                            )
+                        })
+                        .collect();
+                }
+                // [screen.select] Keep an invalid paste in the editor. Never
+                // put arbitrary text into a tap target or price confirmation.
+                let amount = self
+                    .usd
+                    .as_ref()
+                    .and_then(|f| vapor_core::choice::weekly_usd(f.text()));
+                vec![Row::save(
+                    amount.map_or_else(
+                        || "Review weekly limit".into(),
+                        |a| format!("Review ${a} per week"),
+                    ),
+                    DefaultEdit::WeeklyAllowance {
+                        seen: seen.clone(),
+                        amount: amount.unwrap_or_default().into(),
+                    },
+                    false,
+                )]
+            }
             Page::Effort => Quality::ALL
                 .into_iter()
                 .map(|q| {
@@ -681,6 +877,9 @@ impl Menu {
     }
 
     fn index(&self, rows: &[Row]) -> Option<usize> {
+        if self.page == Page::Weekly {
+            return (!rows.is_empty()).then_some(0);
+        }
         if let Some(key) = &self.selected {
             return rows.iter().position(|r| r.key == *key);
         }
@@ -688,16 +887,15 @@ impl Menu {
     }
 
     pub(crate) fn title(&self) -> &'static str {
-        if self.review.is_some() {
-            "Save default"
-        } else {
-            self.page.title()
+        match (&self.review, self.page) {
+            (Some(_), Page::Paid | Page::Weekly) | (None, _) => self.page.title(),
+            _ => "Save default",
         }
     }
 
     pub(crate) fn foot(&self, home: &Home, cx: &Cx) -> Foot {
-        if self.review.is_some() {
-            return Review::foot(cx);
+        if let Some(review) = &self.review {
+            return review.foot(cx);
         }
         let rows = self.rows(home);
         let Some(row) = self.index(&rows).and_then(|i| rows.get(i)) else {
@@ -711,7 +909,14 @@ impl Menu {
             Action::Save(_) => "save",
         };
         Foot {
-            left: vec![Token::new(Tone::Dim, "↑↓ choose")],
+            left: vec![Token::new(
+                Tone::Dim,
+                if self.page == Page::Weekly {
+                    "Type USD"
+                } else {
+                    "↑↓ choose"
+                },
+            )],
             right: crate::settings::enter(action, action, cx)
                 .into_iter()
                 .map(|token| token.tap(row.key.clone()))
@@ -730,7 +935,10 @@ impl Menu {
         for why in p.error.iter().chain(p.problems.values()) {
             out.extend(lines(why, Tone::Caution, cx));
         }
-        if rows.is_empty() {
+        if rows.is_empty() && matches!(self.page, Page::Paid | Page::Weekly) {
+            out.extend(lines("Paid fallback needs OpenRouter. Run vapor opencode login in your terminal, then return here.", Tone::Dim, cx));
+            return out;
+        } else if rows.is_empty() {
             out.extend(lines(
                 "No choices are available. Press Esc to go back.",
                 Tone::Dim,
@@ -743,9 +951,32 @@ impl Menu {
                 cx,
             ));
         }
+        if let Some(field) = &self.usd {
+            let suggested = field.text() == SUGGESTED_WEEKLY_USD
+                && home
+                    .choices
+                    .paid_fallback
+                    .as_ref()
+                    .is_some_and(|s| s.weekly.is_none());
+            let label = if suggested {
+                "Suggested limit in USD"
+            } else {
+                "Weekly amount in USD"
+            };
+            out.extend(lines(label, Tone::Dim, cx));
+            out.extend(field.lines_in("weekly", "Enter an amount", cx));
+            out.extend(lines("All Vapor use of OpenRouter on this computer counts. The limit resets Monday at 00:00 UTC.", Tone::Dim, cx));
+        }
+        if self.page == Page::Paid {
+            out.extend(lines("When Codex, Claude Code, and Antigravity are full, Home asks before sending your prompt. Running personal sessions can continue automatically in OpenCode. OpenRouter charges count toward your weekly limit.", Tone::Dim, cx));
+        }
         if self.page == Page::Home {
             out.extend(lines(
-                "Choose the client for an empty prompt. Saving a model keeps this choice.",
+                if subscription_options(home) {
+                    "Home skips clients you haven't set up. At a limit, Vapor tries another login of the same client before switching clients."
+                } else {
+                    "Choose the client for an empty prompt. Saving a model keeps this choice."
+                },
                 Tone::Dim,
                 cx,
             ));
@@ -777,7 +1008,7 @@ impl Menu {
                 out.extend(lines(group, Tone::Dim, cx));
             }
             let start = out.len();
-            let mark = if self.page == Page::Main {
+            let mark = if matches!(self.page, Page::Main | Page::Weekly) {
                 ""
             } else if row.on {
                 "(•) "
@@ -823,6 +1054,7 @@ impl Menu {
     }
 
     fn back(&mut self) {
+        self.usd = None;
         self.selected = Some(self.page.title().into());
         self.page = Page::Main;
     }
@@ -865,9 +1097,28 @@ impl Menu {
                     Action::Open(page) => {
                         self.page = page;
                         self.selected = None;
+                        if page == Page::Weekly {
+                            let mut field = Field::one_line();
+                            let initial = home
+                                .choices
+                                .paid_fallback
+                                .as_ref()
+                                .and_then(|s| s.weekly.as_deref())
+                                .unwrap_or(SUGGESTED_WEEKLY_USD);
+                            field.set(initial.trim_start_matches('$'));
+                            field.select_all();
+                            self.usd = Some(Box::new(field));
+                        }
                     }
                     Action::Save(_) if code == Code::Right => {}
                     Action::Save(_) if row.on => self.back(),
+                    Action::Save(DefaultEdit::WeeklyAllowance { ref amount, .. })
+                        if vapor_core::choice::weekly_usd(amount).is_none() =>
+                    {
+                        return Some(Did::And(Then::Say(
+                            "Enter a positive USD amount with up to two decimal places.".into(),
+                        )));
+                    }
                     Action::Save(edit) if Review::needed(&edit) => {
                         self.review = Some(Review::new(home, edit))
                     }

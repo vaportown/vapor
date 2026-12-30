@@ -13,7 +13,8 @@ use super::{
     loopback::{self, Answer},
     wallet::{self, Wallet, now},
 };
-use crate::command::{FileLock, connection_session::check_unbound};
+use crate::command::connection_session::check_unbound;
+use vapor_providers::opencode::wallet::FileLock;
 mod answers;
 mod forms;
 mod recovery;
@@ -57,6 +58,7 @@ const DUPLICATE: &str =
 const START: &str = "Could not start the private OpenCode connection.";
 
 pub(super) struct Cloud {
+    pub fallback: Option<super::fallback::Limits>,
     pub router: Router,
     pub wallet: Wallet,
     pub login: Login,
@@ -201,7 +203,7 @@ impl Cloud {
         .flatten()
     }
 
-    async fn reserve(&self, model: &str) -> Result<Debit, &'static str> {
+    async fn reserve(&self, model: &str, first_request: bool) -> Result<Debit, &'static str> {
         let exclusive = self.wallet.exclusive()?;
         self.reconcile().await?;
         ready(&self.wallet.read()?, self.login.id())?;
@@ -216,10 +218,23 @@ impl Cloud {
                 "The model selection or prices changed. Start OpenCode again to review them.",
             );
         }
+        // [limit.other-client] Loading OpenCode and refreshing prices can
+        // outlast a subscription limit. Check after both waits. A rejected
+        // or unsent first request leaves last_paid empty for the next try.
+        if first_request && let Some(check) = &self.fallback {
+            check().await.map_err(
+                |_| "Paid fallback stopped. Check subscription usage and switching settings.",
+            )?;
+        }
         self.wallet.update(|ledger| {
             ready(ledger, self.login.id())?;
             let funds = available(ledger, usage, balance);
             let offer = eligible.affordable(model, funds).ok_or(EXHAUSTED)?;
+            // [limit.other-client] Removing the cap or turning off fallback applies
+            // to the next request, including retries in a running session.
+            if self.fallback.is_some() && (!ledger.may_fallback() || !offer.allows_fallback()) {
+                return Err("Paid fallback is unavailable. Check the weekly limit in Settings.");
+            }
             let number = ledger.reserve(
                 self.login.id(),
                 &offer.id,
@@ -694,7 +709,10 @@ impl Session {
         let model = turn.model.as_str();
         let (upstream, debit) = match &self.target {
             Target::Cloud(cloud) => {
-                let d = cloud.reserve(model).await.map_err(Failure::unsent)?;
+                let d = cloud
+                    .reserve(model, turn.history.last_paid.is_none())
+                    .await
+                    .map_err(Failure::unsent)?;
                 let data = serde_json::to_vec(&prompt.body(&d.offer.id, Some(&d.offer)))
                     .map_err(|_| REFUSED)?;
                 let check = turn
@@ -861,6 +879,26 @@ pub(super) async fn start(
     target: Target,
     policy: SessionPolicy,
 ) -> Result<Running, String> {
+    prepare(home, profile, target, policy).await?.attach(home)
+}
+
+/// [limit.safe] The server must have loaded the selected model before the
+/// original session gives up its terminal. Only attach can send the prompt.
+pub(super) struct Prepared {
+    forms: Option<forms::Server>,
+    cmd: Command,
+    listener: TcpListener,
+    token: String,
+    target: Target,
+    policy: SessionPolicy,
+}
+
+pub(super) async fn prepare(
+    home: &Path,
+    profile: Profile,
+    target: Target,
+    policy: SessionPolicy,
+) -> Result<Prepared, String> {
     check_unbound(home, None, &[])?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -887,30 +925,56 @@ pub(super) async fn start(
             profile.launch(&target, address, &token, policy.automation),
         )
     };
-    let child = spawn_tui(home, cmd)?;
-    let pid = forms
-        .as_ref()
-        .map(forms::Server::pid)
-        .or_else(|| child.id())
-        .ok_or(START)?;
-    let client = Client::new(pid, &token, address)?;
-    let session = Arc::new(Session {
-        selected: watch::Sender::new(target.model().into()),
-        target,
-        client,
-        policy,
-        history: Default::default(),
-        home: Some(home.to_owned()),
-        works: watch::Sender::new(Activity::Starting),
-        asked: watch::Sender::default(),
-        stops: broadcast::Sender::new(8),
-    });
-    Ok(Running {
-        child,
+    Ok(Prepared {
         forms,
+        cmd,
         listener,
-        session,
+        token,
+        target,
+        policy,
     })
+}
+
+impl Prepared {
+    pub(super) fn live(&mut self) -> bool {
+        self.forms.as_mut().is_some_and(forms::Server::live)
+    }
+
+    pub(super) fn attach(self, home: &Path) -> Result<Running, String> {
+        let Self {
+            forms,
+            cmd,
+            listener,
+            token,
+            target,
+            policy,
+        } = self;
+        let address = listener.local_addr().map_err(|_| START)?;
+        let child = spawn_tui(home, cmd)?;
+        let pid = forms
+            .as_ref()
+            .map(forms::Server::pid)
+            .or_else(|| child.id())
+            .ok_or(START)?;
+        let client = Client::new(pid, &token, address)?;
+        let session = Arc::new(Session {
+            selected: watch::Sender::new(target.model().into()),
+            target,
+            client,
+            policy,
+            history: Default::default(),
+            home: Some(home.to_owned()),
+            works: watch::Sender::new(Activity::Starting),
+            asked: watch::Sender::default(),
+            stops: broadcast::Sender::new(8),
+        });
+        Ok(Running {
+            child,
+            forms,
+            listener,
+            session,
+        })
+    }
 }
 
 pub(super) async fn run(running: Running) -> Result<i32, String> {

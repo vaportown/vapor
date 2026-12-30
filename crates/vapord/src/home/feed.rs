@@ -732,6 +732,9 @@ mod tests {
             seen: "1".into(),
         };
         let mut first = Home::empty();
+        // Replay the same saved choice as the published wire fixture.
+        first.choices.default.target =
+            vapor_proto::home::Target::Model(vapor_proto::home::Family::Opus);
         first.needs = vec![need("a"), need("b")];
         let mut work = vapor_proto::work::Card {
             id: 1,

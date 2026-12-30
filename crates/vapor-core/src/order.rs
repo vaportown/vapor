@@ -9,8 +9,8 @@
 //! 3. Another login of its client with room. When only the limit of its own model is full, and
 //!    no other login has room for that model: Opus on its own login.
 //! 4. Claim the free reset of a login of its client, if a seventh of a week comes back.
-//! 5. Another client: the one that the session began in, then Claude Code and Codex.
-//! 6. A login with little left, then Antigravity, then a login of its client that offers less.
+//! 5. Another client, preferring the one the session began in, then the person's order.
+//! 6. A login with little left, then the last choice, then a login of its client that offers less.
 //! 7. Any free reset that gives back five points.
 //! 8. Wait for the login that has room first.
 //!
@@ -20,6 +20,7 @@
 use std::cmp::Reverse;
 
 use serde::{Deserialize, Serialize};
+use vapor_proto::home::SubscriptionOrder;
 use vapor_proto::{AccountId, ProviderKind, QuotaWindow};
 
 const MINUTE: u64 = 60;
@@ -105,6 +106,7 @@ pub struct Session {
     /// The person's settings.
     pub switch_logins: bool,
     pub other_clients: bool,
+    pub order: SubscriptionOrder,
     pub claim_resets: bool,
 }
 
@@ -154,6 +156,7 @@ pub fn has_room(login: &Login, now: u64) -> bool {
         opus: false,
         switch_logins: true,
         other_clients: true,
+        order: SubscriptionOrder::default(),
         claim_resets: false,
     };
     let list = List {
@@ -164,6 +167,37 @@ pub fn has_room(login: &Login, now: u64) -> bool {
         off: None,
     };
     list.has_room(login)
+}
+
+/// [limit.other-client] Wait for an imminent reset before spending.
+pub fn full_past_short_wait(window: &QuotaWindow, now: u64) -> bool {
+    window.used == vapor_proto::BasisPoints::FULL
+        && window
+            .resets_at_secs
+            .is_some_and(|end| end > now.saturating_add(SOON))
+}
+
+/// [limit.other-client] A wait alone is not proof of exhaustion. All three clients
+/// must have a subscription, and every one must report an actual full meter.
+/// A free reset or a short wait takes precedence over paid work.
+pub fn subscriptions_exhausted(logins: &[Login], now: u64) -> bool {
+    let mut full = [false; 3];
+    for login in logins.iter().filter(|login| !login.per_token) {
+        if login.door == Door::Shut
+            || login
+                .reset
+                .is_some_and(|reset| reset.ends.is_none_or(|end| end > now))
+            || !login
+                .five_hour
+                .iter()
+                .chain(&login.week)
+                .any(|window| full_past_short_wait(window, now))
+        {
+            return false;
+        }
+        full[SubscriptionOrder::default().position(login.client)] = true;
+    }
+    full.into_iter().all(|found| found)
 }
 
 /// When the daemon looks whether to claim the free reset of a login.
@@ -226,7 +260,7 @@ rules! {
     OtherClient LittleLeft AnyReset
     Refused Shut PerToken Reserve Listed OneTurn SeveralTurns AtWork Lasts
     DayAhead HourAhead FivePoints WeekShort RoomAfter CodexWeek CodexFiveHours
-    HomeFirst AntigravityLast SoonestReset MostLeft EqualFirst RunningFirst
+    HomeFirst ClientOrder SoonestReset MostLeft EqualFirst RunningFirst
     SwitchLogins OtherClients ClaimResets
 }
 
@@ -453,20 +487,33 @@ impl<'a, F: Fn(&Login) -> Offered> List<'a, F> {
         logins.collect()
     }
 
-    /// The clients in their order: the session's own, then the one it began in.
-    fn place(&self, login: &Login) -> (bool, bool) {
+    /// [limit.other-client] Stay with this client, then return to the original
+    /// conversation when possible. Compare expiry only within a client.
+    fn place(&self, login: &Login) -> (bool, bool, usize) {
         (
             login.client != self.session.client,
             login.client != self.session.home && self.on(Rule::HomeFirst),
+            if self.on(Rule::ClientOrder) {
+                self.session.order.position(login.client)
+            } else {
+                0
+            },
         )
     }
 
-    /// One login of Antigravity serves all of its sessions, so it comes after what little the
-    /// others have left, unless the session began there.
+    /// Even a short turn on a preferred login comes before the last
+    /// alternative. Skip the current client when comparing the other two.
     fn comes_last(&self, login: &Login) -> bool {
-        login.client == ProviderKind::Antigravity
+        let order = self.session.order;
+        let last = if order.position(self.session.client) == 2 {
+            1
+        } else {
+            2
+        };
+        order.position(login.client) == last
+            && login.client != self.session.client
             && login.client != self.session.home
-            && self.on(Rule::AntigravityLast)
+            && self.on(Rule::ClientOrder)
     }
 
     /// What expires first goes first. Without a date nothing expires.
