@@ -7677,17 +7677,18 @@ test -z "$text"
         draft: Option<(&'static str, &'static [u8])>,
     ) -> (String, Vec<(String, &'static str)>) {
         let (captured, settled, _) =
-            run_inbox_events(dir, script, client, cols, idle_settle, message, draft);
+            run_inbox_events(dir, script, client, cols, idle_settle, vec![message], draft);
         (captured, settled)
     }
 
+    /// As [`run_inbox`]. The messages after the first come with its first outcome.
     fn run_inbox_events(
         dir: &Path,
         script: &str,
         (provider, prompt): (ProviderKind, Option<&str>),
         cols: u16,
         idle_settle: Duration,
-        message: InboxMessage,
+        messages: Vec<InboxMessage>,
         draft: Option<(&'static str, &'static [u8])>,
     ) -> (String, Vec<(String, &'static str)>, Vec<PoolEvent>) {
         let cfg = dir.join("cfg");
@@ -7713,15 +7714,16 @@ test -z "$text"
         config.approvals.mode = ApprovalMode::Auto;
 
         let (tx, rx) = mpsc::channel();
-        tx.send(message.clone()).unwrap();
-        tx.send(message.clone()).unwrap();
+        tx.send(messages[0].clone()).unwrap();
+        tx.send(messages[0].clone()).unwrap();
         let settled = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&settled);
         let tx = Mutex::new(tx);
         let settle = move |id: String, outcome: &'static str| {
             let mut settled = sink.lock().unwrap();
             if settled.is_empty() {
-                let _ = tx.lock().unwrap().send(message.clone());
+                let tx = tx.lock().unwrap();
+                messages.iter().for_each(|m| drop(tx.send(m.clone())));
             }
             settled.push((id, outcome));
         };
@@ -7873,23 +7875,49 @@ test -z "$text"
     }
 
     fn real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait() {
-        check_working_codex_inbox(false);
+        check_working_codex_inbox(None);
     }
 
-    fn real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it() {
-        check_working_codex_inbox(true);
+    // [sessions.open] The next message needs Main's editor, and so do the person's next words.
+    fn real_pty_a_codex_side_question_gives_the_keyboard_back_to_main() {
+        check_working_codex_inbox(Some(SideTab::Vapors));
     }
 
-    fn check_working_codex_inbox(side: bool) {
+    // [sessions.open]
+    fn real_pty_a_codex_side_tab_keeps_the_keyboard_once_the_person_types() {
+        check_working_codex_inbox(Some(SideTab::Typed));
+    }
+
+    // [sessions.open]
+    fn real_pty_a_codex_side_tab_keeps_the_keyboard_when_settings_change_keys() {
+        check_working_codex_inbox(Some(SideTab::OwnKeys));
+    }
+
+    /// What Vapor may do with the keyboard once its question has opened a side tab.
+    #[derive(PartialEq)]
+    enum SideTab {
+        Vapors,
+        /// The person typed while the tab opened.
+        Typed,
+        /// `⌃/` answers an approval in the person's settings.
+        OwnKeys,
+    }
+
+    fn check_working_codex_inbox(side: Option<SideTab>) {
         let dir = unique_temp_dir("inbox-working");
-        let mut message = InboxMessage::simple(
+        let mut messages = vec![InboxMessage::simple(
             "msg/status/1",
             "[from build] Which checks passed before the current release?",
-        );
-        message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
-        let expected = format!("/btw Vapor: {}", message.text);
+        )];
+        let gives_back = side == Some(SideTab::Vapors);
+        if gives_back {
+            messages.push(InboxMessage::simple("msg/status/2", "And the tests?"));
+        }
+        for message in &mut messages {
+            message.delivery_mode = vapor_proto::MessageDeliveryMode::BtwSideChat;
+        }
         let rule = "─".repeat(65);
-        let frame = |name, draft: &str, hints: &str| {
+        let frame = |name: &str, draft: &str, hints: &str| {
             frame_file(
                 &dir,
                 name,
@@ -7904,24 +7932,7 @@ test -z "$text"
             "Ask Codex to do anything",
             "← for agents       ∞ Persistent (2m 31s) · ⚠ 3 · f2",
         );
-        let (first, last) = expected.split_at(61);
-        let draft = frame(
-            "draft",
-            &format!("{first}\r\n  {last}"),
-            "                                      ∞ Persistent (2m 32s)",
-        );
-        let accepted = if side {
-            frame_file(
-                &dir,
-                "side",
-                "\x1b[2J\x1b[H Vapor: [from… ×                                   +  ›\r\n\r\n\
-                 › Vapor: [from build] Which checks passed before the current\r\n  release?\r\n\r\n\
-                 • Working (1s • esc to interrupt)\r\n\r\n› Ask a follow-up question\r\n\r\n  GPT-6.3-Astra default · ~ · Vapor: [from build] Which checks\r\n  passed… · Agent\r\n  ← for agents · Side from main thread · ⌃/ to switch",
-            )
-        } else {
-            empty.clone()
-        };
-        let startup = if side {
+        let startup = if side.is_some() {
             let splash = frame_file(
                 &dir,
                 "splash",
@@ -7933,35 +7944,92 @@ test -z "$text"
         } else {
             String::new()
         };
+        let key = read_key("key");
+        let typed = (side == Some(SideTab::Typed)).then_some(("Side starting", &b"x"[..]));
+        let opening = if typed.is_some() {
+            format!("printf 'Side starting...'\n{key}\n[ \"$key\" = 78 ] || exit 5")
+        } else {
+            String::new()
+        };
+        let back = if gives_back {
+            format!("{key}\n[ \"$key\" = 1f ] || exit 6\ncat '{empty}'")
+        } else {
+            String::new()
+        };
+        if side == Some(SideTab::OwnKeys) {
+            fs::create_dir(dir.join("cfg")).unwrap();
+            let settings = "tui.keymap.approval.approve = \"ctrl-/\"";
+            fs::write(dir.join("cfg/config.toml"), settings).unwrap();
+        }
+        let mut questions = String::new();
+        for message in &messages {
+            let expected = format!("/btw Vapor: {}", message.text);
+            let (first, last) = expected.split_at(expected.len().min(61));
+            let number = message.id.rsplit('/').next().unwrap();
+            let draft = frame(
+                &format!("draft-{number}"),
+                format!("{first}\r\n  {last}").trim_end(),
+                "                                      ∞ Persistent (2m 32s)",
+            );
+            let accepted = if side.is_some() {
+                let question = message.text.replace("current ", "current\r\n  ");
+                frame_file(
+                    &dir,
+                    &format!("side-{number}"),
+                    &format!(
+                        "\x1b[2J\x1b[H Vapor: [from… ×                                   +  ›\r\n\r\n\
+                         › Vapor: {question}\r\n\r\n\
+                         • Working (1s • esc to interrupt)\r\n\r\n› Ask a follow-up question\r\n\r\n  GPT-6.3-Astra default · ~ · Vapor: [from build] Which checks\r\n  passed… · Agent\r\n  ← for agents · Side from main thread · ⌃/ to switch"
+                    ),
+                )
+            } else {
+                empty.clone()
+            };
+            questions += &format!(
+                "{READ_TEXT}\n\
+                 [ \"$text\" = '{expected}' ] || exit 2\n\
+                 cat '{draft}'\n\
+                 {READ_ENTER}\n\
+                 {opening}\n\
+                 cat '{accepted}'\n\
+                 {back}\n"
+            );
+        }
         let script = format!(
             "#!/bin/sh\n\
              {WATCHDOG}\n\
              {startup}\n\
              stty raw -echo min 0 time 40\n\
              cat '{empty}'\n\
-             {READ_TEXT}\n\
-             [ \"$text\" = '{expected}' ] || exit 2\n\
-             cat '{draft}'\n\
-             {READ_ENTER}\n\
-             cat '{accepted}'\n\
+             {questions}\
              stty raw -echo min 0 time 12\n\
              {READ_TEXT}\n\
              test -z \"$text\"\n"
         );
+        let mut sent: Vec<_> = messages.iter().map(|m| m.id.clone()).collect();
+        // The first was offered again when its outcome came.
+        sent.insert(0, sent[0].clone());
         // The mock exits well before this idle interval could elapse.
-        let (_, settled) = run_inbox_message(
+        let (_, settled, _) = run_inbox_events(
             &dir,
             &script,
-            (ProviderKind::Codex, side.then_some("Run the checks.")),
+            (
+                ProviderKind::Codex,
+                side.is_some().then_some("Run the checks."),
+            ),
             67,
             Duration::from_secs(60),
-            message,
-            None,
+            messages,
+            typed,
         );
-        let id = "msg/status/1".to_owned();
+        // The person's own words can have gone in with the question.
+        let outcome = match side {
+            Some(SideTab::Typed) => InboxSettle::UNCONFIRMED,
+            _ => InboxSettle::SENT,
+        };
         assert_eq!(
             settled,
-            [(id.clone(), InboxSettle::SENT), (id, InboxSettle::SENT)]
+            sent.into_iter().map(|id| (id, outcome)).collect::<Vec<_>>()
         );
     }
 
@@ -8089,10 +8157,10 @@ test -z "$text"
             (ProviderKind::Claude, None),
             100,
             Duration::from_millis(60),
-            InboxMessage::simple(
+            vec![InboxMessage::simple(
                 INBOX_E2E_ID,
                 "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
-            ),
+            )],
             Some(("Background update waiting", b"c\x1b")),
         );
         let waits = events.iter().filter_map(|event| match event {
@@ -8496,7 +8564,7 @@ test -z "$text"
             (ProviderKind::Claude, None),
             80,
             Duration::from_millis(60),
-            InboxMessage::simple(INBOX_E2E_ID, "Check the build."),
+            vec![InboxMessage::simple(INBOX_E2E_ID, "Check the build.")],
             None,
         );
         assert_eq!(
@@ -8539,10 +8607,10 @@ test -z "$text"
             (ProviderKind::Claude, None),
             200,
             Duration::from_millis(60),
-            InboxMessage::simple(
+            vec![InboxMessage::simple(
                 INBOX_E2E_ID,
                 "Check lint failed on abc1234.\n  Log: /tmp/lint.log",
-            ),
+            )],
             None,
         );
         assert!(
@@ -19268,7 +19336,9 @@ exec perl -e '
         real_pty_a_split_working_redraw_keeps_the_persons_unsubmitted_draft,
         real_pty_inbox_submits_a_wrapped_notice_when_codex_changes_shortcuts,
         real_pty_inbox_uses_a_free_working_codex_editor_without_an_idle_wait,
-        real_pty_inbox_confirms_the_codex_side_question_without_typing_into_it,
+        real_pty_a_codex_side_question_gives_the_keyboard_back_to_main,
+        real_pty_a_codex_side_tab_keeps_the_keyboard_once_the_person_types,
+        real_pty_a_codex_side_tab_keeps_the_keyboard_when_settings_change_keys,
         real_pty_inbox_types_a_question_for_claude_code_into_its_turn,
         real_pty_inbox_goes_on_after_the_person_closes_a_side_question,
         real_pty_inbox_types_a_queued_message_at_the_empty_prompt_and_not_into_a_menu,

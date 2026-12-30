@@ -124,7 +124,7 @@ Run `vapor --version` and find that version in the [changelog](https://github.co
 ## Message another session
 
 - `vapor msg send <session-id> "<text>" --expect-reply` asks another session on this host. `vapor sessions` lists them.
-- The default `--mode btw` can reach the other session during its turn. Codex and Antigravity answer it on the side. Claude Code reads it with its next tool result, or as its next prompt if the turn ends first. `--mode main` always waits until the current turn ends. Keep `--mode urgent` for a blocker. Every mode waits while the person types or decides on an approval. A queued message isn't a delivered one.
+- The default `--mode btw` can reach the other session during its turn. Codex and Antigravity answer it on the side. Claude Code reads it with its next tool result, or as its next prompt if the turn ends first. While a side chat in Codex has the keyboard, messages wait. Vapor gives the keyboard back after its own question, unless the person typed or their settings change Codex's keys. `--mode main` always waits until the current turn ends. Keep `--mode urgent` for a blocker. Every mode waits while the person types or decides on an approval. A queued message isn't a delivered one.
 - Only the receiving session can run `vapor msg reply <correlation-id> "<answer>"`. Vapor identifies you by your session key. If you use `--from`, name your own session.
 - An answer that you write into your conversation or a side chat stays there until you send the reply. If a sandbox blocks the connection before sending, request permission for that command to reach the local Vapor service. Retry only with permission. A timeout can mean Vapor queued the reply and you lost the receipt.
 

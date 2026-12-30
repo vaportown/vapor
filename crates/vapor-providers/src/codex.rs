@@ -1167,6 +1167,39 @@ fn chooses_model_nudge(login: Option<&str>, cwd: &str, options: &[String]) -> bo
         )
 }
 
+/// Whether the person's settings or launch options can give Codex's keys another meaning. What
+/// can't be read could do so too.
+pub fn may_change_keys(login: Option<&str>, cwd: &str, options: &[String]) -> bool {
+    use std::io::{Error, ErrorKind};
+    let in_folder = |folder: &Path| -> Result<bool, Error> {
+        let files = match fs::read_dir(folder) {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(false);
+            }
+            files => files?,
+        };
+        for file in files {
+            let file = file?;
+            // Codex also reads managed_config.toml, and a NAME.config.toml for each profile.
+            let name = file.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.ends_with("config.toml") {
+                let text = fs::read_to_string(file.path())?;
+                let settings = toml_edit::Document::parse(text).map_err(Error::other)?;
+                let tui = settings.get("tui");
+                if tui.is_some_and(|tui| tui.get("keymap").is_some()) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+    let home = std::env::var_os("HOME");
+    crate::primer::codex_override(options, |arg| arg.contains("keymap"))
+        || crate::primer::codex_config_folders(login, home.as_deref().map(Path::new), cwd)
+            .iter()
+            .any(|folder| in_folder(folder).unwrap_or(true))
+}
+
 /// Whether the person's own settings for this login say if Codex asks about updates.
 fn chooses_update_question(login_folder: &str) -> bool {
     let settings = fs::read_to_string(Path::new(login_folder).join("config.toml"));
@@ -1418,6 +1451,72 @@ mod tests {
         )
         .unwrap();
         assert!(launch(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_keymap_in_any_codex_setting_or_option_can_change_its_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let [login, project] = ["login", "work"].map(|dir| {
+            let dir = root.path().join(dir);
+            fs::create_dir(&dir).unwrap();
+            dir
+        });
+        fs::create_dir(project.join(".git")).unwrap();
+        let cwd = project.join("app");
+        fs::create_dir(&cwd).unwrap();
+        let changes = |options: &[&str]| {
+            let options: Vec<_> = options.iter().map(|s| s.to_string()).collect();
+            may_change_keys(login.to_str(), cwd.to_str().unwrap(), &options)
+        };
+        assert!(!changes(&[]));
+        for (settings, changed) in [
+            (
+                "[tui]\ntheme = \"keymap\"\n[projects.\"/src/keymap\"]\ntrust_level = \"trusted\"",
+                false,
+            ),
+            ("# [tui.keymap]\nmodel = \"m\"", false),
+            (
+                "[tui.keymap.global]\ntoggle_side_conversation = \"f2\"",
+                true,
+            ),
+            ("tui = { \"key\\u006dap\" = { preset = \"vim\" } }", true),
+            ("[tui", true),
+        ] {
+            fs::write(login.join("config.toml"), settings).unwrap();
+            assert_eq!(changes(&[]), changed, "{settings}");
+        }
+        fs::write(login.join("AGENTS.md"), "[tui.keymap]").unwrap();
+        for file in [
+            login.join("config.toml"),
+            login.join("managed_config.toml"),
+            login.join("work.config.toml"),
+            project.join(".codex/config.toml"),
+            cwd.join(".codex/config.toml"),
+        ] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "tui.keymap.approval.approve = \"ctrl-/\"").unwrap();
+            assert!(changes(&[]), "{}", file.display());
+            // A folder in the file's place can't be read.
+            fs::remove_file(&file).unwrap();
+            fs::create_dir(&file).unwrap();
+            assert!(changes(&[]), "{}", file.display());
+            fs::remove_dir(&file).unwrap();
+            assert!(!changes(&[]), "{}", file.display());
+        }
+        for options in [
+            &["-c", "tui.keymap.global.toggle_side_conversation=\"f2\""][..],
+            &["--config", "tui = { keymap = { preset = \"vim\" } }"],
+            &["--config=tui.\"keymap\".preset=\"vim\""],
+            &["-ctui.keymap.preset=\"vim\""],
+        ] {
+            assert!(changes(options), "{options:?}");
+        }
+        for options in [
+            &["-c", "model=o3", "--full-auto"][..],
+            &["--", "-c", "tui.keymap.preset=\"vim\""],
+        ] {
+            assert!(!changes(options), "{options:?}");
+        }
     }
 
     #[test]

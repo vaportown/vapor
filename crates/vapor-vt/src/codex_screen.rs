@@ -1926,10 +1926,16 @@ fn side_tab_status(above: &[String], rows: &[String], columns: Option<usize>) ->
         && columns.is_none_or(wrapped)
 }
 
-/// The first submitted message in a focused side tab. On a narrow screen
-/// this tab fills the terminal. In a split, both model rows can wrap while
-/// Main loses its placeholder, so use the tab bar to locate the right pane.
-pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
+/// The first submitted message in a focused side tab.
+pub(crate) fn side_question(lines: Vec<String>) -> Option<Vec<String>> {
+    Some(first_side_message(&focused_side_tab(lines)?)?.to_vec())
+}
+
+/// The rows between the tab bar and the empty editor of a side tab that has
+/// the keyboard. On a narrow screen this tab fills the terminal. In a split,
+/// both model rows can wrap while Main loses its placeholder, so use the tab
+/// bar to locate the right pane.
+pub(crate) fn focused_side_tab(mut lines: Vec<String>) -> Option<Vec<String>> {
     let top = side_tab_row(&lines)?;
     let last = lines.iter().rposition(|row| !is_blank(row))?;
     let side = &mut lines[top..=last];
@@ -1950,7 +1956,7 @@ pub(crate) fn side_question(mut lines: Vec<String>) -> Option<Vec<String>> {
     {
         return None;
     }
-    Some(first_side_message(side.get(1..input)?)?.to_vec())
+    Some(side.get(1..input)?.to_vec())
 }
 
 fn divider_columns(row: &str) -> impl Iterator<Item = usize> {
@@ -4218,6 +4224,65 @@ mod tests {
             ] {
                 assert!(!received(&changed), "{changed}");
             }
+        }
+    }
+
+    // [sessions.open]
+    #[test]
+    fn a_side_tab_has_the_keyboard_only_with_an_empty_editor_of_its_own() {
+        let has_it = |text: &str| {
+            let mut screen = crate::VtScreen::new(16, 120, 0);
+            screen.feed(text.as_bytes());
+            crate::classify::codex_side_tab_has_keyboard(&screen)
+        };
+        let main = [
+            "• Working (18s)",
+            "",
+            "›",
+            "",
+            "  GPT-6.3-Astra persistent · ~/work",
+        ];
+        let tab = [
+            " Audit th… ×                      +  ›",
+            "",
+            "› How did the checks go?",
+            "",
+            "• All checks passed.",
+            "",
+            "› Ask a follow-up question",
+            "",
+            "  GPT-6.3-Astra default · ~/work ·",
+            "  Audit the release checks",
+            "  ← for agents · ? for shortcuts",
+        ];
+        for frame in [
+            tab.join("\r\n"),
+            join_side_by_side(&main, &tab, 79).join("\r\n"),
+        ] {
+            assert!(has_it(&frame), "{frame}");
+            // The tab opens before Codex shows the question in it.
+            let new = frame.replace("› How did the checks go?", "");
+            assert!(has_it(&new), "{new}");
+            for other in [
+                // The person writes there, or a menu has taken the editor's place.
+                frame.replace("Ask a follow-up question", "And the build?"),
+                frame.replace("› Ask a follow-up question", "› 1. Yes, proceed (y)"),
+                frame.replace("› Ask a follow-up question", ""),
+                // Main's own editor, and a screen without a side tab.
+                frame.replace("Ask a follow-up question", "Ask Codex to do anything"),
+                frame.replace('×', "x"),
+                format!("{frame}\x1b[?2026h"),
+            ] {
+                assert!(!has_it(&other), "{other}");
+            }
+        }
+        // Main has the keyboard beside each of these tabs.
+        for (cols, divider, bar, status) in side_tabs() {
+            let screen = main_beside_side_tab((cols, divider), main_rows(cols), bar, status);
+            assert!(
+                !crate::classify::codex_side_tab_has_keyboard(&screen),
+                "{cols} {bar}"
+            );
         }
     }
 
