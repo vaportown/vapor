@@ -333,7 +333,7 @@ impl Prompt {
         if self.paid.source.is_none()
             || !matches!(self.under, Under::Nothing)
             || self.voice.is_open()
-            || self.untaken(home).is_some()
+            || self.asked(home).is_some()
             || !cx.focused
             || self.blank() && !self.pick.explicit()
         {
@@ -344,15 +344,32 @@ impl Prompt {
             return None;
         }
         if let Draft::Selected(selection) = &draft
-            && self
-                .paid
-                .selection
-                .as_ref()
-                .is_some_and(|current| current != selection)
+            && (self.asks(&self.field, &self.pick, home)
+                || self
+                    .paid
+                    .selection
+                    .as_ref()
+                    .is_some_and(|current| current != selection))
         {
             return None;
         }
         Some(draft)
+    }
+
+    /// Another Enter starts the session. It lacks nothing, and a paid one has its price.
+    pub(super) fn can_start(&self, home: &Home, cx: &Cx) -> bool {
+        let choice = self.pick.choice(home);
+        let priced = |draft| match draft {
+            Draft::Selected(selection) => {
+                self.paid.selection == Some(selection)
+                    && matches!(self.paid.answer, Some(Ok(Preview::Ready(_))))
+            }
+            Draft::NeedsModel | Draft::NeedsFolder => false,
+        };
+        !self.pick.unselected(home)
+            && !picker::needs_connection(&choice, home)
+            && picker::refusal(&self.pick, home, cx).is_none()
+            && self.paid_choice(&choice, home).is_none_or(priced)
     }
 
     /// A long ID wraps below the prompt. Shorter IDs fit the heading in full.

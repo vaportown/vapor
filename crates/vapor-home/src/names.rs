@@ -255,11 +255,15 @@ fn known(home: &Home) -> impl Iterator<Item = Word> {
         })
 }
 
+/// What stands behind this command, in whatever case somebody wrote it.
+fn behind<'a>(command: &str, word: &'a str) -> Option<&'a str> {
+    let (start, behind) = word.split_at_checked(command.len())?;
+    start.eq_ignore_ascii_case(command).then_some(behind)
+}
+
 /// The letters of a typed name, after its sign or its command.
 pub(crate) fn letters(word: &str) -> &str {
-    let name = word
-        .strip_prefix(MODEL)
-        .or_else(|| word.strip_prefix(EFFORT));
+    let name = behind(MODEL, word).or_else(|| behind(EFFORT, word));
     name.or_else(|| word.get(1..)).unwrap_or_default()
 }
 
@@ -269,9 +273,9 @@ pub(crate) fn matches(word: &str, home: &Home) -> Vec<Word> {
     let letters = letters(word);
     let start = letters.to_lowercase();
     let model = |w: &Word| matches!(w, Word::Client(_) | Word::Target(Target::Model(_)));
-    let mut found: Vec<Word> = if word.starts_with(MODEL) {
+    let mut found: Vec<Word> = if behind(MODEL, word).is_some() {
         known(home).filter(model).collect()
-    } else if word.starts_with(EFFORT) {
+    } else if behind(EFFORT, word).is_some() {
         let level = |w: &Word| matches!(w, Word::Effort(_));
         known(home).filter(level).collect()
     } else if word.starts_with('/') {
@@ -342,7 +346,7 @@ pub(crate) fn asked(field: &Field) -> Option<(Range<usize>, String)> {
     let text = field.text();
     let start = text.len() - text.trim_start().len();
     let (command, after) = [MODEL, EFFORT].into_iter().find_map(|command| {
-        let after = text[start..].strip_prefix(command.trim_end())?;
+        let after = behind(command.trim_end(), &text[start..])?;
         let apart = after.starts_with(char::is_whitespace);
         apart.then_some((command, after.trim_start()))
     })?;
@@ -355,6 +359,28 @@ pub(crate) fn asked(field: &Field) -> Option<(Range<usize>, String)> {
     let name = name.trim_matches(|c: char| c.is_ascii_punctuation());
     let name = if field.folded(end - 1) { "" } else { name };
     Some((start..end, format!("{command}{name}")))
+}
+
+/// The same, unless Esc made it ordinary text.
+pub(crate) fn untaken(field: &Field) -> Option<(Range<usize>, String)> {
+    let (at, command) = asked(field)?;
+    let verb = command.find(' ').unwrap_or(command.len());
+    let text = |(part, name): (&Range<usize>, &str)| {
+        // Esc on the command alone counts for each name after it.
+        let after = command.strip_prefix(name);
+        *part == (at.start..at.start + verb)
+            && after.is_some_and(|after| after.is_empty() || after.starts_with(' '))
+    };
+    (!field.kept().any(text)).then_some((at, command))
+}
+
+/// The name that begins here is ordinary text, for as long as its first word stands here.
+pub(crate) fn keep(field: &mut Field, name: Range<usize>) {
+    let asked = asked(field).filter(|(at, _)| at.start == name.start);
+    let typed = field.text()[name.clone()].trim_end();
+    let word = typed.find(char::is_whitespace).unwrap_or(typed.len());
+    let command = asked.map_or_else(|| typed.to_lowercase(), |(_, command)| command);
+    field.keep(name.start..name.start + word, command);
 }
 
 /// What the name in [`asked`] stands for, if anybody has it.

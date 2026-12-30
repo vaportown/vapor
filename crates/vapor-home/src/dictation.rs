@@ -565,7 +565,7 @@ fn correct(field: &mut Field, mut draft: Draft, words: &str) -> (Draft, bool) {
         // The cursor goes behind words that come where it stands or that take the place of what
         // is selected. Otherwise it stays where the person goes on.
         let selected = field.selected().unwrap_or_default();
-        let fits = if !draft.said && selected == old && field.sides().0 == before {
+        let fits = if selected == old && field.sides().0 == before {
             field.insert(new.text())
         } else {
             field.mend(draft.from..draft.text.len(), new)

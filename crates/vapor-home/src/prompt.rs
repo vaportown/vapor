@@ -69,10 +69,8 @@ pub struct Prompt {
     said: Option<Said>,
     /// The choices before each letter that may still be the start of a sentence.
     taken: Vec<Pick>,
-    /// Names that Esc made ordinary text, each with the place where it begins.
-    kept: Vec<(usize, String)>,
-    /// Nobody has the name after `/model` or `/effort` in this prompt. The person knows it, so
-    /// the next Enter sends it anyway, but only on this choice.
+    /// The prompt that Enter asked about, because nobody has the name after `/model` or
+    /// `/effort`. The next Enter sends it anyway, but only on this choice.
     anyway: Option<(String, Choice)>,
     /// The person's own folder, which reads as `~`.
     me: Option<String>,
@@ -332,7 +330,6 @@ impl Default for Prompt {
             again: None,
             said: None,
             taken: Vec::new(),
-            kept: Vec::new(),
             anyway: None,
             me: me.and_then(|p| p.into_os_string().into_string().ok()),
             reader: None,
@@ -488,6 +485,15 @@ impl Prompt {
                 microphone: said.microphone,
             });
         }
+        if let Some(words) = self.question(home, cx) {
+            return Some(News {
+                sign: None,
+                tone: Tone::Low,
+                words,
+                opens: false,
+                microphone: false,
+            });
+        }
         if let Some(start) = self.starting().filter(|start| self.quiet_since(start)) {
             return Some(News {
                 sign: Some(Piece::new(Tone::Working, "●")),
@@ -547,28 +553,19 @@ impl Prompt {
         names::typing(&self.field).map_or("", |word| &self.field.text()[word])
     }
 
-    /// The name that begins here is ordinary text, until another one stands in its place.
-    fn keep(&mut self, word: Range<usize>) {
-        let asked = names::asked(&self.field).filter(|(at, _)| at.start == word.start);
-        let letters = self.field.text()[word.clone()].trim_end();
-        let name = asked.map_or_else(|| letters.to_owned(), |(_, command)| command);
-        self.kept.push((word.start, name));
-    }
-
     /// The name at the cursor is ordinary text.
     fn keep_name(&mut self) {
         if let Some(word) = names::typing(&self.field) {
-            self.keep(word);
+            names::keep(&mut self.field, word);
         }
     }
 
     /// The prompt came back as it was sent. A name at its end was text then, and so was a command
     /// at its start.
     fn keep_as_sent(&mut self) {
-        self.kept.clear();
         self.keep_name();
         if let Some((at, _)) = names::asked(&self.field) {
-            self.keep(at);
+            names::keep(&mut self.field, at);
         }
     }
 
@@ -578,40 +575,58 @@ impl Prompt {
         self.history.edited();
     }
 
-    /// `/model` or `/effort` at the start of this text with a name that was never taken. The
-    /// cursor went on, the text came in one piece, or nobody has that name. Esc makes a name
-    /// text, and another Enter sends one that nobody has.
-    fn untaken_in(
-        &self,
-        field: &Field,
-        pick: &Pick,
-        home: &Home,
-    ) -> Option<(Range<usize>, String)> {
-        let (at, command) = names::asked(field)?;
-        let text = |(_, name): &(usize, String)| {
-            // Esc on the command alone counts for each name after it.
-            let after = command.strip_prefix(&**name);
-            after.is_some_and(|after| after.is_empty() || after.starts_with(' '))
-        };
-        let known = |(text, choice): &(String, Choice)| {
-            text == field.text() && choice::same(choice, &pick.wanted(home))
-        };
-        let goes = self.kept.iter().any(text) || self.anyway.as_ref().is_some_and(known);
-        (!goes).then_some((at, command))
-    }
-
-    fn untaken(&self, home: &Home) -> Option<(Range<usize>, String)> {
-        self.untaken_in(&self.field, &self.pick, home)
-    }
-
-    /// The same for a name that somebody has. It counts as if a list had its highlight on it.
-    fn asked_in(&self, field: &Field, pick: &Pick, home: &Home) -> Option<(Range<usize>, Word)> {
-        let (at, command) = self.untaken_in(field, pick, home)?;
+    /// `/model` or `/effort` at the start of this text with a name that somebody has and that was
+    /// never taken. The cursor went on, or the text came in one piece. It counts as if a list had
+    /// its highlight on it.
+    fn asked_in(field: &Field, home: &Home) -> Option<(Range<usize>, Word)> {
+        let (at, command) = names::untaken(field)?;
         Some((at, names::taken(&command, home)?))
     }
 
     fn asked(&self, home: &Home) -> Option<(Range<usize>, Word)> {
-        self.asked_in(&self.field, &self.pick, home)
+        Self::asked_in(&self.field, home)
+    }
+
+    /// The same with a name that nobody has, and whether Enter asked about it. That counts for
+    /// this text on this choice.
+    fn unknown(&self, field: &Field, pick: &Pick, home: &Home) -> Option<(String, bool)> {
+        let (_, command) = names::untaken(field)?;
+        let this = |(text, choice): &(String, Choice)| {
+            text == field.text() && choice::same(choice, &pick.wanted(home))
+        };
+        let asked = self.anyway.as_ref().is_some_and(this);
+        let unknown = names::taken(&command, home).is_none();
+        unknown.then_some((command, asked))
+    }
+
+    /// Enter asks about a name before anything starts.
+    fn asks(&self, field: &Field, pick: &Pick, home: &Home) -> bool {
+        self.unknown(field, pick, home)
+            .is_some_and(|(_, asked)| !asked)
+    }
+
+    /// [prompt.names] The question that Enter asked. It stands here for as long as it counts, but
+    /// a list has its own Enter.
+    fn question(&self, home: &Home, cx: &Cx) -> Option<String> {
+        if self.anyway.is_none() || !matches!(self.under, Under::Nothing) {
+            return None;
+        }
+        let spoken = self.voice.shown(&self.field);
+        let field = spoken.as_ref().unwrap_or(&self.field);
+        let (command, true) = self.unknown(field, &self.pick, home)? else {
+            return None;
+        };
+        let (verb, name) = command.split_once(' ').filter(|_| ready(home))?;
+        // A pasted word can be a whole page, and a folded one shows as a label.
+        let name = match name.chars().count() {
+            1..=24 => name,
+            _ => "that name",
+        };
+        let again = match self.can_start(home, cx) {
+            true => " Press Enter again to send it anyway.",
+            false => "",
+        };
+        Some(format!("{verb} doesn't know {name}.{again}"))
     }
 
     /// Takes the names after commands at the start, so that a later choice wins over them.
@@ -622,30 +637,12 @@ impl Prompt {
         }
     }
 
-    /// Esc makes such a name ordinary text.
-    fn keep_asked(&mut self, home: &Home) -> bool {
-        let asked = self.asked(home);
-        asked.map(|(at, _)| self.keep(at)).is_some()
-    }
-
-    /// [prompt.names] Nobody has the name in this command, so the draft waits for another Enter.
-    fn ask_about(&mut self, command: &str, home: &Home) {
-        self.under = Under::Nothing;
-        self.send_anyway(home);
-        let letters = names::letters(command);
-        let verb = command.split(' ').next().unwrap_or_default();
-        // A pasted word can be a whole page, and a folded one shows as a label.
-        let name = match letters.chars().count() {
-            1..=24 => letters,
-            _ => "that name",
-        };
-        let why = format!("{verb} doesn't know {name}. Press Enter again to send it anyway.");
-        self.say(Tone::Low, why, 0);
-    }
-
-    /// The next Enter sends the prompt as it is.
-    fn send_anyway(&mut self, home: &Home) {
-        self.anyway = Some((self.field.text().into(), self.pick.wanted(home)));
+    /// Esc makes the name after a command ordinary text, also one that nobody has.
+    fn keep_asked(&mut self) -> bool {
+        let asked = names::untaken(&self.field);
+        asked
+            .map(|(at, _)| names::keep(&mut self.field, at))
+            .is_some()
     }
 
     /// Takes a name, and says at once if the draft can't start with it.
@@ -701,7 +698,7 @@ impl Prompt {
         if let Some(typed) = names::typing(&field).filter(|_| lit.is_some()) {
             names::leave_out(&mut field, typed);
         }
-        while let Some((at, name)) = self.asked_in(&field, &pick, home) {
+        while let Some((at, name)) = Self::asked_in(&field, home) {
             names::leave_out(&mut field, at);
             pick.take(&name, home);
         }
@@ -970,15 +967,12 @@ impl Prompt {
     /// The text changed. Letters close the list and keep the choice.
     fn typed(&mut self, home: &Home) {
         self.under = Under::Nothing;
-        let text = self.field.text();
-        let name = |at: usize| text.get(at..).is_some_and(|t| t.starts_with(['@', '/']));
-        self.kept.retain(|(at, _)| name(*at));
         self.offer(home);
     }
 
     /// Lists what fits the word at the cursor, unless it is ordinary text.
     fn offer(&mut self, home: &Home) {
-        let text = |word: &Range<usize>| self.kept.iter().any(|(at, _)| *at == word.start);
+        let text = |word: &Range<usize>| self.field.kept().any(|(at, _)| at.start == word.start);
         let word = names::typing(&self.field).filter(|word| !text(word));
         if word.is_none() || !ready(home) {
             return;
@@ -1106,13 +1100,7 @@ impl Prompt {
                 }
                 // A draft that is still there waits with a reason or a question.
                 let waits = !self.blank();
-                let asked = |(text, _): &(String, Choice)| text == self.field.text();
-                let asked = self.anyway.as_ref().is_some_and(asked);
                 self.go_on(later, home, cx);
-                if asked {
-                    // The question stands beside all of these words.
-                    self.send_anyway(home);
-                }
                 if !waits {
                     return false;
                 }
@@ -1201,18 +1189,21 @@ impl Prompt {
             return self.search_openrouter();
         }
         let why = picker::refusal(&self.pick, home, cx);
-        // Another Enter answers this, so nothing else may stand in its way.
-        if why.is_none()
-            && let Some((_, command)) = self.untaken(home)
-        {
-            self.ask_about(&command, home);
+        let paid = self.paid_choice(&choice, home).filter(|_| why.is_none());
+        // Another Enter answers the question about a name, so what the choice lacks comes first.
+        let lacks = matches!(
+            paid,
+            Some(paid::Draft::NeedsModel | paid::Draft::NeedsFolder)
+        );
+        if why.is_none() && !lacks && self.asks(&self.field, &self.pick, home) {
+            (self.under, self.said) = (Under::Nothing, None);
+            self.anyway = Some((self.field.text().into(), self.pick.wanted(home)));
             return Did::Done;
         }
         let prompt = self.field.text().trim_end().trim_start_matches('\n');
         if review.is_none()
             && (!prompt.is_empty() || self.pick.explicit())
-            && let Some(draft) = self.paid_choice(&choice, home)
-            && why.is_none()
+            && let Some(draft) = paid
         {
             self.wait_for_paid(draft, home);
             return Did::Done;
@@ -1264,7 +1255,6 @@ impl Prompt {
         self.keep_folder = false;
         self.under = Under::Nothing;
         (self.said, self.started) = (None, None);
-        self.kept.clear();
         self.anyway = None;
         self.files = None;
         self.bring_back(0);
@@ -1535,7 +1525,9 @@ impl Prompt {
             }
             Code::Esc => match mem::take(&mut self.under) {
                 Under::Models(models) => self.pick = models.before,
-                Under::Nothing if self.keep_asked(home) => {}
+                // [prompt.names] It takes the question back first, so that Enter asks again.
+                Under::Nothing if self.question(home, cx).is_some() => self.anyway = None,
+                Under::Nothing if self.keep_asked() => {}
                 Under::Nothing if self.pick.undo_project(home) => self.keep_folder = true,
                 _ if self.field.is_empty()
                     && matches!(self.pick.choice(home).target, Target::Connection(_)) =>
@@ -1774,7 +1766,6 @@ impl Prompt {
             _ if !self.field.is_empty() => {
                 self.field.take();
                 self.history.edited();
-                self.kept.clear();
                 self.anyway = None;
                 self.bring_back(0);
             }
@@ -1926,8 +1917,8 @@ impl Part for Prompt {
             // A name can be in what somebody says right now.
             let spoken = self.voice.shown(&self.field);
             let field = spoken.as_ref().unwrap_or(&self.field);
-            let unknown = || self.untaken_in(field, &self.pick, home).is_some();
-            let action = match self.asked_in(field, &self.pick, home) {
+            let unknown = || self.asks(field, &self.pick, home);
+            let action = match Self::asked_in(field, home) {
                 Some((_, SEARCH)) => "search",
                 Some(_) => "choose",
                 None if missing => "review",
@@ -1985,22 +1976,20 @@ impl Part for Prompt {
                 Enter::Search
             }
             _ if models => Enter::Choose,
-            // It only asks about a name that nobody has.
-            _ if self.untaken_in(&field, &pick, home).is_some() => {
-                if goes {
-                    Enter::Choose
-                } else {
-                    Enter::Nothing
-                }
-            }
+            _ if self.asks(&field, &pick, home) => match goes {
+                true => Enter::Choose,
+                false => Enter::Check,
+            },
             _ if open && (blank || self.paid_choice(&choice, home).is_some()) => Enter::Choose,
             _ => Enter::Start,
         };
         // The heading of the names says what Esc does.
         let open = open && !typing;
         if let Some(news) = self.news_in_foot(home, cx) {
+            // A sign stands before the news about a session that started.
+            let about_this = news.sign.is_none();
             let mut foot = news.foot();
-            if self.said.is_some() {
+            if about_this {
                 foot.right = ends::keys_of(cx, enter, open);
             }
             return foot;
@@ -2036,7 +2025,10 @@ impl Part for Prompt {
             _ => ends::foot(&pick, home, cx, enter, open),
         };
         // No list stands above this name, whose heading would say so.
-        if asked.is_some() && matches!(self.under, Under::Nothing) {
+        if matches!(self.under, Under::Nothing)
+            && names::untaken(&self.field).is_some()
+            && self.question(home, cx).is_none()
+        {
             foot.right.insert(0, ends::esc_text());
         }
         // A `?` is a letter everywhere else in the prompt.
@@ -2438,7 +2430,12 @@ impl Part for Prompt {
             return Did::Done;
         }
         let (names, rest) = names::split(text, home, true, true);
+        let before = names::asked(&self.field);
         let fits = self.field.set(rest);
+        // Nobody knows what became of each letter. What Esc said counts only for the same command.
+        if names::asked(&self.field) != before {
+            self.field.keep_none();
+        }
         self.history.edited();
         self.pasted(&names, fits, home)
     }
@@ -2692,7 +2689,6 @@ impl Part for Prompt {
             "history": self.history,
             "project_exclusions": self.history.exclusions(),
             "pick": self.pick,
-            "kept": self.kept,
             "unsent": self.unsent,
             (key): pending,
             "again": self.again,
@@ -2711,7 +2707,6 @@ impl Part for Prompt {
         self.history
             .restore_exclusions(&saved["project_exclusions"]);
         self.pick = read(&saved["pick"]);
-        self.kept = read(&saved["kept"]);
         self.keep_folder = !self.field.is_empty();
         self.field.belongs_to(read(&saved["from"]));
         self.asks = pending(&saved).collect();

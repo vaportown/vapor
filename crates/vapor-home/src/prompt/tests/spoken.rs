@@ -558,6 +558,99 @@ fn an_enter_that_comes_with_the_last_words_answers_no_question() {
 
 // [prompt.voice] [prompt.names]
 #[test]
+fn letters_typed_ahead_change_no_command_under_its_question() {
+    for (draft, keys, left, name) in [
+        ("/model sonet fix it", "home", "x/model sonet fix it", ""),
+        ("/effort hihg", "left", "/effort hih\nxg", "hih"),
+        (
+            "/model sonet fix it",
+            "home right right right right right right right",
+            "/model \nxsonet fix it",
+            "xsonet",
+        ),
+    ] {
+        let (mut t, voice) = heard(draft);
+        t.press(keys);
+        t.press("f2");
+        voice.say(LISTENS);
+        t.press("enter x");
+        t.hear(&voice, OVER);
+        assert_eq!((t.text(), t.sent.len()), (left, 0), "{draft}, {keys}");
+        assert!(!t.line().contains("doesn't know"), "{}", t.line());
+        t.press("enter");
+        // Without a command at its start it is a prompt like any other.
+        if name.is_empty() {
+            assert_eq!(t.prompts(), [left]);
+            continue;
+        }
+        assert_eq!((t.text(), t.sent.len()), (left, 0), "{draft}, {keys}");
+        let asks = format!("doesn't know {name}. Press Enter again to send it anyway.");
+        assert!(t.line().ends_with(&asks), "{}", t.line());
+    }
+}
+
+// [prompt.voice] [prompt.names]
+#[test]
+fn a_list_that_opens_for_what_was_typed_ahead_hides_the_question() {
+    for ahead in ["@so", "@sonnet", "@hig"] {
+        let (mut t, voice) = listening("/model sonet fix it");
+        t.press(&format!("enter space {ahead}"));
+        t.hear(&voice, OVER);
+        assert_eq!(t.sent.len(), 0, "{ahead}");
+        assert!(!t.line().contains("doesn't know"), "{ahead}: {}", t.line());
+        t.press("enter");
+        assert_eq!(t.sent.len(), 0, "{ahead}: {}", t.line());
+    }
+}
+
+// [prompt.voice]
+#[test]
+fn whoever_types_after_the_last_words_goes_on_behind_all_of_them() {
+    // The recognizer gives them in two pieces, and the Enter only asks about the name.
+    for ahead in [false, true] {
+        let (mut t, voice) = listening("/model sonet ");
+        t.press("enter");
+        if ahead {
+            t.press("x");
+        }
+        voice.say(r#"{"is":"words","text":"Fix it."}"#);
+        voice.say(r#"{"is":"words","text":"Then run it."}"#);
+        t.hear(&voice, OVER);
+        if !ahead {
+            t.press("x");
+        }
+        let line = if ahead { "\n" } else { "" };
+        let all = format!("/model sonet Fix it. Then run it.{line}x");
+        assert_eq!(t.text(), all, "typed ahead: {ahead}");
+    }
+}
+
+// [prompt.voice] [screen.select]
+#[test]
+fn the_last_words_go_where_somebody_spoke_and_the_cursor_stays_where_it_went() {
+    let word = "home shift+right shift+right shift+right";
+    for (select, draft, keys, text) in [
+        ("ctrl+e", "", "home", "fix foo bar mend"),
+        (word, "", "left", "mend foo bar"),
+        ("home", "men", "home", "mend fix foo bar"),
+    ] {
+        let (mut t, voice) = heard("fix foo bar");
+        t.press(select);
+        t.press("f2");
+        t.hear(&voice, LISTENS);
+        if !draft.is_empty() {
+            t.draft(&voice, draft);
+        }
+        // An arrow closes the microphone and moves the cursor.
+        t.press(keys);
+        t.words(&voice, "mend");
+        t.hear(&voice, OVER);
+        assert_eq!((t.text(), t.prompt.field.at()), (text, 0), "{select}");
+    }
+}
+
+// [prompt.voice] [prompt.names]
+#[test]
 fn words_typed_ahead_stand_in_the_question_that_the_spoken_ones_left() {
     for seen in ["fix it", ""] {
         let (mut t, voice) = listening("/model sonet ");
@@ -569,27 +662,36 @@ fn words_typed_ahead_stand_in_the_question_that_the_spoken_ones_left() {
         t.hear(&voice, OVER);
         let whole = "/model sonet Fix it.\nand test it";
         assert_eq!((t.text(), t.sent.len()), (whole, 0), "“{seen}”");
-        assert_eq!(t.line(), SONET);
-        // The question was about all that stands here.
+        // The question was only about the spoken words, so Enter asks about all of them.
+        assert!(t.foot().ends_with("Enter check name"), "{}", t.foot());
+        t.press("enter");
+        assert_eq!((t.line().as_str(), t.sent.len()), (SONET, 0), "“{seen}”");
         t.press("enter");
         assert_eq!(t.prompts(), [whole]);
     }
 
-    // Without that question, nobody has answered it.
-    let (mut t, voice) = (drawing(), Voice::pretend());
-    t.prompt.voice = Dictation::new(voice.clone(), true);
-    t.press("esc ctrl+a ctrl+a");
-    t.paste("/model sonet ");
-    t.press("enter");
-    assert_eq!(t.line(), SONET);
-    t.press("@neon space f2");
-    voice.say(LISTENS);
-    t.press("enter x");
-    t.words(&voice, "Fix it.");
-    t.hear(&voice, OVER);
-    assert_eq!(t.text(), "/model sonet Fix it.\nx");
-    assert!(t.line().contains("back at 6pm"), "{}", t.line());
-    assert!(t.prompt.untaken(&t.home).is_some());
+    // Without that question, nobody has answered it. It was about Opus, and Neon has no room.
+    for (words, whole) in [
+        ("Fix it.", "/model sonet Fix it.\nx"),
+        ("", "/model sonet \nx"),
+    ] {
+        let (mut t, voice) = (drawing(), Voice::pretend());
+        t.prompt.voice = Dictation::new(voice.clone(), true);
+        t.press("esc ctrl+a ctrl+a");
+        t.paste("/model sonet ");
+        t.press("enter");
+        assert_eq!(t.line(), SONET);
+        t.press("@neon space f2");
+        voice.say(LISTENS);
+        t.press("enter x");
+        if !words.is_empty() {
+            t.words(&voice, words);
+        }
+        t.hear(&voice, OVER);
+        assert_eq!(t.text(), whole);
+        assert!(t.line().contains("back at 6pm"), "{}", t.line());
+        assert!(t.prompt.asks(&t.prompt.field, &t.prompt.pick, &t.home));
+    }
 
     // A name in those words isn't answered, and neither is one that came after a start.
     let (mut t, voice) = listening("Fix it.");

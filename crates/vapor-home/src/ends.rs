@@ -525,6 +525,8 @@ pub(crate) enum Enter {
     Choose,
     /// It does what a command says.
     Run,
+    /// It asks about a name that nobody has.
+    Check,
     /// It opens what was started last.
     Open,
     /// The open list has nothing to take.
@@ -540,6 +542,7 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
         Enter::Search => ("search", Hit::Start),
         Enter::Choose => ("choose", Hit::Start),
         Enter::Run => ("run", Hit::Start),
+        Enter::Check => ("check name", Hit::Start),
         Enter::Open => ("open", Hit::Open),
         Enter::Nothing => return undo.into_iter().collect(),
     };

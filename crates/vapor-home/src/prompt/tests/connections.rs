@@ -81,7 +81,7 @@ fn a_name_after_a_command_keeps_the_draft_before_a_connection_is_chosen() {
     assert_eq!((t.text(), t.sent.len()), (&*draft, 0));
     t.press("down enter");
     assert!(matches!(t.prompt.under, Under::Nothing));
-    assert!(!t.foot().contains("Enter"), "{}", t.foot());
+    assert!(t.foot().ends_with("Enter check name"), "{}", t.foot());
     // The question comes last, so that another Enter is the answer.
     t.press("enter");
     assert_eq!(

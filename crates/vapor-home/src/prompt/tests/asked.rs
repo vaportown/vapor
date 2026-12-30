@@ -4,7 +4,15 @@
 //! A name after `/model` or `/effort` in front of a draft, while no list is open on it.
 
 use super::draft::{enter, row, search_is_chosen, starts_on, waits};
+use super::projects::{ORCHARD, enable};
 use super::*;
+use crate::keys::Input;
+use crate::layout::What;
+use crate::link::FromDaemon;
+use crate::paint::Canvas;
+use crate::screen::{Screen, with_prompt};
+use crate::theme::Theme;
+use vapor_proto::home::HomeEvent;
 
 /// Types letter by letter, spaces too.
 fn write(t: &mut Try, text: &str) {
@@ -22,73 +30,367 @@ fn asks(t: &Try, draft: &str, name: &str, after: &str) {
     assert!(said.ends_with(&asks), "{after}: {said}");
 }
 
-/// A way to write a command where a word stood that was ordinary text.
+/// Words that are ordinary text, because Esc said so or because somebody sent them.
+const TEXTS: [(&str, &str); 7] = [
+    ("", "/model esc"),
+    ("", "/model space sonnet esc"),
+    ("", "/effort space high esc"),
+    ("", "@me esc"),
+    ("/review", "up"),
+    ("/model opus", "up"),
+    ("/effort low", "up"),
+];
+
+/// A way to write a draft where such words stand.
 type Way = fn(&mut Try, &str);
 
-const WAYS: [(&str, Way); 6] = [
-    ("in front of a command that was sent", |t, command| {
-        t.prompt.history.started("/review");
-        t.press("up home");
-        write(t, &format!("{command} "));
+const ON: &str = "letters from where the two differ";
+const EDITOR: &str = "the editor";
+
+const WAYS: [(&str, Way); 7] = [
+    ("a paste over everything", |t, draft| {
+        t.press("ctrl+a ctrl+a");
+        t.paste(draft);
     }),
-    ("in front of a name that Esc made text", |t, command| {
-        t.press("@me esc home");
-        write(t, &format!("{command} fix it "));
+    ("letters over everything", |t, draft| {
+        t.press("ctrl+a ctrl+a");
+        write(t, draft);
     }),
-    ("in the place of a name that was sent", |t, command| {
-        let (verb, name) = command.split_once(' ').unwrap();
-        t.prompt.history.started(&format!("{verb} opus"));
-        t.press("up back back back back");
-        write(t, &format!("{name} fix it"));
+    ("a paste in front", |t, draft| {
+        t.press("home");
+        t.paste(&format!("{draft} "));
     }),
-    ("in the editor", |t, command| {
-        t.press("@me esc");
-        let text = format!("{command} fix it\n");
-        let did = t.prompt.edited(text, &t.home, &t.cx);
+    ("letters in front", |t, draft| {
+        t.press("home");
+        write(t, &format!("{draft} "));
+    }),
+    (ON, |t, draft| {
+        while !draft.starts_with(t.text()) {
+            t.press("back");
+        }
+        let same = t.text().len();
+        write(t, &draft[same..]);
+    }),
+    (EDITOR, |t, draft| {
+        let did = t.prompt.edited(format!("{draft}\n"), &t.home, &t.cx);
         t.note(did);
     }),
-    ("over everything", |t, command| {
-        t.prompt.history.started("/review");
-        t.press("up ctrl+a ctrl+a");
-        write(t, &format!("{command} fix it"));
-    }),
-    ("with a paste over everything", |t, command| {
-        t.press("@me esc ctrl+a ctrl+a");
-        t.paste(&format!("{command} fix it"));
+    // The draft stood there before those words.
+    ("undo", |t, draft| {
+        let text = t.text().to_owned();
+        t.press("ctrl+c");
+        t.paste(draft);
+        t.press("ctrl+a ctrl+a");
+        write(t, &text);
+        t.press("esc");
+        for _ in 0..text.len() {
+            if t.text() != draft {
+                t.press("ctrl+z");
+            }
+        }
     }),
 ];
 
 // [prompt.names]
 #[test]
-fn a_command_in_the_place_of_ordinary_text_counts() {
-    for (command, wanted) in [
-        ("/model sonet", None),
-        ("/effort hihg", None),
-        ("/model sonnet", Some("Sonnet max")),
-        ("/effort high", Some("Opus high")),
-    ] {
-        for (way, write) in WAYS {
-            let mut t = Try::empty();
-            write(&mut t, command);
-            let after = format!("{command} {way}");
-            let draft = t.text().to_owned();
-            assert!(draft.starts_with(command), "{after}: {draft}");
-            t.press("enter");
-            let Some(wanted) = wanted else {
-                let name = command.rsplit(' ').next().unwrap();
-                asks(&t, &draft, name, &after);
-                continue;
-            };
-            let left = draft[command.len()..].trim_start();
-            waits(&t, left, &after);
-            t.press("enter");
-            let starts = t.starts();
-            let [(_, prompt, choice)] = &starts[..] else {
-                panic!("{after} started {starts:?}");
-            };
-            assert_eq!((&**prompt, &**choice), (left.trim(), wanted), "{after}");
+fn a_command_counts_unless_these_very_words_are_text() {
+    for (sent, keys) in TEXTS {
+        for (command, wanted) in [
+            ("/model sonet", None),
+            ("/effort hihg", None),
+            ("/model sonnet", Some("Sonnet max")),
+            ("/effort high", Some("Opus high")),
+        ] {
+            for (way, write) in WAYS {
+                let mut t = Try::empty();
+                if !sent.is_empty() {
+                    t.prompt.history.started(sent);
+                }
+                t.press(keys);
+                let text = t.text().to_owned();
+                write(&mut t, &format!("{command} fix it"));
+                let draft = t.text().to_owned();
+                let after = format!("{command} where {text} stood, {way}");
+                // These two leave the words in front as they are. After Esc on a command alone,
+                // each name behind it is text, but an editor doesn't tell that it was only added.
+                let stays = match way {
+                    ON => draft.starts_with(&text),
+                    EDITOR => draft.starts_with(&text) && text.contains(' '),
+                    _ => false,
+                };
+                if stays {
+                    t.press("enter");
+                    let starts = t.starts();
+                    assert_eq!(starts.len(), 1, "{after}: {}", t.line());
+                    assert_eq!((&*starts[0].1, &*starts[0].2), (&*draft, "Opus max"));
+                    continue;
+                }
+                let Some(wanted) = wanted else {
+                    assert!(draft.starts_with(command), "{after}: {draft}");
+                    t.press("enter");
+                    asks(&t, &draft, command.rsplit(' ').next().unwrap(), &after);
+                    continue;
+                };
+                // The list can have taken the name while somebody typed it.
+                if let Some(left) = draft.strip_prefix(command) {
+                    t.press("enter");
+                    waits(&t, left.trim_start(), &after);
+                }
+                t.press("enter");
+                let starts = t.starts();
+                assert_eq!(starts.len(), 1, "{after}: {}", t.line());
+                assert!(starts[0].1.starts_with("fix it"), "{after}: {starts:?}");
+                assert_eq!(starts[0].2, wanted, "{after}");
+            }
         }
     }
+}
+
+/// What Esc decided stays with the name as long as only the words behind it change.
+// [prompt.names]
+#[test]
+fn words_behind_a_name_that_is_text_change_nothing() {
+    let ways: [(&str, Way); 6] = [
+        ("a paste", |t, _| t.paste(" is slow today")),
+        ("letters", |t, _| write(t, " is slow today")),
+        ("letters and a paste", |t, _| {
+            write(t, " is slow");
+            t.paste(" today");
+        }),
+        ("letters, some of them deleted", |t, _| {
+            write(t, " is slow todaa");
+            t.press("back y");
+        }),
+        ("a paste over the words behind it", |t, _| {
+            write(t, " is fast");
+            t.press("shift+left shift+left shift+left shift+left");
+            t.paste("slow today");
+        }),
+        ("the editor", |t, name| {
+            write(t, " is slow");
+            let did = t
+                .prompt
+                .edited(format!("{name} is slow today\n"), &t.home, &t.cx);
+            t.note(did);
+        }),
+    ];
+    for keys in [
+        "/model esc",
+        "/model space sonnet esc",
+        "/model space sonet esc",
+        "/effort space high esc",
+    ] {
+        for (way, go_on) in ways {
+            let mut t = Try::empty();
+            t.press(keys);
+            let name = t.text().to_owned();
+            go_on(&mut t, &name);
+            t.press("enter");
+            let sent: Vec<_> = t.starts().into_iter().map(|start| start.1).collect();
+            let whole = format!("{name} is slow today");
+            assert_eq!(sent, [whole], "{keys}, {way}: {}", t.line());
+        }
+    }
+}
+
+// [prompt.names]
+#[test]
+fn what_esc_said_about_a_name_goes_where_its_letters_go() {
+    let ways: [(&str, Way); 5] = [
+        ("Ctrl+C and Ctrl+Z", |t, _| {
+            t.press("ctrl+c ctrl+z");
+        }),
+        ("a cut that comes back", |t, _| {
+            t.press("ctrl+a ctrl+a ctrl+x ctrl+y");
+        }),
+        ("another word in its place, and Ctrl+Z", |t, _| {
+            t.press("ctrl+a ctrl+a x ctrl+z");
+        }),
+        ("words in front that go away again", |t, _| {
+            t.press("home");
+            t.paste("Now ");
+            t.press("back back back back");
+        }),
+        ("a new start of Vapor", |t, _| t.restart(None)),
+    ];
+    for command in ["/model sonnet", "/model sonet", "/effort high"] {
+        for (after, move_it) in ways {
+            let mut t = Try::empty();
+            t.press(&format!("{} esc", command.replace(' ', " space ")));
+            write(&mut t, " is slow");
+            move_it(&mut t, "");
+            let whole = format!("{command} is slow");
+            waits(&t, &whole, after);
+            assert!(t.foot().ends_with("Enter start"), "{after}: {}", t.foot());
+            t.press("enter");
+            let sent: Vec<_> = t.starts().into_iter().map(|start| start.1).collect();
+            assert_eq!(sent, [whole], "{after}: {}", t.line());
+        }
+    }
+}
+
+// [prompt.names]
+#[test]
+fn esc_takes_the_question_back_and_then_makes_the_name_text() {
+    let whole = format!("/model sonet {TEXT}");
+    for asked in [false, true] {
+        let mut t = Try::empty();
+        t.cx.width = 100;
+        t.paste(&whole);
+        if asked {
+            t.press("enter");
+            asks(&t, &whole, "sonet", "Enter");
+            assert!(t.foot().ends_with("Enter start"), "{}", t.foot());
+            t.press("esc");
+            assert!(!t.line().contains("doesn't know"), "{}", t.line());
+        }
+        let row = "Esc text · Enter check name";
+        assert!(t.foot().ends_with(row), "{}", t.foot());
+        t.press("esc");
+        waits(&t, &whole, "Esc");
+        assert!(t.foot().ends_with("Enter start"), "{}", t.foot());
+        assert!(!t.foot().contains("Esc"), "{}", t.foot());
+        t.press("enter");
+        assert_eq!(t.starts()[0].1, whole.trim());
+    }
+}
+
+// [prompt.names]
+#[test]
+fn a_command_counts_in_any_case() {
+    let mut t = Try::empty();
+    t.paste("/Model sonet fix it");
+    t.press("enter");
+    asks(&t, "/Model sonet fix it", "sonet", "a wrong name");
+    for (pasted, wanted) in [
+        ("/MODEL Sonnet fix it", "Sonnet max"),
+        ("/Effort HIGH fix it", "Opus high"),
+    ] {
+        let mut t = Try::empty();
+        t.paste(pasted);
+        t.press("enter");
+        waits(&t, "fix it", pasted);
+        t.press("enter");
+        let starts = t.starts();
+        assert_eq!((&*starts[0].1, &*starts[0].2), ("fix it", wanted));
+    }
+    // The list opens for it, too.
+    let mut t = Try::empty();
+    t.press("/Model space son enter");
+    waits(&t, "", "an unfinished name");
+    assert!(t.head().contains("Sonnet"), "{}", t.head());
+}
+
+// [screen.foot] [screen.tap] [prompt.names]
+#[test]
+fn every_width_says_that_enter_checks_the_name_and_a_tap_there_does_it() {
+    for cols in [30, 40, 60, 80, 120] {
+        let mut screen = Screen::new(with_prompt(Prompt::default()), None, None);
+        screen.clock(NOW, 0);
+        screen.resize(cols, 24);
+        let home = HomeEvent::All(Box::new(sample()));
+        screen.daemon(FromDaemon::Event(home), 0);
+        screen.input(Input::Paste("/model sonet fix it".into()), 500);
+        let rows = &screen.frame().rows;
+        let row = rows.iter().rfind(|row| row.key == "foot").unwrap();
+        let enter = row.spots.iter().find_map(|spot| match &spot.what {
+            What::Words(words, _) if words.as_str().ends_with("check name") => Some(spot),
+            _ => None,
+        });
+        let enter = enter.unwrap_or_else(|| panic!("{cols}: {row:?}"));
+        assert!(enter.tap.is_some(), "{cols}");
+        let (col, row) = (enter.x, row.y);
+        screen.input(Input::Tap { col, row }, 2_000);
+        let shown = Canvas::new(screen.frame(), 24, &Theme::default())
+            .grid
+            .text();
+        let shown: Vec<_> = shown.split_whitespace().collect();
+        let shown = shown.join(" ");
+        let asks = "/model doesn't know sonet. Press Enter again to send it anyway.";
+        assert!(shown.contains(asks), "{cols}: {shown}");
+    }
+}
+
+// [prompt.names] [prompt.models]
+#[test]
+fn the_question_promises_a_start_only_when_enter_gives_one() {
+    let draft = "/model sonet fix it";
+    let asked = |t: &mut Try| {
+        t.paste(draft);
+        t.press("enter");
+        asks(t, draft, "sonet", "Enter");
+    };
+    let only_says_it = |t: &mut Try| {
+        t.prompt.changed(&t.home, &t.cx);
+        assert_eq!(t.line(), "/model doesn't know sonet.");
+        t.press("enter");
+        waits(t, draft, "another Enter");
+    };
+    // The model runs out of room while somebody reads the question.
+    let mut t = drawing();
+    let full = t.home.clone();
+    for model in &mut t.home.models[2].models {
+        model.room = Room::Ready;
+    }
+    t.press("esc ctrl+c @neon space");
+    asked(&mut t);
+    t.home = full;
+    only_says_it(&mut t);
+    assert!(t.line().contains("back at 6pm"), "{}", t.line());
+    // The team requires a connection.
+    let mut t = Try::empty();
+    asked(&mut t);
+    t.home = crate::sample::connections();
+    only_says_it(&mut t);
+    assert!(matches!(t.prompt.under, Under::Models(_)));
+}
+
+// [prompt.names] [prompt.files]
+#[test]
+fn a_list_that_opens_later_hides_the_question() {
+    // The files of the folder were read after it.
+    let mut t = in_folder(&[]);
+    let draft = "/model sonet see @READ";
+    write(&mut t, draft);
+    t.press("enter");
+    asks(&t, draft, "sonet", "Enter");
+    let files = t.prompt.files.as_mut().unwrap();
+    (files.files, files.fresh) = (Files::named(&PATHS), true);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(matches!(t.prompt.under, Under::Names { .. }));
+    assert!(!t.line().contains("doesn't know"), "{}", t.line());
+    let said = row(&t);
+    assert_eq!(enter(&mut t, &said), said, "{}", t.line());
+}
+
+// [prompt.names]
+#[test]
+fn the_heading_shows_the_highlighted_name_and_not_the_one_after_a_command() {
+    let mut t = Try::empty();
+    t.paste("/model sonnet Fix it");
+    t.press("space @as");
+    assert!(t.head().contains("Astra"), "{}", t.head());
+    t.press("enter");
+    assert!(t.head().contains("Astra"), "{}", t.head());
+    assert_eq!(t.text(), "Fix it ");
+}
+
+// [prompt.names] [prompt.choice]
+#[test]
+fn esc_makes_the_name_text_before_it_gives_the_folder_back() {
+    let mut t = Try::empty();
+    enable(&mut t);
+    let folder = |t: &Try| t.prompt.pick.choice(&t.home).folder.unwrap();
+    let draft = "/model sonnet fix orchard.test";
+    t.paste(draft);
+    assert!(t.foot().contains("Esc text"), "{}", t.foot());
+    assert_eq!(folder(&t), ORCHARD);
+    t.press("esc");
+    assert_eq!(folder(&t), ORCHARD);
+    assert!(t.foot().ends_with("Enter start"), "{}", t.foot());
+    t.press("esc");
+    assert_ne!(folder(&t), ORCHARD);
+    assert_eq!(t.text(), draft);
 }
 
 // [prompt.names]
@@ -248,7 +550,7 @@ fn a_known_name_without_its_list_is_in_the_heading_and_esc_makes_it_text() {
     let mut t = Try::empty();
     t.paste(&format!("/model sonet {TEXT}"));
     assert!(t.head().contains("Opus"), "{}", t.head());
-    assert!(!t.foot().contains("Enter"), "{}", t.foot());
+    assert!(t.foot().ends_with("Enter check name"), "{}", t.foot());
 }
 
 // [prompt.names] [prompt.models]
@@ -323,6 +625,26 @@ fn a_reason_and_a_list_come_before_the_question_about_a_name() {
     t.press("enter");
     waits(&t, &draft, "Search OpenRouter");
     assert!(matches!(t.prompt.under, Under::OpenRouter(..)));
+
+    // A paid model without an ID, or without a folder.
+    for folder in [true, false] {
+        let mut t = Try::new();
+        crate::sample::name_models(&mut t.home);
+        let (updates, _) = std::sync::mpsc::channel();
+        t.prompt.paid.source = Some((|_, _| Err("No price.".into()), updates));
+        let models = t.home.models.iter_mut().flat_map(|row| &mut row.models);
+        for model in models.filter(|model| model.family == Family::Kimi) {
+            model.release = (!folder).then(|| "lab/coder".into());
+        }
+        if !folder {
+            t.home.choices.folders = vec!["src/api".into()];
+        }
+        t.press("@kimi space home space left /model space sonet");
+        t.press("enter");
+        waits(&t, &draft, "a paid model");
+        assert!(!t.line().contains("again"), "{folder}: {}", t.line());
+        assert!(!matches!(t.prompt.under, Under::Nothing), "{folder}");
+    }
 }
 
 // [prompt.names]

@@ -488,6 +488,71 @@ fn enter_on_a_name_after_a_command_checks_the_price_as_in_the_list() {
     assert!(t.foot().contains("start paid"), "{}", t.foot());
 }
 
+// [prompt.names] [prompt.start]
+#[test]
+fn a_name_after_a_command_comes_before_the_payment() {
+    for (command, says, left) in [
+        ("/model sonnet ", "Enter choose", WORK.to_owned()),
+        ("/effort high ", "Enter choose", WORK.to_owned()),
+        (
+            "/model sonet ",
+            "Enter check name",
+            format!("/model sonet {WORK}"),
+        ),
+    ] {
+        let (mut screen, events) = open(80, quote);
+        screen.input(enter(), 9_000);
+        learned(&mut screen, &events, 9_500);
+        assert!(draw(&mut screen).contains("start paid"));
+        screen.input(Input::Key(Key::plain(Code::Home)), 10_000);
+        screen.input(Input::Paste(command.into()), 10_100);
+        let shown = draw(&mut screen);
+        assert!(!shown.contains("start paid"), "{command}: {shown}");
+        assert!(shown.contains(says), "{command}: {shown}");
+        screen.input(enter(), 11_000);
+        assert!(starts(&mut screen).is_empty(), "{command}");
+        assert!(draw(&mut screen).contains(&left), "{command}");
+    }
+}
+
+// [prompt.names] [prompt.start]
+#[test]
+fn the_question_about_a_name_promises_a_start_only_beside_its_price() {
+    let (mut screen, events) = fresh(80, unlock);
+    for (at, letter) in " @kimi ".chars().enumerate() {
+        let key = Input::Key(Key::plain(Code::Char(letter)));
+        screen.input(key, 1_000 + 100 * at as u64);
+    }
+    screen.input(Input::Key(Key::plain(Code::Home)), 2_000);
+    screen.input(Input::Paste("/model sonet ".into()), 2_100);
+    let shown = |screen: &mut Screen| {
+        let shown = draw(screen);
+        shown.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    screen.input(enter(), 3_000);
+    learned(&mut screen, &events, 3_500);
+    // The price needs a key first, and then it has to come.
+    let only = |screen: &mut Screen, now: &str| {
+        let shown = shown(screen);
+        assert!(shown.contains("/model doesn't know sonet."), "{shown}");
+        assert!(!shown.contains("Enter again"), "{now}: {shown}");
+    };
+    only(&mut screen, "no price");
+    screen.input(enter(), 4_000);
+    only(&mut screen, "no price yet");
+    learned(&mut screen, &events, 4_500);
+    let with_price = shown(&mut screen);
+    let asks = "sonet. Press Enter again to send it anyway.";
+    assert!(with_price.contains(asks), "{with_price}");
+    assert!(starts(&mut screen).is_empty());
+    screen.input(enter(), 6_000);
+    let sent = starts(&mut screen);
+    let [(_, HomeRequest::StartOpenRouter { prompt, .. })] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(prompt.trim(), format!("/model sonet {WORK}"));
+}
+
 // [prompt.start] [screen.guard] [screen.restart]
 #[test]
 fn paid_restore_and_early_enter_cannot_request_an_interactive_check() {
