@@ -221,7 +221,7 @@ pub(crate) fn codex_config_folders(
 
 /// The `.codex` folders Codex reads project settings from: the launch folder and each
 /// folder above it, up to the repository root that holds `.git`.
-fn project_codex_folders(cwd: &Path) -> Vec<PathBuf> {
+pub(crate) fn project_codex_folders(cwd: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for dir in cwd.ancestors() {
         out.push(dir.join(".codex"));
