@@ -69,13 +69,19 @@ pub fn prepare_openrouter(
     review: &OpenRouterReview,
 ) -> io::Result<()> {
     let mark = review_mark(task, review).ok_or(ErrorKind::InvalidInput)?;
-    let (mut file, prior) = locked(home, &task.id)?.ok_or(ErrorKind::WouldBlock)?;
-    if !prior.is_empty() {
-        return Err(ErrorKind::AlreadyExists.into());
-    }
-    write_mark(&mut file, &mark)?;
-    file.sync_data()?;
-    release(&file)
+    let (file, prior) = locked(home, &task.id)?.ok_or(ErrorKind::WouldBlock)?;
+    save_review(file, &prior, &mark)
+}
+
+/// Ends the lock in every case. Closing the file doesn't, while a program that another thread
+/// starts has a copy of the descriptor.
+fn save_review(mut file: File, prior: &str, mark: &str) -> io::Result<()> {
+    let saved = if prior.is_empty() {
+        write_mark(&mut file, mark).and_then(|()| file.sync_data())
+    } else {
+        Err(ErrorKind::AlreadyExists.into())
+    };
+    saved.and(release(&file))
 }
 
 fn review_mark(task: &TaskRecord, review: &OpenRouterReview) -> Option<String> {
@@ -417,6 +423,31 @@ mod tests {
         drop(file);
         assert!(fence(home, "delayed"));
         assert!(fenced(home, "delayed"));
+    }
+
+    // [prompt.start]
+    #[test]
+    fn a_review_leaves_the_opening_free_also_when_it_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let review = format!("{OPENROUTER}{}", "a".repeat(64));
+        let save = |file: File, prior: &str| {
+            // A program that starts at this moment has a copy of the descriptor until its exec.
+            let _inherited = file.try_clone().unwrap();
+            let saved = save_review(file, prior, &review);
+            assert!(!runs(home, "once"));
+            saved.map_err(|error| error.kind())
+        };
+        let (file, prior) = locked(home, "once").unwrap().unwrap();
+        assert_eq!(save(file, &prior), Ok(()));
+        let (file, prior) = locked(home, "once").unwrap().unwrap();
+        assert_eq!(save(file, &prior), Err(ErrorKind::AlreadyExists));
+        // Nothing can be written through this one.
+        let file = File::open(path(home, "once").unwrap()).unwrap();
+        file.try_lock().unwrap();
+        assert!(save(file, "").is_err());
+        let claim = claim_opencode(home, "once", Some("once"), 22).unwrap();
+        assert!(claim.unwrap().reviewed());
     }
 
     // [prompt.start] Only the first pane of the exact reviewed request can
