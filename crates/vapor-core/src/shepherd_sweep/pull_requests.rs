@@ -108,7 +108,20 @@ pub(super) fn coverage(input: &SweepInput, live: &BTreeSet<&str>) -> Coverage {
         let record = records
             .entry(key(&pr.repo, pr.pr))
             .or_insert_with(Local::default);
-        record.tracked = Some(i);
+        // Older stores can hold two watches for one URL, for example
+        // github.com and github.com:443. Use one observation, but keep
+        // ownership evidence from every open watch.
+        let order = |index: usize| {
+            let row = &input.prs[index];
+            (
+                row.state.eq_ignore_ascii_case("open"),
+                row.updated_at_secs,
+                &row.id,
+            )
+        };
+        if record.tracked.is_none_or(|old| order(i) > order(old)) {
+            record.tracked = Some(i);
+        }
         if pr.state.eq_ignore_ascii_case("open")
             && let Some(owner) = pr.origin_session.as_deref()
         {
@@ -195,7 +208,7 @@ pub(super) fn coverage(input: &SweepInput, live: &BTreeSet<&str>) -> Coverage {
         });
         report
     });
-    let mut tracked = vec![false; input.prs.len()];
+    let mut tracked = vec![true; input.prs.len()];
     for (id, record) in &records {
         let skip = |origin: Option<&str>| {
             record.covered_by_inventory

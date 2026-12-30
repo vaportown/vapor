@@ -531,7 +531,7 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
         ));
     }
     if s.truncated {
-        out.push("Partial sweep. Use --dir to check one project.".into());
+        out.push("Partial sweep. Run vapor shepherd sweep --dir . to check this project.".into());
     }
     if let Some(github) = &report.github {
         out.push(format!(
@@ -708,7 +708,7 @@ mod tests {
         report.summary.work_scanned = 2;
         assert!(describe_sweep(&report).contains("2 work requests,"));
         report.summary.truncated = true;
-        assert!(describe_sweep(&report).contains("--dir"));
+        assert!(describe_sweep(&report).contains("vapor shepherd sweep --dir ."));
     }
 
     // [shepherd.disk]

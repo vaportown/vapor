@@ -2394,6 +2394,15 @@ mod tests {
         assert_eq!(report.findings.len(), 1);
         input.revivals.reverse();
         assert_eq!(evaluate_session_sweep(&input), report);
+        // The same PR can have two saved URLs, with and without :443.
+        let mut alias = input.prs[0].clone();
+        alias.id = "alias".into();
+        alias.updated_at_secs -= 1;
+        input.prs.push(alias);
+        assert_eq!(evaluate_session_sweep(&input).findings, report.findings);
+        input.prs.reverse();
+        assert_eq!(evaluate_session_sweep(&input).findings, report.findings);
+        input.prs.remove(0);
         // A poll timestamp and a draft alone say nothing about activity on the forge.
         input.prs[0].checks_failed = false;
         input.prs[0].last_action = TrackedPrAction::None;
