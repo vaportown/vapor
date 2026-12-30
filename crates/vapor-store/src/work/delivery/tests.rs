@@ -6,7 +6,11 @@ use crate::{
     landings::{INBOX_CLAIM_SECS, INBOX_KEEP_SECS, InboxPut},
     missions::NewMission,
 };
-use vapor_proto::{InboxSettle, home::MissionAct, missions::Author};
+use vapor_proto::{
+    InboxSettle,
+    home::MissionAct,
+    missions::{Author, StopPolicy},
+};
 
 fn start(db: &VaporStore) -> Record {
     db.work_start(
@@ -122,6 +126,10 @@ fn an_interrupted_assignment_rolls_back_and_a_lost_claim_recovers_once() {
 }
 
 fn assignment_to_mission_worker() -> (VaporStore, String) {
+    assignment_with_stop(None)
+}
+
+fn assignment_with_stop(auto_stop: Option<StopPolicy>) -> (VaporStore, String) {
     let db = VaporStore::open_in_memory("local").unwrap();
     let (m, _) = db
         .create_mission(
@@ -131,7 +139,7 @@ fn assignment_to_mission_worker() -> (VaporStore, String) {
                 brief: "Test retries".into(),
                 folder: "/app".into(),
                 by: Author::Person,
-                auto_stop: None,
+                auto_stop,
             },
             1,
         )
@@ -139,6 +147,18 @@ fn assignment_to_mission_worker() -> (VaporStore, String) {
     let before = start(&db);
     transfer(&db, &before, Some(&m.id)).unwrap();
     (db, m.id)
+}
+
+// [missions.stop] A transfer and an upgrade share the same deadline check.
+#[test]
+fn a_transfer_observes_auto_stop_before_the_scheduler_runs() {
+    for at in [3, 4, 5] {
+        let (db, _) = assignment_with_stop(Some(StopPolicy {
+            until: Some(4),
+            max_checks: None,
+        }));
+        assert_eq!(db.inbox_claim("wrapper", at).unwrap().is_some(), at < 4);
+    }
 }
 
 // [missions.limit]

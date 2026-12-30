@@ -441,6 +441,11 @@ fn start_key(key: &str) -> String {
     format!("start/{key}")
 }
 
+/// The missions that began as Shepherd. Home reads this with every change on the screen.
+/// `LIKE` ignores case, so it can't search the index and would go through every log entry.
+pub(crate) const SHEPHERD_BRIEFS: &str = "SELECT mission_id FROM mission_log
+     WHERE kind='brief' AND request_id GLOB 'start/shepherd/*'";
+
 fn started_by(conn: &SqliteConn, request_id: &str) -> Result<Option<MissionRecord>, String> {
     conn.query_cached(
         "SELECT mission_id FROM mission_log WHERE request_id=?1 AND kind='brief'",
@@ -868,6 +873,74 @@ fn saved_plan(conn: &SqliteConn, id: &str) -> Result<(serde_json::Value, Plan), 
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     Ok((saved, plan))
+}
+
+// [missions.stop] Resume in the same transaction that lifts the report deadline.
+// Keep the watch cursor, GitHub result, schedule, and every other limit.
+fn lift_report_deadline(
+    conn: &SqliteConn,
+    old: &MissionRecord,
+    revision: u64,
+    now: Secs,
+) -> Result<(), String> {
+    const CHANGED: &str = "The mission changed. Open it again to check the latest report.";
+    if old.status != Status::Paused || old.done || old.revision != revision {
+        return Err(CHANGED.into());
+    }
+    let (mut saved, mut plan) = saved_plan(conn, &old.id)?;
+    let wake = &saved["wake"];
+    let at = plan.reported_deadline(wake["reported_at"].as_u64(), !wake["observed_at"].is_null());
+    if at.is_none_or(|deadline| deadline > now) {
+        return Err(CHANGED.into());
+    }
+    if old
+        .auto_stop
+        .is_some_and(|policy| policy.blocks_report_resume(&saved, now))
+    {
+        return Err(format!(
+            "This mission also reached a stop limit. Run vapor mission show {} to review the limits before changing --until or --max-checks.",
+            old.id
+        ));
+    }
+    plan.report_at = None;
+    let manager = saved.as_object_mut().ok_or(CHANGED)?;
+    // Preserve the original watch definitions, including fields a newer
+    // client may have added and omitted defaults.
+    manager
+        .get_mut("plan")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(CHANGED)?
+        .remove("report_at");
+    let wake = manager
+        .get_mut("wake")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or(CHANGED)?;
+    wake.remove("reported_at");
+    wake.remove("reason");
+    // Discard a turn interrupted by the deadline. Its ID stays consumed.
+    for key in ["turn", "queued", "before_hourly_wait"] {
+        manager.remove(key);
+    }
+    // Run the scheduler immediately without moving a later manager review.
+    // If a scheduled tick passed during the pause, use the next tick.
+    manager.insert("check_at".into(), now.into());
+    if let (Some(run), Some(every)) = (old.run_at, old.every_secs)
+        && manager.get("look_at").and_then(serde_json::Value::as_u64) == Some(run)
+    {
+        manager.insert("look_at".into(), next_run(run, every, now).into());
+    }
+    if let Some(count) = manager
+        .get("turns")
+        .and_then(|turns| turns.get("planned"))
+        .and_then(serde_json::Value::as_u64)
+    {
+        manager.insert("turns".into(), serde_json::json!(plan.turns(count)));
+    }
+    conn.execute_cached(
+        "UPDATE missions SET manager=?2 WHERE id=?1",
+        &[old.id.as_str().into(), saved.to_string().into()],
+    )?;
+    Ok(())
 }
 
 // [missions.chat] Offer only stop policies that the approved plan permits.
@@ -1804,8 +1877,16 @@ impl VaporStore {
                 object.remove("queued");
                 object.remove("look_at");
                 if reset_watches {
-                    if prior.watches.is_some() {
-                        object.remove("wake");
+                    // Changing the brief resets observations. Keep the fact
+                    // that this plan already paused for its report.
+                    if prior.watches.is_some()
+                        && let Some(wake) = object.remove("wake")
+                        && !plan_changed
+                        && old.status == Status::Paused
+                        && let Some(at) = wake["reported_at"].as_u64()
+                        && prior.reported_deadline(Some(at), false).is_some()
+                    {
+                        object.insert("wake".into(), serde_json::json!({"reported_at":at}));
                     }
                     object.remove("watches");
                     let mut state = serde_json::json!({"ignore_through":old.last_line});
@@ -1983,6 +2064,10 @@ impl VaporStore {
             (MissionAct::Pause, Status::Active) => (Status::Paused, "Paused."),
             (MissionAct::Pause, Status::Archived) => (Status::Paused, "Opened, and paused."),
             (MissionAct::Resume, Status::Paused) => (Status::Active, "Resumed."),
+            (MissionAct::ResumeAfterReport { revision }, _) => {
+                lift_report_deadline(conn, &old, revision, now)?;
+                (Status::Active, "Removed the report deadline and resumed.")
+            }
             (MissionAct::Archive, Status::Active | Status::Paused) => {
                 (Status::Archived, "Archived.")
             }
@@ -1999,12 +2084,13 @@ impl VaporStore {
                ELSE 0 END",
             &[id.into(), now.into()],
         )?.is_empty() {
-            return Err("Replace the finished mission plan with vapor mission edit ID --replace-plan before resuming.".into());
+            return Err(format!("This plan ended. Run vapor mission show {id} to check the report before resuming or replacing the plan."));
         }
         // [missions.turn] A manual pause does not certify an active
         // manager's provisional answer against the pinned project checks.
         let keep_done = old.done && old.status == Status::Paused && status == Status::Archived;
         let status_line = match (old.status, status) {
+            _ if matches!(act, MissionAct::ResumeAfterReport { .. }) => "",
             (Status::Archived, Status::Paused) => OPENED,
             _ if old.done && !keep_done => "",
             // Its next line comes from the manager.
@@ -2055,11 +2141,7 @@ impl VaporStore {
     fn shepherd_missions_in(conn: &SqliteConn) -> Result<Vec<MissionRecord>, String> {
         conn.query_cached(
             &format!(
-                "SELECT {COLUMNS} FROM missions
-                 WHERE id IN (
-                     SELECT mission_id FROM mission_log
-                     WHERE kind='brief' AND request_id LIKE 'start/shepherd/%'
-                 )
+                "SELECT {COLUMNS} FROM missions WHERE id IN ({SHEPHERD_BRIEFS})
                  ORDER BY updated DESC,id"
             ),
             &[],
@@ -2537,8 +2619,11 @@ impl VaporStore {
     }
 }
 
-fn work_held(manager: &serde_json::Value, now: Secs) -> bool {
-    manager["plan"]["notify_only"] == true
+// [missions.stop] The wrapper can poll before the scheduler notices either
+// deadline. A report can lapse while a separate --until remains in force.
+fn work_held(manager: &serde_json::Value, until: Option<Secs>, now: Secs) -> bool {
+    until.is_some_and(|end| end <= now)
+        || manager["plan"]["notify_only"] == true
         || manager["limit"]["full"].is_object()
         || manager["pace"]["waiting"] == true
         || manager["plan"]["report_at"]
@@ -2615,7 +2700,9 @@ pub(crate) fn may_tell(
         return Ok(false);
     };
     let rows = conn.query_cached(
-        "SELECT CAST(manager AS BLOB) FROM missions WHERE id=?1 AND status='active'
+        "SELECT CAST(manager AS BLOB),until_secs FROM missions
+           LEFT JOIN mission_auto_stop ON mission_id=missions.id
+           WHERE id=?1 AND status='active'
            AND NOT EXISTS(SELECT 1 FROM mission_read_failures WHERE mission_id=?1)",
         &[id.into()],
     )?;
@@ -2631,7 +2718,7 @@ pub(crate) fn may_tell(
             && get(conn, id)?.chat.as_deref() == Some(session));
     }
     // A mission at its limit gives no more work, also none that was queued before.
-    if work_held(&manager, now) {
+    if work_held(&manager, number(row, 1), now) {
         return Ok(false);
     }
     Ok(manager["workers"].as_array().is_some_and(|workers| {
@@ -2650,7 +2737,8 @@ pub(crate) fn rests(conn: &SqliteConn, session: &str, now: Secs) -> Result<bool,
         return Ok(false);
     };
     let rows = conn.query_cached(
-        "SELECT CAST(manager AS BLOB),status='paused' FROM missions WHERE id=?1",
+        "SELECT CAST(manager AS BLOB),until_secs,status='paused' FROM missions
+           LEFT JOIN mission_auto_stop ON mission_id=missions.id WHERE id=?1",
         &[id.into()],
     )?;
     let Some(row) = rows.first() else {
@@ -2662,7 +2750,7 @@ pub(crate) fn rests(conn: &SqliteConn, session: &str, now: Secs) -> Result<bool,
     };
     let workers = manager["workers"].as_array();
     Ok(workers.is_some_and(|all| all.iter().any(works))
-        && (row.get_i64(1) != 0 || work_held(&manager, now)))
+        && (row.get_i64(2) != 0 || work_held(&manager, number(row, 1), now)))
 }
 
 /// The mission that a session's own record names.

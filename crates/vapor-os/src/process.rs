@@ -653,6 +653,47 @@ pub fn direct_children() -> Vec<u32> {
     pids
 }
 
+/// Clears away the programs that a daemon left behind when it started this one in its own place
+/// ([`crate::update::start_over`]), each as soon as it ends. Call it before this process starts
+/// anything itself.
+pub fn clear_inherited() {
+    #[cfg(unix)]
+    for pid in direct_children() {
+        let wait = move || {
+            let (pid, status) = (pid.cast_signed(), std::ptr::null_mut());
+            // SAFETY: this waits for one child, and gives up once something else cleared it away.
+            while unsafe { libc::waitpid(pid, status, 0) } == -1
+                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {}
+        };
+        let _ = std::thread::Builder::new()
+            .name("inherited".into())
+            .spawn(wait);
+    }
+}
+
+/// From here on, a signal that stops this process ends it at once, with this status. It is for a
+/// daemon that is about to start again and doesn't read those signals any more. The next program
+/// has the defaults.
+pub fn end_when_stopped(status: u8) {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static STATUS: AtomicI32 = AtomicI32::new(0);
+        extern "C" fn end(_: libc::c_int) {
+            // SAFETY: a signal handler may call this. It ends the process and does nothing else.
+            unsafe { libc::_exit(STATUS.load(Ordering::Relaxed)) }
+        }
+        STATUS.store(status.into(), Ordering::Relaxed);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: the handler has the type that the system calls.
+            unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+}
+
 /// The programs that `pid` started, with those that ended and that it hasn't cleared away.
 pub(crate) fn children(pid: u32) -> Vec<i32> {
     #[cfg(target_os = "linux")]

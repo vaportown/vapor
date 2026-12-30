@@ -12,7 +12,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use vapor_os::service::{
-    launchctl_domain, launchctl_service_target, missing_launch_agent, run_launchctl,
+    launchctl_domain, launchctl_service_target, missing_launch_agent, restart_in_place,
+    run_launchctl,
 };
 
 use crate::client::VaporClient;
@@ -605,12 +606,16 @@ pub async fn restart_daemon(force: bool) -> Result<(), String> {
     restart_service(action, true)
 }
 
-/// Restarts the service, as long as it is the process that `action` names.
+/// Restarts the service, as long as it runs the program that `action` names.
 fn restart_service(action: restart::ServiceAction, announce: bool) -> Result<(), String> {
     if crate::systemd::applies() {
-        if let restart::ServiceAction::Restart(pid) = action
+        if let restart::ServiceAction::Restart {
+            program,
+            force: false,
+            ..
+        } = action
             && vapor_os::service::managed_service()?
-                != vapor_os::service::ManagedService::Running(pid)
+                != vapor_os::service::ManagedService::Running(program)
         {
             return Err(
                 "could not verify the same local service immediately before restart".into(),
@@ -643,10 +648,21 @@ fn start_launch_agent(action: restart::ServiceAction, announce: bool) -> Result<
         return Err("could not verify whether the local LaunchAgent is already loaded".into());
     }
     let state = parse_launchctl_print_output(&String::from_utf8_lossy(&printed.stdout));
-    if let restart::ServiceAction::Restart(expected) = action
-        && (!loaded || state.state.as_deref() != Some("running") || state.pid != Some(expected))
+    let mut itself = None;
+    if let restart::ServiceAction::Restart {
+        program,
+        in_place,
+        force,
+    } = action
     {
-        return Err("could not verify the same local service immediately before restart".into());
+        let running = loaded && state.state.as_deref() == Some("running");
+        let same = running && state.program() == Some(program);
+        if !same && !force {
+            return Err(
+                "could not verify the same local service immediately before restart".into(),
+            );
+        }
+        itself = (same && in_place).then_some(program);
     }
     let restart = action != restart::ServiceAction::Start;
     if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {
@@ -658,7 +674,9 @@ fn start_launch_agent(action: restart::ServiceAction, announce: bool) -> Result<
     // Upgrading a loaded plist requires bootout. Only a deliberate restart may do that.
     let reconfigure =
         announce && (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;
-    if loaded && !reconfigure {
+    if loaded && !reconfigure && itself.is_some_and(|runs| restart_in_place(&service, runs)) {
+        // The daemon has done it.
+    } else if loaded && !reconfigure {
         let mut args = vec!["kickstart"];
         if restart {
             args.push("-k");
@@ -792,6 +810,7 @@ pub async fn status_daemon() -> Result<i32, String> {
                 loaded: false,
                 state: None,
                 pid: None,
+                execs: None,
             })
         }
     };
@@ -1141,6 +1160,7 @@ gui/501/town.vapor.vapord = {
     active count = 1
     state = running
     pid = 4242
+    execs = 2
     resource coalition = {
         state = active
         pid = 12345
@@ -1151,5 +1171,6 @@ gui/501/town.vapor.vapord = {
         assert!(status.loaded);
         assert_eq!(status.state.as_deref(), Some("running"));
         assert_eq!(status.pid, Some(4242));
+        assert_eq!(status.execs, Some(2));
     }
 }

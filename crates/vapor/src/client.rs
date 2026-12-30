@@ -1620,13 +1620,27 @@ impl VaporClient {
         token: Option<&str>,
         timeout: Duration,
     ) -> Result<(u16, Vec<u8>), String> {
+        self.try_send(method, path, body, token, timeout)
+            .await
+            .map_err(RequestFailure::service_message)
+    }
+
+    /// A caller that waits for a restart needs to distinguish a refused
+    /// connection from a lost reply before turning the error into words.
+    pub(crate) async fn try_send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), RequestFailure> {
         let ep = self
             .endpoint
             .as_ref()
-            .ok_or("Connect to vapord to reach its /v2 routes.")?;
-        let response = dispatch_http(ep, method, path, body, token, CONNECT_TIMEOUT, timeout)
-            .await
-            .map_err(RequestFailure::service_message)?;
+            .ok_or_else(|| "Connect to vapord to reach its /v2 routes.".to_owned())?;
+        let response =
+            dispatch_http(ep, method, path, body, token, CONNECT_TIMEOUT, timeout).await?;
         Ok((response.status, response.body))
     }
 
@@ -2933,7 +2947,7 @@ async fn http_request_async(
     .await
 }
 
-enum RequestFailure {
+pub(crate) enum RequestFailure {
     Connect(std::io::Error),
     Other(String),
 }
@@ -2947,7 +2961,7 @@ impl RequestFailure {
         matches!(self, Self::Connect(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
     }
 
-    fn service_message(self) -> String {
+    pub(crate) fn service_message(self) -> String {
         // A denied connect sent no bytes. After a timeout the host may have
         // queued the message already, so don't suggest sending it again.
         match self {
@@ -3033,10 +3047,11 @@ async fn plain_stream(
                 .await
                 .map_err(|_| format!("connect timeout to {host}:{port}"))?
                 .map_err(RequestFailure::Connect)?;
-            // `localhost` is whatever this computer's settings say.
+            // `localhost` is whatever this computer's settings say. A peer
+            // lookup fails after connect, so it cannot authorize a retry.
             if !stream
                 .peer_addr()
-                .map_err(RequestFailure::Connect)?
+                .map_err(|e| e.to_string())?
                 .ip()
                 .is_loopback()
             {
