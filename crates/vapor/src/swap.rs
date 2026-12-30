@@ -7251,8 +7251,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut inbox,
                         inbox_seen,
                         &self.config.extra_args,
-                        &router,
-                        input_at_detection,
+                        before_selection,
                     );
                 }
                 let allow_working_draft = inbox.typing_allows_working();
@@ -13437,6 +13436,7 @@ mod tests {
     mod replies;
     mod second_look;
     mod second_reading;
+    mod side_chat;
     mod side_question;
     mod status_question;
     mod wish;

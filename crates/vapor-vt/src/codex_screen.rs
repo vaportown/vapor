@@ -1903,7 +1903,8 @@ fn side_tab_status(above: &[String], rows: &[String], columns: Option<usize>) ->
     let mut parts = shown.splitn(3, is_hint_separator).skip(1);
     let folder = parts.next().unwrap_or_default();
     let known = match parts.next().filter(|name| !name.is_empty()) {
-        Some(name) => tabs.split('×').any(|tab| {
+        // A name can hold the sign too, but not between these blanks.
+        Some(name) => tabs.split(" ×   ").any(|tab| {
             let label = compact(tab.trim_start_matches([' ', '‹']));
             let start = label.strip_suffix('…').unwrap_or(&label);
             !start.is_empty()
@@ -3769,7 +3770,7 @@ mod tests {
     /// as Codex 0.180.0 draws them.
     type SideRows = (usize, usize, &'static str, &'static [&'static str]);
     /// The status rows show the tab's name, whole or cut.
-    const NAMED_SIDE_TABS: [SideRows; 10] = [
+    const NAMED_SIDE_TABS: [SideRows; 12] = [
         (
             163,
             108,
@@ -3793,7 +3794,7 @@ mod tests {
         (
             100,
             63,
-            "‹  Coordin… ×   Coordin… ×    +  ›",
+            "‹  Read th… ×   Coordin… ×    +  ›",
             &[
                 "  GPT-6.3 Astra xhigh · ~/work ·",
                 "  Coordinate release checks after",
@@ -3808,6 +3809,26 @@ mod tests {
                 "  GPT-6.3 Astra xhigh · ~/work ·",
                 "  Coordinate release checks after",
                 "  merg",
+            ],
+        ),
+        (
+            100,
+            63,
+            "   Coordin… ×   Read th… ×  › +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Coordinate release checks after",
+                "  merg",
+            ],
+        ),
+        // A name with the sign that closes a tab.
+        (
+            100,
+            63,
+            " Grid 3×4 … ×                 +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Grid 3×4 with room for a name",
             ],
         ),
         // The folder breaks at a hyphen, and a part longer than the row breaks anywhere.
@@ -3982,8 +4003,8 @@ mod tests {
             }
         }
         for (cols, divider, bar, status) in NAMED_SIDE_TABS {
-            // Another tab's name, and a bar without a button that closes a tab.
-            for bar in [" Review t… ×  +  ›", &bar.replace('×', "x")] {
+            // Another tab's name, none, and a bar without a button that closes a tab.
+            for bar in [" Review t… ×  +  ›", " … ×  +  ›", &bar.replace('×', "x")] {
                 let tab = (cols, divider, bar, status);
                 assert_ne!(with_side_prompt(tab, "›"), free, "{tab:?}");
             }

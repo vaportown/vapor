@@ -89,6 +89,24 @@ pub fn without_folder(args: &mut Vec<String>) {
     }
 }
 
+/// The folder that `--cd` names, as the person spelled it. `--worktree` names none: it makes
+/// another checkout of the same project.
+pub(crate) fn named_folder(args: &[String]) -> Option<&str> {
+    let words = args.iter().map(String::as_str);
+    let mut words = words.take_while(|word| *word != "--");
+    let mut folder = None;
+    while let Some(word) = words.next() {
+        let value = takes_value(word).then(|| words.next()).flatten();
+        let joined = word.strip_prefix("--cd=").or(word.strip_prefix("-C"));
+        if matches!(word, "-C" | "--cd") {
+            folder = value;
+        } else if let Some(name) = joined {
+            folder = Some(name.strip_prefix('=').unwrap_or(name));
+        }
+    }
+    folder
+}
+
 /// The name of a file of a conversation, `rollout-<time>-<conversation>.jsonl`. When the person
 /// goes back to an earlier prompt, Codex starts another file with the turns from there on,
 /// `rollout-<time>-<conversation>_<own ID>.jsonl`.

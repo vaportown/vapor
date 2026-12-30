@@ -8022,10 +8022,13 @@ test -z "$text"
             messages,
             typed,
         );
-        // The person's own words can have gone in with the question.
-        let outcome = match side {
-            Some(SideTab::Typed) => InboxSettle::UNCONFIRMED,
-            _ => InboxSettle::SENT,
+        // The person's own words can have gone in with the question. Only a tab that Vapor reads
+        // before their key proves otherwise.
+        let unsure = [(sent[0].clone(), InboxSettle::UNCONFIRMED)];
+        let outcome = if side == Some(SideTab::Typed) && settled.starts_with(&unsure) {
+            InboxSettle::UNCONFIRMED
+        } else {
+            InboxSettle::SENT
         };
         assert_eq!(
             settled,

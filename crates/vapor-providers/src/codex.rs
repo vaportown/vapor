@@ -1194,6 +1194,11 @@ pub fn may_change_keys(login: Option<&str>, cwd: &str, options: &[String]) -> bo
         Ok(false)
     };
     let home = std::env::var_os("HOME");
+    // Codex reads the project settings of the folder that `--cd` names. After a move the option
+    // is gone, and `cwd` is that folder.
+    let named = rollout::named_folder(options).map(|folder| Path::new(cwd).join(folder));
+    let named = named.and_then(|folder| folder.canonicalize().ok());
+    let cwd = named.as_deref().and_then(Path::to_str).unwrap_or(cwd);
     crate::primer::codex_override(options, |arg| arg.contains("keymap"))
         || crate::primer::codex_config_folders(login, home.as_deref().map(Path::new), cwd)
             .iter()
@@ -1511,12 +1516,32 @@ mod tests {
         ] {
             assert!(changes(options), "{options:?}");
         }
+        // Codex reads the project settings of the folder that `--cd` names.
+        let other = root.path().join("other");
+        fs::create_dir_all(other.join(".codex")).unwrap();
+        let settings = "tui.keymap.preset = \"vim\"";
+        fs::write(other.join(".codex/config.toml"), settings).unwrap();
+        for options in [
+            &["-C", "../../other"][..],
+            &["-C../../other", "resume", "--last"],
+            &["-C=../../other"],
+            &["--cd", other.to_str().unwrap()],
+            &["--cd=../../other"],
+        ] {
+            assert!(changes(options), "{options:?}");
+        }
         for options in [
             &["-c", "model=o3", "--full-auto"][..],
             &["--", "-c", "tui.keymap.preset=\"vim\""],
+            &["--", "-C", "../../other"],
+            &["--worktree"],
         ] {
             assert!(!changes(options), "{options:?}");
         }
+        fs::write(cwd.join(".codex/config.toml"), settings).unwrap();
+        assert!(changes(&["--worktree"]));
+        assert!(changes(&["--cd", "app"]), "after a move into project/app");
+        assert!(!changes(&["--cd", "../.."]));
     }
 
     #[test]
