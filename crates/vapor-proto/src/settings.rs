@@ -48,7 +48,7 @@ pub enum Setting {
     FocusNeeds,
     QuestionHints,
     LocalSummaries,
-    /// Default local Shepherd health and session-sweep mission.
+    /// Default Shepherd health and session-sweep mission.
     Shepherd,
     /// Opt in to closing a finished session in a background Rex pane.
     CloseFinished,
@@ -168,7 +168,7 @@ impl Setting {
                 "After one idle minute in a background Rex pane. Done shows the same reply from the saved conversation."
             }
             Self::Shepherd => {
-                "Checks health and lost work every 2h. Uses low effort on an available login."
+                "Checks health and GitHub PRs every 2h. A low-effort agent uses gh for your PRs."
             }
             Self::RenewSignIns => {
                 "For Claude, with Vapor Browser. Signs in again before a sign-in ends."

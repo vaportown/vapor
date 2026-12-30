@@ -1,12 +1,14 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Local read-only session sweep (`POST /v1/shepherd/sweep`).
+//! Read-only session sweep (`POST /v1/shepherd/sweep`).
 //!
 //! Aggregates daemon tasks, live Rex pane layout, process liveness, Git
 //! worktree status, landings, tracked pull requests, unacknowledged revivals,
 //! mission logs, and open notifications, then delegates classification to
 //! `vapor_core::shepherd_sweep::evaluate_session_sweep`.
+
+mod github;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -19,6 +21,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
+use vapor_core::forge::parse_change_request_url;
 use vapor_core::shepherd_sweep::{
     LandingFact, MissionSessionRole, PrFact, RevivalFact, SessionEndKind, SessionFact, SweepInput,
     UpgradeFact, WorkFact, WorktreeFact, evaluate_session_sweep,
@@ -31,7 +34,9 @@ use vapor_proto::shepherd_sweep::{
     SWEEP_ROUTE, SessionSweepReport, SessionSweepRequest, SweepRexStatus, SweepUnknown,
     WorktreeEvidence,
 };
-use vapor_proto::{LOST_FACET, NATIVE_SESSION_FACET, RESUME_FACET, TaskRecord, TaskState};
+use vapor_proto::{
+    ForgeKind, LOST_FACET, NATIVE_SESSION_FACET, RESUME_FACET, TaskRecord, TaskState,
+};
 
 use crate::events_v2::Guard;
 use crate::home::actions::{self, Ended};
@@ -41,6 +46,7 @@ use crate::state::DaemonState;
 use crate::tokens::Writer;
 
 const MAX_RECORDS: usize = 200;
+const MAX_PR_RECORDS: usize = 2_000;
 const MAX_WORKTREES: usize = 64;
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const GIT_TOTAL_BUDGET: Duration = Duration::from_secs(15);
@@ -67,6 +73,9 @@ async fn handle_sweep(
         Ok(writer) => writer,
         Err((status, _)) => return status.into_response(),
     };
+    if request.github && (request.folder.is_some() || !request.include_missions) {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
     if let Writer::Session { session } | Writer::Wrapper { session } = caller {
         // Always pin session and wrapper callers to excluding only themselves so Shepherd
         // never flags itself and no session can hide findings about another session.
@@ -87,6 +96,33 @@ async fn handle_sweep(
 struct WorkFacts {
     work: Vec<WorkFact>,
     upgrades: Vec<UpgradeFact>,
+    prs: BTreeSet<(String, u64)>,
+}
+
+// Only GitHub.com can share the short key with an authored PR. Tracked
+// rows store the default host as an empty string. Legacy rows can refer
+// to another forge with the same repository name and number.
+fn scoped_repo(forge: ForgeKind, host: &str, repo: String) -> String {
+    if !forge.is_github() {
+        return format!("{}/{repo}", forge.as_str());
+    }
+    match host.strip_suffix(":443").unwrap_or(host) {
+        "" | "github.com" => repo,
+        host => format!("{host}/{repo}"),
+    }
+}
+
+fn repo_from_url(forge: ForgeKind, url: &str, repo: String) -> String {
+    let parsed = parse_change_request_url(url, Some(forge));
+    let host = parsed.as_ref().map_or("unknown", |p| p.host.as_str());
+    scoped_repo(forge, host, repo)
+}
+
+fn unknown_ownership() -> SweepUnknown {
+    SweepUnknown {
+        scope: "github".into(),
+        reason: "Vapor could not check local pull request ownership.".into(),
+    }
 }
 
 // [work.request] A request can outlive its session. Project identity spans
@@ -132,6 +168,15 @@ fn work_facts(
         Subject::Mission(id) => !request.include_missions || Some(id.as_str()) == own_mission,
     };
     for (r, conditions) in records {
+        if r.open()
+            && let Some(url) = r.target.as_ref().and_then(|target| target.url.as_deref())
+            && let Ok(target) = parse_change_request_url(url, None)
+        {
+            facts.prs.insert((
+                scoped_repo(target.forge, &target.host, target.repo),
+                target.number,
+            ));
+        }
         if !r.open()
             || project.as_ref().is_some_and(|p| p != &r.project)
             || skip(&r.owner)
@@ -177,6 +222,14 @@ pub(crate) fn collect_and_evaluate(
     state: &DaemonState,
     request: &SessionSweepRequest,
 ) -> SessionSweepReport {
+    collect_with(state, request, github::read)
+}
+
+fn collect_with(
+    state: &DaemonState,
+    request: &SessionSweepRequest,
+    read_github: impl FnOnce() -> Option<Vec<vapor_core::shepherd_sweep::AuthoredPr>>,
+) -> SessionSweepReport {
     let network = state.network().reading();
     let now = DaemonState::now_secs();
     let host_id = state.host_id().clone();
@@ -220,6 +273,13 @@ pub(crate) fn collect_and_evaluate(
             .collect::<Vec<TaskRecord>>()
     }) else {
         // Without the session list there is no evidence that work is unowned.
+        unknowns.push(SweepUnknown {
+            scope: "sessions".into(),
+            reason: "Vapor couldn’t read the session list.".into(),
+        });
+        if request.github {
+            unknowns.push(unknown_ownership());
+        }
         return SessionSweepReport {
             checked_at_secs: now,
             since_secs: request.since_secs,
@@ -227,12 +287,10 @@ pub(crate) fn collect_and_evaluate(
             rex_status,
             network,
             network_waits: Vec::new(),
+            github: None,
             summary: Default::default(),
             findings: Vec::new(),
-            unknowns: vec![SweepUnknown {
-                scope: "sessions".into(),
-                reason: "Vapor couldn’t read the session list.".into(),
-            }],
+            unknowns,
         };
     };
     let mut raw_tasks: Vec<_> = records.iter().collect();
@@ -300,10 +358,17 @@ pub(crate) fn collect_and_evaluate(
                     }),
                 }
             }
-            let landings = match db.landings(&host_id.0, MAX_RECORDS) {
-                Ok(rows) => {
-                    if rows.len() >= MAX_RECORDS {
+            let landings = match db.landings_for_sweep(&host_id.0, MAX_PR_RECORDS + 1) {
+                Ok(mut rows) => {
+                    if rows.len() > MAX_PR_RECORDS {
                         truncated = true;
+                        if rows[MAX_PR_RECORDS].next_poll.is_some() {
+                            unknowns.push(SweepUnknown {
+                                scope: "landings".into(),
+                                reason: "More active watches than the sweep can check.".into(),
+                            });
+                        }
+                        rows.truncate(MAX_PR_RECORDS);
                     }
                     rows.into_iter()
                         .map(|row| {
@@ -334,7 +399,7 @@ pub(crate) fn collect_and_evaluate(
                                 delayed_receipts: delayed.remove(&row.id).unwrap_or_default(),
                                 required_ready,
                                 id: row.id,
-                                repo: row.repo,
+                                repo: repo_from_url(ForgeKind::GitHub, &row.url, row.repo),
                                 pr: row.pr,
                                 phase: row.phase,
                                 detail,
@@ -356,15 +421,22 @@ pub(crate) fn collect_and_evaluate(
                     Vec::new()
                 }
             };
-            let prs = match db.tracked_prs_list(&host_id.0, MAX_RECORDS) {
-                Ok(rows) => {
-                    if rows.len() >= MAX_RECORDS {
+            let prs = match db.tracked_prs_list(&host_id.0, MAX_PR_RECORDS + 1) {
+                Ok(mut rows) => {
+                    if rows.len() > MAX_PR_RECORDS {
                         truncated = true;
+                        if rows[MAX_PR_RECORDS].state == "open" {
+                            unknowns.push(SweepUnknown {
+                                scope: "prs".into(),
+                                reason: "More open pull requests than the sweep can check.".into(),
+                            });
+                        }
+                        rows.truncate(MAX_PR_RECORDS);
                     }
                     rows.into_iter()
                         .map(|r| PrFact {
                             id: r.id,
-                            repo: r.repo,
+                            repo: scoped_repo(r.forge, &r.forge_host, r.repo),
                             pr: r.pr,
                             state: r.state,
                             is_draft: r.is_draft,
@@ -385,15 +457,21 @@ pub(crate) fn collect_and_evaluate(
                     Vec::new()
                 }
             };
-            let revivals = match db.pr_revivals_with_created(&host_id.0, MAX_RECORDS) {
-                Ok(rows) => {
-                    if rows.len() >= MAX_RECORDS {
+            let revivals = match db.pr_revivals_for_sweep(&host_id.0, MAX_PR_RECORDS + 1) {
+                Ok(mut rows) => {
+                    if rows.len() > MAX_PR_RECORDS {
                         truncated = true;
+                        rows.truncate(MAX_PR_RECORDS);
+                        unknowns.push(SweepUnknown {
+                            scope: "pr_revivals".into(),
+                            reason: "More pending reminders than the sweep can check.".into(),
+                        });
                     }
                     rows.into_iter()
                         .map(|(r, created_at_secs)| RevivalFact {
                             event_key: r.event_key,
-                            repo: r.repo,
+                            head_sha: r.head_sha,
+                            repo: repo_from_url(r.forge, &r.url, r.repo),
                             pr: r.pr,
                             action: r.action,
                             origin_session: r.origin_session,
@@ -743,6 +821,26 @@ pub(crate) fn collect_and_evaluate(
         });
     }
 
+    let github = if !request.github {
+        None
+    } else if unknowns.iter().any(|reading| {
+        matches!(
+            reading.scope.as_str(),
+            "work" | "vapor.db" | "prs" | "pr_revivals" | "landings" | "missions"
+        )
+    }) {
+        unknowns.push(unknown_ownership());
+        None
+    } else {
+        let reading = read_github();
+        if reading.is_none() {
+            unknowns.push(SweepUnknown {
+                scope: "github".into(),
+                reason: "Vapor could not read every open PR. Check GitHub CLI access and the limit of 2,000 open PRs.".into(),
+            });
+        }
+        reading
+    };
     unknowns.extend(git.unknowns);
     let input = SweepInput {
         now_secs: now,
@@ -756,6 +854,8 @@ pub(crate) fn collect_and_evaluate(
         worktrees: git.roots,
         prs,
         revivals,
+        github,
+        work_prs: work.prs,
         landings,
         work: work.work,
         upgrades: work.upgrades,
@@ -1108,8 +1208,8 @@ mod tests {
     use tower::ServiceExt;
     use vapor_proto::shepherd_sweep::{SweepKind, SweepReason, SweepSeverity};
     use vapor_proto::{
-        ForgeKind, ProviderKind, SessionId, TaskOrigin, TaskRecord, TaskState, TrackedPrAction,
-        TrackedPrKind, TrackedPrRecord,
+        ProviderKind, SessionId, TaskOrigin, TaskRecord, TaskState, TrackedPrAction, TrackedPrKind,
+        TrackedPrRecord,
     };
 
     fn git(dir: &Path, args: &[&str]) {
@@ -1955,7 +2055,7 @@ mod tests {
 
     // [shepherd.disk]
     #[test]
-    fn sweep_cannot_infer_an_orphan_from_an_unavailable_session_list() {
+    fn shepherd_pr_sweep_cannot_infer_an_orphan_from_an_unavailable_session_list() {
         let dir = crate::TempDir::new("sweep-no-sessions");
         let state = test_daemon(&dir);
         std::fs::create_dir_all(dir.join(".local/state/vapor/worktrees/m-test/repo-w1")).unwrap();
@@ -1971,6 +2071,15 @@ mod tests {
         let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
         assert!(report.unknowns.iter().any(|u| u.scope == "sessions"));
         assert!(report.findings.is_empty());
+        assert!(!report.unknowns.iter().any(|u| u.scope == "github"));
+        let request = SessionSweepRequest {
+            github: true,
+            ..Default::default()
+        };
+        let report = collect_with(&state, &request, || panic!("missing ownership"));
+        assert!(report.unknowns.iter().any(|u| u.scope == "sessions"));
+        assert!(report.unknowns.iter().any(|u| u.scope == "github"));
+        assert!(report.github.is_none());
     }
 
     // [shepherd.disk]
@@ -2144,6 +2253,154 @@ mod tests {
     }
 
     // [shepherd.disk]
+    #[test]
+    fn shepherd_pr_ownership_is_scoped_to_the_forge_and_host() {
+        use vapor_core::shepherd_sweep::AuthoredPr;
+        use vapor_proto::RevivalPacket;
+        let dir = crate::TempDir::new("sweep-forge");
+        let state = test_daemon(&dir);
+        let store = state.vapor_store().unwrap();
+        let owner = task(&state, "owner", &dir, TaskState::Working);
+        state.hold_tasks().upsert(owner);
+        for (pr, forge, host, path) in [
+            (7, ForgeKind::GitLab, "", "-/merge_requests"),
+            (8, ForgeKind::GitHub, "git.example.org", "pull"),
+            (9, ForgeKind::GitHub, "github.com:443", "pull"),
+        ] {
+            let site = vapor_core::forge::effective_host(forge, host);
+            let row = TrackedPrRecord {
+                id: format!("tracked-{pr}"),
+                forge,
+                forge_host: host.into(),
+                repo: "org/project".into(),
+                pr,
+                url: format!("https://{site}/org/project/{path}/{pr}"),
+                kind: TrackedPrKind::Internal,
+                origin_session: Some("owner".into()),
+                head_sha: "a".repeat(40),
+                is_draft: false,
+                conflicting: false,
+                checks_failed: false,
+                state: "open".into(),
+                last_action: TrackedPrAction::None,
+                last_notified_key: None,
+                last_review_notified_at: 0,
+                followup: None,
+                created_at_secs: 1,
+                updated_at_secs: 1,
+            };
+            store.tracked_pr_upsert(&state.host_id().0, &row).unwrap();
+        }
+        let packet = RevivalPacket {
+            event_key: "other-forge".into(),
+            forge: ForgeKind::GitLab,
+            repo: "org/project".into(),
+            pr: 10,
+            url: "https://gitlab.com/org/project/-/merge_requests/10".into(),
+            head_sha: "a".repeat(40),
+            action: TrackedPrAction::ChecksFailed,
+            summary: String::new(),
+            evaluation_prompt: String::new(),
+            origin_session: Some("owner".into()),
+        };
+        store
+            .pr_revival_put(&state.host_id().0, &packet, 1)
+            .unwrap();
+        let request = SessionSweepRequest {
+            github: true,
+            ..Default::default()
+        };
+        let report = collect_with(&state, &request, || {
+            Some(
+                (7..=10)
+                    .map(|pr| AuthoredPr {
+                        repo: "org/project".into(),
+                        pr,
+                        head_sha: "a".repeat(40),
+                        draft: false,
+                        auto_merge: false,
+                        held: false,
+                        archived: false,
+                        updated_at_secs: 1,
+                    })
+                    .collect(),
+            )
+        });
+        let github = report.github.unwrap();
+        let ids: Vec<_> = github.review.iter().map(|r| r.pr).collect();
+        assert_eq!(ids, [7, 8, 10]);
+        assert_eq!(github.linked, 1);
+        assert!(github.review.iter().all(|r| r.last_signal.is_none()));
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn shepherd_pr_inventory_is_opt_in_read_only_and_independent_of_local_limits() {
+        use vapor_core::shepherd_sweep::AuthoredPr;
+        use vapor_proto::shepherd_sweep::PrOwner;
+        let dir = crate::TempDir::new("sweep-pr");
+        let state = test_daemon(&dir);
+        let store = state.vapor_store().unwrap();
+        let request = SessionSweepRequest::default();
+        let report = collect_with(&state, &request, || panic!("local sweep called GitHub"));
+        assert!(report.github.is_none());
+        let request = SessionSweepRequest {
+            github: true,
+            ..request
+        };
+        let before = store.commit_count();
+        let report = collect_with(&state, &request, || None);
+        assert!(report.github.is_none());
+        assert_eq!(
+            report
+                .unknowns
+                .iter()
+                .filter(|r| r.scope == "github")
+                .count(),
+            1
+        );
+        let count = MAX_RECORDS as u64 + 17;
+        let fetch = || {
+            Some(
+                (1..=count)
+                    .map(|pr| AuthoredPr {
+                        repo: "org/project".into(),
+                        pr,
+                        head_sha: "e".repeat(40),
+                        draft: false,
+                        auto_merge: false,
+                        held: pr == 1,
+                        archived: false,
+                        updated_at_secs: 1,
+                    })
+                    .collect(),
+            )
+        };
+        for _ in 0..2 {
+            let report = collect_with(&state, &request, fetch);
+            let github = report.github.unwrap();
+            assert_eq!(github.open, count as usize);
+            assert_eq!(github.held, 1);
+            assert_eq!(github.review.len(), count as usize - 1);
+            assert!(github.review.iter().all(|r| r.owner == PrOwner::Unknown));
+            assert_eq!(github.review.last().unwrap().pr, count);
+        }
+        assert_eq!(store.commit_count(), before);
+        assert!(state.list_tracked_prs().unwrap().is_empty());
+        assert!(state.list_pr_revivals().unwrap().is_empty());
+        let key = |url| repo_from_url(ForgeKind::GitHub, url, "org/project".into());
+        assert_eq!(
+            key("https://github.com:443/org/project/pull/7"),
+            "org/project"
+        );
+        assert_eq!(
+            key("https://git.example.org/org/project/pull/7"),
+            "git.example.org/org/project"
+        );
+        assert_ne!(key("invalid"), "org/project");
+    }
+
+    // [shepherd.disk]
     #[tokio::test]
     async fn sweep_route_allows_local_person_and_session_while_refusing_pages() {
         let dir = crate::TempDir::new("sweep-http");
@@ -2173,6 +2430,19 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Authenticated local person succeeds.
+        for body in [
+            r#"{"github":true,"folder":"/project"}"#,
+            r#"{"github":true,"include_missions":false}"#,
+        ] {
+            let req = Request::post(SWEEP_ROUTE)
+                .header("host", "127.0.0.1")
+                .header("authorization", format!("Bearer {local_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
         let req = Request::post(SWEEP_ROUTE)
             .header("host", "127.0.0.1")
             .header("authorization", format!("Bearer {local_tok}"))

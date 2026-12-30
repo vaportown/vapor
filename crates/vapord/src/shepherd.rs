@@ -571,7 +571,7 @@ impl DaemonState {
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
     }
 
-    /// Lists all pull requests tracked by this host.
+    /// Lists a page of tracked pull requests on this host, open requests first.
     pub fn list_tracked_prs(&self) -> Result<Vec<TrackedPrRecord>, (StatusCode, String)> {
         let db = self
             .vapor_store()
@@ -691,25 +691,19 @@ impl DaemonState {
 
         let stale_after = req.stale_after_secs.unwrap_or(DEFAULT_STALE_AFTER_SECS);
         let state_for_list = self.clone();
-        let tracked = crate::blocking::run(move || state_for_list.list_tracked_prs())
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+        let active_records = crate::blocking::run(move || {
+            let db = state_for_list
+                .vapor_store()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            db.tracked_prs_to_inspect(&state_for_list.host_id().0, MAX_TRACKED_LIST)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+        if active_records.is_empty() {
+            return Ok(response);
+        }
         let now = Self::now_secs();
-
-        // Filter to active tracked PRs and inspect them in bounded parallel batches.
-        let active_records: Vec<TrackedPrRecord> = tracked
-            .into_iter()
-            .filter(|record| {
-                let done_merged = record.state == "merged"
-                    && record
-                        .followup
-                        .as_ref()
-                        .is_none_or(|f| f.triggered_at_secs.is_some());
-                // A record stored for another host stays listed and is not read.
-                record.forge.is_github() && record.state != "closed" && !done_merged
-            })
-            .collect();
-
         let mut inspected: Vec<(TrackedPrRecord, PrLiveObservation)> = Vec::new();
         for chunk in active_records.chunks(MAX_CONCURRENT_INSPECTS) {
             let futs = chunk
@@ -846,22 +840,7 @@ impl DaemonState {
             let forge = GhShepherd;
             loop {
                 ticker.tick().await;
-                if owners.is_empty() && authors.is_empty() {
-                    let state_check = state.clone();
-                    let has_tracked = crate::blocking::run(move || {
-                        state_check
-                            .list_tracked_prs()
-                            .map(|list| !list.is_empty())
-                            .unwrap_or(false)
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if has_tracked {
-                        let _ = state
-                            .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
-                            .await;
-                    }
-                } else {
+                if !owners.is_empty() || !authors.is_empty() {
                     // Discover every configured owner before any author so owned-org PRs
                     // are always classified as Internal, then run a single sweep pass.
                     let mut all_discovered = Vec::new();
@@ -896,10 +875,10 @@ impl DaemonState {
                         }
                     })
                     .await;
-                    let _ = state
-                        .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
-                        .await;
                 }
+                let _ = state
+                    .sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default())
+                    .await;
             }
         })
     }
@@ -1322,27 +1301,27 @@ mod tests {
             latest_external_excerpt: None,
             updated_at_secs: 0,
         };
-        let resolve = "resolve the issue";
+        let confirm = "permission before closing, commenting, or pushing";
         // What a pull request shows, the action for it, and what the prompt advises.
         type Change = fn(&mut PrLiveObservation);
         let updates: [(Change, TrackedPrAction, &str); 6] = [
-            (|seen| seen.conflicting = true, Conflict, resolve),
+            (|seen| seen.conflicting = true, Conflict, confirm),
             (
                 |seen| seen.failed_check = Some("test".into()),
                 ChecksFailed,
-                resolve,
+                confirm,
             ),
             (
                 |seen| seen.asking_check = Some("DCO".into()),
                 ActionRequired,
-                "follow the advice above",
+                "leave that to a maintainer",
             ),
             (
                 |seen| seen.latest_external_activity_at = Some(1_796_954_833),
                 ReviewRequested,
-                resolve,
+                confirm,
             ),
-            (|seen| seen.updated_at_secs = 1, Stale, resolve),
+            (|seen| seen.updated_at_secs = 1, Stale, "base branch"),
             (
                 |seen| seen.state = PrState::Merged,
                 MergedFollowup,
@@ -1404,6 +1383,46 @@ mod tests {
         // Each update was told once. The next sweep adds nothing.
         assert!(sweep().await.revivals.is_empty());
         assert_eq!(state.list_pr_revivals().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn shepherd_pr_reaches_open_work_beyond_a_full_page_of_completed_rows() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let db = state.vapor_store().unwrap();
+        for pr in 1..=MAX_TRACKED_LIST as u64 + 1 {
+            let mut row = state
+                .track_pr(RegisterTrackedPrRequest {
+                    forge: ForgeKind::GitHub,
+                    forge_host: String::new(),
+                    repo: "org/project".into(),
+                    pr,
+                    url: String::new(),
+                    kind: TrackedPrKind::Internal,
+                    origin_session: None,
+                    followup: None,
+                })
+                .unwrap();
+            row.updated_at_secs = pr;
+            if pr != 1 {
+                row.state = "merged".into();
+            }
+            db.tracked_pr_save(&row).unwrap();
+        }
+        assert_eq!(state.list_tracked_prs().unwrap()[0].pr, 1);
+        let forge = FakeShepherdForge {
+            observations: HashMap::from([(
+                ("org/project".into(), 1),
+                parse_pr_observation(
+                    &serde_json::json!({"state":"OPEN", "headRefOid":"a".repeat(40)}),
+                )
+                .unwrap(),
+            )]),
+        };
+        let result = state
+            .sweep_tracked_prs_with(&forge, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(result.checked, 1);
     }
 
     #[tokio::test]

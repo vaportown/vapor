@@ -1934,7 +1934,7 @@ impl Page<'_> {
     }
 
     /// What Vapor does by itself, and the button that keeps it. Essential notices
-    /// (permissions and summary pricing) always stay visible above the button; in a
+    /// (permissions, GitHub access, and summary pricing) stay visible above the button. In a
     /// compact 24-row pane, shorter descriptions move to the footer while highlighted.
     fn list(&mut self, list: &List, sent: bool) {
         // Keep the preview outside the switches and their consent text. Never
@@ -1949,7 +1949,7 @@ impl Page<'_> {
         if rows.lines.len() < height && rows.lines.len() + self.lines.len() >= height {
             self.lines.clear();
             // A 54 by 24 terminal has one spare row above the switches.
-            let hint = format!("Preview cleanup  {command}");
+            let hint = format!("Preview cleanup {command}");
             if rows.lines.len() + 1 < height && hint.width() <= usize::from(self.cx.width) {
                 self.words(Tone::Dim, &hint);
             }

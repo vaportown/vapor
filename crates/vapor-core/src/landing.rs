@@ -55,6 +55,7 @@ pub const ADVISORY_SECS: u64 = 3 * 60 * 60;
 pub const MERGE_ATTEMPTS: u32 = 3;
 /// The label that keeps a pull request from being merged.
 pub const HOLD_LABEL: &str = "hold";
+pub const HELD: &str = "held by the hold label";
 /// A watch with passing checks and no merge request.
 pub const CHECKS_PASSED: &str = "checks passed";
 pub const DRAFT: &str = "draft";
@@ -1446,7 +1447,7 @@ impl LandingState {
         let wait = if let Some(reason) = pr.review {
             reason.detail()
         } else if hold {
-            "held by the hold label"
+            HELD
         } else if pr.draft {
             DRAFT
         } else if !ready {

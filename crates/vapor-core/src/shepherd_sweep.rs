@@ -23,6 +23,9 @@ use crate::landing::{
 };
 use crate::secrets::redact_secrets;
 
+mod pull_requests;
+pub use pull_requests::AuthoredPr;
+
 /// Grace window before a newly launched session counts as stuck in Launching.
 pub const LAUNCH_GRACE_SECS: u64 = 120;
 
@@ -131,10 +134,19 @@ pub struct PrFact {
     pub updated_at_secs: u64,
 }
 
+impl PrFact {
+    // updated_at_secs is the time of the local poll. Only the watcher
+    // or a fresh forge reading can tell us that the PR itself is stale.
+    fn has_signal(&self) -> bool {
+        self.conflicting || self.checks_failed || self.last_action != TrackedPrAction::None
+    }
+}
+
 /// Pre-collected facts for one unacknowledged pull request revival packet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevivalFact {
     pub event_key: String,
+    pub head_sha: String,
     pub repo: String,
     pub pr: u64,
     pub action: TrackedPrAction,
@@ -192,6 +204,9 @@ pub struct SweepInput {
     pub worktrees: Vec<WorktreeFact>,
     pub prs: Vec<PrFact>,
     pub revivals: Vec<RevivalFact>,
+    pub github: Option<Vec<AuthoredPr>>,
+    /// Pull requests with an open work request, including the caller's.
+    pub work_prs: BTreeSet<(String, u64)>,
     pub landings: Vec<LandingFact>,
     pub work: Vec<WorkFact>,
     pub upgrades: Vec<UpgradeFact>,
@@ -651,8 +666,9 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
 
     let mut findings: Vec<SweepFinding> = Vec::new();
     let mut covered_worktrees: Vec<bool> = vec![false; worktrees.len()];
-    let mut covered_prs: Vec<bool> = vec![false; input.prs.len()];
-    let mut covered_revivals: Vec<bool> = vec![false; input.revivals.len()];
+    let coverage = pull_requests::coverage(input, &live_healthy_refs);
+    let mut covered_prs = coverage.tracked;
+    let mut covered_revivals = coverage.reminders;
     let live_landings: Vec<bool> = input
         .landings
         .iter()
@@ -666,7 +682,8 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         .landings
         .iter()
         .zip(&live_landings)
-        .map(|(landing, &live)| !landing_is_actionable(landing, live, input))
+        .zip(&coverage.held)
+        .map(|((landing, &live), &held)| held || !landing_is_actionable(landing, live, input))
         .collect();
 
     let mut sessions_scanned = 0usize;
@@ -694,8 +711,9 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .prs
             .iter()
             .enumerate()
-            .filter(|(_, pr)| {
-                pr.state.eq_ignore_ascii_case("open")
+            .filter(|(i, pr)| {
+                !covered_prs[*i]
+                    && pr.state.eq_ignore_ascii_case("open")
                     && pr
                         .origin_session
                         .as_deref()
@@ -706,10 +724,12 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .revivals
             .iter()
             .enumerate()
-            .filter(|(_, rv)| {
-                rv.origin_session
-                    .as_deref()
-                    .is_some_and(|o| matches_session_ref(s, o))
+            .filter(|(i, rv)| {
+                !covered_revivals[*i]
+                    && rv
+                        .origin_session
+                        .as_deref()
+                        .is_some_and(|o| matches_session_ref(s, o))
             })
             .collect();
         let linked_landings: Vec<(usize, &LandingFact)> = input
@@ -1126,20 +1146,13 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             continue;
         }
         let age = input.now_secs.saturating_sub(pr.updated_at_secs);
-        let needs_attention = pr.conflicting
-            || pr.checks_failed
-            || pr.last_action != TrackedPrAction::None
-            || pr.is_draft
-            || age >= input.stale_after_secs;
-        if !needs_attention {
+        if !pr.has_signal() {
             continue;
         }
         let severity = if pr.conflicting || pr.checks_failed {
             SweepSeverity::High
-        } else if pr.last_action != TrackedPrAction::None || pr.is_draft {
-            SweepSeverity::Medium
         } else {
-            SweepSeverity::Low
+            SweepSeverity::Medium
         };
         let repo = sanitize(&pr.repo, 120);
         findings.push(SweepFinding {
@@ -1205,7 +1218,12 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                 action: rv.action,
             }],
             git: None,
-            next_step: "Check `vapor prs revivals` and review the pull request.".into(),
+            next_step: if rv.action == TrackedPrAction::MergedFollowup {
+                "Check `vapor prs revivals` for the requested follow-up after the merge."
+            } else {
+                "Check `vapor prs revivals` and review the pull request."
+            }
+            .into(),
         });
     }
 
@@ -1393,6 +1411,7 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
         rex_status: input.rex_status,
         network: input.network,
         network_waits,
+        github: coverage.github,
         summary: SweepSummary {
             sessions_scanned,
             active_healthy,
@@ -1475,6 +1494,8 @@ mod tests {
             worktrees: Vec::new(),
             prs: Vec::new(),
             revivals: Vec::new(),
+            github: None,
+            work_prs: BTreeSet::new(),
             landings: Vec::new(),
             work: Vec::new(),
             upgrades: Vec::new(),
@@ -2009,6 +2030,7 @@ mod tests {
         input.sessions = vec![session("old", TaskState::Failed), next];
         input.revivals.push(RevivalFact {
             event_key: "review".into(),
+            head_sha: "a".repeat(40),
             repo: "example/repo".into(),
             pr: 7,
             action: TrackedPrAction::Conflict,
@@ -2226,6 +2248,245 @@ mod tests {
     }
 
     #[test]
+    fn shepherd_pr_checks_every_authored_head_and_preserves_holds_and_live_owners() {
+        use vapor_proto::shepherd_sweep::PrOwner;
+        let mut input = base_input();
+        input.now_secs = 1_000_000;
+        let threshold = input.now_secs - crate::shepherd::DEFAULT_STALE_AFTER_SECS;
+        let mut items = (1..=9)
+            .map(|pr| AuthoredPr {
+                repo: "org/project".into(),
+                pr,
+                head_sha: "a".repeat(40),
+                draft: pr == 9,
+                auto_merge: pr == 8,
+                held: pr == 1,
+                archived: pr == 2,
+                updated_at_secs: if pr == 3 {
+                    threshold + 1
+                } else {
+                    threshold - pr
+                },
+            })
+            .collect::<Vec<_>>();
+        items[6].updated_at_secs = threshold;
+        input.github = Some(items);
+        input.work_prs.insert(("org/project".into(), 4));
+        let mut next = session("current", TaskState::Working);
+        next.resumed_from = Some("previous".into());
+        let mut paused = session("worker", TaskState::Exited);
+        paused.mission_id = Some("mission".into());
+        paused.mission_status = Some("paused".into());
+        input.sessions = vec![
+            session("previous", TaskState::Exited),
+            next,
+            paused,
+            session("ended", TaskState::Exited),
+        ];
+        input.exclude_session = Some("current".into());
+        for (pr, owner) in [
+            (1, "ended"),
+            (3, "ended"),
+            (4, "ended"),
+            (5, "vapor-previous"),
+            (6, "worker"),
+            (7, "ended"),
+            (8, "ended"),
+        ] {
+            input.prs.push(PrFact {
+                id: format!("pr-{pr}"),
+                repo: "Org/Project".into(),
+                pr,
+                state: "open".into(),
+                is_draft: true,
+                conflicting: false,
+                checks_failed: false,
+                head_sha: if pr == 8 { "b" } else { "a" }.repeat(40),
+                origin_session: Some(owner.into()),
+                last_action: TrackedPrAction::Stale,
+                updated_at_secs: input.now_secs,
+            });
+        }
+        let report = evaluate_session_sweep(&input);
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|f| f.kind != SweepKind::OrphanedPr)
+        );
+        let github = report.github.as_ref().unwrap();
+        assert_eq!(
+            (
+                github.open,
+                github.held,
+                github.archived,
+                github.linked,
+                github.recent
+            ),
+            (9, 1, 1, 3, 1)
+        );
+        assert_eq!(
+            github
+                .review
+                .iter()
+                .map(|item| (item.pr, item.owner))
+                .collect::<Vec<_>>(),
+            [
+                (7, PrOwner::SessionEnded),
+                (8, PrOwner::Unknown),
+                (9, PrOwner::Unknown)
+            ]
+        );
+        assert!(github.review[2].draft);
+        assert!(github.review[1].auto_merge);
+        input.github.as_mut().unwrap().reverse();
+        input.prs.reverse();
+        assert_eq!(evaluate_session_sweep(&input), report);
+        // A fresh failure against this exact commit is independent of age.
+        let fresh = input.prs.iter_mut().find(|pr| pr.pr == 3).unwrap();
+        fresh.checks_failed = true;
+        fresh.last_action = TrackedPrAction::ChecksFailed;
+        fresh.origin_session = None;
+        let report = evaluate_session_sweep(&input);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.id == "pr:pr-3" && f.severity == SweepSeverity::High)
+        );
+        input.prs.iter_mut().find(|pr| pr.pr == 3).unwrap().head_sha = "b".repeat(40);
+        assert!(
+            !evaluate_session_sweep(&input)
+                .findings
+                .iter()
+                .any(|f| f.id == "pr:pr-3")
+        );
+    }
+
+    #[test]
+    fn shepherd_pr_groups_reminders_and_skips_finished_work() {
+        let mut input = base_input();
+        input.prs.push(PrFact {
+            id: "tracked".into(),
+            repo: "org/project".into(),
+            pr: 7,
+            state: "open".into(),
+            is_draft: false,
+            conflicting: false,
+            checks_failed: true,
+            head_sha: "abc1234".into(),
+            origin_session: None,
+            last_action: TrackedPrAction::ChecksFailed,
+            updated_at_secs: 95_000,
+        });
+        for n in 1..=3 {
+            input.revivals.push(RevivalFact {
+                event_key: format!("event-{n}"),
+                head_sha: "abc1234".into(),
+                repo: "Org/Project".into(),
+                pr: 7,
+                action: TrackedPrAction::ChecksFailed,
+                origin_session: None,
+                created_at_secs: 90_000 + n,
+            });
+        }
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 1);
+        input.revivals.reverse();
+        assert_eq!(evaluate_session_sweep(&input), report);
+        // The same PR can have two saved URLs, with and without :443.
+        let mut alias = input.prs[0].clone();
+        alias.id = "alias".into();
+        alias.updated_at_secs -= 1;
+        input.prs.push(alias);
+        assert_eq!(evaluate_session_sweep(&input).findings, report.findings);
+        input.prs.reverse();
+        assert_eq!(evaluate_session_sweep(&input).findings, report.findings);
+        input.prs.remove(0);
+        // A poll timestamp and a draft alone say nothing about activity on the forge.
+        input.prs[0].checks_failed = false;
+        input.prs[0].last_action = TrackedPrAction::None;
+        input.prs[0].is_draft = true;
+        let pending = std::mem::take(&mut input.revivals);
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.revivals = pending;
+        input.revivals[0].action = TrackedPrAction::ReviewRequested;
+        assert_eq!(
+            evaluate_session_sweep(&input).findings[0].id,
+            "revival:event-3"
+        );
+        input.github = Some(vec![AuthoredPr {
+            repo: "org/project".into(),
+            pr: 7,
+            head_sha: "abc1234".into(),
+            draft: true,
+            auto_merge: false,
+            held: false,
+            archived: false,
+            updated_at_secs: input.now_secs,
+        }]);
+        assert_eq!(evaluate_session_sweep(&input).findings.len(), 1);
+        // Once the PR ages into the queue, keep the reason with its one
+        // entry. An older head cannot supply a reason for its replacement.
+        input.now_secs += crate::shepherd::DEFAULT_STALE_AFTER_SECS;
+        let report = evaluate_session_sweep(&input);
+        assert!(report.findings.is_empty());
+        assert_eq!(
+            report.github.unwrap().review[0].last_signal,
+            Some(TrackedPrAction::ReviewRequested)
+        );
+        input.github.as_mut().unwrap()[0].head_sha = "bbbbbbb".into();
+        let report = evaluate_session_sweep(&input);
+        assert!(report.findings.is_empty());
+        assert!(report.github.unwrap().review[0].last_signal.is_none());
+        input.github = None;
+        for state in ["merged", "closed"] {
+            input.prs[0].state = state.into();
+            assert!(evaluate_session_sweep(&input).findings.is_empty());
+        }
+        input.prs.clear();
+        assert_eq!(evaluate_session_sweep(&input).findings.len(), 1);
+        input.revivals[0].action = TrackedPrAction::MergedFollowup;
+        assert_eq!(evaluate_session_sweep(&input).findings.len(), 2);
+    }
+
+    #[test]
+    fn shepherd_pr_recognizes_a_live_landing_listener_without_a_tracking_owner() {
+        let mut input = base_input();
+        input.sessions.push(session("current", TaskState::Working));
+        input.revivals.push(RevivalFact {
+            event_key: "event".into(),
+            head_sha: "abc1234".into(),
+            repo: "org/project".into(),
+            pr: 7,
+            action: TrackedPrAction::ChecksFailed,
+            origin_session: None,
+            created_at_secs: 90_000,
+        });
+        input.landings.push(LandingFact {
+            id: "watch".into(),
+            repo: "Org/Project".into(),
+            pr: 7,
+            phase: "checking".into(),
+            merge_requested: false,
+            required_ready: false,
+            delayed_receipts: vec![],
+            head_sha: Some("abc1234".into()),
+            sessions: vec!["vapor-current".into()],
+            updated_at_secs: input.now_secs,
+            detail: String::new(),
+            next_poll_secs: Some(input.now_secs + 60),
+            cancel_requested: false,
+        });
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.revivals[0].origin_session = Some("replaced".into());
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].sessions.clear();
+        input.landings[0].detail = "held by the hold label".into();
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+    }
+
+    #[test]
     fn orphaned_pr_revival_and_stalled_landing_surface_without_live_owner() {
         let mut input = base_input();
         input.prs.push(PrFact {
@@ -2243,6 +2504,7 @@ mod tests {
         });
         input.revivals.push(RevivalFact {
             event_key: "shepherd/pr-10/checks".into(),
+            head_sha: "abc1234".into(),
             repo: "vaportown/vapor".into(),
             pr: 100,
             action: TrackedPrAction::ChecksFailed,

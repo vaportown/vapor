@@ -177,7 +177,7 @@ Vapor does these without asking.
                                    secrets, and big deletions need you.
 [ ] Continue incomplete turns      After errors, limits, or missed work.
 [✓] Switch logins at usage limits  The conversation can go to any client.
-[✓] Run Vapor Shepherd             Checks health and lost work every 2h.
+[✓] Run Vapor Shepherd             Checks health and GitHub PRs every 2h.
 [ ] Local question hints           Send question lines to local Ollama.
 [✓] Summarize sessions             Session text goes to Claude, Codex, or
                                    Antigravity, at most 20 cents a day.";
@@ -202,7 +202,7 @@ Vapor does these without asking.
 [✓] Switch logins at usage limits
     The conversation can go to any client.
 [✓] Run Vapor Shepherd
-    Checks health and lost work every 2h.
+    Checks health and GitHub PRs every 2h.
 [ ] Local question hints
     Send question lines to local Ollama.
 [✓] Summarize sessions
@@ -283,6 +283,46 @@ fn a_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_alone
                 let last = heading.last().unwrap();
                 assert!(last.trim().contains(' '), "{last} at {width}");
                 assert!(width < 75 || heading.len() <= 2, "{last} at {width}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shepherd_pr_access_is_visible_in_compact_settings_and_setup() {
+    let setting = Setting::Shepherd;
+    for on in [false, true] {
+        let settings = with(|s| set(s, setting, on, None));
+        let setup = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
+        let list = all(&settings);
+        for width in [40, 48, 50, 60, 80] {
+            for (menu, first) in [(&list, false), (&setup, true)] {
+                let view = menu.rows(&cx(width), 4, true);
+                let shown = view
+                    .lines
+                    .iter()
+                    .filter(|line| line.key == setting.name())
+                    .map(Line::text)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                let row = item(menu, What::Switch(setting)).foot(view.short, &cx(width));
+                let action = foot(row, width);
+                assert!(
+                    action.ends_with(if on { " off" } else { " on" }),
+                    "{action} at {width}"
+                );
+                // Show the disclosure before a tap can enable the check. In
+                // compact Settings an enabled check explains itself on focus.
+                let notice = if !first && on && view.short {
+                    &action
+                } else {
+                    &shown
+                };
+                assert!(
+                    notice.contains("GitHub PRs every 2h."),
+                    "{notice} at {width}"
+                );
             }
         }
     }
@@ -912,6 +952,8 @@ proptest! {
             whole.extend(words(&name).into_iter().map(|(_, name)| name.to_owned()));
             if !rows.short || item.must {
                 whole.push(item.says.clone());
+            } else if item.what == What::Switch(Setting::Shepherd) && (first || !item.on) {
+                whole.push("GitHub PRs every 2h.".into());
             }
             let notice = matches!(
                 item.what,

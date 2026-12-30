@@ -1011,7 +1011,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
             Setting::ApprovePermissions => setting.says(),
             Setting::ContinueTurns => "After errors, limits, or missed work.",
             Setting::SwitchLogins => "The conversation can go to any client.",
-            Setting::Shepherd => "Checks health and lost work every 2h.",
+            Setting::Shepherd => "Checks health and GitHub PRs every 2h.",
             Setting::QuestionHints => {
                 return format!(
                     "[ ] {:<31}Send question lines to local Ollama.",
@@ -1531,7 +1531,7 @@ fn adding_multiple_logins_fits_a_short_row_while_it_runs() {
 #[test]
 fn first_run_shows_a_preview_without_attaching_cleanup_to_shepherd() {
     let home = sample::defaults();
-    for width in [27, 40, 60, 80] {
+    for width in [27, 40, 48, 50, 60, 80] {
         let cx = Cx {
             width,
             rows: 19,
@@ -1550,6 +1550,14 @@ fn first_run_shows_a_preview_without_attaching_cleanup_to_shepherd() {
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(hint.ends_with("vapor shepherd reclaim --dry-run"), "{hint}");
+            let check = lines
+                .iter()
+                .filter(|line| line.key == Setting::Shepherd.name())
+                .map(Line::text)
+                .collect::<Vec<_>>()
+                .join(" ");
+            let check = check.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(check.contains("GitHub PRs every 2h."), "{check} at {width}");
             assert_eq!(part.tap(&Tap("shepherd".into()), &home, &cx), Did::Done);
             part.changed(&home, &cx);
         }
