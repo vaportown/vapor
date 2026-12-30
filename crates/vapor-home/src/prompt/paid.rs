@@ -333,6 +333,7 @@ impl Prompt {
         if self.paid.source.is_none()
             || !matches!(self.under, Under::Nothing)
             || self.voice.is_open()
+            || self.asked(home).is_some()
             || !cx.focused
             || self.blank() && !self.pick.explicit()
         {
@@ -343,11 +344,12 @@ impl Prompt {
             return None;
         }
         if let Draft::Selected(selection) = &draft
-            && self
-                .paid
-                .selection
-                .as_ref()
-                .is_some_and(|current| current != selection)
+            && (self.asks(&self.field, &self.pick, home)
+                || self
+                    .paid
+                    .selection
+                    .as_ref()
+                    .is_some_and(|current| current != selection))
         {
             return None;
         }
@@ -384,7 +386,7 @@ impl Prompt {
                 return Some(self.paid.foot(
                     cx,
                     self.blank(),
-                    self.pick.project(home).is_some(),
+                    self.pick.project(home).is_some() && self.undoes_folder(),
                     &folder,
                 ));
             }

@@ -142,7 +142,7 @@ Type `@` to see available names. If the list includes Sol, max, and the folder `
 @sol @max @api fix the flaky upload test
 ```
 
-The same list finds files in that folder, and their paths stay in the prompt. A `/` at the start lists commands, such as `/model`, `/effort`, `/mission`, and `/resume`. Any other word after it goes to the client, so `/review` works as it does there.
+The same list finds files in that folder, and their paths stay in the prompt. A `/` at the start lists commands, such as `/model`, `/effort`, `/mission`, and `/resume`. If `/model` doesn't know the name you type after it, Vapor says so and keeps your draft until you press Enter again. Any other word after `/` goes to the client, so `/review` works as it does there.
 
 On a Mac with macOS 26 or later, press F2 and speak. Space pauses, Esc takes back what you said, and Enter starts the session after your last word. A program on your Mac [turns the sound into words](docs/voice.md).
 

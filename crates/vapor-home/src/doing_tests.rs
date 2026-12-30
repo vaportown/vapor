@@ -12,6 +12,7 @@ fn cx(width: u16) -> Cx {
         rows: 40,
         room: None,
         tall: true,
+        foot: true,
         tiles: false,
         beside: None,
         focused: false,

@@ -656,6 +656,7 @@ impl Screen {
             },
             room: self.rooms[which as usize],
             tall: self.tall,
+            foot: self.foot_rows > 0,
             tiles: self.has_tiles() || own.is_some(),
             // Its heading stands above it, and an empty row under it.
             beside: side

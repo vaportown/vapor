@@ -464,12 +464,117 @@ fn paid_late_answer_cannot_change_the_active_project_or_auto_start() {
     assert!(t.sent.is_empty());
 }
 
+// [prompt.choice] [prompt.names]
+#[test]
+fn the_row_below_a_price_offers_esc_only_where_it_undoes_the_folder() {
+    let mut t = Try::empty();
+    super::projects::enable(&mut t);
+    let (updates, events) = channel();
+    t.prompt.paid.source = Some((quote, updates));
+    release(&mut t.home, MODEL);
+    t.paste("/model sonet fix orchard.test");
+    choose(&mut t);
+    t.press("enter");
+    wake(&events);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.foot().contains("start paid"), "{}", t.foot());
+    // Esc takes the question back, makes the name text, and then undoes the folder.
+    for undoes in [false, false, true] {
+        let foot = t.foot();
+        assert_eq!(foot.contains("Esc undo"), undoes, "{foot}");
+        assert_eq!(folder(&t), super::projects::ORCHARD);
+        t.press("esc");
+    }
+    assert_eq!(folder(&t), API);
+    assert!(t.sent.is_empty());
+}
+
 fn unlock(selected: Selection, check: Check) -> Result<Preview, String> {
     match check {
         Check::Preview => Err("Unlock OpenRouter to check the price.".into()),
         Check::Refresh => quote(selected, check),
         Check::Resolve(_) => unreachable!(),
     }
+}
+
+// [prompt.names] [prompt.start]
+#[test]
+fn enter_on_a_name_after_a_command_checks_the_price_as_in_the_list() {
+    let mut t = Try::empty();
+    crate::sample::name_models(&mut t.home);
+    release(&mut t.home, MODEL);
+    let (updates, events) = channel();
+    t.prompt.paid.source = Some((unlock, updates));
+    t.paste(&format!("/model {} {WORK}", FAMILY.name().to_lowercase()));
+    t.press("enter");
+    assert_eq!((t.text(), t.sent.len()), (WORK, 0));
+    wake(&events);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.foot().contains("start paid"), "{}", t.foot());
+}
+
+// [prompt.names] [prompt.start]
+#[test]
+fn a_name_after_a_command_comes_before_the_payment() {
+    for (command, says, left) in [
+        ("/model sonnet ", "Enter choose", WORK.to_owned()),
+        ("/effort high ", "Enter choose", WORK.to_owned()),
+        (
+            "/model sonet ",
+            "Enter check name",
+            format!("/model sonet {WORK}"),
+        ),
+    ] {
+        let (mut screen, events) = open(80, quote);
+        screen.input(enter(), 9_000);
+        learned(&mut screen, &events, 9_500);
+        assert!(draw(&mut screen).contains("start paid"));
+        screen.input(Input::Key(Key::plain(Code::Home)), 10_000);
+        screen.input(Input::Paste(command.into()), 10_100);
+        let shown = draw(&mut screen);
+        assert!(!shown.contains("start paid"), "{command}: {shown}");
+        assert!(shown.contains(says), "{command}: {shown}");
+        screen.input(enter(), 11_000);
+        assert!(starts(&mut screen).is_empty(), "{command}");
+        assert!(draw(&mut screen).contains(&left), "{command}");
+    }
+}
+
+// [prompt.names] [prompt.start]
+#[test]
+fn the_question_about_a_name_leaves_the_start_to_the_price_below_it() {
+    let (mut screen, events) = fresh(80, unlock);
+    for (at, letter) in " @kimi ".chars().enumerate() {
+        let key = Input::Key(Key::plain(Code::Char(letter)));
+        screen.input(key, 1_000 + 100 * at as u64);
+    }
+    screen.input(Input::Key(Key::plain(Code::Home)), 2_000);
+    screen.input(Input::Paste("/model sonet ".into()), 2_100);
+    let shown = |screen: &mut Screen| {
+        let shown = draw(screen);
+        shown.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    screen.input(enter(), 3_000);
+    learned(&mut screen, &events, 3_500);
+    // The price needs a key first, and then it has to come.
+    let only = |screen: &mut Screen, now: &str| {
+        let shown = shown(screen);
+        assert!(shown.contains("/model doesn't know sonet."), "{shown}");
+        assert!(!shown.contains("Enter again"), "{now}: {shown}");
+        shown.contains("start paid")
+    };
+    assert!(!only(&mut screen, "no price"));
+    screen.input(enter(), 4_000);
+    assert!(!only(&mut screen, "no price yet"));
+    learned(&mut screen, &events, 4_500);
+    assert!(only(&mut screen, "the price says it"));
+    assert!(starts(&mut screen).is_empty());
+    screen.input(enter(), 6_000);
+    let sent = starts(&mut screen);
+    let [(_, HomeRequest::StartOpenRouter { prompt, .. })] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(prompt.trim(), format!("/model sonet {WORK}"));
 }
 
 // [prompt.start] [screen.guard] [screen.restart]

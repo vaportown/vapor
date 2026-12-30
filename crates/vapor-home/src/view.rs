@@ -518,6 +518,9 @@ pub struct Cx {
     /// A part can then give a row of its own to what stands in the [`Foot`] otherwise, such as
     /// the folder and the keys under the prompt. A request that comes or goes never changes it.
     pub tall: bool,
+    /// The [`Foot`] has a row. The lowest panes have none, so a part says everything in its own
+    /// rows there.
+    pub foot: bool,
     /// The terminal shows pictures, so a client's mark can take the place of its letters.
     pub pictures: bool,
     /// Sessions have a grid apart from the lists, even while a detail covers it. See [`Part::tiles`].

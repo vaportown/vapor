@@ -6,6 +6,7 @@
 use super::*;
 use crate::cursor::Field;
 use unicode_width::UnicodeWidthStr;
+use vapor_proto::home::Room;
 
 pub(super) type Cell = (u16, u16);
 
@@ -1098,4 +1099,70 @@ fn an_input_that_has_just_moved_takes_no_click() {
     // Once it has stood still, a click counts.
     let (_, shown) = click_and_type(11_000, 'o');
     assert!(shown.contains("fix othe uploadn"), "{shown}");
+}
+
+// [prompt.start] [screen.select]
+#[test]
+fn a_reason_takes_the_place_of_the_words_about_a_selection() {
+    let mut home = sample::quiet();
+    sample::name_models(&mut home);
+    for model in &mut home.models[2].models {
+        model.room = Room::UsedUp { until: None };
+    }
+    for (cols, rows) in [(80, 5), (80, 24), (80, 44), (180, 24)] {
+        let mut screen = opened(home.clone(), true, cols, rows);
+        let screen = &mut screen;
+        screen.input(Input::Paste("@neon ".into()), 1_000);
+        screen.input(Input::Paste("Fix it".into()), 1_100);
+        let left = Key {
+            shift: true,
+            ..Key::plain(Code::Left)
+        };
+        screen.input(Input::Key(left), 2_000);
+        press(screen, Code::Enter, 3_000);
+        let shown = text(screen);
+        assert_eq!(draft(screen), "Fix it", "{cols}x{rows}\n{shown}");
+        assert!(
+            shown.contains("No login has room"),
+            "{cols}x{rows}\n{shown}"
+        );
+    }
+}
+
+// [prompt.names] [screen.select]
+#[test]
+fn the_question_about_a_name_is_in_view_at_every_size() {
+    let draft_text = "/model sonet Fix it";
+    for (cols, rows) in [30, 40, 80, 120, 180]
+        .into_iter()
+        .flat_map(|cols| [3, 5, 6, 12, 18, 24, 30, 36, 42].map(|rows| (cols, rows)))
+    {
+        for (home, letters) in [
+            (sample::quiet(), 0),
+            (sample::quiet(), 4),
+            (sample::busy(), 0),
+            (sample::busy(), 4),
+        ] {
+            let mut screen = opened(home, true, cols, rows);
+            let screen = &mut screen;
+            screen.input(Input::Paste(draft_text.into()), 1_000);
+            for n in 0..letters {
+                let left = Key {
+                    shift: true,
+                    ..Key::plain(Code::Left)
+                };
+                screen.input(Input::Key(left), 2_000 + n);
+            }
+            press(screen, Code::Enter, 3_000);
+            let shown = text(screen);
+            let at = format!("{cols}x{rows}, {letters} letters selected\n{shown}");
+            assert_eq!(draft(screen), draft_text, "{at}");
+            assert!(shown.contains("doesn't know sonet"), "{at}");
+            // From six rows on, a short question stands in the last one, and the lists keep theirs.
+            if cols == 80 && (6..38).contains(&rows) {
+                let last = shown.lines().last().unwrap_or_default();
+                assert!(last.contains("doesn't know sonet"), "{at}");
+            }
+        }
+    }
 }

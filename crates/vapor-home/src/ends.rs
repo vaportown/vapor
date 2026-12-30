@@ -64,10 +64,7 @@ fn what(pick: &Pick, home: &Home, cx: &Cx) -> Vec<Token> {
     let Target::Model(family) = choice.target else {
         return vec![
             Token::new(tone(usual.target == choice.target), "Mission"),
-            Token::new(Tone::Dim, "a manager picks the models")
-                .or(10, "a manager picks models")
-                .or(20, "a manager picks")
-                .or(30, ""),
+            manager(),
         ];
     };
     let client = family.client();
@@ -305,9 +302,17 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
     pieces
 }
 
+/// A reason without its last sentence while the list of models is open. Tab closes the list then.
+pub(crate) fn in_the_list(why: String, open: bool) -> String {
+    match why.split_once("Press Tab") {
+        Some((first, _)) if open => first.trim_end().into(),
+        _ => why,
+    }
+}
+
 /// Why Enter would start nothing.
-fn refusal(pick: &Pick, home: &Home, cx: &Cx) -> Option<Token> {
-    let why = picker::refusal(pick, home, cx)?;
+fn refusal(pick: &Pick, home: &Home, cx: &Cx, open: bool) -> Option<Token> {
+    let why = in_the_list(picker::refusal(pick, home, cx)?, open);
     let choice = pick.choice(home);
     if picker::connections_only(&choice, home) || matches!(choice.target, Target::Connection(_)) {
         let short = if picker::blocked(home).is_some() {
@@ -417,9 +422,10 @@ pub(crate) fn place(
     home: &Home,
     cx: &Cx,
     words: &[(&str, Hit)],
+    undoes: bool,
     me: Option<&str>,
 ) -> Line {
-    let can_undo = words.iter().any(|(_, hit)| *hit == Hit::Models);
+    let can_undo = undoes && words.iter().any(|(_, hit)| *hit == Hit::Models);
     if let Some(left) = project(pick, home, cx, can_undo) {
         return Line {
             key: CHOICE.into(),
@@ -471,16 +477,17 @@ pub(crate) fn low_foot(
     home: &Home,
     cx: &Cx,
     words: &[(&str, Hit)],
+    undoes: bool,
     me: Option<&str>,
 ) -> Foot {
     let right = keys_of(cx, Enter::Start, false);
-    if let Some(why) = refusal(pick, home, cx) {
+    if let Some(why) = refusal(pick, home, cx, false) {
         return Foot {
             left: vec![why],
             right,
         };
     }
-    if let Some(mut left) = project(pick, home, cx, true) {
+    if let Some(mut left) = project(pick, home, cx, undoes) {
         left.extend(giving_way(words));
         return Foot { left, right };
     }
@@ -517,25 +524,37 @@ pub(crate) enum Enter {
     Choose,
     /// It does what a command says.
     Run,
+    /// It asks about a name that nobody has.
+    Check,
     /// It opens what was started last.
     Open,
+    /// The open list has nothing to take.
+    Nothing,
 }
 
 /// What Enter does, after the key that closes an open list.
 pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
+    let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
+    let undo = open.then(|| undo.or(5, "Esc").or(6, ""));
     let (does, hit) = match enter {
         Enter::Start => ("start", Hit::Start),
         Enter::Search => ("search", Hit::Start),
         Enter::Choose => ("choose", Hit::Start),
         Enter::Run => ("run", Hit::Start),
+        Enter::Check => ("check name", Hit::Start),
         Enter::Open => ("open", Hit::Open),
+        Enter::Nothing => return undo.into_iter().collect(),
     };
     let key = if cx.width < WORDS { "↵" } else { "Enter" };
-    let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
-    let undo = open.then(|| undo.or(5, "Esc").or(6, ""));
     let does = Token::new(Tone::Dim, format!("{key} {does}")).tap(hit.tap());
     let does = does.or(95, "");
     undo.into_iter().chain([does]).collect()
+}
+
+/// Esc makes the name after a command ordinary text, as it does in the list of names.
+pub(crate) fn esc_text() -> Token {
+    let text = Token::new(Tone::Dim, "Esc text").tap(Hit::Undo.tap());
+    text.or(5, "Esc").or(6, "")
 }
 
 /// Leads to the page with every key, as long as nothing else needs the room.
@@ -658,7 +677,7 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     // In a tall pane it stands beside the folder.
     let less = picker::less(pick, home).filter(|_| !cx.tall);
     let less = less.map(|why| in_short(&why, pick, home, cx));
-    let left = match refusal(pick, home, cx).or(less) {
+    let left = match refusal(pick, home, cx, open).or(less) {
         Some(why) => vec![why],
         None => pick
             .shown(home)
@@ -698,6 +717,14 @@ fn payer(c: &Selection, room: u16) -> Vec<Token> {
     ]
 }
 
+/// What a mission has in place of a model.
+fn manager() -> Token {
+    Token::new(Tone::Dim, "a manager picks the models")
+        .or(10, "a manager picks models")
+        .or(20, "a manager picks")
+        .or(30, "")
+}
+
 fn written_out(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
     if matches!(choice.target, Target::Connection(_)) {
         let Some(c) = picker::selected(choice, home) else {
@@ -706,7 +733,7 @@ fn written_out(choice: &Choice, home: &Home, cx: &Cx) -> Vec<Token> {
         return payer(c, cx.width.saturating_sub(13));
     }
     let Target::Model(family) = choice.target else {
-        return vec![Token::new(Tone::Dim, "a manager picks the models")];
+        return vec![manager()];
     };
     let login = login(choice, home);
     whole(
