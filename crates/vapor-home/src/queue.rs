@@ -144,15 +144,22 @@ struct Sent {
     until: Secs,
     /// It opens the window where the person goes on, and the item stays.
     opens: bool,
-    /// If the question disappears before the reply, keep the original field
-    /// here. The outgoing text can also contain labels of ticked choices.
-    awaiting_text_reply: bool,
+    /// A question that comes back before the reply can be answered again.
+    given: Given,
     /// What stood in the field when the answer went out. Below a session, the question can come
     /// back before the reply, and then somebody writes on.
     words: String,
     /// The daemon has taken it.
     taken: bool,
+    /// If the question disappears before the reply, keep the original field
+    /// here. The outgoing text can also contain labels of ticked choices.
     field: Option<Field>,
+}
+
+impl Sent {
+    fn awaits_text(&self) -> bool {
+        !self.taken && matches!(self.given, Given::Text(_))
+    }
 }
 
 /// What somebody wrote for a question that is gone.
@@ -1283,7 +1290,7 @@ impl Queue {
             from: need.from.clone(),
             until: cx.now + HIDE,
             opens,
-            awaiting_text_reply: matches!(given, Given::Text(_)),
+            given: given.clone(),
             words,
             taken: false,
             field: None,
@@ -2414,20 +2421,29 @@ impl Part for Queue {
                 self.behind = false;
             }
         }
-        let answered = self.sent.iter();
-        let answered = answered.map(|sent| (sent.version.clone(), sent.words.clone()));
+        // What stood in the field when an answer went out, and whether the daemon has it.
+        let answered = self.sent.iter().map(|sent| {
+            let has = self.below && sent.taken && matches!(sent.given, Given::Text(_));
+            (sent.version.clone(), sent.words.clone(), has)
+        });
         let answered: Vec<_> = answered.collect();
+        // Those words are done, also when another answer followed them.
+        let has = |v: &(String, String), field: &Field| {
+            let mut answered = answered.iter();
+            answered.any(|(of, words, has)| *has && of == v && field.text() == words)
+        };
         self.sent.retain_mut(|sent| {
             if needs.iter().any(|n| is(n, &sent.version)) {
                 return true;
             }
             // Below a session, words that somebody began beside a chosen answer wait for the
             // daemon's word, too.
-            let waits = sent.awaiting_text_reply || self.below && !sent.taken;
+            let waits = sent.awaits_text() || self.below && !sent.taken;
             if waits && sent.field.is_none() {
                 let field = self.written.remove(&sent.version);
                 // Without any words, it would only hide its question once that is back.
-                sent.field = field.filter(|field| !self.below || !field.is_empty());
+                let hides = |field: &Field| self.below && field.is_empty();
+                sent.field = field.filter(|field| !hides(field) && !has(&sent.version, field));
             }
             sent.field.is_some()
         });
@@ -2438,6 +2454,7 @@ impl Part for Queue {
             if let Some(field) = self.written.remove(v)
                 && keeps(self.below, v)
                 && !field.is_empty()
+                && !has(v, &field)
             {
                 let left = Left::new(std::mem::take(from), field, v.clone());
                 self.finished.push_back(left);
@@ -2450,7 +2467,7 @@ impl Part for Queue {
             // What went out as an answer is done. What they wrote after that isn't.
             let done = |v: &(String, String), field: &Field| {
                 let mut answered = answered.iter();
-                answered.any(|(of, words)| of == v && field.text() == words)
+                answered.any(|(of, words, _)| of == v && field.text() == words)
             };
             let gone = self.written.iter().filter(|(v, field)| {
                 !needs.iter().any(|need| is(need, v)) && !field.is_empty() && !done(v, field)
@@ -2496,7 +2513,8 @@ impl Part for Queue {
         let sent = match to {
             HomeRequest::Answer { need, seen, given } => self.sent.iter().position(|sent| {
                 (&sent.version.0, &sent.version.1) == (need, seen)
-                    && sent.awaiting_text_reply == matches!(given, Given::Text(_))
+                    && !sent.taken
+                    && sent.given == *given
             }),
             _ => None,
         };
@@ -2507,7 +2525,7 @@ impl Part for Queue {
                     return Did::And(Then::Say(GOES_ON.into()));
                 }
                 let sent = &mut self.sent[index];
-                (sent.awaiting_text_reply, sent.taken) = (false, true);
+                sent.taken = true;
                 if let Some(field) = sent.field.take() {
                     let sent = self.sent.remove(index);
                     // Below a session, somebody can have written on after the answer went out.
@@ -2532,7 +2550,7 @@ impl Part for Queue {
         let say = if let Some(index) = sent {
             let message = says(&self.sent[index].from);
             let sent = self.sent.remove(index);
-            if sent.awaiting_text_reply {
+            if sent.awaits_text() {
                 // Below a session, the words stay in their field until the question goes.
                 let ended = !self.below && matches!(why, Refusal::Gone | Refusal::Changed);
                 // A field already taken out of the list stays with the old question.
@@ -2545,8 +2563,7 @@ impl Part for Queue {
                     if self.at.as_ref() == Some(&sent.version) {
                         self.writing = false;
                     }
-                    let nothing = self.below && field.is_empty();
-                    if keeps(self.below, &sent.version) && !nothing {
+                    if keeps(self.below, &sent.version) {
                         let left = Left::new(sent.from, field, sent.version);
                         self.finished.push_back(left);
                     }

@@ -155,6 +155,11 @@ impl Pane {
         self.below.shown(self.ms);
     }
 
+    /// Whether the text cursor stands here.
+    fn writes(&self) -> bool {
+        self.below.frame.rows.iter().any(|row| row.cursor.is_some())
+    }
+
     /// Whether the keys come here, and how many rows stand here.
     fn stands(&self) -> (bool, u16) {
         (self.below.here(), self.below.height())
@@ -302,6 +307,7 @@ fn refused(why: Refusal, say: &str) -> HomeReply {
 
 const CTRL_Q: &str = "\x11";
 const RIGHT: &str = "\x1b[C";
+const LEFT: &str = "\x1b[D";
 const DOWN: &str = "\x1b[B";
 const ESC: &str = "\x1b";
 
@@ -784,6 +790,23 @@ fn what_a_session_asks_comes_before_words_without_a_question() {
     assert!(pane.text().contains("Which store"), "{}", pane.text());
     assert!(pane.below.here());
 
+    // Whoever closes them stands at the question, which has as many rows as it needs.
+    let next = Need {
+        id: "next".into(),
+        ..text("Which name?")
+    };
+    let mut pane = wrote(40, &"some words ".repeat(12));
+    pane.set(Vec::new());
+    pane.set(vec![next.clone()]);
+    let before = pane.stands().1;
+    pane.wait();
+    pane.types(ESC);
+    let mut alone = Pane::new(40, 40, vec![next]);
+    alone.types(CTRL_Q);
+    assert_eq!(pane.stands(), alone.stands());
+    assert!(pane.stands().1 < before, "{}", pane.text());
+    assert!(pane.writes(), "{}", pane.text());
+
     // So does somebody at another question. The words come after both.
     let mut pane = Pane::new(104, 39, vec![store(), long(), colour()]);
     pane.types(CTRL_Q);
@@ -886,21 +909,23 @@ fn a_click_on_words_without_a_question_only_turns_somebody_to_them() {
     }
 }
 
+/// Somebody has answered in their own words. The daemon takes its time, so the question is back
+/// before its word.
+fn back(answer: &str) -> (Pane, Vec<HomeRequest>) {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    let asked = pane.types(&format!("{answer}\r"));
+    assert_eq!(asked.len(), 1);
+    pane.below.tick(NOW + HIDE, pane.ms);
+    pane.below.shown(pane.ms);
+    pane.wait();
+    assert!(pane.text().contains("Which store"), "{}", pane.text());
+    (pane, asked)
+}
+
 // [queue.person-answers] [queue.answer-once]
 #[test]
 fn words_written_after_an_answer_went_out_stay() {
-    // The daemon takes its time, so the question is back before its word.
-    let back = |begun: &str| {
-        let mut pane = Pane::new(104, 39, vec![store()]);
-        pane.types(CTRL_Q);
-        let asked = pane.types(&format!("{begun}\r"));
-        assert_eq!(asked.len(), 1);
-        pane.below.tick(NOW + HIDE, pane.ms);
-        pane.below.shown(pane.ms);
-        pane.wait();
-        assert!(pane.text().contains("Which store"), "{}", pane.text());
-        (pane, asked)
-    };
     for (begun, more, left) in [
         ("", "ask Ann first", Some("ask Ann first")),
         (
@@ -933,6 +958,90 @@ fn words_written_after_an_answer_went_out_stay() {
             }
         }
     }
+}
+
+// [queue.person-answers]
+#[test]
+fn a_refusal_leaves_somebody_where_they_write() {
+    let (mut pane, asked) = back("use Redis");
+    pane.types(CTRL_Q);
+    pane.types(&format!("{RIGHT}{RIGHT}!"));
+    pane.hears(&asked[0], refused(Refusal::Gone, "Already answered."));
+    pane.wait();
+    pane.types(&format!("{LEFT}?"));
+    assert!(pane.text().contains("use Redis?!"), "{}", pane.text());
+}
+
+// [queue.answer-once]
+#[test]
+fn each_reply_is_about_its_own_answer() {
+    let cases = ["", ", ask Ann first"].map(|more| [(more, false), (more, true)]);
+    for (more, own) in cases.into_iter().flatten() {
+        for goes in 0..3 {
+            let (mut pane, first) = back("use Redis");
+            pane.types(CTRL_Q);
+            // The second answer is another one, or what stands in the field.
+            pane.types(&format!("{RIGHT}{RIGHT}{more}x\x7f"));
+            let given = if own {
+                Given::Text(format!("use Redis{more}"))
+            } else {
+                pane.types(ESC);
+                pane.types(&format!("{LEFT}{LEFT}"));
+                Given::One("0".into())
+            };
+            let second = pane.types("\r");
+            assert_eq!(second, [answer("store", given)]);
+            let late = refused(Refusal::Gone, "Already answered.");
+            for (nth, (to, reply)) in [(&first[0], HomeReply::Done), (&second[0], late)]
+                .into_iter()
+                .enumerate()
+            {
+                if goes == nth {
+                    pane.set(Vec::new());
+                }
+                pane.hears(to, reply);
+            }
+            pane.set(Vec::new());
+            // Words that the daemon hasn't taken stay until somebody closes them. Nothing else
+            // does.
+            let text = pane.text();
+            let stay = !more.is_empty();
+            assert_eq!(text.contains("ask Ann"), stay, "{own} {goes}: {text}");
+            if stay {
+                pane.types(CTRL_Q);
+                pane.types(ESC);
+            }
+            assert!(!pane.below.busy(), "{more:?} {own} {goes}: {text}");
+        }
+    }
+}
+
+// [queue.person-answers] [queue.answer-once]
+#[test]
+fn words_that_come_back_do_not_hide_behind_an_answer_on_its_way() {
+    let (mut pane, _) = back("use Redis");
+    // The daemon is away for a moment, and again while somebody writes another answer.
+    let away = |pane: &mut Pane| {
+        pane.set(Vec::new());
+        pane.set(vec![store()]);
+        pane.wait();
+    };
+    away(&mut pane);
+    pane.types(CTRL_Q);
+    pane.types("ask Ann");
+    away(&mut pane);
+    pane.types(&format!("{CTRL_Q}{CTRL_Q}"));
+    assert_eq!(
+        pane.types("\r"),
+        [answer("store", Given::One("0".into()))],
+        "{}",
+        pane.text()
+    );
+    pane.types(CTRL_Q);
+    assert!(pane.text().contains("ask Ann"), "{}", pane.text());
+    // The question they were for is hidden until the daemon has the answer.
+    pane.set(vec![store(), long()]);
+    assert!(pane.text().contains("ask Ann"), "{}", pane.text());
 }
 
 // [queue.person-answers]
@@ -974,6 +1083,20 @@ fn a_question_that_comes_back_has_its_begun_words() {
         assert_eq!(pane.types(" words\r"), [sent]);
     }
 
+    // In a low window, the field of a long question comes after its text.
+    let mut pane = Pane::new(40, 12, vec![folders()]);
+    pane.types(CTRL_Q);
+    assert!(pane.text().contains("Show all"), "{}", pane.text());
+    pane.types("\r");
+    pane.types(&DOWN.repeat(12));
+    pane.types("neither");
+    assert!(pane.text().contains("neither"), "{}", pane.text());
+    pane.set(Vec::new());
+    pane.set(vec![folders()]);
+    pane.wait();
+    pane.types(" of them");
+    assert!(pane.text().contains("neither of them"), "{}", pane.text());
+
     // One that somebody has answered meanwhile stays away.
     let mut pane = Pane::new(104, 39, vec![store()]);
     assert!(pane.click("Redis").is_some());
@@ -1009,9 +1132,27 @@ fn a_low_window_leads_to_the_answers() {
     pane.wait();
     assert!(pane.text().contains("Answer    Later"), "{}", pane.text());
     assert_eq!(pane.click("Answer"), None);
+    assert!(pane.writes(), "{}", pane.text());
     pane.wait();
     let sent = answer("name", Given::Text("moss".into()));
     assert_eq!(pane.types("moss\r"), [sent]);
+}
+
+// [screen.guard]
+#[test]
+fn enter_waits_for_answers_that_another_window_size_brings() {
+    let mut pane = Pane::new(40, 9, vec![long()]);
+    pane.types(CTRL_Q);
+    assert!(pane.text().contains("Show answers"), "{}", pane.text());
+    pane.below.resize(40, 39, pane.ms);
+    pane.below.shown(pane.ms);
+    assert!(pane.text().contains("▸   Keep both"), "{}", pane.text());
+    let enter = || Input::Key(Key::plain(Code::Enter));
+    pane.ms += HOLD - 1;
+    assert_eq!(pane.below.input(enter(), pane.ms), None);
+    pane.wait();
+    let first = answer("long", Given::One("0".into()));
+    assert_eq!(pane.below.input(enter(), pane.ms), Some(first));
 }
 
 // [queue.person-answers]
@@ -1638,6 +1779,36 @@ fn escape_and_the_way_back_to_the_client_end_a_selection_first() {
         pane.types("!\r"),
         [answer("name", Given::Text("fix the upload!".into()))]
     );
+}
+
+// [screen.select] [queue.person-answers]
+#[test]
+fn a_letter_only_replaces_words_that_somebody_sees_selected() {
+    let begun = |need: &Need| {
+        let mut pane = Pane::new(104, 39, vec![need.clone()]);
+        pane.types(CTRL_Q);
+        pane.types("fix the upload");
+        pane.select("upload");
+        pane.wait();
+        pane
+    };
+    for need in [store(), text("What is next?")] {
+        // The daemon doesn't take the answer, so its words are back.
+        let mut pane = begun(&need);
+        let asked = pane.types("\r");
+        pane.hears(&asked[0], refused(Refusal::Failed, "Vapor didn't reply."));
+        pane.wait();
+        pane.types(CTRL_Q);
+        pane.types("s");
+        assert!(pane.text().contains("fix the uploads"), "{}", pane.text());
+        // Somebody looks at another answer or at the client, and then writes on.
+        for keys in ["\ts", "\t\x1b[200~s\x1b[201~", "\t\x11\x11s"] {
+            let mut pane = begun(&need);
+            pane.types(keys);
+            let text = pane.text();
+            assert!(text.contains("fix the uploads"), "{keys:?}: {text}");
+        }
+    }
 }
 
 // [screen.select]

@@ -136,7 +136,8 @@ impl Below {
             (self.cols, self.rows) = (cols, rows);
             self.height = 0;
             let here = self.here;
-            self.place(false);
+            // Other answers can come into view, and nobody has read them yet.
+            self.place(true);
             if here && !self.here {
                 // There is no room for the question, and somebody may write on.
                 self.gone = ms + HOLD;
@@ -535,6 +536,7 @@ impl Below {
     /// Lays the rows out after any change, so that the guard always knows what stands there.
     fn place(&mut self, by_daemon: bool) {
         self.sort();
+        self.queue.let_go_unseen();
         let folded = self.is_folded();
         if std::mem::replace(&mut self.folded, folded) != folded {
             self.height = 0;
@@ -973,6 +975,17 @@ impl Queue {
         let at = self.current(&items);
         let need = items.get(at).copied();
         (need.filter(|_| self.finished().is_none()), at, items.len())
+    }
+
+    /// What is selected shows only in the field that somebody writes in. In any other one, the
+    /// next letter would take the place of words that nobody sees selected.
+    fn let_go_unseen(&mut self) {
+        let at = self.at.as_ref().filter(|_| self.writing);
+        for (of, field) in &mut self.written {
+            if Some(of) != at {
+                field.let_go();
+            }
+        }
     }
 
     /// The daemon was away for a while, and its question is back. So are the words that somebody
