@@ -880,6 +880,7 @@ mod tests {
         let claimed = store
             .inbox_claim_message("wrap-worker", 510, |waiting, _| {
                 Ok(InboxPlan {
+                    read_batch: false,
                     claim: waiting.first().map(|r| InboxClaim {
                         id: r.id.clone(),
                         text: r.text.clone(),
@@ -899,6 +900,7 @@ mod tests {
         let claimed = store
             .inbox_claim_message("wrap-worker", 520, |waiting, _| {
                 Ok(InboxPlan {
+                    read_batch: false,
                     claim: waiting.first().map(|r| InboxClaim {
                         id: r.id.clone(),
                         text: r.text.clone(),

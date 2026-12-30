@@ -2008,8 +2008,8 @@ impl VaporClient {
         readiness: vapor_proto::SessionDeliveryState,
         supports_btw: bool,
     ) -> Result<Option<vapor_proto::InboxMessage>, String> {
-        self.session_inbox_for_turn(session, readiness, supports_btw, false)
-            .await
+        let path = inbox_claim_path(session, readiness, supports_btw);
+        self.claim_session_inbox(&path).await
     }
 
     pub(crate) async fn session_inbox_for_turn(
@@ -2019,19 +2019,23 @@ impl VaporClient {
         supports_btw: bool,
         merge_summary: bool,
     ) -> Result<Option<vapor_proto::InboxMessage>, String> {
-        let Some(ep) = &self.endpoint else {
-            return Ok(None);
-        };
-        let mut path = format!(
-            "{}?readiness={}&supports_btw={supports_btw}",
-            inbox_path(session, None),
-            readiness.as_str()
-        );
+        let mut path = inbox_claim_path(session, readiness, supports_btw);
+        path.push_str("&peer_batch=true");
         if merge_summary {
             path.push_str("&merge_summary=true");
         }
+        self.claim_session_inbox(&path).await
+    }
+
+    async fn claim_session_inbox(
+        &self,
+        path: &str,
+    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(None);
+        };
         let requested = now_secs();
-        let resp = self.req_async(ep, "GET", &path, None).await?;
+        let resp = self.req_async(ep, "GET", path, None).await?;
         if resp.status != 200 {
             return Err(format!("vapord inbox returned HTTP {}", resp.status));
         }
@@ -2192,17 +2196,39 @@ impl VaporClient {
             .map_err(|e| format!("invalid {label} response from vapord: {e}"))
     }
 
+    async fn post_message<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        request: &impl Serialize,
+        label: &str,
+    ) -> Result<T, String> {
+        let body =
+            serde_json::to_vec(request).map_err(|e| format!("failed to serialize {label}: {e}"))?;
+        self.guarded_local_auth_json("POST", path, Some(&body), IO_TIMEOUT, label)
+            .await
+    }
+
     /// Sends a courteous message to a running session (`POST /v1/sessions/{id}/messages`).
     pub async fn send_session_message(
         &self,
         session: &str,
         request: &vapor_proto::SendSessionMessageRequest,
     ) -> Result<vapor_proto::SendSessionMessageResponse, String> {
-        let body = serde_json::to_vec(request)
-            .map_err(|e| format!("failed to serialize session message: {e}"))?;
         let path = format!("/v1/sessions/{}/messages", encode_path_segment(session));
-        self.guarded_local_json("POST", &path, Some(&body), IO_TIMEOUT, "session message")
-            .await
+        self.post_message(&path, request, "session message").await
+    }
+
+    /// Older hosts reject this route. Retrying without the condition could wake a finished session.
+    pub(crate) async fn send_session_message_until(
+        &self,
+        session: &str,
+        request: &vapor_proto::ScopedMessage,
+    ) -> Result<vapor_proto::SendSessionMessageResponse, String> {
+        let path = format!(
+            "/v1/sessions/{}/messages/until",
+            encode_path_segment(session)
+        );
+        self.post_message(&path, request, "session message").await
     }
 
     /// Replies back to the session that asked a correlated question
@@ -2212,11 +2238,37 @@ impl VaporClient {
         correlation_id: &str,
         request: &vapor_proto::ReplySessionMessageRequest,
     ) -> Result<vapor_proto::SendSessionMessageResponse, String> {
-        let body = serde_json::to_vec(request)
-            .map_err(|e| format!("failed to serialize session reply: {e}"))?;
         let path = format!("/v1/messages/{}/reply", encode_path_segment(correlation_id));
-        self.guarded_local_json("POST", &path, Some(&body), IO_TIMEOUT, "session reply")
-            .await
+        self.post_message(&path, request, "session reply").await
+    }
+
+    pub(crate) async fn message_status(
+        &self,
+        id: &str,
+    ) -> Result<vapor_proto::MessageStatus, String> {
+        let status: vapor_proto::MessageStatus = self
+            .post_message(
+                "/v1/messages/status",
+                &serde_json::json!({ "id": id }),
+                "message status",
+            )
+            .await?;
+        if status.id != id {
+            return Err("Vapor returned the status of a different message.".into());
+        }
+        Ok(status)
+    }
+
+    pub(crate) async fn read_message_batch(
+        &self,
+        id: &str,
+    ) -> Result<vapor_proto::MessageBatch, String> {
+        self.post_message(
+            "/v1/messages/read",
+            &serde_json::json!({ "id": id }),
+            "message batch",
+        )
+        .await
     }
 
     /// Lists every pull request tracked by the daemon's PR shepherd (`GET /v1/prs`).
@@ -2582,6 +2634,18 @@ fn inbox_path(session: &str, message: Option<&str>) -> String {
         path.push_str(&encode_path_segment(message));
     }
     path
+}
+
+fn inbox_claim_path(
+    session: &str,
+    readiness: vapor_proto::SessionDeliveryState,
+    supports_btw: bool,
+) -> String {
+    format!(
+        "{}?readiness={}&supports_btw={supports_btw}",
+        inbox_path(session, None),
+        readiness.as_str()
+    )
 }
 
 pub(crate) fn encode_path_segment(raw: &str) -> String {
@@ -5033,7 +5097,18 @@ exit 1
         let message = claim(&client).await.unwrap().unwrap();
         assert_eq!(message.id, "landing/7/failed/abc/1");
         assert_eq!(message.text, "Check lint failed.");
-        assert_eq!(claim(&client).await.unwrap(), None);
+        assert_eq!(
+            client
+                .session_inbox_for_turn(
+                    "wrap-1",
+                    vapor_proto::SessionDeliveryState::ActivelyWorking,
+                    true,
+                    false,
+                )
+                .await
+                .unwrap(),
+            None
+        );
         client
             .settle_inbox("wrap-1", &message.id, vapor_proto::InboxSettle::SENT)
             .await
@@ -5054,6 +5129,10 @@ exit 1
         assert_eq!(
             seen[0].0,
             "GET /v1/sessions/wrap-1/inbox?readiness=actively_working&supports_btw=true HTTP/1.1"
+        );
+        assert_eq!(
+            seen[1].0,
+            "GET /v1/sessions/wrap-1/inbox?readiness=actively_working&supports_btw=true&peer_batch=true HTTP/1.1"
         );
         assert_eq!(
             seen[2],
@@ -5163,7 +5242,7 @@ exit 1
         assert_eq!(seen[..5], ["DELETE /v1/sessions/wrap-1/inbox HTTP/1.1"; 5]);
         assert_eq!(
             seen[5],
-            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true&merge_summary=true HTTP/1.1"
+            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true&peer_batch=true&merge_summary=true HTTP/1.1"
         );
     }
 

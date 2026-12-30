@@ -2167,8 +2167,9 @@ pub const INBOX_TOO_LONG: &str = InboxSettle::TOO_LONG;
 /// The wrapper wrote to the client but could not confirm delivery.
 pub const INBOX_UNCONFIRMED: &str = InboxSettle::UNCONFIRMED;
 /// What another Vapor can say about a message. Any other word counts as unconfirmed.
-const INBOX_OUTCOMES: [&str; 9] = [
+const INBOX_OUTCOMES: [&str; 10] = [
     InboxSettle::SENT,
+    InboxSettle::NOTIFIED,
     InboxSettle::LEFT_IN_EDITOR,
     InboxSettle::EXPIRED,
     INBOX_EMPTY,
@@ -2289,6 +2290,8 @@ pub struct Inbox {
     /// The ids offered most recently, with each one's outcome once it has one. The
     /// daemon offers a message again when it has not heard what became of it.
     known: HashMap<String, Option<&'static str>>,
+    /// The other messages in each peer prompt still in hand, keyed by its carrier.
+    peers: HashMap<String, (Vec<String>, bool)>,
     /// The ids in `known`, oldest first.
     remembered: VecDeque<String>,
     /// Outcomes still to be reported.
@@ -2357,6 +2360,7 @@ impl Inbox {
             pace,
             waiting: VecDeque::new(),
             known: HashMap::new(),
+            peers: HashMap::new(),
             remembered: VecDeque::new(),
             settled: VecDeque::new(),
             idle_since: None,
@@ -2493,7 +2497,7 @@ impl Inbox {
 
     /// Takes a message the daemon handed over. One whose id was offered before is not
     /// typed again: if its outcome is known, the outcome is reported once more.
-    pub fn offer(&mut self, message: InboxMessage) {
+    pub fn offer(&mut self, mut message: InboxMessage) {
         match self.known.get(&message.id) {
             Some(Some(outcome)) => self.settled.push_back((message.id, outcome)),
             Some(None) => {}
@@ -2503,7 +2507,12 @@ impl Inbox {
                 self.settle(message.id, INBOX_UNCONFIRMED);
             }
             None => {
+                let accepted = self.remember_peers(&mut message);
                 self.remember(&message.id);
+                if !accepted {
+                    self.settle(message.id, INBOX_REFUSED);
+                    return;
+                }
                 // A person's reviewed line must arrive unchanged or be refused whole.
                 if let Some(id) = message.id.strip_prefix(session_input::INBOX_REF) {
                     if message.selection_binding.as_ref().is_some_and(|b| {
@@ -2543,6 +2552,38 @@ impl Inbox {
                 }
             }
         }
+    }
+
+    /// [sessions.open] Check the whole batch before reserving any of its ids.
+    fn remember_peers(&mut self, message: &mut InboxMessage) -> bool {
+        let ids = &message.peer_ids;
+        if ids.is_empty() {
+            return !message.read_batch;
+        }
+        if ids.len() >= vapor_proto::MAX_PEER_BATCH
+            || !vapor_proto::valid_peer_message_id(&message.id)
+            || message.from_session.as_deref().is_none_or(str::is_empty)
+            || message.offered_before
+            || !message.delivery_mode.is_main_turn()
+            || message.selection_binding.is_some()
+            || message.expires_at_secs.is_some()
+            || ids.iter().enumerate().any(|(i, id)| {
+                !vapor_proto::valid_peer_message_id(id)
+                    || id == &message.id
+                    || self.known.contains_key(id)
+                    || ids[..i].contains(id)
+            })
+        {
+            return false;
+        }
+        for id in ids {
+            self.remember(id);
+        }
+        self.peers.insert(
+            message.id.clone(),
+            (std::mem::take(&mut message.peer_ids), message.read_batch),
+        );
+        true
     }
 
     /// Records a new id, and forgets the oldest settled one past [`INBOX_REMEMBERED`].
@@ -2758,7 +2799,17 @@ impl Inbox {
         self.settled.drain(..).collect()
     }
 
-    fn settle(&mut self, id: String, outcome: &'static str) {
+    fn settle(&mut self, id: String, mut outcome: &'static str) {
+        // The daemon settles the batch from one receipt. If it misses that receipt,
+        // it offers each message again under its own id.
+        if let Some((peers, notice)) = self.peers.remove(&id) {
+            if notice && outcome == InboxSettle::SENT {
+                outcome = InboxSettle::NOTIFIED;
+            }
+            for peer in peers {
+                self.known.insert(peer, Some(outcome));
+            }
+        }
         if let Some(known) = self.known.get_mut(&id) {
             *known = Some(outcome);
         }
@@ -7111,6 +7162,125 @@ mod tests {
         inbox.offer(message("a", "first"));
         inbox.offer(message("b", "second"));
         assert_eq!(inbox.waiting.len(), 2);
+    }
+
+    fn peer_batch() -> InboxMessage {
+        InboxMessage {
+            from_session: Some("sender".into()),
+            peer_ids: vec!["reply/b/2".into(), "msg/c/3".into()],
+            ..message("msg/a/1", "Check lint failed.")
+        }
+    }
+
+    // [sessions.open] A lost acknowledgement can bring each message back on its own.
+    #[test]
+    fn a_peer_batch_is_typed_once_across_retries_and_an_update() {
+        let start = Instant::now();
+        let mut inbox = Inbox::new(Pace::default());
+        let mut batch = peer_batch();
+        for n in 4..=vapor_proto::MAX_PEER_BATCH {
+            batch.peer_ids.push(format!("msg/m/{n}"));
+        }
+        inbox.offer(batch.clone());
+        inbox.offer(message(&batch.peer_ids[0], "Already in the batch."));
+        assert_eq!(
+            blind(&mut inbox, quiet(start, Duration::ZERO)),
+            InboxAction::Nothing
+        );
+        assert_eq!(
+            blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+            InboxAction::Type(INBOX_TYPED.as_bytes().to_vec())
+        );
+        let entered = IDLE_SETTLE + ENTER_DELAY;
+        assert_eq!(step(&mut inbox, drafted(start, entered), true), enter());
+        let frame = turn(start, entered + ENTER_DELAY);
+        assert_eq!(
+            blind(&mut inbox, frame),
+            settled(&batch.id, InboxSettle::SENT)
+        );
+        assert!(inbox.is_quiet());
+
+        let mut next = Inbox::new(Pace::default());
+        next.goes_on(Some(&inbox.outcomes()));
+        for receiver in [&mut inbox, &mut next] {
+            for id in std::iter::once(&batch.id).chain(&batch.peer_ids) {
+                receiver.offer(InboxMessage {
+                    offered_before: true,
+                    ..message(id, "Again.")
+                });
+                assert_eq!(blind(receiver, frame), settled(id, InboxSettle::SENT));
+                assert!(receiver.is_quiet());
+            }
+        }
+    }
+
+    // [sessions.open] A reset retires all the messages in one prompt together.
+    #[test]
+    fn a_peer_batch_reset_reports_only_the_carrier() {
+        let mut inbox = Inbox::new(Pace::default());
+        let batch = peer_batch();
+        inbox.offer(batch.clone());
+        inbox.conversation_reset();
+        assert_eq!(inbox.session_ended(), [(batch.id, INBOX_STALE)]);
+        inbox.offer(message(&batch.peer_ids[0], "Again."));
+        assert_eq!(
+            inbox.session_ended(),
+            [(batch.peer_ids[0].clone(), INBOX_STALE)]
+        );
+    }
+
+    // [sessions.open] Replaying a lost receipt for a pointer is different
+    // from typing the full text on a retry after losing the claim response.
+    #[test]
+    fn a_peer_batch_notice_remains_a_notice_across_an_update() {
+        let mut inbox = Inbox::new(Pace::default());
+        let mut batch = peer_batch();
+        batch.read_batch = true;
+        inbox.offer(batch.clone());
+        inbox.settle(batch.id.clone(), InboxSettle::SENT);
+        let mut after = Inbox::new(Pace::default());
+        after.goes_on(Some(&inbox.outcomes()));
+        for id in std::iter::once(&batch.id).chain(&batch.peer_ids) {
+            after.offer(message(id, "Again."));
+            assert_eq!(
+                after.settled.pop_front(),
+                Some((id.clone(), InboxSettle::NOTIFIED))
+            );
+        }
+    }
+
+    // [sessions.open]
+    #[test]
+    fn a_peer_batch_cannot_settle_an_unrelated_message() {
+        let invalid: &[fn(&mut InboxMessage)] = &[
+            |m| m.id = "landing/l7/merged".into(),
+            |m| m.from_session = None,
+            |m| m.offered_before = true,
+            |m| m.delivery_mode = vapor_proto::MessageDeliveryMode::UrgentInterrupt,
+            |m| m.expires_at_secs = Some(1),
+            |m| m.peer_ids[1] = "monitor/7".into(),
+            |m| m.peer_ids[1] = "reply/no-number".into(),
+            |m| m.peer_ids[1] = m.id.clone(),
+            |m| m.peer_ids[1] = m.peer_ids[0].clone(),
+            |m| m.peer_ids[1] = "msg/held/4".into(),
+            |m| {
+                m.peer_ids = (0..vapor_proto::MAX_PEER_BATCH)
+                    .map(|n| format!("msg/d/{n}"))
+                    .collect()
+            },
+        ];
+        for change in invalid {
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(message("msg/held/4", "Waiting."));
+            let mut batch = peer_batch();
+            change(&mut batch);
+            let carrier = batch.id.clone();
+            inbox.offer(batch);
+            assert_eq!(inbox.settled.pop_front(), Some((carrier, INBOX_REFUSED)));
+            assert_eq!(inbox.known.get("msg/held/4"), Some(&None));
+            assert_eq!(inbox.known.len(), 2);
+            assert_eq!(inbox.waiting.len(), 1);
+        }
     }
 
     /// The daemon can be away when a message has gone in. By the time it offers the message

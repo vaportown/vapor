@@ -7641,6 +7641,7 @@ exec cat "$reply"
                 // returns separately, without a second summary request.
                 db.inbox_claim_with("reader", now + 300, |_, _| {
                     Ok(vapor_store::landings::InboxPlan {
+                        read_batch: false,
                         drop: Vec::new(),
                         claim: None,
                     })

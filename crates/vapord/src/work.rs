@@ -27,6 +27,22 @@ use vapor_store::{VaporStore, work::WorkConditions};
 const DENIED: &str = "Choose work owned by this session or assigned for its review.";
 const FOLDER: &str = "Choose a local session or mission in the same project.";
 
+/// [sessions.open] Use the same readers as work show without
+/// acknowledging a review or a handoff on their behalf.
+pub(crate) fn message_revision(
+    state: &DaemonState,
+    folder: &str,
+    session: Option<&str>,
+    id: u64,
+) -> Result<u64, String> {
+    let db = state
+        .vapor_store()
+        .map_err(|_| "Vapor could not open work.")?;
+    Ok(Scope::open(state, &db, folder, session, None)?
+        .read(id)?
+        .revision)
+}
+
 /// [work.request] Local wrapper reports contain no destination. Derive the
 /// session from the scoped credential and its process.
 pub(crate) async fn followups(

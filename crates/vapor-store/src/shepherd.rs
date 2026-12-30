@@ -231,8 +231,8 @@ impl VaporStore {
         self.read(|conn| get_inbox_meta(conn, message_id))
     }
 
-    /// Finds the original message metadata for a `correlation_id` (earliest row)
-    /// so `POST /v1/messages/{correlation_id}/reply` can route the reply back to `from_session`.
+    /// An older host could accept two questions under one address. Never
+    /// guess which sender should receive an answer.
     pub fn inbox_meta_by_correlation(
         &self,
         correlation_id: &str,
@@ -242,11 +242,13 @@ impl VaporStore {
                 "SELECT message_id, from_session, correlation_id, delivery_mode, expects_reply, reply_to_id, created
                  FROM session_inbox_meta
                  WHERE correlation_id = ?1 AND reply_to_id IS NULL
-                 ORDER BY created ASC
-                 LIMIT 1",
+                 LIMIT 2",
                 &[SqlVal::Text(correlation_id.to_owned())],
             )?;
-            Ok(rows.first().map(parse_meta_row))
+            Ok(match rows.as_slice() {
+                [row] => Some(parse_meta_row(row)),
+                _ => None,
+            })
         })
     }
 

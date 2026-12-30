@@ -339,9 +339,18 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "msg",
-        description: "Ask a question or reply to another session on this host",
-        subcommands: &["send", "reply"],
-        flags: &["--expect-reply", "--mode", "-h", "--help"],
+        description: "Message another session or check delivery on this host",
+        subcommands: &["send", "reply", "status", "read"],
+        flags: &[
+            "--expect-reply",
+            "--mode",
+            "--until-merged",
+            "--until-done",
+            "--from",
+            "--json",
+            "-h",
+            "--help",
+        ],
     },
     CommandSpec {
         name: "prs",
@@ -981,6 +990,20 @@ mod tests {
         "update",
         "completions",
     ];
+
+    #[test]
+    fn completions_offer_message_conditions_and_receipts() {
+        let spec = COMMANDS
+            .iter()
+            .find(|command| command.name == "msg")
+            .unwrap();
+        for verb in ["send", "reply", "status", "read"] {
+            assert!(spec.subcommands.contains(&verb));
+        }
+        for flag in ["--until-merged", "--until-done", "--json"] {
+            assert!(spec.flags.contains(&flag));
+        }
+    }
 
     #[test]
     fn completions_offer_a_mission_start_for_work_beyond_the_session() {

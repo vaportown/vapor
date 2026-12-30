@@ -18,6 +18,7 @@ pub mod locks;
 pub mod missions;
 pub mod monitors;
 pub mod notifications;
+pub mod peers;
 pub mod reclaim;
 mod schema;
 pub mod scrub;
@@ -1104,33 +1105,34 @@ mod tests {
         store.lock().conn.exec_batch(row).unwrap();
     }
 
-    fn searches_inbox_metadata_by_creation_time(step: &str) -> bool {
-        let Some(access) = step.strip_prefix("SEARCH session_inbox_meta USING ") else {
+    fn searches_by_creation_time(step: &str, table: &str) -> bool {
+        let Some(access) = step.strip_prefix(&format!("SEARCH {table} USING ")) else {
             return false;
         };
-        // SQLite can report the same index as covering on a WITHOUT ROWID table.
+        // SQLite can report a covering search on either table, including
+        // when it looks up peer receipts for a cascading delete.
         let access = access.strip_prefix("COVERING ").unwrap_or(access);
+        let index = format!("{table}_created");
         access
             .split_whitespace()
             .take(2)
-            .eq(["INDEX", "session_inbox_meta_created"])
+            .eq(["INDEX", index.as_str()])
     }
 
     #[test]
     fn inbox_pruning_accepts_a_covering_search_but_rejects_scans_and_other_indexes() {
-        let uses = searches_inbox_metadata_by_creation_time;
-        assert!(uses(
-            "SEARCH session_inbox_meta USING INDEX session_inbox_meta_created (created<?)"
-        ));
-        assert!(uses(
-            "SEARCH session_inbox_meta USING COVERING INDEX session_inbox_meta_created (created<?)"
-        ));
-        assert!(!uses(
-            "SCAN session_inbox_meta USING COVERING INDEX session_inbox_meta_created"
-        ));
-        assert!(!uses(
-            "SEARCH session_inbox_meta USING INDEX session_inbox_meta_created_old (created<?)"
-        ));
+        for table in ["session_inbox", "session_inbox_meta"] {
+            let uses = |step: &str| searches_by_creation_time(step, table);
+            let index = format!("INDEX {table}_created");
+            assert!(uses(&format!("SEARCH {table} USING {index} (created<?)")));
+            assert!(uses(&format!(
+                "SEARCH {table} USING COVERING {index} (created<?)"
+            )));
+            assert!(!uses(&format!("SCAN {table} USING COVERING {index}")));
+            assert!(!uses(&format!(
+                "SEARCH {table} USING {index}_old (created<?)"
+            )));
+        }
     }
 
     #[test]
@@ -1203,13 +1205,11 @@ mod tests {
         assert!(
             inbox_prune
                 .iter()
-                .any(|step| step.contains("SEARCH session_inbox USING INDEX session_inbox_created")),
+                .any(|step| searches_by_creation_time(step, "session_inbox")),
             "session_inbox prune plan: {inbox_prune:?}"
         );
         assert!(
-            !inbox_prune
-                .iter()
-                .any(|step| step.contains("SCAN session_inbox")),
+            !inbox_prune.iter().any(|step| step.contains("SCAN ")),
             "session_inbox prune must not scan: {inbox_prune:?}"
         );
 
@@ -1220,7 +1220,7 @@ mod tests {
         assert!(
             meta_prune
                 .iter()
-                .any(|step| searches_inbox_metadata_by_creation_time(step)),
+                .any(|step| searches_by_creation_time(step, "session_inbox_meta")),
             "session_inbox_meta prune plan: {meta_prune:?}"
         );
         assert!(

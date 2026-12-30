@@ -30,10 +30,12 @@ pub mod watches;
 pub mod work;
 
 pub use messaging_shepherd::{
-    ForgeKind, MessageDeliveryMode, PrFollowupObligation, RegisterTrackedPrRequest,
-    ReplySessionMessageRequest, RevivalPacket, SendSessionMessageRequest,
+    ForgeKind, MAX_PEER_BATCH, MessageBatch, MessageDelivery, MessageDeliveryMode,
+    MessageResolution, MessageStatus, MessageUntil, PrFollowupObligation, RegisterTrackedPrRequest,
+    ReplySessionMessageRequest, RevivalPacket, ScopedMessage, SendSessionMessageRequest,
     SendSessionMessageResponse, SessionDeliveryState, SweepTrackedPrsRequest,
-    SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord,
+    SweepTrackedPrsResponse, TrackedPrAction, TrackedPrKind, TrackedPrRecord, valid_correlation_id,
+    valid_peer_message_id,
 };
 pub use pool_governor::{
     EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState, HEALTH_FACET, HarnessHealthEvent,
@@ -1305,6 +1307,12 @@ pub struct InboxMessage {
     /// The session had this message before, and nobody heard what became of it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub offered_before: bool,
+    /// Other peer messages in this prompt. Remember each outcome across a lost reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_ids: Vec<String>,
+    /// The prompt asks the recipient to open the messages separately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_batch: bool,
 }
 
 impl InboxMessage {
@@ -1364,6 +1372,8 @@ impl InboxSettle {
     pub const EXPIRED: &'static str = "expired";
     /// The wrapper typed and submitted the message, and the session started working.
     pub const SENT: &'static str = "sent";
+    /// The wrapper submitted a prompt to open a batch of messages.
+    pub const NOTIFIED: &'static str = "notified";
     /// Enter may have reached the client. Repeating the instruction could run it twice.
     pub const UNCONFIRMED: &'static str = "unconfirmed";
     /// The wrapper typed the message and left it for the person to submit. The session

@@ -447,7 +447,9 @@ proptest! {
 
         // Reply handle appears before body whenever expects_reply and correlation_id are set.
         if let Some(c) = trimmed_corr {
-            let reply_cmd = format!("reply: vapor msg reply {c} \"<answer>\"");
+            // A leading dash belongs to the address, even for "--help".
+            let separator = if c.starts_with('-') { "-- " } else { "" };
+            let reply_cmd = format!("reply: vapor msg reply {separator}{c} \"<answer>\"");
             let reply_pos = formatted.find(&reply_cmd);
             prop_assert!(
                 reply_pos.is_some(),
