@@ -824,20 +824,21 @@ pub enum StopHistory<'a> {
 // None means the saved manager could not be decoded.
 type CheckHistory<'a> = dyn Fn(&str, StopHistory<'_>) -> Option<bool> + 'a;
 
-// [missions.stop] A newer report cannot prove what a gap in the log contained.
-// A known unread report can disprove success even if a different entry is missing.
-fn completion(
+// [missions.stop] A known late report can disprove success even when the
+// log has a gap. Callers also check the unread range before trusting a result.
+fn result_pending(
     conn: &SqliteConn,
     row: &SqlRow,
+    decoded: Option<&MissionRecord>,
     pending: Option<&CheckHistory<'_>>,
 ) -> Result<Option<bool>, String> {
     let id = row.text(0);
     if crate::work::mission_has_open_work(conn, id)? {
-        return Ok(Some(false));
+        return Ok(Some(true));
     }
-    // [missions.stop] The fallback used for display can replace a damaged
-    // cursor with zero. Only a decoded position can identify unread reports.
-    let (Ok(mission), Some(check)) = (mission(row), pending) else {
+    // Only a decoded position can identify unread reports. The display
+    // fallback can replace a damaged cursor with zero.
+    let (Some(mission), Some(check)) = (decoded, pending) else {
         return Ok(None);
     };
     let changes: Vec<_> = conn
@@ -853,11 +854,10 @@ fn completion(
         .filter(|r| r.0[1].as_str().is_none_or(AutoStop::is_logged))
         .map(|r| r.get_u64(0))
         .collect();
-    match check(manager_text(row, 19), StopHistory::Finished(&changes)) {
-        Some(true) => Ok(Some(false)),
-        Some(false) if log_problem(conn, &mission)?.is_none() => Ok(Some(true)),
-        _ => Ok(None),
-    }
+    Ok(check(
+        manager_text(row, 19),
+        StopHistory::Finished(&changes),
+    ))
 }
 
 fn check_completion(
@@ -867,10 +867,11 @@ fn check_completion(
     now: Secs,
     pending: Option<&CheckHistory<'_>>,
 ) -> Result<bool, String> {
-    let Some(done) = completion(conn, row, pending)? else {
+    let decoded = mission(row).ok();
+    let Some(stale) = result_pending(conn, row, decoded.as_ref(), pending)? else {
         return Ok(false);
     };
-    if !done {
+    if stale {
         let id = row.text(0);
         conn.execute_cached(
             "UPDATE missions SET done=0,status_line='',revision=revision+1 WHERE id=?1",
@@ -883,9 +884,11 @@ fn check_completion(
         {
             withdraw_result(conn, host, id, now)?;
         }
-        return Ok(inspect(conn, row)?.1.is_none());
     }
-    Ok(true)
+    let Some(mission) = decoded else {
+        return Ok(false);
+    };
+    Ok(log_problem(conn, &mission)?.is_none())
 }
 
 // Older edits have no separate scope marker. In edit_in the plan, checks,
@@ -1775,10 +1778,10 @@ impl VaporStore {
                 return Ok(None);
             }
             if mission.status == Status::Paused && mission.done && recovering.is_some() {
-                let Some(done) = completion(conn, row, recovering)? else {
+                let Some(stale) = result_pending(conn, row, Some(&mission), recovering)? else {
                     return Ok(None);
                 };
-                mission.done = done;
+                mission.done = !stale;
             }
             Ok(Some(Listed {
                 mission,

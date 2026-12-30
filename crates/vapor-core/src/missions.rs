@@ -73,7 +73,7 @@ const WORKER_FAILURES: u32 = 2;
 const RETRY_DELAY: Secs = 30;
 const CHAT_FAILURES: u32 = WORKER_FAILURES + 1;
 const SESSION_FAILURE: &str = "failure/";
-/// How many turns in a row the workers' own lines may void.
+/// How many turns in a row reports from workers or other missions may void.
 const VOIDED: u32 = 2;
 /// When the manager looks again after it found the brief met, in days.
 const DONE: [u64; 4] = [1, 2, 4, 7];
@@ -1415,8 +1415,10 @@ impl<'a> View<'a> {
                 || (matches!(&outcome, Outcome::Answer(answer, _) if answer.done)
                     && (!work.step.lines.is_empty()
                         || self.unread.iter().any(|e| {
-                            e.seq > turn.read.max(self.manager.watches.ignore_through)
-                                && watch_message(e)
+                            e.seq > turn.read
+                                && (peer_message(e)
+                                    || (e.seq > self.manager.watches.ignore_through
+                                        && watch_message(e)))
                         })));
             if stale {
                 work.retry_turn();
@@ -2507,7 +2509,8 @@ impl<'a> Work<'a> {
     }
 
     /// Whether the brief or the log changed so much that an answer no longer fits. The person
-    /// always wins. Workers that write all the time can't keep the manager from working.
+    /// always wins. After two interruptions, save newer reports and peer
+    /// messages for the next turn. A late peer message still vetoes completion.
     fn void(&self, turn: &Turn) -> bool {
         if self.view.mission.brief_revision != turn.brief {
             return true;
@@ -2522,7 +2525,9 @@ impl<'a> Work<'a> {
                 || e.kind == EntryKind::Answer
                 || (e.author == Author::Chat && e.kind == EntryKind::Decision)
                 || (self.wakes(e)
-                    && (patient || !matches!(e.author, Author::Worker | Author::Vapor)))
+                    && (patient
+                        || !(matches!(e.author, Author::Worker | Author::Vapor)
+                            || peer_message(e))))
         })
     }
 
@@ -3297,6 +3302,10 @@ fn passed(now: Secs, then: Secs, long: Secs) -> bool {
 fn can_be_typed(text: &str) -> bool {
     let most = max_inbox_text_chars(MessageDeliveryMode::MainTurn);
     !text.contains('@') && typed_line(text, false).is_ok_and(|line| line.chars().count() <= most)
+}
+
+fn peer_message(e: &Entry) -> bool {
+    matches!(e.author, Author::Mission(_)) && e.kind == EntryKind::Message
 }
 
 fn watch_message(e: &Entry) -> bool {

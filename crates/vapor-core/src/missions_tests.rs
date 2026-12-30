@@ -542,6 +542,45 @@ fn a_late_answer_or_personal_note_always_overrules_a_turn() {
     }
 }
 
+// [missions.turn] A stream of updates from another mission must leave
+// the manager time to read the earlier messages.
+#[test]
+fn peer_updates_cannot_keep_the_manager_from_working() {
+    let mut bed = Bed::new();
+    bed.wait(120);
+    for id in [2, 3, 3] {
+        bed.write(
+            Author::Mission("build".into()),
+            EntryKind::Message,
+            "New log.",
+        );
+        bed.look();
+        assert_eq!(bed.turn().id, id);
+    }
+    bed.answer(T0 + DAY, false, Vec::new());
+    assert_eq!(bed.mission.read_to, 3);
+    assert!(bed.turn().shown.contains(&4));
+    bed.answer(T0 + DAY, false, Vec::new());
+    assert!(bed.mission.read_to >= 4);
+}
+
+#[test]
+fn a_peer_message_arriving_with_the_answer_prevents_completion_but_not_progress() {
+    for done in [false, true] {
+        let mut bed = Bed::new();
+        bed.wait(120);
+        bed.manager.voided = VOIDED;
+        bed.write(Author::Mission("build".into()), EntryKind::Message, "Wait.");
+        // Ignoring old watch events must never hide a message from a peer.
+        bed.manager.watches.ignore_through = bed.mission.last_line;
+        bed.answer(T0 + DAY, done, vec![start("Check the logs.")]);
+        assert!(!bed.mission.done);
+        assert_eq!(bed.manager.workers.len(), usize::from(!done));
+        assert_eq!(bed.mission.read_to, u64::from(!done));
+        assert!(bed.turn().shown.contains(&2));
+    }
+}
+
 #[test]
 fn workers_cant_keep_the_manager_from_working() {
     let mut bed = Bed::new();

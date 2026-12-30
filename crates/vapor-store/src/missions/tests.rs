@@ -3027,6 +3027,36 @@ fn unreadable_results_wait_for_the_missing_entry_before_review() {
     }
 }
 
+// [missions.wait] A peer can be observed before startup recovery commits.
+// Check the stored report without changing the saved decision or review.
+#[test]
+fn a_recovering_peer_uses_the_managers_read_position() {
+    let db = store();
+    let (m, review) = stop_for_review(&db, false);
+    let seq = m.last_line + 1;
+    db.write_missions(|conn| {
+        conn.execute(
+            "INSERT INTO mission_log(mission_id,seq,at,author,kind,text)
+             VALUES(?1,?2,?3,'worker','result','A late report.')",
+            &[m.id.as_str().into(), seq.into(), NOW.into()],
+        )
+    })
+    .unwrap();
+    for pending in [Some(false), Some(true), None] {
+        let check = |_: &str, history: StopHistory<'_>| {
+            let StopHistory::Finished(reports) = history else {
+                panic!()
+            };
+            assert_eq!(reports, [seq]);
+            pending
+        };
+        let peer = db.observed_mission(&m.id, Some(&check)).unwrap();
+        assert_eq!(peer.map(|p| p.mission.done), pending.map(|p| !p));
+    }
+    assert!(db.mission_record(&m.id).unwrap().unwrap().done);
+    assert_eq!(db.notification(&review.id).unwrap(), Some(review));
+}
+
 // [queue.changed] The log can be repaired before the supervisor starts or
 // one entry at a time while the supervisor is running.
 #[test]
