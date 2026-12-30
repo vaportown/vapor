@@ -163,6 +163,18 @@ pub(crate) fn willing(ask: &Value) -> Option<Value> {
     })
 }
 
+pub(crate) fn notice_opening(state: &DaemonState, ask: &Value, block: &str) {
+    let notice = json!({
+        "session_pane": {"block": block, "group": ask["group"]},
+        "opening_key": ask["key"],
+    });
+    heard(
+        state,
+        serde_json::from_value(notice).unwrap(),
+        &mut Ended::default(),
+    );
+}
+
 pub(crate) fn runs(asked: &[Value]) -> Vec<&str> {
     asked.iter().filter_map(|ask| ask["run"].as_str()).collect()
 }
@@ -419,6 +431,7 @@ async fn an_opening_that_nobody_wants_any_more_is_never_sent() {
 
 #[tokio::test]
 async fn worker_timing_keeps_the_pane_notice_when_the_reply_is_lost() {
+    vapor_providers::mission_receipts::timing::start();
     let fake = FakeRex::new();
     let state = fake.daemon();
     let home = state.effective_home_dir();
@@ -427,15 +440,7 @@ async fn worker_timing_keeps_the_pane_notice_when_the_reply_is_lost() {
         if ask["run"] != "open" {
             return willing(ask);
         }
-        let notice = json!({
-            "session_pane": {"block": "late-pane", "group": ask["group"]},
-            "opening_key": ask["key"],
-        });
-        heard(
-            &observer,
-            serde_json::from_value(notice).unwrap(),
-            &mut Ended::default(),
-        );
+        notice_opening(&observer, ask, "late-pane");
         None
     });
     until(&state, Rex::Connected).await;
@@ -446,6 +451,7 @@ async fn worker_timing_keeps_the_pane_notice_when_the_reply_is_lost() {
     trace.prepare();
     let observed = open_if(&state, requested, Some(&trace), |send| send()).await;
     assert_eq!(observed.unwrap(), Opened::Unsure);
+    vapor_providers::mission_receipts::timing::test_support::drain();
 
     let digest = format!("{:x}", Sha256::digest(opening));
     let timing_dir = home.join(".local/state/vapor/starts/.timing");

@@ -2302,11 +2302,20 @@ async fn a_start_ran_when_its_client_registered_or_its_wrapper_runs() {
 // [missions.recover]
 #[tokio::test]
 async fn worker_timing_records_the_fence_and_the_retry_registration_separately() {
-    use mission_receipts::timing::Trace;
+    use mission_receipts::timing::{Trace, start, test_support::drain};
     use vapor_proto::{AttachTaskRequest, SessionId};
+    use vapor_store::sqlite_ffi::SqliteConn;
 
     let fake = FakeRex::new();
-    let state = daemon(&fake).await;
+    let data = tempfile::tempdir().unwrap();
+    let state = DaemonState::load_for_host(
+        Default::default(),
+        Some(data.path().join("pool.json")),
+        None,
+        HostId("local".into()),
+    )
+    .unwrap();
+    let state = with_logins(fake.give(state)).await;
     let home = state.effective_home_dir();
     let id = "mission-worker";
     let retry = "mission-worker-2";
@@ -2316,6 +2325,7 @@ async fn worker_timing_records_the_fence_and_the_retry_registration_separately()
     };
     let task = record(&state, id.into(), new).unwrap();
     state.hold_tasks().upsert(task);
+    start();
     Trace::for_opening(&home, id).prepare();
     assert_eq!(settle(&state, id).await, Settled::Never);
     assert!(!mission_receipts::try_claim(&home, id, id, 1).unwrap());
@@ -2337,14 +2347,37 @@ async fn worker_timing_records_the_fence_and_the_retry_registration_separately()
         rex_block: None,
         native_session_id: None,
     };
-    assert!(state.attach_task(id, request).await.unwrap().is_some());
-    claim.unlock().unwrap();
-
     let timing_dir = home.join(".local/state/vapor/starts/.timing");
     let exists = |opening: &str, stage| {
         let digest = format!("{:x}", Sha256::digest(opening));
         timing_dir.join(format!("{digest}.{stage}")).is_file()
     };
+    let sql = SqliteConn::open_file(&state.database_path().unwrap()).unwrap();
+    sql.execute(
+        "CREATE TRIGGER refuse_test_attach BEFORE INSERT ON core_tasks
+         BEGIN SELECT RAISE(ABORT, 'fixture persistence refused'); END",
+        &[],
+    )
+    .unwrap();
+    let failed = state.attach_task(id, request.clone()).await.unwrap_err();
+    assert!(
+        failed.to_string().contains("fixture persistence refused"),
+        "{failed}"
+    );
+    assert_eq!(
+        state.get_task(id).unwrap().session_id,
+        Some(request.session_id.clone())
+    );
+    drain();
+    assert!(
+        !exists(retry, "registered"),
+        "an in-memory attachment is not persisted"
+    );
+
+    sql.execute("DROP TRIGGER refuse_test_attach", &[]).unwrap();
+    assert!(state.attach_task(id, request).await.unwrap().is_some());
+    claim.unlock().unwrap();
+    drain();
     assert!(exists(id, "fenced"));
     assert!(exists(id, "claim-denied"));
     assert!(!exists(id, "registered"));
@@ -2355,10 +2388,11 @@ async fn worker_timing_records_the_fence_and_the_retry_registration_separately()
 // [missions.recover]
 #[tokio::test]
 async fn worker_timing_keeps_both_failed_attempts_for_fresh_and_follow_up_launches() {
-    use mission_receipts::timing::Trace;
+    use mission_receipts::timing::{Trace, start, test_support::drain};
 
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
+    start();
     let home = state.effective_home_dir();
     let timing_dir = home.join(".local/state/vapor/starts/.timing");
     let exists = |opening: &str, stage| {
@@ -2387,6 +2421,7 @@ async fn worker_timing_keeps_both_failed_attempts_for_fresh_and_follow_up_launch
         state.hold_tasks().upsert(task);
         Trace::for_opening(&home, first).prepare();
         settle_timeout(&state, id, first_key.as_ref()).await;
+        drain();
         assert!(exists(first, "fenced"));
 
         let mut task = state.get_task(id).unwrap();
@@ -2396,6 +2431,7 @@ async fn worker_timing_keeps_both_failed_attempts_for_fresh_and_follow_up_launch
         assert!(mission_receipts::allow(&home, id, retry).unwrap());
         Trace::for_opening(&home, retry).prepare();
         settle_timeout(&state, id, first_key.as_ref()).await;
+        drain();
         assert!(
             !exists(retry, "fenced"),
             "the old deadline cannot fence the retry"
@@ -2403,8 +2439,9 @@ async fn worker_timing_keeps_both_failed_attempts_for_fresh_and_follow_up_launch
         assert!(!mission_receipts::try_claim(&home, id, first, 1).unwrap());
 
         settle_timeout(&state, id, retry_key.as_ref()).await;
-        assert!(exists(retry, "fenced"));
         assert!(!mission_receipts::try_claim(&home, id, retry, 1).unwrap());
+        drain();
+        assert!(exists(retry, "fenced"));
         for opening in [first, retry] {
             assert!(exists(opening, "claim-denied"));
             assert!(!exists(opening, "registered"));
