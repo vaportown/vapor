@@ -6,7 +6,7 @@
 //! change. Short panes use the same order and spell out the session count on each row.
 //!
 //! ```text
-//! Login                              Rate Sessions
+//! Login            At its own pace   Rate Sessions
 //! Cld ale ━━╾───── empty ~4pm       12%/h        4
 //!     kim ━━━━━━━━ next up                       0
 //!     2×0 ──────── back Thu 9am                  0
@@ -270,16 +270,20 @@ pub(super) fn returns(at: Secs, cx: &Cx) -> [String; 2] {
     [long, short]
 }
 
-/// `lasts to Sun`: the login reaches its reset at this speed.
+/// At this speed the login reaches its reset. Use the scheduled day,
+/// since rounding to the nearest hour can change it. [usage.login]
 fn reaches(resets: Option<Secs>, cx: &Cx) -> [String; 2] {
-    let long = resets.filter(|at| *at > cx.now).map(|at| {
-        let at = roughly(at, cx);
-        match at.starts_with("in ") {
-            true => format!("resets {at}"),
-            false => format!("lasts to {}", without_hour(&at)),
-        }
-    });
-    [long.unwrap_or_else(|| "lasts".into()), "lasts".into()]
+    let Some(at) = resets.filter(|at| *at > cx.now) else {
+        return Default::default();
+    };
+    let time = forecast::when(at, cx.now, cx.utc_offset);
+    let long = if time.starts_with("in ") || !time.contains(' ') {
+        format!("resets {time}")
+    } else {
+        let day = forecast::clock(at, cx.now, cx.utc_offset);
+        format!("to {} reset", without_hour(&day))
+    };
+    [long, "to reset".into()]
 }
 
 pub(super) fn speed(login: &Login, now: Secs) -> Option<String> {
@@ -378,8 +382,8 @@ fn joined(mut left: Vec<Piece>, right: Vec<Piece>, width: u16) -> Line {
 }
 
 /// Fit the headings with the readings. A column and its label give way together, and the one
-/// for the rates has no label while there are none. The bar and the words beside it need no
-/// label. Without a spare row, spell out the count on every login instead.
+/// for the rates has no label while there are none. Without a spare row,
+/// spell out the count on every login instead.
 pub(super) fn list(
     groups: &[&[Login]],
     clients: &[ClientUse],
@@ -394,7 +398,13 @@ pub(super) fn list(
         let rates = logins.any(|login| speed(login, cx.now).is_some());
         let sessions = Token::new(Tone::Dim, "Sessions").or(COUNT, "");
         let rate = rate_cell(Tone::Dim, if rates { "Rate" } else { "" });
-        rows.push((Vec::new(), vec![rate, sessions]));
+        let pace = Token::new(Tone::Dim, "At its own pace")
+            .or(STATUS, "Own pace")
+            .or(BRIEF, "");
+        rows.push((
+            vec![Token::none(), Token::none(), Token::none(), pace],
+            vec![rate, sessions],
+        ));
     }
     let mut of = Vec::new();
     for (n, group) in groups.iter().enumerate() {
@@ -450,8 +460,18 @@ pub(super) fn list(
     // One cell between the two ends is enough, as between any other two columns.
     let mut rows = fit::table(rows, width + 1).into_iter();
     let header = if columns { rows.next() } else { None }.map(|line| {
-        // Nothing else stands at the left, so this begins above the clients.
-        let label = vec![Piece::new(Tone::Dim, "Login")];
+        // "Login" spans the client mark and the code. The pace label starts
+        // above the estimate, wherever the bar ends. [usage.login]
+        let mut label = line.left;
+        match label.first_mut() {
+            Some(space) if space.width() > 5 => {
+                *space = Piece::new(
+                    Tone::Dim,
+                    format!("{:<width$}", "Login", width = space.width()),
+                );
+            }
+            _ => label = vec![Piece::new(Tone::Dim, "Login")],
+        }
         Line {
             stick: Stick::Heading,
             ..joined(label, line.right, width)

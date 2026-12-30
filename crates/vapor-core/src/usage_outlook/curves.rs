@@ -9,7 +9,7 @@
 
 use super::{
     DAY, ENOUGH, FIVE_HOURS, HOUR, Meter, Point, RECENT, USUAL, WEEK, Walk, five_per_week, points,
-    pool, rise, speed,
+    pool, same_window, speed,
 };
 use vapor_proto::home::{Curve, Refill, Secs};
 
@@ -28,7 +28,7 @@ fn measured(points: &[Point], now: u64) -> bool {
     let since = now.saturating_sub(RECENT);
     points
         .windows(2)
-        .any(|pair| pair[1].at > since && rise(pair[0], pair[1]).is_some())
+        .any(|pair| pair[1].at > since && same_window(pair[0], pair[1]))
 }
 
 /// The limit that covers every model, over the last days.

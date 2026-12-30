@@ -283,15 +283,14 @@ fn display(
             let db = state.vapor_store().map_err(|e| e.to_string());
             let history = db.and_then(|db| db.usage_readings(now.saturating_sub(LOOK), now));
             let mut usage = facts.read(&history.unwrap_or_default(), now);
-            let prior = last.as_ref().filter(|last| last.facts.plans == facts.plans);
-            keep_times(prior.map(|last| &last.usage), &mut usage, now);
+            // Smooth ordinary polls only. A different set of logins, switching
+            // policy, or mission reserve changes the question. [usage.forecast]
+            let prior = last.filter(|last| last.facts.without_use() == facts.without_use());
+            keep_times(prior.as_ref().map(|last| &last.usage), &mut usage, now);
             // Ten minutes are hardly a pixel of a curve, and a screen draws and sends each new
             // one. So the ones before stay that long while only the readings change.
-            let same = |last: &Shown| {
-                now < last.drawn + 600 && last.facts.without_use() == facts.without_use()
-            };
             let mut drawn = now;
-            if let Some(last) = last.filter(same) {
+            if let Some(last) = prior.filter(|last| now < last.drawn + 600) {
                 drawn = last.drawn;
                 keep_curves(last.usage, &mut usage);
             }
@@ -359,19 +358,32 @@ pub(crate) fn all_empty(state: &DaemonState) -> bool {
     matches!(read(state).outlook, Outlook::Empty { .. })
 }
 
-/// Keep a login's curve while its percentage holds. The combined balance
-/// must also agree with the dates and refills we show beside it.
+/// A later poll of an unchanged balance can move the average a fraction
+/// of a point. Allow less than half a displayed point of drift, never a
+/// different step to empty or a different reset. [usage.forecast]
+fn same_projection(old: &Curve, new: &Curve) -> bool {
+    old.ahead.len() == new.ahead.len()
+        && old
+            .ahead
+            .iter()
+            .zip(&new.ahead)
+            .all(|(&a, &b)| a == b || (a.min(b) > 0 && a.max(b) < 1_000 && a.abs_diff(b) < 5))
+}
+
+/// The combined curve must also agree with the dates and refills in its caption.
 fn keep_curves(before: Usage, usage: &mut Usage) {
     let keep = |old: Option<Curve>, new: &mut Option<Curve>| {
         if let (Some(old), Some(new)) = (old, new)
+            && old.step == new.step
             && old.past.last() == new.past.last()
+            && old.refills == new.refills
+            && same_projection(&old, new)
         {
             *new = old;
         }
     };
     if before.outlook == usage.outlook
         && let (Some(old), Some(new)) = (&before.curve, &usage.curve)
-        && old.refills == new.refills
         && old.ahead == new.ahead
     {
         keep(before.curve, &mut usage.curve);
@@ -747,6 +759,33 @@ mod tests {
         assert_eq!(usage.curve.unwrap().ahead[0], 0);
     }
 
+    // [usage.forecast] [missions.reserve]
+    #[test]
+    fn a_change_to_the_reserve_updates_the_pause_in_the_same_minute() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let row = login("a", 7_000, 90_000);
+        let mut earlier = login("a", 9_000, 90_000).usage.unwrap();
+        earlier.observed_at_secs -= 3 * 3_600;
+        state
+            .vapor_store()
+            .unwrap()
+            .keep_usage_reading(&row.id, &earlier, NOW)
+            .unwrap();
+        let pause = |reserve| {
+            state.mission_memory().note(reserve, 0);
+            let usage = display(&state, NOW, Some(vec![row.clone()])).0;
+            assert_eq!(usage.clients[0].outlook, usage.outlook);
+            let Outlook::Depleted { at, .. } = usage.outlook else {
+                panic!("{:?}", usage.outlook);
+            };
+            at
+        };
+        let all = pause(false);
+        let held = pause(true);
+        assert_eq!(all - held, 90 * 60, "the last tenth lasts 90 minutes");
+        assert_eq!(pause(false), all);
+    }
+
     // [usage.forecast] A corrected reset can move the jump while the balance stays put.
     #[test]
     fn a_new_return_keeps_its_own_curve() {
@@ -790,6 +829,29 @@ mod tests {
         let mut new = with_refill(85);
         keep_curves(with_refill(75), &mut new);
         assert_eq!(new, with_refill(85));
+
+        // A login can reach a corrected reset before it runs out at the same rate.
+        let mut login = Facts {
+            rows: vec![login("a", 1_000, 3_600)],
+            ..Facts::default()
+        }
+        .read(&BTreeMap::new(), NOW);
+        login.logins[0].week = forecast(NOW + 7_200, vec![0, 1_000]).curve;
+        login.logins[0].day = forecast(NOW + 7_200, vec![0, 0, 1_000]).curve;
+        let mut fresh = login.clone();
+        fresh.logins[0].week = forecast(NOW + 3_600, vec![1_000]).curve;
+        fresh.logins[0].day = forecast(NOW + 3_600, vec![0, 1_000]).curve;
+        let expected = fresh.clone();
+        keep_curves(login, &mut fresh);
+        assert_eq!(fresh, expected);
+
+        // Even a tenth of a point can move the time to empty or to full.
+        let curve = |ahead| forecast(NOW + 3_600, ahead).curve.unwrap();
+        let old = curve(vec![80, 0, 1_000]);
+        assert!(!same_projection(&old, &curve(vec![80, 1, 1_000])));
+        assert!(!same_projection(&old, &curve(vec![80, 0, 999])));
+        assert!(!same_projection(&old, &curve(vec![40, 0, 1_000])));
+        assert!(same_projection(&old, &curve(vec![78, 0, 1_000])));
     }
 
     // [usage.line] An estimate before a refill describes a different pause.

@@ -92,8 +92,8 @@ pub struct Forecast {
 pub fn forecast(meters: &[Meter], now: u64, reserve: bool, crosses: bool) -> Forecast {
     let read = pool(meters, now);
     let meters: Vec<_> = meters.iter().map(|m| gone_on(m, now)).collect();
-    let work = demands(&meters, now);
-    let walk = work.map(|work| Walk::new(pool(&meters, now), now, &work, reserve, crosses));
+    let work = demands(&meters, now, crosses);
+    let walk = work.map(|work| Walk::new(pool(&meters, now), now, &work, reserve));
     let say = |of| say(of, &read, &meters, walk.as_ref(), now, reserve);
     let clients: BTreeSet<_> = meters.iter().map(|m| m.client).collect();
     let clients = clients.into_iter();
@@ -166,7 +166,7 @@ fn say(
             to_claim,
         };
     }
-    let Some((_, usual)) = speeds(own(), now) else {
+    let Some((_, usual)) = speeds(usable(), now) else {
         return too_soon;
     };
     if usual <= 0.0 && pool.iter().all(|t| t.reset.is_none()) {
@@ -271,14 +271,24 @@ struct Demand {
     usual: f64,
 }
 
-/// Shares the speed of all logins out to the clients, by the speed that each of them had while
-/// it had room. Work that moved shows in both, so their own speeds can add up to more.
-fn demands(meters: &[Meter], now: u64) -> Option<Vec<Demand>> {
-    let (recent, usual) = speeds(meters, now)?;
-    let clients: BTreeSet<_> = meters.iter().map(|m| m.client).collect();
+/// Share a pace only among clients that can hand work to one another. Work that
+/// moved shows in both, so their own speeds can add up to more. [usage.forecast]
+fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
+    // Measure the same logins that supply the balance. A held copy can report every
+    // reading of an active login, and even its idle time would change the average.
+    let usable = || meters.iter().filter(|m| m.usable);
+    let separate: BTreeSet<_> = usable()
+        .filter(|m| !crosses || m.stays)
+        .map(|m| m.client)
+        .collect();
+    let shared = || usable().filter(|m| !separate.contains(&m.client));
+    let pace = speeds(shared(), now);
+    let mut measured = pace.is_some();
+    let (recent, usual) = pace.unwrap_or_default();
+    let clients: BTreeSet<_> = shared().map(|m| m.client).collect();
     let shares = |look| {
         let own = clients.iter().map(|client| {
-            let own = meters.iter().filter(|m| m.client == *client);
+            let own = shared().filter(|m| m.client == *client);
             let (used, open) = used_and_open(own, now, look);
             used / open.max(HOUR) as f64
         });
@@ -292,11 +302,23 @@ fn demands(meters: &[Meter], now: u64) -> Option<Vec<Demand>> {
     let each = clients.iter().zip(of_hours.into_iter().zip(of_days));
     let each = each.map(|(client, (of_hours, of_days))| Demand {
         client: *client,
-        stays: meters.iter().any(|m| m.client == *client && m.stays),
+        stays: false,
         recent: recent * of_hours,
         usual: usual * of_days,
     });
-    Some(each.collect())
+    let mut work: Vec<_> = each.collect();
+    for client in separate {
+        let pace = speeds(usable().filter(|m| m.client == client), now);
+        measured |= pace.is_some();
+        let (recent, usual) = pace.unwrap_or_default();
+        work.push(Demand {
+            client,
+            stays: true,
+            recent,
+            usual,
+        });
+    }
+    measured.then_some(work)
 }
 
 /// Percent of this login's week that went in an hour, while it had room, over the last
@@ -396,21 +418,61 @@ fn points<'a>(
 
 /// Only two distinct observations of the same window measure use. The reset
 /// can move while the window is unused, before the first use starts its clock.
-fn rise(before: Point, after: Point) -> Option<f64> {
+fn same_window(before: Point, after: Point) -> bool {
     if before.at >= after.at || before.resets.is_some_and(|at| at <= after.at) {
-        return None;
+        return false;
     }
     let moved = before.used > 0.0
         && before
             .resets
             .zip(after.resets)
             .is_some_and(|(a, b)| a.abs_diff(b) > HOUR);
-    let fell = before.used - after.used;
-    (!moved && fell < RESET_FALL).then_some((-fell).max(0.0))
+    !moved && before.used - after.used < RESET_FALL
+}
+
+/// Rounded and precise readings can alternate. Count each increase once, even
+/// when a lower reading and its correction straddle the start of the average.
+/// Keep the readings themselves for the balance and the curve. [usage.forecast]
+#[derive(Default)]
+struct Consumption {
+    high: f64,
+    /// The reset and high before a provisional zero with a different reset.
+    interrupted: Option<(u64, f64)>,
+}
+
+impl Consumption {
+    fn step(&mut self, before: Point, after: Point) -> Option<f64> {
+        if before.at >= after.at {
+            return None;
+        }
+        self.high = self.high.max(before.used);
+        if !same_window(before, after) {
+            self.interrupted = before
+                .resets
+                .zip(after.resets)
+                .filter(|&(old, new)| {
+                    after.used == 0.0 && old > after.at && old.abs_diff(new) > HOUR
+                })
+                .map(|(old, _)| (old, self.high));
+            self.high = after.used;
+            return None;
+        }
+        // An unused week can briefly report a moving reset. If the previous
+        // week comes back, the use already measured in it counts only once.
+        if after.used > 0.0
+            && let Some((old, high)) = self.interrupted.take()
+            && old > after.at
+            && after.resets.is_some_and(|new| old.abs_diff(new) <= HOUR)
+        {
+            self.high = self.high.max(high);
+        }
+        let rise = (after.used - self.high).max(0.0);
+        self.high = self.high.max(after.used);
+        Some(rise)
+    }
 }
 
 /// Points used in the last `look` seconds, and the seconds in which some login had room.
-/// Logins on hold count too: their work has moved to the others.
 fn used_and_open<'a>(
     meters: impl IntoIterator<Item = &'a Meter> + Clone,
     now: u64,
@@ -428,12 +490,10 @@ fn used_and_open<'a>(
     for meter in meters {
         let points = points(meter, now, |r| Some(&r.weekly));
         let mut measured = false;
+        let mut use_so_far = Consumption::default();
         for pair in points.windows(2) {
             let (before, after) = (pair[0], pair[1]);
-            if after.at <= since {
-                continue;
-            }
-            let Some(rise) = rise(before, after) else {
+            let Some(rise) = use_so_far.step(before, after).filter(|_| after.at > since) else {
                 continue;
             };
             let from = before.at.max(since);
@@ -502,21 +562,24 @@ fn gone_on(meter: &Meter, now: u64) -> Meter {
 /// readings once they show enough of it.
 fn five_per_week(readings: &[UsageReading]) -> f64 {
     let (mut five, mut week) = (0.0, 0.0);
+    let mut short = Consumption::default();
+    let mut long = Consumption::default();
     for pair in readings.windows(2) {
         let (before, after) = (&pair[0], &pair[1]);
-        let (Some(a), Some(b)) = (&before.five_hour, &after.five_hour) else {
-            continue;
-        };
-        if after.from_secs.saturating_sub(before.to_secs) > HOUR {
-            continue;
-        }
-        let step = |a, b| {
-            rise(
+        let step = |limit: &mut Consumption, a, b| {
+            limit.step(
                 Point::new(before.to_secs, a),
                 Point::new(after.from_secs, b),
             )
         };
-        if let (Some(f), Some(w)) = (step(a, b), step(&before.weekly, &after.weekly)) {
+        let w = step(&mut long, &before.weekly, &after.weekly);
+        let (Some(a), Some(b)) = (&before.five_hour, &after.five_hour) else {
+            short = Consumption::default();
+            continue;
+        };
+        if let (Some(f), Some(w)) = (step(&mut short, a, b), w)
+            && after.from_secs.saturating_sub(before.to_secs) <= HOUR
+        {
             five += f;
             week += w;
         }
@@ -818,7 +881,7 @@ struct Walk {
 }
 
 impl Walk {
-    fn new(mut pool: Vec<Tank>, now: u64, work: &[Demand], reserve: bool, crosses: bool) -> Self {
+    fn new(mut pool: Vec<Tank>, now: u64, work: &[Demand], reserve: bool) -> Self {
         let each = work.iter().map(|demand| Some(demand.client));
         let ends = each.chain([None]).map(|of| {
             let own = pool.iter().filter(|tank| is(of, tank.client));
@@ -844,6 +907,9 @@ impl Walk {
         while t < end {
             walk.refill(&mut pool, &mut lost, t);
             let mut waits = false;
+            let mut separate_runs = false;
+            let mut shared_runs = false;
+            let mut shared_waits = false;
             for demand in work {
                 let own = Some(demand.client);
                 let its = |tank: &Tank| tank.client == demand.client;
@@ -858,8 +924,7 @@ impl Walk {
                     let mut found = find(&pool, t, &its);
                     if found.is_none() {
                         walk.note(&pool, t, reserve, own);
-                        let goes_on = crosses && !demand.stays;
-                        found = find(&pool, t, &|tank| goes_on && !tank.stays);
+                        found = find(&pool, t, &|tank| !demand.stays && !tank.stays);
                     }
                     match found {
                         Some((i, Some(room))) => {
@@ -877,9 +942,22 @@ impl Walk {
                         None => break,
                     }
                 }
-                waits |= need > NOTHING;
+                let short = need > NOTHING;
+                waits |= short;
+                if demand.stays {
+                    separate_runs |= speed > 0.0 && !short;
+                } else {
+                    shared_runs |= speed > 0.0;
+                    shared_waits |= short;
+                }
             }
-            if !waits || find(&pool, t, &|_| true).is_some() {
+            // A group that spent its last points on a full step runs until
+            // the end of it, even if another group is waiting. [usage.forecast]
+            if !waits
+                || separate_runs
+                || (shared_runs && !shared_waits)
+                || find(&pool, t, &|_| true).is_some()
+            {
                 t += STEP;
                 continue;
             }

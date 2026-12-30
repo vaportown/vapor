@@ -131,9 +131,11 @@ pub fn limit<'a>(login: &Login, window: &'a Window, now: Secs) -> Limit<'a> {
         .is_some_and(|read| now.saturating_sub(read) <= LATE);
     let lasts = match curve {
         _ if window.left == 0 => Lasts::Empty(window.resets.filter(|at| *at > now)),
-        Some(curve) if new && !curve.ahead.is_empty() => {
-            runs_out(curve, window.resets).map_or(Lasts::PastReset, Lasts::Until)
-        }
+        Some(curve) if new && !curve.ahead.is_empty() => match runs_out(curve, window.resets) {
+            Some(at) => Lasts::Until(at),
+            None if window.resets.is_some_and(|at| at > now) => Lasts::PastReset,
+            None => Lasts::Unknown,
+        },
         _ => Lasts::Unknown,
     };
     Limit { window, lasts }
@@ -277,6 +279,25 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
     }
     if let Some(dates) = separate_refill(usage, now) {
         return Some(times(dates, now, utc_offset));
+    }
+    // A five-hour limit can stop work with most of the week left. [usage.line]
+    if let Outlook::Empty {
+        resets,
+        to_claim: 0,
+    } = usage.outlook
+        && usage
+            .clients
+            .iter()
+            .any(|c| c.left.is_some_and(|left| left > 0))
+        && usage
+            .logins
+            .iter()
+            .any(|l| crate::usage::short_limit(l).is_some())
+    {
+        return Some(match resets {
+            Some(at) => format!("Sessions paused {}", until(at, now, utc_offset)),
+            None => "Sessions paused".into(),
+        });
     }
     let reserve_ends = |back, empty: bool| {
         usage.logins.iter().any(|login| {
@@ -471,6 +492,8 @@ mod tests {
         assert_eq!(word(&last, NOW).as_deref(), Some("to reset"));
         let full = login(&[1_000, 1_000, 1_000], resets);
         assert_eq!(word(&full, NOW).as_deref(), Some("to reset"));
+        // [usage.login] An idle week can have no scheduled reset yet.
+        assert_eq!(word(&login(&[1_000; 4], None), NOW), None);
         let unused = login(&[640; 105], resets);
         assert_eq!(word(&unused, NOW).as_deref(), Some("to reset"));
         assert_eq!(word(&login(&[640], resets), NOW), None, "it is on hold");

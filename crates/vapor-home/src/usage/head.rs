@@ -9,10 +9,9 @@
 //! alex@example.com · Claude Max 20x · 21% left · 4 sessions · resets Mon 11pm
 //! ```
 //!
-//! The heading has one rule for all clients. One that runs out before its reset says when. One
-//! that is empty says when it's back. Any other says how much is left, or why nothing can use
-//! it. Its numbers are those of the forecast, where 100% is a full week on every login that can
-//! take work.
+//! The heading pairs the share left on each client with its forecast. A time
+//! takes priority where only one fits. The forecast counts a full week on
+//! every login that can take work as 100%.
 
 use super::rows;
 use crate::fit::{self, Token};
@@ -22,8 +21,10 @@ use crate::view::{Cx, Line, Tone};
 use vapor_proto::home::{ClientUse, Login, LoginState, Outlook, Usage};
 
 // What gives way in a narrower heading, from the first to the last.
+/// The time alone when the balance and time don't both fit.
+const TIME: u8 = 5;
 /// `~Thu 10pm` without `empty`, and `96%` without `left`.
-const WORD: u8 = 5;
+const WORD: u8 = 6;
 /// The `m` of `10pm`.
 const HALF: u8 = 10;
 /// The hour of another day.
@@ -51,9 +52,23 @@ impl Says {
         }
     }
 
+    /// Keep the weekly balance beside the forecast as long as both fit.
+    fn with_balance(mut self, left: Option<u8>) -> Self {
+        if let Some(left @ 1..) = left
+            && let Some((rank, time, width)) = self.forms.first_mut()
+        {
+            *rank = TIME;
+            let full = (0, format!("{left}% left, {time}"), *width + 11);
+            let short = (4, format!("{left}%, {time}"), *width + 6);
+            self.forms.splice(0..0, [full, short]);
+        }
+        self
+    }
+
     fn of(client: &ClientUse, usage: &Usage, cx: &Cx) -> Self {
         let tone = Tone::Text;
         let word = |tone, word: &str| Self::new(tone, [(0, word.to_owned(), 0)]);
+        let waiting = if client.left == Some(0) { "0%" } else { "wait" };
         match client.outlook {
             Outlook::Depleted { at, .. } if at > cx.now => {
                 let [long, at] = rows::empties(at, cx);
@@ -64,7 +79,7 @@ impl Says {
                     (HALF, format!("~{short}"), 8),
                     (HOUR, format!("~{}", without_hour(&short)), 4),
                 ];
-                Self::new(tone, forms)
+                Self::new(tone, forms).with_balance(client.left)
             }
             Outlook::Empty {
                 resets: Some(at), ..
@@ -79,13 +94,19 @@ impl Says {
                     (0, long.clone(), 13),
                     (HALF, half(&long).to_owned(), 12),
                     (HOUR, short, 8),
-                    (BACK, "0%".into(), 4),
+                    (BACK, waiting.into(), 4),
                 ];
-                Self::new(Tone::Low, forms)
+                Self::new(Tone::Low, forms).with_balance(client.left)
             }
-            Outlook::Empty { .. } => {
-                Self::new(Tone::Low, [(0, "empty".into(), 0), (BACK, "0%".into(), 4)])
-            }
+            Outlook::Empty { .. } if client.left.is_some_and(|left| left > 0) => Self::new(
+                Tone::Low,
+                [(0, "paused".into(), 6), (BACK, "wait".into(), 4)],
+            )
+            .with_balance(client.left),
+            Outlook::Empty { .. } => Self::new(
+                Tone::Low,
+                [(0, "empty".into(), 0), (BACK, waiting.into(), 4)],
+            ),
             Outlook::NoneUsable => {
                 let held = |login: &&Login| matches!(login.state, LoginState::OnHold { .. });
                 let own = usage.logins.iter().filter(|of| of.client == client.client);
@@ -160,9 +181,17 @@ pub(super) fn clients(usage: &Usage, cx: &Cx) -> Vec<Token> {
         let short = clients.first().map(|client| Says::of(client, usage, cx));
         let mut says = short.unwrap_or_else(|| Says::new(Tone::Text, []));
         if let Some((rank, ..)) = says.forms.first_mut() {
-            *rank = 2;
+            *rank = 3;
         }
-        says.forms.splice(0..0, [(0, all, 0), (1, main, 0)]);
+        let left = clients.first().and_then(|client| client.left);
+        let both = match (left, usage.outlook) {
+            (Some(left @ 1..), Outlook::Depleted { .. } | Outlook::Empty { .. }) => {
+                Some((0, format!("{left}% left · {all}"), 0))
+            }
+            _ => None,
+        };
+        says.forms
+            .splice(0..0, both.into_iter().chain([(1, all, 0), (2, main, 0)]));
         return vec![says.token()];
     }
     let count = clients.len() as u8;

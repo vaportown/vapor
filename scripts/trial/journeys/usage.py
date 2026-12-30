@@ -73,7 +73,7 @@ def history(home, *logins):
 @journey("usage.line", "usage.forecast", limit=120)
 def one_week(home):
     """The panel with a week behind it: the login lasts until its reset, or it runs out before. The heading and the login's row both say so."""
-    for name, resets, used, words, heading in (("lasts", 30, 60, "lasts to", r"(\d+)% expires \w"), ("runs-out", 120, 75, "empty ~", r"Empty ~\w.*, back \w")):
+    for name, resets, used, words, heading in (("lasts", 30, 60, r"to \w{3} reset", r"(\d+)% expires \w"), ("runs-out", 120, 75, "empty ~", r"Empty ~\w.*, back \w")):
         home.login("claude", week=used, week_resets=resets, five=20)
         if name == "lasts":
             home.begin()
@@ -83,7 +83,9 @@ def one_week(home):
         home.start_daemon()
         home.act(do="login", id="claude:ana-example", act="read_again")
         me = home.screen(name)
-        me.sees(" ana ", words, "%/h")
+        me.sees(" ana ", "%/h")
+        until(lambda: any(" ana " in row and re.search(words, row) for row in me.rows()),
+              lambda: f"the login should say {words!r} on {me.text()}")
         me.picture(name)
 
         def line():

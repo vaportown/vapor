@@ -779,6 +779,150 @@ fn only_use_counts_as_speed() {
     );
 }
 
+// [usage.forecast]
+#[test]
+fn a_correction_counts_only_when_the_meter_passes_its_previous_high() {
+    let day = NOW + DAY;
+    let make = |values: &[f64]| {
+        let samples = values.iter().rev().enumerate().map(|(hours, &used)| {
+            let mut sample = reading(NOW - hours as u64 * HOUR, used, day);
+            if used.fract() == 0.0 {
+                sample.weekly.resets_at_secs = None;
+            }
+            sample
+        });
+        meter("a", samples.rev().collect())
+    };
+    let used = |values: &[f64]| used_and_open(&[make(values)], NOW, RECENT);
+    assert_eq!(used(&[20.0, 19.5, 20.0, 20.0]), (0.0, RECENT));
+    assert_eq!(used(&[20.0, 21.0, 20.4, 23.0]), (3.0, RECENT));
+    assert_eq!(used(&[20.0, 21.0, 5.0, 8.0]), (4.0, 2 * HOUR));
+    // The dip began before the recent interval, and one reading spans an hour.
+    let mut login = make(&[36.0, 35.7, 35.7, 36.0, 37.0]);
+    login.readings.remove(2);
+    login.readings[1].to_secs += HOUR;
+    assert_eq!(used_and_open(&[login], NOW, RECENT), (1.0, RECENT));
+    // A correction changes the visible balance even before usage catches up.
+    assert_eq!(left(&[make(&[20.0, 20.0, 20.0, 19.1])], NOW), Some(81));
+}
+
+// [usage.forecast]
+#[test]
+fn an_idle_reading_between_reports_of_the_same_week_cannot_spend_it_twice() {
+    let week = NOW + 4 * DAY;
+    let used = |next| {
+        let samples = vec![
+            reading(NOW - RECENT, 0.0, week),
+            reading(NOW - 2 * HOUR, 1.0, week),
+            reading(NOW - HOUR, 0.0, NOW + WEEK),
+            reading(NOW, 2.0, next),
+        ];
+        used_and_open(&[meter("Codex", samples)], NOW, RECENT).0
+    };
+    assert_eq!(used(week), 2.0);
+    assert_eq!(used(NOW + WEEK), 3.0, "a new week starts at zero");
+}
+
+// [usage.forecast]
+#[test]
+fn only_the_logins_that_supply_the_balance_set_its_pace() {
+    let active = a();
+    let duplicate = Meter {
+        id: "held".into(),
+        usable: false,
+        ..active.clone()
+    };
+    let away = Meter {
+        client: Client::Codex,
+        usable: false,
+        ..b()
+    };
+    for crosses in [true, false] {
+        let expected = forecast(from_ref(&active), NOW, false, crosses);
+        let actual = forecast(
+            &[active.clone(), duplicate.clone(), away.clone()],
+            NOW,
+            false,
+            crosses,
+        );
+        assert_eq!(actual.all, expected.all);
+        assert_eq!(actual.clients[&Client::Claude], expected.all);
+        assert_eq!(actual.clients[&Client::Codex], Outlook::NoneUsable);
+        assert_eq!(actual.curve, expected.curve);
+    }
+    let new = meter("new", vec![reading(NOW, 10.0, NOW + DAY)]);
+    let short = forecast(&[new, duplicate], NOW, false, true);
+    assert_eq!(short.all, Outlook::TooSoon { left: 90 });
+    assert_eq!(short.curve, None);
+}
+
+// [usage.forecast]
+#[test]
+fn clients_that_cannot_exchange_work_keep_their_own_pace() {
+    let a = a();
+    let b = Meter {
+        client: Client::Codex,
+        ..History {
+            hours: 6,
+            ..History::new(30.0, dec(21, 13), 2.0)
+        }
+        .of("Codex")
+    };
+    let alone = |login: &Meter| forecast(from_ref(login), NOW, false, false).all;
+    let check = |a: &Meter, b: &Meter, crosses| {
+        let pair = forecast(&[a.clone(), b.clone()], NOW, false, crosses);
+        assert_eq!(pair.clients[&a.client], alone(a));
+        assert_eq!(pair.clients[&b.client], alone(b));
+    };
+    check(&a, &b, false);
+    check(&a, &Meter { stays: true, ..b }, true);
+}
+
+// [usage.forecast]
+#[test]
+fn a_waiting_client_cannot_take_the_last_quarter_hour_from_another() {
+    let login = |id, client, left| {
+        let history = History {
+            age: 0,
+            ..History::new(left, NOW + 4 * DAY, 1.0)
+        };
+        Meter {
+            client,
+            ..history.of(id)
+        }
+    };
+    for (early, late) in [
+        (Client::Codex, Client::Claude),
+        (Client::Claude, Client::Codex),
+    ] {
+        for separate in [None, Some(early), Some(late)] {
+            let mut pair = [login("a", early, 5.0), login("b", late, 50.0)];
+            for m in &mut pair {
+                m.stays = Some(m.client) == separate;
+            }
+            let said = forecast(&pair, NOW, false, separate.is_some());
+            let end = depleted(NOW + 50 * HOUR, NOW + 4 * DAY);
+            assert_eq!(said.clients[&late], end);
+            assert_eq!(said.all, end);
+        }
+    }
+}
+
+// [usage.forecast]
+#[test]
+fn the_five_hour_ratio_ignores_corrections_in_both_limits() {
+    let samples = [(0.0, 0.0), (5.0, 15.0), (4.0, 14.5), (6.0, 18.0)];
+    let readings = samples
+        .into_iter()
+        .enumerate()
+        .map(|(n, (week, five))| UsageReading {
+            five_hour: Some(window(five, NOW + HOUR, FIVE_HOURS)),
+            ..reading(NOW - RECENT + n as u64 * HOUR, week, NOW + DAY)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(five_per_week(&readings), 3.0);
+}
+
 #[test]
 fn speed_is_measured_while_a_login_has_room() {
     let busy = History {
@@ -1054,6 +1198,21 @@ fn lasts(meters: &[Meter], reserve: bool) -> u64 {
 }
 
 proptest! {
+    // [usage.forecast]
+    #[test]
+    fn repeated_corrections_cannot_spend_more_than_the_highest_reading(
+        changes in prop::collection::vec(0u16..400, 1..100),
+    ) {
+        let mut samples = vec![reading(NOW - RECENT, 20.0, NOW + DAY)];
+        for (n, change) in changes.iter().enumerate() {
+            let at = NOW - RECENT + (n as u64 + 1) * MINUTE;
+            samples.push(reading(at, 20.0 + f64::from(*change) / 100.0, NOW + DAY));
+        }
+        let (used, _) = used_and_open(&[meter("a", samples)], NOW, RECENT);
+        let most = f64::from(*changes.iter().max().unwrap()) / 100.0;
+        prop_assert!((used - most).abs() < NOTHING);
+    }
+
     #[test]
     fn an_idle_login_never_brings_the_run_out_forward(
         logins in prop::collection::vec(any_login(), 1..5),
@@ -1091,7 +1250,7 @@ proptest! {
         for (meter, (_, client)) in meters.iter_mut().zip(&logins) {
             meter.client = Client::ALL[*client];
         }
-        if let Some(work) = demands(&meters, NOW) {
+        if let Some(work) = demands(&meters, NOW, true) {
             let (recent, usual) = speeds(&meters, NOW).unwrap();
             let sum = |of: fn(&Demand) -> f64| work.iter().map(of).sum::<f64>();
             prop_assert!((sum(|work| work.recent) - recent).abs() < NOTHING);
