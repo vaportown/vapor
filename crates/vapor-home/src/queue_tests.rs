@@ -3869,7 +3869,10 @@ fn voice_keys(frame: &Frame) -> Option<String> {
     };
     row.spots.iter().any(voice).then(|| {
         let taps = row.spots.iter().filter(|spot| spot.tap.is_some());
-        let place = |spot: &Spot| format!("{}@{},{}", says(&spot.what), spot.x, row.y);
+        let place = |spot: &Spot| {
+            let (x, y) = (row.margins.from, row.y);
+            format!("{}@{x},{y}", says(&spot.what))
+        };
         taps.map(place).collect()
     })
 }
@@ -3926,6 +3929,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     // When the person sent spoken words, and what was there then. They go out later.
     let mut spoken: Vec<(u64, HashMap<String, u64>)> = Vec::new();
     let (mut on, mut does) = (None, None::<String>);
+    let mut tapped = None::<(u64, String)>;
     // Every word that was on screen for a moment, and since when those have been there that are
     // there right now.
     let (mut read, mut there) = (HashSet::new(), HashMap::<String, u64>::new());
@@ -3971,7 +3975,11 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                             // Nobody aims at keys that have only just come to this place.
                             let since = voiced.as_ref().and_then(|keys| there.get(keys));
                             let stood = since.is_some_and(|since| ms >= since + 400);
-                            cancels = says.starts_with("Esc") && stood;
+                            // The second of two quick taps is part of the first one.
+                            let again = tapped.replace((ms, says.clone()));
+                            let again =
+                                again.is_some_and(|(at, last)| ms < at + 400 && last == *says);
+                            cancels = says.starts_with("Esc") && stood && !again;
                             means = Some(says.clone());
                             Input::Tap { col, row }
                         }
@@ -4278,6 +4286,13 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
     });
     let stood: Vec<_> = stood.collect();
     assert_eq!(follow((80, 24), &stood), Ok(Vec::new()));
+    // The first of two quick taps came too early, and the second is a part of it.
+    let twice = moved.iter().flat_map(|act| match act {
+        Act::Tap(n) => vec![Act::Wait(200), Act::Tap(*n), Act::Wait(200), Act::Tap(*n)],
+        act => vec![act.clone()],
+    });
+    let twice: Vec<_> = twice.collect();
+    assert_eq!(follow((80, 24), &twice), sent);
 }
 
 fn walk(cases: u32) {

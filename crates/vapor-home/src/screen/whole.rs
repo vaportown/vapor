@@ -798,6 +798,23 @@ fn the_words_about_a_selection_go_with_its_text() {
         counts,
     };
     let (quiet, busy) = (day([0; 4]), day([0, 0, 0, 5]));
+    // The end of a row that is selected gets longer.
+    let counts = |counts| Day {
+        words: vec![(3, 1), (1, 1), (2, 1), (1, 1), (1, 1)],
+        ..day(counts)
+    };
+    let acts = vec![
+        Act::Resize(112, 8),
+        Act::Press(81, 2),
+        Act::Drag(0, 0),
+        Act::Point(0, 0),
+        Act::Wait(400),
+        Act::Day(Day {
+            words: vec![(2, 1), (4, 1)],
+            ..day([2, 0, 0, 0])
+        }),
+    ];
+    walk(1, Just((here.clone(), counts([3, 4, 5, 0]), acts, false)));
     for (first, then) in [
         // Another day has other words in this place.
         (&busy, vec![Act::Day(quiet.clone()), Act::Wait(400)]),
@@ -823,6 +840,23 @@ fn the_words_about_a_selection_go_with_its_text() {
         let mut acts = vec![Act::Press(0, 0), Act::Release(0, 2)];
         acts.extend(then);
         walk(1, Just((here.clone(), first.clone(), acts, false)));
+    }
+    // The same for a heading, when nobody saw the button go up before.
+    let drag = [Act::Press(0, 0), Act::Drag(0, 2)];
+    for (first, before, then) in [
+        (
+            day([0, 1, 0, 0]),
+            None,
+            [Act::Point(0, 0), Act::Press(0, 2)],
+        ),
+        (
+            quiet,
+            Some(Act::Key(Key::plain(Code::Tab))),
+            [Act::Press(3, 4), Act::Release(0, 0)],
+        ),
+    ] {
+        let acts = before.into_iter().chain(drag.clone()).chain(then).collect();
+        walk(1, Just((here.clone(), first, acts, false)));
     }
 }
 

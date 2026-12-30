@@ -915,7 +915,7 @@ impl Screen {
         &self.frame
     }
 
-    /// Says whether what was selected of a text to read isn't there any more. Only the new rows
+    /// Says whether something else is selected of a text to read than before. Only the new rows
     /// show that, and the words about it stand among them, so they need to be laid out once more.
     fn lay_out(&mut self) -> bool {
         for part in &mut self.parts {

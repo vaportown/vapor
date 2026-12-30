@@ -152,7 +152,7 @@ impl Selection {
             return Some(words.clone());
         }
         // The note has its place in a row that stands still. Somebody can be dragging over it.
-        let here = |reading: &Reading| reading.stands_still() && self.is_down();
+        let here = |reading: &Reading| reading.stands_still() && self.is_growing();
         if self.reading.as_ref().is_some_and(here) {
             return None;
         }
@@ -669,8 +669,11 @@ impl Screen {
     }
 
     /// Another frame has the same text. What is selected of it stays, unless other words came.
-    /// Says whether it ended. The last row is still about it then.
+    /// Says whether the last row is still about what was selected before: it ended, or an age at
+    /// the end of a row got longer.
     pub(super) fn reread(&mut self) -> bool {
+        let count = |selection: &Selection| Some(amount(&selection.read()?));
+        let counted = count(&self.selection);
         let frame = &mut self.frame;
         if let Some(waiting) = &mut self.selection.waiting {
             waiting.reading.take_if(|reading| !reading.follow(frame));
@@ -682,7 +685,7 @@ impl Screen {
         }
         // Nobody misses an empty highlight.
         let Some(gone) = gone.filter(Reading::selects) else {
-            return false;
+            return count(&self.selection) != counted;
         };
         self.selection.lost = Some((None, gone.text()));
         true
