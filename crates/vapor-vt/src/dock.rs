@@ -263,29 +263,7 @@ impl Dock {
         out: &mut Vec<u8>,
     ) {
         if self.size != size {
-            let old = std::mem::replace(&mut self.size, size);
-            // The client may not draw its picture again. So only the old lines go.
-            let screen = usize::from(self.client.alternate);
-            if let Some(first) = self.drawn[screen].filter(|row| *row != BELOW) {
-                let lines = old.0 + 1 - first;
-                self.end_link(out);
-                if self.client.alternate {
-                    // They have moved up at most as far as the last row did, and can have been
-                    // drawn at their old place again since then.
-                    let first = first.saturating_sub(old.0.saturating_sub(size.0)).max(1);
-                    self.client.erase(first, old.0, out);
-                    self.drawn[screen] = None;
-                } else if old.1 == size.1 && below.saturating_add(lines) < size.0 {
-                    // Whatever moves, they are still below the client's picture. Only another
-                    // width wraps it anew, and without room for all of it, its cursor stops at
-                    // the first row.
-                    self.client.erase_under(below, out);
-                    self.drawn[screen] = None;
-                }
-            }
-            for (drawn, blank) in self.drawn.iter_mut().zip(self.blank) {
-                *drawn = drawn.filter(|_| !blank).map(|_| BELOW);
-            }
+            self.moved(size, below, out);
         }
         if self.kept.is_none() && lines.is_empty() {
             return;
@@ -303,6 +281,34 @@ impl Dock {
         self.end_link(out);
         self.mend(out);
         self.turn_keys(out);
+    }
+
+    /// The terminal has had another size, with this many rows and columns, and has moved the kept
+    /// ones, also if it has its old size again. Of several sizes since then, this is the lowest.
+    pub fn moved(&mut self, size: (u16, u16), below: u16, out: &mut Vec<u8>) {
+        let old = std::mem::replace(&mut self.size, size);
+        // The client may not draw its picture again. So only the old lines go.
+        let screen = usize::from(self.client.alternate);
+        if let Some(first) = self.drawn[screen].filter(|row| *row != BELOW) {
+            let lines = old.0 + 1 - first;
+            self.end_link(out);
+            if self.client.alternate {
+                // They have moved up at most as far as the last row did, and can have been
+                // drawn at their old place again since then.
+                let first = first.saturating_sub(old.0.saturating_sub(size.0)).max(1);
+                self.client.erase(first, old.0, out);
+                self.drawn[screen] = None;
+            } else if old.1 == size.1 && below.saturating_add(lines) < size.0 {
+                // Whatever moves, they are still below the client's picture. Only another
+                // width wraps it anew, and without room for all of it, its cursor stops at
+                // the first row.
+                self.client.erase_under(below, out);
+                self.drawn[screen] = None;
+            }
+        }
+        for (drawn, blank) in self.drawn.iter_mut().zip(self.blank) {
+            *drawn = drawn.filter(|_| !blank).map(|_| BELOW);
+        }
     }
 
     /// Changes what stands in the last rows, or who has the keys. Of more lines than rows, the

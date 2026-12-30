@@ -1539,6 +1539,63 @@ fn whoever_closes_words_and_types_on_answers_no_other_question() {
     assert!(pane.below.drops(Key::plain(Code::Enter), pane.ms + 100));
 }
 
+// [queue.next]
+/// Whoever has turned the wheel over a question sees the next one from its first line.
+#[test]
+fn another_question_begins_at_its_first_line() {
+    let asks = |id: &str, lines: usize| {
+        let lines: Vec<_> = (1..=lines).map(|nth| format!("{id} {nth}")).collect();
+        let answers = answers(&[
+            "Remove all of them and keep no copy",
+            "Remove only what is older than a year",
+            "Move all of them to the archive first",
+            "Move only what is older than a year",
+            "Keep all of them for another month",
+            "Keep all of them for another year",
+            "Ask me again before the next release",
+        ]);
+        need(id, &lines.join("\n"), Reply::One { answers })
+    };
+    let rows = |pane: &Pane| -> Vec<String> {
+        let text = pane.text();
+        text.lines().skip(1).map(str::to_owned).collect()
+    };
+    let mut wrong = Vec::new();
+    // Without the keys, a long text needs more rows than there are. With them, many answers do.
+    for (here, lines) in [(false, 4), (true, 1)] {
+        let (first, other) = (asks("Folder", lines), asks("Shelf", lines));
+        let again = Need {
+            seen: "2".into(),
+            text: other.text.clone(),
+            ..first.clone()
+        };
+        let card = |need: &Need| {
+            let mut pane = Pane::new(60, 9, vec![need.clone()]);
+            if here {
+                assert_eq!(pane.types(CTRL_Q), []);
+            }
+            pane
+        };
+        for next in [&other, &again] {
+            let mut pane = card(&first);
+            let begins = rows(&pane);
+            let (by, col, row) = (9, 9, 2);
+            pane.points(Input::Wheel { by, col, row }, 100);
+            let turned = rows(&pane);
+            assert_ne!(turned, begins, "{here}");
+            // One that waits behind it moves nothing.
+            pane.set(vec![first.clone(), other.clone()]);
+            assert_eq!(rows(&pane), turned);
+            pane.set(vec![next.clone()]);
+            let (has, wants) = (pane.text(), card(next).text());
+            if has != wants {
+                wrong.push(format!("{here} {}\n{has}\n{wants}", next.id));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
 /// Somebody has answered the first question of a form with two.
 fn answers_the_first(needs: Vec<Need>) -> Pane {
     let mut pane = Pane::new(104, 39, needs);

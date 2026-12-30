@@ -225,9 +225,11 @@ impl Rows {
     }
 
     /// The terminal has another size than these rows were laid out for, so nobody can tell where
-    /// they are. Until the next look, a click there answers nothing.
+    /// they are. Until the next look, neither a click there nor Enter on an answer answers
+    /// anything. Words that somebody types still do.
     pub(crate) fn lost(&self) {
         let mut state = self.state();
+        state.card.lost();
         if state.above.take().is_some() {
             self.tell(&state);
         }

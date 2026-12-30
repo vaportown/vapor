@@ -112,7 +112,7 @@ impl<W: Write> Docked<W> {
             if self.dock.between() && (resized || rests || late) {
                 let had_rows = self.has_rows();
                 let below = if looks { 0 } else { rows_below_cursor(screen) };
-                self.clear(whole, below);
+                self.clear(below);
                 self.lay_out(whole, below);
                 moved = resized && (had_rows || self.has_rows());
             }
@@ -144,10 +144,10 @@ impl<W: Write> Docked<W> {
 
     /// The old lines have moved with each size that the terminal has had. In the lowest one, they
     /// came the closest to the client's cursor.
-    fn clear(&mut self, whole: TermSize, below: u16) {
-        if let Some(other) = self.other.take_if(|other| *other != whole) {
+    fn clear(&mut self, below: u16) {
+        if let Some(other) = self.other.take() {
             let size = (other.rows, other.cols);
-            self.dock.keep(size, below, &[], false, &mut self.bytes);
+            self.dock.moved(size, below, &mut self.bytes);
         }
     }
 
@@ -177,7 +177,8 @@ impl<W: Write> Docked<W> {
     /// The client gets the whole terminal, until the next [`Self::fit`].
     pub(super) fn give_back(&mut self) -> io::Result<()> {
         if let Some((whole, _)) = self.laid.take() {
-            let size = self.other.take().unwrap_or(whole);
+            let size = self.other.unwrap_or(whole);
+            self.clear(0);
             self.dock
                 .keep((size.rows, size.cols), 0, &[], false, &mut self.bytes);
         }
@@ -793,6 +794,95 @@ mod tests {
                     let given = answered(requests.try_recv().ok());
                     assert_eq!(given, follows.then(|| Given::One(n.to_string())));
                 }
+            }
+        }
+    }
+
+    // [screen.guard] [queue.person-answers]
+    #[test]
+    fn enter_gives_no_answer_while_the_terminal_has_another_size() {
+        for sizes in [&[23][..], &[20], &[30], &[20, 24], &[30, 24]] {
+            for (before, words) in [(true, false), (false, false), (true, true), (false, true)] {
+                let mut pane = Pane::new();
+                let mut requests = pane.rows.requests().unwrap();
+                pane.draw(&"line\r\n".repeat(30));
+                pane.asks("q", APART);
+                pane.turn(0);
+                pane.arrives();
+                if before {
+                    pane.key(b"\x11");
+                    pane.turn(20);
+                    pane.arrives();
+                }
+                // The window gets another size while the login changes.
+                for rows in sizes {
+                    pane.resize(*rows, WHOLE.cols);
+                    pane.switch(20);
+                }
+                if !before {
+                    pane.key(b"\x11");
+                    pane.switch(20);
+                }
+                // Somebody knows what they write, but nobody can tell which answer has the
+                // highlight.
+                pane.key(if words { b"Both" } else { b"\x1b[B" });
+                pane.switch(20);
+                pane.key(b"\r");
+                let mut given = answered(requests.try_recv().ok());
+                let on = format!("{sizes:?} {before} {words}\n{}", pane.text());
+                if !words {
+                    assert_eq!(given, None, "{on}");
+                    // It counts once the terminal has the question again.
+                    pane.turn(20);
+                    pane.arrives();
+                    pane.key(b"\r");
+                    given = answered(requests.try_recv().ok());
+                }
+                let wants = if words { "Both" } else { "1" }.to_owned();
+                let wants = if words {
+                    Given::Text(wants)
+                } else {
+                    Given::One(wants)
+                };
+                assert_eq!(given, Some(wants), "{on}");
+            }
+        }
+    }
+
+    /// tmux takes lines back from its history when it gets more rows. When it gets fewer, what
+    /// stands below the cursor goes first.
+    #[test]
+    fn the_clients_lines_stay_in_a_terminal_that_has_moved_them() {
+        for sizes in [&[30, 24, 28][..], &[30, 24], &[20, 24], &[30]] {
+            for ends in [false, true] {
+                let mut pane = Pane::new();
+                let lines: Vec<_> = (1..=60).map(|n| format!("line {n}")).collect();
+                pane.draw(&lines.join("\r\n"));
+                pane.asks("q", APART);
+                // The row with the last one of them.
+                let mut last = pane.turn(0).size.rows;
+                let mut whole = WHOLE.rows;
+                for rows in sizes.iter().copied() {
+                    *pane.whole.lock().unwrap() = TermSize { rows, ..WHOLE };
+                    pane.switch(20);
+                    last = (last + rows.saturating_sub(whole)).min(rows);
+                    whole = rows;
+                }
+                pane.terminal = VtScreen::new(whole.into(), WHOLE.cols.into(), 100);
+                let old = "\r\nan old line".repeat((whole - last).into());
+                let picture = format!("{}{old}\x1b[{last};8H", lines.join("\r\n"));
+                pane.terminal.feed(picture.as_bytes());
+                let above = if ends {
+                    pane.docked.give_back().unwrap();
+                    whole - 1
+                } else {
+                    pane.turn(20).size.rows
+                };
+                pane.arrives();
+                let at = usize::from(last.min(above));
+                let shown = pane.terminal.visible_lines();
+                assert_eq!(shown[..at], lines[60 - at..], "{sizes:?} {ends}");
+                assert!(!pane.text().contains("an old line"), "{sizes:?} {ends}");
             }
         }
     }

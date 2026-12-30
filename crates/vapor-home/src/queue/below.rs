@@ -69,7 +69,11 @@ pub struct Below {
     folded: bool,
     frame: Frame,
     targets: Targets,
+    /// The terminal has moved the rows since it got them.
+    lost: bool,
     scroll: Scroll,
+    /// The question that this was about.
+    placed: Option<(String, String)>,
     height: u16,
     /// When Enter came last, or a click.
     pressed: Option<u64>,
@@ -119,7 +123,9 @@ impl Below {
             folded: false,
             frame: Frame::empty(0),
             targets: Targets::default(),
+            lost: false,
             scroll: Scroll::default(),
+            placed: None,
             height: 0,
             pressed: None,
             tapped: None,
@@ -460,6 +466,13 @@ impl Below {
     /// The terminal has taken the rows. Only from here on can somebody have read them.
     pub fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        self.lost = false;
+    }
+
+    /// The terminal has moved the rows, and nobody can tell where to. Until it gets them anew,
+    /// nobody can see which answer has the highlight.
+    pub fn lost(&mut self) {
+        self.lost = true;
     }
 
     /// The rows from top to bottom, without anything that moves to another row.
@@ -565,6 +578,11 @@ impl Below {
             // more, until something else is asked.
             let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             self.height = rows.min(self.most()).max(self.height);
+        }
+        let stands = self.stands();
+        if self.placed != stands {
+            // Another question begins at its first line.
+            (self.placed, self.scroll) = (stands, Scroll::default());
         }
         let margins = Margins::of(self.cols);
         let scroll = &mut self.scroll;
@@ -770,8 +788,8 @@ impl Below {
         }
     }
 
-    /// The row with the highlight is in view, the terminal has had it, and it hasn't come or
-    /// changed by itself a moment ago.
+    /// The row with the highlight is in view, the terminal has it, and it hasn't come or changed
+    /// by itself a moment ago.
     fn can_enter(&self, free: bool, ms: u64) -> bool {
         let Some(at) = self.frame.target() else {
             return false;
@@ -779,7 +797,8 @@ impl Below {
         // Each letter changes the row that somebody writes in, and they know what they wrote.
         let writes = self.queue.writing || self.queue.finished().is_some();
         let hides = free && self.frame.rows[at].cut.hides();
-        !hides && (writes || self.targets.is_out()) && self.targets.steady(ms)
+        let sees = !self.lost && self.targets.is_out();
+        !hides && (writes || sees) && self.targets.steady(ms)
     }
 
     /// The wheel left the highlight behind. The arrows go on from what is in view.
