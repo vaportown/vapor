@@ -308,9 +308,8 @@ fn every_width_says_that_enter_checks_the_name_and_a_tap_there_does_it() {
         screen.input(Input::Paste("/model sonet fix it".into()), 500);
         let rows = &screen.frame().rows;
         let row = rows.iter().rfind(|row| row.key == "foot").unwrap();
-        let enter = row.spots.iter().find_map(|spot| match &spot.what {
-            What::Words(words, _) if words.as_str().ends_with("check name") => Some(spot),
-            _ => None,
+        let enter = row.spots.iter().find(|spot| {
+            matches!(&spot.what, What::Words(words, _) if words.as_str().ends_with("check name"))
         });
         let enter = enter.unwrap_or_else(|| panic!("{cols}: {row:?}"));
         assert!(enter.tap.is_some(), "{cols}");
