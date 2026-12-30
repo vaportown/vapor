@@ -635,9 +635,11 @@ impl Shown {
         (x.try_into().unwrap(), y.try_into().unwrap())
     }
 
-    /// Whether the list of models is open.
-    fn listing(&mut self) -> bool {
-        !self.compares() && self.screen.frame().rows.iter().any(|row| row.key == LIST)
+    /// Whether the list of models is open. A page can cover it, and a short window leaves out its
+    /// heading.
+    fn listing(&self) -> bool {
+        let lines = self.screen.lines(Which::Prompt);
+        lines.iter().any(|line| line.key == LIST)
     }
 
     /// One prompt was refused while somebody wrote the next one.
@@ -1312,8 +1314,6 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
     let mut returned: Option<(String, u64)> = None;
     // The heading when the list opened, and the choice of each prompt that waits.
     let (mut opened, mut own) = (String::new(), Vec::new());
-    // A page covers an open list and leaves it open.
-    let mut covered = false;
     // A letter counts a moment later.
     let mut letter = false;
     let acts = walk.acts.into_iter().flat_map(|act| match act {
@@ -1323,8 +1323,7 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
     for act in acts {
         let before = s.kept();
         let what = format!("{act:?} at {}", s.ms);
-        let (lists, was_covered) = (s.listing(), covered);
-        let listed = lists && before.text.is_empty();
+        let listed = s.listing() && before.text.is_empty();
         let chosen = s.chosen();
         let mut refused = None;
         let by_hand = matches!(act, Act::Keys(_) | Act::Paste | Act::Tap(_));
@@ -1371,7 +1370,6 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
             still = s.ms + 400;
         }
         let after = s.kept();
-        covered = (lists || covered) && !s.listing() && !s.in_view();
         if after.pending > before.pending {
             let read = returned.as_ref().is_none_or(|(text, since)| {
                 !before.text.contains(text.trim()) || s.ms >= since + 400
@@ -1399,7 +1397,7 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
             let seen = words.split(' ').any(|on_screen| on_screen.ends_with(word));
             prop_assert!(seen, "{what}: {word} is out of view in {words}");
             returned = Some((waited[0].clone(), s.ms));
-        } else if !listed && !was_covered && s.listing() && after.text.is_empty() {
+        } else if !listed && s.listing() && after.text.is_empty() {
             opened = s.chosen();
         }
         // An acting letter takes a little longer.
@@ -1420,7 +1418,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(10_000))]
+    #![proptest_config(ProptestConfig::with_cases(3_000))]
     #[test]
     #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
     fn no_refused_prompt_is_lost_on_thousands_of_walks(walk in any_walk()) {

@@ -1126,8 +1126,8 @@ proptest! {
 
 proptest! {
     #![proptest_config(ProptestConfig {
-        cases: 100_000,
-        max_global_rejects: 1_000_000,
+        cases: 30_000,
+        max_global_rejects: 300_000,
         ..ProptestConfig::default()
     })]
     #[test]

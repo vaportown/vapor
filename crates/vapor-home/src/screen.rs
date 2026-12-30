@@ -681,7 +681,7 @@ impl Screen {
     }
 
     /// The rows of a part in the column of the prompt.
-    fn lines(&self, which: Which) -> Vec<Line> {
+    pub(crate) fn lines(&self, which: Which) -> Vec<Line> {
         self.lines_in(which, &self.cx(which))
     }
 
