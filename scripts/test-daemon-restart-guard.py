@@ -61,7 +61,9 @@ case "$*" in
     case "$MANAGED_STATE" in
       unloaded) echo 'Could not find service "town.vapor.vapord" in domain for user gui' >&2; exit 113;;
       stopped) echo 'synthetic = {'; echo '  state = not running'; echo '}';;
-      *) echo 'synthetic = {'; echo "  state = running"; echo "  pid = $MANAGED_PID"; echo '}';;
+      *) echo 'synthetic = {'; echo "  state = running"; echo "  pid = $MANAGED_PID"
+        if [ -f "$RESTART_LOG.execs" ]; then echo "  execs = $(wc -l < "$RESTART_LOG.execs")"; fi
+        echo '}';;
     esac;;
   *show*) echo LoadState=loaded
     if [ "$MANAGED_STATE" = stopped ]; then echo ActiveState=inactive; echo MainPID=0
@@ -70,6 +72,9 @@ case "$*" in
     if [ -e "$SERVICE_FILE" ]; then echo "$*" >> "$RESTART_LOG"; else echo "$* without its file" >> "$RESTART_LOG"; fi
     if [ -f "$RESTART_LOG.canceled" ]; then rm "$RESTART_LOG.canceled"; exit 1; fi;;
   *restart*|*kickstart*|*start*|*bootstrap*) echo "$*" >> "$RESTART_LOG";;
+  *kill*) echo "$*" >> "$RESTART_LOG"
+    if [ -f "$RESTART_LOG.deaf" ]; then exit 1; fi
+    echo 'another program' >> "$RESTART_LOG.execs";;
   *) exit 1;;
 esac
 """)
@@ -102,6 +107,7 @@ esac
         assert (root / 'actions').exists() == allow, (allow, proc.stderr)
         assert (proc.returncode == 0) == allow, (proc.returncode, proc.stderr)
         assert all(word in proc.stderr.lower() for word in words), proc.stderr
+        return (root / 'actions').read_text().splitlines() if allow else []
 
     try:
         if mac:
@@ -160,6 +166,31 @@ esac
         routes['/v2/meta'] = (200, {'liveSessions': 0, 'runningJobs': 2})
         check(False, ('2 job',))
         check(True, ('warning',), force=True)
+        # [screen.restart] launchd refuses the first start of another release and tries again ten seconds later. It isn't
+        # asked for one when the daemon says that it can start its next release itself, and when launchd counts the
+        # programs that have run in the process. Otherwise nobody could tell whether it did.
+        service = f'gui/{os.getuid()}/town.vapor.vapord'
+        again, itself = f'kickstart -k {service}', f'kill SIGUSR2 {service}'
+        execs, deaf = root / 'actions.execs', root / 'actions.deaf'
+        able = {'liveSessions': 2, 'features': [{'name': 'restart-in-place', 'levels': []}]}
+        for says, counts, hears, calls in [
+                (able, True, True, [itself]),
+                (able, True, False, [itself, again]),
+                (able, False, True, [again]),
+                ({'liveSessions': 2}, True, True, [again])]:
+            for jobs in (0, 1):
+                execs.unlink(missing_ok=True)
+                deaf.unlink(missing_ok=True)
+                if counts:
+                    execs.write_text('the first program\n')
+                if not hears:
+                    deaf.touch()
+                routes['/v2/meta'] = (200, {**says, 'runningJobs': jobs})
+                if jobs:
+                    check(False, ('1 job',))
+                asked = check(True, ('warning',) if jobs else (), force=bool(jobs))
+                assert asked == (calls if mac else ['--user restart vapord.service']), (says, counts, hears, jobs, asked)
+        execs.unlink(missing_ok=True)
         routes['/v2/meta'] = (200, {'liveSessions': 0, 'runningJobs': 0})
         pid_override = root / 'actions.pid'
         server.replace_after_meta = pid_override
@@ -223,5 +254,5 @@ esac
     finally:
         server.shutdown()
         thread.join()
-print('Verified known and unknown activity, managed peer identity, service replacement, idempotent start, a stop that waits, and '
-      'explicit recovery.')
+print('Verified known and unknown activity, managed peer identity, service replacement, a restart in place, idempotent start, '
+      'a stop that waits, and explicit recovery.')
