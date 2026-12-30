@@ -205,9 +205,11 @@ pub struct PrView {
     /// GitHub can clear autoMergeRequest when the merge queue takes over.
     #[serde(default)]
     pub in_merge_queue: bool,
-    /// The pull request has merge conflicts with its base branch (`CONFLICTING` or `DIRTY`).
+    /// Whether the branch has merge conflicts with its base. `None` while GitHub works it
+    /// out, which it does again each time the base moves: that cannot clear a conflict on
+    /// the same commit and base.
     #[serde(default)]
-    pub conflicting: bool,
+    pub conflicting: Option<bool>,
     /// An Actions run needs attention before GitHub publishes its checks.
     #[serde(default)]
     /// A missing read cannot clear a hold on the same commit and base.
@@ -423,8 +425,8 @@ pub enum LineFate {
     /// True as the landing stands, and the newest such line of its landing: type it.
     Type,
     /// The step that sent it is not stored yet, an unsettled poll cannot confirm a
-    /// queued retry result, or it is about a check that asked for action and no check
-    /// asks at the moment. Leave it queued for a later ask.
+    /// queued retry result or a conflict, or it is about a check that asked for action
+    /// and no check asks at the moment. Leave it queued for a later ask.
     Wait,
     /// True, and a newer true line of the same landing says more. Never typed.
     Superseded,
@@ -452,11 +454,13 @@ pub enum LandingNow<'a> {
 /// merged with that failure still present on the merged commit (the failure is
 /// then the one report of a check that failed on the merged commit), or ended
 /// on it when 24 hours passed. A pre-merge failure that was rerun and passed
-/// before the merge is stale. A refused merge names
-/// the head commit of a landing that is `checking`, or that ended on it when 24
-/// hours passed. Every other line was sent by a step the state records. Of the
-/// lines that are true, only the newest is typed: a merge says more than a
-/// refused merge before it, and a failure after the merge says more than the
+/// before the merge is stale. A refused merge names the head commit of a
+/// landing that is `checking`, or that ended on it when 24 hours passed. A
+/// conflict names the head commit too, and was GitHub's last answer on it.
+/// While GitHub works out again whether the branch merges, a line that names
+/// the conflict waits. Every other line was sent by a step the state records.
+/// Of the lines that are true, only the newest is typed: a merge says more than
+/// a refused merge before it, and a failure after the merge says more than the
 /// merge. A failure on the merged commit is the exception: the merge does not
 /// say it, so both are typed. A check that asks for action and a held workflow are
 /// two more: no other line says either, so each is typed beside the newest of the
@@ -522,7 +526,8 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                             let current = on_head(sha)
                                 && state.phase == LandingPhase::Failed
                                 && state.rerun_notice.as_deref() == Some(*key);
-                            if current && unsettled {
+                            let conflict = state.detail.starts_with(RERUN_CONFLICT);
+                            if current && (unsettled || (conflict && state.conflict_unsettled)) {
                                 return LineFate::Wait;
                             }
                             current
@@ -552,10 +557,19 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                             watched
                         }
                         Some(Line::Conflicting { sha }) => {
-                            on_head(sha)
-                                && ((state.phase == LandingPhase::Checking
-                                    && state.detail == CONFLICTING)
-                                    || timed_out)
+                            // A failed status that has yet to settle leaves the phase of a
+                            // merge that was queued before the conflict came back.
+                            let watched = matches!(
+                                state.phase,
+                                LandingPhase::Checking | LandingPhase::Merging
+                            );
+                            let current = on_head(sha) && watched && state.conflict_known();
+                            if current && state.conflict_unsettled {
+                                return LineFate::Wait;
+                            }
+                            // A landing that an earlier daemon ended records no answer.
+                            current
+                                || (on_head(sha) && timed_out && state.conflicting != Some(false))
                         }
                         _ => true,
                     };
@@ -707,6 +721,14 @@ pub struct LandingState {
     /// The latest workflow result on this commit and base.
     #[serde(default)]
     workflow_held: bool,
+    /// Whether GitHub's last answer on this commit and base was a conflict. `None` before
+    /// the first poll and in a state an earlier daemon stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflicting: Option<bool>,
+    /// The latest poll found GitHub working that out again, so it did not confirm the
+    /// conflict.
+    #[serde(default)]
+    conflict_unsettled: bool,
     /// When the head appeared or a held workflow resumed.
     #[serde(default)]
     pub sha_since: u64,
@@ -800,6 +822,8 @@ impl LandingState {
             merge_commit: None,
             sha_since: now,
             workflow_held: false,
+            conflicting: None,
+            conflict_unsettled: false,
             checks_passed: 0,
             checks_total: 0,
             merge_checks_pending: false,
@@ -850,10 +874,30 @@ impl LandingState {
             && !(self.checks_total > 0 && self.checks_passed == self.checks_total)
     }
 
+    /// Whether a line on this commit said that the failed check passed on retry.
+    fn told_passed(&self) -> bool {
+        let passed = format!("rerun/{}/passed/", self.head_sha);
+        self.notified.iter().any(|key| key.starts_with(&passed))
+    }
+
     /// Whether the landing was cancelled and waits for [`Observation::Recall`].
     #[must_use]
     pub fn recalling(&self) -> bool {
         self.recalling
+    }
+
+    /// Whether the landing keeps a conflict that the latest poll did not confirm, since
+    /// GitHub works out again whether the branch merges.
+    #[must_use]
+    pub fn conflict_unsettled(&self) -> bool {
+        self.conflict_unsettled
+    }
+
+    /// Whether GitHub's last answer on this commit and base was a conflict. An earlier
+    /// daemon recorded that in the detail alone.
+    fn conflict_known(&self) -> bool {
+        self.conflicting
+            .unwrap_or_else(|| self.detail.starts_with(CONFLICTING))
     }
 
     /// Whether this landing is on `sha` or previously observed `sha`.
@@ -1016,6 +1060,8 @@ impl LandingState {
         self.head_sha = sha;
         self.sha_since = now;
         self.workflow_held = false;
+        self.conflicting = None;
+        self.conflict_unsettled = false;
         self.required_seen.clear();
         self.required_ready = false;
         self.stable = None;
@@ -1096,6 +1142,10 @@ impl LandingState {
             }
             PrState::Closed | PrState::Open => {}
         }
+        // Even the poll that ends the watch settles whether a queued conflict line is true.
+        let conflicting = pr.conflicting.unwrap_or_else(|| self.conflict_known());
+        self.conflict_unsettled = conflicting && pr.conflicting.is_none();
+        self.conflicting = Some(conflicting);
         // The forge said merged before and says otherwise: keep what was reported
         // and let the advisory limit end it.
         if self.expire(now, out) || self.phase == LandingPhase::Advisory {
@@ -1117,7 +1167,7 @@ impl LandingState {
             self.detail = match failure {
                 Some(check) => failure_detail(check, checks),
                 None if asked => self.request_detail(),
-                None => self.rerun_detail(checks, pr.conflicting).to_owned(),
+                None => self.rerun_detail(checks, conflicting).to_owned(),
             };
             self.report_rerun(checks, failure, out);
             if asked {
@@ -1145,13 +1195,15 @@ impl LandingState {
         }
         self.unconfirmed_failure = false;
 
-        if pr.conflicting {
+        if conflicting {
             self.stable = None;
             self.required_ready = false;
             self.phase = LandingPhase::Checking;
             self.detail = CONFLICTING.to_owned();
-            let key = self.head_notice(NotifyKind::Conflicting);
-            self.notify(key, NotifyKind::Conflicting, out);
+            if !self.conflict_unsettled {
+                let key = self.head_notice(NotifyKind::Conflicting);
+                self.notify(key, NotifyKind::Conflicting, out);
+            }
             return;
         }
 
@@ -1392,25 +1444,20 @@ impl LandingState {
         let since = self.record_merge(now, out);
         self.merge_checks_pending = false;
         if let Some(check) = worst(checks) {
-            // A failure the session already heard about is not reported again, unless the
-            // earlier failure on this head cleared before merge and a check failed later.
-            let heard = self.head_notice(NotifyKind::Failed);
-            let already_failed = self.failed_check.is_some() && self.notified.contains(&heard);
-            let told = !already_failed
-                && self.notify_failure(
-                    ADVISORY_FAILED_KEY.to_owned(),
-                    NotifyKind::AdvisoryFailed,
-                    check,
-                    out,
-                );
-            if !told {
-                self.failed_check = Some(check.clone());
+            // While the failed check the session heard about on this head still fails, that
+            // line says enough. Any other failure is news, and so is one after a line said
+            // that the check passed.
+            let still = self.failed_check.as_ref().is_some_and(|told| {
+                checks.iter().any(|c| {
+                    c.bucket.failed() && c.name == told.name && c.workflow == told.workflow
+                })
+            });
+            if still && !self.told_passed() {
+                return self.finish(LandingPhase::Merged, "", out);
             }
-            let detail = if told {
-                format!("{} failed after the merge", label(&check.name))
-            } else {
-                String::new()
-            };
+            let key = ADVISORY_FAILED_KEY.to_owned();
+            self.notify_failure(key, NotifyKind::AdvisoryFailed, check, out);
+            let detail = format!("{} failed on the merged commit", label(&check.name));
             return self.finish(LandingPhase::Merged, &detail, out);
         }
         // No check is failing on the merged commit, so any earlier failure on this head
@@ -1708,11 +1755,15 @@ pub fn verify_step(
         _ => None,
     };
     let failing = poll.is_some_and(|(_, checks)| checks.iter().any(|c| c.bucket.failed()));
+    // Without an answer, the last one on the same commit and base stands.
+    let same = |pr: &PrView| before.head_sha == pr.head_sha && before.base_ref == pr.base_ref;
     let held = poll.is_some_and(|(pr, _)| {
-        let known = before.head_sha == pr.head_sha
-            && before.base_ref == pr.base_ref
-            && before.workflow_held;
-        pr.action_required.unwrap_or(known)
+        pr.action_required
+            .unwrap_or(same(pr) && before.workflow_held)
+    });
+    let conflicts = poll.is_some_and(|(pr, _)| {
+        pr.conflicting
+            .unwrap_or(same(pr) && before.conflict_known())
     });
     let requests = || {
         poll.into_iter()
@@ -1754,7 +1805,7 @@ pub fn verify_step(
                     || pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL))
                     || pr.auto_merge
                     || pr.in_merge_queue
-                    || pr.conflicting
+                    || conflicts
                 {
                     return Err("a merge was queued for a pull request that takes none".into());
                 }
@@ -1821,6 +1872,7 @@ pub fn verify_step(
                     }
                     NotifyKind::NoChecks => {
                         after.phase == LandingPhase::Abandoned
+                            && !conflicts
                             && poll.is_some_and(|(_, checks)| checks.is_empty())
                     }
                     NotifyKind::MergeFailed => matches!(seen, Observation::MergeFailed { .. }),
@@ -1842,8 +1894,9 @@ pub fn verify_step(
                     }
                     NotifyKind::Conflicting => {
                         after.phase == Checking
-                            && poll
-                                .is_some_and(|(pr, _)| pr.state == PrState::Open && pr.conflicting)
+                            && poll.is_some_and(|(pr, _)| {
+                                pr.state == PrState::Open && pr.conflicting == Some(true)
+                            })
                     }
                 };
                 if !fits {
@@ -1952,13 +2005,30 @@ pub fn verify_step(
         && !pr.head_sha.is_empty()
         && !before.recalling
         && !failing
-        && (after.phase == Failed || (matches!(after.phase, Checking | Merging) && !pr.conflicting))
+        && (after.phase == Failed || (matches!(after.phase, Checking | Merging) && !conflicts))
         && requests().any(|c| !after.asked.contains(&c.name))
     {
         return Err("a check asks for action and the session did not hear of it".into());
     }
     if poll.is_none() && after.phase == Merging && before.phase != Merging {
         return Err("merging was entered without a poll".into());
+    }
+    // A check that fails on the merged commit has a line of its own, unless the last the
+    // session heard is that this same check failed.
+    if let Some((pr, _)) = poll
+        && pr.state == PrState::Merged
+        && pr.head_sha == after.head_sha
+        && after.phase == Merged
+        && failing
+        && !after.notified.contains(ADVISORY_FAILED_KEY)
+        && (before.told_passed()
+            || !before.failed_check.as_ref().is_some_and(|told| {
+                after.failed_check.as_ref().is_some_and(|c| {
+                    c.bucket.failed() && c.name == told.name && c.workflow == told.workflow
+                })
+            }))
+    {
+        return Err("a merged commit fails a check that no message names".into());
     }
     if !before.notified.is_subset(&after.notified) {
         return Err("a sent message was forgotten".into());
@@ -2003,7 +2073,7 @@ mod tests {
             labels: Vec::new(),
             auto_merge: false,
             in_merge_queue: false,
-            conflicting: false,
+            conflicting: Some(false),
             action_required: Some(false),
             review: None,
         }
@@ -3068,7 +3138,7 @@ mod tests {
         );
         assert_eq!(
             (s.phase, s.detail.as_str()),
-            (Merged, "docs failed after the merge")
+            (Merged, "docs failed on the merged commit")
         );
 
         // Three hours: merged, by a poll or while the forge cannot be read.
@@ -3121,6 +3191,90 @@ mod tests {
             [notify("merged", NotifyKind::Merged), Effect::Stop]
         );
         assert_eq!((s.phase, s.detail.as_str()), (Merged, ""));
+    }
+
+    // [land.commit] The line about a failed check covers the merge while that check fails
+    // on the merged commit. Another check that fails there is news.
+    #[test]
+    fn a_merge_names_a_check_that_fails_on_its_commit() {
+        use LineFate::{Stale, Superseded, Type};
+        let failed = format!("failed/{A}");
+        let lines = [failed.as_str(), MERGED_KEY, ADVISORY_FAILED_KEY];
+        let nightly = Check {
+            workflow: "Nightly".into(),
+            ..check("lint", Bucket::Fail)
+        };
+        let merged = |checks: &[Check]| {
+            let mut s = new();
+            let before = [
+                check("lint", Bucket::Fail),
+                check("deploy", Bucket::Pending),
+            ];
+            assert_eq!(go(&mut s, poll(open(A), &before, &[]), 1_010).len(), 2);
+            let pr = PrView {
+                state: PrState::Merged,
+                ..open(A)
+            };
+            let effects = go(&mut s, poll(pr, checks, &[]), 1_030);
+            (s, effects)
+        };
+        let told = notify(MERGED_KEY, NotifyKind::Merged);
+        for (lint, fails) in [
+            (Bucket::Pass, check("deploy", Bucket::Fail)),
+            (Bucket::Pending, check("deploy", Bucket::Fail)),
+            (Bucket::Pass, nightly),
+        ] {
+            let (s, effects) = merged(&[check("lint", lint), fails.clone()]);
+            let log = Effect::FetchLog {
+                check: fails.clone(),
+            };
+            let news = notify(ADVISORY_FAILED_KEY, NotifyKind::AdvisoryFailed);
+            assert_eq!(effects, [told.clone(), log, news, Effect::Stop]);
+            let detail = format!("{} failed on the merged commit", fails.name);
+            assert_eq!((s.phase, &s.detail), (Merged, &detail));
+            assert_eq!(
+                judge_lines(&lines, LandingNow::Stored(&s)),
+                [Stale, Superseded, Type]
+            );
+        }
+
+        // A line said that the retry passed, so the check's next failure is news. After a
+        // retry that failed too, or on a commit whose failure was told, it is not.
+        let lint = |bucket, job| Check {
+            link: JOB.replace("22", job),
+            ..check("lint", bucket)
+        };
+        for (retry, head, last, news) in [
+            (Bucket::Pass, A, Bucket::Pending, true),
+            (Bucket::Fail, A, Bucket::Pending, false),
+            (Bucket::Pass, B, Bucket::Fail, false),
+        ] {
+            let mut s = new();
+            for (sha, seen, now) in [
+                (A, lint(Bucket::Fail, "22"), 1_010),
+                (A, lint(retry, "23"), 1_030),
+                (head, lint(last, "24"), 1_050),
+            ] {
+                go(&mut s, poll(open(sha), &[seen], &[]), now);
+            }
+            let pr = PrView {
+                state: PrState::Merged,
+                ..open(head)
+            };
+            let effects = go(&mut s, poll(pr, &[lint(Bucket::Fail, "24")], &[]), 1_070);
+            let line = notify(ADVISORY_FAILED_KEY, NotifyKind::AdvisoryFailed);
+            assert_eq!(effects.contains(&line), news, "{retry:?} {head}");
+        }
+
+        // The check that the session heard about still fails, though another one sorts first.
+        let checks = [check("deploy", Bucket::Fail), check("lint", Bucket::Fail)];
+        let (s, effects) = merged(&checks);
+        assert_eq!(effects, [told, Effect::Stop]);
+        assert_eq!(s.failed_check.as_ref(), Some(&checks[1]));
+        assert_eq!(
+            judge_lines(&lines[..2], LandingNow::Stored(&s)),
+            [Type, Type]
+        );
     }
 
     #[test]
@@ -3495,6 +3649,60 @@ mod tests {
         assert!(verify_step(&before, &passing, &told, &effects).is_err());
         told.asked.clear();
         assert!(verify_step(&before, &asking, &told, &[]).is_err());
+
+        // Until GitHub answers that the branch merges, a conflict holds the merge and keeps
+        // a watch without checks. Only an answer that confirms it is announced.
+        let build = [check("build", Bucket::Pass)];
+        let mut known = before.clone();
+        step(&mut known, answer(Some(true), &build), 1_010);
+        let mut unsaid = known.clone();
+        unsaid.notified.clear();
+        let mut merging = known.clone();
+        merging.phase = Merging;
+        let mut ended = known.clone();
+        ended.phase = Abandoned;
+        ended.notified.insert(NO_CHECKS_KEY.into());
+        let end = [notify(NO_CHECKS_KEY, NotifyKind::NoChecks), Effect::Stop];
+        let say = [notify(&format!("conflicting/{A}"), NotifyKind::Conflicting)];
+        for (conflicting, fits) in [
+            (None, [false, false, false]),
+            (Some(false), [true, true, false]),
+            (Some(true), [false, false, true]),
+        ] {
+            let seen = answer(conflicting, &build);
+            let checked = [
+                verify_step(&known, &seen, &merging, &[queue(A)]),
+                verify_step(&known, &answer(conflicting, &[]), &ended, &end),
+                verify_step(&unsaid, &seen, &known, &say),
+            ];
+            assert_eq!(checked.map(|step| step.is_ok()), fits, "{conflicting:?}");
+        }
+
+        // A check that fails on the merged commit is named, unless the last the session
+        // heard is that it failed.
+        let checks = |lint, deploy| [check("lint", lint), check("deploy", deploy)];
+        let mut failed = before.clone();
+        let first = poll(open(A), &checks(Bucket::Fail, Bucket::Pending), &[]);
+        step(&mut failed, first, 1_010);
+        let mut passed = failed.clone();
+        passed.notified.insert(format!("rerun/{A}/passed/11/23/0"));
+        let unnamed = "a merged commit fails a check that no message names";
+        for (heard, lint, deploy, silent) in [
+            (&failed, Bucket::Fail, Bucket::Fail, Ok(())),
+            (&failed, Bucket::Pass, Bucket::Fail, Err(unnamed.to_owned())),
+            (&passed, Bucket::Fail, Bucket::Pass, Err(unnamed.to_owned())),
+        ] {
+            let pr = PrView {
+                state: PrState::Merged,
+                ..open(A)
+            };
+            let seen = poll(pr, &checks(lint, deploy), &[]);
+            let mut after = heard.clone();
+            step(&mut after, seen.clone(), 1_030);
+            after.notified.remove(ADVISORY_FAILED_KEY);
+            let effects = [notify(MERGED_KEY, NotifyKind::Merged), Effect::Stop];
+            assert_eq!(verify_step(heard, &seen, &after, &effects), silent);
+        }
     }
 
     #[test]
@@ -3893,7 +4101,7 @@ mod tests {
         let told = [notify(&request, NotifyKind::CheckAction)];
         let mut s = new();
         let conflict = PrView {
-            conflicting: true,
+            conflicting: Some(true),
             ..open(A)
         };
         let alone = std::slice::from_ref(&asks);
@@ -4013,13 +4221,13 @@ mod tests {
         );
     }
 
-    // [land.commit] While GitHub works out whether a branch merges, a poll can miss the
-    // conflict and report the held workflow instead. Neither line is sent twice.
+    // [land.commit] A base that moves can end a conflict for a while. A poll then reports
+    // the held workflow instead. Neither line is sent twice.
     #[test]
     fn a_held_workflow_hides_no_other_line() {
         use LineFate::Type;
         let fork = |conflicting, held| PrView {
-            conflicting,
+            conflicting: Some(conflicting),
             action_required: Some(held),
             ..open(A)
         };
@@ -4204,12 +4412,235 @@ mod tests {
         assert_eq!(s.phase, Checking);
     }
 
+    // [land.commit] The first read of a fork's workflow runs can fail. That says nothing about
+    // them, and the session hears of a held workflow from the first poll that reads them.
+    #[test]
+    fn a_held_workflow_is_told_once_its_runs_can_be_read() {
+        let fork = |action_required| PrView {
+            action_required,
+            ..open(A)
+        };
+        for checks in [vec![], vec![status("DCO", Bucket::Pending)]] {
+            let mut s = new();
+            for now in [1_010, 1_030] {
+                assert!(go(&mut s, poll(fork(None), &checks, &[]), now).is_empty());
+                assert_ne!(s.detail, WORKFLOW_ACTION);
+            }
+            let told = go(&mut s, poll(fork(Some(true)), &checks, &[]), 1_050);
+            let key = format!("workflow_action/{A}");
+            assert_eq!(told, [notify(&key, NotifyKind::WorkflowAction)]);
+            assert_eq!(s.detail, WORKFLOW_ACTION);
+        }
+    }
+
+    /// A poll with GitHub's answer about conflicts, or none while it works them out.
+    fn answer(conflicting: Option<bool>, checks: &[Check]) -> Observation {
+        let pr = PrView {
+            conflicting,
+            ..open(A)
+        };
+        poll(pr, checks, &[])
+    }
+
+    /// What becomes of the queued line about a conflict of commit `A`.
+    fn conflict_line(state: &LandingState) -> LineFate {
+        let key = format!("conflicting/{A}");
+        judge_lines(&[&key], LandingNow::Stored(state))[0]
+    }
+
+    // [land.commit] GitHub works out again whether a branch merges each time its base
+    // moves. Until it answers, the conflict stands and the line about it waits.
+    #[test]
+    fn a_conflict_stands_until_github_answers_again() {
+        use LineFate::{Stale, Type, Wait};
+        let told = [notify(&format!("conflicting/{A}"), NotifyKind::Conflicting)];
+        let passed = [check("build", Bucket::Pass)];
+        for checks in [&passed[..], &[]] {
+            let mut s = new();
+            assert_eq!(go(&mut s, answer(Some(true), checks), 1_010), told);
+            // No merge is requested, and the watch does not end for want of checks.
+            for now in [1_030, 1_050, 1_050 + NO_CHECKS_SECS] {
+                assert!(go(&mut s, answer(None, checks), now).is_empty());
+                s = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+                assert_eq!((s.phase, s.detail.as_str()), (Checking, CONFLICTING));
+                assert!(s.conflict_unsettled());
+                assert_eq!(conflict_line(&s), Wait);
+            }
+            let mut confirmed = s.clone();
+            assert!(go(&mut confirmed, answer(Some(true), checks), 1_370).is_empty());
+            assert_eq!(conflict_line(&confirmed), Type);
+            go(&mut s, answer(Some(false), checks), 1_370);
+            assert_eq!(conflict_line(&s), Stale);
+            // With no conflict known, a poll without an answer holds nothing back.
+            if !checks.is_empty() {
+                assert_eq!(go(&mut s, answer(None, checks), 1_390), [queue(A)]);
+            }
+        }
+    }
+
+    // [land.commit]
+    #[test]
+    fn a_conflict_belongs_to_its_commit_and_its_base() {
+        let passed = [check("build", Bucket::Pass)];
+        for (sha, base) in [(B, "main"), (A, "release")] {
+            let mut s = new();
+            go(&mut s, answer(Some(true), &passed), 1_010);
+            let next = PrView {
+                base_ref: base.into(),
+                conflicting: None,
+                ..open(sha)
+            };
+            let effects = go(&mut s, poll(next, &passed, &["build"]), 1_030);
+            assert_eq!(effects, [queue(sha)]);
+            assert!(!s.conflict_unsettled() && s.detail.is_empty());
+            assert_eq!(conflict_line(&s), LineFate::Stale);
+        }
+    }
+
+    // [land.commit] The line about a passed retry names the conflict, so it waits too.
+    #[test]
+    fn a_passed_retry_waits_to_name_a_conflict() {
+        use LineFate::{Type, Wait};
+        let mut s = new();
+        go(
+            &mut s,
+            answer(Some(false), &[check("build", Bucket::Fail)]),
+            1_010,
+        );
+        let passed = [Check {
+            link: JOB.replace("22", "23"),
+            ..check("build", Bucket::Pass)
+        }];
+        let told = go(&mut s, answer(Some(true), &passed), 1_030);
+        let [
+            Effect::Notify {
+                key,
+                kind: NotifyKind::Rerun,
+            },
+        ] = &told[..]
+        else {
+            panic!("{told:?}");
+        };
+        let line = |s: &LandingState| judge_lines(&[key], LandingNow::Stored(s))[0];
+        assert_eq!((s.detail.as_str(), line(&s)), (RERUN_CONFLICT, Type));
+        for (now, conflicting, detail, fate) in [
+            (1_050, None, RERUN_CONFLICT, Wait),
+            (1_070, Some(true), RERUN_CONFLICT, Type),
+            (1_090, None, RERUN_CONFLICT, Wait),
+            (1_110, Some(false), RERUN_PASSED, Type),
+            (1_130, None, RERUN_PASSED, Type),
+        ] {
+            assert!(go(&mut s, answer(conflicting, &passed), now).is_empty());
+            assert_eq!((s.detail.as_str(), line(&s)), (detail, fate), "{now}");
+        }
+
+        // The line about a retry that failed does not name the conflict.
+        let failed = [Check {
+            link: JOB.replace("22", "24"),
+            ..check("build", Bucket::Fail)
+        }];
+        let told = go(&mut s, answer(Some(true), &failed), 1_150);
+        let [Effect::Notify { key, .. }] = &told[..] else {
+            panic!("{told:?}");
+        };
+        assert!(go(&mut s, answer(None, &failed), 1_170).is_empty());
+        assert!(s.conflict_unsettled());
+        assert_eq!(judge_lines(&[key], LandingNow::Stored(&s)), [Type]);
+    }
+
+    // [land.commit] A status can fail on one poll and pass on the next. Neither poll says
+    // that the branch merges.
+    #[test]
+    fn a_status_that_fails_once_does_not_end_a_conflict() {
+        use LineFate::{Stale, Type, Wait};
+        let told = [notify(&format!("conflicting/{A}"), NotifyKind::Conflicting)];
+        let failed = [status("deploy", Bucket::Fail)];
+        let passed = [status("deploy", Bucket::Pass)];
+        let mut s = new();
+        assert_eq!(go(&mut s, answer(Some(true), &passed), 1_010), told);
+        assert!(go(&mut s, answer(Some(true), &failed), 1_030).is_empty());
+        assert_eq!(conflict_line(&s), Type);
+        assert!(go(&mut s, answer(None, &passed), 1_050).is_empty());
+        assert_eq!((s.detail.as_str(), conflict_line(&s)), (CONFLICTING, Wait));
+
+        // A conflict first seen beside that status is news once GitHub confirms it.
+        let mut s = new();
+        assert!(go(&mut s, answer(Some(true), &failed), 1_010).is_empty());
+        assert!(go(&mut s, answer(None, &passed), 1_030).is_empty());
+        assert_eq!(s.detail, CONFLICTING);
+        assert_eq!(go(&mut s, answer(Some(true), &passed), 1_050), told);
+
+        // Nor does it end one that came back while the pull request was in a merge queue.
+        let queued = PrView {
+            in_merge_queue: true,
+            conflicting: Some(false),
+            ..open(A)
+        };
+        let mut s = new();
+        for (seen, now, fate) in [
+            (answer(Some(true), &passed), 1_010, Type),
+            (poll(queued, &passed, &[]), 1_030, Stale),
+            (answer(Some(true), &failed), 1_050, Type),
+            (answer(None, &failed[..0]), 1_070, Wait),
+        ] {
+            go(&mut s, seen, now);
+            assert_eq!(conflict_line(&s), fate, "{now}");
+        }
+    }
+
+    // [land.commit] A watch that ends after 24 hours reports the conflict it last knew.
+    #[test]
+    fn a_watch_that_times_out_drops_a_conflict_only_if_the_branch_merges() {
+        use LineFate::{Stale, Type};
+        for (last, fate) in [
+            (Observation::ForgeError, Type),
+            (answer(Some(true), &[]), Type),
+            (answer(None, &[]), Type),
+            (answer(Some(false), &[]), Stale),
+        ] {
+            let mut s = new();
+            go(&mut s, answer(Some(true), &[]), 1_010);
+            go(&mut s, last.clone(), 1_001 + MAX_AGE_SECS);
+            assert!(s.timed_out());
+            assert_eq!(conflict_line(&s), fate, "{last:?}");
+        }
+    }
+
+    // [land.commit] An earlier daemon recorded a conflict in the detail alone.
+    #[test]
+    fn a_conflict_that_an_earlier_daemon_stored_stands_too() {
+        use LineFate::{Stale, Type, Wait};
+        let earlier = |state: &LandingState, detail: &str| {
+            let mut stored = serde_json::to_value(state).unwrap();
+            let fields = stored.as_object_mut().unwrap();
+            assert!(fields.remove("conflicting").is_some());
+            assert!(fields.remove("conflict_unsettled").is_some());
+            fields["detail"] = detail.into();
+            serde_json::from_value::<LandingState>(stored).unwrap()
+        };
+        let mut first = new();
+        go(&mut first, answer(Some(true), &[]), 1_010);
+        for detail in [
+            CONFLICTING,
+            "has merge conflicts; no live session to message",
+        ] {
+            let mut s = earlier(&first, detail);
+            assert_eq!(conflict_line(&s), Type);
+            assert!(go(&mut s, answer(None, &[]), 1_010 + NO_CHECKS_SECS).is_empty());
+            assert_eq!((s.detail.as_str(), conflict_line(&s)), (CONFLICTING, Wait));
+            go(&mut s, answer(Some(false), &[]), 1_400);
+            assert_eq!(conflict_line(&s), Stale);
+        }
+        go(&mut first, Observation::ForgeError, 1_001 + MAX_AGE_SECS);
+        assert_eq!(conflict_line(&earlier(&first, TIMED_OUT)), Type);
+    }
+
     #[test]
     fn a_conflicting_pull_request_notifies_once_without_merging_or_abandoning() {
         use LineFate::{Stale, Type};
         let mut s = new();
         let conflicting = PrView {
-            conflicting: true,
+            conflicting: Some(true),
             ..open(A)
         };
         let key = format!("conflicting/{A}");

@@ -187,7 +187,7 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
         labels: Vec::new(),
         auto_merge: false,
         in_merge_queue: false,
-        conflicting: false,
+        conflicting: Some(false),
         action_required: Some(false),
         review: None,
     };
@@ -229,12 +229,12 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
             line(Checking, 0, 2),
         ),
         (
-            |pull| pull.conflicting = true,
+            |pull| pull.conflicting = Some(true),
             [Pass, Pending],
             line(Conflicting, 1, 2),
         ),
         (
-            |pull| pull.conflicting = false,
+            |pull| pull.conflicting = Some(false),
             [Pass, Pending],
             line(Checking, 1, 2),
         ),

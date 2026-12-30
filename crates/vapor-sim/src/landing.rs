@@ -278,7 +278,7 @@ impl Forge {
             },
             auto_merge: self.auto_merge.is_some(),
             in_merge_queue: false,
-            conflicting: false,
+            conflicting: Some(false),
             action_required: Some(false),
             review: self.review,
         }
@@ -816,7 +816,7 @@ fn pushing_b_then_restoring_a_cannot_merge_a_on_bs_checks() {
         labels: vec![],
         auto_merge: false,
         in_merge_queue: false,
-        conflicting: false,
+        conflicting: Some(false),
         action_required: Some(false),
         review: None,
     };
@@ -860,7 +860,7 @@ fn a_persons_replacement_auto_merge_survives_cancellation() {
         labels: vec![],
         auto_merge: false,
         in_merge_queue: false,
-        conflicting: false,
+        conflicting: Some(false),
         action_required: Some(false),
         review: None,
     };

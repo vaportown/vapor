@@ -58,7 +58,7 @@ fn arb_pr() -> impl Strategy<Value = PrView> {
         prop_oneof![8 => Just(None), 1 => Just(Some("hold")), 1 => Just(Some("bug"))],
         prop::bool::weighted(0.15),
         prop::bool::weighted(0.1),
-        prop::bool::weighted(0.1),
+        prop_oneof![8 => Just(Some(false)), 1 => Just(Some(true)), 1 => Just(None)],
         prop_oneof![8 => Just(Some(false)), 1 => Just(Some(true)), 1 => Just(None)],
         prop_oneof![8 => Just(None), 1 => Just(Some(ReviewBlock::ChangesRequested)), 1 => Just(Some(ReviewBlock::Required))],
     )
@@ -136,7 +136,12 @@ fn asking(seen: &Observation) -> bool {
         if checks.iter().any(|c| c.bucket == Bucket::ActionRequired))
 }
 
-fn can_wait(state: &LandingState, key: &str) -> bool {
+/// Whether the landing still watches an open pull request without a failed check.
+fn watched(state: &LandingState) -> bool {
+    matches!(state.phase, LandingPhase::Checking | LandingPhase::Merging)
+}
+
+fn can_wait(state: &LandingState, known: &Answers, key: &str) -> bool {
     !state.phase.is_final()
         && (!state.notified(key)
             || match Line::parse(key) {
@@ -148,7 +153,12 @@ fn can_wait(state: &LandingState, key: &str) -> bool {
                                 state.detail.as_str(),
                                 vapor_core::landing::RERUN_INCOMPLETE
                                     | vapor_core::landing::RERUN_PENDING
-                            ))
+                            )
+                            || (state.detail == vapor_core::landing::RERUN_CONFLICT
+                                && !known.settled))
+                }
+                Some(Line::Conflicting { sha }) => {
+                    sha == state.head_sha && watched(state) && known.conflict && !known.settled
                 }
                 Some(Line::CheckAction { sha }) => {
                     sha == state.head_sha
@@ -159,14 +169,19 @@ fn can_wait(state: &LandingState, key: &str) -> bool {
             })
 }
 
-/// Whether GitHub held a workflow of the stored head commit when its runs could last be read.
+/// GitHub's last answers about the stored head commit.
 #[derive(Clone, Default)]
-struct Held {
+struct Answers {
     head: String,
+    /// It held a workflow of the commit.
     held: bool,
+    /// The branch had merge conflicts.
+    conflict: bool,
+    /// The latest poll had an answer about conflicts.
+    settled: bool,
 }
 
-impl Held {
+impl Answers {
     fn see(&mut self, seen: &Observation) {
         let Observation::Poll { pr, .. } = seen else {
             return;
@@ -175,10 +190,15 @@ impl Held {
             return;
         }
         if pr.head_sha != self.head {
-            self.head.clone_from(&pr.head_sha);
-            self.held = false;
+            let head = pr.head_sha.clone();
+            *self = Self {
+                head,
+                ..Self::default()
+            };
         }
         self.held = pr.action_required.unwrap_or(self.held);
+        self.conflict = pr.conflicting.unwrap_or(self.conflict);
+        self.settled = pr.conflicting.is_some();
     }
 }
 
@@ -392,7 +412,9 @@ proptest! {
     /// tells the session so, and a failure that stays true on the final head is
     /// typed in the end. A check that asks for action once more is no news, so the line
     /// about it is dropped only when its commit, its base, or the watch is over. The line
-    /// about a held workflow is also dropped when the hold ends or a check fails.
+    /// about a held workflow is also dropped when the hold ends or a check fails. The line
+    /// about a conflict is typed only when the latest poll confirms the conflict, and it is
+    /// also dropped when GitHub answers that the branch merges.
     #[test]
     fn a_line_is_typed_only_while_it_is_true_and_a_merge_always_reaches_the_session(
         run in prop::collection::vec(
@@ -408,9 +430,9 @@ proptest! {
         let mut typed: Vec<String> = Vec::new();
         // The head commits in the order the stored state took them.
         let mut heads: Vec<String> = Vec::new();
-        let mut runs = Held::default();
+        let mut known = Answers::default();
         let ask = |state: &LandingState,
-                       held: bool,
+                       known: &Answers,
                        queued: &mut Vec<String>,
                        typed: &mut Vec<String>|
          -> Result<(), TestCaseError> {
@@ -437,7 +459,9 @@ proptest! {
             let mut done = Vec::new();
             for (key, fate) in waiting.iter().zip(&fates) {
                 match fate {
-                    LineFate::Wait => prop_assert!(can_wait(state, key)),
+                    LineFate::Wait => {
+                        prop_assert!(can_wait(state, known, key), "{} in {:?}", key, state);
+                    }
                     LineFate::Type => {
                         match Line::parse(key) {
                             Some(Line::Failed { sha }) => {
@@ -458,7 +482,7 @@ proptest! {
                             }
                             Some(Line::WorkflowAction { sha }) => {
                                 prop_assert_eq!(&state.head_sha, sha);
-                                prop_assert!(held && !state.required_ready);
+                                prop_assert!(known.held && !state.required_ready);
                             }
                             Some(Line::CheckAction { sha }) => {
                                 prop_assert_eq!(&state.head_sha, sha);
@@ -470,9 +494,16 @@ proptest! {
                                         | LandingPhase::Failed
                                 ));
                             }
-                            Some(Line::MergeFailed { sha } | Line::Conflicting { sha }) => {
+                            Some(Line::MergeFailed { sha }) => {
                                 prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
                                 prop_assert_eq!(&state.head_sha, sha);
+                            }
+                            Some(Line::Conflicting { sha }) => {
+                                prop_assert_eq!(&state.head_sha, sha);
+                                prop_assert!(known.conflict);
+                                prop_assert!(
+                                    (watched(state) && known.settled) || state.timed_out()
+                                );
                             }
                             Some(Line::Merged | Line::AdvisoryFailed) => prop_assert!(matches!(
                                 state.phase,
@@ -498,15 +529,15 @@ proptest! {
                     }
                     LineFate::Stale => {
                         let on_head = |sha: &str| sha == state.head_sha;
-                        let watched = matches!(
-                            state.phase,
-                            LandingPhase::Checking | LandingPhase::Merging
-                        );
+                        let open = watched(state);
                         let lost = match Line::parse(key) {
                             Some(Line::CheckAction { sha }) => {
-                                on_head(sha) && (watched || state.phase == LandingPhase::Failed)
+                                on_head(sha) && (open || state.phase == LandingPhase::Failed)
                             }
-                            Some(Line::WorkflowAction { sha }) => on_head(sha) && watched && held,
+                            Some(Line::WorkflowAction { sha }) => on_head(sha) && open && known.held,
+                            Some(Line::Conflicting { sha }) => {
+                                on_head(sha) && open && known.conflict
+                            }
                             _ => false,
                         };
                         prop_assert!(!lost, "{} dropped in {:?}", key, state);
@@ -519,8 +550,8 @@ proptest! {
         };
         for (seen, crash, asks) in run {
             now += 20;
-            let before = (state.clone(), runs.clone());
-            runs.see(&seen);
+            let before = (state.clone(), known.clone());
+            known.see(&seen);
             for effect in step(&mut state, seen, now) {
                 if let Effect::Notify { key, .. } = effect
                     && settled.insert(key.clone())
@@ -530,22 +561,22 @@ proptest! {
             }
             if asks {
                 // The lines are queued and the step is not stored yet.
-                ask(&before.0, before.1.held, &mut queued, &mut typed)?;
+                ask(&before.0, &before.1, &mut queued, &mut typed)?;
             }
             if crash {
                 // The step is lost: the daemon starts again from the stored state.
-                (state, runs) = before;
+                (state, known) = before;
             }
             if heads.last() != Some(&state.head_sha) {
                 heads.push(state.head_sha.clone());
             }
             if asks {
-                ask(&state, runs.held, &mut queued, &mut typed)?;
+                ask(&state, &known, &mut queued, &mut typed)?;
             }
         }
         // The wrapper keeps asking once the landing is quiet.
-        ask(&state, runs.held, &mut queued, &mut typed)?;
-        let waits = queued.iter().all(|key| can_wait(&state, key));
+        ask(&state, &known, &mut queued, &mut typed)?;
+        let waits = queued.iter().all(|key| can_wait(&state, &known, key));
         prop_assert!(waits, "left queued: {:?} in {:?}", queued, state.phase);
         if matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory) {
             prop_assert!(

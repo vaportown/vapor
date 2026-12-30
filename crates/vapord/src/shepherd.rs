@@ -1174,9 +1174,8 @@ mod tests {
         assert_eq!(parse_pr_observation(&merged).unwrap().asking_check, None);
     }
 
-    #[tokio::test]
-    async fn sweep_delivers_btw_to_live_session_and_triggers_followup_on_merge() {
-        let state = DaemonState::new(Default::default(), None, None);
+    /// A running session of the wrapper `wrap-turn`.
+    async fn session(state: &DaemonState) -> String {
         state
             .upsert_account(AccountRecord {
                 facets: Default::default(),
@@ -1194,7 +1193,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let rec_id = state
+        state
             .adopt_session(AdoptSessionRequest {
                 native_session_id: None,
                 pid: std::process::id(),
@@ -1208,7 +1207,13 @@ mod tests {
             })
             .await
             .unwrap()
-            .id;
+            .id
+    }
+
+    #[tokio::test]
+    async fn sweep_delivers_btw_to_live_session_and_triggers_followup_on_merge() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let rec_id = session(&state).await;
 
         state
             .track_pr(RegisterTrackedPrRequest {
@@ -1292,6 +1297,113 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(sweep2.followups_triggered, 1);
+    }
+
+    // A session stays listed until its wrapper reports the exit, also once its pane closed. It
+    // takes no line then, so each update waits as a revival that names the action of its own
+    // pull request.
+    #[tokio::test]
+    async fn an_update_that_a_closing_session_cannot_take_keeps_its_action_as_a_revival() {
+        use TrackedPrAction::{
+            ActionRequired, ChecksFailed, Conflict, MergedFollowup, ReviewRequested, Stale,
+        };
+        let state = DaemonState::new(Default::default(), None, None);
+        let id = session(&state).await;
+        let quiet = PrLiveObservation {
+            state: PrState::Open,
+            is_draft: false,
+            head_sha: "2077b49".into(),
+            conflicting: false,
+            failed_check: None,
+            asking_check: None,
+            action_required: false,
+            latest_external_activity_at: None,
+            latest_external_author: None,
+            latest_external_excerpt: None,
+            updated_at_secs: 0,
+        };
+        let resolve = "resolve the issue";
+        // What a pull request shows, the action for it, and what the prompt advises.
+        type Change = fn(&mut PrLiveObservation);
+        let updates: [(Change, TrackedPrAction, &str); 6] = [
+            (|seen| seen.conflicting = true, Conflict, resolve),
+            (
+                |seen| seen.failed_check = Some("test".into()),
+                ChecksFailed,
+                resolve,
+            ),
+            (
+                |seen| seen.asking_check = Some("DCO".into()),
+                ActionRequired,
+                "follow the advice above",
+            ),
+            (
+                |seen| seen.latest_external_activity_at = Some(1_796_954_833),
+                ReviewRequested,
+                resolve,
+            ),
+            (|seen| seen.updated_at_secs = 1, Stale, resolve),
+            (
+                |seen| seen.state = PrState::Merged,
+                MergedFollowup,
+                "Bump turn-proto crate",
+            ),
+        ];
+        let mut observations = HashMap::new();
+        for (pr, (change, action, _)) in (1..).zip(&updates) {
+            let followup = (*action == MergedFollowup).then(|| PrFollowupObligation {
+                target_repo: "vaportown/vapor".into(),
+                goal: "Bump turn-proto crate".into(),
+                context_ref: None,
+                triggered_at_secs: None,
+            });
+            let tracked = state.track_pr(RegisterTrackedPrRequest {
+                forge: ForgeKind::GitHub,
+                forge_host: String::new(),
+                repo: "o/r".into(),
+                pr,
+                url: String::new(),
+                kind: TrackedPrKind::External,
+                origin_session: Some(id.clone()),
+                followup,
+            });
+            tracked.unwrap();
+            let mut seen = quiet.clone();
+            change(&mut seen);
+            observations.insert(("o/r".to_owned(), pr), seen);
+        }
+        state
+            .change_session(&id, |task| {
+                use crate::home::actions::{ENDED, Ended};
+                let closed = serde_json::json!(Ended::Closed);
+                task.facets.insert(ENDED.into(), closed);
+            })
+            .await;
+        assert!(state.resolve_live_session(&id).is_some());
+
+        let forge = FakeShepherdForge { observations };
+        let sweep = async || {
+            let swept = state.sweep_tracked_prs_with(&forge, SweepTrackedPrsRequest::default());
+            swept.await.unwrap()
+        };
+        let swept = sweep().await;
+        assert_eq!((swept.checked, swept.notifications_queued), (6, 0));
+
+        let mut waiting = state.list_pr_revivals().unwrap();
+        waiting.sort_by_key(|packet| packet.pr);
+        assert_eq!(waiting.len(), updates.len());
+        for (packet, (pr, (_, action, advice))) in waiting.iter().zip((1..).zip(&updates)) {
+            assert_eq!((packet.pr, packet.action), (pr, *action));
+            let prompt = &packet.evaluation_prompt;
+            assert!(
+                prompt.contains(&packet.summary) && prompt.contains(advice),
+                "{prompt}"
+            );
+        }
+
+        // Each update was told once. The next sweep adds nothing.
+        assert!(sweep().await.revivals.is_empty());
+        assert_eq!(state.list_pr_revivals().unwrap().len(), 6);
     }
 
     #[tokio::test]
