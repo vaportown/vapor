@@ -90,6 +90,28 @@ fn a_model_picked_meanwhile_stays_and_esc_leads_to_the_prompts_own() {
     }
 }
 
+/// A pick in a list that is closed again was for the next prompt.
+// [prompt.start] [prompt.models]
+#[test]
+fn a_prompt_has_its_own_model_if_the_list_was_closed_before_it_returns() {
+    for (picks, picked) in [("down", "Astra persistent"), ("left", "Fable max")] {
+        for closes in ["tab", "enter"] {
+            let what = format!("{picks}, {closes}");
+            let mut t = Try::new();
+            t.press("@sol space @high space enter tab");
+            t.press(picks);
+            t.press(closes);
+            assert!(!listing(&t), "{what}");
+            assert_eq!((t.text(), &*t.chosen()), ("", picked), "{what}");
+            t.refuse(WHY);
+            assert_eq!((t.text(), &*t.chosen()), (TEXT, "Sol high"), "{what}");
+            t.press("enter");
+            let starts = t.starts();
+            assert_eq!(starts[1..], starts[..1], "{what}");
+        }
+    }
+}
+
 /// Another login for the same model is a choice too.
 // [prompt.start] [prompt.models]
 #[test]
@@ -733,79 +755,102 @@ fn any_act() -> impl Strategy<Value = Act> {
     ]
 }
 
+fn any_acts() -> impl Strategy<Value = Vec<Act>> {
+    proptest::collection::vec(any_act(), 1..40)
+}
+
+fn no_prompt_is_lost(acts: Vec<Act>) -> Result<(), TestCaseError> {
+    let mut s = Shown::new();
+    let (mut written, mut answered) = (0, 0);
+    let (mut keyed, mut returned) = (0, None);
+    for act in acts {
+        let before = s.kept();
+        let what = format!("{act:?} at {}", s.ms);
+        let mut refused = None;
+        match act {
+            Act::Keys(words) => {
+                let scrolls = s.helps();
+                s.press(words, 30);
+                if !(scrolls && s.helps()) {
+                    keyed = s.ms;
+                }
+            }
+            Act::Paste => {
+                s.ms += 30;
+                keyed = s.ms;
+                written += 1;
+                s.paste(&format!("Prompt {written}."));
+            }
+            Act::Tap => {
+                if s.tap_start() {
+                    keyed = s.ms;
+                }
+            }
+            Act::Answer(runs) => {
+                let Some(start) = s.starts.get(answered).cloned() else {
+                    continue;
+                };
+                answered += 1;
+                let reply = if runs {
+                    HomeReply::Started { id: "s0".into() }
+                } else {
+                    refused = Some(start.prompt);
+                    HomeReply::Refused {
+                        why: Refusal::Rex,
+                        say: WHY.into(),
+                    }
+                };
+                s.reply(start.number, reply);
+            }
+            Act::Event => {
+                let home = HomeEvent::All(Box::new(sample()));
+                s.screen.daemon(FromDaemon::Event(home), s.ms);
+                s.turn();
+            }
+            Act::Learned => {
+                s.screen.learned(s.ms);
+                s.turn();
+            }
+            Act::Wait(ms) => s.wait(ms),
+        }
+        let after = s.kept();
+        // Every one that waited still waits, or it is the whole text of a box that was empty.
+        let mut waited = before.unsent.clone();
+        waited.extend(refused);
+        if after.unsent != waited {
+            prop_assert_eq!(&after.unsent[..], &waited[1..], "{}", what);
+            prop_assert_eq!(after.text.trim_end(), &waited[0], "{}", what);
+            prop_assert_eq!(&before.text, "", "{}", what);
+            prop_assert!(s.ms >= keyed + 400, "{what}: between two keys");
+            returned = Some(s.ms);
+        }
+        if s.ms >= keyed + 600 && after.text.is_empty() {
+            prop_assert!(after.unsent.is_empty(), "{what}: {after:?}");
+        }
+        if after.pending > before.pending {
+            prop_assert!(
+                returned.is_none_or(|at| s.ms >= at + 400),
+                "{what} sent it unread"
+            );
+        }
+    }
+    Ok(())
+}
+
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
     // [prompt.start]
     #[test]
-    fn no_refused_prompt_is_lost_mixed_or_sent_unread(
-        acts in proptest::collection::vec(any_act(), 1..40),
-    ) {
-        let mut s = Shown::new();
-        let (mut written, mut answered) = (0, 0);
-        let (mut keyed, mut returned) = (0, None);
-        for act in acts {
-            let before = s.kept();
-            let what = format!("{act:?} at {}", s.ms);
-            let mut refused = None;
-            match act {
-                Act::Keys(words) => {
-                    let scrolls = s.helps();
-                    s.press(words, 30);
-                    if !(scrolls && s.helps()) {
-                        keyed = s.ms;
-                    }
-                }
-                Act::Paste => {
-                    s.ms += 30;
-                    keyed = s.ms;
-                    written += 1;
-                    s.paste(&format!("Prompt {written}."));
-                }
-                Act::Tap => {
-                    if s.tap_start() {
-                        keyed = s.ms;
-                    }
-                }
-                Act::Answer(runs) => {
-                    let Some(start) = s.starts.get(answered).cloned() else {
-                        continue;
-                    };
-                    answered += 1;
-                    let reply = if runs {
-                        HomeReply::Started { id: "s0".into() }
-                    } else {
-                        refused = Some(start.prompt);
-                        HomeReply::Refused { why: Refusal::Rex, say: WHY.into() }
-                    };
-                    s.reply(start.number, reply);
-                }
-                Act::Event => {
-                    let home = HomeEvent::All(Box::new(sample()));
-                    s.screen.daemon(FromDaemon::Event(home), s.ms);
-                    s.turn();
-                }
-                Act::Learned => {
-                    s.screen.learned(s.ms);
-                    s.turn();
-                }
-                Act::Wait(ms) => s.wait(ms),
-            }
-            let after = s.kept();
-            // Every one that waited still waits, or it is the whole text of a box that was empty.
-            let mut waited = before.unsent.clone();
-            waited.extend(refused);
-            if after.unsent != waited {
-                prop_assert_eq!(&after.unsent[..], &waited[1..], "{}", what);
-                prop_assert_eq!(after.text.trim_end(), &waited[0], "{}", what);
-                prop_assert_eq!(&before.text, "", "{}", what);
-                prop_assert!(s.ms >= keyed + 400, "{what}: between two keys");
-                returned = Some(s.ms);
-            }
-            if s.ms >= keyed + 600 && after.text.is_empty() {
-                prop_assert!(after.unsent.is_empty(), "{what}: {after:?}");
-            }
-            if after.pending > before.pending {
-                prop_assert!(returned.is_none_or(|at| s.ms >= at + 400), "{what} sent it unread");
-            }
-        }
+    fn no_refused_prompt_is_lost_mixed_or_sent_unread(acts in any_acts()) {
+        no_prompt_is_lost(acts)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10_000))]
+    #[test]
+    #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
+    fn no_refused_prompt_is_lost_on_thousands_of_walks(acts in any_acts()) {
+        no_prompt_is_lost(acts)?;
     }
 }

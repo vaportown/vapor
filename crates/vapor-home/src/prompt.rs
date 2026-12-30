@@ -2089,6 +2089,11 @@ impl Part for Prompt {
         }
         let mut foot = match &self.under {
             Under::Models(models) if models.on_ultra() => ends::about_ultra(cx, enter),
+            // The keys belong to these lists, also while no model is chosen.
+            Under::Folders(..) | Under::Names { .. } if missing => Foot {
+                left: Vec::new(),
+                right: ends::keys_of(cx, enter, open),
+            },
             Under::Nothing
                 if !cx.tall
                     && enter == Enter::Start

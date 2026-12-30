@@ -112,9 +112,13 @@ fn the_last_row_names_keys_that_work_while_no_connection_is_chosen() {
     assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
     t.prompt.say(Tone::Low, "Nothing changed.", 0);
     assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
-    // Tab does nothing in the list of folders, and no model is chosen either.
+    // Tab takes a listed name, and in the list of folders it does nothing.
     let mut t = fresh(120);
-    t.press("@folder enter zzz");
+    t.press("@folder");
+    assert_eq!(t.foot().trim(), "Enter choose");
+    t.press("enter");
+    assert_eq!(t.foot().trim(), "Esc undo · Enter choose");
+    t.press("zzz");
     assert!(matches!(t.prompt.under, Under::Folders(..)));
     assert_eq!(t.foot().trim(), "Esc undo");
 }

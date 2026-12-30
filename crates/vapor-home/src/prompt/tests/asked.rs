@@ -765,6 +765,20 @@ fn a_later_choice_wins_over_the_name_after_a_command() {
     }
 }
 
+/// No list is open on a pasted command, so only the last row says where Enter leads.
+// [prompt.names] [prompt.models]
+#[test]
+fn enter_on_a_pasted_command_opens_the_search_as_the_last_row_says() {
+    let mut t = Try::empty();
+    crate::sample::name_models(&mut t.home);
+    t.paste(&format!("/model openrouter {TEXT}"));
+    assert!(matches!(t.prompt.under, Under::Nothing));
+    assert!(t.foot().ends_with("Enter search"), "{}", t.foot());
+    t.press("enter");
+    assert!(matches!(t.prompt.under, Under::OpenRouter(..)));
+    waits(&t, TEXT, "the search");
+}
+
 // [prompt.names] [prompt.models]
 #[test]
 fn a_reason_and_a_list_come_before_the_question_about_a_name() {
@@ -1025,63 +1039,100 @@ fn work(t: &Try) -> usize {
     all.map(|text| text.matches("Fix it").count()).sum()
 }
 
+/// A key or words, and whether they are pasted.
+type Step = (&'static str, bool);
+
+/// The steps, whether OpenRouter names its models, and whether a team's connections are all there is.
+type Walk = (Vec<Step>, bool, bool);
+
+fn any_walk() -> impl Strategy<Value = Walk> {
+    let step = prop_oneof![
+        2 => any_words().prop_map(|words| (words, false)),
+        1 => any_words().prop_map(|words| (words, true)),
+        2 => any_key().prop_map(|key| (key, false)),
+    ];
+    let steps = proptest::collection::vec(step, 1..14);
+    (steps, any::<bool>(), proptest::bool::weighted(0.1))
+}
+
+fn enter_keeps_its_word((steps, openrouter, connections): Walk) -> Result<(), TestCaseError> {
+    let mut t = Try::empty();
+    if connections {
+        t.home = crate::sample::connections();
+    } else if openrouter {
+        crate::sample::name_models(&mut t.home);
+    }
+    t.prompt.changed(&t.home, &t.cx);
+    for (step, pasted) in &steps {
+        // What was asked so far has its answer, so nothing waits in a row.
+        t.prompt.asks.clear();
+        let before = work(&t);
+        let key = *step == "home" || keys(step).len() == 1 && step.len() > 1;
+        if *pasted {
+            t.paste(step);
+        } else if key {
+            t.press(step);
+        } else {
+            write(&mut t, step);
+        }
+        // These keys only move, choose, or send.
+        let harmless = [
+            "home",
+            "ctrl+e",
+            "ctrl+a",
+            "left",
+            "right",
+            "esc",
+            "tab",
+            "shift+tab",
+            "enter",
+            "ctrl+s",
+        ];
+        if harmless.contains(step) {
+            prop_assert_eq!(work(&t), before, "{} in {:?}", step, steps);
+        }
+        // The next Enter sends an unknown name only while the question stands there.
+        let unknown = t.prompt.unknown(&t.prompt.field, &t.prompt.pick, &t.home);
+        let sends = matches!(t.prompt.under, Under::Nothing) && t.prompt.review.is_none();
+        if sends && matches!(unknown, Some((_, true))) {
+            let says = t.line();
+            prop_assert!(
+                says.contains("doesn't know"),
+                "{} in {:?}: {}",
+                step,
+                steps,
+                says
+            );
+        }
+    }
+    t.prompt.asks.clear();
+    // A prompt without a word has nothing to start, and the search has a row of its own.
+    prop_assume!(!t.text().trim().is_empty());
+    prop_assume!(!matches!(t.prompt.under, Under::OpenRouter(..)));
+    let (said, text, before) = (row(&t), t.text().to_owned(), work(&t));
+    let does = enter(&mut t, &said);
+    prop_assert_eq!(said, does, "{:?} left {:?}", steps, text);
+    prop_assert_eq!(work(&t), before, "{:?} left {:?}", steps, text);
+    Ok(())
+}
+
 proptest! {
     // [prompt.names] [prompt.models]
     #[test]
-    fn enter_does_what_the_last_row_says_and_no_choice_takes_a_word_away(
-        steps in proptest::collection::vec(
-            prop_oneof![
-                2 => any_words().prop_map(|words| (words, false)),
-                1 => any_words().prop_map(|words| (words, true)),
-                2 => any_key().prop_map(|key| (key, false)),
-            ],
-            1..14,
-        ),
-        openrouter in any::<bool>(),
-        connections in proptest::bool::weighted(0.1),
-    ) {
-        let mut t = Try::empty();
-        if connections {
-            t.home = crate::sample::connections();
-        } else if openrouter {
-            crate::sample::name_models(&mut t.home);
-        }
-        t.prompt.changed(&t.home, &t.cx);
-        for (step, pasted) in &steps {
-            // What was asked so far has its answer, so nothing waits in a row.
-            t.prompt.asks.clear();
-            let before = work(&t);
-            let key = *step == "home" || keys(step).len() == 1 && step.len() > 1;
-            if *pasted {
-                t.paste(step);
-            } else if key {
-                t.press(step);
-            } else {
-                write(&mut t, step);
-            }
-            // These keys only move, choose, or send.
-            let harmless = [
-                "home", "ctrl+e", "ctrl+a", "left", "right", "esc", "tab", "shift+tab", "enter",
-                "ctrl+s",
-            ];
-            if harmless.contains(step) {
-                prop_assert_eq!(work(&t), before, "{} in {:?}", step, steps);
-            }
-            // The next Enter sends an unknown name only while the question stands there.
-            let unknown = t.prompt.unknown(&t.prompt.field, &t.prompt.pick, &t.home);
-            let sends = matches!(t.prompt.under, Under::Nothing) && t.prompt.review.is_none();
-            if sends && matches!(unknown, Some((_, true))) {
-                let says = t.line();
-                prop_assert!(says.contains("doesn't know"), "{} in {:?}: {}", step, steps, says);
-            }
-        }
-        t.prompt.asks.clear();
-        // A prompt without a word has nothing to start, and the search has a row of its own.
-        prop_assume!(!t.text().trim().is_empty());
-        prop_assume!(!matches!(t.prompt.under, Under::OpenRouter(..)));
-        let (said, text, before) = (row(&t), t.text().to_owned(), work(&t));
-        let does = enter(&mut t, &said);
-        prop_assert_eq!(said, does, "{:?} left {:?}", steps, text);
-        prop_assert_eq!(work(&t), before, "{:?} left {:?}", steps, text);
+    fn enter_does_what_the_last_row_says_and_no_choice_takes_a_word_away(walk in any_walk()) {
+        enter_keeps_its_word(walk)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 100_000,
+        max_global_rejects: 1_000_000,
+        ..ProptestConfig::default()
+    })]
+    #[test]
+    #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
+    fn enter_does_what_the_last_row_says_on_thousands_of_walks(walk in any_walk()) {
+        enter_keeps_its_word(walk)?;
     }
 }
