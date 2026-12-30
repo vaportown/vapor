@@ -4654,6 +4654,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         judged_progress = active.native_progress;
                         // Background work reports on after a refusal, and that ends no wait.
                         if !view.agent_focus
+                            && !(active.provider == ProviderKind::Claude
+                                && active
+                                    .reported
+                                    .as_ref()
+                                    .is_some_and(ReportedStatuses::background_only))
                             && is_limit_state(cls).is_none()
                             && !active.refused.get()
                         {
@@ -4670,8 +4675,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                     }
-                    if at_work(cls)
-                        && !view.agent_focus
+                    if view.conversation_working()
                         && active.screen.frame_complete()
                         && active.screen.drawn_since_resize()
                     {
@@ -4713,7 +4717,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_reason.is_some()
                             || (limit.walked && parked_transcript_failure.is_some()),
                     );
-                    match limit.read(cls, router.enters() + active.enters_written.get()) {
+                    match limit.read(&view, router.enters() + active.enters_written.get()) {
                         LimitHold::Release => {
                             park = None;
                             parked_transcript_failure = None;
@@ -4816,7 +4820,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 approver.emit(record);
                             }
                             router.set_at_limit(true);
-                            match limit.read(cls, router.enters() + active.enters_written.get()) {
+                            match limit.read(&view, router.enters() + active.enters_written.get()) {
                                 LimitHold::Release => {
                                     park = None;
                                     parked_transcript_failure = None;
@@ -5686,10 +5690,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             SwitchMissedWhy::Client
                         };
                         self.switch_missed(&active, &mut limit, why);
-                        limit.read(
-                            view.classification,
-                            router.enters() + active.enters_written.get(),
-                        );
+                        limit.read(&view, router.enters() + active.enters_written.get());
                         router.set_at_limit(is_limit_state(view.classification).is_some());
                         continue;
                     }
@@ -5819,10 +5820,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         observed.writer_seen = true;
                     }
-                    limit.read(
-                        view.classification,
-                        router.enters() + active.enters_written.get(),
-                    );
+                    limit.read(&view, router.enters() + active.enters_written.get());
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
                     began_anew = anew;
@@ -5924,17 +5922,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The rotation may have taken in more of the client's output
                     // while it waited: a turn that began meanwhile ends the latch.
                     view = ScreenView::read(&active);
-                    if at_work(view.classification) {
+                    if view.conversation_working() {
                         self.switch_missed(&active, &mut limit, SwitchMissedWhy::Client);
                         parked_transcript_failure = None;
                     }
                     let still_at_limit = is_limit_state(view.classification).is_some()
                         || parked_transcript_failure.is_some();
                     router.set_at_limit(still_at_limit);
-                    let held = limit.read(
-                        view.classification,
-                        router.enters() + active.enters_written.get(),
-                    );
+                    let held = limit.read(&view, router.enters() + active.enters_written.get());
                     // With no replacement, keep the original visible and
                     // choose only the client's option to wait here.
                     if held == LimitHold::Release {
@@ -10768,6 +10763,10 @@ impl Default for ScreenView {
 }
 
 impl ScreenView {
+    fn conversation_working(&self) -> bool {
+        !self.agent_focus && at_work(self.classification)
+    }
+
     // A permission review can keep the session working while the menu
     // disappears for one frame. Wait until the client confirms progress.
     fn inbox_open(&self, tracker: &StatusTracker, approver: &Approver) -> bool {
@@ -14084,6 +14083,13 @@ mod tests {
         );
     }
 
+    fn main_view(classification: ScreenClassification) -> ScreenView {
+        ScreenView {
+            classification,
+            ..ScreenView::default()
+        }
+    }
+
     /// Every state a screen can read as, but a turn at work.
     const NOT_AT_WORK: [ScreenClassification; 14] = [
         ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
@@ -14146,20 +14152,20 @@ mod tests {
         for run in &runs {
             let mut latch = SET;
             for cls in run {
-                latch.read(*cls, 3);
+                latch.read(&main_view(*cls), 3);
                 assert_eq!(latch, SET, "{run:?}");
             }
             // A turn at work ends it.
             for work in AT_WORK {
                 let mut after = latch.clone();
-                after.read(work, 3);
+                after.read(&main_view(work), 3);
                 assert_eq!(after, LimitLatch::default(), "{run:?} then {work:?}");
             }
             // So does an Enter, even when no screen at work is ever read: the next limit
             // is a new one, and is walked and claimed for.
             let mut after = latch;
             let limit = ScreenClassification::Codex(CodexState::UsageLimitRefusal);
-            assert_eq!(after.read(limit, 4), LimitHold::Leave);
+            assert_eq!(after.read(&main_view(limit), 4), LimitHold::Leave);
             assert_eq!(after, LimitLatch::default(), "{run:?} then an Enter");
         }
     }
@@ -14213,11 +14219,11 @@ mod tests {
             let mut latch = LimitLatch::default();
             latch.set_walked(0, true);
             for cls in [CodexState::Unknown, CodexState::RateLimitWarning] {
-                latch.read(ScreenClassification::Codex(cls), 0);
+                latch.read(&main_view(ScreenClassification::Codex(cls)), 0);
                 assert!(latch.walked);
             }
             assert_eq!(
-                latch.read(ScreenClassification::Codex(end), 0),
+                latch.read(&main_view(ScreenClassification::Codex(end)), 0),
                 LimitHold::Release
             );
             assert_eq!(latch, LimitLatch::default());
@@ -14239,23 +14245,26 @@ mod tests {
                 Some(reason) => LimitHold::Keep(reason),
                 None => LimitHold::Leave,
             };
-            assert_eq!(latch.read(cls, 0), expected, "{cls:?}");
+            assert_eq!(latch.read(&main_view(cls), 0), expected, "{cls:?}");
         }
         assert_eq!(
-            latch.read(limit, 0),
+            latch.read(&main_view(limit), 0),
             LimitHold::Keep("Claude usage limit reached")
         );
         // Once a turn begins, the hold ends at the first screen that is not a limit.
-        latch.read(AT_WORK[0], 0);
+        latch.read(&main_view(AT_WORK[0]), 0);
         assert_eq!(
             latch.read(
-                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+                &main_view(ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)),
                 0
             ),
             LimitHold::Release
         );
         // A limit no walk was made for is left to the walk.
-        assert_eq!(LimitLatch::default().read(limit, 0), LimitHold::Leave);
+        assert_eq!(
+            LimitLatch::default().read(&main_view(limit), 0),
+            LimitHold::Leave
+        );
     }
 
     /// Room on a login doesn't end this wait. The daemon hides a session at its limit from the
@@ -14478,7 +14487,7 @@ mod tests {
                 let mut latch = SET;
                 for part in [&bytes[..split], &bytes[split..]] {
                     screen.feed(part);
-                    latch.read(classify(provider, &screen), enters);
+                    latch.read(&main_view(classify(provider, &screen)), enters);
                 }
                 latch
             })
@@ -14578,7 +14587,7 @@ mod tests {
                     let cls = classify(provider, &screen);
                     seen.insert(cls);
                     assert!(!at_work(cls), "{provider:?} split at {split}: {cls:?}");
-                    latch.read(cls, 3);
+                    latch.read(&main_view(cls), 3);
                     assert_eq!(
                         latch, SET,
                         "{provider:?} {redraw:?} split at {split}: {cls:?}"

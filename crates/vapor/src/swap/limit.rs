@@ -501,7 +501,8 @@ impl LimitLatch {
     /// Takes in one read of the screen and the count of Enters sent to the client so far.
     /// A refusal lasts until a new turn. An advisory also ends at an empty
     /// composer or a hard refusal. A partial redraw ends neither.
-    pub(super) fn read(&mut self, cls: ScreenClassification, enters: u64) -> LimitHold {
+    pub(super) fn read(&mut self, view: &ScreenView, enters: u64) -> LimitHold {
+        let cls = view.classification;
         if self.warning_only
             && matches!(
                 cls,
@@ -513,7 +514,8 @@ impl LimitLatch {
             *self = Self::default();
             return LimitHold::Release;
         }
-        if at_work(cls) || enters != self.enters_at {
+        // [limit.switch] An agent shares the quota, but its work can't redeem this turn.
+        if view.conversation_working() || enters != self.enters_at {
             *self = Self::default();
         }
         match is_limit_state(cls) {

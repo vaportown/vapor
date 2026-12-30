@@ -415,8 +415,9 @@ impl Attempts {
             return Response::Waiting;
         }
         let now = Instant::now();
-        let mut worked =
-            at_work(view.classification) || client.turn_activity() == SessionActivity::Working;
+        let mut worked = view.conversation_working()
+            || client.turn_activity() == SessionActivity::Working
+                && client.work_is_foreground(view);
         // A repaint can increment the epoch even when it restores the
         // original refusal. The log can still prove another failed turn.
         let mut refused = client.screen_digest != sent.digest

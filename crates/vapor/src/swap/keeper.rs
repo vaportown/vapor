@@ -376,6 +376,8 @@ impl LivePty {
                 .is_none();
         if sent
             && working
+            // A named job can keep the client busy without accepting this prompt.
+            && self.work_is_foreground(view)
             && complete
             && view.dialog.is_none()
             && is_limit_state(view.classification).is_none()

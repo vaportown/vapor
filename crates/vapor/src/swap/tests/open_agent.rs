@@ -138,7 +138,7 @@ fn nothing_for_the_session_goes_to_an_open_agent() {
 
 // [limit.wait] Neither the reviewer's progress nor the same words in its editor belong to the
 // conversation. Its continuation can finish once the person goes back to the main editor.
-fn continuation_waits_for_main(pasted: bool) {
+fn continuation_waits_for_main(pasted: bool, background: bool) {
     let (mut client, _tx, written, _) = idle_handoff_client();
     let router = InputRouter::new(Arc::clone(&client.writer));
     let mut config = RunnerConfig::new(client.provider, "/work");
@@ -177,6 +177,14 @@ fn continuation_waits_for_main(pasted: bool) {
         assert!(client.delivery_refusal(true, false).is_some());
     }
 
+    if background {
+        main_done_with_a_job_running(&mut client);
+        client.draw(CLAUDE_IDLE.as_bytes());
+        assert!(matches!(tick(&mut client, 2), keeper::Update::Waiting));
+        assert!(client.keeper.is_some());
+        assert_eq!(written.text(), "");
+        client.draw(b"\x1b]7501;state=clear:id=b6kwclo75\x07");
+    }
     client.draw(if pasted { &echo } else { CLAUDE_IDLE }.as_bytes());
     assert!(matches!(
         tick(&mut client, 3),
@@ -194,12 +202,24 @@ fn continuation_waits_for_main(pasted: bool) {
 
 #[test]
 fn a_reviewers_turn_cannot_complete_a_queued_continuation() {
-    continuation_waits_for_main(false);
+    continuation_waits_for_main(false, false);
 }
 
 #[test]
 fn a_reviewers_matching_draft_cannot_receive_the_continuation_enter() {
-    continuation_waits_for_main(true);
+    continuation_waits_for_main(true, false);
+}
+
+fn main_done_with_a_job_running(client: &mut LivePty) {
+    client.draw(b"\x1b]7501;state=done:app=claude-code\x07");
+    client.draw(b"\x1b]7501;state=working:app=claude-code:id=b6kwclo75\x07");
+    assert_eq!(client.turn_activity(), SessionActivity::Working);
+}
+
+// [limit.wait] The job can outlast the agent's editor and the refusal.
+#[test]
+fn a_reviewers_background_job_cannot_accept_an_unsent_continuation() {
+    continuation_waits_for_main(false, true);
 }
 
 // [limit.wait] The session loop checks the response before it checks the queued prompt.
@@ -224,6 +244,17 @@ fn a_reviewer_cannot_answer_an_enter_sent_to_main() {
         ));
         assert!(attempts.pending());
         assert_eq!(attempts.refusals, 0);
+        if editor == CLAUDE_WORKING {
+            main_done_with_a_job_running(&mut client);
+            client.draw(CLAUDE_IDLE.as_bytes());
+            let view = ScreenView::read(&client);
+            assert!(!view.agent_focus && !at_work(view.classification));
+            assert!(matches!(
+                attempts.observe(&client, &view, router.typing(), &mut reader, &mut tracker),
+                own_login::Response::Waiting
+            ));
+            assert!(attempts.pending());
+        }
     }
     client.draw(CLAUDE_WORKING.as_bytes());
     let view = ScreenView::read(&client);
@@ -249,6 +280,33 @@ fn a_reviewer_cannot_clear_the_main_conversations_refusal() {
     client.draw(CLAUDE_WORKING.as_bytes());
     assert!(at_work(ScreenView::read(&client).classification));
     assert!(!client.refused.get());
+}
+
+// [limit.switch] A reviewer can show work without redeeming the main refusal.
+#[test]
+fn a_reviewer_cannot_release_the_parked_retry() {
+    let (mut client, _tx, _, _) = idle_handoff_client();
+    let mut latch = LimitLatch::default();
+    latch.set_walked(0, false);
+    client.draw(CLAUDE_LIMIT_WAIT.as_bytes());
+    let main = ScreenView::read(&client);
+    assert!(matches!(latch.read(&main, 0), LimitHold::Keep(_)));
+    client.draw(super::inbox::reviewer_frame(CLAUDE_WORKING).as_bytes());
+    let other = ScreenView::read(&client);
+    assert!(other.agent_focus && at_work(other.classification));
+    assert_eq!(latch.read(&other, 0), LimitHold::Leave);
+    assert!(latch.walked);
+    let mut entered = latch.clone();
+    assert_eq!(entered.read(&other, 1), LimitHold::Release);
+    assert!(!entered.walked);
+    client.draw(super::inbox::reviewer_frame(CLAUDE_LIMIT_WAIT).as_bytes());
+    let quota = ScreenView::read(&client);
+    assert!(quota.agent_focus);
+    assert!(matches!(latch.read(&quota, 0), LimitHold::Keep(_)));
+    client.draw(CLAUDE_WORKING.as_bytes());
+    let working = ScreenView::read(&client);
+    assert_eq!(latch.read(&working, 0), LimitHold::Release);
+    assert!(!latch.walked);
 }
 
 /// `frame` with the words about paid credits above its editor.
