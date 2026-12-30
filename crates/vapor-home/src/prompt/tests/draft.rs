@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use vapor_proto::home::HomeEvent;
 
 /// A list of models or folders, or the OpenRouter search, stands under the prompt.
-fn listing(t: &Try) -> bool {
+pub(super) fn listing(t: &Try) -> bool {
     !matches!(t.prompt.under, Under::Nothing | Under::Names { .. })
 }
 
@@ -25,7 +25,7 @@ pub(super) fn waits(t: &Try, draft: &str, after: &str) {
 }
 
 /// Everything that the pane says, without the places where a row ends.
-fn all_words(t: &Try) -> String {
+pub(super) fn all_words(t: &Try) -> String {
     let rows: Vec<_> = t.lines().iter().map(Line::text).collect();
     let rows = rows.join(" ");
     rows.split_whitespace().collect::<Vec<_>>().join(" ")

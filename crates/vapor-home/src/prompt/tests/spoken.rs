@@ -929,7 +929,7 @@ fn a_prompt_that_did_not_start_waits_until_nobody_speaks() {
     t.refuse("Rex isn't running.");
     assert_eq!(t.text(), "");
     t.press("esc");
-    t.prompt.changed(&t.home, &t.cx);
+    t.still();
     assert_eq!(t.text(), "Fix it.");
 }
 

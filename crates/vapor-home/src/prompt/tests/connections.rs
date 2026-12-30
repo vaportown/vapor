@@ -110,11 +110,44 @@ fn the_last_row_names_keys_that_work_while_no_connection_is_chosen() {
     assert!(matches!(t.prompt.under, Under::Models(_)));
     t.press("down");
     assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    t.prompt.say(Tone::Low, "Nothing changed.", 0);
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
     // Tab does nothing in the list of folders, and no model is chosen either.
     let mut t = fresh(120);
     t.press("@folder enter zzz");
     assert!(matches!(t.prompt.under, Under::Folders(..)));
     assert_eq!(t.foot().trim(), "Esc undo");
+}
+
+// [prompt.default] [prompt.choice]
+#[test]
+fn ctrl_s_without_a_choice_never_names_the_key_that_closes_the_list() {
+    let mut both = Try::empty();
+    both.home.choices.connections = crate::sample::connections().choices.connections;
+    set_connection_default(&mut both, 0, false);
+    both.home.choices.personal.home = Some(Client::Codex);
+    both.home.choices.default.target = Target::Model(Family::Astra);
+    for (mut t, a_choice) in [
+        (fresh(120), "a connection"),
+        (both, "a model or connection"),
+    ] {
+        t.cx.width = Margins::of(120).width;
+        t.paste(TEXT);
+        t.press("tab ctrl+s");
+        assert!(matches!(t.prompt.under, Under::Models(_)));
+        let (foot, words) = (
+            t.foot(),
+            format!("Choose {a_choice} before saving a default."),
+        );
+        assert!(
+            foot.starts_with(&words) && foot.ends_with("Esc undo"),
+            "{foot}"
+        );
+        assert!(!foot.contains("Tab"), "{foot}");
+        t.press("tab");
+        assert!(matches!(t.prompt.under, Under::Nothing));
+        assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
+    }
 }
 
 // [prompt.choice] [screen.tap]

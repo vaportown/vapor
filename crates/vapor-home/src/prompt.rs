@@ -133,6 +133,16 @@ impl Under {
     fn back_to(models: Option<Chooser>) -> Self {
         models.map_or(Self::Nothing, Self::Models)
     }
+
+    /// The list of models, open or to go back to.
+    fn models(&mut self) -> Option<&mut Chooser> {
+        match self {
+            Self::Models(models)
+            | Self::Folders(_, Some(models))
+            | Self::OpenRouter(_, Some(models)) => Some(models),
+            _ => None,
+        }
+    }
 }
 
 /// Something that runs now.
@@ -462,6 +472,10 @@ impl Prompt {
     }
 
     fn unsay(&mut self, cx: &Cx) {
+        // The search covers it, so nobody has read it yet.
+        if matches!(self.under, Under::OpenRouter(..)) {
+            return;
+        }
         if self.said.take_if(|said| cx.now >= said.until).is_some() {
             self.voice.clear_microphone_denied();
         }
@@ -478,11 +492,14 @@ impl Prompt {
                 microphone: false,
             });
         }
-        if let Some(said) = &self.said {
+        if let Some(said) = &self.said
+            && let words = self.words_of(said)
+            && !words.is_empty()
+        {
             return Some(News {
                 sign: None,
                 tone: said.tone,
-                words: said.words.clone(),
+                words,
                 opens: false,
                 microphone: said.microphone,
             });
@@ -520,6 +537,17 @@ impl Prompt {
             opens: true,
             microphone: false,
         })
+    }
+
+    /// What a message says while this list is open and this text stands in the box.
+    fn words_of(&self, said: &Said) -> String {
+        let open = !matches!(self.under, Under::Nothing);
+        let mut words = ends::in_the_list(said.words.clone(), open);
+        // [prompt.start] Whoever goes on writing knows that nothing is lost.
+        if !self.field.is_empty() && self.unsent.iter().any(|(_, why)| *why == said.words) {
+            words += " Your prompt comes back after this one.";
+        }
+        words
     }
 
     /// A low pane says it in its last row while the prompt has the cursor, so that nothing
@@ -1258,7 +1286,6 @@ impl Prompt {
         (self.said, self.started) = (None, None);
         self.anyway = None;
         self.files = None;
-        self.bring_back(0);
         self.ask(Ask::Start(Box::new(start)))
     }
 
@@ -1347,12 +1374,14 @@ impl Prompt {
             self.say(Tone::Dim, why, 0);
             return Did::Done;
         }
+        // Tab opens the list or closes it, so these words name no key.
         if picker::connections_only(&choice, home) {
-            self.say(Tone::Dim, "Press Tab to choose a connection.", 0);
+            self.say(Tone::Dim, "Choose a connection before saving a default.", 0);
             return Did::Done;
         }
         if self.pick.unselected(home) {
-            self.say(Tone::Dim, "Press Tab to choose a model or connection.", 0);
+            let why = "Choose a model or connection before saving a default.";
+            self.say(Tone::Dim, why, 0);
             return Did::Done;
         }
         if choice.searches_openrouter() {
@@ -1398,23 +1427,34 @@ impl Prompt {
         self.ask(Ask::Default(choice))
     }
 
-    /// Puts the oldest prompt that didn't start back, once nothing else is in the way.
-    fn bring_back(&mut self, until: Secs) -> bool {
-        if !self.free() || self.unsent.is_empty() {
-            return false;
+    /// Puts the oldest prompt that didn't start back into the empty box, also above an open list.
+    fn bring_back(&mut self, until: Secs) {
+        if !self.waits() {
+            return;
         }
         let (start, why) = self.unsent.remove(0);
         // Undo still leads to what was cleared before it.
         self.field.bring(start.field.clone());
         self.keep_as_sent();
         self.history.edited();
-        self.pick = start.pick();
+        self.give_back(start.pick());
         self.keep_folder = true;
         self.field.belongs_to(start.from.clone());
         self.again = Some(start);
         self.started = None;
         self.say(Tone::Low, why, until);
-        true
+    }
+
+    /// The choice of a prompt that comes back. A model picked meanwhile in the open list stays,
+    /// and Esc there leads to the prompt's own.
+    fn give_back(&mut self, own: Pick) {
+        let models = self.under.models();
+        let before = models.map(|models| mem::replace(&mut models.before, own.clone()));
+        let picked = before.is_some_and(|before| !self.pick.same_model(&before));
+        let theirs = mem::replace(&mut self.pick, own);
+        if picked {
+            self.pick.keep_folder(theirs);
+        }
     }
 
     // ---- Keys ----
@@ -1796,7 +1836,6 @@ impl Prompt {
                 self.field.take();
                 self.history.edited();
                 self.anyway = None;
-                self.bring_back(0);
             }
             Under::Nothing => return Did::Pass,
             _ => {}
@@ -2515,6 +2554,18 @@ impl Part for Prompt {
         mem::take(&mut self.unread)
     }
 
+    fn waits(&self) -> bool {
+        !self.unsent.is_empty() && self.field.is_empty() && !self.voice.is_open()
+    }
+
+    fn put_back(&mut self, home: &Home, cx: &Cx) {
+        self.bring_back(cx.now + READ);
+        self.keep_choice(home, Check::Preview);
+        if let Some(models) = self.under.models() {
+            models.follow(&self.pick, home);
+        }
+    }
+
     fn changed(&mut self, home: &Home, cx: &Cx) {
         self.paid.completed();
         self.projects.refresh(&self.history, &home.choices.projects);
@@ -2543,7 +2594,6 @@ impl Part for Prompt {
         if let Some(shell) = &home.choices.typed {
             self.come_from(shell);
         }
-        self.bring_back(cx.now + READ);
         // A withdrawn checkout must not redirect Enter to the previous folder
         // or a different checkout that took its place. Send the identity the
         // person saw for revalidation, unless they undo or choose a folder.
@@ -2682,10 +2732,7 @@ impl Part for Prompt {
                     _ => CUT_OFF.into(),
                 };
                 self.unsent.push((*start, why.clone()));
-                if !self.bring_back(until) {
-                    let words = format!("{why} Your prompt comes back after this one.");
-                    self.say(Tone::Low, words, until);
-                }
+                self.say(Tone::Low, why, until);
             }
             // A start that came after it has the newer words.
             (Some(Ask::Change { edit, .. }), HomeReply::Done) if self.starting().is_none() => {
@@ -2789,6 +2836,7 @@ mod tests {
     mod openrouter;
     mod paid;
     mod projects;
+    mod refused;
     mod spoken;
 
     const TEXT: &str = "Fix the flaky upload test ";
@@ -2882,9 +2930,18 @@ mod tests {
             assert_eq!(self.prompt.paste(text, &self.home, &self.cx), Did::Done);
         }
 
+        /// An answer comes while nobody presses a key.
         fn reply(&mut self, reply: HomeReply) {
             let did = self.prompt.reply(reply, &self.home, &self.cx);
             self.note(did);
+            self.still();
+        }
+
+        /// The keys have been still for a moment.
+        fn still(&mut self) {
+            if self.prompt.waits() {
+                self.prompt.put_back(&self.home, &self.cx);
+            }
         }
 
         fn refuse(&mut self, say: &str) {
@@ -4457,6 +4514,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         );
         assert_eq!(t.text(), "next");
         t.press("enter");
+        t.still();
         assert_eq!(t.text(), TEXT);
         assert_eq!(t.line(), "Rex isn't running.");
         t.reply(HomeReply::Started { id: "s1".into() });
@@ -4514,6 +4572,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         assert_eq!(t.sent.len(), 4, "a refusal waits for Enter");
         assert_eq!(t.text(), "next ");
         t.press("enter");
+        t.still();
         assert_eq!(t.text(), "second");
         t.reply(HomeReply::Started { id: "s3".into() });
         t.press("enter");

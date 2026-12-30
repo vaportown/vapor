@@ -1708,6 +1708,9 @@ mod tests {
         assert!(link.requests.into_inner().unwrap().is_empty());
         screen.daemon(answered.try_recv().unwrap(), 700);
         let saved = screen.save(None);
+        assert_eq!(saved.parts["prompt"]["unsent"][0][0]["prompt"], "try again");
+        screen.settle(1_000);
+        let saved = screen.save(None);
         assert_eq!(saved.parts["prompt"]["field"]["text"], "try again");
         assert!(prompt::resume(&saved.parts["prompt"]).is_none());
     }

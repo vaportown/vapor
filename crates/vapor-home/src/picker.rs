@@ -559,6 +559,12 @@ impl Pick {
         self.route = Some(route);
     }
 
+    /// Both ask for the same model in the same way, wherever it works.
+    pub(crate) fn same_model(&self, other: &Self) -> bool {
+        (self.target, self.effort, self.ultra, &self.login)
+            == (other.target, other.effort, other.ultra, &other.login)
+    }
+
     pub(crate) fn keep_folder(&mut self, mut pick: Self) {
         pick.folder = self.folder.take();
         pick.route = self.route.take();

@@ -262,6 +262,8 @@ pub struct Screen {
     focus: Which,
     /// When the prompt got the highlight back without the person asking for it.
     prompt_returned: Option<Since>,
+    /// Since when somebody could read a prompt that came back because it didn't start.
+    came_back: Option<Since>,
     /// Since when words are on screen that nobody may send unread. See [`Part::misheard`].
     unread: Option<Since>,
     /// The open list, where it began, and whether it needed the whole column.
@@ -387,6 +389,7 @@ impl Screen {
             home: home.unwrap_or_else(Home::empty),
             focus,
             prompt_returned: None,
+            came_back: None,
             unread: None,
             open: None,
             list_at: None,
@@ -544,6 +547,9 @@ impl Screen {
             self.look.due,
             self.letters.wake_at(),
             self.selection.wake_at(),
+            self.parts[Which::Prompt as usize]
+                .waits()
+                .then_some(self.still_until),
         ]
         .into_iter();
         all.flatten().min()
@@ -897,6 +903,13 @@ impl Screen {
         }
         let since = [&mut self.prompt_returned, &mut self.unread];
         since.into_iter().flatten().for_each(|since| since.show(ms));
+        // A page can still cover it.
+        if let Some(since) = &mut self.came_back
+            && self.help.is_none()
+            && self.frame.rows.iter().any(|r| r.which == Which::Prompt)
+        {
+            since.show(ms);
+        }
     }
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
@@ -2409,13 +2422,16 @@ impl Screen {
         })
     }
 
-    fn connection_steady(&self, arrived: u64) -> bool {
-        self.frame.target().is_none_or(|at| {
-            let row = &self.frame.rows[at];
-            row.which != Which::Prompt
-                || !row.key.starts_with("connection/")
-                || self.targets.steady(arrived)
-        })
+    /// A prompt that came back and the connection with the highlight have been in view for a
+    /// moment.
+    fn prompt_steady(&self, arrived: u64) -> bool {
+        self.came_back.is_none_or(|since| since.held(arrived))
+            && self.frame.target().is_none_or(|at| {
+                let row = &self.frame.rows[at];
+                row.which != Which::Prompt
+                    || !row.key.starts_with("connection/")
+                    || self.targets.steady(arrived)
+            })
     }
 
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
@@ -2426,7 +2442,7 @@ impl Screen {
             return false;
         }
         if self.focus == Which::Prompt {
-            return self.connection_steady(arrived)
+            return self.prompt_steady(arrived)
                 && self.prompt_returned.is_none_or(|since| since.held(arrived));
         }
         let Some(at) = self.frame.target() else {
@@ -2621,7 +2637,7 @@ impl Screen {
         // on "choose" must not send the draft when "start" takes its place.
         if hit.which == Which::Prompt
             && prompt::acts_on_choice(&hit.tap)
-            && (repeated || !self.connection_steady(arrived))
+            && (repeated || !self.prompt_steady(arrived))
         {
             return;
         }
@@ -3033,6 +3049,14 @@ impl Screen {
         self.pull();
         if ms >= self.still_until {
             self.take_in(ms);
+            // [prompt.start] It never runs into what somebody types, and an Enter that was meant
+            // for something else doesn't send it.
+            if self.parts[Which::Prompt as usize].waits() {
+                let cx = self.cx(Which::Prompt);
+                self.parts[Which::Prompt as usize].put_back(&self.home, &cx);
+                self.came_back = Some(Since::Pending);
+                (self.by_daemon, self.stale) = (true, true);
+            }
         }
         self.poll_detail();
         self.try_show_need();
