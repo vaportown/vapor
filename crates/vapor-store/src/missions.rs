@@ -442,7 +442,8 @@ fn start_key(key: &str) -> String {
 }
 
 /// The missions that began as Shepherd. Home reads this with every change on the screen.
-/// `LIKE` ignores case, so it can't search the index and would go through every log entry.
+/// `LIKE` ignores case, so it can't search the index and would read every entry that has a
+/// request ID.
 pub(crate) const SHEPHERD_BRIEFS: &str = "SELECT mission_id FROM mission_log
      WHERE kind='brief' AND request_id GLOB 'start/shepherd/*'";
 
