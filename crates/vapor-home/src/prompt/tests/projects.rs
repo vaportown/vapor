@@ -118,6 +118,57 @@ fn esc_or_a_tap_keeps_the_previous_folder_for_this_prompt() {
     }
 }
 
+fn chosen_folder(t: &Try) -> String {
+    t.prompt.pick.choice(&t.home).folder.unwrap()
+}
+
+// [prompt.choice] [prompt.names]
+#[test]
+fn the_row_of_the_folder_offers_esc_only_where_it_undoes_the_folder() {
+    let drafts = [
+        ("fix orchard.test", ""),
+        ("/model sonnet fix orchard.test", ""),
+        ("/effort high fix orchard.test", ""),
+        ("/model sonet fix orchard.test", ""),
+        ("/model sonet fix orchard.test", "enter"),
+    ];
+    let mut wrong = Vec::new();
+    for (tall, foot) in [(false, true), (true, true), (false, false)] {
+        for cols in [40, 60, 80] {
+            for (draft, key) in drafts {
+                let mut t = Try::empty();
+                enable(&mut t);
+                (t.cx.tall, t.cx.foot) = (tall, foot);
+                t.cx.width = Margins::of(cols).width;
+                t.paste(draft);
+                t.press(key);
+                assert_eq!(chosen_folder(&t), ORCHARD);
+                for press in 1.. {
+                    let offers = |line: &Line| line.text().contains("Esc undo");
+                    let offered = match foot {
+                        true => t.lines().iter().any(offers),
+                        false => t.prompt.lines(&t.home, &t.cx).iter().any(offers),
+                    };
+                    t.press("esc");
+                    let undone = chosen_folder(&t) != ORCHARD;
+                    // A narrow row can shorten the words, or leave them out.
+                    if offered && !undone || cols == 80 && undone && !offered {
+                        wrong.push(format!(
+                            "{cols} columns, tall: {tall}, foot: {foot}, {draft:?} {key}, Esc {press}: offered {offered}, undone {undone}"
+                        ));
+                    }
+                    if undone {
+                        break;
+                    }
+                    assert!(press < 4, "{draft}");
+                }
+            }
+        }
+    }
+    let all = wrong.join("\n");
+    assert!(wrong.is_empty(), "{} times:\n{all}", wrong.len());
+}
+
 // [prompt.choice] [prompt.start]
 #[test]
 fn recalling_a_prompt_respects_its_folder_override_until_edited() {

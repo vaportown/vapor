@@ -386,7 +386,7 @@ impl Prompt {
                 return Some(self.paid.foot(
                     cx,
                     self.blank(),
-                    self.pick.project(home).is_some(),
+                    self.pick.project(home).is_some() && self.undoes_folder(),
                     &folder,
                 ));
             }

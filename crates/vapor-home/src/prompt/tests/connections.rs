@@ -102,6 +102,14 @@ fn the_last_row_names_keys_that_work_while_no_connection_is_chosen() {
     // Enter opens the list, also beside a message.
     t.prompt.say(Tone::Low, "Nothing changed.", 0);
     assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    // In the open list it does nothing until something is chosen.
+    t.press("enter ctrl+s");
+    assert!(matches!(t.prompt.under, Under::Models(_)));
+    assert!(t.foot().ends_with("Esc undo"), "{}", t.foot());
+    t.press("enter");
+    assert!(matches!(t.prompt.under, Under::Models(_)));
+    t.press("down");
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
     // Tab does nothing in the list of folders, and no model is chosen either.
     let mut t = fresh(120);
     t.press("@folder enter zzz");

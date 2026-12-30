@@ -2005,7 +2005,7 @@ pub(crate) mod tests {
                     let list = Chooser::open(&pick, &home);
                     let mut lines = list.lines(&pick, &home, &cx);
                     let keys = ends::of_prompt(&cx, true);
-                    lines.push(ends::place(&pick, &home, &cx, &keys, None));
+                    lines.push(ends::place(&pick, &home, &cx, &keys, true, None));
                     // The loop may cut what the list says about a mission.
                     for line in lines.iter().filter(|l| l.key != "Mission") {
                         let used = usize::from(line.indent) + width(&line.left);

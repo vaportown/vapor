@@ -582,7 +582,11 @@ pub(super) fn enter(t: &mut Try, said: &str) -> String {
         (t.text().to_owned(), choice, under)
     };
     let (before, started) = (state(t), t.starts().len());
+    let reviews = t.prompt.review.is_some();
     t.press("enter");
+    if reviews && matches!(t.prompt.asks.back(), Some(Ask::Change { .. })) {
+        return "save default".into();
+    }
     let after = state(t);
     let starts = t.starts();
     if let Some(start) = starts.get(started) {

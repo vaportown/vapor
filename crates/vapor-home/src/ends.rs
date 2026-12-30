@@ -422,9 +422,10 @@ pub(crate) fn place(
     home: &Home,
     cx: &Cx,
     words: &[(&str, Hit)],
+    undoes: bool,
     me: Option<&str>,
 ) -> Line {
-    let can_undo = words.iter().any(|(_, hit)| *hit == Hit::Models);
+    let can_undo = undoes && words.iter().any(|(_, hit)| *hit == Hit::Models);
     if let Some(left) = project(pick, home, cx, can_undo) {
         return Line {
             key: CHOICE.into(),
@@ -476,6 +477,7 @@ pub(crate) fn low_foot(
     home: &Home,
     cx: &Cx,
     words: &[(&str, Hit)],
+    undoes: bool,
     me: Option<&str>,
 ) -> Foot {
     let right = keys_of(cx, Enter::Start, false);
@@ -485,7 +487,7 @@ pub(crate) fn low_foot(
             right,
         };
     }
-    if let Some(mut left) = project(pick, home, cx, true) {
+    if let Some(mut left) = project(pick, home, cx, undoes) {
         left.extend(giving_way(words));
         return Foot { left, right };
     }

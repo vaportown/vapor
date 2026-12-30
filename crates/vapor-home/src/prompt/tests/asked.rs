@@ -399,6 +399,67 @@ fn the_question_takes_the_place_of_what_was_said_before() {
 
 // [prompt.names]
 #[test]
+fn enter_answers_the_question_only_while_it_is_in_view() {
+    let draft = "/model sonet fix it";
+    type Cover = fn(&mut Try);
+    let covers: [(&str, &str, Cover); 4] = [
+        ("Ctrl+S on the default", "", |t| {
+            t.press("ctrl+s");
+        }),
+        ("the answer to a Ctrl+S before it", "@astra space", |t| {
+            t.reply(HomeReply::Done)
+        }),
+        ("a refused Ctrl+S before it", "@astra space", |t| {
+            t.refuse("Rex isn't running.")
+        }),
+        (
+            "an earlier prompt that didn't start",
+            "earlier enter",
+            |t| t.refuse("Rex isn't running."),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (tall, foot) in [(false, true), (true, true), (false, false)] {
+        for (what, first, cover) in covers {
+            let mut t = Try::empty();
+            (t.cx.tall, t.cx.foot) = (tall, foot);
+            t.press(first);
+            t.paste(draft);
+            if first == "@astra space" {
+                t.press("ctrl+s");
+            }
+            t.press("enter");
+            assert!(
+                t.line().contains("doesn't know sonet"),
+                "{what}: {}",
+                t.line()
+            );
+            cover(&mut t);
+            let (line, foot_says) = (t.line(), t.foot());
+            let (seen, starts) = (line.contains("doesn't know"), t.starts().len());
+            t.press("enter");
+            let sent = t.starts().len() > starts || t.text() != draft;
+            if sent && !seen {
+                wrong.push(format!(
+                    "tall: {tall}, foot: {foot}, {what}: {line:?}, last row {foot_says:?}"
+                ));
+            }
+            // The next Enter sends it after all.
+            if !sent {
+                assert!(
+                    t.line().contains("Press Enter again"),
+                    "{what}: {}",
+                    t.line()
+                );
+            }
+        }
+    }
+    let all = wrong.join("\n");
+    assert!(wrong.is_empty(), "{} times:\n{all}", wrong.len());
+}
+
+// [prompt.names]
+#[test]
 fn a_command_with_a_letter_typed_anew_counts_again() {
     for (at, letter) in [(0, "/"), (3, "d"), (5, "l")] {
         let mut t = Try::empty();
@@ -950,6 +1011,7 @@ fn any_key() -> impl Strategy<Value = &'static str> {
         "shift+tab",
         "enter",
         "space",
+        "ctrl+s",
         "ctrl+z",
         "ctrl+c",
         "ctrl+a",
@@ -998,10 +1060,19 @@ proptest! {
                 write(&mut t, step);
             }
             // These keys only move, choose, or send.
-            if ["home", "ctrl+e", "ctrl+a", "left", "right", "esc", "tab", "shift+tab", "enter"]
-                .contains(step)
-            {
+            let harmless = [
+                "home", "ctrl+e", "ctrl+a", "left", "right", "esc", "tab", "shift+tab", "enter",
+                "ctrl+s",
+            ];
+            if harmless.contains(step) {
                 prop_assert_eq!(work(&t), before, "{} in {:?}", step, steps);
+            }
+            // The next Enter sends an unknown name only while the question stands there.
+            let unknown = t.prompt.unknown(&t.prompt.field, &t.prompt.pick, &t.home);
+            let sends = matches!(t.prompt.under, Under::Nothing) && t.prompt.review.is_none();
+            if sends && matches!(unknown, Some((_, true))) {
+                let says = t.line();
+                prop_assert!(says.contains("doesn't know"), "{} in {:?}: {}", step, steps, says);
             }
         }
         t.prompt.asks.clear();

@@ -1574,11 +1574,31 @@ fn a_started_session_hides_no_request_in_the_lowest_panes() {
         for (home, waits) in [(sample::busy(), true), (sample::quiet(), false)] {
             let mut screen = opened(home, true, cols, rows);
             let (number, id) = start_from_prompt(&mut screen, 1_000);
-            screen.daemon(FromDaemon::Reply(number, HomeReply::Started { id }), 1_100);
+            let started = HomeReply::Started { id: id.clone() };
+            screen.daemon(FromDaemon::Reply(number, started), 1_100);
             let shown = text(&mut screen);
             assert_eq!(draft(&screen), "", "{cols}x{rows}\n{shown}");
             assert_eq!(shown.contains("NEEDS YOU"), waits, "{cols}x{rows}\n{shown}");
             assert_eq!(shown.contains("Started"), !waits, "{cols}x{rows}\n{shown}");
+            // The next Enter opens it either way.
+            screen.input(Input::Key(Key::plain(Code::Enter)), 2_000);
+            assert!(screen.effects().iter().any(|effect| matches!(effect,
+                Effect::Ask(_, HomeRequest::Open { session, .. }) if session == &id
+            )));
+        }
+    }
+}
+
+// [screen.rows] [prompt.start]
+#[test]
+fn a_started_session_leads_there_beside_a_request_where_a_last_row_stands() {
+    for (cols, rows) in [(40, 6), (80, 6), (80, 8), (80, 24), (80, 40), (120, 50)] {
+        let mut screen = opened(sample::busy(), true, cols, rows);
+        let (number, id) = start_from_prompt(&mut screen, 1_000);
+        screen.daemon(FromDaemon::Reply(number, HomeReply::Started { id }), 1_100);
+        let shown = text(&mut screen);
+        for words in ["NEEDS YOU", "Started"] {
+            assert!(shown.contains(words), "{cols}x{rows} {words}\n{shown}");
         }
     }
 }

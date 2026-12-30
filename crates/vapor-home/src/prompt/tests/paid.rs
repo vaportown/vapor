@@ -464,6 +464,31 @@ fn paid_late_answer_cannot_change_the_active_project_or_auto_start() {
     assert!(t.sent.is_empty());
 }
 
+// [prompt.choice] [prompt.names]
+#[test]
+fn the_row_below_a_price_offers_esc_only_where_it_undoes_the_folder() {
+    let mut t = Try::empty();
+    super::projects::enable(&mut t);
+    let (updates, events) = channel();
+    t.prompt.paid.source = Some((quote, updates));
+    release(&mut t.home, MODEL);
+    t.paste("/model sonet fix orchard.test");
+    choose(&mut t);
+    t.press("enter");
+    wake(&events);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.foot().contains("start paid"), "{}", t.foot());
+    // Esc takes the question back, makes the name text, and then undoes the folder.
+    for undoes in [false, false, true] {
+        let foot = t.foot();
+        assert_eq!(foot.contains("Esc undo"), undoes, "{foot}");
+        assert_eq!(folder(&t), super::projects::ORCHARD);
+        t.press("esc");
+    }
+    assert_eq!(folder(&t), API);
+    assert!(t.sent.is_empty());
+}
+
 fn unlock(selected: Selection, check: Check) -> Result<Preview, String> {
     match check {
         Check::Preview => Err("Unlock OpenRouter to check the price.".into()),

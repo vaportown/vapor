@@ -451,6 +451,8 @@ impl Prompt {
 
     fn say_with(&mut self, tone: Tone, words: impl Into<String>, until: Secs, microphone: bool) {
         let words = words.into();
+        // [prompt.names] It covers the question, so the next Enter asks again.
+        self.anyway = None;
         self.said = Some(Said {
             tone,
             words,
@@ -648,6 +650,12 @@ impl Prompt {
         asked
             .map(|(at, _)| names::keep(&mut self.field, at))
             .is_some()
+    }
+
+    /// Whether the next Esc undoes a folder that Vapor picked. A question about a name after
+    /// `/model` or `/effort`, and the name itself, come first.
+    pub(super) fn undoes_folder(&self) -> bool {
+        names::untaken(&self.field).is_none()
     }
 
     /// Takes a name, and says at once if the draft can't start with it.
@@ -2014,6 +2022,12 @@ impl Part for Prompt {
             let about_this = news.sign.is_none();
             let mut foot = news.foot();
             if about_this {
+                // The list of models stays open until something is chosen in it.
+                let enter = if models && missing {
+                    Enter::Nothing
+                } else {
+                    enter
+                };
                 foot.right = ends::keys_of(cx, enter, open);
             }
             return foot;
@@ -2044,7 +2058,8 @@ impl Part for Prompt {
                     && !matches!(choice.target, Target::Connection(_)) =>
             {
                 let keys = ends::of_pick(&pick, home, cx, self.voice.hears());
-                ends::low_foot(&pick, home, cx, &keys, self.me.as_deref())
+                let undoes = self.undoes_folder();
+                ends::low_foot(&pick, home, cx, &keys, undoes, self.me.as_deref())
             }
             _ => ends::foot(&pick, home, cx, enter, open),
         };
@@ -2160,7 +2175,14 @@ impl Part for Prompt {
             } else {
                 Vec::new()
             };
-            lines.push(ends::place(&pick, home, cx, &keys, me));
+            lines.push(ends::place(
+                &pick,
+                home,
+                cx,
+                &keys,
+                self.undoes_folder(),
+                me,
+            ));
         }
         match &self.under {
             Under::Nothing | Under::OpenRouter(..) => {}
