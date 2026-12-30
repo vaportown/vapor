@@ -44,6 +44,8 @@ Click the menu bar icon to open the small view. Press Command+Return to move the
 
 Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W hides the screen.
 
+Drag over your prompt, or hold Shift and press the arrow keys, to select part of it. Command+A selects all of it. Press Command+C to copy, Command+X to cut, and Command+V to paste. Command+Z undoes your last edit, and Command+Shift+Z brings it back. Command+Delete removes the text between the last line break and the cursor.
+
 Click **Layout** or press Ctrl+O to [preview session rows](session-layout.md). Try a check count in both views before applying it. You can move the screen during the review. Finish composing text before opening the review.
 
 Open **More options** and choose **Open Vapor in Rex** or press Command+O to bring the Rex workspace forward. Right-click the menu bar icon for the same menu, including **Restart screen**, size presets, **Launch at login**, **Notification settings…**, and **Quit Vapor**.
