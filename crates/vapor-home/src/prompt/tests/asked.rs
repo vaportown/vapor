@@ -345,7 +345,7 @@ fn the_question_promises_a_start_only_when_enter_gives_one() {
     assert!(matches!(t.prompt.under, Under::Models(_)));
 }
 
-// [prompt.names] [prompt.files]
+// [prompt.names]
 #[test]
 fn a_list_that_opens_later_hides_the_question() {
     // The files of the folder were read after it.

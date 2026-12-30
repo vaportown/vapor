@@ -2422,7 +2422,6 @@ mod tests {
         assert_eq!(saved["kept"], kept);
     }
 
-    // [prompt.edit]
     #[test]
     fn a_long_name_in_a_mark_counts_toward_the_size_of_the_undo_steps() {
         let mut field = Field::default();
