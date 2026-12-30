@@ -897,6 +897,33 @@ fn a_manager_reads_no_password_that_a_worker_saw() {
     assert!(leaks.is_empty(), "{leaks:#?}");
 }
 
+// [missions.turn] Count all actions together. Only Codex accepts this array constraint.
+#[test]
+fn each_client_learns_the_total_action_limit() {
+    for model in [Family::Sol, Family::Opus, Family::Astra] {
+        let mut bench = Bench::new();
+        bench.manager.turn.as_mut().unwrap().model = model;
+        let shape: Value = serde_json::from_str(&bench.with(|facts| facts.shape())).unwrap();
+        let actions = &shape["properties"]["actions"];
+        assert!(actions["items"]["anyOf"].is_array());
+        if model.client() == Client::Codex {
+            assert_eq!(actions["maxItems"], 12);
+        } else {
+            assert!(actions.get("maxItems").is_none());
+        }
+        for failed in [false, true] {
+            if failed {
+                bench.manager.trouble.failed = 1;
+                bench.manager.trouble.why = "More than 12 actions.".into();
+            }
+            let prompt = bench.prompt();
+            assert!(prompt.contains("at most 12 actions in total"));
+            assert!(prompt.contains("leave `done` false"));
+            assert_eq!(prompt.contains("More than 12 actions."), failed);
+        }
+    }
+}
+
 /// Every action that the prompt explains is one that Vapor reads, and the shape allows it.
 #[test]
 fn the_prompt_the_shape_and_the_types_agree() {
