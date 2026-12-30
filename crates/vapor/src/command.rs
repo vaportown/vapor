@@ -2658,6 +2658,11 @@ async fn run_provider(
         let poll_readiness = Arc::clone(&readiness);
         let poll_btw = Arc::clone(&supports_btw);
         let recipient = Arc::clone(&inbox_recipient);
+        let followups = config
+            .settings
+            .as_ref()
+            .filter(|_| config.auto_continue && config.auto_followup)
+            .map(|(reader, _)| reader.clone());
         let instance = approval_control.instance().map(str::to_owned);
         let fetch = move |poll| {
             let (client, session) = (client.clone(), session.clone());
@@ -2670,6 +2675,7 @@ async fn run_provider(
             // A reset racing this poll cannot relabel an old claim.
             let claim_epoch = receiver.current_reset_epoch();
             let seen = receiver.snapshot();
+            let followups = followups.clone();
             let input = Arc::clone(&input);
             let instance = instance.clone();
             async move {
@@ -2721,7 +2727,14 @@ async fn run_provider(
                     return Ok(None);
                 }
                 let ordinary = receiver
-                    .claim_notice(&client, &session, claim_epoch, state, btw)
+                    .claim_notice(
+                        &client,
+                        &session,
+                        claim_epoch,
+                        state,
+                        btw,
+                        followups.is_some() && seen.idle && state == vapor_proto::SessionDeliveryState::IdlePrompt,
+                    )
                     .await?;
                 let Some(mut m) = ordinary else {
                     return Ok(None);
@@ -2732,6 +2745,21 @@ async fn run_provider(
                     return Ok(None);
                 }
                 m.selection_binding = None;
+                // [sessions.open] A person can change follow-ups or start
+                // another turn while the host checks the merge. Keep the news.
+                if let Some(news) = crate::autopilot::merge_news(&m) {
+                    let allowed = if let Some(reader) = followups {
+                        matches!(
+                            tokio::time::timeout(std::time::Duration::from_secs(1), reader.request()).await,
+                            Ok(Ok((current, _))) if current.followup_turns
+                        )
+                    } else {
+                        false
+                    };
+                    if !allowed || receiver.snapshot() != seen {
+                        m.text.truncate(news.len());
+                    }
+                }
                 if receiver.current_reset_epoch() != claim_epoch {
                     let stale = crate::autopilot::INBOX_STALE;
                     let _ = client.settle_inbox(&session, &m.id, stale).await;

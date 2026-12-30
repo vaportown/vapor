@@ -202,7 +202,7 @@ async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
     let client = crate::client::VaporClient::standalone(LocalPoolStore::in_memory());
     assert!(
         watch
-            .claim_notice(&client, "recipient", 0, ActivelyWorking, true)
+            .claim_notice(&client, "recipient", 0, ActivelyWorking, true, false)
             .await
             .unwrap()
             .is_none()

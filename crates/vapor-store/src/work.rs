@@ -199,25 +199,97 @@ impl VaporStore {
     /// [sessions.open] A monitor ending, a green check, or a task going idle
     /// cannot release another wait. Read all owners from one committed snapshot.
     pub fn session_can_finish(&self, host: &str, id: &str, wrapper: &str) -> Result<bool, String> {
+        self.read(|conn| {
+            conn.with_snapshot(|conn| self.session_free(conn, host, id, wrapper, None))
+        })
+    }
+
+    /// [sessions.open] Only the exact batch of merge receipts about to be
+    /// delivered can be set aside, and only to ask for a summary. Closing
+    /// the session must keep waiting for the delivery itself.
+    pub fn session_can_summarize_merge(
+        &self,
+        host: &str,
+        id: &str,
+        wrapper: &str,
+        carrier: &str,
+        answer: u64,
+        verified: impl Fn(&str) -> bool,
+    ) -> Result<bool, String> {
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                if !self.session_free(conn, host, id, wrapper, Some(carrier))? {
+                    return Ok(false);
+                }
+                // A close, cancellation, or failed check on a sibling can end its
+                // watch without leaving an open wait. Check every result since
+                // the answer, and require every receipt in the batch to match.
+                let rows = conn.query_cached(
+                    "WITH recent AS (
+                    SELECT l.id, CASE WHEN l.phase='merged' AND l.next_poll IS NULL
+                      AND l.head_sha=json_extract(l.state_json,'$.head_sha')
+                      AND l.repo=json_extract(l.state_json,'$.repo')
+                      AND l.pr=json_extract(l.state_json,'$.pr')
+                      AND ((NOT l.merge AND l.reviewed_head IS NULL AND l.reviewed_base IS NULL)
+                        OR (l.reviewed_head=l.head_sha AND l.reviewed_base=json_extract(l.state_json,'$.base_ref')))
+                      THEN l.state_json END AS receipt
+                    FROM landings l JOIN landing_sessions s ON l.id=s.landing_id
+                    WHERE l.host=?1 AND NOT s.muted AND s.session=?2 AND s.wrapper_session=?3
+                      AND l.updated>=?5
+                 ), batch AS (
+                    SELECT id FROM session_inbox WHERE session=?2 AND wrapper_session=?3
+                      AND state='claimed' AND source='landing' AND (id=?4 OR carrier=?4)
+                 )
+                 SELECT receipt FROM recent WHERE EXISTS (SELECT 1 FROM batch WHERE id=?4)
+                   AND NOT EXISTS (
+                     SELECT 1 FROM batch i LEFT JOIN recent l
+                       ON i.id IN ('landing/'||l.id||'/merged', 'landing/'||l.id||'/merged/to/'||?2)
+                     WHERE l.id IS NULL
+                   )",
+                    &[
+                        host.into(),
+                        id.into(),
+                        wrapper.into(),
+                        carrier.into(),
+                        answer.into(),
+                    ],
+                )?;
+                Ok(!rows.is_empty()
+                    && rows
+                        .iter()
+                        .all(|row| row.get_opt_string(0).as_deref().is_some_and(&verified)))
+            })
+        })
+    }
+
+    fn session_free(
+        &self,
+        conn: &SqliteConn,
+        host: &str,
+        id: &str,
+        wrapper: &str,
+        merge: Option<&str>,
+    ) -> Result<bool, String> {
         if host != self.device.host || id.is_empty() || wrapper.is_empty() {
             return Ok(false);
         }
-        self.read(|conn| conn.with_snapshot(|conn| {
-            for name in [id, wrapper] {
-                if !open_rows(conn, Some(&Subject::Session(name.to_owned())))?.is_empty() {
-                    return Ok(false);
-                }
+        for name in [id, wrapper] {
+            if !open_rows(conn, Some(&Subject::Session(name.to_owned())))?.is_empty() {
+                return Ok(false);
             }
-            // Monitors use the store's short device ID. A terminal monitor retains
-            // its last message ID even after delivery. The inbox owns that wait.
-            // An input claim clears its text before the wrapper reports the result.
-            // A revival belongs to the origin at issue, even after a new PR owner.
-            let pending = conn.query_cached(
+        }
+        // Monitors use the store's short device ID. A terminal monitor retains
+        // its last message ID even after delivery. The inbox owns that wait.
+        // An input claim clears its text before the wrapper reports the result.
+        // A revival belongs to the origin at issue, even after a new PR owner.
+        let pending = conn.query_cached(
                 "SELECT 1 WHERE
                   EXISTS (SELECT 1 FROM session_monitors WHERE host=?4 AND session_id IN (?2,?3)
                     AND phase NOT IN ('completed','cancelled','expired','session_closed'))
                   OR EXISTS (SELECT 1 FROM session_inbox WHERE (session IN (?2,?3) OR wrapper_session=?3)
-                    AND state IN ('queued','claimed'))
+                    AND state IN ('queued','claimed')
+                    AND (?5 IS NULL OR state='queued' OR source<>'landing' OR session<>?2
+                      OR wrapper_session<>?3 OR coalesce(carrier,id)<>?5))
                   OR EXISTS (SELECT 1 FROM _vapor_session_input WHERE host=?1 AND phase IN ('queued','unknown')
                     AND (json_extract(subject,'$.session_id')=?3
                         OR (phase='queued' AND json_extract(subject,'$.task_id')=?2)))
@@ -234,9 +306,8 @@ impl VaporStore {
                         AND json_extract(t.followup_json,'$.triggered_at_secs') IS NULL)))
                   OR EXISTS (SELECT 1 FROM pr_revivals WHERE host=?1 AND acked_at_secs IS NULL
                     AND json_extract(packet_json,'$.origin_session') IN (?2,?3))",
-                &[host.into(),id.into(),wrapper.into(),self.device_hex16().into()])?;
-            Ok(pending.is_empty())
-        }))
+                &[host.into(),id.into(),wrapper.into(),self.device_hex16().into(),merge.map(str::to_owned).into()])?;
+        Ok(pending.is_empty())
     }
 
     pub fn work_fence(&self, work: &Record, fence: &Fence) -> Result<(), String> {

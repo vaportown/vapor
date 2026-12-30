@@ -178,6 +178,7 @@ fn changed_checks_resize_and_a_missed_update_require_another_review() {
             live: vec![Now {
                 id: "s2".into(),
                 live: vec![Live::Pull {
+                    repo: None,
                     number: 418,
                     state: PullState::Checking,
                     checks: 7,
@@ -377,6 +378,7 @@ fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
                     live: vec![Now {
                         id: "s2".into(),
                         live: vec![Live::Pull {
+                            repo: None,
                             number: 418,
                             state: PullState::Checking,
                             checks: 7,

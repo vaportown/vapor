@@ -199,6 +199,33 @@ pub(crate) fn get_inbox_meta(
 }
 
 impl VaporStore {
+    /// [shepherd.disk] Delayed merge receipts, without message text. Match
+    /// both the original reader and the extra readers of a shared watch.
+    pub fn waiting_merge_receipts(
+        &self,
+        host: &str,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        self.read(|conn| {
+            let rows = conn.query_cached(
+                "SELECT l.id, s.session, s.wrapper_session FROM landings l
+                 JOIN landing_sessions s ON s.landing_id=l.id
+                 JOIN session_inbox i ON i.id IN ('landing/'||l.id||'/merged',
+                                                  'landing/'||l.id||'/merged/to/'||s.session)
+                 WHERE l.host=?1 AND l.phase='merged' AND l.next_poll IS NULL AND NOT s.muted
+                   AND i.session=s.session AND i.wrapper_session=s.wrapper_session
+                   AND i.source='landing' AND i.state IN ('queued','claimed') AND i.outcome IS NULL AND i.created<=?2
+                 ORDER BY i.created, i.id LIMIT ?3",
+                &[host.into(), through.into(), (limit as u64).into()],
+            )?;
+            Ok(rows
+                .iter()
+                .map(|row| (row.get_string(0), row.get_string(1), row.get_string(2)))
+                .collect())
+        })
+    }
+
     /// Reads messaging v2 metadata for one inbox message id, if stored.
     pub fn inbox_meta_get(&self, message_id: &str) -> Result<Option<InboxMessageMeta>, String> {
         self.read(|conn| get_inbox_meta(conn, message_id))

@@ -29,13 +29,16 @@ pub const SENDERS: [&str; 11] = [
 
 /// Whether a line that Vapor typed only tells the session something. Every other
 /// line is work, and a session goes on with it after a limit. A merge is the one
-/// piece of news that asks for nothing.
+/// piece of news that asks for no action beyond reporting the result.
 #[must_use]
 pub fn is_notice(prompt: &str) -> bool {
-    prompt
-        .trim()
-        .strip_prefix(PREFIX)
-        .is_some_and(crate::landing::is_merged_line)
+    prompt.trim().strip_prefix(PREFIX).is_some_and(|line| {
+        // A single fixed response format must not start another follow-up.
+        crate::landing::is_merged_line(
+            line.strip_suffix(crate::landing::MERGE_SUMMARY)
+                .unwrap_or(line),
+        )
+    })
 }
 
 /// Decision taken when a wrapper session polls for its next inbox message.
@@ -348,7 +351,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn a_merge_alone_is_a_notice_and_a_merge_with_anything_more_is_work(
+        fn a_merge_notice_allows_only_its_fixed_summary_format(
             prs in proptest::collection::vec(("[a-z]{1,6}/[a-z.-]{1,6}|[a-z]{0,6}", 1u64..999), 1..6),
             more in "[a-z#,. ]{0,20}[a-z]",
         ) {
@@ -356,6 +359,9 @@ mod tests {
             let line = crate::landing::merged_line(&labels);
             let typed = format!("{PREFIX}{line}");
             prop_assert!(is_notice(&typed), "{}", typed);
+            let recap = format!("{typed}{}", crate::landing::MERGE_SUMMARY);
+            prop_assert!(is_notice(&recap));
+            prop_assert!(!is_notice(&format!("{recap} {more}")), "unexpected work in a receipt");
             for work in [line.clone(), format!("{typed} {more}"), format!("{PREFIX}{more}{line}")] {
                 prop_assert!(!is_notice(&work), "{}", work);
             }

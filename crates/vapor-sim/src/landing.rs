@@ -556,6 +556,11 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                 }
                 Effect::Notify { key, kind } => {
                     match kind {
+                        NotifyKind::ChecksPassed => {
+                            assert_eq!(forge.state, PrState::Open, "seed {seed}");
+                            assert!(state.required_ready && !state.merge, "seed {seed}");
+                            assert!(!truth_fails && !truth_asks, "seed {seed}");
+                        }
                         NotifyKind::Merged => {
                             assert_eq!(forge.state, PrState::Merged, "seed {seed}")
                         }
@@ -750,6 +755,11 @@ fn ask_for_line(
             LineFate::Superseded | LineFate::Stale => done.push((*key).to_owned()),
             LineFate::Type => {
                 match Line::parse(key) {
+                    Some(Line::ChecksPassed { sha }) => {
+                        assert_eq!(stored.head_sha, sha, "seed {seed}");
+                        assert_eq!(stored.phase, LandingPhase::Checking, "seed {seed}");
+                        assert!(stored.required_ready && !stored.merge, "seed {seed}");
+                    }
                     Some(Line::Failed { sha }) => assert!(
                         stored.head_sha == sha
                             && (stored.phase == LandingPhase::Failed
