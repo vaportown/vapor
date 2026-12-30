@@ -143,6 +143,14 @@ fn can_wait(state: &LandingState, key: &str) -> bool {
                 Some(Line::ChecksPassed { sha }) => {
                     sha == state.head_sha && state.phase == LandingPhase::Checking && !state.merge
                 }
+                // A lost queue entry can wait through another run of
+                // checks, a hold, or a failed read on the same commit.
+                Some(Line::MergeFailed { sha, .. }) => {
+                    sha == state.head_sha
+                        && state.phase == LandingPhase::Checking
+                        && state.merge
+                        && state.merge_missing()
+                }
                 Some(Line::Rerun { sha }) => {
                     sha == state.head_sha
                         && state.phase == LandingPhase::Failed
@@ -479,7 +487,15 @@ proptest! {
                                         | LandingPhase::Failed
                                 ));
                             }
-                            Some(Line::MergeFailed { sha, .. } | Line::Conflicting { sha }) => {
+                            Some(Line::MergeFailed { sha, .. }) => {
+                                prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
+                                prop_assert_eq!(&state.head_sha, sha);
+                                if state.merge_missing() && !state.timed_out() {
+                                    prop_assert!(state.merge && state.required_ready && !held);
+                                    prop_assert_eq!(&state.detail, vapor_core::landing::MERGE_MISSING);
+                                }
+                            }
+                            Some(Line::Conflicting { sha }) => {
                                 prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
                                 prop_assert_eq!(&state.head_sha, sha);
                             }

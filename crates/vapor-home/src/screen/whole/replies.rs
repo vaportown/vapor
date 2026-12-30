@@ -1502,7 +1502,7 @@ fn a_result_arrives_above_the_same_answer_and_leaves_on_reset() {
 // [sessions.live] [screen.widths]
 #[test]
 fn landing_shows_holds_and_merges_until_a_request_needs_input() {
-    use vapor_proto::home::TurnEnd;
+    use vapor_proto::home::{Live, Now, PullState, TurnEnd};
     for cols in [40, 60, 80, 120] {
         let mut home = sample::busy();
         home.sessions.truncate(1);
@@ -1514,6 +1514,25 @@ fn landing_shows_holds_and_merges_until_a_request_needs_input() {
         s.state = SessionState::Done;
         s.turn_end = Some(TurnEnd::Landing);
         s.summary = "demo/app#7 held · demo/app#8 merging".into();
+        home.live.push(Now {
+            id: s.id.clone(),
+            live: vec![
+                Live::Pull {
+                    repo: None,
+                    number: 8,
+                    state: PullState::Ready,
+                    passed: 1,
+                    checks: 1,
+                },
+                Live::Pull {
+                    repo: Some("demo/lib".into()),
+                    number: 7,
+                    state: PullState::ClosedUnmerged,
+                    passed: 1,
+                    checks: 1,
+                },
+            ],
+        });
         let mut screen = opened(home, true, cols, 39);
         let shown = text(&mut screen);
         assert!(
@@ -1524,7 +1543,9 @@ fn landing_shows_holds_and_merges_until_a_request_needs_input() {
         screen.input(tap, 1000);
         let shown = text(&mut screen);
         assert!(
-            shown.contains("#7 held") && shown.contains("#8 merging"),
+            shown.contains("#7 held")
+                && shown.contains("#8 merging")
+                && shown.contains("demo/lib#7 closed without merging"),
             "{cols}\n{shown}"
         );
         let mut session = screen.home.sessions[0].clone();
@@ -1541,6 +1562,7 @@ fn landing_shows_holds_and_merges_until_a_request_needs_input() {
         assert!(
             shown.contains("Waiting for your input")
                 && !shown.contains("#7 held")
+                && !shown.contains("closed without merging")
                 && !shown.contains("Landing"),
             "{cols}\n{shown}"
         );

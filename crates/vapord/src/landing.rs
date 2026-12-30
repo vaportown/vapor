@@ -3219,21 +3219,10 @@ impl DaemonState {
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
         let pre_head = pre_head.as_deref();
         let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
-        // [land.commit] A merge, a close, or a check rerun can leave the
-        // head unchanged. Wait for the scheduled poll unless the joining
-        // read saw an older open head that this watch already left behind.
-        let stale_poll = parsed_current
-            .as_ref()
-            .filter(|state| {
-                let older_head = initial_view.state == PrState::Open
-                    && state.head_sha != initial_view.head_sha
-                    && state.seen_sha(&initial_view.head_sha);
-                !older_head
-                    || state.base_ref != initial_view.base_ref
-                    || base_detail(&state.detail) == WORKFLOW_ACTION
-                    || state.asks_for_action()
-            })
-            .map(|state| state.observations);
+        // [land.commit] A merge, close, or rerun can leave the head
+        // unchanged. An earlier head can also return after a force-push.
+        // Use history to tolerate replica lag below, but always poll again.
+        let stale_poll = parsed_current.as_ref().map(|state| state.observations);
         let mut effective_watched_sha = target_sha.to_owned();
         let stale_sha = if created {
             explicit_expected
@@ -4328,17 +4317,41 @@ impl DaemonState {
         }
         // Invalidate ownership before any subsequent effect or publication.
         // An unavailable poll gives no evidence either way.
-        if row.merge_sha.is_some()
+        let at = now.saturating_add(started.elapsed().as_secs());
+        let mut state = serde_json::from_str::<LandingState>(&row.state_json);
+        if let Some(sha) = row.merge_sha.as_deref()
             && row.cancel_requested.is_none()
             && (merged_head.is_some()
                 || matches!(&seen, Observation::Poll { pr, .. } if !(pr.auto_merge || pr.in_merge_queue)))
         {
-            db.landing_merge_sha(id, None)?;
+            // [land.commit] A restart can find only the write recorded by
+            // landing_begin_merge. Save the attempt and clear its ownership
+            // atomically so another interruption cannot repeat the write.
+            if row.merge
+                && let Observation::Poll { pr, .. } = &seen
+                && pr.state == PrState::Open
+                && pr.head_sha == sha
+                && let Ok(state) = &mut state
+            {
+                state.recover_merge_attempt(sha, &pr.base_ref, at);
+                let save = LandingSave {
+                    id,
+                    phase: state.phase.as_str(),
+                    head_sha: Some(sha),
+                    merge_sha: None,
+                    state_json: &serde_json::to_string(&state).map_err(|e| e.to_string())?,
+                    next_poll: Some(at),
+                };
+                if !db.landing_save(&save, at)? {
+                    return Ok(());
+                }
+            } else {
+                db.landing_merge_sha(id, None)?;
+            }
             row.merge_sha = None;
             row.merge_event = None;
         }
-        let at = now.saturating_add(started.elapsed().as_secs());
-        let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json) else {
+        let Ok(mut state) = state else {
             // A state this build cannot read is never acted on: the landing ends.
             // A cancel still keeps its promise about the merge the landing queued.
             if row.cancel_requested.is_some() && row.merge_sha.is_some() {
@@ -7265,9 +7278,22 @@ mod tests {
             Closed,
             Disabled,
             OlderWrapper,
+            Reviewed,
+            OtherHead,
+            OtherBase,
         }
         use Case::*;
-        for case in [Complete, Answered, Watching, Closed, Disabled, OlderWrapper] {
+        for case in [
+            Complete,
+            Answered,
+            Watching,
+            Closed,
+            Disabled,
+            OlderWrapper,
+            Reviewed,
+            OtherHead,
+            OtherBase,
+        ] {
             let h = WaitHarness::new().await;
             let (session, wrapper, token) = h.adopt_session_tokens("reader").await;
             crate::settings::set(
@@ -7278,7 +7304,7 @@ mod tests {
             .await
             .unwrap();
             let db = h.state.landing_store().unwrap();
-            let watch = |pr: u64| serde_json::json!({"repo":"o/r","pr":pr,"url":"","merge":false,"types_lines":true});
+            let watch = |pr: u64| serde_json::json!({"repo":"o/r","pr":pr,"url":"","merge":pr == 7 && matches!(case, Reviewed | OtherHead | OtherBase),"types_lines":true});
             for pr in [7, 8] {
                 let (status, reply) = h
                     .http("POST", "/v1/landings", Some(&token), Some(watch(pr)))
@@ -7296,7 +7322,13 @@ mod tests {
             h.state.hold_tasks().upsert(task);
             h.forge.update(|f| {
                 f.pr.state = PrState::Merged;
-                f.pr.merge_commit = Some("b".repeat(40));
+                if case == OtherHead {
+                    f.pr.head_sha = SHA_NEXT.into();
+                    f.run_head = SHA_NEXT.into();
+                } else if case == OtherBase {
+                    f.pr.base_ref = "other".into();
+                }
+                f.pr.merge_commit = Some("c".repeat(40));
                 f.checks[0].bucket = Bucket::Pass;
             });
             h.state.landing_tick(now + 1).await.unwrap();
@@ -7331,7 +7363,11 @@ mod tests {
             let m: vapor_proto::InboxMessage = serde_json::from_value(body).unwrap();
             assert!(m.text.contains("#7") && m.text.contains("#8"), "{m:?}");
             let summary = m.text.contains("final summary");
-            assert_eq!(summary, case == Complete, "{case:?} {m:?}");
+            assert_eq!(
+                summary,
+                matches!(case, Complete | Reviewed),
+                "{case:?} {m:?}"
+            );
             assert!(
                 !db.session_can_finish(&h.state.host_id().0, &session, "reader")
                     .unwrap()
@@ -9155,6 +9191,57 @@ mod tests {
         );
     }
 
+    // [land.commit] A return to a previously seen head can be a force-push.
+    // Only the next poll can distinguish it from a lagging replica.
+    #[tokio::test]
+    async fn rejoining_after_a_force_push_back_to_an_earlier_commit_waits_for_its_checks() {
+        let h = WaitHarness::new().await;
+        let register = || {
+            h.http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false})),
+            )
+        };
+        let (_, first) = register().await;
+        let id = first["landing"]["id"].as_str().unwrap();
+        let now = DaemonState::now_secs();
+        h.state.landing_tick(now + 1).await.unwrap();
+        h.forge.update(|f| {
+            f.pr.head_sha = SHA_NEXT.into();
+            f.run_head = SHA_NEXT.into();
+            f.checks[0].bucket = Bucket::Pass;
+        });
+        h.state.landing_tick(now + 22).await.unwrap();
+        h.forge.update(|f| {
+            f.pr.head_sha = HEAD.into();
+            f.run_head = HEAD.into();
+            f.checks[0].bucket = Bucket::Pending;
+        });
+        let (_, next) = register().await;
+        let path = format!("/v1/landings/{id}/wait");
+        let poll = || {
+            h.http(
+                "POST",
+                &path,
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({"waiter_id":next["waiter_id"],"timeout_ms":0})),
+            )
+        };
+        let (_, cached) = poll().await;
+        assert_eq!(cached["done"], false, "{cached}");
+        h.state.landing_tick(now + 23).await.unwrap();
+        let (_, current) = poll().await;
+        assert_eq!(current["done"], false, "{current}");
+        assert_eq!(current["landing"]["head_sha"], HEAD);
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        h.state.landing_tick(now + 44).await.unwrap();
+        let (_, failed) = poll().await;
+        assert_eq!(failed["done"], true, "{failed}");
+        assert_eq!(failed["exit_code"], 1, "{failed}");
+    }
+
     #[tokio::test]
     async fn wait_mode_handles_stale_sha_inversion_push_lag_and_preserves_created_on_retry() {
         let h = WaitHarness::new().await;
@@ -9233,6 +9320,20 @@ mod tests {
             .await;
         assert_eq!(inverted["stale_sha"], Value::Null, "{inverted}");
         let inv_waiter = inverted["waiter_id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/landings/{landing_id}/wait");
+        let (_, cached) = h
+            .http(
+                "POST",
+                &path,
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "waiter_id":inv_waiter,"timeout_ms":0
+                })),
+            )
+            .await;
+        assert_eq!(cached["done"], false, "{cached}");
+        h.forge.update(|f| f.pr.head_sha = SHA_NEXT.into());
+        h.state.landing_tick(t0 + 26).await.unwrap();
         let (_, inv_done) = h
             .http(
                 "POST",

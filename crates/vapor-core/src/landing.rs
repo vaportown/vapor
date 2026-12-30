@@ -577,6 +577,11 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                             current
                         }
                         Some(Line::MergeFailed { sha, .. }) => {
+                            // An action or conflict can keep the phase at
+                            // Checking after GitHub restored the request.
+                            if matches!(state.queue_status, Some(QueueStatus::Present | QueueStatus::Rechecking)) {
+                                return LineFate::Stale;
+                            }
                             if state.merge_missing() && !state.merge {
                                 return LineFate::Stale;
                             }
@@ -1160,6 +1165,37 @@ impl LandingState {
         }
     }
 
+    // [land.commit] A retarget can change every required check without
+    // changing the commit. Preserve the evidence on a legacy watch until
+    // the first observation establishes its base.
+    fn follow_target(&mut self, head: &str, base: String, now: u64) {
+        let moved = !self.base_ref.is_empty() && base != self.base_ref;
+        if moved {
+            self.retargets = self.retargets.saturating_add(1);
+        }
+        if moved || head != self.head_sha {
+            self.new_head(head.to_owned(), now);
+        }
+        self.base_ref = base;
+    }
+
+    /// [land.commit] The daemon recorded a write for this target, but a
+    /// crash may have lost the poll that requested it. Keep that attempt
+    /// when the forge reports an empty queue. Only a poll counts as a read.
+    pub fn recover_merge_attempt(&mut self, head: &str, base: &str, now: u64) {
+        self.follow_target(head, base.to_owned(), now);
+        self.merge_queued = false;
+        self.in_merge_queue = false;
+        if self.phase == LandingPhase::Checking
+            && !self.merge_blocked
+            && self.queue_status.is_none()
+        {
+            self.merge_attempts = self.merge_attempts.max(1);
+            self.phase = LandingPhase::Merging;
+            self.detail.clear();
+        }
+    }
+
     fn poll(
         &mut self,
         pr: PrView,
@@ -1179,18 +1215,8 @@ impl LandingState {
             self.expire(now, out);
             return;
         }
-        // [land.commit] A retarget can change every required check without
-        // changing the commit. Preserve the evidence on a legacy watch until
-        // the first observation establishes its base.
         self.observations = self.observations.saturating_add(1);
-        let moved = !self.base_ref.is_empty() && pr.base_ref != self.base_ref;
-        if moved {
-            self.retargets = self.retargets.saturating_add(1);
-        }
-        if moved || pr.head_sha != self.head_sha {
-            self.new_head(pr.head_sha.clone(), now);
-        }
-        self.base_ref = pr.base_ref;
+        self.follow_target(&pr.head_sha, pr.base_ref, now);
         self.in_merge_queue = pr.in_merge_queue && pr.state == PrState::Open;
         if pr.state == PrState::Open && (pr.auto_merge || pr.in_merge_queue) {
             self.queue_status = Some(QueueStatus::Present);
@@ -3400,6 +3426,24 @@ mod tests {
             [LineFate::Type]
         );
         assert!(go(&mut s, passing(open(A)), 1_160 + 12 * 3600).is_empty());
+        let mut action = s.clone();
+        let restored_with_action = poll(
+            PrView {
+                in_merge_queue: true,
+                ..open(A)
+            },
+            &[check("build", Bucket::ActionRequired)],
+            &["build"],
+        );
+        let action_key = format!("check_action/{A}/1");
+        assert_eq!(
+            go(&mut action, restored_with_action, 45_000),
+            [notify(&action_key, NotifyKind::CheckAction)]
+        );
+        assert_eq!(
+            judge_lines(&[&key, &action_key], LandingNow::Stored(&action)),
+            [LineFate::Stale, LineFate::Type]
+        );
         let mut restored = s.clone();
         assert!(
             go(

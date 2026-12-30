@@ -104,7 +104,7 @@ impl Cache {
         // [sessions.live] A result can arrive without a new answer or work edit.
         let show_results = page == Page::Latest
             && session.state == SessionState::Done
-            && session.turn_end.is_none();
+            && matches!(session.turn_end, None | Some(TurnEnd::Landing));
         let outcomes = home.live(&session.id).iter().filter(|item| {
             show_results
                 && matches!(
@@ -145,7 +145,8 @@ impl Cache {
                 if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
                 {
                     self.words("Pull requests", &session.summary, width);
-                } else if !self.outcomes.is_empty() {
+                }
+                if !self.outcomes.is_empty() {
                     let title = if self.outcomes.len() == 1 {
                         "Landing result"
                     } else {

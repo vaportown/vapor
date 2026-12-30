@@ -48,15 +48,18 @@ impl Pulls {
         }
         // [sessions.live] A settled answer can be older than the result.
         // Reconsider on every read, even when the landing has stopped polling.
-        if let Some(since) = idle_since
-            && self.pulls.first().is_some_and(|p| p.ended.is_some())
-        {
-            return self
+        if let Some(since) = idle_since {
+            // Keep the current watch first for the live line. A different
+            // pull request can finish while that watch waits for review.
+            let active = self.pulls.first().filter(|p| p.ended.is_none());
+            let results = self
                 .pulls
                 .iter()
-                .take_while(|pull| pull.ended.is_some_and(|at| at >= since))
+                .filter(|p| p.ended.is_some_and(|at| at >= since));
+            return active
+                .into_iter()
                 .cloned()
-                .map(|pull| Pull { keep: true, ..pull })
+                .chain(results.cloned().map(|pull| Pull { keep: true, ..pull }))
                 .collect();
         }
         self.pulls.first().cloned().into_iter().collect()

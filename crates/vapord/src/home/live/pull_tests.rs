@@ -303,7 +303,13 @@ fn every_result_since_the_answer_survives_a_fresh_read() {
     lands(&state, "two", 8, "{}", 92);
     step(&state, "one", "merged", r#"{"merged_at":120}"#, 120);
     let mut pulls = Pulls::default();
-    assert_eq!(pulls.read(&state, "a").len(), 1);
+    for cache in [&mut pulls, &mut Pulls::default()] {
+        let mixed = cache.read(&state, "a");
+        assert_eq!(mixed.len(), 2);
+        assert_eq!((mixed[0].number, mixed[0].state), (8, PullState::Checking));
+        assert_eq!((mixed[1].number, mixed[1].state), (7, PullState::Merged));
+        assert!(mixed[1].live(120 + 12 * 3600).is_some());
+    }
     step(
         &state,
         "two",

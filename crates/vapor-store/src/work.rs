@@ -230,6 +230,8 @@ impl VaporStore {
                       AND l.head_sha=json_extract(l.state_json,'$.head_sha')
                       AND l.repo=json_extract(l.state_json,'$.repo')
                       AND l.pr=json_extract(l.state_json,'$.pr')
+                      AND ((NOT l.merge AND l.reviewed_head IS NULL AND l.reviewed_base IS NULL)
+                        OR (l.reviewed_head=l.head_sha AND l.reviewed_base=json_extract(l.state_json,'$.base_ref')))
                       THEN l.state_json END AS receipt
                     FROM landings l JOIN landing_sessions s ON l.id=s.landing_id
                     WHERE l.host=?1 AND NOT s.muted AND s.session=?2 AND s.wrapper_session=?3
