@@ -16,8 +16,8 @@ use crate::view::{
 use crate::{queue, tiles};
 use vapor_core::usage_outlook::{clock, short, until, when};
 use vapor_proto::home::{
-    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need, Secs, Session,
-    SessionState,
+    Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need, ReportPause,
+    Secs, Session, SessionState,
 };
 
 /// From this width on, the log in the list says who wrote each line.
@@ -98,22 +98,27 @@ impl Action {
             Self::Set(MissionAct::Pause) => " Pause ",
             // Opening an archived mission brings it back paused, and this one lets it go on.
             Self::Set(MissionAct::Resume | MissionAct::Reopen) => " Resume ",
+            Self::Set(MissionAct::ResumeAfterReport { .. }) => " Resume past report ",
             Self::Set(MissionAct::CheckNow) => " Check now ",
             Self::Set(MissionAct::Archive) => " Archive ",
         }
     }
 
     // A delayed tap must not fall through to the action that moved into its place.
-    const fn key(self) -> &'static str {
+    fn key(self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Open => "open",
             Self::View => "view",
             Self::Set(MissionAct::Pause) => "pause",
             Self::Set(MissionAct::Resume) => "resume",
+            Self::Set(MissionAct::ResumeAfterReport { revision }) => {
+                return format!("report-{revision}").into();
+            }
             Self::Set(MissionAct::Reopen) => "reopen",
             Self::Set(MissionAct::CheckNow) => "check",
             Self::Set(MissionAct::Archive) => "archive",
         }
+        .into()
     }
 
     const fn of(mission: &Mission) -> &'static [Self] {
@@ -142,11 +147,12 @@ impl Action {
         }
     }
 
-    fn available(mission: &Mission, home: &Home) -> impl Iterator<Item = Self> {
+    fn available(mission: &Mission, home: &Home, now: Secs) -> impl Iterator<Item = Self> {
         let view = home.views.iter().any(
             |c| matches!(&c.subject,vapor_proto::views::Subject::Mission(id) if id==&mission.id),
         );
         let restricted = crate::picker::restricted(home);
+        let report = report_pause(mission, now);
         Self::of(mission)
             .iter()
             .copied()
@@ -157,18 +163,25 @@ impl Action {
                         Self::Set(MissionAct::Resume | MissionAct::Reopen | MissionAct::CheckNow)
                     )
             })
+            .filter_map(move |action| match (action, report) {
+                (Self::Set(MissionAct::Resume), Some(ReportPause::Limited)) => None,
+                (Self::Set(MissionAct::Resume), Some(ReportPause::Resume { revision })) => {
+                    Some(Self::Set(MissionAct::ResumeAfterReport { revision }))
+                }
+                _ => Some(action),
+            })
             .chain(view.then_some(Self::View))
     }
 
     /// Where the highlight is once the mission has this state. Pausing and resuming are one
     /// switch. It never moves from one action to another one that stands in the same place.
-    fn after(self, mission: &Mission, home: &Home) -> Self {
+    fn after(self, mission: &Mission, home: &Home, now: Secs) -> Self {
         let turned = match self {
             Self::Set(MissionAct::Pause) => Self::Set(MissionAct::Resume),
             Self::Set(MissionAct::Resume) => Self::Set(MissionAct::Pause),
             other => other,
         };
-        let there = |action: &Self| Self::available(mission, home).any(|a| a == *action);
+        let there = |action: &Self| Self::available(mission, home, now).any(|a| a == *action);
         [self, turned].into_iter().find(there).unwrap_or_default()
     }
 }
@@ -342,6 +355,16 @@ fn models(mission: &Mission) -> String {
     names.join(", ")
 }
 
+// A deadline can pass while the person reads this screen.
+fn report_pause(mission: &Mission, now: Secs) -> Option<ReportPause> {
+    let pause = mission.report_pause?;
+    Some(if mission.auto_stop.is_some_and(|p| p.expired(now)) {
+        ReportPause::Limited
+    } else {
+        pause
+    })
+}
+
 /// What it does, or when Vapor looks at it again, and shorter words for a narrow row.
 fn state(mission: &Mission, cx: &Cx) -> Token {
     let time = |at| match at <= cx.now {
@@ -358,6 +381,13 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
         }
         (MissionState::WaitingForUsage { .. }, _) => dim("waits for usage".into()).or(5, "waits"),
         (MissionState::Paused, _) if mission.failed => Token::new(Tone::NeedsYou, "failed"),
+        (MissionState::Paused, _) if mission.report_pause.is_some() => {
+            if report_pause(mission, cx.now) == Some(ReportPause::Limited) {
+                dim("paused at report, stop limit reached".into()).or(5, "stop limit")
+            } else {
+                dim("paused at report time".into()).or(5, "report pause")
+            }
+        }
         (MissionState::Paused, _) => dim("paused".into()),
         (MissionState::Archived, _) => dim(age(cx.now, mission.updated)),
         (_, Some(used)) => {
@@ -983,7 +1013,7 @@ impl Missions {
         let id = mission.id.as_str();
         let width = Self::detail_width(cx);
         let marked = cx.focused && self.at == Row::Mission(id.into());
-        let pills = Action::available(mission, home).map(|action| {
+        let pills = Action::available(mission, home, cx.now).map(|action| {
             let on = marked && action == self.action;
             let tone = if on { Tone::On } else { Tone::Text };
             Piece::tap(tone, action.word(), format!("action {} {id}", action.key()))
@@ -996,14 +1026,17 @@ impl Missions {
     }
 
     /// The action this many places to the right of the highlighted one.
-    fn beside(&self, id: &str, places: isize, home: &Home) -> Action {
+    fn beside(&self, id: &str, places: isize, home: &Home, now: Secs) -> Action {
         let Some(mission) = by_id(home, id) else {
             return self.action;
         };
-        let actions = Action::available(mission, home).collect::<Vec<_>>();
+        let actions = Action::available(mission, home, now).collect::<Vec<_>>();
         let at = actions.iter().position(|action| *action == self.action);
         let to = at.unwrap_or(0).saturating_add_signed(places);
-        actions.get(to).copied().unwrap_or(self.action)
+        actions
+            .get(to)
+            .copied()
+            .unwrap_or_else(|| self.action.after(mission, home, now))
     }
 }
 
@@ -1187,6 +1220,9 @@ impl Part for Missions {
         let does = match (&self.at, self.action) {
             (Row::Worker(..), _) => does("open session"),
             _ if !self.more => does("details"),
+            (_, action) if !Action::available(mission, home, cx.now).any(|a| a == action) => {
+                Vec::new()
+            }
             (_, action) => does(&action.word().trim().to_lowercase()),
         };
         let mut left = Vec::new();
@@ -1223,7 +1259,7 @@ impl Part for Missions {
             && let Row::Mission(id) = &self.at
             && let Some(mission) = by_id(home, id)
             && let Some(next) = ChoiceRows::new(&self.actions(mission, cx, home)).step(key.code)
-            && let Some(action) = Action::available(mission, home).nth(next)
+            && let Some(action) = Action::available(mission, home, cx.now).nth(next)
         {
             self.action = action;
             return Did::Done;
@@ -1251,7 +1287,14 @@ impl Part for Missions {
             (Code::Up, _) => self.go(home, cx, self.index - 1),
             (Code::Down, _) => self.go(home, cx, self.index + 1),
             (Code::Enter | Code::Right, Row::Mission(_)) if !self.more => self.more = true,
-            (Code::Enter, Row::Mission(id)) => return carry_out(&id, self.action),
+            (Code::Enter, Row::Mission(id)) => {
+                if let Some(mission) = by_id(home, &id)
+                    && Action::available(mission, home, cx.now).any(|a| a == self.action)
+                {
+                    return carry_out(&id, self.action);
+                }
+                return Did::Done;
+            }
             (Code::Enter, Row::Worker(_, session)) => return open_session(&session),
             (Code::Enter, Row::Head) if cx.tiles => self.toggle_archive(home, cx),
             (Code::Enter, Row::Head) if self.open => self.fold(home, cx),
@@ -1262,9 +1305,9 @@ impl Part for Missions {
             (Code::Right, Row::Head | Row::Rest) => self.unfold(home, cx),
             (Code::Right, Row::Archived) => self.archived = true,
             (Code::Left, Row::Archived) => self.archived = false,
-            (Code::Right, Row::Mission(id)) => self.action = self.beside(&id, 1, home),
+            (Code::Right, Row::Mission(id)) => self.action = self.beside(&id, 1, home, cx.now),
             (Code::Left, Row::Mission(id)) if self.action != Action::Open => {
-                self.action = self.beside(&id, -1, home);
+                self.action = self.beside(&id, -1, home, cx.now);
             }
             (Code::Left | Code::Esc, Row::Mission(id) | Row::Worker(id, _)) if self.more => {
                 self.more = false;
@@ -1323,7 +1366,8 @@ impl Part for Missions {
                 let Some(mission) = by_id(home, id) else {
                     return Did::Done;
                 };
-                let action = Action::available(mission, home).find(|action| action.key() == key);
+                let action =
+                    Action::available(mission, home, cx.now).find(|action| action.key() == key);
                 return action.map_or(Did::Done, |action| carry_out(id, action));
             }
             _ => {}
@@ -1462,7 +1506,7 @@ impl Part for Missions {
         }
         // A mission that was paused elsewhere has other actions now.
         if let Some(mission) = self.chosen().and_then(|id| by_id(home, id)) {
-            self.action = self.action.after(mission, home);
+            self.action = self.action.after(mission, home, cx.now);
         }
         self.find(home, cx);
     }

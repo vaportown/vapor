@@ -432,7 +432,22 @@ private struct StatusPill: View {
     }
 }
 
-private struct MissionRequirementCard: View {
+extension MissionSummary.ReportPause {
+    fileprivate var stopDate: Date? {
+        guard case let .resume(_, until?) = self else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(until))
+    }
+
+    func guidance(at now: Date) -> String {
+        let reason = "Vapor paused automatically at the scheduled report time."
+        if self == .limited || stopDate.map({ $0 <= now }) == true {
+            return reason + " A stop limit also applies. Review the time and check limits in Missions."
+        }
+        return reason + " In Missions, choose “Resume past report” to continue without another report deadline."
+    }
+}
+
+struct MissionRequirementCard: View {
     let mission: MissionSummary
     let checks: MissionSummary.Checks
     let onOpen: () -> Void
@@ -453,6 +468,21 @@ private struct MissionRequirementCard: View {
                     missionTitleAndState
                     openButton
                 }
+            }
+
+            if let pause = mission.reportPause {
+                Group {
+                    // A separate stop time can pass without a new snapshot.
+                    if let stop = pause.stopDate, stop > .now, stop < .distantFuture {
+                        TimelineView(.explicit([stop])) { context in
+                            Text(pause.guidance(at: context.date))
+                        }
+                    } else {
+                        Text(pause.guidance(at: .now))
+                    }
+                }
+                .font(.callout)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             HStack(alignment: .top, spacing: 6) {

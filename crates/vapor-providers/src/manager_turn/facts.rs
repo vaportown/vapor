@@ -624,8 +624,22 @@ Your answer is one JSON object and nothing else:
             self.doing(worker)
         );
         if worker.failed > 0 {
-            let _ = write!(text, "{} consecutive failures", worker.failed);
-            if worker.retry_at > self.now {
+            // [missions.recover] The counter resets at the next result. A retry can be
+            // working long before then. A request to open a pane is insufficient.
+            let working = worker.stage == Stage::Open
+                && worker
+                    .session
+                    .as_ref()
+                    .and_then(|id| seen.sessions.get(id))
+                    .is_some_and(|s| matches!(s.doing, Doing::Working));
+            let failures = match (working, worker.failed) {
+                (true, 1) => "earlier failure",
+                (true, _) => "earlier failures",
+                (false, 1) => "failure",
+                (false, _) => "consecutive failures",
+            };
+            let _ = write!(text, "{} {failures}", worker.failed);
+            if !working && worker.retry_at > self.now {
                 let _ = write!(
                     text,
                     ", retry at or after {}",
@@ -678,6 +692,12 @@ Your answer is one JSON object and nothing else:
             }
             // This computer is in its way.
             Stage::Queued | Stage::Opening { asked: false, .. } if worker.silent => {
+                if let Some(reason) = &worker.start_wait {
+                    let reason = without_secrets(reason, OLD);
+                    return format!(
+                        "can't start yet\n\nLast start check (report only)\n{reason:?}"
+                    );
+                }
                 "can't start yet, and the log says why"
             }
             Stage::Queued if worker.retry_at > self.now => "waits for its next try",

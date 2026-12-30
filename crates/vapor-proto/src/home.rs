@@ -1123,6 +1123,14 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// A report pauses the mission. Another limit can prevent resuming past it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportPause {
+    Resume { revision: u64 },
+    Limited,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mission {
     pub id: String,
@@ -1171,6 +1179,9 @@ pub struct Mission {
     /// The mission ended as failed after reaching an auto-stop bound.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed: bool,
+    /// Present only for a pause at the planned report time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_pause: Option<ReportPause>,
 }
 
 /// What a mission used: its chat, its manager, and all its workers, on every login. One fuel
@@ -1874,6 +1885,10 @@ pub enum Given {
 pub enum MissionAct {
     Pause,
     Resume,
+    /// A person can lift only the timer on the report they saw.
+    ResumeAfterReport {
+        revision: u64,
+    },
     Archive,
     Reopen,
     /// The manager looks now, and not only at `Mission::next_check`.
