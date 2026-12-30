@@ -3,6 +3,7 @@
 
 //! A made-up day, for the `look` example and for tests. Nothing in it is real.
 
+use std::sync::LazyLock;
 use vapor_core::codes::codes;
 use vapor_proto::home::{
     Answer, Change, Changed, Changing, Chapter, Choice, Client, ClientUse, Cost, Curve, Effort,
@@ -416,6 +417,12 @@ pub fn rough() -> Home {
 
 /// A day on which nothing runs and there is usage to spare.
 pub fn quiet() -> Home {
+    // Most tests begin with this day, and its usage curves take a while to work out.
+    static QUIET: LazyLock<Home> = LazyLock::new(quiet_day);
+    QUIET.clone()
+}
+
+fn quiet_day() -> Home {
     let mut home = Home::empty();
     home.version = 1;
     home.rex = Rex::Connected;

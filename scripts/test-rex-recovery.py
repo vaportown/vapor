@@ -20,6 +20,7 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -162,7 +163,7 @@ def exercise(root, scenario):
     # Rex saves the command, so keep its path when changing the release underneath it.
     installed = root / "installed"
     installed.symlink_to(STABLE or BIN, target_is_directory=True)
-    sock = root / "v.sock"
+    sock, service_log = root / "v.sock", root / "vapord.log"
     server = "unix://" + str(root / "rex.sock")
     init = root / "init.lua"
     env = dict(HOME=str(root), USER="fixture", SHELL="/bin/sh", TMPDIR=str(root) + "/",
@@ -209,10 +210,16 @@ exec """
     def start_host(directory=BIN):
         nonlocal host
         sock.unlink(missing_ok=True)  # A crash leaves it behind.
-        host = subprocess.Popen([directory / "vapord", "--socket", sock, "--state", home / "pool.json",
-                                 "--probe-interval-secs", "0"],
-                                env=env, cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        wait_for(lambda: sock.exists() and host.poll() is None, "private Vapor service did not start")
+        with service_log.open("a") as log:
+            print(f"--- {directory / 'vapord'} starts", file=log, flush=True)
+            host = subprocess.Popen([directory / "vapord", "--socket", sock, "--state", home / "pool.json",
+                                     "--probe-interval-secs", "0"],
+                                    env=env, cwd=work, stdout=log, stderr=log)
+
+        def accepts():  # Its socket is there a moment before that.
+            with socket.socket(socket.AF_UNIX) as link:
+                return link.connect_ex(str(sock)) == 0
+        wait_for(lambda: accepts() and host.poll() is None, "private Vapor service did not start")
 
     def visits():
         log = root / "visits"
@@ -578,6 +585,12 @@ exec """
         wait_for(lambda: not undecided(), "the dismissed sessions were not settled")
         assert not offers() and len(visits()) == 17
         print("Without recovery, one item offered the sessions that ended with Rex and opened each once.")
+    except Exception:
+        if host:
+            state = "was running" if host.poll() is None else f"had ended with {host.returncode}"
+            said = service_log.read_text(errors="replace")[-4000:]
+            print(f"Vapor's service {state}. It last said:\n{said}", file=sys.stderr)
+        raise
     finally:
         try:
             stop(terminal)

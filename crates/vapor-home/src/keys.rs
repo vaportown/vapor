@@ -18,8 +18,23 @@ pub enum Input {
     PasteStopped(String),
     /// The closing marker arrived after a pause.
     PasteEnd,
-    /// A click or a tap, in cells from the top left corner.
+    /// A whole click or tap, in cells from the top left corner.
     Tap {
+        col: u16,
+        row: u16,
+    },
+    /// The left button went down here.
+    Press {
+        col: u16,
+        row: u16,
+    },
+    /// The pointer came to this cell with the left button down.
+    Drag {
+        col: u16,
+        row: u16,
+    },
+    /// The left button went up here.
+    Release {
         col: u16,
         row: u16,
     },
@@ -279,16 +294,42 @@ fn step(bytes: &[u8]) -> Step {
 const SHIFT: u16 = 1;
 const ALT: u16 = 2;
 const CTRL: u16 = 4;
-/// Command, hyper, and meta. No key of ours uses them.
-const OTHERS: u16 = 8 | 16 | 32;
+const COMMAND: u16 = 8;
+/// Command, hyper, and meta.
+const OTHERS: u16 = COMMAND | 16 | 32;
 
 fn key(code: Code, mods: u16) -> Option<Input> {
-    (mods & OTHERS == 0).then_some(Input::Key(Key {
+    let (code, mods) = match (code, mods) {
+        // Many terminals copy and cut with these, because Ctrl+C has another meaning.
+        (Code::Char('c'), m) if m == CTRL | SHIFT => (Code::Copy, 0),
+        (Code::Char('x'), m) if m == CTRL | SHIFT => (Code::Cut, 0),
+        _ if mods & !SHIFT == COMMAND => edits(code, mods & SHIFT)?,
+        _ if mods & OTHERS != 0 => return None,
+        _ => (code, mods),
+    };
+    Some(Input::Key(Key {
         code,
         ctrl: mods & CTRL != 0,
         alt: mods & ALT != 0,
         shift: mods & SHIFT != 0,
     }))
+}
+
+/// What Command does with a key while a person edits text on a Mac, if the terminal passes it on.
+/// Everything else that Command does belongs to the terminal.
+fn edits(code: Code, shift: u16) -> Option<(Code, u16)> {
+    Some(match code {
+        Code::Char('a') if shift == 0 => (Code::All, 0),
+        Code::Char('c') if shift == 0 => (Code::Copy, 0),
+        Code::Char('x') if shift == 0 => (Code::Cut, 0),
+        Code::Char('z') => (Code::Undo, shift),
+        Code::Left => (Code::Home, shift),
+        Code::Right => (Code::End, shift),
+        Code::Up => (Code::Home, CTRL | shift),
+        Code::Down => (Code::End, CTRL | shift),
+        Code::Backspace => (Code::Erase, 0),
+        _ => return None,
+    })
 }
 
 /// One letter or control byte.
@@ -372,7 +413,9 @@ fn csi(rest: &[u8]) -> Step {
     let mods = u16::try_from(field(1, 0).unwrap_or(1).saturating_sub(1)).unwrap_or(OTHERS);
     let released = field(1, 1) == Some(3);
     let input = match last {
-        b'M' if text.starts_with('<') => click(field(0, 0), field(1, 0), field(2, 0)),
+        b'M' | b'm' if text.starts_with('<') => {
+            pointer(field(0, 0), field(1, 0), field(2, 0), last == b'm')
+        }
         b'n' if text == "?997;1" || text == "?997;2" => Some(Input::NewColors),
         b'I' | b'O' if text.is_empty() => Some(Input::Focus(last == b'I')),
         _ if released || text.starts_with(['<', '?', '>', '=']) => None,
@@ -434,7 +477,7 @@ fn named(code: u32, shifted: Option<u32>, base: Option<u32>, mods: u16) -> Optio
         // Keys that only change other keys, and keys for sound and light.
         57344..=63743 => return None,
         _ => {
-            let command = mods & (CTRL | ALT) != 0;
+            let command = mods & (CTRL | ALT | COMMAND) != 0;
             let letter = if command && code > 0x7f {
                 base.unwrap_or(code)
             } else if !command && mods & SHIFT != 0 {
@@ -451,12 +494,16 @@ fn named(code: u32, shifted: Option<u32>, base: Option<u32>, mods: u16) -> Optio
     key(code, mods)
 }
 
-fn click(button: Option<u32>, col: Option<u32>, row: Option<u32>) -> Option<Input> {
+fn pointer(button: Option<u32>, col: Option<u32>, row: Option<u32>, up: bool) -> Option<Input> {
     let cell = |n: Option<u32>| u16::try_from(n?.checked_sub(1)?).ok();
     let (button, col, row) = (button?, cell(col)?, cell(row)?);
-    // Without the bits for Shift, Alt, and Ctrl. Clicks with those belong to the terminal.
+    // Without the bits for Shift, Alt, and Ctrl. Clicks with those belong to the terminal, but
+    // such a key may come and go during a drag.
     match (button, button & !0b1_1100) {
-        (0, _) => Some(Input::Tap { col, row }),
+        (_, 0) if up => Some(Input::Release { col, row }),
+        _ if up => None,
+        (0, _) => Some(Input::Press { col, row }),
+        (_, 32) => Some(Input::Drag { col, row }),
         (_, 35) => Some(Input::Point { col, row }),
         (_, 64) => Some(Input::Wheel { by: -1, col, row }),
         (_, 65) => Some(Input::Wheel { by: 1, col, row }),
@@ -553,15 +600,48 @@ mod tests {
         assert_eq!(one(b"\x1b[1089::99;5u"), pressed(Char('c'), CTRL));
     }
 
+    // [screen.select]
     #[test]
-    fn command_keys_and_released_keys_do_nothing() {
-        for bytes in [
-            &b"\x1b[97;9u"[..],
-            b"\x1b[97;1:3u",
-            b"\x1b[1;9A",
-            b"\x1b[57441;2u",
+    fn command_edits_text_as_in_a_mac_app_and_does_nothing_else() {
+        use Code::*;
+        for (bytes, code, mods) in [
+            ("[97;9u", All, 0),
+            ("[99;9u", Copy, 0),
+            ("[120;9u", Cut, 0),
+            ("[99;6u", Copy, 0),
+            ("[120;6u", Cut, 0),
+            ("[27;6;99~", Copy, 0),
+            // The keys that type ф and с on a Cyrillic keyboard.
+            ("[1092::97;9u", All, 0),
+            ("[1089::99;9u", Copy, 0),
+            ("[122;9u", Undo, 0),
+            ("[122:90;10u", Undo, SHIFT),
+            ("[1;9D", Home, 0),
+            ("[1;10D", Home, SHIFT),
+            ("[1;9C", End, 0),
+            ("[1;9A", Home, CTRL),
+            ("[1;10B", End, CTRL | SHIFT),
+            ("[127;9u", Erase, 0),
+            // Caps Lock changes nothing.
+            ("[97;73u", All, 0),
         ] {
-            assert_eq!(read(bytes), [], "{bytes:?}");
+            let input = one(format!("\x1b{bytes}").as_bytes());
+            assert_eq!(input, pressed(code, mods), "{bytes}");
+        }
+        // Another key of the terminal, one with Ctrl or Option too, and a key that was let go.
+        for bytes in [
+            "[115;9u",
+            "[118;9u",
+            "[99;10u",
+            "[97;13u",
+            "[97;11u",
+            "[13;9u",
+            "[97;17u",
+            "[97;1:3u",
+            "[97;9:3u",
+            "[57441;2u",
+        ] {
+            assert_eq!(read(format!("\x1b{bytes}").as_bytes()), [], "{bytes}");
         }
     }
 
@@ -587,8 +667,16 @@ mod tests {
     }
 
     #[test]
-    fn a_tap_is_a_plain_press_of_the_left_button() {
-        assert_eq!(one(b"\x1b[<0;12;3M"), Input::Tap { col: 11, row: 2 });
+    fn the_left_button_presses_drags_and_lets_go() {
+        let (col, row) = (11, 2);
+        assert_eq!(one(b"\x1b[<0;12;3M"), Input::Press { col, row });
+        // A key like Shift may go down during a drag.
+        for bytes in [b"\x1b[<32;12;3M", b"\x1b[<36;12;3M"] {
+            assert_eq!(one(bytes), Input::Drag { col, row });
+        }
+        for bytes in [&b"\x1b[<0;12;3m"[..], b"\x1b[<16;12;3m"] {
+            assert_eq!(one(bytes), Input::Release { col, row });
+        }
         let wheel = |by, col, row| Input::Wheel { by, col, row };
         assert_eq!(one(b"\x1b[<64;1;1M"), wheel(-1, 0, 0));
         assert_eq!(one(b"\x1b[<65;9;14M"), wheel(1, 8, 13));
@@ -596,13 +684,15 @@ mod tests {
         for bytes in [b"\x1b[<35;12;3M", b"\x1b[<39;12;3M"] {
             assert_eq!(one(bytes), Input::Point { col: 11, row: 2 });
         }
-        // Let go, the right button, with Shift, a drag, and outside the pane.
+        // The right button and the middle one, a click with Shift, and outside the pane.
         for bytes in [
-            "<0;12;3m",
             "<2;1;1M",
+            "<2;1;1m",
+            "<34;1;1M",
+            "<33;1;1M",
             "<4;1;1M",
-            "<32;1;1M",
             "<0;0;0M",
+            "<0;1;0m",
             "<65;1;0M",
             "<65;1;999999M",
         ] {
