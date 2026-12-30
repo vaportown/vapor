@@ -28,6 +28,23 @@ const NEEDS_PERSON: &str = "state <> 'resolved' AND kind = 'needs_you' AND urgen
 /// gives such a file to sessions once its record is resolved, and it may hold a secret.
 const LEADS_SOMEWHERE: &str = "coalesce(request, session, mission, harness) IS NOT NULL";
 
+// [queue.changed] Match NotificationRow::result_mission before LIMIT or COUNT.
+// During startup a failed write may have left no marker. Afterwards only an
+// unreadable success stays hidden. Leave history, questions and warnings alone.
+fn visible_results(recovering: bool) -> String {
+    let held = if recovering {
+        "need IN ('review','error')"
+    } else {
+        "need='review' AND EXISTS (SELECT 1 FROM mission_read_failures
+                                   WHERE mission_id=notifications.mission)"
+    };
+    format!(
+        "NOT (state<>'resolved' AND origin='declared' AND signal='manager'
+              AND session IS NULL AND mission IS NOT NULL
+              AND key='mission/'||mission||'/notice/lifecycle' AND {held})"
+    )
+}
+
 const COLUMNS: &str = "id, key, kind, need, origin, signal, urgency, session, mission, harness, \
     title, body, detail, request, refs, grp, state, snoozed_until, resolution, count, \
     opened, updated";
@@ -967,55 +984,99 @@ impl VaporStore {
 
     /// One record.
     pub fn notification(&self, id: &str) -> Result<Option<NotificationRow>, String> {
-        self.read(|conn| by(conn, "id = ?1", id))
+        self.read(|conn| by(conn, &format!("id = ?1 AND {}", visible_results(false)), id))
     }
 
     /// Records, unresolved first by when they opened; with `all`, resolved ones too.
     pub fn notifications(&self, query: &ListQuery) -> Result<Vec<NotificationRow>, String> {
+        self.read(|conn| Self::notification_rows(conn, query, false))
+    }
+
+    /// The API reads the global count and the requested page in one snapshot,
+    /// even if recovery commits between those two queries.
+    pub fn notification_page(
+        &self,
+        query: Option<&ListQuery>,
+        recovering: bool,
+    ) -> Result<(u64, Vec<NotificationRow>), String> {
         self.read(|conn| {
-            let mut clauses = vec!["kind = 'needs_you'".to_owned(), LEADS_SOMEWHERE.to_owned()];
-            let mut params = Vec::new();
-            if !query.all {
-                clauses.push("state <> 'resolved'".to_owned());
-            }
-            if let Some(session) = &query.session {
-                params.push(SqlVal::from(session.as_str()));
-                clauses.push(format!("session = ?{}", params.len()));
-            }
-            let filter = clauses.join(" AND ");
-            params.push(int(query.limit.clamp(1, 1000) as u64));
-            conn.query(
-                &format!(
-                    "SELECT {COLUMNS} FROM notifications WHERE {filter} \
-                     ORDER BY state = 'resolved', opened DESC, id LIMIT ?{}",
-                    params.len()
-                ),
-                &params,
-            )?
-            .iter()
-            .map(decode)
-            .collect()
+            conn.with_snapshot(|conn| {
+                let count = Self::queue_rows(conn, "COUNT(*)", recovering)?
+                    .first()
+                    .map_or(0, |row| row.get_u64(0));
+                let rows = match query {
+                    Some(query) => Self::notification_rows(conn, query, recovering)?,
+                    None => Vec::new(),
+                };
+                Ok((count, rows))
+            })
         })
+    }
+
+    fn notification_rows(
+        conn: &SqliteConn,
+        query: &ListQuery,
+        recovering: bool,
+    ) -> Result<Vec<NotificationRow>, String> {
+        let mut clauses = vec![
+            "kind = 'needs_you'".to_owned(),
+            LEADS_SOMEWHERE.to_owned(),
+            visible_results(recovering),
+        ];
+        let mut params = Vec::new();
+        if !query.all {
+            clauses.push("state <> 'resolved'".to_owned());
+        }
+        if let Some(session) = &query.session {
+            params.push(SqlVal::from(session.as_str()));
+            clauses.push(format!("session = ?{}", params.len()));
+        }
+        let filter = clauses.join(" AND ");
+        params.push(int(query.limit.clamp(1, 1000) as u64));
+        conn.query(
+            &format!(
+                "SELECT {COLUMNS} FROM notifications WHERE {filter} \
+                 ORDER BY state = 'resolved', opened DESC, id LIMIT ?{}",
+                params.len()
+            ),
+            &params,
+        )?
+        .iter()
+        .map(decode)
+        .collect()
     }
 
     // The queue, its count, and the last postponed request all cover the same records.
     fn needs_you_rows(&self, columns: &str) -> Result<Vec<SqlRow>, String> {
-        self.read(|conn| {
-            conn.query(
-                &format!(
-                    "SELECT {columns} FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE}"
-                ),
-                &[],
-            )
-        })
+        self.read(|conn| Self::queue_rows(conn, columns, false))
+    }
+
+    fn queue_rows(
+        conn: &SqliteConn,
+        columns: &str,
+        recovering: bool,
+    ) -> Result<Vec<SqlRow>, String> {
+        conn.query(
+            &format!(
+                "SELECT {columns} FROM notifications WHERE {NEEDS_PERSON} AND {LEADS_SOMEWHERE} AND {}",
+                visible_results(recovering)
+            ),
+            &[],
+        )
     }
 
     /// Read the whole queue in one snapshot. A limit before the screen orders it
     /// would hide the requests that have waited longest.
     pub fn needs_you(&self) -> Result<Vec<NotificationRow>, String> {
-        self.needs_you_rows(COLUMNS)?
-            .into_iter()
-            .map(|row| decode(&row))
+        self.home_queue(false)
+    }
+
+    /// [queue.changed] Skip unverified results before decoding. A damaged
+    /// result must not hide unrelated questions during startup recovery.
+    pub fn home_queue(&self, recovering: bool) -> Result<Vec<NotificationRow>, String> {
+        self.read(|conn| Self::queue_rows(conn, COLUMNS, recovering))?
+            .iter()
+            .map(decode)
             .collect()
     }
 

@@ -128,11 +128,16 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
         .last
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let recovering = state.notifications().recovering_results();
     let db = state.vapor_store().ok();
-    if let Some(open) = db.as_ref().and_then(|db| db.needs_you().ok()) {
+    if let Some(open) = db.as_ref().and_then(|db| db.home_queue(recovering).ok()) {
         *rows = open;
     } else {
         state.notifications().retry_read();
+    }
+    // Never cache an unverified result across the clock's startup retry.
+    if recovering {
+        rows.retain(|row| row.result_mission().is_none());
     }
     // A sign-in request can outlive a change to the machine policy. Keep
     // the question in the store, along with questions about active sessions.
@@ -842,4 +847,4 @@ async fn an_unreadable_queue_keeps_the_question_until_a_good_read_says_it_is_gon
 
 #[cfg(test)]
 #[path = "needs_tests.rs"]
-mod tests;
+pub(super) mod tests;

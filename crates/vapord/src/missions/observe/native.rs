@@ -65,10 +65,19 @@ pub(super) fn observe(
             Ok(result)
         }
         Kind::Mission if target != mission.id => {
+            // [missions.wait] Read the gate before the snapshot. A retry can retire
+            // a stale success between the read and the one-shot wait's commit.
+            let recovering = state.notifications().recovering_results();
             let mut peer = db
-                .list_missions(Some(target), 0)
+                .observed_mission(
+                    target,
+                    if recovering {
+                        Some(&crate::notifications_v2::pending_after_stop)
+                    } else {
+                        None
+                    },
+                )
                 .map_err(|_| UNAVAILABLE)?
-                .pop()
                 .filter(|p| same(&p.mission.folder))
                 .ok_or(UNAVAILABLE)?;
             // [missions.stop] A worker may have reopened, a question may

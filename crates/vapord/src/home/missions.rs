@@ -97,6 +97,7 @@ pub(crate) fn import(state: &DaemonState, db: &VaporStore, now: Secs) -> bool {
 // ---- What the screen shows ----
 
 pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) -> Vec<Mission> {
+    let recovering = state.notifications().recovering_results();
     let mut missions = state
         .vapor_store()
         .map_err(|e| e.to_string())
@@ -106,6 +107,7 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
             Vec::new()
         });
     for listed in &mut missions {
+        vapor_store::missions::checking_result(&mut listed.mission, recovering);
         state.mission_memory().show_checks(&mut listed.mission);
     }
     let title = |id: &str| {
@@ -1730,10 +1732,12 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
     db(state, move |db, now| {
         let needs = super::needs::read(&reader);
         let (_, sessions, ..) = super::sessions::read(&reader, &needs);
+        let recovering = reader.notifications().recovering_results();
         let listed = db.linked_missions(id.as_deref(), log, findings::links)?;
         let mut reports = findings::Reports::default();
         let mut missions: Vec<_> = listed.into_iter()
             .filter_map(|mut listed| {
+                vapor_store::missions::checking_result(&mut listed.mission, recovering);
                 let requested = id.as_ref().is_none_or(|id| *id == listed.mission.id);
                 if id.is_some() && requested {
                     reader

@@ -308,7 +308,12 @@ impl Desk {
         }
         // Explain a persistent wait without cancelling a turn already running.
         problems.extend(waiting);
-        match db.mission_read_warnings(&self.state.host_id().0, clock.now, &problems) {
+        match db.mission_read_warnings_checked(
+            &self.state.host_id().0,
+            clock.now,
+            &problems,
+            Some(&crate::notifications_v2::pending_after_stop),
+        ) {
             Ok(true) => crate::home::touch(&self.state),
             Ok(false) => {}
             Err(why) => eprintln!("vapord: can't update mission warnings: {why}"),

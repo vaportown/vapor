@@ -366,9 +366,23 @@ fn inspect(conn: &SqliteConn, row: &SqlRow) -> Result<(MissionRecord, Option<Str
     Ok((mission, problem))
 }
 
+// The repair may be visible before the supervisor has checked its contents.
+// Read the indexed marker in the listing's snapshot, including linked missions.
+const CHECKING: &str = "CASE WHEN status='paused' AND done=1 THEN
+    EXISTS(SELECT 1 FROM mission_read_failures WHERE mission_id=missions.id) ELSE 0 END";
+
+/// [missions.stop] Keep an unverified success out of lists and peer checks.
+pub fn checking_result(mission: &mut MissionRecord, checking: bool) {
+    if checking && mission.status == Status::Paused && mission.done {
+        mission.done = false;
+        mission.status_line = "Vapor hasn’t confirmed the result.".into();
+    }
+}
+
 /// Leave the record and its read position intact for a version that understands them.
 fn listed_record(conn: &SqliteConn, row: &SqlRow) -> Result<MissionRecord, String> {
     let (mut mission, problem) = inspect(conn, row)?;
+    checking_result(&mut mission, row.get_i64(24) != 0);
     if let Some(why) = problem {
         mission.done = false;
         mission.status_line = why;
@@ -427,6 +441,17 @@ pub(crate) fn reviewable(
         && !fence.is_some_and(|f| {
             f.matches(&mission.folder, &checks.required) && f.validate(conn).is_ok()
         })
+    {
+        return Ok(false);
+    }
+    // [queue.changed] The saved success cannot be acted on until the
+    // supervisor has checked the repaired history against the manager.
+    if !conn
+        .query_cached(
+            "SELECT 1 FROM mission_read_failures WHERE mission_id=?1",
+            &[id.into()],
+        )?
+        .is_empty()
     {
         return Ok(false);
     }
@@ -794,6 +819,76 @@ pub enum StopHistory<'a> {
     Finished(&'a [u64]),
     /// Decisions logged after the failure.
     Failed(&'a [String]),
+}
+
+// None means the saved manager could not be decoded.
+type CheckHistory<'a> = dyn Fn(&str, StopHistory<'_>) -> Option<bool> + 'a;
+
+// [missions.stop] A known late report can disprove success even when the
+// log has a gap. Callers also check the unread range before trusting a result.
+fn result_pending(
+    conn: &SqliteConn,
+    row: &SqlRow,
+    decoded: Option<&MissionRecord>,
+    pending: Option<&CheckHistory<'_>>,
+) -> Result<Option<bool>, String> {
+    let id = row.text(0);
+    if crate::work::mission_has_open_work(conn, id)? {
+        return Ok(Some(true));
+    }
+    // Only a decoded position can identify unread reports. The display
+    // fallback can replace a damaged cursor with zero.
+    let (Some(mission), Some(check)) = (decoded, pending) else {
+        return Ok(None);
+    };
+    let changes: Vec<_> = conn
+        .query_cached(
+            "SELECT seq, CASE WHEN kind='decision' THEN text END
+             FROM mission_log WHERE mission_id=?1 AND seq>?2 AND typeof(seq)='integer' AND (
+               (author IN ('worker','chat','vapor') AND kind IN ('problem','result'))
+               OR (author='person' AND kind='message')
+               OR (author='person' AND kind='decision' AND request_id IS NULL AND typeof(text)='text'))",
+            &[id.into(), mission.read_to.into()],
+        )?
+        .iter()
+        .filter(|r| r.0[1].as_str().is_none_or(AutoStop::is_logged))
+        .map(|r| r.get_u64(0))
+        .collect();
+    Ok(check(
+        manager_text(row, 19),
+        StopHistory::Finished(&changes),
+    ))
+}
+
+fn check_completion(
+    conn: &SqliteConn,
+    row: &SqlRow,
+    host: &str,
+    now: Secs,
+    pending: Option<&CheckHistory<'_>>,
+) -> Result<bool, String> {
+    let decoded = mission(row).ok();
+    let Some(stale) = result_pending(conn, row, decoded.as_ref(), pending)? else {
+        return Ok(false);
+    };
+    if stale {
+        let id = row.text(0);
+        conn.execute_cached(
+            "UPDATE missions SET done=0,status_line='',revision=revision+1 WHERE id=?1",
+            &[id.into()],
+        )?;
+        // Another entry can still be unreadable. Retire this review before
+        // returning, even when the warning has to stay.
+        if notifications::unresolved(conn, &notice_key(id, LIFECYCLE))?
+            .is_some_and(|r| r.content.need == Need::Review && r.result_mission() == Some(id))
+        {
+            withdraw_result(conn, host, id, now)?;
+        }
+    }
+    let Some(mission) = decoded else {
+        return Ok(false);
+    };
+    Ok(log_problem(conn, &mission)?.is_none())
 }
 
 // Older edits have no separate scope marker. In edit_in the plan, checks,
@@ -1362,40 +1457,37 @@ impl VaporStore {
     /// [queue.changed] Older daemons could leave a result open after an edit
     /// or queue work on a stopped mission. The manager checks assignments
     /// and which entries past its cursor it already read.
-    pub fn reconcile_mission_results(
+    /// A decoder can return None to keep an uncertain success under review.
+    pub fn reconcile_mission_results<T: Into<Option<bool>>>(
         &self,
         host: &str,
         now: Secs,
-        pending: impl Fn(&str, StopHistory<'_>) -> bool,
+        pending: impl Fn(&str, StopHistory<'_>) -> T,
     ) -> Result<(), String> {
+        let checked = |saved: &str, history: StopHistory<'_>| -> Option<bool> {
+            pending(saved, history).into()
+        };
         self.write_missions(|conn| {
             // A paused manager never turns the page. Check every report and reset past
             // its cursor, even when the person already dismissed the notice.
             for row in conn.query_cached(
-                "SELECT id,CAST(manager AS BLOB),read_to FROM missions
-                 WHERE status='paused' AND done=1",
+                &format!("SELECT {COLUMNS},{CHECKING} FROM missions WHERE status='paused' AND done=1"),
                 &[],
             )? {
-                let id = row.text(0);
-                let changes: Vec<_> = conn
-                    .query_cached(
-                        "SELECT seq, CASE WHEN kind='decision' THEN text END
-                         FROM mission_log WHERE mission_id=?1 AND seq>?2 AND (
-                           (author IN ('worker','chat','vapor') AND kind IN ('problem','result'))
-                           OR (author='person' AND kind='message')
-                           OR (author='person' AND kind='decision' AND request_id IS NULL))",
-                        &[id.into(), row.get_u64(2).into()],
-                    )?
-                    .iter()
-                    .filter(|r| r.0[1].as_str().is_none_or(AutoStop::is_logged))
-                    .map(|r| r.get_u64(0))
-                    .collect();
-                if pending(manager_text(&row, 1), StopHistory::Finished(&changes))
-                    || crate::work::mission_has_open_work(conn, id)?
-                {
+                if check_completion(conn, &row, host, now, Some(&checked))? {
+                    if row.get_i64(24) != 0 {
+                        conn.execute_cached(
+                            "DELETE FROM mission_read_failures WHERE mission_id=?1 AND since<0",
+                            &[row.text(0).into()],
+                        )?;
+                    }
+                } else {
+                    // Suppress the review immediately. Only the first supervisor
+                    // observation starts the warning timer. Preserve a running
+                    // timer and any dismissal across further restarts.
                     conn.execute_cached(
-                        "UPDATE missions SET done=0,status_line='',revision=revision+1 WHERE id=?1",
-                        &[id.into()],
+                        "INSERT OR IGNORE INTO mission_read_failures(mission_id,since) VALUES(?1,-1)",
+                        &[row.text(0).into()],
                     )?;
                 }
             }
@@ -1419,7 +1511,7 @@ impl VaporStore {
                             id,
                             result.content.body.as_deref(),
                             |decisions| {
-                                pending(manager_text(&row, 1), StopHistory::Failed(decisions))
+                                checked(manager_text(&row, 1), StopHistory::Failed(decisions)) == Some(true)
                             },
                         )?)
                 {
@@ -1606,7 +1698,7 @@ impl VaporStore {
             let mut listed = conn
                 .query_cached(
                     &format!(
-                        "SELECT {COLUMNS} FROM missions WHERE ?1 IS NULL OR id=?1
+                        "SELECT {COLUMNS},{CHECKING} FROM missions WHERE ?1 IS NULL OR id=?1
                      ORDER BY updated DESC,id"
                     ),
                     &[id.map(str::to_owned).into()],
@@ -1627,7 +1719,7 @@ impl VaporStore {
                 for other in links(&first.manager) {
                     if let Some(row) = conn
                         .query_cached(
-                            &format!("SELECT {COLUMNS} FROM missions WHERE id=?1"),
+                            &format!("SELECT {COLUMNS},{CHECKING} FROM missions WHERE id=?1"),
                             &[other.into()],
                         )?
                         .first()
@@ -1648,7 +1740,7 @@ impl VaporStore {
     pub fn mission_records(&self) -> Result<Vec<MissionRecord>, String> {
         self.read_missions(|conn| {
             conn.query_cached(
-                &format!("SELECT {COLUMNS} FROM missions ORDER BY updated DESC,id"),
+                &format!("SELECT {COLUMNS},{CHECKING} FROM missions ORDER BY updated DESC,id"),
                 &[],
             )?
             .iter()
@@ -1663,6 +1755,40 @@ impl VaporStore {
 
     pub fn mission_reviewable(&self, id: &str, fence: Option<&Fence>) -> Result<bool, String> {
         self.read_missions(|conn| reviewable(conn, id, fence))
+    }
+
+    /// [missions.wait] Read the peer and any hold in one snapshot. Displaying
+    /// a pause while the log is unreadable must not fire a watch for a pause.
+    /// When the startup write failed, check the evidence without changing it.
+    pub fn observed_mission(
+        &self,
+        id: &str,
+        recovering: Option<&CheckHistory<'_>>,
+    ) -> Result<Option<Listed>, String> {
+        self.read_missions(|conn| {
+            let rows = conn.query_cached(
+                &format!("SELECT {COLUMNS},{CHECKING} FROM missions WHERE id=?1"),
+                &[id.into()],
+            )?;
+            let Some(row) = rows.first() else {
+                return Ok(None);
+            };
+            let (mut mission, problem) = inspect(conn, row)?;
+            if problem.is_some() || row.get_i64(24) != 0 {
+                return Ok(None);
+            }
+            if mission.status == Status::Paused && mission.done && recovering.is_some() {
+                let Some(stale) = result_pending(conn, row, Some(&mission), recovering)? else {
+                    return Ok(None);
+                };
+                mission.done = !stale;
+            }
+            Ok(Some(Listed {
+                mission,
+                manager: manager_text(row, 19).to_owned(),
+                log: Vec::new(),
+            }))
+        })
     }
 
     /// The newest entries of a mission's log, in the order they were written.
@@ -2182,7 +2308,7 @@ impl VaporStore {
     fn shepherd_missions_in(conn: &SqliteConn) -> Result<Vec<MissionRecord>, String> {
         conn.query_cached(
             &format!(
-                "SELECT {COLUMNS} FROM missions WHERE id IN ({SHEPHERD_BRIEFS})
+                "SELECT {COLUMNS},{CHECKING} FROM missions WHERE id IN ({SHEPHERD_BRIEFS})
                  ORDER BY updated DESC,id"
             ),
             &[],
@@ -2325,6 +2451,18 @@ impl VaporStore {
         now: Secs,
         problems: &BTreeMap<String, String>,
     ) -> Result<bool, String> {
+        self.mission_read_warnings_checked(host, now, problems, None)
+    }
+
+    /// [missions.stop] Check the restored log under the same writer lock that
+    /// makes its review visible. The manager knows which reports it already saw.
+    pub fn mission_read_warnings_checked(
+        &self,
+        host: &str,
+        now: Secs,
+        problems: &BTreeMap<String, String>,
+        unread: Option<&CheckHistory<'_>>,
+    ) -> Result<bool, String> {
         let pending = self.read_missions(|conn| {
             conn.query_cached(
                 "SELECT mission_id,since,warned FROM mission_read_failures",
@@ -2332,7 +2470,9 @@ impl VaporStore {
             )
         })?;
         // Most looks require no write, even while a mission waits.
-        let due = |row: &SqlRow| row.get_i64(2) == 0 && now.saturating_sub(row.get_u64(1)) >= 600;
+        let due = |row: &SqlRow| {
+            row.get_i64(1) < 0 || (row.get_i64(2) == 0 && now.saturating_sub(row.get_u64(1)) >= 600)
+        };
         if pending.len() == problems.len()
             && pending
                 .iter()
@@ -2346,6 +2486,13 @@ impl VaporStore {
                 let id = row.text(0);
                 let key = format!("missions/unreadable/{id}");
                 if let Some(why) = problems.get(id) {
+                    if row.get_i64(1) < 0 {
+                        changed |= conn.execute_cached(
+                            "UPDATE mission_read_failures SET since=?2 WHERE mission_id=?1 AND since<0",
+                            &[id.into(), now.into()],
+                        )? != 0;
+                        continue;
+                    }
                     if !due(row) {
                         continue;
                     }
@@ -2361,6 +2508,15 @@ impl VaporStore {
                         &[id.into()],
                     )?;
                 } else {
+                    if let Some(saved) = conn.query_cached(
+                        &format!("SELECT {COLUMNS} FROM missions
+                                  WHERE id=?1 AND status='paused' AND done=1"),
+                        &[id.into()],
+                    )?.first()
+                        && !check_completion(conn, saved, host, now, unread)?
+                    {
+                        continue;
+                    }
                     notifications::clear_in(conn, &by_vapor(host, now), &key)?;
                     conn.execute_cached(
                         "DELETE FROM mission_read_failures WHERE mission_id=?1",

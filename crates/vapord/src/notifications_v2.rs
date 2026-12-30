@@ -94,8 +94,12 @@ pub(crate) struct NotificationNotes {
 }
 
 impl NotificationNotes {
+    pub(crate) fn recovering_results(&self) -> bool {
+        self.recovering_results.load(Ordering::Acquire)
+    }
+
     pub(crate) fn awaiting_recovery(&self, row: &NotificationRow) -> bool {
-        self.recovering_results.load(Ordering::Acquire) && row.result_mission().is_some()
+        self.recovering_results() && row.result_mission().is_some()
     }
 
     fn ask_readers(&self) -> BTreeSet<String> {
@@ -364,6 +368,8 @@ pub(crate) fn person_step(
     take_step(state, db, w, row, step, Some(vapor_notify::TERMINAL))
 }
 
+const CHECKING_RESULT: &str = "Vapor is checking this mission's result. Try again shortly.";
+
 /// Records a step, and passes an answer on to what waits for it.
 fn take_step(
     state: &DaemonState,
@@ -374,7 +380,7 @@ fn take_step(
     surface: Option<&str>,
 ) -> Result<Result<Option<StepReceipt>, Refusal>, String> {
     if state.notifications().awaiting_recovery(row) {
-        return Err("Vapor is checking this mission's result. Try again shortly.".into());
+        return Err(CHECKING_RESULT.into());
     }
     // [queue.changed] Order Archive with incoming reports until the store
     // checks the pause and commits the answer in the same transaction.
@@ -493,11 +499,7 @@ pub(crate) fn tick(state: &DaemonState, at: Timestamp) -> Result<usize, String> 
     if changed > 0 {
         wake_readers(state, &db);
     }
-    if state
-        .notifications()
-        .recovering_results
-        .load(Ordering::Acquire)
-    {
+    if state.notifications().recovering_results() {
         recover_results(state, &db)?;
     }
     Ok(changed)
@@ -536,22 +538,29 @@ pub(crate) fn reconcile_at_start(state: &DaemonState) -> Result<(), String> {
     recover_results(state, &db)
 }
 
-fn recover_results(state: &DaemonState, db: &VaporStore) -> Result<(), String> {
+pub(crate) fn pending_after_stop(
+    saved: &str,
+    history: vapor_store::missions::StopHistory<'_>,
+) -> Option<bool> {
     use vapor_store::missions::StopHistory;
+    vapor_core::missions::Manager::decode(saved)
+        .ok()
+        .map(|manager| match history {
+            StopHistory::Finished(reports) => {
+                manager.has_pending_work()
+                    || reports.iter().any(|seq| !manager.read_ahead.contains(seq))
+            }
+            StopHistory::Failed(decisions) => decisions
+                .iter()
+                .any(|line| manager.has_pending_assignment(line)),
+        })
+}
+
+fn recover_results(state: &DaemonState, db: &VaporStore) -> Result<(), String> {
     db.reconcile_mission_results(
         &state.host_id().0,
         DaemonState::now_secs(),
-        |saved, history| {
-            vapor_core::missions::Manager::decode(saved).is_ok_and(|manager| match history {
-                StopHistory::Finished(reports) => {
-                    manager.has_pending_work()
-                        || reports.iter().any(|seq| !manager.read_ahead.contains(seq))
-                }
-                StopHistory::Failed(decisions) => decisions
-                    .iter()
-                    .any(|line| manager.has_pending_assignment(line)),
-            })
-        },
+        pending_after_stop,
     )?;
     state
         .notifications()
@@ -798,24 +807,34 @@ async fn list(
         }
     }
     on_pool(state, move |state, db| {
-        let count = db.needs_you_count().map_err(unavailable)?;
+        if !count_only {
+            reader.is_session(state, query.session.as_deref())?;
+            let named = query.session.take();
+            query.session = named.map(|named| session_record(state, &named).unwrap_or(named));
+        }
+        let recovering = state.notifications().recovering_results();
+        let (count, rows) = db
+            .notification_page((!count_only).then_some(&query), recovering)
+            .map_err(unavailable)?;
         if count_only {
             return Ok(json!({ "needs_you": count }));
         }
-        reader.is_session(state, query.session.as_deref())?;
-        let named = query.session.take();
-        query.session = named.map(|named| session_record(state, &named).unwrap_or(named));
-        let rows = db.notifications(&query).map_err(unavailable)?;
         let views: Vec<_> = rows.iter().map(NotificationRow::view).collect();
         Ok(json!({ "notifications": views, "needs_you": count }))
     })
     .await
 }
 
-fn found(db: &VaporStore, id: &str) -> Result<NotificationRow, Refused> {
-    db.notification(id)
+fn found(state: &DaemonState, db: &VaporStore, id: &str) -> Result<NotificationRow, Refused> {
+    let recovering = state.notifications().recovering_results();
+    let row = db
+        .notification(id)
         .map_err(unavailable)?
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such notification"))
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such notification"))?;
+    if recovering && row.life.resolution.is_none() && row.result_mission().is_some() {
+        return Err(unavailable(CHECKING_RESULT));
+    }
+    Ok(row)
 }
 
 async fn show(
@@ -921,7 +940,7 @@ async fn read_record(
             let get = method == axum::http::Method::GET;
             crate::blocking::run(move || -> Result<_, Refused> {
                 let db = state.vapor_store().map_err(unavailable)?;
-                let row = found(&db, &id)?;
+                let row = found(&state, &db, &id)?;
                 let session = row.content.refs.session.as_deref();
                 // Asked once, so that a wait goes on whatever becomes of the session.
                 let is_session = match is_session {
@@ -1238,7 +1257,7 @@ pub(crate) async fn change(
             outside_sessions(state, peer.map(|p| p.0.0), why)?;
         }
         let b: ChangeBody = body(&bytes, |b: &ChangeBody| &b.request_id)?;
-        let row = found(db, &id)?;
+        let row = found(state, db, &id)?;
         let mut writer_id = PERSON.to_owned();
         let step = match verb.as_str() {
             "acknowledge" => Step::Acknowledge,
@@ -1298,7 +1317,7 @@ pub(crate) async fn change(
             Err(other) => {
                 let mut refused = refusal(other);
                 if refused.0 == StatusCode::CONFLICT {
-                    refused.1["notification"] = found(db, &id)?.to_json();
+                    refused.1["notification"] = found(state, db, &id)?.to_json();
                 }
                 Err(refused)
             }
