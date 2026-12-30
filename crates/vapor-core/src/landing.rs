@@ -5195,8 +5195,9 @@ mod tests {
     #[test]
     fn a_conflict_outlasts_a_new_request_and_a_merge_queue() {
         use LineFate::{Stale, Type, Wait};
+        type Change = fn(&mut LandingState);
         let passed = [check("build", Bucket::Pass)];
-        let changes: [(fn(&mut LandingState), LineFate); 3] = [
+        let changes: [(Change, LineFate); 3] = [
             (LandingState::retry_merge, Type),
             (|s| s.recover_merge_attempt(A, "main", 1_020), Type),
             (LandingState::wait_in_queue, Wait),
