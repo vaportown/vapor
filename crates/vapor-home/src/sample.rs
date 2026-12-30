@@ -3,6 +3,7 @@
 
 //! A made-up day, for the `look` example and for tests. Nothing in it is real.
 
+use std::sync::LazyLock;
 use vapor_core::codes::codes;
 use vapor_proto::home::{
     Answer, Change, Changed, Changing, Chapter, Choice, Client, ClientUse, Cost, Curve, Effort,
@@ -416,6 +417,12 @@ pub fn rough() -> Home {
 
 /// A day on which nothing runs and there is usage to spare.
 pub fn quiet() -> Home {
+    // Most tests begin with this day, and its usage curves take a while to work out.
+    static QUIET: LazyLock<Home> = LazyLock::new(quiet_day);
+    QUIET.clone()
+}
+
+fn quiet_day() -> Home {
     let mut home = Home::empty();
     home.version = 1;
     home.rex = Rex::Connected;
@@ -942,7 +949,7 @@ fn missions() -> Vec<Mission> {
                 checks: None,
                 auto_stop: None,
                 failed: false,
-                report_revision: None,
+                report_pause: None,
             }
         })
         .collect();
@@ -1195,6 +1202,7 @@ fn week_of(left: u8, resets: Secs, speed: u32, works: bool) -> Curve {
         (!before).then_some(*rest as u16)
     });
     Curve {
+        refills: Vec::new(),
         read: NOW,
         step: HOUR,
         past: past.collect(),
@@ -1225,6 +1233,7 @@ fn day_of(left: u8, resets: Secs) -> Curve {
     let ahead = (1..=24).map(|n| NOW + n * STEP);
     let ahead = ahead.take_while(|at| *at < resets + STEP);
     Curve {
+        refills: Vec::new(),
         read: NOW,
         step: STEP,
         past: (0..=96).rev().map(|n| left(NOW - n * STEP)).collect(),
@@ -1255,6 +1264,7 @@ fn all_at(logins: &[Login], speed: u16) -> Curve {
         Some(*rest)
     });
     Curve {
+        refills: Vec::new(),
         read: NOW,
         step: HOUR,
         ahead: ahead.collect(),
@@ -1276,7 +1286,7 @@ pub fn name_models(home: &mut Home) {
     models.push(local);
     for model in models {
         let name = match model.family {
-            Family::Kimi => "Kimi K3",
+            Family::Kimi => "Kimi K3.1 Pro",
             Family::Glm => "GLM 5.4",
             Family::Mistral => "Mistral 5 Flash",
             Family::OpenRouter => "Search OpenRouter",

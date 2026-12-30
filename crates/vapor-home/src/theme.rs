@@ -89,6 +89,10 @@ const CHROME: f32 = 0.18;
 /// Shades of what has the highlight, and of what the pointer is on or the preview shows.
 pub const MARKED: f32 = 0.09;
 pub const SHOWN: f32 = 0.045;
+/// Shades of a light that passes behind words, from its edge to its middle. Only they move. The
+/// words in front keep their color and their weight.
+const LIGHT: [f32; 3] = [0.02, 0.035, 0.05];
+const _: () = assert!(LIGHT[2] < MARKED, "a light stays weaker than the highlight");
 
 /// The terminal's own colors for text and background.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -155,6 +159,21 @@ impl Colors {
             .map(|step| color.toward(far, f32::from(step) / 20.0))
             .find(|c| c.contrast(self.paper) >= least)
             .unwrap_or(far)
+    }
+
+    /// The same for words that a light can pass behind. They are readable at its middle as well,
+    /// so they never have to change for it. Where no color is, there is no light.
+    fn steady(self, color: Rgb) -> Rgb {
+        let lit = Self {
+            paper: self.shade(LIGHT[2]),
+            ..self
+        };
+        let steady = lit.apart(color, READABLE);
+        if steady.contrast(self.paper).min(steady.contrast(lit.paper)) >= READABLE {
+            steady
+        } else {
+            self.apart(color, READABLE)
+        }
     }
 }
 
@@ -244,6 +263,19 @@ impl Theme {
         })
     }
 
+    /// What selected text stands on. Where the terminal's own text would be hard to read on
+    /// this shade, there is none, and [`Paper::selected`] swaps the colors instead.
+    pub fn selection(&self) -> Paper {
+        self.paper_of(|c| {
+            let shade = c.paper.toward(ACCENT, 0.32);
+            if c.ink.contrast(shade) >= READABLE {
+                shade
+            } else {
+                c.paper
+            }
+        })
+    }
+
     fn paper_of(&self, shade: impl Fn(Colors) -> Rgb) -> Paper {
         let own = self.shades();
         let fill = own
@@ -262,8 +294,8 @@ impl Theme {
                 gray: c.gray(),
                 quiet: c.quiet(),
                 accent: c.accent(),
-                good: c.apart(GREEN, READABLE),
-                caution: c.apart(AMBER, READABLE),
+                good: c.steady(GREEN),
+                caution: c.steady(AMBER),
                 alarm: c.alarm(),
                 removed: c.apart(REMOVED, READABLE),
             }),
@@ -306,6 +338,17 @@ impl Paper {
         self.fill.map(|_| self.plain())
     }
 
+    /// How selected words of this tone look, or an empty cell between them.
+    pub fn selected(&self, tone: Option<Tone>) -> Look {
+        if self.fill.is_none() {
+            return Look {
+                swap: true,
+                ..Look::default()
+            };
+        }
+        tone.map_or(self.plain(), |tone| self.look(tone))
+    }
+
     /// The colors for pictures, when there are any. Shapes take the colors of the text
     /// around them, so nothing is drawn before those are known.
     pub fn art(&self) -> Option<Colors> {
@@ -327,46 +370,22 @@ impl Paper {
         }
     }
 
-    /// A neutral light on the actual ground. Never change the title ink or weight.
-    pub(crate) fn band(&self, base: Look) -> Option<[Look; 4]> {
+    /// What stands behind these words while a light passes: their own paper, and then each of its
+    /// grays. There is no light where the colors are unknown, or where a gray would make the
+    /// words hard to read.
+    pub(crate) fn light(&self, words: Look) -> Option<[Option<Paint>; 4]> {
         let colors = self.inks?.colors;
-        let ink = match base.ink {
+        let ink = match words.ink {
             Some(Paint::Rgb(ink)) => ink,
             Some(Paint::Index(_)) => return None,
             None => colors.ink,
         };
-        let mut looks = [base; 4];
-        for (look, share) in looks[1..].iter_mut().zip([0.015, 0.0275, 0.04]) {
-            let shade = colors.shade(share);
-            if shade.contrast(ink) < READABLE {
-                // A colored sign can already sit at the threshold. Adjust its tint
-                // on this shade the same way we do when its row gains the highlight.
-                base.ink?;
-                let adjusted = Colors {
-                    paper: shade,
-                    ..colors
-                }
-                .apart(ink, READABLE);
-                if shade.contrast(adjusted) < READABLE {
-                    return None;
-                }
-                look.ink = Some(Paint::Rgb(adjusted));
-            }
-            look.paper = Some(Paint::Rgb(shade));
+        let grays = LIGHT.map(|share| colors.shade(share));
+        if grays.iter().any(|gray| gray.contrast(ink) < READABLE) {
+            return None;
         }
-        Some(looks)
-    }
-
-    /// The crest of a shimmer. Use the actual background even where the
-    /// terminal supplies it, so the same light works on an unselected row.
-    pub(crate) fn glow(&self, base: Look) -> Look {
-        let mut look = Look { bold: true, ..base };
-        if let (Some(i), Some(Paint::Rgb(ink))) = (self.inks, base.ink) {
-            let shade = i.colors.paper.toward(ink, 0.22);
-            look.paper = Some(Paint::Rgb(shade));
-            look.ink = Some(Paint::Rgb(shade.opposite()));
-        }
-        look
+        let [edge, near, middle] = grays.map(|gray| Some(Paint::Rgb(gray)));
+        Some([words.paper, edge, near, middle])
     }
 
     /// Lines that carry no words, such as the one through a heading, the empty part of a bar,
@@ -671,6 +690,17 @@ mod tests {
                 prop_assert!(words.contrast(focus) >= 4.5, "{words:?} on {focus:?}");
                 prop_assert_eq!(on.mark().ink, pill.paper);
                 prop_assert_eq!(on.mark().paper, on.fill.map(Paint::Rgb));
+            }
+            // [screen.select] Selected text has a shade that it can be read on, or its colors
+            // swap places.
+            let marked = theme.selection();
+            for tone in [None, Some(Tone::Text), Some(Tone::Dim)] {
+                let look = marked.selected(tone);
+                prop_assert_eq!(look.swap, marked.fill.is_none());
+                if let Some(shade) = marked.fill {
+                    prop_assert!(shade != paper && ink.contrast(shade) >= READABLE);
+                    prop_assert_eq!(look.paper, Some(Paint::Rgb(shade)));
+                }
             }
         }
     }

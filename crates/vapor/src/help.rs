@@ -89,14 +89,14 @@ USAGE:
       On macOS or Linux, choose local Ollama or OpenRouter.
       OpenRouter bills per request within your weekly allowance and enables Zero
       Data Retention by default (pass --no-zdr to allow other hosts). OpenCode
-      starts in auto mode by default for curated models, honoring Vapor's
-      approval and continuation settings. These sessions run outside the
-      subscription pool.
+      follows your approval and continuation settings. Muse Glimmer 1.5 and
+      OpenRouter models outside the suggestions ask before using tools unless
+      you choose --auto. These sessions run outside the subscription pool.
   vapor opencode status [--json]          Check installation and OpenRouter setup
   vapor opencode setup [login|credits|local]   Request setup in a separate terminal
   vapor opencode install | login | logout      Set up OpenCode and connect OpenRouter
   vapor opencode models [query] [--all] [--no-zdr] [--max-price <USD|off>] [--min-bench <0-100>] [--open-weight]
-      List suggested models or search OpenRouter with default traffic, benchmark, and price filters.
+      List suggestions or search OpenRouter. A full model ID skips the default search filters.
   vapor opencode usage | credits | budget <USD|off> | resolve   Manage credits and weekly spending
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor dispatch --choice <choice> [--ultra] [--json] [--host <host-id>] [--project <p>] [--cwd <dir>] (--prompt-stdin | -- <prompt...>)

@@ -148,7 +148,16 @@ impl Questions {
             form.original
                 .push_str("\nWrite an answer to add notes to the selected option.");
         }
-        if vapor_core::secrets::redact_secrets(&form.original) != form.original {
+        let hides = |text: &str| vapor_core::secrets::redact_secrets(text) != text;
+        if panel.kind == Kind::Claude {
+            // Claude Code reports its own question. Without a form, Home shows those words, and
+            // any secret in them is gone. Two rows can hold a secret that neither gives away.
+            let rows = panel.body.lines().map(|row| row.trim_matches([' ', '│']));
+            let rows: Vec<_> = rows.collect();
+            let secret = hides(&form.original) || hides(&rows.concat()) || hides(&rows.join(" "));
+            return (form.valid() && !secret).then_some(form);
+        }
+        if hides(&form.original) {
             form.original = "Hidden because this question may contain a secret.".into();
             form.input = Input::Preview;
         }
@@ -215,6 +224,11 @@ impl Questions {
             input: local.generation,
             size: (pty.screen.rows(), pty.screen.cols()),
         };
+        // What follows an answer to Claude Code confirms it below.
+        let answered = self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.panel.kind == Kind::Claude && matches!(l.phase, Phase::Sent(_)));
         if self.live.as_ref().is_some_and(|l| l.owner != owner)
             || !local.current()
             || pty.screen_reset
@@ -222,19 +236,23 @@ impl Questions {
             || pty.reserved()
             || (pty.looks.on() && !pty.looks.question())
         {
-            self.close(link, false);
+            // So does a request that the pane has no room for. A look at a question about a
+            // folder doesn't wait until the screen stands, so half of the same question can
+            // start one.
+            self.close(link, answered && pty.looks.request());
             return;
         }
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() || !pty.output_current()
         {
             return;
         }
-        if view.folder_question.is_some()
-            || view.approval.is_some()
-            || view.account_copy.is_some()
-            || view.model_change
-            || is_limit_state(view.classification).is_some()
-            || offers_paid_usage(&pty.screen)
+        if !answered
+            && (view.folder_question.is_some()
+                || view.approval.is_some()
+                || view.account_copy.is_some()
+                || view.model_change
+                || is_limit_state(view.classification).is_some()
+                || offers_paid_usage(&pty.screen))
         {
             self.close(link, false);
             return;
@@ -302,15 +320,20 @@ impl Questions {
         }
         if let Phase::Sent(before) = live.phase {
             // A write alone is not an acknowledgment. Wait for a fresh panel,
-            // the working indicator, or a restored editor.
-            if quiet
-                && before != epoch
-                && (current.as_ref().is_some_and(|p| live.advanced(p))
-                    || (live.panel.kind != Kind::Queue
-                        && current.is_none()
-                        && !view.person_question()
-                        && (view.at_empty_prompt || at_work(view.classification))))
-            {
+            // the working indicator, or a restored editor. Claude Code shows one dialog at a
+            // time, so after its question any other screen that Vapor knows will do.
+            let unknown = ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown);
+            let next = match live.panel.kind {
+                Kind::Queue => false,
+                Kind::Claude => {
+                    view.classification != unknown || view.asks() || view.panel.is_some()
+                }
+                _ => {
+                    !view.person_question()
+                        && (view.at_empty_prompt || at_work(view.classification))
+                }
+            };
+            if quiet && before != epoch && current.as_ref().map_or(next, |p| live.advanced(p)) {
                 let reveal = live.panel.kind == Kind::Queue;
                 self.close(link, true);
                 if reveal && let Some(next) = current {
@@ -554,6 +577,10 @@ impl Offered {
         if old.kind != current.kind || current.control == Control::Preview {
             return false;
         }
+        // Claude Code puts the next question of the same message in the answered one's place.
+        if old.kind == Kind::Claude {
+            return old.body != current.body;
+        }
         // Codex opens a second editor when the person chooses its write-in
         // row. Acknowledge only that transition. The note needs its own send.
         if let (
@@ -733,18 +760,21 @@ impl Offered {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_vt::ProviderKind::Codex;
+    use vapor_vt::ProviderKind::{ClaudeCode, Codex};
     fn rows(s: &str) -> Vec<String> {
         s.lines().map(str::to_owned).collect()
     }
     fn offer(text: &str, value: Value) -> Offered {
+        offer_to(Codex, text, value)
+    }
+    fn offer_to(client: vapor_vt::ProviderKind, text: &str, value: Value) -> Offered {
         Offered {
             owner: Owner {
                 start: Instant::now(),
                 input: 1,
                 size: (40, 100),
             },
-            panel: read_question(Codex, &rows(text)).unwrap(),
+            panel: read_question(client, &rows(text)).unwrap(),
             id: 1,
             answer: Some(Answer {
                 id: 1,
@@ -755,6 +785,7 @@ mod tests {
         }
     }
     const Q: &str = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\ntab to add notes | enter to submit answer | esc to interrupt";
+    const ASK: &str = "────────────\n  Ask · Parser\n\n  Which parser should stay?\n  ❯ 1. Old\n       Use the old one\n    2. New\n       Use the new one\n    3. Type something else\n\n  ↑/↓ to navigate · enter to select · esc to cancel";
     const OTHER: &str = "2 of 2\nWhich target?\n› 1. Other\n  2. Other (write an answer)\nenter submit   ⌃] skip   ⇧→ prev question";
 
     // [queue.changed] Compare a typed echo with just its own editor.
@@ -904,6 +935,90 @@ mod tests {
             let bad = offer(draft, value);
             assert!(matches!(bad.step(Some(&bad.panel), Codex, &[]), Step::Stop));
         }
+    }
+
+    // [queue.unsure] Claude Code reports its own question in words, without a secret in them.
+    // Home shows those words unless the whole question may be shown.
+    #[test]
+    fn a_claude_question_offers_its_choices_or_leaves_the_reported_words() {
+        let form = |text: &str| {
+            let panel = read_question(ClaudeCode, &rows(text)).unwrap();
+            Questions::form(1, (40, 100), &panel)
+        };
+        let shown = form(ASK).unwrap();
+        assert!(shown.input == Input::Choices(vec!["Old".into(), "New".into()]));
+        assert_eq!(
+            shown.original,
+            "Which parser should stay?\n\nOld\nUse the old one\n\nNew\nUse the new one"
+        );
+        let secret = "password=Xq7vTz9LmR2pWk4s";
+        for hidden in [
+            ASK.replace("the old one", secret),
+            ASK.replace("Which parser", secret),
+            ASK.replace(". New", &format!(". {secret}")),
+            // A key in a row of its own, and one that goes on in the row below.
+            ASK.replace("Use the new one", "ghp_Sample1Sample"),
+            ASK.replace("Use the new one", "Use ghp_Samp\n       le1Sample"),
+            ASK.replace("  Which parser", "  │ Which ghp_Samp\n  │ le1Sample"),
+            // In one line with the rows below, this password looks like `list[2]`.
+            ASK.replace("Which parser", "Which password=hunter[2sample")
+                .replace("the new one", "the [new] one"),
+            // The name of a secret at the end of a row, and its value in the next one.
+            ASK.replace(
+                "New\n       Use the new one",
+                "--password\n       hunter2sample",
+            ),
+            ASK.replace(". New", &format!(". {}", "新".repeat(400))),
+        ] {
+            assert!(form(&hidden).is_none(), "{hidden}");
+        }
+    }
+
+    // [queue.person-answers] [queue.changed]
+    #[test]
+    fn an_answer_to_claude_follows_the_pointer_and_stops_at_any_change() {
+        let mut live = offer_to(ClaudeCode, ASK, Value::Choice(2));
+        let read = |text: &str| read_question(ClaudeCode, &rows(text));
+        assert!(
+            live.step(read(ASK).as_ref(), ClaudeCode, &[]) == Step::Move(FolderStep::MoveDown, 2)
+        );
+        live.phase = Phase::Moving(2);
+        assert!(live.step(read(ASK).as_ref(), ClaudeCode, &[]) == Step::Wait);
+        let moved = ASK.replace("❯ 1.", "  1.").replace("    2.", "  ❯ 2.");
+        assert!(live.step(read(&moved).as_ref(), ClaudeCode, &[]) == Step::Enter);
+        for changed in [
+            moved.replace("the new one", "the newest one"),
+            moved.replace("Which parser", "Which lexer"),
+            moved.replace("❯ 2.", "  2.").replace("    3.", "  ❯ 3."),
+            // The client would send this draft along with the choice.
+            moved.replace("Type something else", "a private note"),
+        ] {
+            let shown = read(&changed);
+            assert!(
+                live.step(shown.as_ref(), ClaudeCode, &[]) == Step::Stop,
+                "{changed}"
+            );
+        }
+        // There is no key for words of the person's own.
+        for value in [Value::Choice(3), Value::Text("Neither".into())] {
+            let live = offer_to(ClaudeCode, ASK, value);
+            assert!(live.step(read(ASK).as_ref(), ClaudeCode, &[]) == Step::Stop);
+        }
+    }
+
+    // [queue.answer-once] Claude Code can ask several questions in one message. The next one
+    // takes the place of the answered one at once.
+    #[test]
+    fn the_next_claude_question_confirms_the_answer_before_it() {
+        let live = offer_to(ClaudeCode, ASK, Value::Choice(2));
+        let shown = |text: &str| live.advanced(&read_question(ClaudeCode, &rows(text)).unwrap());
+        assert!(shown(&ASK.replace("Which parser", "Which test")));
+        assert!(shown(&ASK.replace("the old one", "the older one")));
+        // The arrow key alone, a lost Enter, and the same question once more look like this.
+        assert!(!shown(
+            &ASK.replace("❯ 1.", "  1.").replace("    2.", "  ❯ 2.")
+        ));
+        assert!(!shown(ASK));
     }
 
     #[test]

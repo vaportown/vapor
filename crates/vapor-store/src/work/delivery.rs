@@ -263,6 +263,7 @@ pub(super) fn mission_ready(conn: &SqliteConn, id: &str, now: u64) -> Result<boo
     Ok(!conn
         .query_cached(
             "SELECT 1 FROM missions WHERE id=?1 AND status='active' AND done=0
+             AND NOT EXISTS (SELECT 1 FROM mission_auto_stop WHERE mission_id=?1 AND until_secs<=?2)
              AND CASE WHEN json_valid(manager) THEN
                  json_type(manager,'$.limit.full') IS NOT 'object'
                  AND json_type(manager,'$.pace.waiting') IS NOT 'true'

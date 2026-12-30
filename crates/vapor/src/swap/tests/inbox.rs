@@ -183,7 +183,9 @@ expect(b"\x1b[I")
 
 #[tokio::test(start_paused = true)]
 async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
-    use SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};
+    use SessionDeliveryState::{
+        ActivelyWorking, HumanActive, IdlePrompt, TurnDoneBackgroundRunning,
+    };
     let watch = InboxWatch::default();
     // Redraws alone cannot turn the working indicator into a polling loop.
     assert!(!watch.retry_on_open(HumanActive, ActivelyWorking));
@@ -193,6 +195,7 @@ async fn an_inbox_hint_during_a_draft_survives_until_the_next_free_editor() {
         .unwrap();
     assert!(!watch.retry_on_open(HumanActive, HumanActive));
     assert!(watch.retry_on_open(HumanActive, ActivelyWorking));
+    assert!(watch.retry_on_open(HumanActive, TurnDoneBackgroundRunning));
     assert!(!watch.retry_on_open(ActivelyWorking, ActivelyWorking));
     // A redraw can hide the free editor before the coalesced poll runs.
     assert!(watch.retry_on_open(HumanActive, IdlePrompt));
@@ -237,6 +240,378 @@ fn a_wrapped_codex_side_question_requires_the_whole_draft() {
 }
 
 #[test]
+fn a_background_update_cannot_release_a_refused_handoff() {
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    pty.draw(b"\x1b]7501;state=done:app=claude-code\x07");
+    pty.blocked_handoff = PromptDelivery::Refused(TypedTextRefused::Control).blocked("test", false);
+    let since = pty.blocked_handoff.as_ref().unwrap().since;
+    pty.draw(b"\x1b]7501;state=working:app=claude-code:id=b6kwclo75\x07");
+    pty.last_output = since + Duration::from_secs(1);
+    let view = ScreenView::read(&pty);
+    assert!(view.at_empty_prompt);
+    assert_eq!(
+        pty.supervision_status(&view).unwrap().activity,
+        SessionActivity::NeedsYou
+    );
+    assert!(pty.blocked_handoff.is_some());
+    pty.draw(b"\x1b]7501;state=working:app=claude-code\x07");
+    pty.last_output = since + Duration::from_secs(2);
+    let view = ScreenView::read(&pty);
+    assert_eq!(
+        pty.supervision_status(&view).unwrap().activity,
+        SessionActivity::Working
+    );
+    assert!(pty.blocked_handoff.is_none());
+    assert!(written.text().is_empty());
+}
+
+#[test]
+fn a_monitor_can_wake_a_finished_turn_beside_another_job_once() {
+    check_monitor_receipt(
+        None,
+        vapor_vt::samples::CLAUDE_IDLE,
+        Some(AfterEnter::Report("state=working:app=claude-code")),
+        vapor_proto::InboxSettle::SENT,
+    );
+}
+
+// [missions.recover] A named job can keep working while the person opens it.
+// Once the hint disappears, only the list says who will receive the keys.
+pub(super) fn reviewer_frame(editor: &str) -> String {
+    format!("{editor}\x1b[9;1H  ◯ main\r\n  ⏺ reviewer  Look for empty input\x1b[4;3H")
+}
+
+#[test]
+fn a_reviewer_cannot_receive_a_main_wake() {
+    let (mut pty, _reader, _, pace) = idle_handoff_client();
+    let session = SessionId("monitor".into());
+    let approver = Approver::new(crate::approvals::ApprovalMode::Off, session.clone(), pace);
+    let mut tracker = StatusTracker::new(session, Instant::now(), pace);
+    let inbox = Inbox::new(pace);
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    pty.draw(b"\x1b]7501;state=done:app=claude-code\x07");
+    for background in [false, true] {
+        if background {
+            pty.draw(b"\x1b]7501;state=working:app=claude-code:id=b6kwclo75\x07");
+        }
+        for (frame, agent, picker) in [
+            (reviewer_frame(idle), true, false),
+            (
+                format!("{idle}\x1b[9;1H❯ ⏺ main\r\n  ◯ reviewer  Look\x1b[9;1H"),
+                false,
+                true,
+            ),
+            (
+                format!("{idle}\x1b[9;1H  ⏺ main\r\n  ◯ reviewer  Look\x1b[4;3H"),
+                false,
+                false,
+            ),
+        ] {
+            pty.draw(frame.as_bytes());
+            assert_eq!(pty.screen.claude_shows_agent(), agent);
+            assert_eq!(pty.screen.claude_lists_agents(), picker);
+            let view = ScreenView::read(&pty);
+            tracker.set_base(pty.supervision_status(&view).unwrap());
+            let activity = pty.inbox_activity(&view, &tracker, &approver, &inbox);
+            assert_eq!(
+                activity == SessionDeliveryState::HumanActive,
+                agent || picker,
+                "{frame:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reviewer_opened_after_the_paste_cannot_receive_enter() {
+    check_monitor_receipt(
+        None,
+        &reviewer_frame(vapor_vt::samples::CLAUDE_IDLE),
+        None,
+        vapor_proto::InboxSettle::LEFT_IN_EDITOR,
+    );
+}
+
+#[test]
+fn a_reviewer_working_after_enter_cannot_confirm_a_main_wake() {
+    check_monitor_receipt(
+        None,
+        vapor_vt::samples::CLAUDE_IDLE,
+        Some(AfterEnter::Frame(&reviewer_frame(
+            vapor_vt::samples::CLAUDE_WORKING,
+        ))),
+        crate::autopilot::INBOX_UNCONFIRMED,
+    );
+    check_monitor_receipt(
+        None,
+        vapor_vt::samples::CLAUDE_IDLE,
+        Some(AfterEnter::Frame(vapor_vt::samples::CLAUDE_WORKING)),
+        vapor_proto::InboxSettle::SENT,
+    );
+}
+
+#[test]
+fn a_reviewer_working_cannot_release_a_refused_handoff() {
+    let (mut pty, _reader, _, _) = idle_handoff_client();
+    pty.draw(b"\x1b]7501;state=done:app=claude-code\x07");
+    pty.draw(b"\x1b]7501;state=working:app=claude-code:id=b6kwclo75\x07");
+    pty.blocked_handoff = PromptDelivery::Refused(TypedTextRefused::Control).blocked("test", false);
+    let since = pty.blocked_handoff.as_ref().unwrap().since;
+    pty.draw(reviewer_frame(vapor_vt::samples::CLAUDE_WORKING).as_bytes());
+    pty.last_output = since + Duration::from_secs(1);
+    let view = ScreenView::read(&pty);
+    assert!(pty.screen.claude_shows_agent());
+    assert_eq!(
+        pty.supervision_status(&view).unwrap().activity,
+        SessionActivity::NeedsYou
+    );
+    assert!(pty.blocked_handoff.is_some());
+}
+
+#[test]
+fn a_reviewer_title_cannot_confirm_a_main_wake() {
+    let draft = vapor_vt::samples::CLAUDE_IDLE.replace("❯ \r\n", "❯ Vapor: Check result\r\n");
+    let frame =
+        format!("{draft}\x1b[9;1H  ⏺ main\r\n  ◯ reviewer  Check esc to interrupt\x1b[4;3H");
+    check_monitor_receipt(
+        None,
+        vapor_vt::samples::CLAUDE_IDLE,
+        Some(AfterEnter::MainDraft(&frame)),
+        crate::autopilot::INBOX_UNCONFIRMED,
+    );
+}
+
+#[test]
+fn a_reviewer_keeps_the_keys_when_a_limit_frame_goes_stale() {
+    check_monitor_receipt(
+        None,
+        vapor_vt::samples::CLAUDE_IDLE,
+        Some(AfterEnter::StaleLimit),
+        crate::autopilot::INBOX_UNCONFIRMED,
+    );
+}
+
+#[test]
+fn a_foreign_report_cannot_confirm_a_monitor_wake() {
+    for report in [
+        "state=working:app=other:id=unrelated",
+        "state=idle:app=other",
+    ] {
+        check_monitor_receipt(
+            None,
+            vapor_vt::samples::CLAUDE_IDLE,
+            Some(AfterEnter::Report(report)),
+            crate::autopilot::INBOX_UNCONFIRMED,
+        );
+    }
+}
+
+#[test]
+fn a_refusal_that_arrives_with_the_monitor_draft_prevents_enter() {
+    use vapor_vt::samples::{CLAUDE_LIMIT_HISTORY, CLAUDE_LIMIT_WAIT};
+    for (opened, draft) in [
+        (None, CLAUDE_LIMIT_WAIT),
+        (None, CLAUDE_LIMIT_HISTORY),
+        (Some(CLAUDE_LIMIT_HISTORY), CLAUDE_LIMIT_WAIT),
+    ] {
+        check_monitor_receipt(
+            opened,
+            draft,
+            None,
+            vapor_proto::InboxSettle::LEFT_IN_EDITOR,
+        );
+    }
+}
+
+#[test]
+fn a_refusal_in_a_reopened_conversation_does_not_stop_the_first_wake() {
+    check_monitor_receipt(
+        Some(vapor_vt::samples::CLAUDE_LIMIT_HISTORY),
+        vapor_vt::samples::CLAUDE_LIMIT_HISTORY,
+        Some(AfterEnter::Report("state=working:app=claude-code")),
+        vapor_proto::InboxSettle::SENT,
+    );
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AfterEnter<'a> {
+    Report(&'a str),
+    Frame(&'a str),
+    MainDraft(&'a str),
+    StaleLimit,
+}
+
+fn check_monitor_receipt(
+    opened: Option<&str>,
+    editor: &str,
+    after_enter: Option<AfterEnter<'_>>,
+    outcome: &'static str,
+) {
+    use vapor_core::messaging::{DeliveryDecision, can_deliver};
+    use vapor_proto::MessageDeliveryMode;
+
+    let (mut pty, _reader, _writer, pace) = idle_handoff_client();
+    if let Some(history) = opened {
+        pty.opening_history = Some((0, 0));
+        pty.draw(history.as_bytes());
+        assert!(ScreenView::read(&pty).at_empty_prompt);
+    }
+    let start = Instant::now();
+    let session = SessionId("monitor".into());
+    let approver = Approver::new(crate::approvals::ApprovalMode::Off, session.clone(), pace);
+    let mut tracker = StatusTracker::new(session, start, pace);
+    let mut inbox = Inbox::new(pace);
+    let mut observe = |pty: &mut LivePty, inbox: &Inbox, after: Duration| {
+        let view = ScreenView::read(pty);
+        tracker.set_base(pty.supervision_status(&view).unwrap());
+        let seen = Observed {
+            now: start + after,
+            now_ms: 10_000 + u64::try_from(after.as_millis()).unwrap(),
+            at_empty_prompt: false,
+            working: tracker.is_working(),
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        compute_inbox_readiness(
+            seen,
+            view.at_empty_prompt,
+            view.at_empty_working_composer,
+            pty.screen.frame_complete(),
+            view.inbox_open(&tracker, &approver),
+            pty.inbox_activity(&view, &tracker, &approver, inbox),
+            false,
+            true,
+        )
+    };
+    let main = |state| can_deliver(MessageDeliveryMode::MainTurn, state, false);
+    let report = |pty: &mut LivePty, fields: &str| {
+        pty.draw(format!("\x1b]7501;{fields}\x07").as_bytes());
+    };
+    report(&mut pty, "state=working:app=claude-code:id=b6kwclo75");
+    report(&mut pty, "state=working:app=claude-code:id=bfinished");
+    for fields in [
+        "state=clear:id=bfinished",
+        "state=idle:app=other",
+        "state=working:app=claude-code",
+        "state=error:app=claude-code",
+        "state=blocked:app=claude-code:kind=question",
+        "state=blocked:app=claude-code:kind=permission",
+        "state=blocked:app=claude-code:kind=auth",
+        "state=blocked:app=claude-code:msg=ZGlhbG9nIG9wZW4=",
+        "state=blocked:app=claude-code:id=bjob",
+        "state=idle:app=claude-code",
+        "state=clear:id=other",
+    ] {
+        report(&mut pty, fields);
+        let (_, state, _) = observe(&mut pty, &inbox, Duration::ZERO);
+        assert_eq!(main(state), DeliveryDecision::Defer, "{fields}");
+    }
+    report(&mut pty, "state=clear:id=bjob");
+    assert_eq!(
+        observe(&mut pty, &inbox, Duration::ZERO).1,
+        SessionDeliveryState::TurnDoneBackgroundRunning
+    );
+    pty.refused.set(true);
+    assert_eq!(
+        main(observe(&mut pty, &inbox, Duration::ZERO).1),
+        DeliveryDecision::Defer
+    );
+    pty.refused.set(false);
+    // An input claim from an earlier idle prompt cannot use this new window.
+    let mut claimed = Inbox::new(pace);
+    let mut reply = InboxMessage::simple("person/0123456789abcdef0123456789abcdef", "Check result");
+    reply.selection_binding = Some(vapor_proto::selection_effects::SelectionBinding {
+        pid: std::process::id(),
+        child_pid: 42,
+        provider: ProviderKind::Claude,
+        payer: "fixture".into(),
+    });
+    claimed.offer(reply);
+    let (blocked, state, _) = observe(&mut pty, &claimed, Duration::ZERO);
+    assert_eq!(state, SessionDeliveryState::HumanActive);
+    assert!(matches!(
+        claimed.tick(blocked, &pty.modes, &mut |_| false),
+        InboxAction::Settled {
+            outcome: crate::autopilot::INBOX_REFUSED,
+            ..
+        }
+    ));
+    report(&mut pty, "state=done:app=claude-code");
+    let (seen, state, poll) = observe(&mut pty, &inbox, Duration::ZERO);
+    assert_eq!(state, SessionDeliveryState::TurnDoneBackgroundRunning);
+    assert!(poll);
+    assert_eq!(main(state), DeliveryDecision::DeliverMain);
+    let wake = InboxMessage::simple("monitor/wait/1", "Check result");
+    inbox.offer(wake.clone());
+    assert_eq!(
+        inbox.tick(seen, &pty.modes, &mut |_| false),
+        InboxAction::Nothing
+    );
+    let mut tick = |pty: &mut LivePty, inbox: &mut Inbox, after| {
+        let (seen, _, _) = observe(pty, inbox, after);
+        inbox.tick(seen, &pty.modes, &mut |line| {
+            vapor_vt::prompt_echo(vapor_vt::ProviderKind::ClaudeCode, &pty.screen, line)
+                == Some(vapor_vt::PromptEcho::Complete)
+        })
+    };
+    let line = "Vapor: Check result";
+    assert_eq!(
+        tick(&mut pty, &mut inbox, pace.idle_settle),
+        InboxAction::Type(line.as_bytes().to_vec())
+    );
+    inbox.written(start + pace.idle_settle);
+    let mut enter = pace.idle_settle + pace.enter_delay;
+    pty.draw(
+        editor
+            .replace("❯ \r\n", &format!("❯ {line}\r\n"))
+            .as_bytes(),
+    );
+    if let Some(response) = after_enter {
+        assert_eq!(
+            tick(&mut pty, &mut inbox, enter),
+            InboxAction::Type(b"\r".to_vec())
+        );
+        inbox.written(start + enter);
+        pty.enters_written.set(1);
+        // The same background job cannot confirm that the client took Enter.
+        assert_eq!(tick(&mut pty, &mut inbox, enter), InboxAction::Nothing);
+        match response {
+            AfterEnter::Report(fields) => report(&mut pty, fields),
+            AfterEnter::Frame(frame) => pty.draw(frame.as_bytes()),
+            AfterEnter::MainDraft(frame) => {
+                pty.draw(frame.as_bytes());
+                // This is the same main editor with the same draft. Give
+                // it the normal grace period for an echo after Enter.
+                assert_eq!(tick(&mut pty, &mut inbox, enter), InboxAction::Nothing);
+                enter += pace.echo_wait;
+            }
+            AfterEnter::StaleLimit => {
+                pty.draw(reviewer_frame(vapor_vt::samples::CLAUDE_LIMIT_WAIT).as_bytes());
+                assert!(pty.screen.claude_shows_agent());
+                report(&mut pty, "state=working:app=claude-code");
+                assert_eq!(
+                    ScreenView::read(&pty).classification,
+                    ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+                );
+            }
+        }
+    }
+    let receipt = InboxAction::Settled {
+        id: wake.id.clone(),
+        outcome,
+    };
+    assert_eq!(
+        tick(&mut pty, &mut inbox, enter),
+        receipt,
+        "{after_enter:?}"
+    );
+    let mut reconnected = Inbox::new(pace);
+    reconnected.goes_on(Some(&inbox.outcomes()));
+    reconnected.offer(wake);
+    assert_eq!(tick(&mut pty, &mut reconnected, enter), receipt);
+}
+
+#[test]
 fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
     let start = Instant::now();
     let pace = Pace::default();
@@ -257,7 +632,16 @@ fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
             last_typed_ms: None,
             clear_to_submit: false,
         };
-        compute_inbox_readiness(base_seen, false, true, true, true, false, true, false, true)
+        compute_inbox_readiness(
+            base_seen,
+            false,
+            true,
+            true,
+            true,
+            SessionDeliveryState::ActivelyWorking,
+            false,
+            true,
+        )
     };
 
     let (seen0, state0, poll0) = make_working(Duration::ZERO);
@@ -284,8 +668,7 @@ fn actively_working_at_empty_composer_polls_and_types_btw_side_chat() {
         true,
         true,
         false,
-        false,
-        true,
+        SessionDeliveryState::ActivelyWorking,
         false,
         true,
     );
@@ -492,8 +875,7 @@ fn check_working_side_question(cols: usize, body: &str) {
             empty_working,
             true,
             true,
-            false,
-            true,
+            SessionDeliveryState::ActivelyWorking,
             holding,
             true,
         )
@@ -577,8 +959,7 @@ fn check_working_side_question(cols: usize, body: &str) {
         true,
         true,
         true,
-        true,
-        false,
+        SessionDeliveryState::IdlePrompt,
         false,
         true,
     );
@@ -788,18 +1169,36 @@ fn only_a_standalone_enter_at_a_parked_limit_can_request_the_reserve() {
     let router = InputRouter::new(Arc::clone(&pty.writer));
     assert!(!menu.offer_reserve(&ScreenView::read(&pty), &pty, router.typing()));
 
-    // The empty editor of an open agent leaves Enter to Vapor, too. A draft there doesn't.
-    for (words, free) in [
-        ("Look again.", false),
-        ("\x1b[2mMessage @reviewer…\x1b[22m", true),
+    // The empty editor of an open agent leaves Enter to Vapor, too. A draft there doesn't, and in
+    // the list of agents, Enter opens one of them.
+    let frame = vapor_vt::samples::CLAUDE_IDLE;
+    let draft = format!("{frame}\x1b[4;3HLook again.\x1b[4;3H");
+    let hint = format!("{frame}\x1b[4;3H\x1b[2mMessage @reviewer…\x1b[22m\x1b[4;3H");
+    let list = format!("{hint}\x1b[9;1H  ◯ main\r\n❯ ⏺ reviewer  Look for empty input\r");
+    let main = format!("{frame}\x1b[9;1H  ⏺ main\r\n❯ ◯ reviewer  Look for empty input\r");
+    for (drawn, elsewhere, free) in [
+        (&draft, false, false),
+        (&list, true, false),
+        (&main, true, false),
+        (&hint, true, true),
     ] {
-        let frame = vapor_vt::samples::CLAUDE_IDLE;
-        pty.draw(format!("{frame}\x1b[4;3H{words}\x1b[4;3H").as_bytes());
-        let view = ScreenView::read(&pty);
-        assert_eq!(menu.offer_reserve(&view, &pty, router.typing()), free);
+        pty.draw(drawn.as_bytes());
+        let mut view = ScreenView::read(&pty);
+        assert_eq!(view.elsewhere, elsewhere, "{drawn:?}");
+        // The limit is only in the client's record, or Vapor stopped a paid turn at it.
+        let stopped = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
+        for state in [stopped, view.classification] {
+            view.classification = state;
+            menu.offered = None;
+            let offered = menu.offer_reserve(&view, &pty, router.typing());
+            assert_eq!(offered, free, "{state:?} {drawn:?}");
+        }
     }
     router.forward(b"\r");
     assert!(menu.reserve_enter(&ScreenView::read(&pty), &pty, router.typing()));
+    // They went into the list after the offer.
+    pty.draw(list.as_bytes());
+    assert!(!menu.reserve_enter(&ScreenView::read(&pty), &pty, router.typing()));
 }
 
 #[test]
@@ -932,8 +1331,7 @@ fn check_approval_repaint(mode: crate::approvals::ApprovalMode, draw: ApprovalDr
             view.at_empty_working_composer,
             pty.screen.frame_complete(),
             view.inbox_open(&tracker, &approver),
-            tracker.is_idle(),
-            tracker.is_working(),
+            pty.inbox_activity(&view, &tracker, &approver, &inbox),
             false,
             true,
         );

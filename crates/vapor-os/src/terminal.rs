@@ -11,7 +11,7 @@ pub use device::{Deaf, Ear, Stop, Terminal, end_with};
 #[cfg(feature = "terminal")]
 mod motion;
 #[cfg(feature = "terminal")]
-pub use motion::{desktop_reduces_motion, pass_desktop_motion};
+pub use motion::{desktop_reduces_motion, pass_desktop_pipes};
 
 /// How large the terminal is, in cells and in pixels. A terminal that doesn't say its size
 /// in pixels reports zero.
@@ -269,15 +269,28 @@ mod device {
         /// A cancelled frame may have filled the queue. Give each reset one short
         /// wait for space, even after a signal, in case the reader is still there.
         pub fn write_cleanup(&self, bytes: &[u8]) -> io::Result<()> {
-            self.send(bytes, true)
+            self.send(&self.output, bytes, true)
         }
 
         /// A signal can interrupt a stalled frame when we have nonblocking output.
         pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
-            self.send(bytes, false)
+            self.send(&self.output, bytes, false)
         }
 
-        fn send(&self, mut bytes: &[u8], cleanup: bool) -> io::Result<()> {
+        /// Hands the Linux window a text for the clipboard. False where the terminal has to do
+        /// it. A signal ends this too, because a window that hangs takes nothing.
+        pub fn copy_to_desktop(&self, text: &str) -> io::Result<bool> {
+            let Some(pipe) = super::motion::copies() else {
+                return Ok(false);
+            };
+            let text = text.replace('\0', "") + "\0";
+            match self.send(pipe, text.as_bytes(), false) {
+                Err(error) if self.signal().is_some() => Err(error),
+                sent => Ok(sent.is_ok()),
+            }
+        }
+
+        fn send(&self, mut output: &File, mut bytes: &[u8], cleanup: bool) -> io::Result<()> {
             const CHECK: Timespec = Timespec {
                 tv_sec: 0,
                 tv_nsec: 50_000_000,
@@ -287,7 +300,7 @@ mod device {
                 if !cleanup && self.signal().is_some() {
                     return Err(io::ErrorKind::BrokenPipe.into());
                 }
-                match (&self.output).write(bytes) {
+                match output.write(bytes) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                     Ok(n) => bytes = &bytes[n..],
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -296,10 +309,7 @@ mod device {
                             return Err(e);
                         }
                         waited = true;
-                        match poll(
-                            &mut [PollFd::new(&self.output, PollFlags::OUT)],
-                            Some(&CHECK),
-                        ) {
+                        match poll(&mut [PollFd::new(output, PollFlags::OUT)], Some(&CHECK)) {
                             Ok(_) | Err(Errno::INTR) => {}
                             Err(e) => return Err(e.into()),
                         }
@@ -529,6 +539,9 @@ mod device {
             match *self {}
         }
         pub fn write_cleanup(&self, _bytes: &[u8]) -> io::Result<()> {
+            match *self {}
+        }
+        pub fn copy_to_desktop(&self, _text: &str) -> io::Result<bool> {
             match *self {}
         }
         pub fn signal(&self) -> Option<i32> {

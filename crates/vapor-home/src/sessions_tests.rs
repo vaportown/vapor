@@ -246,7 +246,7 @@ fn finished_answers_stay_in_the_main_list_and_out_of_closed_history() {
     assert_eq!(part.listed(&home).main[0].id, "s13");
 }
 
-// [screen.way-back]
+// [sessions.count]
 #[test]
 fn the_last_row_leads_to_the_closed_sessions_and_esc_leads_back() {
     let mut home = Home::empty();
@@ -292,7 +292,7 @@ fn the_last_row_leads_to_the_closed_sessions_and_esc_leads_back() {
     assert!(part.lines(&home, &cx(60)).is_empty());
 }
 
-// [screen.way-back] [sessions.reopen]
+// [sessions.count] [sessions.reopen]
 #[test]
 fn reopening_the_last_session_closes_the_closed_list() {
     for width in [40, 60, 80, 240] {
@@ -345,7 +345,7 @@ fn reopening_the_last_session_closes_the_closed_list() {
     }
 }
 
-// [screen.letters] [screen.way-back]
+// [screen.letters] [sessions.count]
 #[test]
 fn a_reopened_session_leaves_another_search_alone() {
     let mut home = Home::empty();
@@ -759,7 +759,7 @@ fn tab_and_old_tap_targets_do_not_change_the_list() {
     }
 }
 
-// [sessions.search] [screen.way-back]
+// [sessions.search] [sessions.count]
 #[test]
 fn closed_history_has_a_way_back_even_if_empty() {
     let mut home = busy();

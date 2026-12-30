@@ -789,7 +789,14 @@ mod tests {
     #[test]
     fn the_key_is_offered_only_where_somebody_can_be_heard() {
         assert!(Voice::pretend().can_listen());
-        assert_eq!(Voice::new(|| ()).can_listen(), cfg!(voice_inside));
+        // An embedded helper belongs to the other Mac during an SSH session.
+        let remote = ["SSH_CONNECTION", "SSH_TTY"]
+            .into_iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+        assert_eq!(
+            Voice::new(|| ()).can_listen(),
+            cfg!(voice_inside) && !remote
+        );
     }
 
     #[test]
@@ -1283,6 +1290,11 @@ mod tests {
         }
     }
 
+    // [prompt.voice] Both recordings use the Mac's speech recognizer. Keep each
+    // test's turn until its helper exits, including the pause and restart.
+    #[cfg(voice_inside)]
+    static DICTATION: Mutex<()> = Mutex::new(());
+
     /// The program that this build carries. It hears what a voice of this Mac has recorded, and a
     /// quiet room after that.
     #[cfg(voice_inside)]
@@ -1301,6 +1313,7 @@ mod tests {
     #[cfg(voice_inside)]
     #[test]
     fn the_real_program_hears_a_recorded_prompt_with_a_pause_in_it() {
+        let _recording = DICTATION.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let prompt = "Open the website folder. [[slnc 2000]] Then write a test for the footer.";
         let (voice, looks) = real(folder.path(), prompt);
@@ -1324,8 +1337,12 @@ mod tests {
             }
         };
 
+        // Pause in the recorded silence. On a busy Mac the first draft can
+        // arrive after the second sentence has already played.
+        let loud = |now: &Now| now.levels.iter().any(|level| *level > 2);
         voice.start();
-        hears("folder", false);
+        until(&voice, &looks, loud);
+        until(&voice, &looks, |now| now.levels == [0; LEVELS]);
         voice.pause();
         let first = hears("folder", true);
         assert!(
@@ -1333,7 +1350,6 @@ mod tests {
             "{first}"
         );
         voice.resume();
-        let loud = |now: &Now| now.levels.iter().any(|level| *level > 2);
         until(&voice, &looks, loud);
         hears("footer", false);
         voice.finish();
@@ -1352,6 +1368,7 @@ mod tests {
     #[cfg(voice_inside)]
     #[test]
     fn pauses_in_a_quiet_room_before_enter_add_no_word() {
+        let _recording = DICTATION.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let (voice, looks) = real(folder.path(), "Open the website folder.");
         voice.start();

@@ -15,8 +15,8 @@ use crate::run::Exit;
 use crate::saved::{Saved, SavedLook};
 use crate::targets::{self, HOLD, Hit, Since, Targets};
 use crate::view::{
-    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Key, LIST, Line, Part, Piece, Then, Tiles,
-    Tone, Which, cut, wrap,
+    CHOICE, Code, Cx, Did, Foot, Form, From, HEAD, Head, Join, Key, LIST, Line, Part, Piece, Then,
+    Tiles, Tone, Which, cut, flow,
 };
 use crate::{controls, first_run, missions, prompt, queue, sessions, usage};
 use std::collections::{HashMap, VecDeque};
@@ -35,7 +35,9 @@ mod idle;
 mod letters;
 mod panels;
 mod preview;
+mod reading;
 mod sections;
+mod selection;
 mod tabs;
 
 /// The parts from top to bottom. Each stands at the number of its [`Which`].
@@ -127,6 +129,8 @@ pub enum Effect {
     Started,
     /// The words from this cell on have just changed, this many cells wide.
     Flash((u16, u16), u16),
+    /// Put this text on the person's clipboard.
+    Copy(String),
     End(Exit),
 }
 
@@ -166,6 +170,9 @@ fn hide_client_forms(needs: &mut [Need]) {
 
 /// A part, and the key of the lines that belong to one of its items.
 type Item = (Which, String);
+/// The inputs that arrived together with this one. A single type keeps a single copy of all that
+/// happens to an input in the program.
+type More<'a> = std::iter::Peekable<std::vec::Drain<'a, Input>>;
 
 /// The column beside the list. A pointed or selected item takes the place of the feed.
 #[derive(Debug, Default)]
@@ -287,6 +294,7 @@ pub struct Screen {
     pressed: Option<u64>,
     /// The last tap, for a second one on the same spot.
     tapped: Option<(u64, Hit)>,
+    selection: selection::Selection,
     /// Until then, events of the daemon wait here.
     still_until: u64,
     last_key: u64,
@@ -401,6 +409,7 @@ impl Screen {
             touched: focus != Which::Prompt,
             pressed: None,
             tapped: None,
+            selection: selection::Selection::default(),
             still_until: 0,
             last_key: 0,
             letters: letters::Letters::default(),
@@ -493,6 +502,7 @@ impl Screen {
         self.side.scroll.free &= cols == self.cols;
         (self.cols, self.rows) = (cols, rows);
         self.keep_focus();
+        self.resized();
         self.stale = true;
     }
 
@@ -530,9 +540,10 @@ impl Screen {
             self.side.feed.wake_at(),
             self.idle.wake_at(),
             self.update_until,
-            self.words_due,
+            self.words_due.map(|due| due.max(self.still_until)),
             self.look.due,
             self.letters.wake_at(),
+            self.selection.wake_at(),
         ]
         .into_iter();
         all.flatten().min()
@@ -578,7 +589,9 @@ impl Screen {
                 .any(|l| l.key == "folder" && l.cursor.is_some()),
             _ => false,
         };
-        if editing || self.replies.editing() {
+        let selecting =
+            self.selection.goes_on() || self.frame.rows.iter().any(|row| row.selected.is_some());
+        if editing || selecting || self.replies.editing() {
             self.last_key + 60_000
         } else {
             0
@@ -842,6 +855,7 @@ impl Screen {
     /// The terminal has taken the complete frame.
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
+        self.selection.shown(ms);
         if self.panel.is_some() {
             self.shown_at.get_or_insert(ms);
             return;
@@ -891,9 +905,19 @@ impl Screen {
         if std::mem::take(&mut self.ticked) && !self.stale {
             (self.by_daemon, self.stale) = (true, true);
         }
-        if !std::mem::take(&mut self.stale) {
-            return &self.frame;
+        if std::mem::take(&mut self.stale) {
+            let by_daemon = self.by_daemon;
+            if self.lay_out() {
+                self.by_daemon = by_daemon;
+                self.lay_out();
+            }
         }
+        &self.frame
+    }
+
+    /// Says whether something else is selected of a text to read than before. Only the new rows
+    /// show that, and the words about it stand among them, so they need to be laid out once more.
+    fn lay_out(&mut self) -> bool {
         for part in &mut self.parts {
             if part.misheard() {
                 self.unread = Some(Since::Pending);
@@ -907,8 +931,7 @@ impl Screen {
         if self.replies.open() && self.panel.is_none() && self.columns.side.is_none() {
             let last = std::mem::replace(&mut self.frame, Frame::empty(self.cols));
             self.draw_detail();
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         if self.panel.is_some() {
             self.watch(InView {
@@ -917,13 +940,11 @@ impl Screen {
             });
             let frame = self.panel_frame();
             let last = std::mem::replace(&mut self.frame, frame);
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         if let Some(last) = self.prepare_help() {
             self.foot();
-            self.replaced(last);
-            return &self.frame;
+            return self.replaced(last);
         }
         let open = self.open_part();
         if open != self.open {
@@ -941,7 +962,11 @@ impl Screen {
                 ..Scroll::default()
             };
         }
+        self.parts[Which::Queue as usize].set_spare_rows(0);
         let mut stack = self.stack(None);
+        if matches!(open, None | Some(Which::Queue)) && !self.board && !self.home.needs.is_empty() {
+            self.grow_request(&mut stack);
+        }
         // A late refusal brings back the answer without taking rows from
         // the prompt. A list the person opened still gets the whole column.
         let returned = open == Some(Which::Queue)
@@ -974,7 +999,7 @@ impl Screen {
         if self.replies.open() {
             // The search can stay visible, but only the reply owns the cursor.
             for row in &mut self.frame.rows {
-                row.cursor = None;
+                (row.cursor, row.selected) = (None, None);
             }
             self.draw_detail();
         } else {
@@ -984,9 +1009,9 @@ impl Screen {
         // Keep the live fields of the compared rows current while reviewing them.
         self.want();
         self.render_layout(&last);
-        self.replaced(last);
+        let ended = self.replaced(last);
         if self.reviewing() {
-            return &self.frame;
+            return ended;
         }
         if let Some(tap) = self.parts[Which::Prompt as usize].flashes(&self.home) {
             let mut rows = self.frame.rows.iter();
@@ -998,17 +1023,33 @@ impl Screen {
             let flash = spot.map(|(from, cells)| Effect::Flash(from, cells));
             self.effects.extend(flash);
         }
-        &self.frame
+        ended
     }
 
     /// The frame is laid out in the place of the last one. If the person saw that one, a tap can
-    /// be about it.
-    fn replaced(&mut self, last: Frame) {
+    /// be about it. Says whether what was selected is gone with it.
+    fn replaced(&mut self, last: Frame) -> bool {
+        let ended = self.reread();
         let targets = self.targets.prepare(&self.frame, self.by_daemon);
         self.by_daemon = false;
-        if self.shown_at.take().is_some() {
+        // A quick click that waits for the button to go up is about the frame before its press.
+        let keeps = |shown| self.before.is_some() && self.selection.waits_since(shown, self.ms);
+        if self.shown_at.take().is_some_and(|shown| !keeps(shown)) {
             self.before = Some((last, targets));
         }
+        ended
+    }
+
+    /// The frame before this one, if the person hadn't seen this one yet at that time.
+    fn unseen(&self, arrived: u64) -> Option<&(Frame, Targets)> {
+        let unseen = self.shown_at.is_none_or(|at| arrived < at);
+        self.before.as_ref().filter(|_| unseen)
+    }
+
+    /// The frame that the person saw at that time, and what a tap there did.
+    fn seen(&self, arrived: u64) -> (&Frame, &Targets) {
+        let before = self.unseen(arrived).map(|(f, t)| (f, t));
+        before.unwrap_or((&self.frame, &self.targets))
     }
 
     /// Lays out what has changed. The person saw the rows as they were before a new second, so it
@@ -1017,6 +1058,29 @@ impl Screen {
         let ticked = std::mem::take(&mut self.ticked);
         self.prepare();
         self.ticked = ticked;
+    }
+
+    /// [queue.first] Spend empty space above Usage on the request. Inline grids draw into
+    /// that same space after the stack, so keep a heading and a few rows for each.
+    fn grow_request(&mut self, stack: &mut Stack) {
+        let queue = Which::Queue as usize;
+        if !queue::can_grow(&stack.parts[queue - 1].1) {
+            return;
+        }
+        let mut used = stack.measure(Which::Queue, None);
+        if !self.has_tiles() && self.in_grid(Which::Sessions) {
+            for which in [Which::Sessions, Which::Missions] {
+                if self.on_page(which) && self.shows(which) {
+                    used +=
+                        usize::from(self.head_rows()) + if self.folded(which) { 0 } else { SOME };
+                }
+            }
+        }
+        let spare = usize::from(self.high()).saturating_sub(used);
+        if spare > 0 {
+            self.parts[queue].set_spare_rows(spare);
+            stack.parts[queue - 1].1 = self.lines(Which::Queue);
+        }
     }
 
     /// Use shorter forms below the list before moving it up into the spare rows. Rows without
@@ -1108,8 +1172,9 @@ impl Screen {
         let mut words = Vec::new();
         let mut say = |key: &str, tone, text: &str| {
             let rows = few(text, width, most).into_iter();
-            words.extend(rows.map(|row| Line {
+            words.extend(rows.map(|(row, join)| Line {
                 tap: (key == END_PASTE).then(|| crate::view::Tap(END_PASTE.into())),
+                join,
                 ..Line::new(key, vec![Piece::new(tone, row)])
             }));
             if key == queue::FINISHED
@@ -1236,6 +1301,8 @@ impl Screen {
             return;
         }
         let which = self.focus;
+        let selected = self.selection_foot();
+        let deselects = self.esc_deselects();
         let Foot {
             mut left,
             mut right,
@@ -1246,7 +1313,14 @@ impl Screen {
                 } else {
                     vec![Token::new(Tone::Dim, "Sessions")]
                 },
-                right: vec![Token::new(Tone::Text, "Esc Back")],
+                right: vec![Token::new(
+                    Tone::Text,
+                    if deselects {
+                        "Esc Deselect"
+                    } else {
+                        "Esc Back"
+                    },
+                )],
             },
             Some(help) if help.preview.is_some() => help::draft_foot(),
             Some(_) => help::foot(),
@@ -1277,6 +1351,26 @@ impl Screen {
             },
             None => self.parts[which as usize].foot(&self.home, &self.cx(which)),
         };
+        // The price and its key stay where Enter agrees to them.
+        let pays = |tap| prompt::paid::shortcut(tap).is_some();
+        let paid = left.iter().chain(&right).filter_map(Token::does).any(pays);
+        if let Some(Foot {
+            left: says,
+            right: keys,
+        }) = selected.filter(|_| !paid)
+        {
+            // Enter goes on with all of the text. What it does stays in the row as long as it
+            // fits, and so does the folder, which a low or a narrow pane has nowhere else.
+            let opens_folders = |token: &Token| token.does().is_some_and(prompt::opens_folders);
+            let folder = left.into_iter().find(opens_folders);
+            left = says;
+            left.extend(folder.map(|token| token.until(60)));
+            if !keys.is_empty() {
+                let enter = right.into_iter().rfind(Token::is_enter);
+                right = keys;
+                right.extend(enter.map(|token| token.until(95)));
+            }
+        }
         if left.is_empty() || right.is_empty() {
             let about = self.about_highlight();
             if left.is_empty() {
@@ -1892,16 +1986,10 @@ impl Screen {
 
     /// Only the guard uses the arrival time. Timers keep running while input waits.
     pub(crate) fn input_at(&mut self, input: Input, ms: u64, arrived: u64) {
-        self.input_with(input, ms, arrived, &mut std::iter::empty().peekable());
+        self.input_with(input, ms, arrived, &mut Vec::new().drain(..).peekable());
     }
 
-    pub(crate) fn input_with(
-        &mut self,
-        input: Input,
-        ms: u64,
-        arrived: u64,
-        more: &mut std::iter::Peekable<impl Iterator<Item = Input>>,
-    ) {
+    fn take(&mut self, input: Input, ms: u64, arrived: u64, more: &mut More) {
         self.ms = ms;
         if matches!(input, Input::Key(_) | Input::Paste(_) | Input::Tap { .. }) {
             self.last_key = arrived;
@@ -1966,7 +2054,7 @@ impl Screen {
                 return;
             }
         }
-        if self.replies.open() && self.detail_input(&input, arrived) {
+        if self.selection_key(&input) || self.replies.open() && self.detail_input(&input, arrived) {
             return;
         }
         match input {
@@ -2017,6 +2105,7 @@ impl Screen {
             }
             // What the terminal says about itself is for the painter.
             Input::Ink(_) | Input::Paper(_) | Input::NewColors | Input::Pictures => {}
+            Input::Press { .. } | Input::Drag { .. } | Input::Release { .. } => {}
             // It changes the pace. The pointer may have left too, and no terminal says so.
             Input::Focus(here) => {
                 self.stale |= !here && self.pointer.take().is_some();
@@ -2208,7 +2297,12 @@ impl Screen {
             self.set_fold(which, !self.folded(which));
             return;
         }
+        // Once a search has words, Home and End go to the ends of those.
+        let field = self.parts[which as usize].field();
+        let edits = field.is_some_and(|field| !field.is_empty())
+            && matches!(key.code, Code::Home | Code::End);
         if plain
+            && !edits
             && self.in_grid(which)
             && !self.folded(which)
             && !self.mission_detail()
@@ -2438,7 +2532,8 @@ impl Screen {
     }
 
     fn paste(&mut self, text: &str) {
-        if self.replies.paste(text) {
+        let stopped = self.paste_stopped();
+        if self.replies.paste(text, !stopped) {
             return;
         }
         self.still_until = self.ms + HOLD;
@@ -2450,7 +2545,6 @@ impl Screen {
         self.missions.scroll.follow();
         (self.side.pointed, self.pointer) = (None, None);
         self.hush();
-        let stopped = self.paste_stopped();
         let insert = |screen: &mut Self| {
             let cx = screen.cx(screen.focus);
             let field = &mut screen.parts[screen.focus as usize];
@@ -2475,9 +2569,8 @@ impl Screen {
         self.still_until = self.ms + HOLD;
         self.touched = true;
         // The rows may have moved since the frame that the person saw. The tap is about that one.
-        let unseen = self.shown_at.is_none_or(|at| arrived < at);
-        let before = self.before.as_ref().filter(|_| unseen);
-        let (frame, targets) = before.map_or((&self.frame, &self.targets), |(f, t)| (f, t));
+        let before = self.unseen(arrived);
+        let (frame, targets) = self.seen(arrived);
         let hit = targets::hit(frame, col, row);
         let empty = hit
             .is_none()
@@ -2538,14 +2631,18 @@ impl Screen {
                 arrived < at + HOLD
                     && (last.which, last.row, last.tap) == (hit.which, hit.row, hit.tap.clone())
             });
-        // Typing and the board never wait. Elsewhere a double tap is one tap, and a row that
-        // has just moved under the finger is not what the person aimed at.
-        if hit.which != Which::Prompt && (again || !settled) {
+        // Typing and the board never wait. Elsewhere a double tap is one tap, except in a text
+        // input. A row that has just moved under the finger is not what the person aimed at.
+        let types = crate::cursor::Field::row_of(&hit.tap).is_some();
+        if hit.which != Which::Prompt && (again && !types || !settled) {
             return;
         }
         let Some(at) = now else {
             return;
         };
+        if self.frame.rows[at].form == Form::Foot && self.selection_tap(&hit.tap.0, arrived) {
+            return;
+        }
         let row = &self.frame.rows[at];
         if hit.which == Which::Prompt
             && prompt::paid::shortcut(&hit.tap).is_some()
@@ -2830,7 +2927,9 @@ impl Screen {
             }
         }
         let cx = self.cx(target);
-        self.parts[target as usize].focus_input(&self.home, &cx);
+        if self.parts[target as usize].focus_input(&self.home, &cx) {
+            self.selection.beside();
+        }
     }
 
     /// The row of this frame that the tap is about. If it hit the frame `before` this one, the
@@ -2930,12 +3029,13 @@ impl Screen {
         if self.letters.wake_at().is_some_and(|due| ms >= due) {
             self.letters_count();
         }
+        self.pull();
         if ms >= self.still_until {
             self.take_in(ms);
         }
         self.poll_detail();
         self.try_show_need();
-        if self.words_due.is_some_and(|due| ms >= due) {
+        if ms >= self.still_until && self.words_due.is_some_and(|due| ms >= due) {
             (self.by_daemon, self.stale) = (true, true);
         }
     }
@@ -3182,9 +3282,7 @@ impl Screen {
                 HomeReply::Refused { say, .. } => say,
                 HomeReply::Done => match to {
                     WakeMode::Automatic => "Vapor keeps this computer awake during work.".into(),
-                    WakeMode::Awake => {
-                        "Awake until the service restarts. The display can sleep.".into()
-                    }
+                    WakeMode::Awake => "Awake until you turn it off. The display can sleep.".into(),
                     WakeMode::Unlocked => {
                         "The display stays on while idle. Your Mac can lock for other reasons."
                             .into()
@@ -3340,6 +3438,7 @@ impl Screen {
     }
 
     fn move_from(&mut self, which: Which, from: From) {
+        self.let_go();
         // The queue can keep its place while the highlight is away, but nobody speaks into it.
         self.parts[self.focus as usize].hush();
         self.side.start = None;
@@ -3483,11 +3582,11 @@ fn heading(lines: &[Line]) -> usize {
 }
 
 /// The words in at most this many rows.
-fn few(words: &str, width: usize, most: usize) -> Vec<String> {
-    let mut rows = wrap(words, width, 0);
+fn few(words: &str, width: usize, most: usize) -> Vec<(String, Join)> {
+    let mut rows = flow(words, width, 0);
     if rows.len() > most {
         rows.truncate(most);
-        if let Some(last) = rows.last_mut() {
+        if let Some((last, _)) = rows.last_mut() {
             *last = cut(&format!("{last}…"), width);
         }
     }

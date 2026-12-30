@@ -445,7 +445,7 @@ async fn start_again(marker: &str, installation: Option<ScreenInstall>) -> Strin
             command
                 .args(std::env::args_os().skip(1))
                 .env(RESTARTED, marker);
-            vapor_os::terminal::pass_desktop_motion(&mut command);
+            vapor_os::terminal::pass_desktop_pipes(&mut command);
             vapor_os::update::exec(&mut command)
         }
         Err(error) => error,
@@ -647,7 +647,7 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
     };
     let code = match reply {
         HomeReply::Refused {
-            why: Refusal::Failed,
+            why: Refusal::Failed | Refusal::Unsaved,
             ..
         } => ResultCode::Error,
         HomeReply::Refused { .. } | HomeReply::Draft { .. } => ResultCode::Blocked,

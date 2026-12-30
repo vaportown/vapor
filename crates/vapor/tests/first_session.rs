@@ -163,7 +163,8 @@ impl Window {
             let Some((row, column)) = at else {
                 return;
             };
-            self.press(&format!("\x1b[<0;{column};{row}M"));
+            // The button goes down and up again.
+            self.press(&format!("\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m"));
             self.sees(Duration::from_millis(600), |text| !text.contains(words));
         }
         self.failed(&format!("clicking {words:?} left it on screen"));

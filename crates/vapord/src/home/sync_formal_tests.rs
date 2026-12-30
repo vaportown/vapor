@@ -691,7 +691,7 @@ fn apply_mutation(home: &mut Home, m: &HomeMutation) {
                     auto_stop: None,
                     checks: None,
                     failed: r == 2,
-                    report_revision: None,
+                    report_pause: None,
                 }],
             };
         }

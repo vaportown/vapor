@@ -29,8 +29,8 @@ use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
 use crate::tiles;
 use crate::view::{
-    CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
-    age, wrap,
+    CellWidth, Code, Cx, Did, Foot, From, Head, Join, Key, Line, Part, Piece, Tap, Then, Tone,
+    Which, age, flow,
 };
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use vapor_core::usage_outlook::{ENOUGH, LATE, series};
@@ -635,9 +635,10 @@ fn facts(login: &Login, home: &Home, has_curve: bool, width: usize, cx: &Cx) -> 
     let rows = facts.into_iter().flat_map(|(label, says, tone)| {
         let rows = phrases(&says, width.saturating_sub(LABEL)).into_iter();
         let labels = std::iter::once(label.to_owned()).chain(std::iter::repeat(String::new()));
-        labels.zip(rows).map(move |(label, row)| {
+        labels.zip(rows).map(move |(label, (row, join))| {
             let label = Piece::new(Tone::Dim, format!("{label:<LABEL$}"));
-            Line::new("", vec![label, Piece::new(tone, row)])
+            let row = Line::new("", vec![label, Piece::new(tone, row)]);
+            row.joined(join).labelled(1)
         })
     });
     rows.collect()
@@ -768,8 +769,8 @@ fn morning(now: Secs, utc_offset: i32) -> Secs {
 
 /// The text in rows that end at a comma, so a number stays beside what it says. Where that
 /// takes more rows, it breaks at any space.
-fn phrases(text: &str, width: usize) -> Vec<String> {
-    let rows = wrap(text, width, 0);
+fn phrases(text: &str, width: usize) -> Vec<(String, Join)> {
+    let rows = flow(text, width, 0);
     let mut parts: Vec<String> = Vec::new();
     for part in text.split_inclusive(", ") {
         match parts.last_mut() {
@@ -777,8 +778,11 @@ fn phrases(text: &str, width: usize) -> Vec<String> {
             _ => parts.push(part.into()),
         }
     }
-    let parts: Vec<_> = parts.iter().map(|row| row.trim_end().to_owned()).collect();
-    let fits = parts.iter().all(|row| row.width() <= width);
+    let parts = parts.iter().enumerate();
+    let parts: Vec<_> = parts
+        .map(|(n, row)| (row.trim_end().to_owned(), Join::nth(n)))
+        .collect();
+    let fits = parts.iter().all(|(row, _)| row.width() <= width);
     if fits && parts.len() == rows.len() && !text.contains('\n') {
         parts
     } else {
@@ -790,7 +794,7 @@ fn phrases(text: &str, width: usize) -> Vec<String> {
 fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
     let rows = phrases(text, width).into_iter();
     let rows = rows.filter(|_| !text.is_empty());
-    rows.map(|row| Line::new("", vec![Piece::new(tone, row)]))
+    rows.map(|(row, join)| Line::new("", vec![Piece::new(tone, row)]).joined(join))
         .collect()
 }
 
@@ -801,10 +805,13 @@ fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
 /// there is no curve that these words explain.
 fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
-    if cells == 0 || usage.curve.is_none() || head::says_all(usage) {
+    if cells == 0 || usage.curve.is_none() {
         return Vec::new();
     }
-    let says = forecast::for_logins(usage, cx.now, cx.utc_offset).unwrap_or_default();
+    let (_, says) = head::heading_and_caption(usage, cx);
+    if says.is_empty() {
+        return Vec::new();
+    }
     // The heading says the same of each client.
     let says = match says.strip_prefix("Empty") {
         Some(rest) if all_empty(home, cx.now) => format!("All empty{rest}"),
@@ -914,8 +921,9 @@ fn has_curve(home: &Home) -> bool {
 /// The curve of all logins in this many rows, and the days under it. Until there is one, a few
 /// words say what is missing.
 fn drawn(home: &Home, (cells, high): (u16, usize), cx: &Cx) -> Vec<Line> {
+    let refill = forecast::separate_refill(&home.usage, cx.now).map(|(_, _, at)| at);
     let mut rows: Vec<_> = match &home.usage.curve {
-        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset)
+        Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset, refill)
             .into_iter()
             .map(|piece| Line::new("", vec![piece]))
             .collect(),
@@ -948,6 +956,7 @@ fn padded(mut pieces: Vec<Piece>, cells: u16) -> Vec<Piece> {
 fn split(home: &Home, cx: &Cx) -> u16 {
     let least = match home.usage.rates {
         Some(_) => 36,
+        None if forecast::separate_refill(&home.usage, cx.now).is_some() => 36,
         None => SPLIT,
     };
     if cx.width >= least { WORDS } else { 0 }
@@ -1013,6 +1022,16 @@ fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
         None if high < CURVE.0 => 0,
         _ => split(home, cx),
     };
+    // When the two returns won't fit beside the chart, keep the caption
+    // together under it if the curve can spare the rows. [usage.line]
+    if words == 0 && cx.width >= WORDS && forecast::separate_refill(&home.usage, cx.now).is_some() {
+        let caption = dates(home, (cx.width, usize::MAX), cx);
+        if high >= CURVE.0 + caption.len() {
+            let mut rows = drawn(home, (cx.width, high - caption.len()), cx);
+            rows.extend(caption);
+            return rows;
+        }
+    }
     let most = high + 1;
     let mut says = dates(home, (words, most), cx);
     let rates = token_rates(home, (words, most - says.len()));
@@ -1945,7 +1964,8 @@ impl Part for Usage {
         };
         let left: Vec<Vec<Piece>> = match &usage.curve {
             Some(curve) if high > 1 && cells >= CHART => {
-                let rows = curve::all(curve, (cells, 2), cx.utc_offset);
+                let refill = forecast::separate_refill(usage, cx.now).map(|(_, _, at)| at);
+                let rows = curve::all(curve, (cells, 2), cx.utc_offset, refill);
                 rows.into_iter().take(high).map(|row| vec![row]).collect()
             }
             Some(curve) => vec![curve::row(curve, cells)],

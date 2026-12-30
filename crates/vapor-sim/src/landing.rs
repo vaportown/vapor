@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Seeded simulation of one landing: a model forge with pushes, slow and flaky
-//! checks, refused merges, unreadable polls, and a daemon that restarts or crashes
-//! between carrying out a step's effects and storing its state.
+//! checks, checks that ask for an approval, refused merges, unreadable polls, and a
+//! daemon that restarts or crashes between carrying out a step's effects and storing
+//! its state.
 //!
 //! The run drives `vapor_core::landing::step` on virtual time and checks every
 //! decision twice: with `verify_step`, and against what the model forge knows to
@@ -89,6 +90,8 @@ pub struct LandingReport {
     pub detail: String,
     /// Merges the forge accepted.
     pub merges_queued: u32,
+    /// Those of a commit where a check had asked for action.
+    pub merges_after_request: u32,
     pub merges_refused: u32,
     /// Queued merges a cancel recalled.
     pub merges_recalled: u32,
@@ -115,8 +118,10 @@ struct Planned {
     check: Check,
     appears: u64,
     finishes: u64,
-    /// A status that reads failed until this time and then settles.
-    flaky_until: u64,
+    /// What a finished check reads until it settles: a failure that flickers, or a
+    /// request for an approval.
+    early: Bucket,
+    settles: u64,
 }
 
 struct Forge {
@@ -171,6 +176,16 @@ impl Forge {
                 let finishes = appears + self.rng.random_range(0..1_500);
                 // Only a status with no log flickers: the reducer waits a poll for those.
                 let flaky = !workflow && bucket == Bucket::Pass && self.hit(0.3);
+                // Another one can ask for an approval, which some never get.
+                let (early, settles) = if flaky {
+                    (Bucket::Fail, finishes + 15)
+                } else if !workflow && bucket != Bucket::Skipping && appears.is_multiple_of(3) {
+                    let approved = !finishes.is_multiple_of(4);
+                    let settles = if approved { finishes + 900 } else { u64::MAX };
+                    (Bucket::ActionRequired, settles)
+                } else {
+                    (bucket, finishes)
+                };
                 Planned {
                     check: Check {
                         name: NAMES[index].to_owned(),
@@ -187,7 +202,8 @@ impl Forge {
                     },
                     appears,
                     finishes,
-                    flaky_until: if flaky { finishes + 15 } else { 0 },
+                    early,
+                    settles,
                 }
             })
             .collect();
@@ -200,8 +216,8 @@ impl Forge {
             .map(|p| Check {
                 bucket: if now < p.finishes {
                     Bucket::Pending
-                } else if now < p.flaky_until {
-                    Bucket::Fail
+                } else if now < p.settles {
+                    p.early
                 } else {
                     p.check.bucket
                 },
@@ -344,6 +360,7 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
         final_phase: state.phase,
         detail: String::new(),
         merges_queued: 0,
+        merges_after_request: 0,
         merges_refused: 0,
         merges_recalled: 0,
         recalls_merged: 0,
@@ -455,12 +472,14 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
 
         let truth = forge.checks(now);
         let truth_fails = truth.iter().any(|c| c.bucket.failed());
+        let truth_asks = truth.iter().any(|c| c.bucket == Bucket::ActionRequired);
         for effect in &effects {
             match effect {
                 Effect::QueueMerge { sha } => {
                     assert_eq!(*sha, forge.sha(), "seed {seed}: merge of a stale head");
                     assert!(merge, "seed {seed}: merge for a landing that only watches");
                     assert!(!truth_fails, "seed {seed}: merge with a failed check");
+                    assert!(!truth_asks, "seed {seed}: merge past a request for action");
                     assert!(
                         forge.review.is_none(),
                         "seed {seed}: merge despite a blocking review"
@@ -493,6 +512,9 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         refused = Some(sha.clone());
                     } else {
                         report.merges_queued += 1;
+                        report.merges_after_request += u32::from(report.inbox.keys().any(
+                            |key| matches!(Line::parse(key), Some(Line::CheckAction { sha: s }) if s == sha),
+                        ));
                         forge.auto_merge = Some("ours");
                         cancel_stored = forge.hit(faults.cancel_during_merge);
                         // The daemon records the merge before it asks the forge.
@@ -547,6 +569,11 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                         NotifyKind::NoChecks => assert!(truth.is_empty(), "seed {seed}"),
                         NotifyKind::WorkflowAction => {
                             assert_eq!(forge.state, PrState::Open, "seed {seed}");
+                            assert!(!state.required_ready, "seed {seed}");
+                        }
+                        NotifyKind::CheckAction => {
+                            assert_eq!(forge.state, PrState::Open, "seed {seed}");
+                            assert!(truth_asks && !truth_fails, "seed {seed}");
                             assert!(!state.required_ready, "seed {seed}");
                         }
                         NotifyKind::MergeFailed | NotifyKind::Conflicting => {}
@@ -716,6 +743,7 @@ fn ask_for_line(
     let fates = judge_lines(&keys, LandingNow::Stored(stored));
     let mut done = Vec::new();
     let mut picked = Vec::new();
+    let mut requests = 0;
     for (key, fate) in keys.iter().zip(fates) {
         match fate {
             LineFate::Wait => {}
@@ -738,18 +766,35 @@ fn ask_for_line(
                         assert_eq!(stored.phase, LandingPhase::Failed, "seed {seed}");
                         assert_eq!(stored.head_sha, sha, "seed {seed}");
                     }
+                    Some(Line::CheckAction { sha }) => {
+                        assert_eq!(stored.head_sha, sha, "seed {seed}");
+                        assert!(
+                            !stored.asks.is_empty() && !stored.phase.is_final(),
+                            "seed {seed}: {key} typed in {:?}",
+                            stored.phase
+                        );
+                    }
                     Some(Line::Merged | Line::AdvisoryFailed) => {
                         assert_eq!(forge, PrState::Merged, "seed {seed}: {key} typed unmerged");
                     }
                     _ => {}
                 }
-                picked.push((*key).to_owned());
+                if matches!(Line::parse(key), Some(Line::CheckAction { .. })) {
+                    requests += 1;
+                } else {
+                    picked.push((*key).to_owned());
+                }
                 typed.push((*key).to_owned());
                 done.push((*key).to_owned());
             }
         }
     }
-    // One line, or a failure on the merged commit beside the merge.
+    // One line, or a failure on the merged commit beside the merge. A request for
+    // action can come beside another line.
+    assert!(
+        requests <= 1,
+        "seed {seed}: {requests} requests typed at once"
+    );
     assert!(
         picked.len() <= 1 || (picked.len() == 2 && picked.iter().any(|k| k.starts_with("failed/"))),
         "seed {seed}: {picked:?} typed at once"

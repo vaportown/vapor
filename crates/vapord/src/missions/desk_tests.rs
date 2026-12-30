@@ -48,8 +48,11 @@ struct World {
     logins: Vec<(&'static str, Option<Secs>)>,
     /// A change since the last choice of login.
     readiness: Option<AccountReadiness>,
-    /// The login of every turn that ran.
+    /// The login of every turn whose command Vapor tried to prepare.
     turns: Vec<String>,
+    /// Simulate a deadline crossing while the manager client is prepared.
+    prepare_seconds: Secs,
+    during_prepare: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
     manager_args: Vec<String>,
     models: Vec<ModelRow>,
     refused: Vec<(AccountId, Family)>,
@@ -287,8 +290,12 @@ impl Hands for Stand {
 
     fn client(&self, job: &Job<'_>) -> Result<Call, String> {
         assert!(job.dir.join("brief.md").is_file(), "it has nothing to read");
+        let change = self.world().during_prepare.take();
+        let prepared = change.map_or(Ok(()), |change| change());
         let mut world = self.world();
         world.turns.push(job.login.id.0.clone());
+        *lock(&self.now) += world.prepare_seconds;
+        prepared?;
         world.manager_args = job.model.to_vec();
         world.open = job.folders.iter().map(|at| at.to_path_buf()).collect();
         if world.real.is_some() {
@@ -703,6 +710,9 @@ fn a_codex_workspace_timeout_preserves_the_unread_assignment_and_explains_the_re
             bed.wait(30);
             assert_eq!(bed.stand.world().said.last().unwrap().1, assignment);
             assert_eq!(before_retry, 2, "wait before retrying");
+            let retry = bed.worker(&id);
+            assert_eq!((retry.failed, retry.retry_at), (1, bed.now()));
+            assert!(bed.stand.world().running.contains(&worker));
         }
     }
     assert_eq!(bed.panes().len(), 3);
@@ -1095,6 +1105,123 @@ fn a_mission_goes_on_with_codex_once_every_login_of_claude_code_is_full() {
     assert_eq!((manager.trouble.failed, manager.turn), (0, None));
 }
 
+// [missions.stop]
+#[test]
+fn a_queued_manager_rechecks_until_before_running_the_client() {
+    use vapor_proto::missions::{AutoStop, Edit, StopPolicy};
+    for delay in [0, 1] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        let edit = Edit {
+            auto_stop: Some(AutoStop::when_done(StopPolicy {
+                until: Some(bed.now() + 121),
+                max_checks: None,
+            })),
+            ..Edit::default()
+        };
+        bed.db()
+            .edit_mission(&id, &edit, Author::Person, None, bed.now())
+            .unwrap();
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        bed.stand.world().prepare_seconds = delay;
+        let news = bed.desk.carry_out(think, bed.clock());
+        assert_eq!(bed.turns().len(), 1);
+        assert_eq!(bed.now(), T0 + 120 + delay);
+        assert_eq!(bed.mission(&id).1.began.len(), usize::from(delay == 0));
+        assert_eq!(
+            matches!(news, News::Thought { outcome: None, .. }),
+            delay == 1
+        );
+    }
+}
+
+// [missions.stop] The person can change the mission while Vapor prepares the command.
+#[test]
+fn a_queued_manager_rechecks_permission_after_preparing_the_client() {
+    use vapor_proto::missions::{AutoStop, Edit, StopPolicy};
+    let until = |at| Edit {
+        auto_stop: Some(AutoStop::when_done(StopPolicy {
+            until: Some(at),
+            max_checks: None,
+        })),
+        ..Edit::default()
+    };
+    let mut launched = Vec::new();
+    for change in [
+        Some(MissionAct::Pause),
+        Some(MissionAct::Archive),
+        Some(MissionAct::Resume),
+        None,
+    ] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        let db = bed.db();
+        db.edit_mission(&id, &until(T0 + DAY), Author::Person, None, bed.now())
+            .unwrap();
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        let now = bed.now();
+        let host = bed.desk.state.host_id().0.clone();
+        bed.stand.world().during_prepare = Some(Box::new(move || {
+            if let Some(act) = change {
+                if act == MissionAct::Resume {
+                    db.set_mission(&host, &id, MissionAct::Pause, now).unwrap();
+                }
+                db.set_mission(&host, &id, act, now).unwrap();
+            } else {
+                db.edit_mission(&id, &until(now + 1), Author::Person, None, now)
+                    .unwrap();
+            }
+            Ok(())
+        }));
+        bed.stand.world().prepare_seconds = 1;
+        let news = bed.desk.carry_out(think, bed.clock());
+        assert_eq!(bed.turns().len(), 1);
+        if !matches!(news, News::Thought { outcome: None, .. }) {
+            launched.push(change);
+        }
+    }
+    assert!(launched.is_empty(), "ran after {launched:?}");
+}
+
+// [missions.turn] An authorized preparation failure counts. A revoked login does not.
+#[test]
+fn a_queued_manager_charges_a_preparation_error_only_with_permission() {
+    for revoked in [false, true] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        let world = bed.stand.world.clone();
+        bed.stand.world().during_prepare = Some(Box::new(move || {
+            if revoked {
+                lock(&world).readiness = Some(AccountReadiness::SignedOut);
+            }
+            Err("The client is unavailable.".into())
+        }));
+        let news = bed.desk.carry_out(think, bed.clock());
+        assert_eq!(bed.turns().len(), 1);
+        assert_eq!(matches!(news, News::Thought { outcome: None, .. }), revoked);
+        bed.desk.hear(news, bed.clock());
+        let manager = bed.mission(&id).1;
+        assert_eq!(manager.began.len(), usize::from(!revoked));
+        assert_eq!(manager.trouble.failed, u32::from(!revoked));
+    }
+}
+
 #[test]
 fn a_queued_manager_chooses_again_without_spending_a_turn() {
     for removed in [false, true] {
@@ -1390,6 +1517,61 @@ fn only_the_workers_own_delivery_survives_a_restart_as_proof() {
         bed.log(&id, EntryKind::Result).last().unwrap(),
         "The download works."
     );
+}
+
+// [missions.recover] The client can accept Enter and answer after a stale frame.
+#[test]
+fn an_uncertain_enter_survives_restart_and_the_next_instruction() {
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.finish(&worker, "First page.");
+    bed.wait(30);
+    let tell = |text: &str| Act::Tell {
+        session: "w1".into(),
+        text: text.into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell("Publish once.")).unwrap();
+    bed.desk.look(bed.clock()).unwrap();
+    let pending = bed.worker(&id).tell.unwrap();
+    let put = vapor_store::landings::InboxPut {
+        id: &pending.key,
+        session: &worker,
+        wrapper_session: "wrapper",
+        text: &pending.text,
+        source: "mission",
+    };
+    let db = bed.db();
+    assert!(db.inbox_put(&put, bed.now()).unwrap());
+    assert_eq!(
+        db.inbox_claim("wrapper", bed.now()).unwrap().unwrap().0,
+        pending.key
+    );
+    assert!(
+        db.inbox_settle("wrapper", &pending.key, "unconfirmed", bed.now())
+            .unwrap()
+    );
+    drop(db);
+    bed.writes(&worker, &[], "Published once.");
+    bed.lose(&worker);
+    bed.restart();
+    bed.clients([says("Check the receipt.", bed.now() + DAY, json!([]))]);
+    bed.wait(180);
+    assert_eq!(bed.panes(), [worker]);
+    assert!(bed.worker(&id).tell.is_none());
+    assert_eq!(
+        bed.log(&id, EntryKind::Result).last().unwrap(),
+        "Published once."
+    );
+    assert_eq!(
+        bed.log(&id, EntryKind::Problem)
+            .iter()
+            .filter(|s| s.contains("confirm"))
+            .count(),
+        1
+    );
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell("Read the log.")).unwrap();
+    assert_eq!(bed.worker(&id).say.as_deref(), Some("Read the log."));
 }
 
 // [missions.stop]
@@ -1945,7 +2127,7 @@ async fn a_paused_mission_can_open_and_reopen_its_chat() {
 
 #[test]
 fn only_the_current_opening_can_send_while_mission_writes_wait() {
-    use crate::missions::hands::dispatch;
+    use crate::missions::hands::{dispatch, send_if_wanted};
     use vapor_store::sqlite_ffi::SqliteConn;
 
     let bed = Bed::new();
@@ -1955,20 +2137,30 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
     let db = SqliteConn::open_file(&path).unwrap();
     let writer = SqliteConn::open_file(&path).unwrap();
     let send = |key: &str| {
-        dispatch(
-            &bed.desk.state,
-            &db,
-            &id,
-            key,
-            || (bed.now(), None),
-            || {
+        let mut checks = 0;
+        let allowed = send_if_wanted(
+            |attempt, send| {
+                checks += 1;
+                dispatch(
+                    &bed.desk.state,
+                    &db,
+                    &id,
+                    key,
+                    attempt,
+                    || (bed.now(), None),
+                    send,
+                )
+            },
+            &mut || {
                 assert!(
                     writer.try_immediate().is_err(),
                     "a pause could slip through"
                 );
             },
         )
-        .unwrap()
+        .unwrap();
+        assert_eq!(checks, 1);
+        allowed
     };
     assert_eq!(send("stale"), None);
     assert_eq!(send(&start.key()), Some(()));
@@ -2000,6 +2192,188 @@ fn only_the_current_opening_can_send_while_mission_writes_wait() {
         )
         .unwrap();
     assert_eq!(send(&start.key()), None);
+}
+
+// [missions.recover] Release the writer between checks. A pause in the gap wins.
+#[test]
+fn a_busy_mission_check_can_recover_before_sending_one_open_request() {
+    use crate::missions::hands::{dispatch, send_if_wanted};
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let key = bed.pending_start().key();
+    let path = bed.desk.state.database_path().unwrap();
+    let db = SqliteConn::open_file(&path).unwrap();
+    db.set_busy_timeout(std::time::Duration::ZERO).unwrap();
+    let writer = SqliteConn::open_file(&path).unwrap();
+
+    for pause in [false, true] {
+        let mut held = Some(writer.try_immediate().unwrap());
+        let (mut checks, mut requests) = (0, 0);
+        let admitted = send_if_wanted(
+            |attempt, send| {
+                checks += 1;
+                let result = dispatch(
+                    &bed.desk.state,
+                    &db,
+                    &id,
+                    &key,
+                    attempt,
+                    || (bed.now(), None),
+                    send,
+                );
+                if let Some(lock) = held.take() {
+                    assert!(result.is_err());
+                    drop(lock);
+                    if pause {
+                        bed.db()
+                            .set_mission(
+                                &bed.desk.state.host_id().0,
+                                &id,
+                                MissionAct::Pause,
+                                bed.now(),
+                            )
+                            .unwrap();
+                    }
+                }
+                result
+            },
+            &mut || {
+                assert!(writer.try_immediate().is_err());
+                requests += 1;
+            },
+        )
+        .unwrap();
+        assert_eq!(admitted, (!pause).then_some(()));
+        assert_eq!((checks, requests), (2, usize::from(!pause)));
+    }
+}
+
+#[test]
+fn a_failed_mission_check_stops_after_one_retry_and_omits_private_details() {
+    use crate::missions::hands::send_if_wanted;
+
+    let mut checks = 0;
+    let why = send_if_wanted(
+        |_, _| {
+            checks += 1;
+            Err("private details".to_owned())
+        },
+        &mut || panic!("no check succeeded"),
+    )
+    .unwrap_err();
+    assert_eq!(checks, 2);
+    assert!(why.contains("before"));
+    assert!(!why.contains("private details"));
+}
+
+// [missions.stop] Rex can become ready before the scheduler sees --until.
+#[test]
+fn a_worker_opening_obeys_until_on_retry_and_after_resume() {
+    use crate::missions::hands::{Attempt, dispatch, send_if_wanted};
+    use vapor_proto::missions::{AutoStop, Bound, Edit};
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let key = bed.pending_start().key();
+    let state = &bed.desk.state;
+    let path = state.database_path().unwrap();
+    let db = SqliteConn::open_file(&path).unwrap();
+    db.set_busy_timeout(std::time::Duration::ZERO).unwrap();
+    let set_until = |until| {
+        let edit = Edit {
+            auto_stop: Some(AutoStop::WhenDone {
+                max_checks: None,
+                until: Some(Bound::Set(until)),
+            }),
+            ..Default::default()
+        };
+        bed.db()
+            .edit_mission(&id, &edit, Author::Person, None, bed.now())
+            .unwrap();
+    };
+    let check = |attempt, send: &mut dyn FnMut()| {
+        dispatch(state, &db, &id, &key, attempt, || (bed.now(), None), send)
+    };
+    let allowed = || check(Attempt::First, &mut || ()).unwrap().is_some();
+    let until = bed.now() + 1;
+    set_until(until);
+    assert!(bed.mission(&id).1.plan.report_at.is_none());
+    assert!(allowed());
+
+    let writer = SqliteConn::open_file(&path).unwrap();
+    let mut held = Some(writer.try_immediate().unwrap());
+    let (mut checks, mut sends) = (0, 0);
+    let retry = send_if_wanted(
+        |attempt, send| {
+            checks += 1;
+            let result = check(attempt, send);
+            if let Some(lock_held) = held.take() {
+                assert!(result.is_err());
+                drop(lock_held);
+                *lock(&bed.stand.now) = until;
+            }
+            result
+        },
+        &mut || sends += 1,
+    )
+    .unwrap();
+    let at = allowed();
+
+    // Resume clears the pause while the separate deadline remains in force.
+    let change = |act| {
+        bed.db()
+            .set_mission(&state.host_id().0, &id, act, bed.now())
+            .unwrap()
+    };
+    change(MissionAct::Pause);
+    *lock(&bed.stand.now) += 1;
+    let resumed = change(MissionAct::Resume);
+    assert_eq!(resumed.status, Status::Active);
+    assert_eq!(resumed.auto_stop.unwrap().until, Some(until));
+    let after = allowed();
+    set_until(until + 60);
+    assert!(allowed());
+    assert_eq!(
+        (at, after, retry, checks, sends),
+        (false, false, None, 2, 0)
+    );
+}
+
+// [missions.start-once] SQLite can fail the commit after the request left Vapor.
+#[test]
+fn a_failed_mission_commit_never_repeats_a_worker_request() {
+    use crate::missions::hands::{dispatch, send_if_wanted};
+    use vapor_store::sqlite_ffi::SqliteConn;
+
+    let bed = Bed::new();
+    let id = bed.start("Uploads");
+    let key = bed.pending_start().key();
+    let db = SqliteConn::open_file(&bed.desk.state.database_path().unwrap()).unwrap();
+    let (mut checks, mut requests) = (0, 0);
+    let why = send_if_wanted(
+        |attempt, send| {
+            checks += 1;
+            dispatch(
+                &bed.desk.state,
+                &db,
+                &id,
+                &key,
+                attempt,
+                || (bed.now(), None),
+                send,
+            )
+        },
+        &mut || {
+            requests += 1;
+            db.exec_batch("ROLLBACK").unwrap();
+        },
+    )
+    .unwrap_err();
+    assert_eq!((checks, requests), (1, 1));
+    assert!(why.contains("after"));
 }
 
 #[test]

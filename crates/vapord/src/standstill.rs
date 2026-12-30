@@ -35,6 +35,7 @@ pub(crate) fn watch(state: &DaemonState) {
             "vapord: the {part} gave no answer for {} seconds, so the daemon starts again",
             PATIENCE.as_secs()
         );
+        vapor_os::keep_awake::IdleInhibitor::bridge();
         // This only comes back where a service manager starts the daemon again.
         let _ = crate::update::restart_process();
         std::process::exit(i32::from(crate::update::RESTART_EXIT));

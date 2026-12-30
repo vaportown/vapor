@@ -1822,8 +1822,21 @@ fn pin_list_excludes_invalid_and_duplicate_entries_and_supports_search() {
     let filtered = screen.search("lab/", false);
     assert_eq!(filtered.hidden, 2);
     assert!(filtered.models.is_empty());
+    let exact = screen.search("lab/new", false);
+    assert_eq!(exact.models[0].id.as_str(), "lab/new");
+    let notice = exact.exact_notice.unwrap();
+    let cli = listed(
+        &catalog,
+        &SearchFilter {
+            query: Some("lab/new".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(cli.contains(notice) && cli.contains("lab/new"));
     let all = screen.search("LAB/ NEW", true);
     assert_eq!(all.models.len(), 1);
+    assert!(all.exact_notice.is_none());
     assert_eq!(all.models[0].id.as_str(), "lab/new");
     assert!(all.models[0].price.ends_with("/M"));
     assert!(screen.search("duplicate", true).models.is_empty());
@@ -1848,7 +1861,7 @@ async fn the_interactive_picker_supports_curated_picks_and_live_openrouter_searc
     let fixture = Fixture::serve(wallet.clone(), Outcome::Complete).await;
     let mut data = models();
     for (id, slug) in [
-        ("moonshotai/kimi-k3", "moonshotai/unreviewed"),
+        ("moonshotai/kimi-k3.1-pro", "moonshotai/unreviewed"),
         ("lab/new", "lab/new-1"),
     ] {
         let mut entry = data["data"][0].clone();
@@ -1858,7 +1871,7 @@ async fn the_interactive_picker_supports_curated_picks_and_live_openrouter_searc
         data["data"].as_array_mut().unwrap().push(entry);
     }
     let mut zdr_val = zdr_listing();
-    for id in ["moonshotai/kimi-k3", "lab/new"] {
+    for id in ["moonshotai/kimi-k3.1-pro", "lab/new"] {
         for i in 0..3 {
             zdr_val["data"].as_array_mut().unwrap().push(json!({
                 "model_id": id,
@@ -2334,6 +2347,21 @@ async fn standalone_openrouter() {
     // inspecting the catalog nor previewing a model reserves a request.
     let original = wallet.read().unwrap();
     let catalog = account.router.catalog(&login, true).await.unwrap();
+    // [prompt.models] Typing a full ID shows the price warning before returning
+    // the choice, without requiring a second prompt or starting a paid request.
+    let mut expensive = models();
+    expensive["data"][0]["pricing"]["completion"] = json!("0.000016");
+    let expensive = Catalog::parse(&expensive)
+        .unwrap()
+        .apply_zdr(&ZdrDirectory::parse(&zdr_listing()).unwrap(), true);
+    let chosen = super::super::account::choose_model(
+        &expensive,
+        &SearchSignals::default(),
+        true,
+        super::super::model_query,
+    )
+    .unwrap();
+    assert_eq!(chosen.as_deref(), Some(MODEL));
     assert!(
         listed(&catalog, &SearchFilter::default())
             .unwrap()
@@ -2561,6 +2589,33 @@ fn non_curated_openrouter_models_require_manual_review_unless_auto_is_explicit()
     );
     let explicit = super::super::effective_cloud_policy(default, &uncurated, true);
     assert!(explicit.automation.auto_approve);
+}
+
+// [prompt.models] Searchable releases outside the shortlist require an explicit tool choice.
+#[test]
+fn former_suggestions_keep_their_id_and_require_review() {
+    let mut offer = catalog().get(MODEL).unwrap().clone();
+    let policy = SessionPolicy::default();
+    for (id, release) in [
+        ("moonshotai/kimi-k3", "20260715"),
+        ("thinkingmachines/inkling", "20260715"),
+        ("minimax/minimax-m3", "20260531"),
+        ("moonshotai/kimi-k3.1-pro", "changed"),
+    ] {
+        offer.id = id.into();
+        offer.canonical = format!("{id}-{release}");
+        assert!(offer.reviewed().is_none(), "{id}");
+        assert!(
+            !super::super::effective_cloud_policy(policy, &offer, false)
+                .automation
+                .auto_approve
+        );
+        assert!(
+            super::super::effective_cloud_policy(policy, &offer, true)
+                .automation
+                .auto_approve
+        );
+    }
 }
 
 // [prompt.models] A suggestion names one release and does not turn on automatic approval.

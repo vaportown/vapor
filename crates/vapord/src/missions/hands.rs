@@ -15,6 +15,11 @@ use vapor_proto::{AccountId, AccountRecord, ProviderKind};
 use vapor_providers::manager_turn::{Call, Job, installed};
 use vapor_store::sqlite_ffi::SqliteConn;
 
+pub(super) enum Attempt {
+    First,
+    Retry,
+}
+
 /// Sends while no mission can change, if this opening is still wanted. The
 /// caller holds the session lock.
 pub(super) fn dispatch<T>(
@@ -22,13 +27,16 @@ pub(super) fn dispatch<T>(
     db: &SqliteConn,
     mission: &str,
     key: &str,
+    attempt: Attempt,
     reading: impl FnOnce() -> (Secs, Option<vapor_core::missions::Week>),
     send: impl FnOnce() -> T,
 ) -> Result<Option<T>, String> {
-    db.with_tx(|db| {
+    let check = |db: &SqliteConn| {
         let rows = db.query_cached(
-            "SELECT manager,(SELECT fuel FROM mission_limits WHERE mission_id=missions.id),folder
-             FROM missions WHERE id=?1 AND status='active'",
+            "SELECT manager,(SELECT fuel FROM mission_limits WHERE mission_id=missions.id),
+                    folder,until_secs
+             FROM missions LEFT JOIN mission_auto_stop ON mission_id=missions.id
+             WHERE id=?1 AND status='active'",
             &[mission.into()],
         )?;
         let Some(row) = rows.first() else {
@@ -37,7 +45,12 @@ pub(super) fn dispatch<T>(
         let manager: Manager = row.json(0).map_err(|e| e.to_string())?;
         let (now, week) = reading();
         let limit = row.get_opt_i64(1).map(|v| v as u32);
-        if manager.blocks_assignments(now) || manager.fuel_held(limit, week, now) {
+        // [missions.stop] The separate --until deadline can pass while Rex connects.
+        let until = row.get_opt_i64(3).map(|at| at as Secs);
+        if until.is_some_and(|at| now >= at)
+            || manager.blocks_assignments(now)
+            || manager.fuel_held(limit, week, now)
+        {
             return Ok(None);
         }
         let current = manager
@@ -46,7 +59,43 @@ pub(super) fn dispatch<T>(
             .any(|w| w.key == key && matches!(w.stage, Stage::Opening { .. }));
         // Rex may have waited for a connection since the worker was approved.
         Ok((current && super::unbound(state, &row.get_string(2)).is_ok()).then(send))
-    })
+    };
+    match attempt {
+        Attempt::First => match state.vapor_store_if_open() {
+            Some(store) => {
+                // Share the connection's five-second wait across admission
+                // and SQLite, both before the request and at the final fence.
+                let deadline = vapor_store::Deadline::system(std::time::Duration::from_secs(5));
+                db.with_worker_check_until(&store, &deadline, check)
+            }
+            None => db.with_tx(check),
+        },
+        // The caller holds the session lock. Don't wait for the writer twice.
+        Attempt::Retry => db.try_with_tx(check),
+    }
+}
+
+// [missions.start-once] The commit can fail after the request left Vapor.
+// Only a failed check before the send can try again, with fresh permission.
+pub(super) fn send_if_wanted(
+    mut wanted: impl FnMut(Attempt, &mut dyn FnMut()) -> Result<Option<()>, String>,
+    send: &mut dyn FnMut(),
+) -> Result<Option<()>, &'static str> {
+    for attempt in [Attempt::First, Attempt::Retry] {
+        let mut attempted = false;
+        let result = wanted(attempt, &mut || {
+            attempted = true;
+            send();
+        });
+        match result {
+            Ok(allowed) => return Ok(allowed),
+            Err(_) if attempted => {
+                return Err("mission check failed after the worker pane request started");
+            }
+            Err(_) => {}
+        }
+    }
+    Err("mission check failed before the worker pane request")
 }
 
 impl DaemonState {
@@ -64,34 +113,47 @@ impl DaemonState {
             let db = SqliteConn::open_file(&path)?;
             // Rex can wait for a connection or make a group before it gets the
             // request, and SQLite is free while Rex takes its time to answer.
-            let wanted = |send: &mut dyn FnMut()| {
+            let wanted = |attempt, send: &mut dyn FnMut()| {
                 dispatch(
                     &state,
                     &db,
                     &mission,
                     &key,
+                    attempt,
                     || (DaemonState::now_secs(), state.used().of(&mission).week),
                     send,
                 )
             };
-            let open = rex_link::open_if(&state, pane, |send| drop(wanted(send)));
+            let open = rex_link::open_if(&state, pane, |send| {
+                if let Err(why) = send_if_wanted(wanted, send) {
+                    eprintln!("vapord: {why}");
+                }
+            });
             let opened = Handle::current().block_on(open);
-            if matches!(wanted(&mut || ()), Ok(None)) {
-                // The request may have gone out before a pause. Stop its
-                // wrapper before it can take a turn. The record gets the pane,
-                // so whoever settles this opening closes it.
-                let home = state.effective_home_dir();
-                vapor_providers::mission_receipts::fence(&home, &session);
+            match wanted(Attempt::First, &mut || ()) {
+                Ok(None) => {
+                    // The request may have gone out before a pause. Stop its
+                    // wrapper before it can take a turn. The record gets the pane,
+                    // so whoever settles this opening closes it.
+                    let home = state.effective_home_dir();
+                    vapor_providers::mission_receipts::fence(&home, &session);
+                }
+                Err(_) => eprintln!("vapord: could not recheck worker pane permission"),
+                Ok(Some(())) => {}
             }
             Ok::<_, String>(opened)
         })
         .await;
         match result {
-            Ok(Ok(reply)) => reply,
-            // A request may already have gone out. Settle it through the same
-            // receipt as a lost reply, without retrying the request here.
-            _ => Ok(Opened::Unsure),
+            Ok(Ok(reply)) => return reply,
+            Ok(Err(_)) => eprintln!(
+                "vapord: could not open the mission database before requesting a worker pane"
+            ),
+            Err(_) => eprintln!("vapord: worker pane task interrupted"),
         }
+        // A request may already have gone out. Settle it through the same
+        // receipt as a lost reply, without retrying the request here.
+        Ok(Opened::Unsure)
     }
 }
 

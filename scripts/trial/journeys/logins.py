@@ -43,7 +43,9 @@ def reads(me, words):
 
 
 def keep_separate(me):
-    me.sees("ben 59%", within=100)  # The first reading changes this login's buttons, and Vapor ignores a tap on a button that has just changed.
+    # The first reading changes this login's buttons, and Vapor ignores a tap on a button that has just changed.
+    me.home.wait_for_logins(2)
+    me.misses("not read")
     me.tap(" ben ", row=-1)
     me.tap("Keep separate…")
     reads(me, "Shared guidance and automatic switches stop here")
@@ -57,8 +59,7 @@ def shared(home):
     ana, ben, note = two(home, ask=True)
     me = home.screen()
     me.sees("has its own instructions", within=60)
-    if "Show all" in me.text():
-        me.tap("Show all")
+    me.tap("Show actions")  # The question is long, so its answers wait for one more tap.
     me.sees("Use them Keep Later")
     me.picture("asks")
     home.check((ben / "CLAUDE.md").read_text() == WORK_RULES, "the instructions changed before the person said so")

@@ -5,6 +5,7 @@
 //! reopens the session. Both actions belong to the displayed revision.
 
 use super::*;
+use crate::view::{Join, flow};
 use vapor_proto::home::MomentKind;
 
 #[derive(Default)]
@@ -13,7 +14,7 @@ pub(super) struct Finished {
     request: Option<u64>,
     note: String,
     stamp: Option<(u64, u16)>,
-    rows: Vec<String>,
+    rows: Vec<(String, Join)>,
 }
 
 impl Finished {
@@ -37,6 +38,7 @@ impl Screen {
             return;
         }
         let updated = session.updated;
+        self.let_go();
         self.replies.hush();
         let reader = self.replies.reader.as_mut().unwrap();
         reader.offer = None;
@@ -144,7 +146,7 @@ impl Screen {
                 && !answer.open
                 && !answer.text.trim().is_empty()
             {
-                done.rows = wrap(&answer.text, usize::from(width.saturating_sub(1)), 0);
+                done.rows = flow(&answer.text, usize::from(width.saturating_sub(1)), 0);
             }
         }
         let mut head = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];
@@ -164,12 +166,8 @@ impl Screen {
             session.is_some() && self.away.is_none() && !self.missed && done.request.is_none();
         let mut bottom = Vec::new();
         if !note.is_empty() {
-            bottom.extend(
-                wrap(note, width.into(), 0)
-                    .into_iter()
-                    .take(2)
-                    .map(|text| Line::new("notice", vec![Piece::new(Tone::Caution, text)])),
-            );
+            bottom = Line::flow("notice", Tone::Caution, note, width.into());
+            bottom.truncate(2);
         }
         if actions {
             let archive = if width < 30 {
@@ -204,9 +202,13 @@ impl Screen {
             }
             nav.push(Piece::tap(Tone::Text, " ↓ ", "next"));
         }
+        let copied = self.selection.note();
+        let label = copied.map_or(Piece::new(Tone::Name, "Final answer"), |note| {
+            Piece::new(Tone::Text, note)
+        });
         let headings = [
             Line::new("session", head).right(vec![Piece::new(Tone::Good, "Done")]),
-            Line::new("pages", vec![Piece::new(Tone::Name, "Final answer")]).right(nav),
+            Line::new("pages", vec![label]).right(nav),
         ];
         let mut add = |y, line| self.frame.foot(region, margin, y, (Which::Sessions, line));
         for (y, line) in (0..end).zip(headings) {
@@ -219,15 +221,19 @@ impl Screen {
             } else {
                 "Looking for the final answer. If it doesn't appear, try Ctrl+R to reopen in Rex."
             };
-            for (y, text) in (2..end).zip(wrap(label, width.into(), 0)) {
-                add(y, Line::new("content", vec![Piece::new(Tone::Dim, text)]));
+            let rows = Line::flow("content", Tone::Dim, label, width.into());
+            for (y, line) in (2..end).zip(rows) {
+                add(y, line);
             }
         }
-        for (y, text) in (2..end).zip(rows.iter().skip(reader.offset)) {
-            add(
-                y,
-                Line::new("content", vec![Piece::new(Tone::Text, text.as_str())]),
-            );
+        let line = |nth: usize| {
+            let (text, join) = &rows[nth];
+            Line::new("content", vec![Piece::new(Tone::Text, text.as_str())]).joined(*join)
+        };
+        let room = end.saturating_sub(2).into();
+        let rows = layout::text(reader.offset, room, rows.len(), line);
+        for (y, line) in (2..end).zip(rows) {
+            add(y, line);
         }
         for (y, line) in (end..self.rows).zip(bottom) {
             add(y, line);

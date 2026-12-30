@@ -301,6 +301,9 @@ pub struct Worker {
     /// The log says that it is silent, or that it can't start yet.
     #[serde(default)]
     pub silent: bool,
+    /// [missions.recover] The latest reason it couldn't start, even after the notice scrolls away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_wait: Option<String>,
     /// It can't start because no login has room for it.
     #[serde(default)]
     pub no_usage: bool,
@@ -366,6 +369,48 @@ pub struct Tell {
     /// The wrapper confirmed receipt of this key in this session.
     #[serde(default)]
     pub delivered: bool,
+    /// The wrapper may have sent Enter. Ask the manager to check before trying again.
+    #[serde(default)]
+    pub uncertain: bool,
+    /// Instructions that arrived before the wrapper's last receipt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub later: String,
+}
+
+impl Tell {
+    // [missions.recover] An expired claim can settle while the old pane closes.
+    fn pending(&self, stage: &Stage, now: Secs) -> bool {
+        self.claimed
+            || (!self.delivered
+                && self.at.is_some_and(|at| {
+                    passed(now, at, TYPED) || matches!(stage, Stage::Ended { closing: true, .. })
+                }))
+    }
+
+    // The wrapper can acknowledge only the words it claimed.
+    fn append(&mut self, text: &str, pending: bool) -> &str {
+        let words = if pending {
+            &mut self.later
+        } else {
+            let old = std::mem::take(self);
+            if !old.delivered {
+                self.text = old.text;
+            }
+            &mut self.text
+        };
+        if !words.is_empty() {
+            words.push('\n');
+        }
+        words.push_str(text);
+        words
+    }
+
+    fn include_later(&mut self) {
+        if !self.later.is_empty() {
+            let later = std::mem::take(&mut self.later);
+            self.append(&later, false);
+        }
+    }
 }
 
 /// What the program does about the mission's chat. The mission carries on without it.
@@ -739,6 +784,9 @@ impl Worker {
     /// A session with no conversation starts with its saved brief if the
     /// person reopens it. Keep later instructions separate until we open it.
     fn keep_words(&mut self) {
+        if let Some(tell) = &mut self.tell {
+            tell.include_later();
+        }
         if self.ran {
             // Resume a delivered instruction in its conversation without repeating it.
             let told = self.tell.take().filter(|t| !t.delivered).map(|t| t.text);
@@ -1060,26 +1108,30 @@ pub fn finished(mission: &MissionRecord, manager: &Manager) -> bool {
         && !manager.has_pending_work()
 }
 
-/// [missions.stop] A worker can start another turn in its pane before the
-/// manager sees it. Activity in the mission chat alone keeps the result.
+/// [missions.stop] [missions.chat] A session can start another turn before
+/// the manager sees it. A busy chat holds the result without undoing the stop.
 pub fn finished_with_sessions(
     mission: &MissionRecord,
     manager: &Manager,
     session: impl Fn(&str) -> Option<SessionState>,
 ) -> bool {
+    let busy = |id: &str| {
+        matches!(
+            session(id),
+            Some(
+                SessionState::Working
+                    | SessionState::NeedsYou
+                    | SessionState::WaitingForUsage { .. }
+            )
+        )
+    };
     finished(mission, manager)
+        && !mission.chat.as_deref().is_some_and(busy)
         && !manager.workers.iter().any(|w| {
             // A reopen keeps the worker's session ID. The manager adopts
             // that pane on its next pass, unless it is closing the old one.
             matches!(w.stage, Stage::Open | Stage::Ended { closing: false, .. })
-                && matches!(
-                    w.session.as_deref().and_then(&session),
-                    Some(
-                        SessionState::Working
-                            | SessionState::NeedsYou
-                            | SessionState::WaitingForUsage { .. }
-                    )
-                )
+                && w.session.as_deref().is_some_and(busy)
         })
 }
 
@@ -1205,6 +1257,10 @@ impl<'a> View<'a> {
     pub fn begin(self, id: u64) -> Option<Step> {
         let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
         if self.manager.blocks_assignments(self.now)
+            || self
+                .mission
+                .auto_stop
+                .is_some_and(|policy| policy.expired(self.now))
             || !self.manager.queued
             || self.seen.turn != Some(id)
             || self.mission.status != Status::Active
@@ -1471,6 +1527,16 @@ impl<'a> View<'a> {
                     todo.push(Do::Settle { key, session });
                 }
                 Stage::Ended { closing: true, .. } => todo.push(match session {
+                    Some(session)
+                        if worker.tell.as_ref().is_some_and(|t| t.claimed)
+                            && self
+                                .seen
+                                .sessions
+                                .get(&session)
+                                .is_none_or(|s| matches!(s.doing, Doing::Closed(_))) =>
+                    {
+                        continue;
+                    }
                     Some(session) => Do::Close { session },
                     // It was stopped before Rex answered.
                     None => Do::Settle { key, session },
@@ -1480,6 +1546,7 @@ impl<'a> View<'a> {
                         && self.folder_free(&manager.workers, i)
                         && !tell.claimed
                         && !tell.delivered
+                        && !tell.uncertain
                         && tell.at.is_some_and(|at| !passed(now, at, TYPED))
                         && let Some(seen) = self.seen.sessions.get(session)
                         && matches!(seen.doing, Doing::Idle { .. })
@@ -1586,9 +1653,43 @@ struct Work<'a> {
 
 impl<'a> Work<'a> {
     fn new(view: View<'a>) -> Self {
+        let mut step = unchanged(view);
+        // A command can arrive between the receipt and the next look.
+        for worker in &mut step.manager.workers {
+            // [missions.recover] A stale composer is not proof of non-delivery.
+            // Retire the attempted words and report the uncertainty in the
+            // same save. Leave a timeout's close in flight. Rex can show the
+            // pane before it closes, and later words belong to its successor.
+            if let Some(tell) = worker.tell.take_if(|tell| tell.uncertain) {
+                let name = &worker.name;
+                step.lines.push(Line {
+                    author: Author::Vapor,
+                    kind: EntryKind::Problem,
+                    text: format!(
+                        "Vapor couldn't confirm that {name} received its instruction. \
+                         Check its work before sending the instruction again."
+                    ),
+                    session: worker.session.clone(),
+                    key: None,
+                });
+                worker.owes = false;
+                if !tell.later.is_empty() {
+                    worker.tell = Some(Tell {
+                        text: tell.later,
+                        ..Tell::default()
+                    });
+                }
+            }
+            if let Some(tell) = &mut worker.tell
+                && !tell.later.is_empty()
+                && !tell.pending(&worker.stage, view.now)
+            {
+                tell.include_later();
+            }
+        }
         Self {
             view,
-            step: unchanged(view),
+            step,
             wait: None,
         }
     }
@@ -1837,9 +1938,32 @@ impl<'a> Work<'a> {
             Stage::Ended { why, closing } => {
                 let gone = matches!(doing, None | Some(Doing::Closed(_)));
                 if *closing && gone && worker.session.is_some() {
-                    *closing = false;
+                    // Keep an archive busy until its last claim settles, even
+                    // when the pane has already closed.
                     if *why == Why::Again {
-                        worker.stage = Stage::Queued;
+                        if worker.tell.as_ref().is_some_and(|t| t.claimed) {
+                            return;
+                        }
+                        if worker.tell.is_some() {
+                            worker.keep_words();
+                        }
+                        // An uncertain receipt can retire the last instruction
+                        // after Vapor asked Rex to close this pane.
+                        worker.stage = if worker.ran && worker.say.is_none() {
+                            Stage::Ended {
+                                why: Why::Failed,
+                                closing: false,
+                            }
+                        } else {
+                            Stage::Queued
+                        };
+                        // Record the old pane's answer before a failed reopen
+                        // can mistake it for completion of the next prompt.
+                        if let Some(session) = session {
+                            self.report(i, session);
+                        }
+                    } else {
+                        *closing = false;
                     }
                 } else if !*closing && session.is_some_and(SeenSession::open) {
                     // Reopening an idle pane doesn't restart its old assignment.
@@ -1998,7 +2122,8 @@ impl<'a> Work<'a> {
                 worker.expect_result(self.view.mission.last_line);
             }
             _ => {
-                worker.keep_words();
+                // Keep the key until the old pane has closed. A late receipt
+                // can remove these words from the next prompt.
                 worker.stage = Stage::Ended {
                     why: Why::Again,
                     closing: true,
@@ -2063,6 +2188,9 @@ impl<'a> Work<'a> {
     /// The manager hears of it once, and may choose another model or another way.
     fn cant_start(&mut self, i: usize, why: &str) {
         let worker = &mut self.step.manager.workers[i];
+        // A later check can find a different obstacle without needing another manager turn.
+        let why = failure_reason(why);
+        worker.start_wait = Some(why.clone());
         if std::mem::replace(&mut worker.silent, true) {
             return;
         }
@@ -2080,6 +2208,7 @@ impl<'a> Work<'a> {
         };
         let worker = &mut self.step.manager.workers[i];
         worker.failed = worker.failed.saturating_add(1);
+        worker.start_wait = None;
         let why = failure_reason(why);
         worker.failure = Some(why.clone());
         worker.retry_at = retry_at(self.view.now, worker.failed);
@@ -2126,6 +2255,11 @@ impl<'a> Work<'a> {
         if !self.step.manager.plan.judge && self.step.manager.look_at == Some(run_at) {
             self.step.manager.look_at = self.step.run_at;
         }
+        // [missions.stop] A final report waiting for the chat must not cost
+        // another scheduled check. Keep the next tick if the brief changes.
+        if self.chat_holds_result() {
+            return;
+        }
         if self.step.manager.plan.judge {
             let manager = &mut self.step.manager;
             if manager.turn.is_none() && !manager.wake.judging {
@@ -2151,7 +2285,9 @@ impl<'a> Work<'a> {
             if !worker.scheduled || worker.ended() {
                 continue;
             }
-            if !self.at_rest(i) {
+            // A follow-up can be waiting for the folder even after the
+            // previous result has been recorded.
+            if worker.tell.is_some() || !self.at_rest(i) {
                 let text = format!("{} isn't done yet, so Vapor skips this run.", worker.name);
                 self.vapor(EntryKind::Note, i, text);
                 return;
@@ -2198,6 +2334,7 @@ impl<'a> Work<'a> {
             result_after: 0,
             wrote_result: false,
             silent: false,
+            start_wait: None,
             no_usage: false,
             landing: None,
         });
@@ -2207,9 +2344,7 @@ impl<'a> Work<'a> {
     /// Ends a worker and closes its pane, if it has one.
     fn end(&mut self, i: usize, why: Why) {
         let worker = &mut self.step.manager.workers[i];
-        if why == Why::Again {
-            worker.keep_words();
-        } else {
+        if why != Why::Again {
             worker.tell = None;
         }
         worker.owes = false;
@@ -2723,17 +2858,15 @@ impl<'a> Work<'a> {
                     return Err("Text for a worker has 1 to 8,000 bytes.".into());
                 }
                 let worker = &mut self.step.manager.workers[i];
-                // Only unconfirmed words belong in a new instruction.
-                let text = match worker.tell.take().filter(|t| !t.delivered) {
-                    Some(old) => format!("{}\n{text}", old.text),
-                    None => text.to_owned(),
-                };
-                worker.tell = Some(Tell {
-                    text: text.clone(),
-                    ..Tell::default()
-                });
+                let tell = worker.tell.get_or_insert_default();
+                let words = tell.append(text, tell.pending(&worker.stage, self.view.now));
+                let text = format!("Told {}: {}", worker.name, head(words, HEADLINE));
                 match worker.stage {
-                    Stage::Opening { .. } | Stage::Open => {}
+                    Stage::Opening { .. }
+                    | Stage::Open
+                    | Stage::Ended {
+                        why: Why::Again, ..
+                    } => {}
                     Stage::Ended {
                         why: Why::Closed, ..
                     } if *by == Author::Manager => {
@@ -2741,10 +2874,7 @@ impl<'a> Work<'a> {
                             "The person closed {session}. Ask before its work starts again."
                         ));
                     }
-                    Stage::Queued
-                    | Stage::Ended {
-                        why: Why::Again, ..
-                    } => worker.keep_words(),
+                    Stage::Queued => worker.keep_words(),
                     Stage::Ended { closing, .. } => {
                         worker.keep_words();
                         worker.stage = if closing {
@@ -2758,7 +2888,6 @@ impl<'a> Work<'a> {
                     }
                 }
                 let session = worker.session.clone();
-                let text = format!("Told {}: {}", worker.name, head(&text, HEADLINE));
                 self.line(by.clone(), EntryKind::Decision, text, session);
             }
             Act::Stop { session } => {
@@ -2876,7 +3005,11 @@ impl<'a> Work<'a> {
         let quiet = &mut manager.scheduled_results;
         quiet.retain(|seq| *seq > self.step.read_to);
         let mut spare = manager.workers.iter().filter(|w| w.ended()).count();
-        manager.workers.retain(|w| {
+        manager.workers.retain_mut(|w| {
+            // A pane can open by request, by hand, or before a saved reply arrives.
+            if !matches!(w.stage, Stage::Queued | Stage::Opening { asked: false, .. }) {
+                w.start_wait = None;
+            }
             if spare <= REMEMBERED || !w.ended() || w.holds_place() {
                 return true;
             }

@@ -3,14 +3,14 @@
 
 //! The list of models under the prompt, which Tab opens and closes.
 //!
-//! Moving is choosing, so the heading above the prompt always says what Enter starts. No word
-//! changes its place while the choice changes.
+//! Moving is choosing, so the heading above the prompt always says what the next session runs.
+//! Enter closes the list and sends nothing. No word changes its place while the choice changes.
 
 use crate::controls::ChoiceRows;
 use crate::ends;
 use crate::names::{Word, words};
 use crate::picker::{self, Hit, Pick, around, away, find, recent, room, space, thumb, width};
-use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut, wrap};
+use crate::view::{CellWidth, Code, Cx, LIST, Line, Piece, Tap, Tone, cut};
 use vapor_core::strength;
 use vapor_proto::connection::Selection;
 use vapor_proto::home::{Choice, Client, Cost, Effort, Home, Model, ModelRow, Room, Target};
@@ -321,10 +321,9 @@ impl Grid {
 }
 
 impl Chooser {
-    /// The rows of the list. `text` says whether there is a prompt to start.
-    pub(crate) fn lines(&self, pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Vec<Line> {
+    pub(crate) fn lines(&self, pick: &Pick, home: &Home, cx: &Cx) -> Vec<Line> {
         let choice = pick.choice(home);
-        let mut lines = vec![heading(pick, home, cx, text)];
+        let mut lines = vec![heading(pick, home, cx)];
         if picker::connections_only(&choice, home) {
             lines.extend(connection_rows(self, &choice, home, cx));
             return lines;
@@ -592,10 +591,7 @@ impl Chooser {
 }
 
 fn note(words: &str, cx: &Cx) -> Vec<Line> {
-    wrap(words, usize::from(cx.width), 0)
-        .into_iter()
-        .map(|line| Line::new("hint", vec![Piece::new(Tone::Dim, line)]))
-        .collect()
+    Line::flow("hint", Tone::Dim, words, cx.width.into())
 }
 
 fn stale_defaults(home: &Home, cx: &Cx) -> Vec<Line> {
@@ -711,7 +707,7 @@ fn connection_rows(list: &Chooser, choice: &Choice, home: &Home, cx: &Cx) -> Vec
 }
 
 /// `Models` and what the keys do here.
-fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
+fn heading(pick: &Pick, home: &Home, cx: &Cx) -> Line {
     let choice = pick.choice(home);
     let only = picker::connections_only(&choice, home);
     if only || pick.unselected(home) || matches!(choice.target, Target::Connection(_)) {
@@ -723,11 +719,7 @@ fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
             }
             return Line::heading(LIST, label).right(keys);
         }
-        let key = if text {
-            ends::key(cx, "Enter start", "↵ start")
-        } else {
-            ends::key(cx, "Enter choose", "↵ choose")
-        };
+        let key = ends::key(cx, "Enter choose", "↵ choose");
         return Line::heading(LIST, label)
             .right(ends::keys(&[(key, Hit::Start), ("Esc undo", Hit::Undo)]));
     }
@@ -736,13 +728,11 @@ fn heading(pick: &Pick, home: &Home, cx: &Cx, text: bool) -> Line {
         return Line::heading(LIST, "Models")
             .right(ends::keys(&[(key, Hit::Start), ("Esc undo", Hit::Undo)]));
     }
-    // With nothing written, Enter only keeps the choice.
-    let does = if text { "start" } else { "choose" };
     let (enter, save) = match cx.width {
-        WIDE.. => (format!("Enter {does}"), "Ctrl+S default"),
-        _ => (format!("↵ {does}"), "⌃S default"),
+        WIDE.. => ("Enter choose", "Ctrl+S default"),
+        _ => ("↵ choose", "⌃S default"),
     };
-    let mut words = ends::keys(&[(enter.as_str(), Hit::Start), (save, Hit::MakeDefault)]);
+    let mut words = ends::keys(&[(enter, Hit::Start), (save, Hit::MakeDefault)]);
     if !cx.narrow() {
         words.insert(0, Piece::new(Tone::Dim, "arrows · "));
     }
@@ -814,7 +804,7 @@ mod tests {
         /// The right end of Claude's row.
         fn claude(home: &Home, target: Family) -> String {
             let pick = Pick::default().with(Target::Model(target));
-            let lines = Chooser::open(&pick, home).lines(&pick, home, &CX, true);
+            let lines = Chooser::open(&pick, home).lines(&pick, home, &CX);
             let row = lines
                 .into_iter()
                 .find(|line| line.key == Client::Claude.name())

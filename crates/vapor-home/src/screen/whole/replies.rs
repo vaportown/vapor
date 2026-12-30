@@ -55,7 +55,7 @@ fn offer(screen: &mut Screen, offer: Availability, ms: u64) {
     screen.frame();
 }
 
-fn pinned(idle: bool, cols: u16) -> Screen {
+pub(super) fn pinned(idle: bool, cols: u16) -> Screen {
     let mut home = sample::busy();
     home.needs.clear();
     let session = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
@@ -364,6 +364,44 @@ fn session_detail_cancels_only_the_queued_request_and_keeps_its_words() {
     press(&mut screen, Code::Esc, 3200);
     screen.read_session("s0".into());
     assert!(text(&mut screen).contains("Run this later"));
+}
+
+// [sessions.open] [screen.select]
+#[test]
+fn a_selection_in_a_reply_hides_no_warning() {
+    for idle in [true, false] {
+        for cols in [40, 80, 120] {
+            for copies in [false, true] {
+                let mut screen = pinned(idle, cols);
+                let screen = &mut screen;
+                screen.input(Input::Paste("Check the fixture".into()), 1_100);
+                press(screen, Code::All, 1_500);
+                if copies {
+                    control(screen, 'c', 1_600);
+                }
+                let warns = |screen: &mut Screen, words: &str| {
+                    let shown = text(screen);
+                    assert!(shown.contains(words), "{cols}, {copies}\n{shown}");
+                };
+                warns(screen, if copies { "Copied" } else { "17 letters" });
+                // The next look at the session finds another turn.
+                screen.shown(1_600);
+                screen.effects();
+                screen.settle(2_200);
+                let mut next = offered("s0", idle);
+                next.prompt_revision += 1;
+                offer(screen, next, 2_300);
+                warns(screen, "Turn changed");
+                let offline = FromDaemon::Offline {
+                    words: "Reconnecting".into(),
+                    stuck: true,
+                };
+                screen.daemon(offline, 3_100);
+                screen.settle(3_800);
+                warns(screen, "Offline.");
+            }
+        }
+    }
 }
 
 // [sessions.open]
@@ -1056,7 +1094,13 @@ fn session_tap(screen: &mut Screen, id: &str) -> Input {
     }
 }
 
-fn finished_screen(cols: u16) -> Screen {
+pub(super) fn finished_screen(cols: u16) -> Screen {
+    let more = "More detail\n".repeat(600);
+    finished_with(cols, &format!("First sentence\n{more}Last sentence"))
+}
+
+/// A finished session, open at its answer.
+pub(super) fn finished_with(cols: u16, answer: &str) -> Screen {
     let mut home = sample::busy();
     home.needs.clear();
     home.sessions.truncate(1);
@@ -1081,9 +1125,12 @@ fn finished_screen(cols: u16) -> Screen {
         session: "s0".into(),
         seq: 91,
         more: false,
-        moments: vec![serde_json::from_value(serde_json::json!({
-            "kind":MomentKind::Said,"text":format!("First sentence\n{}Last sentence", "More detail\n".repeat(600)), "at":sample::NOW
-        })).unwrap()],
+        moments: vec![
+            serde_json::from_value(serde_json::json!({
+                "kind":MomentKind::Said,"text":answer, "at":sample::NOW
+            }))
+            .unwrap(),
+        ],
     };
     screen.daemon(
         FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {

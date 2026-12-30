@@ -20,6 +20,94 @@ fn request(args: &[&str]) -> Request {
     }
 }
 
+// [missions.list] A service update can leave its local address unbound for ten seconds.
+#[tokio::test(start_paused = true)]
+async fn reconnect_reads_after_an_update() {
+    use std::io::ErrorKind::ConnectionRefused;
+    use tokio::time::Instant;
+
+    let local = DaemonEndpoint::parse(crate::client::DEFAULT_DAEMON_URL).unwrap();
+    let show = request(&["show", "m-12345678", "--log", "50"]);
+    let list = request(&["list", "--json"]);
+    for (read, session, following) in [
+        (&show, true, false),
+        (&list, true, false),
+        (&show, false, true),
+    ] {
+        let began = Instant::now();
+        let gap = Duration::from_secs(10);
+        let reply = exchange(read, Some(&local), session, following, |wait| async move {
+            if began.elapsed() < gap {
+                return Err(RequestFailure::Connect(ConnectionRefused.into()));
+            }
+            assert!(wait <= Duration::from_secs(20) - gap);
+            Ok((200, b"snapshot".to_vec()))
+        })
+        .await;
+        assert_eq!(reply, Ok((200, b"snapshot".to_vec())));
+        assert!(began.elapsed() < Duration::from_secs(20));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_stops_at_the_deadline() {
+    let local = DaemonEndpoint::parse(crate::client::DEFAULT_DAEMON_URL).unwrap();
+    let began = tokio::time::Instant::now();
+    let reply = exchange(&request(&["list"]), Some(&local), true, false, |_| async {
+        Err(RequestFailure::Connect(
+            std::io::ErrorKind::ConnectionRefused.into(),
+        ))
+    })
+    .await;
+    assert!(reply.is_err());
+    assert!((Duration::from_secs(10)..=Duration::from_secs(20)).contains(&began.elapsed()));
+}
+
+// [missions.list] A write and a read share the same POST route.
+#[tokio::test(start_paused = true)]
+async fn reconnect_never_replays_an_edit_or_a_request_that_reached_the_daemon() {
+    use std::io::ErrorKind::{ConnectionRefused, PermissionDenied};
+    let local = DaemonEndpoint::parse(crate::client::DEFAULT_DAEMON_URL).unwrap();
+    let other = DaemonEndpoint::parse("http://127.0.0.1:12345").unwrap();
+    let read = request(&["show"]);
+    let write = request(&["pause", "m-12345678"]);
+    let refused = || RequestFailure::Connect(ConnectionRefused.into());
+    let began = tokio::time::Instant::now();
+    for (request, endpoint, session, failure) in [
+        (&write, &local, true, refused()),
+        (&read, &local, false, refused()),
+        (&read, &other, true, refused()),
+        (
+            &read,
+            &local,
+            true,
+            RequestFailure::Connect(PermissionDenied.into()),
+        ),
+        (
+            &read,
+            &local,
+            true,
+            RequestFailure::Other("Connection refused after write".into()),
+        ),
+    ] {
+        let mut first = Some(Err(failure));
+        let result = exchange(request, Some(endpoint), session, false, |_| {
+            std::future::ready(first.take().expect("unexpected replay"))
+        })
+        .await;
+        assert!(result.is_err());
+    }
+    for status in [401, 403, 503] {
+        let mut first = Some(Ok((status, Vec::new())));
+        let reply = exchange(&read, Some(&local), true, false, |_| {
+            std::future::ready(first.take().expect("unexpected replay"))
+        })
+        .await;
+        assert_eq!(reply, Ok((status, Vec::new())));
+    }
+    assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
 // [missions.start-once]
 #[test]
 fn shepherd_mission_sends_the_preview_and_an_old_daemon_cannot_drop_the_schedule() {
@@ -540,6 +628,30 @@ Log
         })
     );
     assert!(plan(&["show", "--follow", "--json"], "").is_err());
+    // [missions.recover] The last log entry can predate the successful retry.
+    let mut retried = shown.clone();
+    retried.progress = Some(serde_json::json!({"worker_retries": [
+        {"worker":"w2","failures":3,"retry_at":NOW + 60},
+        {"worker":"w1","failures":1,"retry_at":0}
+    ]}));
+    let report = show(&retried, NOW, 0);
+    assert!(report.contains("w1  Sol high, working (1 earlier failure)"));
+    assert!(report.contains("w2  Opus, waits for w1"));
+    assert_eq!(report.matches("earlier failure").count(), 1);
+    // A workspace timeout leaves its retry time in place until the new turn finishes.
+    for (at, visible) in [(NOW + 1, false), (NOW, true), (NOW - 1, true)] {
+        retried.progress.as_mut().unwrap()["worker_retries"][1]["retry_at"] = serde_json::json!(at);
+        assert_eq!(
+            show(&retried, NOW, 0).contains("w1  Sol high, working (1 earlier failure)"),
+            visible,
+            "retry at {at}"
+        );
+    }
+    retried.workers[0].waits = Some("is starting".into());
+    assert!(!show(&retried, NOW, 0).contains("earlier failure"));
+    retried.workers[0].waits = None;
+    retried.workers[0].state = Some(SessionState::NeedsYou);
+    assert!(!show(&retried, NOW, 0).contains("earlier failure"));
     let update = fresh_log(&shown, 2, None, NOW, 0);
     assert!(update.contains("One test"));
     assert!(!update.contains("Started w1"));
@@ -573,6 +685,23 @@ Log
         words(&request(args), &reply, NOW, 0)
     };
     let edit = &["edit", "m-0a1b2c3d", "--brief-stdin"];
+    // [missions.stop] Show the automatic pause before the first turn.
+    let mut scheduled = shown.clone();
+    scheduled.plan = Some(MissionPlan {
+        report_at: Some(NOW + 1_800),
+        ..MissionPlan::default()
+    });
+    let created = receipt(
+        &["create", "Ship the new version.", "--for", "30m"],
+        &scheduled,
+    );
+    assert_eq!(created, format!("{row}, pauses for a report at 6:30pm"));
+    assert_eq!(list(scheduled.clone()), created);
+    scheduled.mission.auto_stop = Some(vapor_proto::missions::StopPolicy {
+        until: Some(NOW + 60),
+        max_checks: None,
+    });
+    assert_eq!(list(scheduled), row);
     let active = "m-0a1b2c3d  active, next check in 1m";
     assert_eq!(receipt(&["resume", "m-0a1b2c3d"], &resumed), active);
     assert_eq!(receipt(edit, &resumed), active);
@@ -601,6 +730,16 @@ Log
         "vapor mission resume {} --after-report {}",
         timed.mission.id, timed.mission.revision
     )));
+    timed.mission.auto_stop = Some(vapor_proto::missions::StopPolicy {
+        until: Some(NOW + 1),
+        max_checks: Some(3),
+    });
+    assert!(show(&timed, NOW, 0).contains("--after-report"));
+    let ended = show(&timed, NOW + 1, 0);
+    assert!(!ended.contains("--after-report"));
+    assert!(ended.contains("stop limit"));
+    timed.progress.as_mut().unwrap()["stop"] = serde_json::json!({"checks": 3});
+    assert!(!show(&timed, NOW, 0).contains("--after-report"));
     assert_eq!(
         json_reply(&reply).unwrap(),
         serde_json::to_string_pretty(&shown).unwrap()
@@ -876,6 +1015,9 @@ fn preview_calls_out_early_stops_and_dependencies_without_running_them() {
     assert!(preview(&["--every", "30d", "--for", "5d"]).contains("first scheduled"));
     assert!(!preview(&["--every", "1d", "--for", "5d"]).contains("first scheduled"));
     assert!(preview(&["--until-done", "--until", "5d"]).contains("extension"));
+    let notice = "Vapor pauses the mission automatically";
+    assert!(preview(&["--for", "12h"]).contains(notice));
+    assert!(!preview(&["--until-done"]).contains(notice));
     let scheduled = preview(&["--every", "6h", "--until-done", "--max-checks", "3"]);
     assert!(scheduled.contains("manager checks"));
     assert!(!preview(&["--every", "6h", "--for", "1d"]).contains("manager checks"));
