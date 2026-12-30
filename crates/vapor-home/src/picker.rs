@@ -559,16 +559,17 @@ impl Pick {
         self.route = Some(route);
     }
 
-    /// The heading shows the same model as before, wherever it works, so nobody has picked
-    /// another one. The open list forgets which model of OpenRouter it was, and that is no pick.
+    /// Compare the chosen login even if it has disappeared. Enter must then keep the draft.
+    /// Opening the list forgets the OpenRouter model, which by itself counts as no change.
     pub(crate) fn same_model(&self, before: &Self, home: &Home) -> bool {
         let shown = |pick: &Self| {
             let choice = pick.choice(home);
             let model = (choice.target, choice.effort, choice.ultra);
-            (model, choice.login, pick.unselected(home))
+            (model, pick.unselected(home))
         };
         let forgotten = self.openrouter_model.is_none();
-        (forgotten || self.openrouter_model == before.openrouter_model)
+        self.login == before.login
+            && (forgotten || self.openrouter_model == before.openrouter_model)
             && shown(self) == shown(before)
     }
 

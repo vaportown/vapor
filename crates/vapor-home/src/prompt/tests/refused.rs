@@ -199,6 +199,25 @@ fn a_login_picked_meanwhile_stays_and_esc_leads_to_the_prompts_own() {
     assert_eq!(t.prompt.pick.login, None);
 }
 
+// [prompt.choice] [prompt.start]
+#[test]
+fn a_returned_prompt_waits_if_the_login_picked_in_the_list_disappears() {
+    let mut t = Try::new();
+    t.home.choices.recent = vec![Choice {
+        login: Some("claude-a".into()),
+        ..Pick::default().choice(&t.home)
+    }];
+    t.press("@sol space @high space enter tab 1");
+    assert_eq!(t.prompt.pick.login.as_deref(), Some("claude-a"));
+    t.home.usage.logins.retain(|l| l.id != "claude-a");
+    t.prompt.changed(&t.home, &t.cx);
+    t.refuse(WHY);
+    t.press("enter enter");
+    assert_eq!(t.starts().len(), 1);
+    assert_eq!(t.text(), TEXT);
+    assert!(t.head().contains("unavailable"), "{}", t.head());
+}
+
 /// The highlight can stand on Ultra while a prompt comes back whose model has none.
 // [prompt.start] [prompt.models]
 #[test]
@@ -822,6 +841,26 @@ fn an_enter_sends_the_prompt_that_came_back_only_once_it_was_in_view() {
     }
 }
 
+// [prompt.start] [screen.guard]
+#[test]
+fn time_with_the_prompt_out_of_view_does_not_count_toward_enter() {
+    let mut s = Shown::new();
+    s.paste(TEXT);
+    s.press("enter tab", 500);
+    s.wait(500);
+    s.refuse(0);
+    assert!(s.words().contains(TEXT.trim()));
+    s.wait(1);
+    s.resize(80, 1);
+    assert!(!s.in_view(), "{}", s.words());
+    s.wait(5_000);
+    s.resize(80, 24);
+    s.press("tab enter", 1);
+    assert_eq!((s.starts.len(), &*s.text()), (1, TEXT));
+    s.press("enter", 400);
+    assert_eq!(s.starts.len(), 2);
+}
+
 /// How each page opens that covers the text of the prompt, and the keys back to it. Letters on
 /// the first ones begin a prompt.
 const PAGES: [(&str, &str); 10] = [
@@ -1043,6 +1082,50 @@ fn a_prompt_comes_back_beside_or_after_an_open_list_in_every_window() {
     }
 }
 
+// [prompt.start] [prompt.models] [screen.widths]
+#[test]
+fn a_blank_line_at_the_cursor_never_hides_the_draft_above_the_list() {
+    for (cols, rows) in [(36, 14), (40, 12), (60, 9), (80, 9), (120, 30)] {
+        for refused in [false, true] {
+            let mut s = Shown::new();
+            s.resize(cols, rows);
+            let text = "Fix the upload\n\n";
+            s.paste(text);
+            if refused {
+                s.press("enter", 500);
+            }
+            s.press("tab", 500);
+            s.wait(400);
+            if refused {
+                s.refuse(0);
+            }
+            let words = s.words();
+            assert!(
+                s.listing() && words.contains("upload"),
+                "{cols}x{rows}: {words}"
+            );
+            assert_eq!(s.text(), text);
+            s.press("esc x", 500);
+            assert_eq!(s.text(), format!("{text}x"));
+            assert_eq!(s.starts.len(), usize::from(refused));
+        }
+    }
+}
+
+// [prompt.start] [prompt.models] [screen.tap]
+#[test]
+fn tapping_the_line_above_the_list_edits_the_word_in_view() {
+    let mut s = Shown::new();
+    s.resize(40, 12);
+    s.paste("Fix the upload\n\n\n");
+    s.press("tab", 500);
+    let here = s.find("upload");
+    s.tap(here);
+    s.press("new space", 500);
+    assert_eq!(s.text(), "Fix the new upload\n\n\n");
+    assert!(s.starts.is_empty());
+}
+
 /// Several of them come back in the order in which they went out.
 // [prompt.start]
 #[test]
@@ -1155,6 +1238,21 @@ fn letters_that_begin_the_next_prompt_never_run_into_the_one_that_comes_back() {
     assert_eq!(s.starts[1].prompt, "use it");
     s.wait(400);
     assert_eq!(s.text(), TEXT);
+    // Scrolling doesn't decide whether the first letter was a shortcut.
+    let mut s = refused();
+    s.ms += 10;
+    s.screen.input(
+        Input::Wheel {
+            by: 1,
+            col: 0,
+            row: 0,
+        },
+        s.ms,
+    );
+    s.wait(400);
+    s.press("se space it", 10);
+    assert_eq!(s.text(), "use it");
+    assert_eq!(s.kept().unsent, [TEXT.trim()]);
     // Nothing follows it.
     let mut s = refused();
     s.wait(599);
@@ -1391,11 +1489,30 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
             let wanted = if picked { chosen } else { own.clone() };
             prop_assert!(letter || s.chosen() == wanted, "{what}: not {wanted}");
             opened = own;
-            // The cursor is at the end, so that is what the box shows of a long one.
-            let word = waited[0].split_whitespace().last().unwrap_or_default();
+            // Up can leave the cursor on an earlier row. Compare the row at the saved cursor
+            // with what the screen shows, even when the list leaves only one row for the text.
+            let prompt = &s.screen.saved_parts()["prompt"];
+            let saved = &prompt["again"]["field"];
+            prop_assert_eq!(&prompt["field"]["at"], &saved["at"], "{}", what);
+            prop_assert_eq!(&prompt["field"]["text"], &saved["text"], "{}", what);
+            let mut field = Field::default();
+            field.restore(saved.clone());
+            let mut cx = Try::empty().cx;
+            let rows = &s.screen.frame().rows;
+            cx.width = rows
+                .iter()
+                .find(|r| r.key == "prompt")
+                .unwrap()
+                .margins
+                .width;
+            cx.rows = 1;
+            let line = field.lines("prompt", HINT, &cx)[0].text();
+            let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
             let words = s.words();
-            let seen = words.split(' ').any(|on_screen| on_screen.ends_with(word));
-            prop_assert!(seen, "{what}: {word} is out of view in {words}");
+            prop_assert!(
+                !line.is_empty() && words.contains(&line),
+                "{what}: {line} is out of view in {words}"
+            );
             returned = Some((waited[0].clone(), s.ms));
         } else if !listed && s.listing() && after.text.is_empty() {
             opened = s.chosen();

@@ -1,0 +1,2 @@
+# Up before Enter leaves the cursor on the first wrapped line when the prompt returns.
+cc 5a753e01dabe6a8fd41d9f5fc9121b0ee68e7b5a7c825912aca9f18ad2a9a1c2

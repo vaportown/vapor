@@ -865,6 +865,17 @@ impl Screen {
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
         self.selection.shown(ms);
+        // A resize or another page can interrupt the first 400 ms of reading.
+        if let Some(mut since) = self.came_back
+            && !since.held(ms)
+        {
+            if self.prompt_in_view() {
+                since.show(ms);
+            } else {
+                since = Since::Pending;
+            }
+            self.came_back = Some(since);
+        }
         if self.panel.is_some() {
             self.shown_at.get_or_insert(ms);
             return;
@@ -905,11 +916,6 @@ impl Screen {
         }
         let since = [&mut self.prompt_returned, &mut self.unread];
         since.into_iter().flatten().for_each(|since| since.show(ms));
-        if self.prompt_in_view()
-            && let Some(since) = &mut self.came_back
-        {
-            since.show(ms);
-        }
     }
 
     /// Whether the text of the prompt has a row in this frame, or the hint while it is empty. A
@@ -2116,7 +2122,8 @@ impl Screen {
             Input::Tap { col, row } => self.tap(col, row, arrived),
             Input::Point { col, row } => self.point(col, row),
             Input::Wheel { by, col, row } => {
-                self.still_until = ms + HOLD;
+                // A letter may need longer to tell a shortcut from the start of a prompt.
+                self.still_until = self.still_until.max(ms + HOLD);
                 let region = self.columns.region(col);
                 if region == Region::Side && self.side.feed.showing() {
                     self.side.feed.scroll(by.into());
