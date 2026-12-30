@@ -128,12 +128,17 @@ impl Below {
     }
 
     /// The size of the whole terminal.
-    pub fn resize(&mut self, cols: u16, rows: u16) {
+    pub fn resize(&mut self, cols: u16, rows: u16, ms: u64) {
         if (cols, rows) != (self.cols, self.rows) {
             self.end_press();
             (self.cols, self.rows) = (cols, rows);
             self.height = 0;
+            let here = self.here;
             self.place(false);
+            if here && !self.here {
+                // There is no room for the question, and somebody may write on.
+                self.gone = ms + HOLD;
+            }
         }
     }
 
@@ -156,7 +161,7 @@ impl Below {
         if needs == self.home.needs {
             return;
         }
-        let was = self.on();
+        let (was, height) = (self.on(), self.height);
         self.home.needs = needs;
         if let Some((_, until)) = &mut self.said {
             until.get_or_insert(self.now + READ);
@@ -176,7 +181,16 @@ impl Below {
         if self.queue.finished().is_none() && (on.is_none() || on != was) {
             self.goes_away(ms);
         }
+        self.place_news(height);
+    }
+
+    /// Lays out what the daemon said. The rows end where the terminal ends, so another `height`
+    /// than before moves them away from under the pointer.
+    fn place_news(&mut self, height: u16) {
         self.place(true);
+        if self.height != height {
+            self.end_press();
+        }
     }
 
     /// Nothing stands here any more of what somebody turned to.
@@ -215,6 +229,10 @@ impl Below {
     pub fn take(&mut self, need: Option<&str>, ms: u64) {
         let gone = |id| !self.home.needs.iter().any(|need| need.id == id);
         if self.height == 0 || self.here && need.is_none() || need.is_some_and(gone) {
+            return;
+        }
+        if self.on().is_none() && self.queue.finished().is_none() && self.next.is_none() {
+            // Only a message stands here, and it has no use for a key.
             return;
         }
         self.here = true;
@@ -273,6 +291,14 @@ impl Below {
             Input::Point { .. } => {
                 self.lift(false);
                 None
+            }
+            // The button is down on the text, and more of it comes into view.
+            Input::Wheel { col, row, .. } if self.selection.is_down() => {
+                let request = self.go_on(input, ms);
+                if self.selection.is_growing() {
+                    self.reach((col, row), ms);
+                }
+                request
             }
             input => {
                 self.end_press();
@@ -382,26 +408,29 @@ impl Below {
     }
 
     /// What the daemon says to a request from here. A question that it refused an answer for is
-    /// back, maybe long after somebody looked, so the reason stays with it.
+    /// back, maybe long after somebody looked, so the reason stays with it. On another question,
+    /// it would be wrong before long.
     pub fn reply(&mut self, to: &HomeRequest, reply: HomeReply, ms: u64) {
-        let mut back = false;
+        let height = self.height;
+        let mut back = None;
         if let (
             HomeRequest::Later { need } | HomeRequest::Answer { need, .. },
             HomeReply::Refused { .. },
         ) = (to, &reply)
         {
             self.later.retain(|(id, _)| id != need);
-            back = self.home.needs.iter().any(|n| n.id == *need);
+            back = self.home.needs.iter().find(|n| n.id == *need).map(version);
         }
         let cx = self.cx();
         if let Did::And(Then::Say(words)) = self.queue.reply_to(to, reply, &self.home, &cx) {
-            self.said = Some((words, (!back).then_some(self.now + READ)));
+            let stays = back.is_some_and(|back| self.on().is_none_or(|on| on == back));
+            self.said = Some((words, (!stays).then_some(self.now + READ)));
             // Then its form doesn't go on.
             if self.next.take().is_some() {
                 self.goes_away(ms);
             }
         }
-        self.place(true);
+        self.place_news(height);
     }
 
     /// The terminal has taken the rows. Only from here on can somebody have read them.
@@ -452,9 +481,7 @@ impl Below {
 
     /// Everything here was put off, and nobody has come back to it.
     fn is_folded(&self) -> bool {
-        let off = |need| self.later.iter().any(|v| is(need, v));
-        let free = !self.here && self.next.is_none() && self.queue.finished().is_none();
-        free && self.home.needs.iter().all(off)
+        !self.here && self.next.is_none() && self.is_done()
     }
 
     /// Nothing is left that somebody hasn't answered or put off.
@@ -486,7 +513,7 @@ impl Below {
             self.height = 0;
         } else {
             // The client draws everything again when its size changes. So the rows only become
-            // more while somebody moves between the answers.
+            // more, until something else is asked.
             let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
             let most = self.rows.saturating_sub(2);
             self.height = rows.min(self.most()).max(self.height).min(most);
@@ -494,6 +521,7 @@ impl Below {
         let margins = Margins::of(self.cols);
         let scroll = &mut self.scroll;
         self.frame = layout::alone(Which::Queue, lines, margins, self.height, scroll);
+        self.targets.top = self.rows.saturating_sub(self.height);
         self.targets.prepare(&self.frame, by_daemon);
     }
 
@@ -612,7 +640,7 @@ impl Below {
         self.said = None;
         let cx = self.cx();
         let plain = key == Key::plain(key.code);
-        let space = key == Key::plain(Code::Char(' ')) && !self.queue.writing;
+        let space = key == Key::plain(Code::Char(' ')) && self.queue.field().is_none();
         let key = if space && self.queue.is_on_tick(&self.home, &cx) {
             Key::plain(Code::Enter)
         } else {
@@ -622,7 +650,10 @@ impl Below {
         let again = self.is_again(ms);
         self.pressed = enter.then_some(ms);
         let free = self.scroll.follow();
-        if enter && (again || !self.can_enter(free, ms)) {
+        // It closes words whose question has gone, and nobody gets them back. Right after that,
+        // it was meant for the question.
+        let closes = key.code == Code::Esc && self.queue.finished().is_some();
+        if enter && (again || !self.can_enter(free, ms)) || closes && !self.targets.steady(ms) {
             self.place(false);
             return None;
         }
@@ -720,10 +751,13 @@ impl Below {
             self.place(false);
             return None;
         }
+        let height = self.height;
         let request = self.tap(hit, ms, ms);
         self.place(false);
         if self.queue.field().is_some_and(|field| field.is_held()) {
-            self.selection.hold(cell, ms, &self.frame);
+            // More rows begin further up on the terminal, and the pointer stays where it is.
+            let row = cell.1 + self.height.saturating_sub(height);
+            self.selection.hold((cell.0, row), ms, &self.frame);
         }
         request
     }
@@ -761,15 +795,20 @@ impl Below {
         self.note_read(at);
         self.pressed = Some(ms);
         let Some(hit) = hit else {
-            self.take(None, ms);
+            let mut rows = 0..self.frame.rows.len();
+            if rows.all(|row| self.targets.settled(row, at)) {
+                self.take(None, ms);
+            }
             return None;
         };
+        // Two presses in one row of the text can be about two words.
+        let types = Field::row_of(&hit.tap).is_some();
         let last = self.tapped.replace((ms, hit.clone()));
         let again = last.is_some_and(|(then, last)| {
             at < then + HOLD && (last.row, &last.tap) == (hit.row, &hit.tap)
         });
         // The rows can come under a finger that is already on its way down.
-        if again || !self.targets.settled(hit.row, at) {
+        if again && !types || !self.targets.settled(hit.row, at) {
             return None;
         }
         if let Some(key) = self.selection.key_of(&hit.tap.0, ms) {

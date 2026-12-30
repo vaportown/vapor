@@ -3890,6 +3890,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
         if self.size_source.is_none() {
             self.size_source = Some(Arc::new(host_tty::current_size));
+            if !host_tty::stdio_is_interactive() {
+                // The output goes into a file or to another program, or nobody types here. What
+                // the session asks stands in Vapor only.
+                self.approval_control.below = crate::below::Rows::default();
+            }
         }
 
         let host_in = HostInputQueue::read_from(|pass_on| {

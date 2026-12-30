@@ -8,12 +8,13 @@
 //! top goes into the scrollback as before. Some controls reach past a region. [`Dock`] changes
 //! those on their way to the terminal, or draws the last rows again right after them.
 //!
-//! Three things get through, and no recorded client does any of them. One that sets a smaller
+//! Four things get through, and no recorded client does any of them. One that sets a smaller
 //! region of its own, stands below it, and moves down from there reaches the last rows. One that
 //! goes back twice to a cursor it saved once can find the place of another cursor, because a
 //! terminal remembers one only. One that saves its cursor, goes to the alternate screen, and
 //! comes back without it, after the terminal got another size there, can find an old line of the
-//! last rows.
+//! last rows. One that asks the terminal itself for its size, or for a report of each new one,
+//! hears of the last rows too.
 
 #![allow(unexpected_cfgs)] // Kani sets cfg(kani) for the proof below.
 
@@ -303,16 +304,18 @@ impl Dock {
         self.turn_keys(out);
     }
 
-    /// Changes what stands in the last rows, or who has the keys.
+    /// Changes what stands in the last rows, or who has the keys. Of more lines than rows, the
+    /// last ones stand there, and above fewer lines there are blank rows.
     pub fn draw(&mut self, lines: &[String], keys: bool, out: &mut Vec<u8>) {
         let Some(kept) = &mut self.kept else {
             return;
         };
         kept.keys = keys;
-        let mut lines = lines.to_vec();
-        lines.resize(kept.lines.len(), String::new());
-        if kept.lines != lines {
-            kept.lines = lines;
+        let rows = kept.lines.len();
+        let mut drawn = vec![String::new(); rows.saturating_sub(lines.len())];
+        drawn.extend_from_slice(&lines[lines.len().saturating_sub(rows)..]);
+        if kept.lines != drawn {
+            kept.lines = drawn;
             self.lines_due = true;
         }
         self.go_on(out);
@@ -605,6 +608,10 @@ impl Dock {
             (Some([row, col]), b'H' | b'f', Some(end)) if row > end => {
                 return put(out, format_args!("\x1b[{end};{}H", col.max(1)));
             }
+            // This way down has no end at a region.
+            (Some([rows, _]), b'e', Some(_)) => {
+                return put(out, format_args!("\x1b[{}B", rows.max(1)));
+            }
             (Some([top, bottom]), b'r', _) => {
                 let before = std::mem::replace(&mut self.client.margins, (top, bottom));
                 if let Some(end) = end {
@@ -626,7 +633,7 @@ impl Dock {
                 }
                 return;
             }
-            (Some([0 | 2, _]), b'J', _) => self.undone(false),
+            (Some([0 | 2 | 22, _]), b'J', _) => self.undone(false),
             (Some(_), b's', _) if begun.is_empty() => *self.client.holds_cursor() = true,
             (Some(_), b'u', _) if begun.is_empty() => *self.client.holds_cursor() = false,
             _ => {}
@@ -868,6 +875,8 @@ mod tests {
                 "\x1b[8;3H\x1b[10;f\x1b[999d",
                 Some("\x1b[7;3H\x1b[7;1H\x1b[7d".into()),
             ),
+            // This one would go on below the region.
+            ("\x1b[9e\x1b[e", Some("\x1b[9B\x1b[1B".into())),
             // So is the end of its region.
             ("\x1b[r", Some("\x1b[1;7r".into())),
             (
@@ -879,6 +888,7 @@ mod tests {
             // What clears the last rows is followed by them.
             ("\x1b[J", Some(format!("\x1b[J{rows}"))),
             ("\x1b[2Jx", Some(format!("\x1b[2J{rows}x"))),
+            ("\x1b[22J", Some(format!("\x1b[22J{rows}"))),
             ("\x1b[?1049h", Some(format!("{gone}\x1b[?1049h{both}"))),
             (
                 "\x1b[?25;1049l",
@@ -934,6 +944,25 @@ mod tests {
             let mut out = Vec::new();
             dock.draw(&lines(), false, &mut out);
             assert_eq!(String::from_utf8_lossy(&out), back, "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn fewer_or_more_lines_than_rows_end_where_the_terminal_ends() {
+        for (lines, last) in [
+            (&["ONE"][..], ["", "", "ONE"]),
+            (&["ONE", "TWO", "THREE", "FOUR"], ["TWO", "THREE", "FOUR"]),
+            (&[], [""; 3]),
+        ] {
+            let (mut dock, mut out) = docked(false);
+            dock.pass(b"client", &mut out);
+            let lines: Vec<_> = lines.iter().map(|line| (*line).to_owned()).collect();
+            dock.draw(&lines, false, &mut out);
+            let mut screen = VtScreen::new(usize::from(ALL), COLS, 0);
+            screen.feed(&out);
+            let rows = screen.visible_lines();
+            assert_eq!(rows[usize::from(LEFT)..], last, "{lines:?}");
+            assert_eq!(rows[0], "client");
         }
     }
 

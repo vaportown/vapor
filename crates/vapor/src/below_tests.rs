@@ -422,6 +422,75 @@ fn a_click_on_an_answer_sends_it_and_leaves_the_keys_with_the_client() {
     assert_eq!(rows.read(b"typed"), "typed");
 }
 
+// [screen.guard]
+#[test]
+fn a_click_answers_nothing_right_after_another_question_has_moved_the_rows() {
+    let first = question("q", &["The old builds", "The archive"]);
+    let one = vec![first.clone()];
+    let two = vec![first, question("other", &["Yes", "No"])];
+    for (was, is) in [(&one, &two), (&two, &one)] {
+        for (row, col) in (1..=ROWS).flat_map(|row| [(row, 8), (row, 24), (row, 40)]) {
+            let rows = asking(was.clone());
+            let mut requests = rows.requests().unwrap();
+            let height = rows.latest().lines.len();
+            rows.ask(is.clone());
+            assert_ne!(rows.latest().lines.len(), height);
+            for (later, last) in [(10, 'M'), (80, 'm')] {
+                rows.wait(later);
+                rows.read(format!("\x1b[<0;{col};{row}{last}").as_bytes());
+            }
+            assert!(requests.try_recv().is_err(), "{col} {row}");
+            assert!(!rows.here(), "{col} {row}");
+        }
+    }
+}
+
+// [screen.select]
+#[test]
+fn a_click_in_own_words_selects_nothing_before_the_terminal_shows_more_rows() {
+    const LONG: &str = "The builds of the last three months, which nothing uses any more";
+    // Whoever answers gets more rows than the client can spare.
+    let (low, spared) = (12, 6);
+    let need = question("q", &[LONG, LONG, LONG]);
+    let rows = Rows::default();
+    rows.tick(NOW);
+    rows.resize(COLS, low);
+    let draw = || {
+        let card = rows.latest();
+        let height = card.lines.len() as u16;
+        rows.shown(card.version, Some(low - height), false);
+        rows.wait(PAUSE);
+        height
+    };
+    let read = |part: String| assert_eq!(rows.sort(part.as_bytes(), false), b"", "{part:?}");
+    let ask = |need| {
+        rows.set(Asks {
+            needs: vec![need],
+            ..Asks::default()
+        });
+        draw()
+    };
+    assert_eq!(ask(need.clone()), spared);
+    read("\x11use the old one".into());
+    assert!(draw() > spared);
+    read("\x11".into());
+    draw();
+    assert_eq!(ask(Need { since: NOW, ..need }), spared);
+    for _ in 0..9 {
+        read(format!("\x1b[<65;3;{low}M"));
+    }
+    draw();
+    let (col, row) = rows.find("old one");
+    let row = row - usize::from(ROWS - low);
+    read(format!("\x1b[<0;{col};{row}M"));
+    assert!(rows.latest().lines.len() as u16 > spared);
+    rows.wait(80);
+    read(format!("\x1b[<0;{col};{row}m"));
+    draw();
+    read("X".into());
+    rows.find("use the Xold one");
+}
+
 #[test]
 fn the_pointer_belongs_to_the_side_where_its_button_went_down() {
     let rows = folders();

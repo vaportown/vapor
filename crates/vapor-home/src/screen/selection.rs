@@ -188,12 +188,12 @@ impl Selection {
         self.waiting.as_ref().and(self.press).map(|press| press.on)
     }
 
-    fn is_down(&self) -> bool {
+    pub(crate) fn is_down(&self) -> bool {
         self.press.is_some_and(|press| press.down)
     }
 
     /// The button is down, and what it selects is highlighted already.
-    pub(super) fn is_growing(&self) -> bool {
+    pub(crate) fn is_growing(&self) -> bool {
         self.press
             .is_some_and(|press| press.down && press.selects())
     }

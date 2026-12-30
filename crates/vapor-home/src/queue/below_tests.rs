@@ -4,6 +4,7 @@
 use super::*;
 use crate::keys::Parser;
 use proptest::prelude::*;
+use std::collections::HashMap;
 use vapor_proto::below::part_of_form;
 use vapor_proto::home::{Answer, Client, Given, NeedKind, Refusal};
 use vapor_vt::VtScreen;
@@ -22,7 +23,7 @@ impl Pane {
     fn new(cols: u16, rows: u16, needs: Vec<Need>) -> Self {
         let mut below = Below::new(Depth::Full, 0);
         below.tick(NOW, 0);
-        below.resize(cols, rows);
+        below.resize(cols, rows, 0);
         let mut pane = Self {
             below,
             keys: Parser::default(),
@@ -147,6 +148,12 @@ impl Pane {
         self.below.copied().unwrap_or_default()
     }
 
+    /// The daemon says this to a request from here.
+    fn hears(&mut self, to: &HomeRequest, reply: HomeReply) {
+        self.below.reply(to, reply, self.ms);
+        self.below.shown(self.ms);
+    }
+
     /// Whether the keys come here, and how many rows stand here.
     fn stands(&self) -> (bool, u16) {
         (self.below.here(), self.below.height())
@@ -216,6 +223,20 @@ fn store() -> Need {
     need("store", "Which store should hold the counters?", reply)
 }
 
+/// One answer in each row.
+fn long() -> Need {
+    let labels = [
+        "Keep both of the two folders for another month",
+        "Delete the test machine with all of its images",
+        "Delete the archive of builds older than 14 days",
+        "Other…",
+    ];
+    let reply = Reply::One {
+        answers: answers(&labels),
+    };
+    need("long", "Which folder may I remove?", reply)
+}
+
 fn text(words: &str) -> Need {
     need("name", words, Reply::Text)
 }
@@ -261,6 +282,13 @@ fn answer_to(need: &Need, given: Given) -> HomeRequest {
 
 fn later(id: &str) -> HomeRequest {
     HomeRequest::Later { need: id.into() }
+}
+
+fn refused(why: Refusal, say: &str) -> HomeReply {
+    HomeReply::Refused {
+        why,
+        say: say.into(),
+    }
 }
 
 const CTRL_Q: &str = "\x11";
@@ -311,12 +339,12 @@ fn a_low_terminal_keeps_its_rows() {
     pane.below.take(Some("folders"), pane.ms);
     assert!(!pane.below.here());
 
-    pane.below.resize(82, LOWEST);
+    pane.below.resize(82, LOWEST, pane.ms);
     assert_eq!(pane.below.height(), LOWEST / 2);
     pane.types(CTRL_Q);
     assert_eq!(pane.below.height(), LOWEST - 2);
     // Nobody can go on in rows that are no more there.
-    pane.below.resize(82, LOWEST - 1);
+    pane.below.resize(82, LOWEST - 1, pane.ms);
     assert!(!pane.below.here());
 }
 
@@ -420,16 +448,25 @@ fn a_question_put_off_leaves_one_row() {
     assert_eq!(pane.below.height(), height);
 }
 
+// [queue.next]
+#[test]
+fn a_question_put_off_stays_in_its_row_when_the_other_one_is_answered() {
+    let mut pane = Pane::new(104, 39, vec![long(), store()]);
+    assert_eq!(pane.click("Later"), Some(later("long")));
+    pane.types(CTRL_Q);
+    assert_eq!(pane.types("\r"), [answer("store", Given::One("0".into()))]);
+    assert_eq!(pane.stands(), (false, 1), "{}", pane.text());
+    pane.set(vec![long()]);
+    assert_eq!(pane.stands(), (false, 1), "{}", pane.text());
+}
+
 #[test]
 fn a_daemon_that_puts_nothing_off_opens_it_again() {
     let mut pane = Pane::new(104, 39, vec![store()]);
     let height = pane.below.height();
     pane.types(CTRL_Q);
     let asked = pane.types(&format!("{RIGHT}{RIGHT}{RIGHT}\r"));
-    let refused = |say: &str| HomeReply::Refused {
-        why: Refusal::Failed,
-        say: say.into(),
-    };
+    let refused = |say: &str| refused(Refusal::Failed, say);
     pane.below
         .reply(&asked[0], refused("Vapor can't be reached."), pane.ms);
     assert_eq!(pane.below.height(), height);
@@ -464,6 +501,38 @@ fn a_daemon_that_puts_nothing_off_opens_it_again() {
     has(&pane, "Someone else answered.");
     pane.below.tick(NOW + 60 + READ, pane.ms);
     assert_eq!(pane.below.height(), 0);
+}
+
+// [queue.answer-once]
+#[test]
+fn a_reason_stays_only_on_its_own_question() {
+    let mut pane = Pane::new(104, 39, vec![store(), long()]);
+    pane.types(CTRL_Q);
+    let asked = pane.types("\r");
+    let say = "Vapor didn't reply.";
+    // Somebody is at the other question by now.
+    assert!(pane.text().contains("Keep both"), "{}", pane.text());
+    pane.hears(&asked[0], refused(Refusal::Failed, say));
+    assert!(pane.text().contains(say), "{}", pane.text());
+    pane.below.tick(NOW + READ, pane.ms);
+    assert!(!pane.text().contains(say), "{}", pane.text());
+    assert!(pane.text().contains("Keep both"), "{}", pane.text());
+}
+
+// [queue.person-answers]
+#[test]
+fn a_message_without_a_question_takes_no_keys() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    let asked = pane.click("Redis").unwrap();
+    pane.set(Vec::new());
+    pane.hears(&asked, refused(Refusal::Gone, "Already answered."));
+    pane.wait();
+    assert!(pane.text().contains("Already answered."), "{}", pane.text());
+    assert_eq!(pane.types(CTRL_Q), []);
+    assert_eq!(pane.stands(), (false, 1));
+    assert_eq!(pane.click("Already"), None);
+    assert_eq!(pane.stands(), (false, 1));
+    assert!(!pane.below.drops(Key::plain(Code::Char('f')), pane.ms));
 }
 
 #[test]
@@ -595,6 +664,94 @@ fn a_question_that_went_away_keeps_what_somebody_wrote() {
         pane.wait();
         assert!(!pane.below.listens(pane.ms));
     }
+}
+
+// [queue.person-answers]
+#[test]
+fn words_that_outlive_their_question_take_every_key() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.types("use the");
+    pane.set(Vec::new());
+    pane.types(" old one, please");
+    let words = "use the old one, please";
+    assert!(pane.text().contains(words), "{}", pane.text());
+
+    // An Escape on its way was for the question. The next one is for the words.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.types("use the old one");
+    pane.set(Vec::new());
+    pane.ms += 10;
+    pane.types(ESC);
+    assert!(pane.text().contains("use the old one"), "{}", pane.text());
+    assert!(pane.below.here());
+    pane.types(ESC);
+    assert_eq!(pane.stands(), (false, 0));
+}
+
+// [queue.person-answers]
+#[test]
+fn a_begun_answer_stays_when_its_question_goes_behind_somebodys_back() {
+    for next in [Vec::new(), vec![store()]] {
+        let mut pane = wrote(104, "my words");
+        pane.types(CTRL_Q);
+        assert!(!pane.below.here());
+        pane.set(next.clone());
+        assert!(pane.text().contains("my words"), "{}", pane.text());
+        assert!(pane.text().contains("Ctrl+Q open"), "{}", pane.text());
+        assert!(!pane.below.here() && pane.below.busy());
+        pane.wait();
+        pane.types(CTRL_Q);
+        pane.types("\x01\x01\x03");
+        assert_eq!(pane.copied(), "my words");
+        pane.types(ESC);
+        assert!(!pane.text().contains("my words"), "{}", pane.text());
+        assert_eq!(pane.text().contains("Which store"), !next.is_empty());
+    }
+    // Somebody looks at another question of the same session.
+    let mut pane = Pane::new(104, 39, vec![store(), long()]);
+    pane.types(CTRL_Q);
+    pane.types("my words");
+    pane.types(ESC);
+    pane.types(&DOWN.repeat(3));
+    assert!(pane.text().contains("Keep both"), "{}", pane.text());
+    pane.set(vec![long()]);
+    pane.wait();
+    assert!(pane.text().contains("my words"), "{}", pane.text());
+
+    // Whoever chooses another answer has given the words up.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.types(CTRL_Q);
+    pane.types("my words");
+    let asked = pane.click("Redis").unwrap();
+    pane.set(Vec::new());
+    pane.hears(&asked, HomeReply::Done);
+    assert_eq!(pane.stands(), (false, 0), "{}", pane.text());
+}
+
+// [queue.person-answers]
+#[test]
+fn a_window_that_is_low_for_a_moment_keeps_the_words_from_the_client() {
+    let mut pane = wrote(104, "my words");
+    pane.below.resize(104, LOWEST - 1, pane.ms);
+    pane.below.shown(pane.ms);
+    assert_eq!(pane.stands(), (false, 0));
+    let letter = Key::plain(Code::Char('x'));
+    for _ in 0..3 {
+        assert!(pane.below.listens(pane.ms));
+        assert!(pane.below.drops(letter, pane.ms));
+        pane.ms += HOLD - 1;
+    }
+    pane.wait();
+    assert!(!pane.below.drops(letter, pane.ms));
+    pane.below.resize(104, 39, pane.ms);
+    pane.below.shown(pane.ms);
+    assert!(pane.text().contains("my words"), "{}", pane.text());
+    // Whoever wrote nothing down here has only the client.
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.below.resize(104, LOWEST - 1, pane.ms);
+    assert!(!pane.below.drops(letter, pane.ms));
 }
 
 // [queue.person-answers]
@@ -832,6 +989,69 @@ fn a_click_is_a_whole_answer() {
     assert!(pane.below.here());
 }
 
+// [screen.guard]
+#[test]
+fn a_row_that_has_just_moved_on_the_terminal_takes_no_click() {
+    let mut moved = 0;
+    for (cols, rows) in [(156, 82), (104, 39), (80, 24), (60, 40)] {
+        for (first, label) in [(store(), "Postgres"), (long(), "Delete the archive")] {
+            let one = vec![first.clone()];
+            let two = vec![first, folders()];
+            for (was, is) in [(&one, &two), (&two, &one)] {
+                // The client has the rows above, so these end where the terminal ends.
+                let mut pane = Pane::new(cols, rows, was.clone());
+                let height = pane.stands().1;
+                pane.set(is.clone());
+                let now = pane.stands().1;
+                if now == height {
+                    continue;
+                }
+                moved += 1;
+                for (row, col) in (0..now).flat_map(|row| [(row, 6), (row, 30)]) {
+                    let mut pane = Pane::new(cols, rows, was.clone());
+                    pane.set(is.clone());
+                    pane.down((col, row), 10);
+                    pane.up((col, row), 80);
+                    assert!(!pane.below.here(), "{cols}x{rows} {row}: {}", pane.text());
+                }
+                pane.wait();
+                assert!(pane.click(label).is_some(), "{cols}x{rows}");
+            }
+        }
+    }
+    assert!(moved >= 8, "{moved}");
+}
+
+// [screen.guard] [queue.person-answers]
+#[test]
+fn a_click_on_a_question_that_has_only_just_come_leaves_the_keys_with_the_client() {
+    let samples = [
+        store(),
+        folders(),
+        long(),
+        text("What should it be called?"),
+    ];
+    for (cols, rows) in [(104, 39), (60, 24), (40, 30)] {
+        for need in &samples {
+            let height = Pane::new(cols, rows, vec![need.clone()]).stands().1;
+            for row in 0..height {
+                for col in (0..cols).step_by(7) {
+                    let mut pane = Pane::new(cols, rows, Vec::new());
+                    pane.set(vec![need.clone()]);
+                    pane.down((col, row), 10);
+                    pane.up((col, row), 80);
+                    assert!(!pane.below.here(), "{cols}x{rows} {col} {row}");
+                }
+            }
+            // A moment later it turns somebody to the question.
+            let mut pane = Pane::new(cols, rows, vec![need.clone()]);
+            let first = need.text.split(' ').next().unwrap();
+            assert_eq!(pane.click(first), None);
+            assert!(pane.below.here(), "{cols}x{rows}: {}", pane.text());
+        }
+    }
+}
+
 // [screen.tap]
 #[test]
 fn a_click_counts_when_the_button_goes_up() {
@@ -880,7 +1100,7 @@ fn a_click_counts_when_the_button_goes_up() {
     }
     let mut pane = pane();
     pane.down(on, 0);
-    pane.below.resize(104, 40);
+    pane.below.resize(104, 40, pane.ms);
     pane.below.shown(pane.ms);
     assert_eq!(pane.lifts(on, 2 * HOLD), None);
 }
@@ -1198,7 +1418,7 @@ fn a_press_ends_when_the_words_can_move() {
     };
     let size = |pane: &mut Pane| {
         pane.cols = 99;
-        pane.below.resize(99, 40);
+        pane.below.resize(99, 40, pane.ms);
     };
     let leave = |pane: &mut Pane| pane.below.leave();
     for moves in [&key as &dyn Fn(&mut Pane), &size, &leave] {
@@ -1213,6 +1433,99 @@ fn a_press_ends_when_the_words_can_move() {
         pane.down((col, row), 100);
         assert_eq!(pane.marked(), "");
     }
+}
+
+// [screen.select]
+#[test]
+fn a_still_pointer_selects_nothing_when_the_rows_move_under_it() {
+    // In a low window, the press itself makes room for the answers.
+    let grows = |rows: u16| {
+        let mut pane = Pane::new(82, rows, vec![folders()]);
+        pane.types(CTRL_Q);
+        pane.types("use the old one");
+        pane.types(CTRL_Q);
+        // The daemon has something new, so these are only the rows that the client can spare.
+        pane.set(vec![Need {
+            since: NOW,
+            ..folders()
+        }]);
+        let down = Input::Wheel {
+            by: 20,
+            col: 3,
+            row: 1,
+        };
+        pane.points(down, 100);
+        pane
+    };
+    let another = |cols: u16, rows: u16, was: &[Need]| {
+        let mut pane = Pane::new(cols, rows, was.to_vec());
+        pane.types(CTRL_Q);
+        pane.types("use the old one");
+        pane
+    };
+    let (one, two) = ([store()], [store(), folders()]);
+    let mut panes: Vec<_> = (LOWEST..=16).map(|rows| (grows(rows), None)).collect();
+    for (cols, rows) in [(104, 39), (80, 24), (60, 40)] {
+        panes.push((another(cols, rows, &one), Some(two.to_vec())));
+        panes.push((another(cols, rows, &two), Some(one.to_vec())));
+    }
+    let (mut pressed, mut brought) = (0, 0);
+    for (mut pane, then) in panes {
+        if !pane.text().contains("old one") {
+            continue;
+        }
+        let height = pane.stands().1;
+        let (col, row) = pane.find("old one");
+        pane.down((col, row), HOLD);
+        let moved = if let Some(then) = then {
+            pane.set(then);
+            &mut brought
+        } else {
+            &mut pressed
+        };
+        // These rows end where the terminal ends, and the hand is still.
+        let now = pane.stands().1;
+        *moved += u32::from(now != height);
+        pane.up((col, (row + now).saturating_sub(height)), 80);
+        assert_eq!(pane.marked(), "", "{height} {now}: {}", pane.text());
+        pane.types("X");
+        let field = pane.below.queue.field().unwrap();
+        assert_eq!(field.text(), "use the Xold one", "{height} {now}");
+    }
+    assert!(pressed > 0 && brought > 2, "{pressed} {brought}");
+}
+
+// [screen.select]
+#[test]
+fn a_quick_press_on_another_word_puts_the_cursor_there() {
+    let mut pane = wrote(104, "fix the upload");
+    let (fix, upload) = (pane.find("fix"), pane.find("upload"));
+    pane.down(fix, HOLD);
+    pane.up(fix, 60);
+    pane.down(upload, 200);
+    pane.up(upload, 60);
+    assert_eq!(pane.marked(), "");
+    pane.types("X");
+    assert!(pane.text().contains("fix the Xupload"), "{}", pane.text());
+}
+
+// [screen.select]
+#[test]
+fn a_wheel_that_turns_during_a_drag_does_not_end_it() {
+    let mut pane = wrote(104, "fix the upload");
+    let (col, row) = pane.find("upload");
+    let wheel = |pane: &mut Pane, by, col| pane.points(Input::Wheel { by, col, row }, 100);
+    pane.down((col, row), HOLD);
+    wheel(&mut pane, 1, col);
+    wheel(&mut pane, -1, col);
+    assert_eq!(pane.marked(), "");
+    pane.drag((col + 4, row), 100);
+    assert_eq!(pane.marked(), "uploa");
+    // The pointer went on, and nobody said so before the wheel turned.
+    wheel(&mut pane, 1, col + 2);
+    assert_eq!(pane.marked(), "upl");
+    pane.up((col + 2, row), 50);
+    assert_eq!(pane.marked(), "upl");
 }
 
 // [screen.select] [queue.answer-once]
@@ -1353,14 +1666,26 @@ fn step() -> impl Strategy<Value = Step> {
 
 proptest! {
     /// Whatever happens, the client keeps rows, the keys go to something that is on screen, and
-    /// an answer is for a question that this session asks.
+    /// an answer is for a question that this session asks. A click that sends anything is on a
+    /// row of the terminal that has shown the same words for a moment.
     #[test]
     fn any_input_leaves_a_whole_card(steps in prop::collection::vec(step(), 1..60)) {
         let samples = samples();
         let (mut cols, mut rows) = (104, 39);
         let mut pane = Pane::new(cols, rows, samples.clone());
         let mut asks: Vec<_> = samples.iter().map(super::version).collect();
+        // What each row of the terminal says, and since when.
+        let mut stood: HashMap<u16, (String, u64)> = HashMap::new();
+        let mut pressed = None;
         for step in steps {
+            let first = rows - pane.below.height();
+            if let Step::Tap(_, row) | Step::Press(_, row) = step {
+                pressed = Some((first + row, pane.ms));
+            }
+            let lifted = match step {
+                Step::Tap(_, row) | Step::Lift(_, row) => Some(first + row),
+                _ => None,
+            };
             let input = match step {
                 Step::Types(keys) => {
                     let mut inputs = Vec::new();
@@ -1381,7 +1706,7 @@ proptest! {
                 Step::Size(to_cols, to_rows) => {
                     (cols, rows) = (to_cols, to_rows);
                     pane.cols = cols;
-                    pane.below.resize(cols, rows);
+                    pane.below.resize(cols, rows, pane.ms);
                     None
                 }
                 Step::Needs(at) => {
@@ -1406,6 +1731,14 @@ proptest! {
                 }
             };
             let asked = input.and_then(|input| pane.below.input(input, pane.ms));
+            if let (Some(up), Some((down, at)), Some(_)) = (lifted, pressed, &asked) {
+                // In a narrow window, the blank row below an answer belongs to it.
+                let near = |row: u16| row.checked_sub(1).filter(|_| cols <= 50);
+                let on = [down, up].into_iter().flat_map(|row| [Some(row), near(row)]);
+                let still = |(_, since): &(String, u64)| since + HOLD <= at;
+                let on = on.flatten().filter_map(|row| stood.get(&row));
+                prop_assert!(on.clone().any(still), "{asked:?} at {at}: {:?}", on.collect::<Vec<_>>());
+            }
             match &asked {
                 None => {}
                 Some(HomeRequest::Answer { need, seen, .. }) => {
@@ -1426,11 +1759,18 @@ proptest! {
             prop_assert!(!pane.below.here() || height > 0);
             prop_assert_eq!(pane.below.print().len(), usize::from(height));
             prop_assert_eq!(pane.below.needs().count() > 0, height > 0 && !asks.is_empty());
-            for row in pane.below.print() {
+            stood.retain(|row, _| (rows - height..rows).contains(row));
+            for (at, row) in (rows - height..rows).zip(pane.below.print()) {
                 let mut screen = VtScreen::new(2, cols.into(), 0);
                 screen.feed(format!("{row}\x1b[2;1H").as_bytes());
                 let lines = screen.visible_lines();
                 prop_assert!(lines[1].trim().is_empty(), "{cols}: {row:?}");
+                // The highlight goes from row to row, and their words stay where they are.
+                let line = lines[0].trim_end().replace('▸', " ");
+                let same = stood.get(&at).is_some_and(|(was, _)| *was == line);
+                if !same {
+                    stood.insert(at, (line, pane.ms));
+                }
             }
             pane.below.shown(pane.ms);
         }

@@ -88,7 +88,6 @@ impl<W: Write> Docked<W> {
         looks: bool,
         now: Instant,
     ) -> io::Result<Fit> {
-        self.rows.tick(now_secs());
         self.rows.resize(whole.cols, whole.rows);
         self.look();
         let mut moved = false;
@@ -96,10 +95,10 @@ impl<W: Write> Docked<W> {
             self.late = None;
         } else {
             let resized = self.laid.is_some_and(|(size, _)| size != whole);
-            let late = now.saturating_duration_since(*self.late.get_or_insert(now));
+            let late = self.is_late(now);
             let rests = self.dock.free() && screen.frame_complete();
             // A terminal of another size has forgotten where the client's part ends.
-            if self.dock.between() && (resized || rests || late >= PATIENCE) {
+            if self.dock.between() && (resized || rests || late) {
                 let had_rows = self.has_rows();
                 let below = if looks { 0 } else { rows_below_cursor(screen) };
                 self.lay_out(whole, below);
@@ -110,14 +109,20 @@ impl<W: Write> Docked<W> {
         if now.saturating_duration_since(silent) >= SILENCE {
             self.dock.insist(&mut self.bytes);
         }
-        self.flush()?;
+        self.flush_at(now)?;
         let rows = whole.rows.saturating_sub(self.dock.rows()).max(1);
         let size = TermSize { rows, ..whole };
         Ok(Fit { size, moved })
     }
 
+    /// Whether the client has had its time to finish a frame.
+    fn is_late(&mut self, now: Instant) -> bool {
+        now.saturating_duration_since(*self.late.get_or_insert(now)) >= PATIENCE
+    }
+
     /// Takes the latest card.
     fn look(&mut self) {
+        self.rows.tick(now_secs());
         if let Some(card) = self.rows.card(self.card.version) {
             self.card = card;
             self.copied = self.rows.copied().or(self.copied.take());
@@ -150,6 +155,44 @@ impl<W: Write> Docked<W> {
         self.give_back()
     }
 
+    /// Also draws a card that has changed. Only [`Self::fit`] can give it more or fewer rows,
+    /// and a change of login can keep the session from there for minutes. Until then, the card
+    /// makes do with the rows that it has.
+    fn flush_at(&mut self, now: Instant) -> io::Result<()> {
+        self.look();
+        let lines = self.card.lines.len();
+        if let Some((_, rows)) = self.laid
+            && self.drawn != self.card.version
+            && (lines == rows || self.is_late(now))
+        {
+            let Card { lines, keys, .. } = &self.card;
+            self.dock.draw(lines, *keys, &mut self.bytes);
+            self.drawn = self.card.version;
+        }
+        // In the middle of a sequence of the client, the terminal would take it for a part of
+        // that.
+        if self.dock.between()
+            && let Some(text) = self.copied.take()
+        {
+            let copy = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text));
+            self.bytes.extend_from_slice(copy.as_bytes());
+        }
+        self.send()?;
+        if self.unflushed {
+            self.host.flush()?;
+            self.unflushed = false;
+        }
+        // Nobody can answer what they see only a part of.
+        if let Some((whole, rows)) = self.laid
+            && lines <= rows
+            && !self.dock.waits()
+        {
+            let above = self.has_rows().then(|| whole.rows - self.dock.rows());
+            self.rows.shown(self.drawn, above, self.dock.pixels());
+        }
+        Ok(())
+    }
+
     fn send(&mut self) -> io::Result<()> {
         if self.bytes.is_empty() {
             return Ok(());
@@ -178,36 +221,8 @@ impl<W: Write> Write for Docked<W> {
         Ok(output.len())
     }
 
-    /// Also draws a card that has changed, because a change of login can keep the session from
-    /// its next [`Docked::fit`] for a while.
     fn flush(&mut self) -> io::Result<()> {
-        self.look();
-        let laid = self.laid.filter(|(_, rows)| *rows == self.card.lines.len());
-        if laid.is_some() && self.drawn != self.card.version {
-            let Card { lines, keys, .. } = &self.card;
-            self.dock.draw(lines, *keys, &mut self.bytes);
-            self.drawn = self.card.version;
-        }
-        // In the middle of a sequence of the client, the terminal would take it for a part of
-        // that.
-        if self.dock.between()
-            && let Some(text) = self.copied.take()
-        {
-            let copy = format!("\x1b]52;c;{}\x1b\\", STANDARD.encode(text));
-            self.bytes.extend_from_slice(copy.as_bytes());
-        }
-        self.send()?;
-        if self.unflushed {
-            self.host.flush()?;
-            self.unflushed = false;
-        }
-        if let Some((whole, _)) = laid
-            && !self.dock.waits()
-        {
-            let above = self.has_rows().then(|| whole.rows - self.dock.rows());
-            self.rows.shown(self.drawn, above, self.dock.pixels());
-        }
-        Ok(())
+        self.flush_at(Instant::now())
     }
 }
 
@@ -215,8 +230,8 @@ impl<W: Write> Write for Docked<W> {
 mod tests {
     use super::*;
     use crate::below::tests::{PAUSE, answered, question};
-    use vapor_proto::below::Asks;
-    use vapor_proto::home::Given;
+    use vapor_proto::below::{Asks, part_of_form};
+    use vapor_proto::home::{Given, Need};
 
     const WHOLE: TermSize = TermSize { rows: 24, cols: 80 };
     const FOLDERS: [&str; 2] = ["The old builds", "The archive"];
@@ -263,8 +278,14 @@ mod tests {
         fn draw(&mut self, output: &str) -> String {
             self.client.feed(output.as_bytes());
             self.docked.write_all(output.as_bytes()).unwrap();
-            self.docked.flush().unwrap();
+            self.docked.flush_at(self.now).unwrap();
             self.arrives()
+        }
+
+        /// A change of login goes on for these milliseconds, in which the loop stands still.
+        fn switch(&mut self, later: u64) -> String {
+            self.now += Duration::from_millis(later);
+            self.draw("")
         }
 
         /// The session's loop comes around after this many milliseconds.
@@ -495,6 +516,100 @@ mod tests {
             let given = answered(requests.try_recv().ok());
             assert_eq!(given, Some(Given::One("1".into())));
         }
+    }
+
+    // [queue.first]
+    #[test]
+    fn a_question_of_another_height_shows_during_a_change_of_login() {
+        const LONG: &str = "A much longer answer that leaves no room for another one beside it";
+        let mut pane = Pane::new();
+        let mut requests = pane.rows.requests().unwrap();
+        pane.draw("Building");
+        pane.asks("long", [LONG, LONG]);
+        let above = usize::from(pane.turn(0).size.rows);
+        pane.arrives();
+        let client = |pane: &Pane| {
+            let rows = pane.terminal.visible_lines();
+            assert_eq!(rows[0], "Building");
+            assert!(rows[1..above].iter().all(String::is_empty), "{rows:#?}");
+        };
+
+        // Somebody answers it in Vapor, and another one comes. The loop would soon give the
+        // client its rows, so for a moment nothing flickers.
+        pane.asks("short", FOLDERS);
+        for later in [0, 200, 99] {
+            assert_eq!(pane.switch(later), "");
+        }
+        assert_ne!(pane.switch(1), "");
+        client(&pane);
+        assert!(!pane.text().contains(LONG) && pane.text().contains("The archive"));
+        assert!(pane.terminal.visible_lines()[23].contains("Later"));
+        // All of it is there, so it can have an answer.
+        assert_eq!(pane.shows(), ["short"]);
+        let (col, row) = pane.rows.find("The archive");
+        pane.key(format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m").as_bytes());
+        let given = answered(requests.try_recv().ok());
+        assert_eq!(given, Some(Given::One("1".into())));
+
+        // Nothing is left of the last one.
+        pane.rows.set(Asks::default());
+        pane.switch(0);
+        client(&pane);
+        assert!(
+            pane.terminal.visible_lines()[above..]
+                .iter()
+                .all(String::is_empty)
+        );
+        assert!(pane.shows().is_empty());
+        assert_eq!(pane.turn(0).size, WHOLE);
+
+        // One that needs more rows than there are shows its last ones, and gets no answer before
+        // the terminal has all of it.
+        pane.asks("short", FOLDERS);
+        let above = usize::from(pane.turn(0).size.rows);
+        pane.key(b"\x11");
+        pane.asks("long", [LONG, LONG]);
+        pane.switch(0);
+        pane.switch(300);
+        let rows = pane.terminal.visible_lines();
+        assert_eq!(rows[0], "Building");
+        assert!(rows[1..above].iter().all(String::is_empty), "{rows:#?}");
+        assert!(rows[23].contains("Later") && !pane.text().contains("The archive"));
+        pane.key(b"\r");
+        assert!(requests.try_recv().is_err());
+        assert_eq!(pane.shows(), ["short"]);
+        assert!(usize::from(pane.turn(0).size.rows) < above);
+        assert_eq!(pane.shows(), ["long"]);
+        pane.key(b"\r");
+        assert!(answered(requests.try_recv().ok()).is_some());
+    }
+
+    // [queue.next]
+    #[test]
+    fn the_wait_for_a_forms_next_question_ends_during_a_change_of_login() {
+        let mut pane = Pane::new();
+        let part = Need {
+            text: format!("{}\nWhich folder may I remove?", part_of_form(1, 2)),
+            seen: "question-1".into(),
+            ..question("part", &FOLDERS)
+        };
+        pane.rows.set(Asks {
+            needs: vec![part],
+            ..Asks::default()
+        });
+        pane.turn(0);
+        // It is answered long before the time that it is when the terminal gets the next bytes.
+        pane.rows.tick(1);
+        pane.key(b"\x11");
+        pane.draw("");
+        pane.rows.tick(1);
+        pane.key(b"\r");
+        assert!(pane.rows.here());
+        pane.rows.set(Asks::default());
+        pane.switch(0);
+        assert!(!pane.rows.here());
+        pane.switch(300);
+        assert_eq!(pane.text().trim_end(), "");
     }
 
     // [screen.select]

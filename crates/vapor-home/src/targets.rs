@@ -117,6 +117,9 @@ impl Seen {
 #[derive(Debug, Default)]
 pub struct Targets {
     rows: Vec<Seen>,
+    /// The row of the terminal that the frame begins in. The rows below a session end where the
+    /// terminal ends, so all of them move when their number changes.
+    pub(crate) top: u16,
     pending: bool,
     /// The row that Enter is about.
     target: usize,
@@ -147,7 +150,8 @@ impl Targets {
     /// Returns what it knew about the frame before this one.
     pub(crate) fn prepare(&mut self, frame: &Frame, by_daemon: bool) -> Self {
         let target = frame.target().unwrap_or(0);
-        let place = |row: &Row| (row.margins.from, row.y);
+        let top = self.top;
+        let place = |row: &Row| (row.margins.from, top + row.y);
         let (x, y) = frame.rows.get(target).map_or((0, 0), place);
         let before: HashMap<_, _> = self.rows.iter().map(|s| ((s.item(), s.nth), s)).collect();
         let mut counts = HashMap::new();
@@ -192,6 +196,7 @@ impl Targets {
         }
         let next = Self {
             rows,
+            top,
             pending: true,
             target,
             whole: frame.whole,

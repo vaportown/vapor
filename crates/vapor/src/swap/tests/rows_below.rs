@@ -88,6 +88,37 @@ fn a_question_has_its_rows_until_the_session_ends() {
     assert!(text.contains(&format!("It has {rows} 80.")), "{text}");
 }
 
+/// `vapor claude -p "Sum it up" >report` has the terminal for its input only. The session has a
+/// program of its own here, so that this one keeps its output.
+// [queue.first]
+#[test]
+fn a_question_never_stands_in_a_report() {
+    const FOLDER: &str = "VAPOR_TEST_WRITES_A_REPORT";
+    if let Some(dir) = std::env::var_os(FOLDER).map(PathBuf::from) {
+        let (runner, _) = session(&dir, "printf 'All done.'\nsleep 0.1\n");
+        runner.run_interactive().expect("session runs");
+        return;
+    }
+    let dir = unique_temp_dir("question-report");
+    let size = PtySize {
+        rows: WHOLE.rows,
+        cols: WHOLE.cols,
+        ..PtySize::default()
+    };
+    let terminal = native_pty_system().openpty(size).unwrap();
+    let mut program = CommandBuilder::new("/bin/sh");
+    program.args(["-c", "exec \"$0\" \"$1\" --exact >report 2>&1"]);
+    program.arg(std::env::current_exe().unwrap());
+    program.arg("swap::tests::rows_below::a_question_never_stands_in_a_report");
+    program.env(FOLDER, dir.as_os_str());
+    program.cwd(dir.as_os_str());
+    let ended = terminal.slave.spawn_command(program).unwrap().wait();
+    let report = fs::read_to_string(dir.join("report")).unwrap();
+    assert!(ended.unwrap().success(), "{report}");
+    assert!(report.contains("All done."), "{report}");
+    assert!(!report.contains("Which folder may I remove?"), "{report}");
+}
+
 #[test]
 fn a_client_draws_again_when_the_terminal_has_moved_its_picture() {
     // The question gets longer in the moment in which the terminal gets more rows, so the

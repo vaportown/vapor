@@ -2333,6 +2333,7 @@ impl Part for Queue {
                     .push_front((std::mem::take(&mut self.from), field));
             }
         }
+        let answered: Vec<_> = self.sent.iter().map(|sent| sent.version.clone()).collect();
         self.sent.retain_mut(|sent| {
             if needs.iter().any(|n| is(n, &sent.version)) {
                 return true;
@@ -2354,6 +2355,21 @@ impl Part for Queue {
             }
             false
         });
+        // Below a session, the client has the keys most of the time. Whoever left a begun answer
+        // there comes back to it, also without its question.
+        if self.below {
+            let gone = |v: &&(String, String)| {
+                !needs.iter().any(|need| is(need, v)) && !answered.contains(v)
+            };
+            let mut gone: Vec<_> = self.written.keys().filter(gone).cloned().collect();
+            gone.sort();
+            for version in gone {
+                let field = self.written.remove(&version).unwrap_or_default();
+                if !field.is_empty() {
+                    self.finished.push_back(("Question".into(), field));
+                }
+            }
+        }
         self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
         if self.finished().is_some() {
             return;

@@ -158,7 +158,7 @@ impl Rows {
         let mut state = self.state();
         if state.size != (cols, rows) {
             state.size = (cols, rows);
-            state.card.resize(cols, rows);
+            state.card.resize(cols, rows, ms);
             state.open(ms);
             state.version += 1;
         }
@@ -430,8 +430,11 @@ impl State {
                 // A drag can go on above the card. A button that goes up there clicks on nothing,
                 // so the card only hears that it is no longer down.
                 let off = at.up && here == Side::Client;
+                // The card counts from its own first row, also before the terminal shows that it
+                // has more of them.
+                let top = self.size.1.saturating_sub(self.card.height());
                 let at = Pointer {
-                    row: row.saturating_sub(above).max(1),
+                    row: row.saturating_sub(top).max(1),
                     col: at.col.saturating_sub(1) / width + 1,
                     button: if off { 35 } else { at.button },
                     up: at.up && !off,
