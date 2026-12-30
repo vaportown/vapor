@@ -65,12 +65,11 @@ fn answered_by(
     pty.provider = client;
     pty.resize(size);
     pty.draw(b"\x1b[?1049h");
-    let mut keys = |happens: &dyn Fn(&mut LivePty)| {
+    let mut keys = |happens: &dyn Fn(&mut LivePty), passes: &[bool]| {
         happens(&mut pty);
         let confirmed = || link.shown().1.is_some_and(|took| took.pressed);
         let before = confirmed();
-        // The session looks at a frame while the client draws, and again once nothing moves.
-        for moves in [true, false] {
+        for &moves in passes {
             let at = Instant::now();
             pty.last_change = if moves {
                 at + Duration::from_secs(60)
@@ -96,24 +95,29 @@ fn answered_by(
         }
         std::mem::take(&mut *written.0.lock().unwrap())
     };
+    // The session looks at a frame while the client draws, and again once nothing moves.
+    let both = &[true, false][..];
     let first = |pty: &mut LivePty| pty.draw(ask.as_bytes());
-    assert_eq!(keys(&first), b"");
+    assert_eq!(keys(&first, both), b"");
     let id = link.shown().0.unwrap().id;
     link.receive(Answer {
         id,
         value: Value::Choice(2),
         issued_ms: continuous_millis().unwrap(),
     });
-    assert_eq!(keys(&first), b"\x1b[B");
+    assert_eq!(keys(&first, both), b"\x1b[B");
     if sent {
-        assert_eq!(keys(&|pty| pty.draw(below(ask).as_bytes())), b"\r");
+        assert_eq!(keys(&|pty| pty.draw(below(ask).as_bytes()), both), b"\r");
+        assert_eq!(keys(&next, both), b"");
+    } else {
+        // The session sees this frame only once nothing moves, so a look can start at it.
+        assert_eq!(keys(&next, &[false]), b"");
     }
-    assert_eq!(keys(&next), b"");
     let receipt = link.shown().1.map(|took| {
         assert_eq!(took.id, id);
         took.pressed
     });
-    assert_eq!(keys(&next), b"");
+    assert_eq!(keys(&next, both), b"");
     (receipt, link.shown().0.is_some())
 }
 
@@ -184,9 +188,18 @@ fn an_interruption_confirms_no_answer() {
         let (at, view) = (pty.started, ScreenView::read(pty));
         let answerer = FolderAnswerer::new(true, vec!["/work/project".into()], at, Pace::default());
         pty.fit_folder(at, &view, &answerer, true, None);
+    };
+    let with_a_look = |pty: &mut LivePty| {
+        looks(pty);
         assert!(pty.looks.folder());
     };
-    assert_eq!(after(&looks), (Some(false), false));
+    assert_eq!(after(&with_a_look), (Some(false), false));
+    // The window gets another size at that moment.
+    let with_both = |pty: &mut LivePty| {
+        looks(pty);
+        pty.look_ends(pty.started);
+    };
+    assert_eq!(after(&with_both), (Some(false), false));
 }
 
 // [queue.answer-once] On the way to the choice, nothing has been answered.

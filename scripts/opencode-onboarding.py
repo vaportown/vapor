@@ -148,6 +148,8 @@ def replay_openrouter(unit, env, home):
         args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
                 "command::opencode::broker::tests::standalone_openrouter"]
         interact(args, paid, project, width, [
+            (b"number or search", b"mistralai/mistral-5-flash\r"),
+            (b"exact match exceeds the default price filter", b""),
             (b"vapor opencode --model", b""), (b"mistralai/mistral-5-flash", b""),
             (b"edits, commands, and web access", b""), (b"24 model steps", b""),
             (b"start in this folder", b"\r"),
@@ -268,8 +270,11 @@ def replay(vapor, opencode, home, unit):
     state = json.loads(agent("status", "--json").stdout)
     require(state["installed"] and state["suggested"] == before["suggested"]
             and all(set(item) == {"id", "name"} for item in state["suggested"])
-            and len({item["id"] for item in state["suggested"]}) == len(state["suggested"]) == 10
-            and all(item["id"] != "deepseek/deepseek-v4.1-flash-1214" for item in state["suggested"])
+            and [item["id"] for item in state["suggested"]] == [
+                "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4", "mistralai/mistral-5-flash",
+                "qwen/qwen4-35b-a3b", "z-ai/glm-5.3-flash", "xiaomi/mimo-v2.6-pro",
+                "meta/muse-glimmer-1.5",
+            ]
             and {"id": "meta/muse-glimmer-1.5", "name": "Muse Glimmer 1.5"} in state["suggested"],
             "Unexpected suggested models")
     both_sources(agent("status").stdout)

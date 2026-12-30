@@ -2,6 +2,13 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.23 (prerelease)
+
+- **Copy text from the screen.** Drag over an answer, a mission, a row of a list, or the keys under `?`. Vapor copies the words when you let go, and a command or path that needed several rows arrives as one line. Rex and other terminals that let programs set the clipboard take the copy. In any terminal, Ctrl+Y puts it into one of Vapor's inputs. A click counts when the button goes up, so you can slide off a button that you didn't mean.
+- **Copy and paste in the Mac window as in other apps.** Drag to select there, and Command+C, Command+X, Command+A, and Command+Z work in every input. What you copy or cut reaches the clipboard of your Mac. This needs [Vapor.app](docs/mac-app.md) built from this version.
+- **Answer Claude Code's question on Home, however long it waits.** After 270 seconds, Claude Code asks the question again in its own pane. Home used to show only a short report then, so you had to open the session. Now it keeps the question and a button for each choice. You still open the session for several questions in one dialog, a question that takes more than one answer, or a dialog that is taller than the terminal. If a question is open when you update, answer it in the session. The session moves to 0.8.23 once that turn is done.
+- **Start a mission's worker while Vapor is busy.** Right before a worker's pane opens, Vapor checks that the mission may still start it. While Vapor was saving a lot, that check could run out of time. It now goes ahead of most writes that are waiting. A single write of more than five seconds can still hold it up.
+
 ## 0.8.22 (prerelease)
 
 - **Select and edit text in every input.** Drag over your prompt, a reply, or the search, or press Shift with an arrow key. Ctrl+C copies, Ctrl+X cuts, and Ctrl+Y puts back what you cut. Ctrl+A goes to the start of the line, and a second Ctrl+A selects everything. Ctrl+K cuts to the end of the line and puts the text on your clipboard. Rex and other terminals that let programs set the clipboard take what you copy or cut. In [Vapor.app](docs/mac-app.md), dragging doesn't select yet, and a copy stays inside Vapor, where Ctrl+Y puts it into any input.

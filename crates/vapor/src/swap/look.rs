@@ -78,6 +78,11 @@ impl Looks {
         matches!(self.on, Some(Look::Folder { .. }))
     }
 
+    /// Whether this is about a request for permission.
+    pub(super) const fn request(&self) -> bool {
+        matches!(self.on, Some(Look::Large { .. }))
+    }
+
     /// Whether the approver has to wait for a better view of the request.
     pub(super) const fn awaited(&self) -> bool {
         self.awaited
@@ -86,7 +91,7 @@ impl Looks {
     /// All of the request whose `menu` the pane shows only in part.
     pub(super) fn whole(&self, menu: &ApprovalRequest) -> Option<ApprovalRequest> {
         let (part, whole) = self.read.as_ref()?;
-        if matches!(self.on, Some(Look::Large { .. })) || !part.same_menu(menu) {
+        if self.request() || !part.same_menu(menu) {
             return None;
         }
         let mut whole = whole.clone()?;

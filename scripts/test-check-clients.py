@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 """Run check-clients.py over made-up clients: what it must find, and what it must keep to itself."""
-import contextlib, dataclasses, importlib.util, io, json, os, pathlib, sys, tempfile
+import contextlib, dataclasses, importlib.util, io, json, os, pathlib, signal, socket, sys, tempfile, time
 
 spec = importlib.util.spec_from_file_location("check", pathlib.Path(__file__).resolve().with_name("check-clients.py"))
 check = sys.modules["check"] = importlib.util.module_from_spec(spec)
@@ -27,8 +27,12 @@ assert check.parts("of the") == ["of the"] and check.parts("ok") == check.parts(
 # Every reader is there, and Vapor passes what this check starts a client with.
 for reader in check.READERS:
     assert (check.CRATES / reader).exists(), f"{reader} is gone. Name the code that took its place in check-clients.py."
+for client in check.CLIENTS.values():
+    for dialog in client.dialogs.values():
+        assert (check.CRATES / dialog.reader).exists(), f"{dialog.reader} is gone. Name the reader that took its place in check-clients.py."
+sources = list(check.sources())
 for key, client in check.CLIENTS.items():
-    passed = {text for _, found, about in check.sources() if key in about for _, text in found}
+    passed = {text for _, found, about in sources if key in about for _, text in found}
     unknown = {*" ".join(client.commands).split(), *(word for word in client.start if word.startswith("--"))} - passed
     assert not unknown, f"Vapor doesn't pass {unknown} to {client.name}"
 
@@ -52,9 +56,38 @@ read -rn 1 -t 1 # A Mac can lose what a program writes right before it ends.
 """
 
 
+# In a session it writes what our reader would find. For three of the dialogs it needs an answer of the service.
+# It draws nothing without what keeps the real one on this machine, or in its home, where the real one asks something else.
+# Like the real one it loses what is typed too early, and what is typed into the question about a folder.
+# The first session of all ends at once, so its dialog needs the second attempt.
+SESSION = """#!/bin/bash
+[ -e "$HOME/../began" ] || { touch "$HOME/../began"; exit; }
+[ "$ANTHROPIC_AUTH_TOKEN$CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC$CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL" = sample11 ] || exit
+grep -q '"disableDeepLinkRegistration": "disable"' "$CLAUDE_CONFIG_DIR/settings.json" && [ "$HOME" != "$PWD" ] || exit
+grep -q '"hasCompletedOnboarding": true' "$CLAUDE_CONFIG_DIR/.claude.json" && [ "$*" = "--permission-mode default" ] || exit
+grep -q 'Accepted": false' "$CLAUDE_CONFIG_DIR/.claude.json" && echo "folder $PWD" && read -r typed && exit
+[ -e "$HOME/../moves" ] && while sleep 0.02; do echo -n .; done &
+stty -icanon min 0 time 3
+[ "$(head -c 1)" ] && exit
+stty icanon
+echo ❯
+read -r typed
+answer=$(curl -s -d '{}' "$ANTHROPIC_BASE_URL/v1/messages?beta=true")
+case $typed in
+  "Ask me") [[ $answer = *AskUserQuestion*"Which parser should stay"* ]] && echo "question Old | New" ;;
+  Write) [[ $answer = *Write*"$PWD/notes"* ]] && echo "request Edit Create file: notes" ;;
+  /config)
+    curl -s "${ANTHROPIC_BASE_URL%/*}/PRIVATE"
+    curl -s -d '{}' "${ANTHROPIC_BASE_URL%/*}/PRIVATE/v1/messages"
+    [[ $answer = *Done.* ]] && echo "panel Settings too" && sleep 0.5 && exit ;;
+  /help) printf '\\npanel Help\\n' ;;
+esac
+read -r typed
+"""
+
 with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
-    folder = pathlib.Path(folder)
-    check.CRATES = folder / "crates"
+    folder = pathlib.Path(folder).resolve()
+    check.CRATES, dialogs = folder / "crates", check.CLIENTS["claude"].dialogs
     reader = check.CRATES / "vapor-vt/src/claude.rs"
     reader.parent.mkdir(parents=True)
     reader.write_text('const A: &[&str] = &["press enter to continue, or say", "Say what to do", "never seen in it", "ultracode",\n    "--model", "--effort", "--quiet", "--other"];\n')
@@ -63,7 +96,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
     check.LAST.write_text(json.dumps({key: {"version": "1.0.0"} for key in check.CLIENTS}))
     check.CLIENTS["claude"] = dataclasses.replace(
         check.CLIENTS["claude"], newest=f"mkdir -p ~/.local/bin && cp {folder}/new ~/.local/bin/claude",
-        given=f"mkdir -p ~/.local/bin && cp {folder}/old ~/.local/bin/claude # {{version}}", start=["--model", "opus"])
+        given=f"mkdir -p ~/.local/bin && cp {folder}/old ~/.local/bin/claude # {{version}}", start=["--model", "opus"], dialogs={})
     check.install.__defaults__ = ((0,),)
     said = io.StringIO()
 
@@ -95,6 +128,58 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
                       "the refusal": client("1.0.0", refusal="error: what is"), "the first start": client("1.0.0", second="Welcome")}.items():
         assert ("check", what) in lacks(old)["gone"], what
 
+    # A session of the newest one, with a reader that repeats what it gets.
+    home = folder / "home"
+    (home / ".local/bin").mkdir(parents=True)
+    (home / ".local/bin/claude").write_text(SESSION)
+    (home / ".local/bin/claude").chmod(0o755)
+    check.PAUSE, check.QUIET, check.READ = 0.1, 0.1, ["sh", "-c", "cat; echo PRIVATE >&2"]
+    drawn = "the question about a folder", "a question of its own", "a request to write a file", "a panel"
+    check.CLIENTS["claude"].dialogs.update({name: dialogs[name] for name in drawn})
+    check.opens.__defaults__ = (10,)
+    # The service runs in a process of its own, so its log is only seen in the file.
+    with open(folder / "log", "w+") as log, contextlib.redirect_stdout(said):
+        kept = os.dup(2)
+        os.dup2(log.fileno(), 2)
+        try:
+            assert check.unread(home) == [("dialog", "a panel")], "it draws the others, and its title is another one"
+        finally:
+            os.dup2(kept, 2)
+            os.close(kept)
+        log.seek(0)
+        assert log.read().count("PRIVATE") == 1, "only what the reader says while it is built"
+    assert "find 3 of 4 dialogs" in said.getvalue(), said.getvalue()
+    check.READ = ["cat"]
+    check.CLIENTS["claude"].dialogs.clear()
+    check.CLIENTS["claude"].dialogs["a panel"] = dataclasses.replace(dialogs["a panel"], typed="/help", found="panel Help")
+    (home / "moves").touch()
+    check.opens.__defaults__, check.QUIET = (3,), 2  # A busy machine can stop what moves for a moment.
+    with contextlib.redirect_stdout(said):
+        assert check.unread(home) == [], "it is there while something moves"
+    check.QUIET = 0.1
+    told, tells = os.pipe()
+    if not (stopped := os.fork()):
+        check.opens = lambda home, name, port: os.write(tells, b"%d" % port) and signal.pause()
+        os._exit(bool(check.unread(home)))
+    os.close(tells)
+    port, until = int(os.read(told, 9)), time.monotonic() + 20
+    os.kill(stopped, signal.SIGTERM)
+    while socket.socket().connect_ex(("127.0.0.1", port)) == 0:
+        assert time.monotonic() < until, "its service stays when somebody stops the check"
+        time.sleep(0.1)
+    os.waitpid(stopped, 0)
+    check.opens.__defaults__ = (0,)
+    for read, what in {"false": "our readers", "/no/such/cargo": "our readers", "true": "the dialogs"}.items():
+        check.READ = [read]
+        with contextlib.redirect_stderr(io.StringIO()):
+            found = lacks()
+        assert found["version"] == "1.0.1" and found["gone"] == [("check", what)], (read, found)
+        assert check.missing({"Linux": {key: found if key == "claude" else {"gone": []} for key in check.CLIENTS}})["claude"], "it's told"
+    lost = {"version": "1.0.1", "words": [], "gone": [["dialog", "a panel"], ["dialog", "something else"]]}
+    gone = check.missing({"Linux": {key: lost if key == "claude" else {"gone": []} for key in check.CLIENTS}})
+    assert gone["claude"] == {("dialog", "a panel"): ["Linux"]}, gone
+    assert '- `` "a panel" `` at `crates/vapor-vt/src/panel.rs`' in check.report({"Linux": {"claude": lost}}, gone)
+
     # Words count as gone when no system kept them, and a single word only when both had it.
     nothing = {key: {"version": "1.0.0", "words": [], "gone": []} for key in check.CLIENTS}
     for what, linux, mac, expected in (
@@ -111,8 +196,14 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
              "a lie": {"version": "1.0.1 `rm`", "words": ["@somebody"], "gone": [("word", "@somebody"), ("word", "Something else"), ("made up", ""), ("option", "--other")]}}
     for system, found in files.items():
         (folder / system).write_text(json.dumps({"system": system if system in check.SYSTEMS else "Linux", **nothing, "claude": found}))
+    (folder / "nor here").write_text(json.dumps({"system": "Darwin", **nothing}))
     (folder / "bin").mkdir()
-    (folder / "bin/gh").write_text(f'#!/bin/bash\n[ "$2" = list ] && exec cat {folder}/issues\n(echo "$@"; cat) >>{folder}/calls\n')
+    (folder / "bin/gh").write_text(f"""#!/bin/bash
+# GitHub finds no issue of this app by "--app github-actions".
+[ "$2" = list ] && exec cat $([[ "$*" = *"--author github-actions[bot]"* ]] && echo {folder}/issues || echo {folder}/none)
+(echo "$@"; cat) >>{folder}/calls
+""")
+    (folder / "none").write_text("[]")
     (folder / "bin/gh").chmod(0o755)
     os.environ |= {"PATH": f"{folder}/bin:{os.environ['PATH']}", "GITHUB_STEP_SUMMARY": f"{folder}/summary"}
     os.environ.pop("TELL", None)
@@ -129,7 +220,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
     assert not calls and "## Claude Code 1.0.1" in summary and '"press enter to continue, or say" `` at `crates/vapor-vt/src/claude.rs:1`' in summary, summary
     assert summary.count("only on macOS") == 1 and '"claude": {"version": "1.0.1"}' in summary and said.getvalue().endswith(summary), summary
     os.environ["TELL"] = "yes"
-    assert tells("nothing", fails=0) == ("Nothing is missing.\n", ""), "there is nothing to tell"
+    assert tells("nothing", "nor here", fails=0) == ("Nothing is missing.\n", ""), "there is nothing to tell or close"
     _, calls = tells("Linux", "Darwin")
     head, _, body = calls.partition("\n")
     assert head == f"issue create --title {check.TITLE} --body-file -" and body.startswith(summary), calls
@@ -139,6 +230,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
     assert not tells("Linux", "Darwin", issues=[by["github-actions"]])[1], "a comment has told it"
     assert tells("Linux", "Darwin", issues=[by["somebody"]])[1].startswith("issue comment 7 --body-file -\n"), "somebody else's comment doesn't count"
     assert tells("Linux", issues=[issue])[1].startswith("issue comment 7"), "something else is told again"
+    since = issue | {"comments": [{"author": {"login": "github-actions"}, "body": "Something else is missing."}]}
+    assert tells("Linux", "Darwin", issues=[since])[1].startswith("issue comment 7"), "what was found in between is told again"
+    another = issue | {"number": 8, "title": "Something else"}
+    assert tells("nothing", "nor here", issues=[another, issue], fails=0)[1].startswith("issue close 7"), "so the same can be told again"
+    assert not tells("nothing", issues=[issue], fails=0)[1], "the other system may lack it"
     lie = tells("a lie")[1]
     assert "--other" in lie and not any(text in lie for text in ("@somebody", "Something else", "made up", "`rm`")), lie
     assert "PRIVATE" not in said.getvalue() + json.dumps(results) + body, "what a client writes stays here"
