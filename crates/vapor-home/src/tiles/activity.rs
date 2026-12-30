@@ -71,7 +71,7 @@ impl<'a> Activity<'a> {
             && !std::ptr::eq(*m, *last)
             && room > 2
         {
-            rows.push(one_row(m, Tone::Text));
+            rows.push(one_row(m, width, Tone::Text));
         }
         // A single example identifies the group without replaying the output.
         if room > 1 || important.is_some() {
@@ -169,14 +169,14 @@ pub(crate) fn inline(
         ("Thinking", active.thinking.map(|m| m.text.as_str())),
     ] {
         if let Some(text) = source.filter(|s| !s.is_empty()) {
-            let text = cut(
-                &plain(text).split_whitespace().collect::<Vec<_>>().join(" "),
-                width.saturating_sub(label.len() + 2),
-            );
-            rows.push(row(vec![
-                Piece::new(Tone::Dim, format!("{label}  ")),
-                Piece::new(Tone::Text, text),
-            ]));
+            let room = width.saturating_sub(label.len() + 2);
+            // The row keeps its place even when only its label fits.
+            let mut line = prose(text, room, 1, Tone::Text)
+                .pop()
+                .unwrap_or_else(|| row(Vec::new()));
+            line.left
+                .insert(0, Piece::new(Tone::Dim, cut(&format!("{label}  "), width)));
+            rows.push(line);
         }
     }
     let local = needs_excerpt(session) && (active.answer.is_some() || active.update.is_some());

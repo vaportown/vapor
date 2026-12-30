@@ -416,6 +416,26 @@ pub fn rough() -> Home {
     home
 }
 
+/// One short session for looking at an answer in the terminal and menu bar.
+pub fn markdown() -> Home {
+    let day = rough();
+    let mut session = day.session("s5").unwrap().clone();
+    session.title = "Release".into();
+    session.summary = "Drafted **release notes** for `2.4` with nine fixes.".into();
+    let mut recent = day.recent("s5").unwrap().clone();
+    for moment in &mut recent.moments {
+        moment.text = moment.text.replace(
+            "https://example.com/vapor/pull/",
+            "https://github.com/demo/vapor/pull/",
+        );
+    }
+    Home {
+        sessions: vec![session],
+        recent: vec![recent],
+        ..quiet()
+    }
+}
+
 /// A day on which nothing runs and there is usage to spare.
 pub fn quiet() -> Home {
     // Most tests begin with this day, and its usage curves take a while to work out.

@@ -103,6 +103,7 @@ const PARTS: [(Which, &[Does]); 5] = [
             ("/", "/", "find a session"),
             ("→", "→", "chapters or next"),
             ("↵", "Enter", "read and reply"),
+            ("^P", "Ctrl+P", "links in the reader"),
         ],
     ),
     (Which::Missions, &[("↵", "Enter", "details and actions")]),

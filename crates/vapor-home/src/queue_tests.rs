@@ -90,6 +90,30 @@ fn keys() -> Need {
     }
 }
 
+// [queue.unsure] A review can ask for approval. Never hide what it covers.
+#[test]
+fn review_requests_that_need_care_keep_the_exact_command() {
+    let text = "Approve [release](build-prod) for **Tuesday**?";
+    for (care, unchecked) in [(true, false), (false, true), (false, false)] {
+        let need = Need {
+            kind: NeedKind::Review,
+            care,
+            unchecked,
+            text: text.into(),
+            detail: Some(text.into()),
+            ..keys()
+        };
+        let expected = if care || unchecked {
+            text
+        } else {
+            "Approve release for Tuesday?"
+        };
+        for rows in [request_rows(&need, 80), details(&need, 80, Tone::Dim)] {
+            assert_eq!(rows[0].text(), expected);
+        }
+    }
+}
+
 fn store() -> Need {
     let text = "Which store should hold the counters?";
     let reply = Reply::One {
@@ -1286,7 +1310,7 @@ fn notification_context_can_point_out_a_decision_but_cannot_offer_an_answer() {
         assert!(!preview(&home).contains("Possible question"));
     }
     home.recent[0].moments[0].text = format!("{question}\n> {question}");
-    assert!(preview(&home).contains(&format!("> {question}")));
+    assert!(preview(&home).contains(&format!("│ {question}")));
     home.recent[0].moments[0].text = message;
     home.needs[0].text = vapor_proto::CLIENT_QUESTION.into();
     assert!(preview(&home).contains("Possible question"));
@@ -4916,7 +4940,7 @@ fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
     use crate::layout::Region;
 
     let checks: String = (1..=6)
-        .map(|n| format!("[Region {n}](https://example.org/checks/dns/{n}/report) verified. "))
+        .map(|n| format!("[Region {n} DNS propagation](https://example.org/checks/dns/{n}/report) verified.\n"))
         .collect();
     let finished = finished_mission(&format!("{checks}Monitoring stopped."));
     for cols in [40, 60, 80, 122, 218, 219] {
@@ -4924,7 +4948,7 @@ fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
         let region = if cols >= 219 {
             Region::Side
         } else {
-            assert!(on_screen(screen.frame()).contains("Show"));
+            assert!(on_screen(screen.frame()).contains("Show"), "{cols}");
             assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
             Region::Main
         };
@@ -4934,9 +4958,29 @@ fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
             .flat_map(|row| &row.spots)
             .map(|s| says(&s.what))
             .collect();
-        // A link can wrap in the middle of a word.
-        let all = finished.text.replace([' ', '\n'], "");
-        assert!(text.replace(' ', "").contains(&all), "{cols}: {text}");
+        // Every word and destination survives, even across a line break.
+        let expected: String = (1..=6)
+            .map(|n| format!("Region{n}DNSpropagationverified."))
+            .collect();
+        assert!(
+            text.replace(' ', "")
+                .contains(&(expected + "Monitoringstopped.")),
+            "{cols}: {text}"
+        );
+        assert!(!text.contains("https://"), "{cols}: {text}");
+        for n in 1..=6 {
+            let url = format!("https://example.org/checks/dns/{n}/report");
+            assert!(
+                frame
+                    .rows
+                    .iter()
+                    .filter(|row| row.region == region)
+                    .flat_map(|row| &row.spots)
+                    .filter_map(|s| s.tap.as_ref().and_then(markdown::WebLink::from_tap))
+                    .any(|link| link.as_str() == url),
+                "{cols}: {url}"
+            );
+        }
         for choice in ["Archive", "Keep paused"] {
             assert!(place(frame, choice).is_some(), "{cols}: {text}");
         }

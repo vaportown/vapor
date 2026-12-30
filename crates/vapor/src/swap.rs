@@ -4007,6 +4007,22 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         Some(TermSize { rows, ..whole })
     }
 
+    /// Record the new layout. Only a change in the rows reserved for a question
+    /// can resize the client without changing the panel's window.
+    fn client_resized(&self, whole: TermSize, fit: dock::Fit, input: &InputProgress) -> bool {
+        let old = self.size.replace(fit.size);
+        let below = self
+            .rows_below
+            .replace(whole.rows.saturating_sub(fit.size.rows));
+        if old == fit.size {
+            return false;
+        }
+        if !fit.moved && old.cols == whole.cols && old.rows.checked_add(below) == Some(whole.rows) {
+            input.panel_rows(old, fit.size.rows);
+        }
+        true
+    }
+
     /// Takes over the client an earlier copy of Vapor in this process handed over.
     fn adopt_handed(
         &self,
@@ -4631,12 +4647,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 last_resize_check = Instant::now();
                 if let Some(whole) = self.size_source.as_ref().and_then(|source| source()) {
                     let looks = active.looks.on();
-                    let dock::Fit { size, moved } = host_out
+                    let fit = host_out
                         .fit(whole, &active.screen, looks, last_resize_check)
                         .map_err(|e| format!("failed to write host output: {e}"))?;
-                    self.rows_below.set(whole.rows.saturating_sub(size.rows));
-                    if size != self.size.get() {
-                        self.size.set(size);
+                    let size = fit.size;
+                    if self.client_resized(whole, fit, &router.input) {
                         // The host's own resize makes the client redraw; no nudge is owed.
                         active.redraw_restore = None;
                         approver.withdraw_offer();
@@ -4647,7 +4662,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         }
                         // A new size invalidates even an identical-looking menu.
                         view = ScreenView::read(&active);
-                    } else if moved {
+                    } else if fit.moved {
                         approver.withdraw_offer();
                         active.look_ends(last_resize_check);
                         active.force_redraw(size);

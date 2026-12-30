@@ -297,12 +297,23 @@ impl Draft {
     }
 }
 
-/// Reject an intervening menu even if the same read ends at the expected editor.
 impl InputProgress {
+    /// A question took or returned rows. Keep the draft for this panel, but a
+    /// shortcut needs a fresh offer after the redraw.
+    pub(in crate::swap) fn panel_rows(&self, old: TermSize, rows: u16) {
+        let mut counts = self.counts();
+        let draft = &mut counts.panel;
+        if draft.size == (usize::from(old.rows), usize::from(old.cols)) {
+            draft.size.0 = usize::from(rows);
+            draft.shortcut = None;
+        }
+    }
+
     pub(in crate::swap) fn watches_panel(&self) -> bool {
         self.counts().panel.watches()
     }
 
+    /// Reject an intervening menu even if the same read ends at the expected editor.
     pub(in crate::swap) fn absorb_panel(
         &self,
         client: &mut LivePty,

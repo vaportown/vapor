@@ -5,7 +5,6 @@
 //! reopens the session. Both actions belong to the displayed revision.
 
 use super::*;
-use crate::view::{Join, flow};
 use vapor_proto::home::MomentKind;
 
 #[derive(Default)]
@@ -14,7 +13,7 @@ pub(super) struct Finished {
     request: Option<u64>,
     note: String,
     stamp: Option<(u64, u16)>,
-    rows: Vec<(String, Join)>,
+    rows: Vec<Line>,
 }
 
 impl Finished {
@@ -147,7 +146,8 @@ impl Screen {
                 && !answer.open
                 && !answer.text.trim().is_empty()
             {
-                done.rows = flow(&answer.text, usize::from(width.saturating_sub(1)), 0);
+                done.rows =
+                    crate::markdown::lines(&answer.text, usize::from(width.saturating_sub(1)));
             }
         }
         let mut head = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];
@@ -207,6 +207,9 @@ impl Screen {
         let label = copied.map_or(Piece::new(Tone::Name, "Final answer"), |note| {
             Piece::new(Tone::Text, note)
         });
+        let rows = &reader.finished.as_ref().unwrap().rows;
+        let rows = draw::content(rows, reader.offset, reader.height);
+        draw::link_hint(&rows, width, std::slice::from_ref(&label), &mut nav);
         let headings = [
             Line::new("session", head).right(vec![Piece::new(Tone::Good, "Done")]),
             Line::new("pages", vec![label]).right(nav),
@@ -215,7 +218,6 @@ impl Screen {
         for (y, line) in (0..end).zip(headings) {
             add(y, line);
         }
-        let rows = &reader.finished.as_ref().unwrap().rows;
         if rows.is_empty() && session.is_some() && end > 2 {
             let label = if recent.is_some() {
                 "Final answer unavailable. Try reopening this session in Rex with Ctrl+R."
@@ -227,12 +229,6 @@ impl Screen {
                 add(y, line);
             }
         }
-        let line = |nth: usize| {
-            let (text, join) = &rows[nth];
-            Line::new("content", vec![Piece::new(Tone::Text, text.as_str())]).joined(*join)
-        };
-        let room = end.saturating_sub(2).into();
-        let rows = layout::text(reader.offset, room, rows.len(), line);
         for (y, line) in (2..end).zip(rows) {
             add(y, line);
         }

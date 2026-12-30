@@ -48,11 +48,14 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         return Err("The running daemon does not support Vapor Field.".into());
     }
     let text = shared::answer(status, &bytes)?;
-    let board: Board = serde_json::from_slice(text.as_bytes())
+    let mut board: Board = serde_json::from_slice(text.as_bytes())
         .map_err(|_| "Vapor could not read the Field reply.")?;
     if json {
         println!("{}", shared::terminal_safe(&text));
     } else {
+        for citation in &mut board.chapters {
+            citation.chapter.summary = vapor_home::markdown::plain(&citation.chapter.summary);
+        }
         println!(
             "{}",
             shared::terminal_safe(&render(&board, page, suggest, "vapor field"))

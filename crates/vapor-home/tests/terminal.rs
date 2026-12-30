@@ -74,6 +74,7 @@ impl Link for StandIn {
             role => {
                 let home = match role.split_once(' ') {
                     _ if role == "many" => sample::many(40),
+                    _ if role == "markdown" => sample::markdown(),
                     Some((_, count)) => all_at_work(count.parse().unwrap()),
                     None => sample::busy(),
                 };

@@ -8,6 +8,7 @@
 //! words that have only just come into view, so they take no answer either.
 
 use crate::layout::{Frame, Region, Row, What};
+use crate::markdown::WebLink;
 use crate::view::{Tap, Tone, Which};
 use std::collections::HashMap;
 
@@ -27,12 +28,12 @@ pub struct Hit {
 }
 
 /// Finds what stands at this cell.
-pub fn hit(frame: &Frame, col: u16, row: u16) -> Option<Hit> {
+pub fn hit(frame: &Frame, col: u16, y: u16) -> Option<Hit> {
     let narrow = frame.cols <= 50;
     let there = |y| frame.at(col, y).filter(|at| !is_empty(&frame.rows[*at]));
     // On a narrow pane, the blank row under a line is there for a thumb.
-    let above = row.checked_sub(1).filter(|_| narrow);
-    let at = there(row).or_else(|| there(above?))?;
+    let above = y.checked_sub(1).filter(|_| narrow);
+    let at = there(y).or_else(|| there(above?))?;
     let row = &frame.rows[at];
     let reach = if narrow { 2 } else { 0 };
     let button = row
@@ -42,6 +43,12 @@ pub fn hit(frame: &Frame, col: u16, row: u16) -> Option<Hit> {
             let tap = spot.tap.as_ref()?;
             let end = spot.x + spot.width.max(1) - 1;
             let away = spot.x.saturating_sub(col).max(col.saturating_sub(end));
+            // A link and its controls own only their printed cells, even on a phone.
+            let exact =
+                WebLink::is_tap(tap) || tap.0.starts_with("link.") || tap.0 == "reader.links";
+            if exact && (away != 0 || y != row.y || spot.width == 0) {
+                return None;
+            }
             Some((away, tap))
         })
         .filter(|(away, _)| *away <= reach)
@@ -90,6 +97,8 @@ struct Seen {
     nth: usize,
     /// A changed question or a button with a new label needs another look.
     words: String,
+    /// Two links with the same caption can lead to different pages.
+    links: Vec<(u16, u16, Tap)>,
     /// A whole row can change its action while keeping its key, as a login does.
     tap: Option<Tap>,
     asks: bool,
@@ -157,7 +166,7 @@ impl Targets {
         let mut counts = HashMap::new();
         let mut rows = Vec::with_capacity(frame.rows.len());
         for row in &frame.rows {
-            let words = words(row);
+            let (words, links) = words(row);
             let item = row.item();
             let count = counts.entry(item).or_insert(0);
             let nth = row.cut.before + *count;
@@ -166,7 +175,8 @@ impl Targets {
             let away = |at: u16, target: u16| i32::from(at) - i32::from(target);
             let from = (away(place.0, x), away(place.1, y));
             let old = before.get(&(item, nth));
-            let old = old.filter(|old| old.tap == row.tap && old.words == words);
+            let old =
+                old.filter(|old| old.tap == row.tap && old.words == words && old.links == links);
             let since = old.map_or(Since::Pending, |old| old.since);
             let still = old.filter(|old| old.place == place);
             let still = still.map_or(Since::Pending, |old| old.still);
@@ -184,6 +194,7 @@ impl Targets {
                 key: row.key.clone(),
                 nth,
                 words,
+                links,
                 tap: row.tap.clone(),
                 asks: row.asks,
                 more: row.more,
@@ -207,7 +218,7 @@ impl Targets {
     /// The row says and does the same as that row of an earlier frame, and so do the words that
     /// it is about.
     pub fn same(&self, row: usize, was: &Self, at: usize) -> bool {
-        let does = |s: &Seen| (s.nth, s.tap.clone(), s.words.clone());
+        let does = |s: &Seen| (s.nth, s.tap.clone(), s.words.clone(), s.links.clone());
         let asks = |all: &Self, row| {
             let words = all.item(row).filter(|s| s.asks);
             words.map(does).collect::<Vec<_>>()
@@ -279,16 +290,21 @@ impl Targets {
 
 /// Titles and ages can change without changing the action. Button labels count
 /// everywhere, even when dim, as does what the person says yes to.
-fn words(row: &Row) -> String {
+fn words(row: &Row) -> (String, Vec<(u16, u16, Tap)>) {
     let offer = row.which == Which::Setup && row.asks || row.is_settings_offer();
     // In the last row, the time and the meter of a recording change all the time beside the keys.
     let asks = row.which == Which::Queue && row.key != "foot";
-    row.spots
+    let mut links = Vec::new();
+    let words = row
+        .spots
         .iter()
         .filter_map(|s| match &s.what {
             What::Words(text, tone)
                 if s.tap.is_some() || offer || asks && !matches!(tone, Tone::Dim | Tone::Soon) =>
             {
+                if let Some(tap) = s.tap.as_ref().filter(|tap| WebLink::is_tap(tap)) {
+                    links.push((s.x, s.width, tap.clone()));
+                }
                 Some(text.as_str())
             }
             What::Words(..)
@@ -298,7 +314,8 @@ fn words(row: &Row) -> String {
             | What::Switch { .. }
             | What::Keycap(_) => None,
         })
-        .collect()
+        .collect();
+    (words, links)
 }
 
 #[cfg(test)]
@@ -394,6 +411,46 @@ mod tests {
         assert_eq!(at(3, 4), Some("once".into()), "the blank row under it");
         assert_eq!(at(30, 6), Some("more".into()), "below the last row");
         assert_eq!(at(26, 3), None, "too far from any answer");
+    }
+
+    // [sessions.chapters] [screen.guard]
+    #[test]
+    fn links_occupy_only_their_letters_and_a_new_address_needs_another_look() {
+        let card = |address| {
+            let link = crate::markdown::WebLink::parse(address).unwrap().tap();
+            frame(
+                40,
+                vec![Line {
+                    tap: Some(Tap("session".into())),
+                    ..Line::new(
+                        "summary",
+                        vec![
+                            Piece::new(Tone::Text, "Read "),
+                            Piece::tap(Tone::Title, "report", link.0),
+                            Piece::new(Tone::Text, " now"),
+                        ],
+                    )
+                }],
+            )
+        };
+        let first = card("https://example.org/one");
+        let Some(Input::Tap { col, row }) = on(&first, "report") else {
+            panic!()
+        };
+        let link = hit(&first, col, row).unwrap();
+        assert!(crate::markdown::WebLink::is_tap(&link.tap));
+        assert_eq!(hit(&first, col + 5, row).unwrap().tap, link.tap);
+        for (x, y) in [(col - 1, row), (col + 6, row), (col, row + 1)] {
+            assert_eq!(hit(&first, x, y).unwrap().tap.0, "session");
+        }
+        let mut targets = Targets::default();
+        targets.note(&first, 0, true);
+        assert!(targets.settled(link.row, HOLD));
+        let next = card("https://example.org/two");
+        let previous = targets.prepare(&next, true);
+        targets.shown(HOLD);
+        assert!(!targets.same(link.row, &previous, link.row));
+        assert!(!targets.settled(link.row, 2 * HOLD - 1));
     }
 
     // [screen.guard]

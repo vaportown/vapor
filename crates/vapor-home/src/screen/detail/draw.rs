@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::dictation::Taps;
+use crate::markdown::{self, WebLink};
 use crate::screen::panels::OPEN;
-use crate::view::{Join, Tap, flow};
+use crate::view::Tap;
 use vapor_proto::home::{Live, Moment, MomentKind, PullState, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
@@ -16,23 +17,33 @@ pub(super) struct Cache {
     work: Vec<Card>,
     work_status: vapor_proto::home::WorkStatus,
     outcomes: Vec<Live>,
-    rows: Vec<(Tone, String, Join)>,
+    rows: Vec<Line>,
 }
 
 impl Cache {
-    fn words(&mut self, title: &str, text: &str, width: usize) {
-        if text.is_empty() {
+    fn section(&mut self, title: &str, rows: Vec<Line>) {
+        if rows.is_empty() {
             return;
         }
         if !title.is_empty() {
             if !self.rows.is_empty() {
-                self.rows.push((Tone::Dim, String::new(), Join::Line));
+                self.rows.push(Line::blank());
             }
-            self.rows.push((Tone::Name, title.to_owned(), Join::Line));
+            self.rows.push(words(Tone::Name, title));
         }
-        let rows = flow(text, width, 0).into_iter();
-        self.rows
-            .extend(rows.map(|(row, join)| (Tone::Text, row, join)));
+        self.rows.extend(rows);
+    }
+
+    fn words(&mut self, title: &str, text: &str, width: usize) {
+        if !text.is_empty() {
+            self.section(title, Line::flow("", Tone::Text, text, width));
+        }
+    }
+
+    fn prose(&mut self, title: &str, text: &str, width: usize) {
+        if !text.is_empty() {
+            self.section(title, markdown::lines(text, width));
+        }
     }
 
     /// The same request can gain a hint or an answer receipt. An update
@@ -77,7 +88,7 @@ impl Cache {
             return;
         }
         for (label, text) in queue::message(need, last) {
-            self.words(label, text, width);
+            self.prose(label, text, width);
         }
     }
 
@@ -133,12 +144,21 @@ impl Cache {
         let width = usize::from(cx.width).saturating_sub(1);
         let unavailable =
             || crate::work::unavailable(&home.work_status, &Subject::Session(session.id.clone()));
+        let work_line = |(tone, text, join)| words(tone, text).joined(join);
         let moments = tiles::conversation(session, recent);
         let said = moments.iter().rposition(|m| m.kind == MomentKind::Said);
         let asked = moments.iter().rposition(|m| m.kind == MomentKind::Asked);
         let moment = |this: &mut Self, title: &str, m: &Moment| {
             let when = tiles::time(m.at, cx.now, cx.utc_offset);
-            this.words(&format!("{title} · {when}"), &m.text, width);
+            let title = format!("{title} · {when}");
+            if matches!(
+                m.kind,
+                MomentKind::Said | MomentKind::Update | MomentKind::ReasoningSummary
+            ) {
+                this.prose(&title, &m.text, width);
+            } else {
+                this.words(&title, &m.text, width);
+            }
         };
         match page {
             Page::Latest => {
@@ -149,7 +169,7 @@ impl Cache {
                     && session.turn_end.is_some();
                 if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
                 {
-                    self.words("Pull requests", &session.summary, width);
+                    self.prose("Pull requests", &session.summary, width);
                 }
                 if !self.outcomes.is_empty() {
                     let title = if self.outcomes.len() == 1 {
@@ -195,14 +215,13 @@ impl Cache {
                 }
                 // Requests stay first. The activity tab has room for every detail.
                 let tab = if cx.width < 35 { "Log" } else { "Activity" };
-                self.rows.extend(
-                    unavailable()
-                        .map(|mut rows| {
-                            rows.truncate(3);
-                            rows
-                        })
-                        .unwrap_or_else(|| crate::work::summary(&self.work, width, tab)),
-                );
+                let work = unavailable()
+                    .map(|mut rows| {
+                        rows.truncate(3);
+                        rows
+                    })
+                    .unwrap_or_else(|| crate::work::summary(&self.work, width, tab));
+                self.rows.extend(work.into_iter().map(work_line));
                 let start = asked.max(said).map_or(0, |i| i + 1);
                 if let Some(update) = moments[start..]
                     .iter()
@@ -221,7 +240,7 @@ impl Cache {
                     };
                     moment(self, label, &moments[i]);
                 } else if !current && !session.summary.is_empty() {
-                    self.words("Summary", &session.summary, width);
+                    self.prose("Summary", &session.summary, width);
                 }
                 if let Some(i) = asked.filter(|_| asked < said) {
                     moment(self, "You asked", &moments[i]);
@@ -242,7 +261,7 @@ impl Cache {
                     self.words("", branch, width);
                 }
                 if session.state != SessionState::NeedsYou {
-                    self.words("Summary", &tiles::summary(session, home), width);
+                    self.prose("Summary", &tiles::summary(session, home), width);
                 }
                 for chapter in home
                     .chapters
@@ -255,7 +274,7 @@ impl Cache {
                         &chapter.title,
                         width,
                     );
-                    self.words("", &chapter.summary, width);
+                    self.prose("", &chapter.summary, width);
                 }
                 for m in moments.iter().rev() {
                     match m.kind {
@@ -267,7 +286,10 @@ impl Cache {
             }
             Page::Activity => {
                 self.rows.extend(
-                    unavailable().unwrap_or_else(|| crate::work::details(&self.work, width)),
+                    unavailable()
+                        .unwrap_or_else(|| crate::work::details(&self.work, width))
+                        .into_iter()
+                        .map(work_line),
                 );
                 for m in moments.iter().rev() {
                     let label = match m.kind {
@@ -306,6 +328,37 @@ fn status(session: &Session) -> &'static str {
 
 fn words(tone: Tone, text: impl Into<String>) -> Line {
     Line::new("content", vec![Piece::new(tone, text)])
+}
+
+pub(super) fn content(rows: &[Line], offset: usize, room: usize) -> Vec<Line> {
+    layout::text(offset, room, rows.len(), |nth| {
+        let mut line = rows[nth].clone();
+        line.key = "content".into();
+        // An empty line in the reply can still be selected. A click there
+        // belongs to the reader, even when the compose field is open.
+        if line.left.is_empty() {
+            line.left.push(Piece::new(Tone::Text, ""));
+        }
+        line
+    })
+}
+
+pub(super) fn link_hint(rows: &[Line], width: u16, tabs: &[Piece], nav: &mut Vec<Piece>) {
+    let used = tabs
+        .iter()
+        .chain(nav.iter())
+        .map(Piece::width)
+        .sum::<usize>();
+    let room = usize::from(width).saturating_sub(used + 2);
+    if room >= 5
+        && rows
+            .iter()
+            .flat_map(|row| &row.left)
+            .any(|p| matches!(p, Piece::Text {tap: Some(tap), ..} if WebLink::is_tap(tap)))
+    {
+        let hint = if room >= 12 { "Ctrl+P Links" } else { "Links" };
+        nav.insert(0, Piece::tap(Tone::Text, hint, "reader.links"));
+    }
 }
 
 impl Screen {
@@ -447,18 +500,14 @@ impl Screen {
             }
             navigation.push(Piece::tap(Tone::Text, " ↓ ", "next"));
         }
+        let room = bottom.saturating_sub(top).into();
+        let rows = content(&reader.cache.rows, reader.offset, room);
+        link_hint(&rows, cx.width, &tabs, &mut navigation);
         head.push(Line::new("pages", tabs.into()).right(navigation));
         let mut add = |y, line| self.frame.foot(region, margin, y, (Which::Sessions, line));
         for (y, line) in (0..top).zip(head) {
             add(y, line);
         }
-        let rows = &reader.cache.rows;
-        let line = |nth: usize| {
-            let (tone, text, join) = &rows[nth];
-            words(*tone, text).joined(*join)
-        };
-        let room = bottom.saturating_sub(top).into();
-        let rows = layout::text(reader.offset, room, rows.len(), line);
         for (y, line) in (top..bottom).zip(rows) {
             add(y, line);
         }
@@ -699,12 +748,7 @@ impl Screen {
 
     pub(super) fn detail_visible(&mut self, region: Region, session: Option<String>) {
         if region == Region::Main {
-            self.watch(InView {
-                drafts: self.replies.protected_sessions(),
-                sessions: session.iter().cloned().collect(),
-                rows: Vec::new(),
-                detail: session.is_some(),
-            });
+            self.watch_reader(session);
         } else {
             self.side.shown = session.map(|id| (Which::Sessions, id));
             self.shade();

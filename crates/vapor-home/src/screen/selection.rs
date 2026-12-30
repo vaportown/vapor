@@ -398,7 +398,7 @@ impl Selection {
     }
 
     /// This is on the clipboard then, and within reach of Ctrl+Y.
-    fn copies(&mut self, cut: cursor::Cut) {
+    pub(super) fn copies(&mut self, cut: cursor::Cut) {
         self.taken = Some((format!("Copied {}", amount(cut.text())), false));
         self.copied = Some(cut.text().to_owned());
         (self.clip, self.cut) = (cut.clone(), cut);
@@ -725,7 +725,10 @@ impl Screen {
         if matches!(&hit, Some(hit) if Field::row_of(&hit.tap).is_some()) {
             return None;
         }
-        let button = hit.as_ref().is_some_and(|hit| hit.button);
+        // A click previews a link, but a drag still selects the surrounding sentence.
+        let button = hit
+            .as_ref()
+            .is_some_and(|hit| hit.button && !crate::markdown::WebLink::is_tap(&hit.tap));
         // The space beside the words below a reply belongs to the reply, as the rows above do.
         let row = frame.at(col, y).map(|at| &frame.rows[at]);
         let composer = self.replies.open() && !self.replies.read_only();
@@ -857,7 +860,11 @@ impl Screen {
             return;
         };
         // A hand slips on a row. Whoever slides off a button has changed their mind.
-        let (col, row) = if press.on == On::Button {
+        let link = waiting
+            .target
+            .as_ref()
+            .is_some_and(|(_, _, tap)| crate::markdown::WebLink::is_tap(tap));
+        let (col, row) = if press.on == On::Button || link {
             cell
         } else {
             press.cell

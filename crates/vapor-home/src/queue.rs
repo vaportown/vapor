@@ -15,12 +15,12 @@ use crate::controls::ChoiceRows;
 use crate::cursor::{Field, Typed};
 use crate::dictation::{Dictation, End, Taps};
 use crate::fit::{self, Token};
-use crate::tiles;
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, Form, From, Ground, HEAD, Head, Join, Key, Line, Part, Piece,
     Stick, Tap, Then, Tone, Which, age, flow, wrap,
 };
 use crate::voice::{State, Voice};
+use crate::{markdown, tiles};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -215,7 +215,7 @@ impl Choice {
 struct Shown<'a> {
     need: &'a Need,
     /// The rows of the request, and under them what its client says about it.
-    text: Vec<(Piece, Join)>,
+    text: Vec<Line>,
     /// Only the first rows of it stand here.
     cut: bool,
     choices: Vec<Choice>,
@@ -280,6 +280,48 @@ pub(crate) fn suspended_form(need: &Need) -> bool {
     need.kind == NeedKind::CheckSession
         && need.reply == Reply::Pane
         && need.seen.starts_with("question-")
+}
+
+/// Reports are prose. Keep permission prompts and questions verbatim,
+/// including command lines, paths, and choice labels.
+fn is_report(need: &Need) -> bool {
+    !need.care && !need.unchecked && matches!(need.kind, NeedKind::MissionResult | NeedKind::Review)
+}
+
+fn request_rows(need: &Need, width: usize) -> Vec<Line> {
+    if is_report(need) {
+        return report(need, &need.text, width, Tone::Text);
+    }
+    request(need, width)
+        .into_iter()
+        .map(|(text, join)| row(need, text).joined(join))
+        .collect()
+}
+
+fn report(need: &Need, text: &str, width: usize, tone: Tone) -> Vec<Line> {
+    markdown::lines_in(text, width, tone)
+        .into_iter()
+        .map(|line| Line {
+            key: key(need),
+            tap: Some(item(need)),
+            asks: true,
+            indent: INDENT,
+            ..line
+        })
+        .collect()
+}
+
+fn details(need: &Need, width: usize, tone: Tone) -> Vec<Line> {
+    let Some(text) = need.detail.as_deref() else {
+        return Vec::new();
+    };
+    if is_report(need) {
+        return report(need, text, width, tone);
+    }
+    flow(text, width, 0)
+        .into_iter()
+        .map(|(text, join)| row(need, Piece::new(tone, text)).joined(join))
+        .collect()
 }
 
 /// All rows of a request. A long line of a command breaks before `&&`, `||`, and `|` first, and
@@ -753,7 +795,13 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
 
 /// An item that isn't open: its title, and its first words where there is room.
 fn peek(need: &Need, home: &Home, cx: &Cx) -> Line {
-    let first = need.text.lines().next().unwrap_or_default();
+    let report = is_report(need).then(|| tiles::plain(&need.text));
+    let first = report
+        .as_deref()
+        .unwrap_or(&need.text)
+        .lines()
+        .next()
+        .unwrap_or_default();
     // A sentence about a login begins with its name, which stands there already.
     let rest = first.strip_prefix(&*need.from);
     let rest = rest.filter(|rest| need.session.is_none() && rest.starts_with(' '));
@@ -820,9 +868,7 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], 
     if !lines.is_empty() {
         lines.push(Line::blank());
     }
-    let about = need.detail.iter().flat_map(|about| flow(about, width, 0));
-    let about = about.map(|(text, join)| row(need, Piece::new(Tone::Text, text)).joined(join));
-    let mut why: Vec<_> = about.collect();
+    let mut why = details(need, width, Tone::Text);
     if !why.is_empty() {
         why.push(Line::blank());
     }
@@ -831,8 +877,7 @@ fn whole<'a>(need: &Need, home: &'a Home, cx: &Cx) -> (Vec<Line>, &'a [Moment], 
         width: cx.width.saturating_sub(2),
         ..*cx
     };
-    let request = request(need, ground.width.into()).into_iter();
-    let request = request.map(|(text, join)| row(need, text).joined(join));
+    let request = request_rows(need, ground.width.into());
     let edge = || std::iter::once(Line::blank());
     let request = held(need, &ground).into_iter().chain(request);
     let request = edge().chain(request).chain(edge());
@@ -917,12 +962,12 @@ fn context(need: &Need, moment: &Moment, width: usize, read: bool) -> Vec<Line> 
     let mut lines = Vec::new();
     for (label, text) in parts {
         lines.push(Line::blank());
-        for (tone, words) in [(Tone::Name, label), (Tone::Text, text)] {
-            let rows = flow(words, width, 0).into_iter();
-            lines.extend(
-                rows.map(|(row, join)| tiles::row(vec![Piece::new(tone, row)]).joined(join)),
-            );
-        }
+        lines.extend(
+            Line::flow("", Tone::Name, label, width)
+                .into_iter()
+                .chain(markdown::lines(text, width))
+                .map(|line| Line { indent: 2, ..line }),
+        );
     }
     lines
 }
@@ -1099,9 +1144,8 @@ impl Queue {
 
     fn shown<'a>(&self, need: &'a Need, home: &Home, cx: &Cx) -> Shown<'a> {
         let width = usize::from(cx.width);
-        let about = need.detail.iter().flat_map(|about| flow(about, width, 0));
-        let about = about.map(|(row, join)| (Piece::new(Tone::Dim, row), join));
-        let request = request(need, width);
+        let about = details(need, width, Tone::Dim).into_iter();
+        let request = request_rows(need, width);
         let text = if report_with_findings(need) {
             about.chain(request).collect()
         } else {
@@ -1520,9 +1564,7 @@ impl Queue {
             (true, true) => all.min(self.inline_rows()),
             (true, false) => START,
         };
-        let text = shown.text[..shows].iter().cloned();
-        let text = text.map(|(text, join)| row(need, text).joined(join));
-        let mut text: Vec<_> = text.collect();
+        let mut text = shown.text[..shows].to_vec();
         if shown.cut && !alone {
             // They are in the preview.
             let more = format!("{} more lines", all - shows);
@@ -1587,13 +1629,12 @@ impl Queue {
             key: format!("{name} held"),
             ..line
         }));
-        for (n, (text, join)) in shown.text.into_iter().enumerate() {
+        for (n, line) in shown.text.into_iter().enumerate() {
             lines.push(Line {
                 key: format!("{name}/{}", n / size * size),
                 marked: cx.focused && n == at,
                 tap: None,
-                join,
-                ..row(need, text)
+                ..line
             });
         }
         lines

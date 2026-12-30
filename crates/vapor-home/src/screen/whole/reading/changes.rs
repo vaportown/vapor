@@ -876,7 +876,7 @@ fn a_highlight_goes_when_a_row_in_it_loses_words() {
     let (from, _) = cells(screen, Region::Main, "Alpha beta");
     let (_, to) = cells(screen, Region::Main, "Gamma delta");
     select(screen, (from, to), 10_000);
-    assert_eq!(copied(screen), ["Alpha beta\n- Gamma delta"]);
+    assert_eq!(copied(screen), ["Alpha beta\n• Gamma delta"]);
     hears(screen, "s0", 1_001, said("- Alpha\n- Gamma delta"), 12_000);
     pass(screen, 13_000);
     let shown = text(screen);

@@ -28,8 +28,8 @@ pub(crate) fn unavailable(
 fn fields(card: &Card) -> [(Tone, String); 3] {
     let line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let title = format!("Request #{} · {}", card.id, line(&card.title));
-    let status = line(&card.status);
-    let mut next = line(&card.next);
+    let status = line(&crate::markdown::plain(&card.status));
+    let mut next = line(&crate::markdown::plain(&card.next));
     if !next.is_empty() {
         next.insert_str(0, "Next · ");
     }

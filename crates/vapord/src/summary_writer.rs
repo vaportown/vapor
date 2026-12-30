@@ -1546,6 +1546,16 @@ fn summaries_distinguish_a_partial_success_and_a_wait_from_completion() {
     }
 }
 
+// [sessions.chapters] Keep the PR number without indexing the URL.
+#[test]
+fn inline_markdown_survives_summary_scrubbing() {
+    use vapor_proto::chapters::DigestOutcome::Partial;
+    let text = "**Merged** PR #42. Run `cargo test` next.";
+    assert_eq!(turn_label(Partial, text), format!("Work remains · {text}"));
+    let chapter = cleaned(&format!("{text} https://example.org/repo/pull/42"));
+    assert_eq!(chapter, format!("{text} [url]"));
+}
+
 #[test]
 fn a_codex_rendering_placeholder_never_leads_the_pending_turn() {
     let placeholder = "Unable to render here.";

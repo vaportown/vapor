@@ -13,7 +13,7 @@ use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Group, HEAD, Head, Join, Key, Line, Part, Piece, Tap,
     Then, Tiles, Tone, Which, age, cut, flow,
 };
-use crate::{queue, tiles};
+use crate::{markdown, queue, tiles};
 use vapor_core::usage_outlook::{clock, short, until, when};
 use vapor_proto::home::{
     Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need, ReportPause,
@@ -736,14 +736,14 @@ fn log(mission: &Mission, cx: &Cx) -> Vec<Line> {
             lines.push(under(std::mem::take(&mut head)));
         }
         let tone = voice(entry);
-        for (row, join) in tiles::begin(&tiles::plain(&entry.text), width, ENTRY, 0) {
+        for row in markdown::preview(&entry.text, width, ENTRY, tone) {
             let indent = if head.is_empty() { column } else { 2 };
             let mut left = std::mem::take(&mut head);
             let label = left.len();
-            left.push(Piece::new(tone, row));
+            left.extend(row.left);
             lines.push(Line {
                 indent,
-                join,
+                join: row.join,
                 label,
                 ..Line::new("", left)
             });
@@ -778,20 +778,24 @@ fn list_status(mission: &Mission) -> String {
 
 /// The manager's line, or the start of the brief until there is one.
 fn status(mission: &Mission) -> String {
-    let brief = brief(mission);
-    let mut lines = mission.status.lines().chain(brief.lines()).map(one_line);
-    lines.find(|line| !line.is_empty()).unwrap_or_default()
+    let line = |text: &str| {
+        tiles::plain(text)
+            .lines()
+            .find(|s| !s.trim().is_empty())
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    line(&mission.status)
+        .or_else(|| line(brief(mission)))
+        .unwrap_or_default()
 }
 
 /// The brief. The title of a new mission is its first line, which isn't here again.
-fn brief(mission: &Mission) -> String {
-    let brief = tiles::plain(&mission.brief);
-    let text = brief.trim_start();
+fn brief(mission: &Mission) -> &str {
+    let text = mission.brief.trim_start();
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
     let bare = |line: &str| one_line(line.trim_start_matches(['#', '-', '*', ' ', '\t']));
     let again = bare(first) == bare(&mission.title);
-    let brief = if again { rest } else { text };
-    brief.to_owned()
+    if again { rest.trim_start() } else { text }
 }
 
 fn one_line(text: &str) -> String {
@@ -1007,8 +1011,13 @@ impl Missions {
             lines.extend(self.workers(mission, home, cx));
             return lines;
         }
-        let status = status(mission);
-        let mut lines: Vec<_> = words_in(Tone::Text, flow(&status, width, 0)).collect();
+        let brief = brief(mission);
+        let (status, brief) = if one_line(&mission.status).is_empty() {
+            brief.split_once('\n').unwrap_or((brief, ""))
+        } else {
+            (mission.status.as_str(), brief)
+        };
+        let mut lines = tiles::prose(status, width, usize::MAX, Tone::Text);
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty() || !mission.findings.is_empty();
@@ -1017,12 +1026,7 @@ impl Missions {
             lines.extend(findings);
             lines.extend(work);
         }
-        // Its first line stands above as long as the manager has said nothing.
-        let known = usize::from(one_line(&mission.status).is_empty());
-        let brief = brief(mission);
-        let brief = brief.lines().filter(|line| !line.trim().is_empty());
-        let brief = brief.skip(known).collect::<Vec<_>>().join("\n");
-        lines.extend(words_in(Tone::Dim, tiles::begin(&brief, width, BRIEF, 0)));
+        lines.extend(tiles::prose(brief, width, BRIEF, Tone::Dim));
         lines.extend(facts(mission, width, cx));
         lines.extend(self.workers(mission, home, cx));
         lines.extend(
@@ -1033,15 +1037,19 @@ impl Missions {
         );
         // The newest entry often is the status, which stands above.
         let newest = mission.log.first().map(|entry| one_line(&entry.text));
-        let known = newest.is_some_and(|text| text == status);
+        let known = newest.is_some_and(|text| text == one_line(status));
         for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
             let mut head = format!("{:<4} ", age(cx.now, entry.at));
             // In a narrow pane, the words need all the room.
             if cx.width >= ROOMY {
                 head += &format!("{:<9} ", cut(&entry.by, 9));
             }
-            let text = Piece::new(voice(entry), one_line(&entry.text));
-            lines.push(under(vec![Piece::new(Tone::Dim, head), text]));
+            let room = width.saturating_sub(head.width());
+            let mut left = vec![Piece::new(Tone::Dim, head)];
+            if let Some(line) = markdown::preview(&entry.text, room, 1, voice(entry)).pop() {
+                left.extend(line.left);
+            }
+            lines.push(under(left));
         }
         if !has_work {
             lines.extend(self.actions(mission, cx, home));
@@ -1539,14 +1547,14 @@ impl Part for Missions {
         lines.extend(work(mission, home, width));
         lines.extend(facts(mission, width, cx));
         lines.push(Line::blank());
-        let brief = tiles::begin(&brief(mission), width, usize::from(cx.rows / 3), 0);
+        let brief = tiles::prose(brief(mission), width, usize::from(cx.rows / 3), Tone::Dim);
         if !brief.is_empty() {
-            lines.extend(words_in(Tone::Dim, brief));
+            lines.extend(brief);
             lines.push(Line::blank());
         }
-        let status = tiles::plain(&mission.status);
-        if !status.trim().is_empty() {
-            lines.extend(words_in(Tone::Text, flow(status.trim(), width, 0)));
+        let status = tiles::prose(&mission.status, width, usize::MAX, Tone::Text);
+        if !status.is_empty() {
+            lines.extend(status);
             lines.push(Line::blank());
         }
         let most = if workers.len() > 1 {

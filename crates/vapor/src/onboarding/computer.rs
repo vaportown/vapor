@@ -248,6 +248,35 @@ impl ThisComputer {
     }
 }
 
+fn open_page(page: &str) -> Result<(), String> {
+    // Rex opens it where the person is, also when this computer is far away.
+    let rex = crate::rex::find_rex_binary().filter(|_| crate::rex::is_inside_rex());
+    let (program, first) = match rex {
+        Some(rex) => (rex, Some("open")),
+        None if Platform::current() == Platform::MacOs => ("open".into(), None),
+        None => ("xdg-open".into(), None),
+    };
+    let opened = wait(async {
+        let mut opening = tokio::process::Command::new(program)
+            .args(first)
+            .arg(page)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        // `xdg-open` can stay for as long as the browser does.
+        match tokio::time::timeout(Duration::from_secs(3), opening.wait()).await {
+            Ok(ended) => Ok(ended.is_ok_and(|ended| ended.success())),
+            Err(_) => Ok(true),
+        }
+    });
+    match opened {
+        Ok(true) => Ok(()),
+        _ => Err(format!("Open {page} in your browser.")),
+    }
+}
+
 impl Computer for ThisComputer {
     fn look(&self, report: &mut dyn FnMut(Here) -> bool) {
         let mut looks = 0;
@@ -315,32 +344,11 @@ impl Computer for ThisComputer {
                 .map(|(_, kind)| logins::install_page(*kind))
                 .ok_or_else(|| format!("Vapor knows no page for {}.", client.name()))?,
         };
-        // Rex opens it where the person is, also when this computer is far away.
-        let rex = crate::rex::find_rex_binary().filter(|_| crate::rex::is_inside_rex());
-        let (program, first) = match rex {
-            Some(rex) => (rex, Some("open")),
-            None if Platform::current() == Platform::MacOs => ("open".into(), None),
-            None => ("xdg-open".into(), None),
-        };
-        let opened = wait(async {
-            let mut opening = tokio::process::Command::new(program)
-                .args(first)
-                .arg(page)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|error| error.to_string())?;
-            // `xdg-open` can stay for as long as the browser does.
-            match tokio::time::timeout(Duration::from_secs(3), opening.wait()).await {
-                Ok(ended) => Ok(ended.is_ok_and(|ended| ended.success())),
-                Err(_) => Ok(true),
-            }
-        });
-        match opened {
-            Ok(true) => Ok(()),
-            _ => Err(format!("Open {page} in your browser.")),
-        }
+        open_page(page)
+    }
+
+    fn show_link(&self, link: &vapor_home::markdown::WebLink) -> Result<(), String> {
+        open_page(link.as_str())
     }
 
     fn lacks_key(&self) -> bool {
@@ -705,7 +713,12 @@ mod tests {
             );
             let page = logins::install_page(ProviderKind::Codex);
             assert_eq!(home.calls(&format!("opened {page}")), 1);
+            let url = "https://example.org/report?rev=1&mode=diff#part";
+            let link = vapor_home::markdown::WebLink::parse(url).unwrap();
+            assert_eq!(apart(|| computer.show_link(&link)), Ok(()));
+            assert_eq!(home.calls(&format!("opened {url}")), 1);
             fs::write(home.0.join("no-browser"), "").unwrap();
+            assert!(apart(|| computer.show_link(&link)).is_err());
             let named = Err(format!("Open {page} in your browser."));
             assert_eq!(apart(|| computer.show_page(codex)), named);
         });
