@@ -38,6 +38,8 @@ pub(super) struct Docked<W: Write> {
     taken: Option<(u16, u16)>,
     /// What the terminal gets next.
     bytes: Vec<u8>,
+    /// Whether the terminal got anything since its last flush.
+    unflushed: bool,
 }
 
 /// What the client has of the terminal.
@@ -63,6 +65,7 @@ impl<W: Write> Docked<W> {
             silent: None,
             taken: None,
             bytes: Vec::new(),
+            unflushed: false,
         }
     }
 
@@ -156,6 +159,7 @@ impl<W: Write> Docked<W> {
         if taken.is_some() && taken != self.taken {
             host_tty::takes(taken);
         }
+        self.unflushed = true;
         self.host.write_all(&self.bytes)?;
         if taken.is_none() && self.taken.is_some() {
             host_tty::takes(None);
@@ -193,7 +197,10 @@ impl<W: Write> Write for Docked<W> {
             self.bytes.extend_from_slice(copy.as_bytes());
         }
         self.send()?;
-        self.host.flush()?;
+        if self.unflushed {
+            self.host.flush()?;
+            self.unflushed = false;
+        }
         if let Some((whole, _)) = laid
             && !self.dock.waits()
         {
@@ -309,6 +316,31 @@ mod tests {
         assert_eq!((fit.size, fit.moved), (pane.whole, false));
         pane.docked.end().unwrap();
         assert_eq!(pane.arrives(), "");
+    }
+
+    /// The session looks for a new card at each step of a change of login.
+    #[test]
+    fn the_terminal_is_flushed_only_after_something_new() {
+        #[derive(Default)]
+        struct Host(Vec<&'static str>);
+        impl Write for Host {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.push("write");
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.push("flush");
+                Ok(())
+            }
+        }
+        let mut docked = Docked::new(Host::default(), Rows::default());
+        docked.flush().unwrap();
+        assert!(docked.host.0.is_empty());
+        docked.write_all(b"Building").unwrap();
+        for _ in 0..2 {
+            docked.flush().unwrap();
+            assert_eq!(docked.host.0, ["write", "flush"]);
+        }
     }
 
     /// A signal looks for these rows in a place that all sessions of a program share, so this
