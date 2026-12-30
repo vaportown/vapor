@@ -28,7 +28,8 @@ const PACE: Duration = Duration::from_millis(50);
 const LONGEST: Duration = Duration::from_millis(250);
 
 /// The pause after a reading is three times as long as the reading took. All open screens share
-/// each reading, so together they take about a quarter of a processor core.
+/// each reading, so together they take at most a quarter of a processor core. Readings of more
+/// than 83 ms take a larger share, because `LONGEST` ends the pause.
 fn pause(took: Duration) -> Duration {
     (took * 3).clamp(PACE, LONGEST)
 }
@@ -184,7 +185,7 @@ impl Feed {
             self.changed = None;
             let mut home = reading.home.clone();
             self.reading = Some(reading);
-            // Withdraw the old reason with the new request, even during a slow read.
+            // The old reason leaves with the new request at the latest, even during a slow read.
             home.recent = self.eyes.clear_moved();
             let live = self.eyes.sessions(&home.sessions);
             let mut event = event(self.sent.as_ref(), &mut home);
@@ -477,8 +478,47 @@ mod tests {
         let (first, other) = tokio::join!(change(&mut feed), other);
         assert!(share(&feed, &other));
         assert_eq!(first.sessions[0].title, "One");
-        assert_eq!(change(&mut feed).await.sessions[0].title, "Two");
+        let next = tokio::time::timeout(Duration::from_secs(1), change(&mut feed));
+        assert_eq!(next.await.unwrap().sessions[0].title, "Two");
         assert!(quiet(&mut feed).await);
+    }
+
+    /// The reading may have passed that part already.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_during_a_reading_brings_another() {
+        let state = daemon();
+        let mut feed = Feed::new(state.clone(), None);
+        let busy = state.hold_tasks();
+        let during = async {
+            touch(&state);
+            drop(busy);
+        };
+        let (first, ()) = tokio::join!(biased; feed.next(), during);
+        first.unwrap();
+        let first = feed.reading.clone().unwrap();
+        assert!(quiet(&mut feed).await);
+        assert!(!Arc::ptr_eq(&first, feed.reading.as_ref().unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_screen_that_opens_during_a_reading_reads_for_itself() {
+        let state = daemon();
+        let mut feed = Feed::new(state.clone(), None);
+        let busy = state.hold_tasks();
+        let late = async {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            let mut late = Feed::new(state.clone(), None);
+            let release = async {
+                tokio::time::advance(Duration::from_millis(10)).await;
+                drop(busy);
+            };
+            let (first, ()) = tokio::join!(biased; late.next(), release);
+            first.unwrap();
+            late
+        };
+        let (first, late) = tokio::join!(biased; feed.next(), late);
+        first.unwrap();
+        assert!(!share(&feed, &late));
     }
 
     #[tokio::test]
