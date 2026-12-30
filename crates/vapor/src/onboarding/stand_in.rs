@@ -195,6 +195,20 @@ impl Home {
         LocalPoolStore::open(self.0.join(".config/vapor/pool.json")).unwrap()
     }
 
+    /// The pool file from an earlier release that could pause a login.
+    pub(crate) fn paused(&self, id: &vapor_proto::AccountId, reason: &str) -> AccountRecord {
+        let path = self.0.join(".config/vapor/pool.json");
+        let mut pool: vapor_proto::PoolSnapshot =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let row = pool.accounts.iter_mut().find(|acc| acc.id == *id).unwrap();
+        row.readiness = vapor_proto::AccountReadiness::Held {
+            reason: reason.into(),
+        };
+        let old = row.clone();
+        fs::write(path, serde_json::to_vec(&pool).unwrap()).unwrap();
+        old
+    }
+
     /// Each login's ID, name, and folder below the home folder.
     pub(crate) fn logins(&self) -> Vec<(String, String, Option<String>)> {
         let rows = self.store().snapshot().unwrap().accounts;

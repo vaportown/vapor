@@ -4,11 +4,8 @@
 //! What a person does with a login.
 
 use super::{No, Reply, files};
-use crate::events_v2::record_harness_changed;
-use crate::http::DEFAULT_HOLD_REASON;
 use crate::rex_link::{self, Closes, NewPane, OurGroup};
 use crate::state::{DaemonState, PROBE_REPLY_WAIT, RemoveAccountStateError};
-use crate::tokens::Writer;
 use std::io;
 use vapor_core::RemoveAccountError;
 use vapor_proto::home::{Client, HomeReply, LoginAct, Refusal};
@@ -17,24 +14,22 @@ use vapor_providers::codex_rpc::ClaimRequester;
 use vapor_providers::model_cache;
 
 pub(crate) async fn act(state: &DaemonState, id: String, act: LoginAct) -> Reply {
-    if !matches!(
-        act,
-        LoginAct::Hold { .. } | LoginAct::KeepSeparate | LoginAct::Remove { .. }
-    ) {
+    if !matches!(act, LoginAct::KeepSeparate | LoginAct::Remove { .. }) {
         crate::home::connections::logins(state)?;
     }
     let id = AccountId(id);
     let row = state.account(&id).await.ok_or_else(gone)?;
     match act {
-        LoginAct::Hold { until } => {
-            let held = state.hold_account_until(&id, DEFAULT_HOLD_REASON.into(), until);
-            held.await.map_err(unsaved)?.ok_or_else(gone)?;
-            record_harness_changed(state, "harness.held", &id, &Writer::Person);
+        // [usage.actions] An older screen can send this request during an update.
+        LoginAct::Hold { .. } => {
+            return Err(No::new(
+                Refusal::Failed,
+                "Vapor handles usage limits automatically. Reopen Usage to see the available actions.",
+            ));
         }
         LoginAct::Resume => {
             let resumed = state.unhold_account(&id).await;
             resumed.map_err(unsaved)?.ok_or_else(gone)?;
-            record_harness_changed(state, "harness.released", &id, &Writer::Person);
         }
         LoginAct::ReadAgain => read_again(state, &id).await?,
         LoginAct::ClaimReset => claim(state, id).await?,
@@ -215,7 +210,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_person_holds_resumes_and_removes_a_login() {
+    async fn a_person_can_resume_an_old_pause_but_cannot_create_one() {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;
         let shown = || read(&state).logins;
@@ -226,15 +221,21 @@ mod tests {
                 .map(|change| (change.what, change.by))
         };
         assert_eq!(changed(), None);
-        let later = Some(DaemonState::now_secs() + 3_600);
-        for until in [later, None] {
-            assert_eq!(ask(&state, LoginAct::Hold { until }).await, HomeReply::Done);
+        let id = AccountId("codex:a".into());
+        for until in [Some(DaemonState::now_secs() + 3_600), None] {
+            let before = state.account(&id).await;
+            let result = ask(&state, LoginAct::Hold { until }).await;
+            assert!(matches!(result, HomeReply::Refused { .. }));
+            assert_eq!(state.account(&id).await, before);
+            state
+                .hold_account_until(&id, super::super::DEFAULT_HOLD_REASON.into(), until)
+                .await
+                .unwrap();
             let reason = String::new();
             assert_eq!(shown()[0].state, LoginState::OnHold { until, reason });
-            assert_eq!(changed(), Some((Changed::Held, None)));
+            assert_eq!(ask(&state, LoginAct::Resume).await, HomeReply::Done);
+            assert_eq!(changed(), Some((Changed::Resumed, None)));
         }
-        assert_eq!(ask(&state, LoginAct::Resume).await, HomeReply::Done);
-        assert_eq!(changed(), Some((Changed::Resumed, None)));
         // Nothing has read its limits.
         assert_eq!(shown()[0].state, LoginState::Unknown);
 

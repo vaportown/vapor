@@ -17,7 +17,7 @@ use super::{back, five_hours, is_usable, late, limit, rate, short_limit, unread_
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, Limit};
 use crate::view::{Cx, Line, Piece, Stick, Tone};
-use vapor_proto::home::{Client, ClientUse, Login, LoginState, Secs};
+use vapor_proto::home::{Changed, Client, ClientUse, Login, LoginState, Secs};
 
 /// Under this share, the five hours have a row of their own.
 const SHORT: u8 = 15;
@@ -138,7 +138,7 @@ pub(super) fn count(group: &[Login], now: Secs) -> usize {
 fn reason(login: &Login, now: Secs) -> Option<(String, Tone)> {
     let (word, tone) = match login.state {
         LoginState::SignedOut => ("sign in", Tone::Low),
-        LoginState::OnHold { .. } => ("on hold", Tone::Caution),
+        LoginState::OnHold { .. } => ("paused", Tone::Caution),
         LoginState::Parked => ("standby", Tone::Quiet),
         LoginState::Kept => ("missions", Tone::Quiet),
         LoginState::Empty if short_limit(login).is_some() => ("5h limit", Tone::Caution),
@@ -184,6 +184,15 @@ impl Status {
         }
         if let Some((short, tone)) = reason(login, cx.now) {
             let long = match login.state {
+                LoginState::OnHold { .. } => {
+                    let held = login.changed.as_ref().filter(|c| c.what == Changed::Held);
+                    match held {
+                        Some(c) if c.by.is_some() => "paused by agent",
+                        Some(_) => "paused by you",
+                        None => "paused in Vapor",
+                    }
+                    .into()
+                }
                 LoginState::Kept => format!("for {short}"),
                 LoginState::Ready => format!("read {}", short.replace("old", "ago")),
                 _ => short.clone(),

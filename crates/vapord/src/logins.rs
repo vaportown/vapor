@@ -1,10 +1,9 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Who may change a login. Every session reads them. With its own token, a session adds a login,
-//! signs in to one again, renews it, holds it, and ends a hold, and the event log says which
-//! session it was. Only the person removes a login, chooses the active one, or spends a free
-//! reset.
+//! A session can read, add, sign in to, or renew a login. The event log records the session.
+//! Only the person can remove a login, lift an old hold, choose the active login, or spend
+//! a free reset.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -173,13 +172,43 @@ mod tests {
             );
             assert_eq!(ask(Some("person"), terminal).await, 200, "{method} {path}");
         };
-        check("POST", "accounts", login, true).await;
+        check("POST", "accounts", login.clone(), true).await;
         let changed = crate::home::usage::read(&state).logins[0].changed.clone();
         let changed = changed.map(|change| (change.what, change.by));
         let record = state.task_id_for_session("one");
         assert_eq!(changed, Some((vapor_proto::home::Changed::Added, record)));
-        check("POST", "accounts/antigravity:a/hold", json!({}), true).await;
-        check("POST", "accounts/antigravity:a/unhold", json!({}), true).await;
+        // [usage.actions] Older clients can't pause a login, even for an hour.
+        let id = vapor_proto::AccountId("antigravity:a".into());
+        for (token, peer) in [(Some(&*agents), inside), (Some("person"), terminal)] {
+            for body in [
+                json!({}),
+                json!({"until_secs": DaemonState::now_secs() + 3600}),
+            ] {
+                let status = send("POST", "accounts/antigravity:a/hold", token, peer, body).await;
+                assert_eq!(status, 404);
+                assert_eq!(
+                    state.account(&id).await.unwrap().readiness,
+                    vapor_proto::AccountReadiness::Ready
+                );
+            }
+        }
+        for until in [None, Some(DaemonState::now_secs() + 60)] {
+            let mut old = login.clone();
+            old["readiness"] = json!(vapor_core::ranking::hold_readiness("old".into(), until));
+            assert_eq!(
+                send("POST", "accounts", Some(&agents), inside, old).await,
+                400
+            );
+            assert_eq!(
+                state.account(&id).await.unwrap().readiness,
+                vapor_proto::AccountReadiness::Ready
+            );
+        }
+        state
+            .hold_account(&id, "from an earlier release".into())
+            .await
+            .unwrap();
+        check("POST", "accounts/antigravity:a/unhold", json!({}), false).await;
         check(
             "POST",
             "accounts/antigravity:a/claim-reset",
@@ -222,10 +251,7 @@ mod tests {
         assert_eq!(
             changes.collect::<Vec<_>>(),
             [
-                ("harness.added", "session", record.clone()),
-                ("harness.held", "session", record.clone()),
-                ("harness.held", "person", None),
-                ("harness.released", "session", record),
+                ("harness.added", "session", record),
                 ("harness.released", "person", None),
                 ("harness.reset.claimed", "person", None),
             ]

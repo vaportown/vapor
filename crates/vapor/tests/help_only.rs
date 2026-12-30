@@ -215,7 +215,7 @@ async fn every_command_prints_its_help_and_does_nothing_else() {
             "help",
             // Nothing else in the command counts, also not a mistake or a flag without its value.
             "harness import foo --help",
-            "harness hold claude:work --reason --help",
+            "harness add --email --help",
             "daemon install --listen -h",
             "event ls --after --help",
             "history forget --help",
@@ -300,9 +300,9 @@ async fn a_word_that_a_command_does_not_know_is_an_error_that_says_what_it_takes
              usage: vapor harness import\n",
         ),
         (
-            "harness hold claude:work --for 2h",
-            "error: unknown flag `--for` for `vapor harness hold`\n\
-             usage: vapor harness hold <harness-id> [--reason <reason>] [--until <time>]\n",
+            "harness unhold claude:work --for 2h",
+            "error: unexpected argument `--for` for `vapor harness unhold`\n\
+             usage: vapor harness unhold <harness-id>\n",
         ),
         (
             "daemon stop --force",

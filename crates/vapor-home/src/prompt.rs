@@ -9,7 +9,7 @@
 
 use crate::chooser::Chooser;
 use crate::cursor::{Cut, Field, Typed};
-use crate::defaults::{self, Review};
+use crate::defaults::{self, Review, SavedIn};
 use crate::dictation::{self, Dictation, End, Later, Taps};
 use crate::ends::{self, Enter};
 use crate::files::{Files, Found};
@@ -712,19 +712,6 @@ impl Prompt {
             Command::Mission => self.pick.take(&Word::Target(Target::Mission), home),
             Command::Voice => self.voice.speak(&self.field),
             Command::Editor => return Did::And(Then::Edit(self.field.text().into())),
-            Command::Default if matches!(self.pick.choice(home).target, Target::Connection(_)) => {
-                return self.make_default(home);
-            }
-            Command::Default if picker::connections_only(&self.pick.choice(home), home) => {
-                self.say(Tone::Dim, "Press Tab to choose a connection.", 0);
-            }
-            Command::Default if self.pick.unselected(home) => {
-                self.say(Tone::Dim, "Press Tab to choose a model or connection.", 0);
-            }
-            Command::Default if !self.pick.differs(home) => {
-                let words = format!("{} is the default.", named(&self.pick.wanted(home)));
-                self.say(Tone::Done, words, 0);
-            }
             Command::Default => return self.make_default(home),
             Command::Resume => {
                 return Did::And(Then::Tap(Which::Sessions, Tap("head closed".into())));
@@ -1145,6 +1132,13 @@ impl Prompt {
         Did::Done
     }
 
+    fn saving_in(&self) -> SavedIn {
+        match self.under {
+            Under::Models(_) => SavedIn::Models,
+            _ => SavedIn::Prompt,
+        }
+    }
+
     fn make_default(&mut self, home: &Home) -> Did {
         let choice = self.pick.choice(home);
         if let Target::Connection(client) = choice.target {
@@ -1182,16 +1176,37 @@ impl Prompt {
             self.say(Tone::Dim, why, 0);
             return Did::Done;
         }
+        if picker::connections_only(&choice, home) {
+            self.say(Tone::Dim, "Press Tab to choose a connection.", 0);
+            return Did::Done;
+        }
+        if self.pick.unselected(home) {
+            self.say(Tone::Dim, "Press Tab to choose a model or connection.", 0);
+            return Did::Done;
+        }
+        if choice.searches_openrouter() {
+            self.say(
+                Tone::Dim,
+                "Press Enter to search OpenRouter for a model.",
+                0,
+            );
+            return Did::Done;
+        }
         if !self.pick.differs(home) {
+            let words = match self.pick.default_model(home) {
+                Some(model) if home.choices.personal.models.contains(&model) => {
+                    defaults::already(home, model, self.saving_in())
+                }
+                _ => format!("{} is the default.", named(&self.pick.wanted(home))),
+            };
+            self.say(Tone::Done, words, 0);
             return Did::Done;
         }
         let choice = Choice {
             folder: None,
             ..self.pick.wanted(home)
         };
-        if let Target::Model(family) = choice.target
-            && family.client() != vapor_proto::home::Client::OpenCode
-        {
+        if let Some(family) = self.pick.default_model(home) {
             let client = family.client();
             let previous = defaults::paid(home, client).cloned();
             if previous.as_ref().is_some_and(|d| d.admin) {
@@ -2446,7 +2461,8 @@ impl Part for Prompt {
             }
             // A start that came after it has the newer words.
             (Some(Ask::Change { edit, .. }), HomeReply::Done) if self.starting().is_none() => {
-                self.say(Tone::Done, defaults::result(home, &edit), until);
+                let words = defaults::result(home, &edit, self.saving_in());
+                self.say(Tone::Done, words, until);
                 self.flash = true;
             }
             (Some(Ask::Default(choice)), HomeReply::Done) if self.starting().is_none() => {
@@ -2828,6 +2844,64 @@ mod tests {
         t
     }
 
+    // [prompt.default] Saving Astra from the picker changes the Codex model alone.
+    #[test]
+    fn saving_astra_names_the_client_and_points_to_home_settings() {
+        for cols in [40, 60, 80] {
+            let mut t = drawing();
+            t.cx.width = Margins::of(cols).width;
+            let shown = t.drawn(cols);
+            assert!(
+                shown
+                    .lines()
+                    .any(|l| l.contains("Models") && l.contains("Codex default")),
+                "{shown}"
+            );
+            t.tap(if cols == 80 {
+                "Ctrl+S Codex default"
+            } else {
+                "⌃S Codex default"
+            });
+            assert!(matches!(
+                &t.sent[..],
+                [HomeRequest::ChangeDefault {
+                    edit: DefaultEdit::Model {
+                        client: Client::Codex,
+                        model: Some(Family::Astra),
+                        ..
+                    },
+                    ..
+                }]
+            ));
+            t.reply(HomeReply::Done);
+            let said = t.line();
+            assert!(
+                said.contains("Esc") && said.contains("F4") && said.contains("Home"),
+                "{said}"
+            );
+            assert_eq!(t.text(), TEXT);
+        }
+    }
+
+    // [prompt.default] Saving the same model twice shouldn't claim that Home changed.
+    #[test]
+    fn saving_astra_names_home_even_when_codex_already_uses_it() {
+        for keys in ["@astra space ctrl+s", "@astra space /default enter"] {
+            let mut t = Try::empty();
+            t.home.choices.personal.models = vec![Family::Astra];
+            t.press(keys);
+            assert!(t.sent.is_empty());
+            let said = t.line();
+            assert!(
+                said.contains("Codex")
+                    && said.contains("Home starts with Claude")
+                    && said.contains("F4")
+                    && !said.contains("Esc"),
+                "{keys}: {said}"
+            );
+        }
+    }
+
     // [prompt.models]
     #[test]
     fn astra_offers_persistent_by_key_and_tap() {
@@ -2864,7 +2938,7 @@ mod tests {
     fn the_models_look_like_the_drawing_on_a_wide_pane() {
         let want = " ♨︎ Codex · Astra 6.3 · persistent                              coa 18% ~25h
  Fix the flaky upload test
- Models                              arrows · Enter choose · Ctrl+S default
+ Models                        arrows · Enter choose · Ctrl+S Codex default
  API or cloud · vapor connections add
  Claude       Opus 5.6   Sonnet  Fable                       cla 62% to reset
  Codex       [Astra 6.3] Sol     Terra                       coa 18% ~25h
@@ -2960,7 +3034,7 @@ mod tests {
     fn the_models_look_like_the_drawing_on_a_split_pane() {
         let want = " ♨︎ Codex · Astra 6.3 · persistent    coa 18% ~25h
  Fix the flaky upload test
- Models            arrows · ↵ choose · ⌃S default
+ Models      arrows · ↵ choose · ⌃S Codex default
  API or cloud · vapor connections add
  Claude  Opus 5.6  Sonnet  Fable   cla 62% to reset
  Codex  [Astra 6.3] Sol  Terra     coa 18% ~25h
@@ -3015,7 +3089,7 @@ mod tests {
 
  Recent  1 Sol xhigh  2 Fable max
 
- Make this the default
+ Set Codex default
  coa                      ↵ choose
 ";
         assert_eq!(drawing().drawn(36), want);
@@ -4099,9 +4173,12 @@ Claude A   1 session                    resets Mon 7pm   71%
             let mut t = Try::new();
             t.cx.width = Margins::of(cols).width;
             picker::tests::hold_claude(&mut t.home, None);
-            assert!(t.drawn(cols).contains("on hold"));
+            assert!(t.drawn(cols).contains("paused"));
             t.press("enter");
-            assert_eq!(t.line(), "Every login for Opus is on hold.");
+            assert_eq!(
+                t.line(),
+                "Every login for Opus is paused. Open a login in Usage and choose Resume."
+            );
             assert_eq!((t.text(), t.sent.len()), (TEXT, 0));
 
             // A hold on Claude doesn't explain a limit on Codex.
@@ -4553,7 +4630,7 @@ Claude A   1 session                    resets Mon 7pm   71%
         t.reply(HomeReply::Done);
         assert_eq!(
             t.line(),
-            "Sol saved for Codex. Home starts with Claude Code."
+            "Sol saved for Codex. Home starts with Claude Code. Press F4 then N to change Home."
         );
         t.prompt.leave();
         assert!(

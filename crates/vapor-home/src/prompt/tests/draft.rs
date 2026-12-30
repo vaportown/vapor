@@ -204,6 +204,21 @@ fn search_is_chosen(t: &mut Try) {
     assert!(matches!(t.prompt.under, Under::Nothing));
 }
 
+// [prompt.default] The search entry has no model to save.
+#[test]
+fn search_is_not_a_saved_model() {
+    let mut t = Try::new();
+    search_is_chosen(&mut t);
+    t.press("ctrl+s");
+    assert!(t.sent.is_empty());
+    assert!(
+        t.line().contains("Enter") && t.line().contains("search"),
+        "{}",
+        t.line()
+    );
+    assert_eq!(t.text(), TEXT);
+}
+
 // [prompt.names] [prompt.models]
 #[test]
 fn enter_does_what_the_last_row_says_for_every_name_and_choice() {

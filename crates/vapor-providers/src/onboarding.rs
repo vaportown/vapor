@@ -20,6 +20,53 @@ pub enum Addition {
     New { promoted: Option<AccountRecord> },
 }
 
+/// [usage.actions] Check under the ledger lock. A sign-in can finish after a
+/// provider restriction arrives, or while a pause from an earlier release applies.
+pub fn keep_login_restriction(live: &AccountRecord, edit: &AccountRecord) -> bool {
+    same_login(live, edit)
+        && (vapor_core::ranking::operator_hold(&live.readiness)
+            || crate::interrupted::account_held(live))
+}
+
+fn same_login(live: &AccountRecord, edit: &AccountRecord) -> bool {
+    live.provider == edit.provider
+        && (live.config_dir.as_deref().is_none_or(str::is_empty)
+            || live.config_dir == edit.config_dir)
+}
+
+/// [usage.actions] A sign-in that saw an old pause has no new status or
+/// meter to report. Reconcile its details with the login under the write lock.
+pub fn keep_login_status(ledger: &PoolLedger, edit: &mut AccountRecord) -> std::io::Result<()> {
+    let live = ledger
+        .get_account(&edit.id)
+        .filter(|row| {
+            same_login(row, edit)
+                && row.host_id == edit.host_id
+                && row.pinned_host == edit.pinned_host
+        })
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "The login changed. Reopen Usage and try again.",
+            )
+        })?;
+    // Keep the current login, including details the screen never receives.
+    // A renewal can change its display name or supply a missing folder.
+    // Antigravity also records which login owns the client's single slot.
+    let slot = vapor_proto::ExclusiveSlotMeta::from_record(edit);
+    *edit = AccountRecord {
+        label: std::mem::take(&mut edit.label),
+        config_dir: edit.config_dir.take(),
+        ..live.clone()
+    };
+    if edit.provider == ProviderKind::Antigravity
+        && let Some(slot) = slot
+    {
+        slot.apply_to_record(edit);
+    }
+    Ok(())
+}
+
 /// Match a local folder or pick the first available ID under the same ledger write lock.
 /// A new exclusive slot must not displace a live peer on its host.
 pub fn prepare_add(

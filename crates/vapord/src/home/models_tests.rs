@@ -798,6 +798,40 @@ async fn the_default_follows_the_logins_until_the_person_sets_one() {
     assert_eq!(default(&again), want);
 }
 
+// [prompt.default] Saving a Codex model leaves Home automatic until the person
+// chooses Codex. One Claude start doesn't change that choice.
+#[tokio::test]
+async fn home_starts_with_astra_after_one_claude_session_and_a_restart() {
+    let place = Place::new();
+    for (id, client) in [
+        ("claude:a", ProviderKind::Claude),
+        ("codex:b", ProviderKind::Codex),
+    ] {
+        place.login(id, client, AccountReadiness::Ready).await;
+    }
+    place.answers(&[
+        ("claude:a", "opus", "claude-opus-5-6"),
+        ("codex:b", "astra", "gpt-6.3-astra"),
+    ]);
+    let config = place.0.path().join(".config/vapor/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let home = |state| board(state).1.default.target;
+    std::fs::write(&config, "[defaults]\ncodex = 'astra'\n").unwrap();
+    assert_eq!(home(&place.1), Target::Model(Family::Opus));
+    std::fs::write(&config, "[defaults]\nhome = 'codex'\ncodex = 'astra'\n").unwrap();
+    assert_eq!(home(&place.1), Target::Model(Family::Astra));
+    started(&place.1, &choice(Family::Opus, Effort::Max, "/src/api"));
+    assert_eq!(home(&place.1), Target::Model(Family::Astra));
+    let again = DaemonState::load_or_new(
+        Default::default(),
+        Some(place.0.path().join("state/pool.json")),
+        None,
+    )
+    .unwrap()
+    .with_home_dir(place.0.path().into());
+    assert_eq!(home(&again), Target::Model(Family::Astra));
+}
+
 // [prompt.default] The person's Codex login is gone, and Claude Code remains.
 #[tokio::test]
 async fn a_saved_default_without_its_login_never_becomes_fable() {

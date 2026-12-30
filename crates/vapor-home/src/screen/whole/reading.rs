@@ -842,7 +842,7 @@ fn a_word_that_is_a_button_can_be_slid_off_even_if_its_row_does_the_same() {
         ("Add", &[40, 80, 164], &first),
         ("Use", &[40, 80, 164], &local),
         ("Download", &[40, 80, 164], &local),
-        ("Make this the default", &[40], &models),
+        ("Set Claude default", &[40], &models),
     ];
     for (word, widths, made) in cases {
         for cols in widths {

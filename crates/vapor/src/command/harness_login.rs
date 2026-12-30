@@ -149,7 +149,7 @@ impl SignIn {
                     }
                     if vapor_core::ranking::operator_hold(&saved.readiness) {
                         println!(
-                            "This login is still on hold. To end the hold, run `vapor harness unhold {}`.",
+                            "This login was paused in an earlier release.\nTo resume it, run this in your own terminal.\n  vapor harness unhold {}",
                             label(&id.0)
                         );
                     }
@@ -1440,10 +1440,7 @@ fi
             assert_eq!(home.login(Who::New(ProviderKind::Claude), &[]).await, Ok(0));
             let id = AccountId("claude:ann-example".into());
             let again = || Who::Harness(id.0.clone());
-            let held = home
-                .store()
-                .hold_account(&id, "Do not use until OAuth audit finishes".into())
-                .unwrap();
+            let held = home.paused(&id, "Do not use until OAuth audit finishes");
             home.person_picks(&["give up", "ann@example.com/1"]);
             assert_eq!(home.login(again(), &[]).await, Ok(1));
             assert_eq!(home.row(&id.0).readiness, held.readiness);

@@ -375,13 +375,11 @@ fn signing_in_reports_a_hold_set_while_the_browser_is_open() {
     let mut browser = pause_in_browser(home);
     let mut pane = daemon.open(&["harness", "login", &id.0]);
     pane.until(|text| text.contains("Choosing an account"));
-    let held = home
-        .store()
-        .hold_account(&id, "OAuth audit".into())
-        .unwrap();
+    let held = home.paused(&id, "OAuth audit");
     browser.write_all(b"continue\n").unwrap();
     pane.until(|text| {
-        text.contains("still on hold") && text.contains("vapor harness unhold claude:ann-example")
+        text.contains("paused in an earlier release")
+            && text.contains("vapor harness unhold claude:ann-example")
     });
     assert!(pane.child.wait().unwrap().success());
     assert_eq!(home.row(&id.0).readiness, held.readiness);

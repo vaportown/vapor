@@ -500,6 +500,16 @@ async fn vapor_asks_about_a_login_that_it_may_not_use() {
         scene.answer(answer).await;
         scene.rest().await;
         scene.pass().await;
+        // [usage.actions] Claiming a reset gives an old paused login room again.
+        // Resuming it is a separate choice.
+        if why == held && presses == 1 {
+            let items = scene.items();
+            assert_eq!(items.len(), 1);
+            assert!(items[0].0.contains("Resume this login?"));
+            assert_eq!(items[0].1, ["Resume", "Dismiss"]);
+            scene.answer("dismiss").await;
+            scene.pass().await;
+        }
         assert_eq!((scene.presses(), scene.items()), (presses, vec![]), "{why}");
         assert_eq!(scene.used().await == 0, presses == 1);
     }

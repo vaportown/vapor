@@ -14,7 +14,7 @@ ROW = "      {} "
 
 @journey("usage.order", "usage.login", "usage.actions", limit=150)
 def two_logins(home):
-    """The login whose week ends first is used first. On hold, it is left alone."""
+    """The login whose week ends first goes first. When it runs out, new sessions use the other one."""
     home.login("claude", five=20, week=60, week_resets=100)
     ben = home.login("claude", "ben@example.com", ".claude-ben", five=10, week=30, week_resets=30)
     home.begin()
@@ -31,22 +31,16 @@ def two_logins(home):
     home.start_session("Fix the upload", "opus")
     home.check("ben" in str(home.client("Fix the upload")["login"]), "it didn't start with the login that resets first")
     me.tap(ROW.format("ben"), row=-1, cols=54)
-    me.sees("Hold", "70% left")
+    me.sees("Read again", "70% left")
+    me.misses("Hold…", "Pause…", "Resume this login?")
     me.picture("opened")
-    me.tap("Hold")
-    me.tap("Until you resume it")
-    me.sees("on hold")
-    me.picture("held")
+    home.meter(ben, week=100)
+    me.tap("Read again")
+    until(lambda: next(row for row in json.loads(home.ask("/v1/snapshot"))["accounts"] if "ben" in row["id"])["usage"]["weekly"]["used"] == 10000,
+          "the second reading never showed an empty week", 60)
     home.start_session("Name the page", "opus")
-    home.check("ana" in str(home.client("Name the page")["login"]), "it started with a login on hold")
-    me.tap(ROW.format("ana"), row=-1, cols=54)
-    me.sees("40% left")
-    me.tap("Hold")
-    me.tap("Until you resume it")
-    me.sees("USAGE on hold")
-    me.picture("both-held")
-    line = me.text().split("Describe the work", 1)[1][:60]
-    home.check("no room" not in line, f"the prompt says that a login on hold has no room: {line}")
+    home.check("ana" in str(home.client("Name the page")["login"]), "it started with a login that ran out")
+    home.check("ben" in str(home.client("Fix the upload")["login"]), "a second reading moved the open session")
 
 
 def history(home, *logins):

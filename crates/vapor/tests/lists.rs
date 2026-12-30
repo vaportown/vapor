@@ -105,7 +105,7 @@ fn adding_the_same_login_offline_changes_only_an_explicit_label() {
     assert!(add(&["--label", "First"]).contains("Added harness"));
     let pool = client::LocalPoolStore::open(home.path().join(".config/vapor/pool.json")).unwrap();
     let first = pool.snapshot().unwrap().accounts.remove(0);
-    let mut held = pool.hold_account(&first.id, "Review".into()).unwrap();
+    let mut held = stand_in::Home(home.path().into()).paused(&first.id, "Review");
     let renamed = add(&["--label", "Work"]);
     assert!(
         renamed.contains("already") && renamed.contains("Work"),
@@ -122,6 +122,38 @@ fn adding_the_same_login_offline_changes_only_an_explicit_label() {
     );
     assert_eq!(add(&["--id", &first.id.0]), named);
     assert_eq!(pool.snapshot().unwrap().accounts.len(), 1);
+}
+
+// [usage.actions] An old command must leave the local login alone without a daemon.
+#[test]
+fn a_session_cannot_leave_an_indefinite_or_timed_hold_in_the_pool_file() {
+    let home = tempfile::tempdir().unwrap();
+    let daemon = format!("unix://{}/absent.sock", home.path().display());
+    let added = harness_add(home.path(), daemon.clone()).output().unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let pool = client::LocalPoolStore::open(home.path().join(".config/vapor/pool.json")).unwrap();
+    let first = pool.snapshot().unwrap().accounts.remove(0);
+    for session in [false, true] {
+        for extra in [vec![], vec!["--until", "2000000000"]] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
+            cmd.env_clear()
+                .env("HOME", home.path())
+                .env("VAPOR_DAEMON_URL", &daemon)
+                .current_dir(home.path())
+                .args(["harness", "hold", &first.id.0, "--reason", "weekly limit"])
+                .args(extra);
+            if session {
+                cmd.env("VAPOR_SESSION_ID", "fixture");
+            }
+            let out = cmd.output().unwrap();
+            assert!(!out.status.success(), "{out:?}");
+        }
+    }
+    assert_eq!(pool.snapshot().unwrap().accounts, [first]);
 }
 
 #[test]
