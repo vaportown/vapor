@@ -12204,6 +12204,11 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         check_rollout_order(RolloutLimit::MessageExit, ExitOrder::BeforeFirstFrame);
     }
 
+    // [limit.switch] [approvals.judge]
+    fn real_pty_a_look_at_an_ended_client_leaves_the_next_one_its_review() {
+        check_rollout_order(RolloutLimit::LookExit, ExitOrder::BeforeFirstFrame);
+    }
+
     // [limit.safe] [limit.switch]
     fn real_pty_clean_exit_before_first_frame_withdraws_the_switch() {
         check_rollout_order(RolloutLimit::CleanExit, ExitOrder::BeforeFirstFrame);
@@ -12359,6 +12364,7 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum RolloutLimit {
         FailedExit,
+        LookExit,
         MessageExit,
         MissingExit,
         DraftExit,
@@ -12475,6 +12481,9 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         }
     }
 
+    /// The pointer moves over the pane.
+    const LOOK: &[u8] = b"\x1b[<35;10;5M";
+
     fn exit_original(ready: &Path, stop: &EndOriginal) -> io::Result<()> {
         let pid = fs::read_to_string(ready)?.trim().parse().unwrap();
         match stop {
@@ -12521,6 +12530,7 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
         let exiting = matches!(
             case,
             RolloutLimit::FailedExit
+                | RolloutLimit::LookExit
                 | RolloutLimit::MessageExit
                 | RolloutLimit::MissingExit
                 | RolloutLimit::DraftExit
@@ -12640,7 +12650,7 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
                 "stty raw -echo\ncat '{}'\ndd bs=1 count=5 of=person-input 2>/dev/null\nexit 3",
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
             ),
-            RolloutLimit::FailedExit | RolloutLimit::MessageExit | RolloutLimit::MissingExit | RolloutLimit::CleanExit => {
+            RolloutLimit::FailedExit | RolloutLimit::LookExit | RolloutLimit::MessageExit | RolloutLimit::MissingExit | RolloutLimit::CleanExit => {
                 format!(
                     "cat '{}'\nIFS= read -r ack < retired.fifo || exit 8\nexit {}",
                     frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
@@ -12924,6 +12934,21 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         } else {
             ""
         };
+        let looks = case == RolloutLimit::LookExit;
+        let asks = if looks {
+            let working = frame_file(&dir, "working", samples::CODEX_WORKING);
+            let asks = frame_file(
+                &dir,
+                "asks",
+                "\x1b[2J\x1b[H  Would you like to run the following command?\r\n\r\n  $ cargo test\r\n\r\n› 1. Yes, proceed (y)\r\n  2. No, and tell Codex what to do differently (esc)\r\n\r\n  Press enter to confirm or esc to cancel",
+            );
+            format!(
+                "cat '{working}'\nsleep 0.5\ncat '{asks}'\nstty min 0 time 50\n\
+                 dd bs=1 count=1 of=answered 2>/dev/null\ncat '{working}'\nsleep 0.5\n"
+            )
+        } else {
+            String::new()
+        };
         // A long staged path can put the prompt across several PTY reads.
         // Capture through Enter and check the entire line against the JSON.
         write_executable_script(
@@ -12938,6 +12963,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                  if test -p typed.fifo; then IFS= read -r ack < typed.fifo || exit 7; fi\n\
                  cat '{idle}'\n\
                  perl -e 'local $/ = \"\\r\"; print scalar <STDIN>' > received\n\
+                 {asks}\
                  printf '\\033[2J\\033[HCODEX_RECEIVED_HANDOFF\\r\\n'\nexit 0\n"
             ),
         );
@@ -12949,6 +12975,9 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         config.handoff_dir = handoff_dir.clone();
         config.admission_timeout = Duration::from_secs(5);
         config.primer = false;
+        if looks {
+            config.approvals.mode = ApprovalMode::Auto;
+        }
 
         let (a, b) = (
             launcher_a.to_string_lossy().into_owned(),
@@ -12974,6 +13003,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         let stop = (exiting && !early).then(end);
         let runner = PtySessionRunner::new(config, ObservedPool::new(store, Some(signal)))
             .with_event_callback(sink)
+            .with_judge(|_| Ok(approve_marker()))
             .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "codex:a" {
                     a.clone()
@@ -12985,6 +13015,9 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                     }
                     if first && let Some(stop) = &early_stop {
                         exit_original(&original_pid, stop).unwrap();
+                    }
+                    if first && looks {
+                        during_launch.send(LOOK.to_vec()).unwrap();
                     }
                     if first && typing_at_launch {
                         during_launch.send(b"draft".to_vec()).unwrap();
@@ -13075,7 +13108,7 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
                 ready: dir.join("ready.pid"),
                 stop,
             };
-            let result = runner.run_with_writer(&mut host, draft_exit.then_some(rx));
+            let result = runner.run_with_writer(&mut host, (draft_exit || looks).then_some(rx));
             assert!(
                 host.stop.is_none(),
                 "the replacement never reached the final check"
@@ -13087,6 +13120,13 @@ printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete"
         .expect("session should run");
 
         let captured = host_out.as_string();
+        if looks {
+            let answered = fs::read(dir.join("answered")).unwrap_or_default();
+            assert_eq!(
+                answered, b"\r",
+                "expected the review to press Enter:\n{captured}"
+            );
+        }
         if person {
             assert_eq!(fs::read(dir.join("person-input")).unwrap(), b"x");
         }
@@ -19597,6 +19637,7 @@ exec perl -e '
         real_pty_goes_on_after_a_rewrite_with_the_same_size_and_mtime,
         real_pty_confirmed_refusal_survives_exit_before_first_frame,
         real_pty_message_refusal_survives_exit_before_first_frame,
+        real_pty_a_look_at_an_ended_client_leaves_the_next_one_its_review,
         real_pty_clean_exit_before_first_frame_withdraws_the_switch,
         real_pty_missing_evidence_withdraws_exit_before_first_frame,
         real_pty_missing_evidence_withdraws_exit_at_final_check,

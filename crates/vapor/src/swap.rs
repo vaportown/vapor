@@ -9052,7 +9052,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }) {
                                 retargeted_at = Some(Instant::now());
                                 if let Some(replacement) = pending_pty.as_ref() {
-                                    *report.destination = Arc::clone(&replacement.writer);
+                                    router.hand_over(&mut report.destination, &replacement.writer);
                                 }
                             } else {
                                 outcome = WalkOutcome::Withdrawn;

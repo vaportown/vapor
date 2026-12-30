@@ -18,7 +18,7 @@ const SPLIT: Duration = Duration::from_millis(50);
 
 /// What has come in, and how much of it the client has got. A read counts before its bytes
 /// go anywhere, so a check under the writer lock can't miss a key, even while an earlier
-/// write stalls. A write that fails never counts as arrived.
+/// write stalls. A failed write stays unsettled until another client takes over.
 #[derive(Default)]
 pub(super) struct InputProgress {
     counts: Mutex<InputCounts>,
@@ -30,6 +30,9 @@ pub(super) struct InputProgress {
 struct InputCounts {
     /// Reads that hold this kind of input or a stronger one, by [`TerminalInput`].
     read: [u64; 3],
+    /// Reads assigned to a client, including a write in progress.
+    sent: [u64; 3],
+    /// Writes that succeeded on this client, plus every read assigned to an earlier one.
     flushed: [u64; 3],
     /// When the last of them came, in milliseconds since the router started, or zero.
     last_ms: [u64; 3],
@@ -585,7 +588,10 @@ impl InputRouter {
                 counts.last_key_ms = Some(wall_ms);
             }
         }
-        let Ok(target) = self.target.lock().map(|t| Arc::clone(&t)) else {
+        let Ok(target) = self.target.lock().map(|target| {
+            input.count(&mut self.input.counts().sent);
+            Arc::clone(&target)
+        }) else {
             return;
         };
         if let Ok(mut writer) = target.lock()
@@ -594,11 +600,24 @@ impl InputRouter {
         {
             // The PTY reader verifies delivery and the previous screen.
             let mut counts = self.input.counts();
-            input.count(&mut counts.flushed);
+            // One thread forwards reads in order. Equality means a handover already
+            // settled this write, or there was nothing to count. A later success on
+            // the same client must leave any earlier failed write outstanding.
+            if counts.flushed != counts.sent {
+                input.count(&mut counts.flushed);
+            }
             if submitted {
                 counts.submitted = counts.flushed[TerminalInput::Keys as usize];
             }
         }
+    }
+
+    /// A write to the old client can't change the next client's selection. Hold the target
+    /// lock through both changes so a queued read for the next client stays outstanding.
+    pub(super) fn hand_over(&self, target: &mut SharedPtyWriter, next: &SharedPtyWriter) {
+        *target = Arc::clone(next);
+        let mut counts = self.input.counts();
+        counts.flushed = counts.sent;
     }
 
     fn seen(&self, kind: TerminalInput) -> MenuSelection<'_> {
@@ -802,6 +821,78 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// Hold a write until the test decides whether it reaches the client.
+    struct WaitingWriter(mpsc::Sender<()>, mpsc::Receiver<io::Result<()>>);
+
+    impl Write for WaitingWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.send(()).unwrap();
+            self.1.recv().unwrap()?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // [approvals.judge]
+    #[test]
+    fn a_focus_report_cannot_confirm_a_failed_key_on_the_same_client() {
+        let (writes, written) = mpsc::channel();
+        let (finish, result) = mpsc::channel();
+        let writer = WaitingWriter(writes, result);
+        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(writer))));
+        finish.send(Err(io::ErrorKind::WouldBlock.into())).unwrap();
+        router.forward(b"\x1b[B");
+        finish.send(Ok(())).unwrap();
+        router.forward(b"\x1b[I");
+        assert_eq!(written.try_iter().count(), 2);
+        assert!(!router.typing().current());
+        assert!(!router.selection().current());
+        assert!(!router.arrived().current());
+    }
+
+    // [limit.switch]
+    #[test]
+    fn what_an_ended_client_never_got_leaves_the_next_one_alone() {
+        for look in LOOKS {
+            for (during_the_write, succeeds) in [(false, false), (true, false), (true, true)] {
+                let (writes, written) = mpsc::channel();
+                let (finish, result) = mpsc::channel();
+                let writer = WaitingWriter(writes, result);
+                let router = InputRouter::new(Arc::new(Mutex::new(Box::new(writer))));
+                let next: SharedPtyWriter = Arc::new(Mutex::new(Box::new(io::sink())));
+                let hand_over = || router.hand_over(&mut router.target.lock().unwrap(), &next);
+                let queued = std::thread::scope(|scope| {
+                    let forward = scope.spawn(|| router.forward(look));
+                    written.recv().unwrap();
+                    // The reader can get ahead of the one thread forwarding input.
+                    let queued = router.input.observe(b"\x1b[<35;10;5M");
+                    if during_the_write {
+                        hand_over();
+                    }
+                    finish
+                        .send(if succeeds {
+                            Ok(())
+                        } else {
+                            Err(io::Error::from_raw_os_error(libc::EIO))
+                        })
+                        .unwrap();
+                    forward.join().unwrap();
+                    queued
+                });
+                if !during_the_write {
+                    assert_eq!(router.arrived().generation, 0, "{look:?} never arrived");
+                    hand_over();
+                }
+                assert_eq!(router.arrived().generation, 1, "{look:?} settled once");
+                assert!(!router.arrived().current() && !router.selection().current());
+                router.forward_observed(queued);
+                assert!(router.selection().current() && router.arrived().current());
+            }
         }
     }
 
