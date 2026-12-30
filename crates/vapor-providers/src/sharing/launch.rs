@@ -22,6 +22,11 @@ const MEMORY: &str = "autoMemoryDirectory";
 
 /// Prepares the start of a client on a login that shares. A problem here never stops the start.
 pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
+    apply_beside(account, spec, std::env::var_os(PLUGIN_FOLDER).is_some());
+}
+
+/// `has_plugins` says that the client gets a plugin folder from the environment of this process.
+pub(super) fn apply_beside(account: &AccountRecord, spec: &mut SpawnSpec, has_plugins: bool) {
     let (Sharing::With(from), Some(folder)) = (account.sharing(), account.config_dir.as_deref())
     else {
         return;
@@ -34,7 +39,7 @@ pub fn apply(account: &AccountRecord, spec: &mut SpawnSpec) {
     }
     let _ = refresh(login.client, login.folder, login.from);
     if login.client == ProviderKind::Claude {
-        share_plugins(&login, spec);
+        share_plugins(&login, spec, has_plugins);
     }
     // Another program that starts the client can refuse its options.
     if !crate::primer::runs_client(login.client, &spec.program) {
@@ -76,10 +81,9 @@ pub(crate) fn is_added(setting: &str) -> bool {
 }
 
 /// The settings say which plugins are on, so the plugins come from the same login.
-fn share_plugins(login: &Login, spec: &mut SpawnSpec) {
+fn share_plugins(login: &Login, spec: &mut SpawnSpec, has_plugins: bool) {
     let settings = Path::new("settings.json");
-    let is_set = std::env::var_os(PLUGIN_FOLDER).is_some()
-        || spec.env.iter().any(|(name, _)| name == PLUGIN_FOLDER);
+    let is_set = has_plugins || spec.env.iter().any(|(name, _)| name == PLUGIN_FOLDER);
     let shares_settings = login.is_ours(settings) || login.leads_there(settings);
     if !is_set
         && shares_settings

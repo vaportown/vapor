@@ -95,7 +95,9 @@ impl Two {
             cwd: self.folder.path().join(project).display().to_string(),
             initial_prompt_via_queue: false,
         };
-        apply(&login(self.client, Some(&self.second), sharing), &mut spec);
+        // The session that runs this test can have a plugin folder.
+        let account = login(self.client, Some(&self.second), sharing);
+        launch::apply_beside(&account, &mut spec, false);
         spec
     }
 
@@ -1359,6 +1361,12 @@ fn plugins_come_from_the_login_that_gives_the_settings() {
     let two = Two::claude(&[], &[]);
     two.share().unwrap();
     assert_eq!(two.start(&[]).env.len(), 1);
+    // A folder from the environment stays.
+    let mut spec = two.start_as(Sharing::Kept, "claude", "", &[]);
+    let sharing = Sharing::With(two.first.to_str().unwrap());
+    let account = login(two.client, Some(&two.second), sharing);
+    launch::apply_beside(&account, &mut spec, true);
+    assert!(spec.env.is_empty());
 }
 
 #[test]
