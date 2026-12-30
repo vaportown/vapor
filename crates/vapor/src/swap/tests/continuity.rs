@@ -2088,6 +2088,37 @@ fn an_old_refusal_stays_history_until_somebody_asks_the_client_for_something() {
     assert!(!pty.client_carry().only_opened);
 }
 
+// [limit.switch] Claude Code can take its time after Enter. Until it draws something, its screen
+// still ends in what another login refused, and this one isn't full.
+#[test]
+fn an_old_refusal_stays_history_until_claude_code_draws_after_an_enter() {
+    let conversation = vapor_vt::samples::CLAUDE_LIMIT_HISTORY.as_bytes();
+    let (mut pty, _reader, written, pace) = idle_handoff_client();
+    pty.opening_history = Some((0, 0));
+    pty.draw(conversation);
+    let state = |pty: &LivePty| {
+        let view = ScreenView::read(pty);
+        let limited = is_limit_state(view.classification).is_some();
+        (limited, view.at_empty_prompt)
+    };
+    assert_eq!(state(&pty), (false, true));
+    let line = "Resume the guide check";
+    let delivery = pty
+        .deliver_prompt(line, &mut Vec::new(), &pace, false, || false)
+        .unwrap();
+    assert_eq!(written.text(), format!("{line}\r"));
+    assert_eq!(delivery, PromptDelivery::Unconfirmed);
+    // Neither full nor ready for another line.
+    assert_eq!(state(&pty), (false, false));
+    // The next release of Vapor couldn't tell what the client drew since.
+    assert!(!pty.client_carry().only_opened);
+    // This login refuses the turn, too. No later Enter turns that into history.
+    pty.draw(conversation);
+    assert_eq!(state(&pty), (true, false));
+    pty.record_enter();
+    assert_eq!(state(&pty), (true, false));
+}
+
 /// Codex keeps the refusal with the turn that it ended, and shows it again when it opens the
 /// conversation. Each login would seem to be full.
 #[test]
