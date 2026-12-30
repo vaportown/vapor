@@ -3770,7 +3770,7 @@ mod tests {
     /// as Codex 0.180.0 draws them.
     type SideRows = (usize, usize, &'static str, &'static [&'static str]);
     /// The status rows show the tab's name, whole or cut.
-    const NAMED_SIDE_TABS: [SideRows; 12] = [
+    const NAMED_SIDE_TABS: [SideRows; 13] = [
         (
             163,
             108,
@@ -3795,6 +3795,16 @@ mod tests {
             100,
             63,
             "‹  Read th… ×   Coordin… ×    +  ›",
+            &[
+                "  GPT-6.3 Astra xhigh · ~/work ·",
+                "  Coordinate release checks after",
+                "  merg",
+            ],
+        ),
+        (
+            100,
+            63,
+            "‹  Coordin… ×   Read th… ×  › +  ›",
             &[
                 "  GPT-6.3 Astra xhigh · ~/work ·",
                 "  Coordinate release checks after",

@@ -1194,13 +1194,19 @@ pub fn may_change_keys(login: Option<&str>, cwd: &str, options: &[String]) -> bo
         Ok(false)
     };
     let home = std::env::var_os("HOME");
-    // Codex reads the project settings of the folder that `--cd` names. After a move the option
-    // is gone, and `cwd` is that folder.
+    let home = home.as_deref().map(Path::new);
+    let mut folders = crate::primer::codex_config_folders(login, home, cwd);
+    // Codex reads the project settings of the folder that `--cd` names. After a move `cwd` is
+    // that folder, and the option is left over. With a link on the way Codex can go by the path
+    // as typed, so look above both.
     let named = rollout::named_folder(options).map(|folder| Path::new(cwd).join(folder));
-    let named = named.and_then(|folder| folder.canonicalize().ok());
-    let cwd = named.as_deref().and_then(Path::to_str).unwrap_or(cwd);
+    let real = |folder: &Path| folder.canonicalize().ok();
+    let others = [real(Path::new(cwd)), named.as_deref().and_then(real), named];
+    for folder in others.iter().flatten() {
+        folders.extend(crate::primer::project_codex_folders(folder));
+    }
     crate::primer::codex_override(options, |arg| arg.contains("keymap"))
-        || crate::primer::codex_config_folders(login, home.as_deref().map(Path::new), cwd)
+        || folders
             .iter()
             .any(|folder| in_folder(folder).unwrap_or(true))
 }
@@ -1469,10 +1475,11 @@ mod tests {
         fs::create_dir(project.join(".git")).unwrap();
         let cwd = project.join("app");
         fs::create_dir(&cwd).unwrap();
-        let changes = |options: &[&str]| {
+        let changes_in = |cwd: &Path, options: &[&str]| {
             let options: Vec<_> = options.iter().map(|s| s.to_string()).collect();
             may_change_keys(login.to_str(), cwd.to_str().unwrap(), &options)
         };
+        let changes = |options: &[&str]| changes_in(&cwd, options);
         assert!(!changes(&[]));
         for (settings, changed) in [
             (
@@ -1527,6 +1534,7 @@ mod tests {
             &["-C=../../other"],
             &["--cd", other.to_str().unwrap()],
             &["--cd=../../other"],
+            &["-C", "..", "resume", "-C", "../../other"],
         ] {
             assert!(changes(options), "{options:?}");
         }
@@ -1534,14 +1542,37 @@ mod tests {
             &["-c", "model=o3", "--full-auto"][..],
             &["--", "-c", "tui.keymap.preset=\"vim\""],
             &["--", "-C", "../../other"],
+            &["-C", "../../other", "resume", "-C", ".."],
             &["--worktree"],
         ] {
             assert!(!changes(options), "{options:?}");
         }
+        // A link belongs to the project that holds it and to the one where it leads.
+        let elsewhere = root.path().join("elsewhere");
+        fs::create_dir_all(elsewhere.join(".git")).unwrap();
+        fs::create_dir(elsewhere.join("app")).unwrap();
+        let link = project.join("link");
+        vapor_os::update::symlink(&elsewhere.join("app"), &link).unwrap();
+        for (project, name) in [(&project, "work"), (&elsewhere, "elsewhere")] {
+            assert!(!changes(&["-C", "../link"]) && !changes_in(&link, &[]));
+            let file = project.join(".codex/config.toml");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, settings).unwrap();
+            assert!(changes(&["-C", "../link"]), "{name}");
+            let from = other.join("none");
+            assert!(
+                changes_in(&from, &["--cd", link.to_str().unwrap()]),
+                "{name}"
+            );
+            assert!(changes_in(&link, &[]), "after a move to the link, {name}");
+            fs::remove_file(&file).unwrap();
+        }
         fs::write(cwd.join(".codex/config.toml"), settings).unwrap();
         assert!(changes(&["--worktree"]));
-        assert!(changes(&["--cd", "app"]), "after a move into project/app");
-        assert!(!changes(&["--cd", "../.."]));
+        // After a move `cwd` is the folder that the option named from the first one.
+        for named in ["..", "app", cwd.to_str().unwrap()] {
+            assert!(changes(&["--cd", named]), "after a move to {named}");
+        }
     }
 
     #[test]
