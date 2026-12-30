@@ -1116,6 +1116,23 @@ impl VaporClient {
         changed_login(status, &reply)
     }
 
+    /// Older services can refuse a new registration method. Retrying as an
+    /// ordinary save would overwrite the current login or create a second one.
+    async fn register_login(
+        &self,
+        method: &str,
+        path: &str,
+        account: &AccountRecord,
+        wait: Duration,
+    ) -> Result<(AccountRecord, bool), String> {
+        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+        let (status, reply) = self.send_login(method, path, Some(&body), wait).await?;
+        if matches!(status, 404 | 405) {
+            return Err("Vapor's service is older than this command. When sessions and jobs are idle, run `vapor daemon restart` and try again.".into());
+        }
+        Ok((changed_login(status, &reply)?, status == 201))
+    }
+
     /// Saves a login. Only the ledger knows whether an earlier pause still applies.
     pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
         vapor_providers::connections::allow_subscriptions()?;
@@ -1128,9 +1145,9 @@ impl VaporClient {
         } else {
             "POST"
         };
-        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
-        self.change_login(method, "/v1/accounts", Some(&body), IO_TIMEOUT)
+        self.register_login(method, "/v1/accounts", account, IO_TIMEOUT)
             .await
+            .map(|(row, _)| row)
     }
 
     /// A new harness may need a suffix. A lost reply cannot be retried as an upsert.
@@ -1141,10 +1158,10 @@ impl VaporClient {
         if let Some(pool) = self.pool_file().await {
             return pool.save_account(account.clone(), AccountEdit::Add);
         }
-        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
         let wait = Duration::from_secs(30);
-        self.change_login("POST", "/v1/accounts/new", Some(&body), wait)
+        self.register_login("POST", "/v1/accounts/new", account, wait)
             .await
+            .map(|(row, _)| row)
     }
 
     /// Only an explicit label in `harness add` renames a matching login.
@@ -1162,15 +1179,9 @@ impl VaporClient {
             };
             return pool.save_login(account.clone(), edit, relabel);
         }
-        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
         let path = format!("/v1/accounts/add?allocate={allocate}&relabel={relabel}");
-        let (status, reply) = self
-            .send_login("POST", &path, Some(&body), Duration::from_secs(30))
-            .await?;
-        if matches!(status, 404 | 405) {
-            return Err("Vapor's service is older than this command. Restart it with `vapor daemon restart`.".into());
-        }
-        Ok((changed_login(status, &reply)?, status == 201))
+        self.register_login("POST", &path, account, Duration::from_secs(30))
+            .await
     }
 
     /// Finds the logins on this computer and adds the new ones (`POST /v1/accounts/import`).
@@ -3391,6 +3402,21 @@ mod tests {
             let saved = client.upsert_account(&login).await.unwrap();
             assert_eq!(saved.readiness, resumed.readiness);
         }
+    }
+
+    // [usage.actions] An older daemon cannot save just the login details.
+    #[tokio::test]
+    async fn a_paused_login_on_an_older_daemon_explains_how_to_retry() {
+        let address = crate::onboarding::stand_in::serve(|request| {
+            assert_eq!(request.what, "PATCH /v1/accounts");
+            request.answer(405, "");
+        });
+        let mut client = VaporClient::new(&format!("http://{address}"), None).unwrap();
+        client.bearer_token = Some("fixture".into());
+        let mut login = sample_account("claude:work");
+        login.readiness = vapor_core::ranking::hold_readiness("old".into(), None);
+        let message = client.upsert_account(&login).await.unwrap_err();
+        assert!(message.contains("vapor daemon restart"), "{message}");
     }
 
     // [usage.actions] A repeated Resume can arrive after a provider or sign-in change.
