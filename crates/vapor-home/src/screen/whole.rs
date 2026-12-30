@@ -923,7 +923,7 @@ fn walk(cases: u32, ways: impl Strategy<Value = Way>) {
                         screen.daemon(FromDaemon::Reply(number, answer(number)), ms);
                     }
                     Effect::Edit(part, text) => screen.edited(part, Ok(text + WORDS[3])),
-                    Effect::Bug | Effect::Reopen | Effect::Started | Effect::Flash(..) | Effect::Copy(_) | Effect::End(_) => {}
+                    Effect::Bug | Effect::OpenLink(..) | Effect::Reopen | Effect::Started | Effect::Flash(..) | Effect::Copy(_) | Effect::End(_) => {}
                 }
             }
             let (cols, rows) = (screen.cols, screen.rows);
@@ -3688,6 +3688,7 @@ fn session_detail_opens_here_and_keeps_the_new_session_draft() {
 }
 
 mod columns;
+mod links;
 mod reading;
 mod replies;
 mod selection;

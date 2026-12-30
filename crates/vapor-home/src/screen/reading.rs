@@ -440,7 +440,10 @@ pub(super) fn is_word(row: &Row, col: u16) -> bool {
 /// Words that are no button. A sign between two buttons is none either.
 fn is_text(spot: &Spot) -> bool {
     let says = |text: &str| text.chars().any(char::is_alphanumeric);
-    spot.tap.is_none() && matches!(&spot.what, What::Words(text, _) if says(text.as_str()))
+    spot.tap
+        .as_ref()
+        .is_some_and(crate::markdown::WebLink::is_tap)
+        || spot.tap.is_none() && matches!(&spot.what, What::Words(text, _) if says(text.as_str()))
 }
 
 /// Where the letter in this cell begins.

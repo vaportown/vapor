@@ -3,6 +3,7 @@
 
 import AppKit
 import Foundation
+import GhosttyVt
 import XCTest
 @testable import VaporAppCore
 
@@ -695,6 +696,78 @@ final class DesktopTests: XCTestCase {
         let deadline = Date().addingTimeInterval(5)
         while shows("SESSIONS"), Date() < deadline { wait(0.01) }
         XCTAssertFalse(shows("SESSIONS"), engine.plainTextLines().joined(separator: "\n"))
+    }
+
+    // [sessions.chapters] Read an agent's answer through the same PTY and canvas as the menu bar.
+    func testAgentMarkdownReachesTheCanvas() throws {
+        guard let binary = ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_TERMINAL"], !binary.isEmpty else {
+            throw XCTSkip("Set VAPOR_MAC_TEST_TERMINAL with scripts/desktop-fixture.py.")
+        }
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (canvas, engine, window) = try hiddenCanvas()
+        defer { canvas.detach(); engine.close() }
+        let grid = engine.currentGeometry
+        let session = try PTYSession(
+            executablePath: binary, arguments: ["--exact", "the_program_in_the_terminal", "--nocapture"],
+            environment: ["VAPOR_HOME_TEST_ROLE": "markdown", "HOME": home.path,
+                          "VAPOR_HOME_TEST_SAVED": home.appendingPathComponent("screen").path],
+            workingDirectory: home.path, cols: grid.cols, rows: grid.rows,
+            widthPx: UInt16(clamping: grid.cellWidthPx * UInt32(grid.cols)),
+            heightPx: UInt16(clamping: grid.cellHeightPx * UInt32(grid.rows)),
+            autoStart: false, onOutput: { engine.writeVT($0) }, onExit: { _ in }
+        )
+        defer { session.stop(waitForExit: true) }
+        engine.onWritePTY = { [weak session] in session?.write($0) }
+        canvas.onWriteInput = session.write
+        session.start()
+        awaitText("Release", in: engine)
+        // [screen.guard] The session row must stay put for 400 ms before it accepts a click.
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        try display(canvas)
+        let lines = engine.plainTextLines()
+        let row = try XCTUnwrap(lines.firstIndex { $0.contains("Release") })
+        let start = try XCTUnwrap(lines[row].range(of: "Release")?.lowerBound)
+        let col = CGFloat(lines[row].distance(from: lines[row].startIndex, to: start))
+        canvas.mouseDown(with: try mouse(.leftMouseDown, in: canvas, col, CGFloat(row)))
+        canvas.mouseUp(with: try mouse(.leftMouseUp, in: canvas, col, CGFloat(row)))
+        awaitText("Latest answer", in: engine)
+        awaitText("#412", in: engine)
+        try display(canvas)
+        XCTAssertFalse(window.isVisible)
+        let answer = engine.plainTextLines().joined(separator: "\n")
+        XCTAssertTrue(answer.contains("upload lock"))
+        for syntax in ["## Done", "**", "`upload lock`", "[#412]", "https://github.com"] {
+            XCTAssertFalse(answer.contains(syntax), answer)
+        }
+
+        // Read the same bold and underline bits as TerminalCanvasView.
+        var cache: [KittyImageCacheKey: CGImage] = [:]
+        var bold = "", underlined = ""
+        engine.drawFrame(imageCache: &cache) { state, rows, cells, _, _, _, _, _, _, _, _ in
+            var iter = rows, rowCells = cells
+            var scratch = [UInt8](repeating: 0, count: 64)
+            guard ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &iter) == GHOSTTY_SUCCESS
+            else { return }
+            while ghostty_render_state_row_iterator_next(iter) {
+                guard ghostty_render_state_row_get(iter, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &rowCells) == GHOSTTY_SUCCESS
+                else { continue }
+                while ghostty_render_state_row_cells_next(rowCells) {
+                    var style = GhosttyStyle()
+                    let result = ghostty_render_state_row_cells_get(rowCells, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE, &style)
+                    guard result == GHOSTTY_SUCCESS else { continue }
+                    let text = readCellUTF8(rowCells, scratch: &scratch)
+                    if style.flags & 1 != 0 { bold.append(text) }
+                    if style.flags & (7 << 8) != 0 { underlined.append(text) }
+                }
+            }
+        }
+        XCTAssertTrue(bold.contains("nothing") && bold.contains("changed"), bold)
+        XCTAssertFalse(bold.contains("The notes"), bold)
+        XCTAssertTrue(underlined.contains("#412"), underlined)
+        XCTAssertFalse(underlined.contains("upload"), underlined)
     }
 
     private func awaitText(_ text: String, in engine: GhosttyTerminalEngine,

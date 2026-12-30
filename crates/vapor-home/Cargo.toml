@@ -30,6 +30,11 @@ shell-words = "1"
 tempfile = "3"
 unicode-segmentation = "1"
 unicode-width = "0.2"
+# Parse CommonMark into screen pieces without shipping an HTML renderer or a second CLI.
+pulldown-cmark = { version = "0.13.6", default-features = false }
+# Recognize bare URLs among prose punctuation, then validate their HTTP authority.
+linkify = "0.11"
+http = "1"
 
 [dev-dependencies]
 portable-pty.workspace = true

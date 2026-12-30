@@ -123,6 +123,8 @@ pub enum Effect {
     Edit(Which, String),
     /// Open a draft in the person's browser. Nothing is submitted.
     Bug,
+    /// The person chose Open after reviewing this address.
+    OpenLink(u64, crate::markdown::WebLink),
     /// A change of the daemon's state went missing, so the feed has to start again.
     Reopen,
     /// Something started from the prompt.
@@ -573,6 +575,10 @@ impl Screen {
 
     pub(crate) fn paste_stopped(&self) -> bool {
         self.paste_notice.as_ref().is_some_and(|n| n.stopped)
+            || self
+                .panel
+                .as_ref()
+                .is_some_and(panels::Panel::paste_stopped)
     }
 
     /// A restart loses these fields. Allow a minute after the last key to
@@ -935,11 +941,14 @@ impl Screen {
             self.draw_detail();
             return self.replaced(last);
         }
-        if self.panel.is_some() {
-            self.watch(InView {
-                drafts: self.replies.protected_sessions(),
-                ..InView::default()
-            });
+        if let Some(panel) = &self.panel {
+            // Keep the reader's place while its links are open. The hidden
+            // grid and previews no longer need updates.
+            let session = self
+                .reading_session()
+                .filter(|id| panel.shows_links() && self.home.session(id).is_some())
+                .map(str::to_owned);
+            self.watch_reader(session);
             let frame = self.panel_frame();
             let last = std::mem::replace(&mut self.frame, frame);
             return self.replaced(last);
@@ -1911,6 +1920,15 @@ impl Screen {
         });
     }
 
+    fn watch_reader(&mut self, session: Option<String>) {
+        self.watch(InView {
+            drafts: self.replies.protected_sessions(),
+            detail: session.is_some(),
+            sessions: session.into_iter().collect(),
+            rows: Vec::new(),
+        });
+    }
+
     fn watch(&mut self, wanted: InView) {
         let same = match &self.look.sent {
             Some(sent) => *sent == wanted,
@@ -2026,7 +2044,7 @@ impl Screen {
         if !self.elsewhere {
             self.words_due = self.words_due.map(|_| self.words_at + WORDS);
         }
-        if (self.panel.is_some() || !self.replies.finished()) && self.panel_input(&input, arrived) {
+        if self.panel_input(&input, arrived) {
             return;
         }
         self.after_letters(&input, arrived);

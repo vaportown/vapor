@@ -56,6 +56,8 @@ pub enum Tone {
     On,
     /// Text that matched a search.
     Match,
+    /// Formatting in a reply, independent of the status of the session.
+    Markdown(Inline),
     /// Something runs. Green, and a piece that is only `●` in this tone moves.
     Working,
     /// A session at work, with its client's pattern and recent output.
@@ -82,6 +84,17 @@ pub enum Tone {
     /// A line that an edit removed, or the word on a step that failed. It asks for
     /// nothing, so its red is softer than that of `NeedsYou`.
     Removed,
+}
+
+/// Marks can nest, including a code span inside a link in a heading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Inline {
+    pub bold: bool,
+    pub italic: bool,
+    pub strike: bool,
+    pub code: bool,
+    pub link: bool,
+    pub pull: bool,
 }
 
 /// What lies behind a whole row, also behind one without words.

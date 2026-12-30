@@ -162,6 +162,8 @@ pub enum Event {
     Learned,
     /// The system couldn't open GitHub. Offer the terminal command instead.
     BugFailed,
+    /// The result of an explicit Open in the link preview.
+    LinkOpened(u64, bool),
     /// The local display preference has finished writing.
     LayoutStored(bool),
 }
@@ -627,6 +629,7 @@ fn drive_loop<'a>(
                     }
                 }
                 Event::BugFailed => screen.bug_failed(),
+                Event::LinkOpened(id, ok) => screen.link_opened(id, ok),
                 Event::LayoutStored(ok) => screen.layout_stored(ok),
                 Event::Learned => {
                     if edits.learned(&mut screen, ms) {
@@ -742,6 +745,17 @@ fn drive_loop<'a>(
                                 let _ = into.send(Event::BugFailed);
                             }
                         });
+                    }
+                    Effect::OpenLink(id, address) => {
+                        let computer = options.setup.clone();
+                        let into = into.clone();
+                        let started = thread::Builder::new().spawn(move || {
+                            let ok = computer.is_some_and(|host| host.show_link(&address).is_ok());
+                            let _ = into.send(Event::LinkOpened(id, ok));
+                        });
+                        if started.is_err() {
+                            screen.link_opened(id, false);
+                        }
                     }
                     Effect::Edit(part, text) => {
                         let text = host.edit(&text);

@@ -46,6 +46,8 @@ Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window ed
 
 Drag over your prompt, or hold Shift and press the arrow keys, to select part of it. Command+A selects all of it. Press Command+C to copy, Command+X to cut, and Command+V to paste. Command+Z undoes your last edit, and Command+Shift+Z brings it back. Command+Delete removes the text between the last line break and the cursor. Drag over any other text, such as an answer or a row of a list, to copy it when you let go.
 
+Click an underlined link in an answer or summary to check the full address. In the [reader](prompt-history.md), press Ctrl+P to see the links on screen. Tab moves to the next link. Press Enter to open it, Ctrl+C to copy it, or Esc to go back.
+
 Click **Layout** or press Ctrl+O to [preview session rows](session-layout.md). Try a check count in both views before applying it. You can move the screen during the review. Finish composing text before opening the review.
 
 Open **More options** and choose **Open Vapor in Rex** or press Command+O to bring the Rex workspace forward. Right-click the menu bar icon for the same menu, including **Restart screen**, size presets, **Launch at login**, **Notification settings…**, and **Quit Vapor**.

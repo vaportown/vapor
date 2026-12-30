@@ -200,6 +200,9 @@ pub struct Look {
     pub paper: Option<Paint>,
     pub bold: bool,
     pub faint: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strike: bool,
     /// Text and background change places.
     pub swap: bool,
 }
@@ -346,7 +349,12 @@ impl Paper {
                 ..Look::default()
             };
         }
-        tone.map_or(self.plain(), |tone| self.look(tone))
+        let mut look = tone.map_or(self.plain(), |tone| self.look(tone));
+        if matches!(tone, Some(Tone::Markdown(_))) {
+            look.paper = self.plain().paper;
+            look.ink = None;
+        }
+        look
     }
 
     /// The colors for pictures, when there are any. Shapes take the colors of the text
@@ -458,6 +466,41 @@ impl Paper {
                 bold: true,
                 ..plain
             },
+            (Tone::Markdown(mark), inks) => {
+                let mut look = Look {
+                    bold: mark.bold,
+                    italic: mark.italic,
+                    underline: mark.link,
+                    strike: mark.strike,
+                    ..plain
+                };
+                // Code and PR numbers have a quiet background. Links keep their
+                // underline even in a terminal without color or a known palette.
+                if let Some(i) = inks {
+                    let tint = Rgb([75, 159, 238]);
+                    let paper = if mark.pull {
+                        i.colors.paper.toward(tint, 0.15)
+                    } else if mark.code {
+                        i.colors.shade(0.10)
+                    } else {
+                        i.colors.paper
+                    };
+                    if mark.link || mark.code {
+                        let colors = Colors { paper, ..i.colors };
+                        let ink = if mark.link { tint } else { colors.ink };
+                        look.ink = Some(Paint::Rgb(colors.apart(ink, READABLE)));
+                        if paper != i.colors.paper {
+                            look.paper = Some(Paint::Rgb(paper));
+                        }
+                    }
+                } else {
+                    look.bold |= mark.code || mark.pull;
+                    if mark.link {
+                        look.ink = own(6).ink;
+                    }
+                }
+                look
+            }
             (Tone::Dim | Tone::Done, Some(i)) => self.ink(i.gray),
             (Tone::Dim | Tone::Done, None) => FAINT,
             (Tone::Quiet, Some(i)) => self.ink(i.quiet),
@@ -505,6 +548,9 @@ const FAINT: Look = Look {
     paper: None,
     bold: false,
     faint: true,
+    italic: false,
+    underline: false,
+    strike: false,
     swap: false,
 };
 

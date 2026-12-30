@@ -51,7 +51,7 @@ const SPEAK: &str = "right right right f2";
 const MIXED_CONNECTION: &str = "tab up up up up up";
 
 const HELP: &str = "look [--width N] [--height N] [--dark | --light] [--plain] [--color]
-     [--frame N] [--state busy|view|proposal|widgets|activity|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
+     [--frame N] [--state busy|view|proposal|widgets|activity|markdown|landing|projects|team|nine|eleven|too-soon|evening|answered|one|many|crowd|stopped|old-daemon|rough|morning|quiet|awake|unlocked|low]
      [--state careful|queue|needs|dialog|twenty|long-request|spoken|download|offline|prompt]
      [--state started|uncounted|voice|voice-paused|voice-asks|voice-denied|used-up|instead]
      [--state first-run|sign-in|no-rex|defaults|key|remote-control]
@@ -157,6 +157,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("proposal", "proposal", "", "", ""),
         ("widgets", "widgets", "", "", ""),
         ("activity", "activity", "", "", ""),
+        ("markdown", "markdown", "Release", "", ""),
         ("landing", "landing", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
@@ -198,6 +199,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
     let large = [
         ("busy", "busy", "", "", ""),
         ("activity", "activity", "", "", ""),
+        ("markdown", "markdown", "Release", "", ""),
         ("landing", "landing", "", "", ""),
         ("projects", "projects", "", "", ""),
         ("quiet", "quiet", "", "", ""),
@@ -597,6 +599,7 @@ impl Shot {
             }
             "team" => (team(), ""),
             "activity" => (activity(), ""),
+            "markdown" => (sample::markdown(), ""),
             "landing" => (landing(), ""),
             "projects" => (projects(), ""),
             "nine" => (sample::nine(), "Fix the flaky upload test"),
@@ -1654,6 +1657,17 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
         } else {
             ""
         };
+        let italic = if run.look.italic {
+            " font-style=\"italic\""
+        } else {
+            ""
+        };
+        let decoration = match (run.look.underline, run.look.strike) {
+            (true, true) => " text-decoration=\"underline line-through\"",
+            (true, false) => " text-decoration=\"underline\"",
+            (false, true) => " text-decoration=\"line-through\"",
+            _ => "",
+        };
         // Each word starts at its own cell, so a font that is a little wider can't drift.
         let mut at = 0_usize;
         for word in run.text.split_inclusive(' ') {
@@ -1688,7 +1702,7 @@ fn draw_svg(canvas: &Canvas, theme: &Theme, shot: &Shot) -> String {
             } else if !letters.is_empty() {
                 let _ = writeln!(
                     out,
-                    "<text x=\"{:.2}\" y=\"{:.2}\" fill=\"{fill}\"{bold}{faint}>{}</text>",
+                    "<text x=\"{:.2}\" y=\"{:.2}\" fill=\"{fill}\"{bold}{faint}{italic}{decoration}>{}</text>",
                     x + at as f32 * CELL.0,
                     y + CELL.1 * 0.74,
                     letters

@@ -9,6 +9,8 @@ use crate::view::{Tap, age, flow};
 use crate::views::{compact, measurement};
 use vapor_proto::views::{Card, Edit, Layout, MAX_VALUE, Order, Preferences, Subject, View};
 
+mod links;
+
 const LIST: &str = "views.list";
 pub(super) const OPEN: &str = "views.open/";
 
@@ -24,6 +26,7 @@ enum Page {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    links: Option<links::Links>,
     page: Page,
     subject: Option<Subject>,
     item: Option<Box<View>>,
@@ -89,6 +92,10 @@ fn list(home: &Home, width: usize, now: Secs) -> Vec<Line> {
 }
 
 impl Panel {
+    pub(super) fn shows_links(&self) -> bool {
+        self.links.is_some()
+    }
+
     fn go(&mut self, page: Page) {
         self.page = page;
         self.selected.clear();
@@ -97,6 +104,9 @@ impl Panel {
     }
 
     fn content(&self, home: &Home, width: usize, now: Secs) -> Vec<Line> {
+        if let Some(links) = &self.links {
+            return links.content(width);
+        }
         if self.pending.is_some() {
             return vec![line("pending", Tone::Dim, "Waiting for Vapor…")];
         }
@@ -547,7 +557,8 @@ impl Screen {
     }
 
     fn panel_size(&self) -> (usize, u16) {
-        let step = if self.cols <= 50 && self.rows >= 12 {
+        let links = self.panel.as_ref().is_some_and(Panel::shows_links);
+        let step = if self.cols <= 50 && self.rows >= 12 && !links {
             2
         } else {
             1
@@ -567,24 +578,32 @@ impl Screen {
         }
         let m = Margins::of(self.cols);
         let mut place = |y, line| frame.foot(Region::Main, m, y, (Which::Usage, line));
-        let back = if matches!(p.page, Page::List) {
+        let back = if !p.shows_links() && matches!(p.page, Page::List) {
             "‹ Close"
         } else {
             "‹ Back"
         };
         let mut head = button("back", back);
-        let label = if p.subject.is_none() {
-            "Views"
+        if let Some(links) = &p.links {
+            head.right.push(links.heading());
         } else {
-            "All views"
-        };
-        head.right.push(Piece::tap(Tone::Changed, label, "all"));
+            let label = if p.subject.is_none() {
+                "Views"
+            } else {
+                "All views"
+            };
+            head.right.push(Piece::tap(Tone::Changed, label, "all"));
+        }
         place(0, head);
         if self.rows < 3 {
             return frame;
         }
         let mut lines = p.content(&self.home, usize::from(m.width), self.now);
         let total = lines.len();
+        // Give each action its own space without separating parts of an address.
+        let spaced = p.shows_links()
+            && total + lines.iter().filter(|l| l.join == Join::Line).count() <= room;
+        let mut gap = 0;
         p.stops = lines.iter().map(|l| l.key.clone()).collect();
         let cursor = lines.iter().position(|l| l.key == p.selected).unwrap_or(0);
         if p.pending.is_none() {
@@ -605,13 +624,22 @@ impl Screen {
         });
         layout::complete(lines.get_mut(shown).into_iter().flatten(), ends);
         for (i, l) in lines.iter_mut().enumerate().skip(top).take(room) {
-            l.marked = i == cursor;
+            l.marked = !p.shows_links() && i == cursor;
             l.nth = Some(i);
             l.key = format!("panel/{rev}/{}", l.key);
-            place((i - top + 1) as u16 * step, std::mem::take(l));
+            if spaced && l.join == Join::Line {
+                gap += 1;
+            }
+            place((i - top + 1) as u16 * step + gap, std::mem::take(l));
         }
         let count = self.home.needs.len();
         let copied = self.selection.note();
+        if p.shows_links() && total <= room {
+            if let Some(copied) = copied {
+                place(self.rows - step, line("copied", Tone::Dim, copied));
+            }
+            return frame;
+        }
         let tone = copied.as_ref().map_or(Tone::Dim, |_| Tone::Text);
         let note = if let Some(copied) = copied {
             copied
@@ -644,6 +672,17 @@ impl Screen {
         let room = self.panel_size().0;
         let Some(p) = &mut self.panel else { return };
         if p.pending.is_some() {
+            return;
+        }
+        if p.shows_links() {
+            // A long address scrolls as text, without a row-by-row highlight.
+            p.top = p
+                .top
+                .saturating_add_signed(delta)
+                .min(p.stops.len().saturating_sub(room));
+            if let Some(key) = p.stops.get(p.top) {
+                p.selected.clone_from(key);
+            }
             return;
         }
         let at = p.stops.iter().position(|k| k == &p.selected).unwrap_or(0);
@@ -697,7 +736,10 @@ impl Screen {
     pub(super) fn panel_input(&mut self, input: &Input, arrived: u64) -> bool {
         let shortcut = matches!(input,Input::Key(k) if k.ctrl && !k.alt && k.code==Code::Char('t'));
         if self.panel.is_none() {
-            if !shortcut || self.help.is_some() || self.reviewing() {
+            if self.preview_link(input, arrived) {
+                return true;
+            }
+            if self.replies.finished() || !shortcut || self.help.is_some() || self.reviewing() {
                 return false;
             }
             let subject = if let Some(id) = self.reading_session() {
@@ -712,6 +754,9 @@ impl Screen {
         }
         if shortcut {
             self.leave_views(arrived);
+            return true;
+        }
+        if self.panel.as_ref().is_some_and(Panel::shows_links) && self.link_input(input, arrived) {
             return true;
         }
         let room = self.panel_size().0 as isize;
@@ -780,6 +825,7 @@ impl Screen {
             "all" => return self.open_views(None),
             "prev" => return self.panel_move(-room),
             "next" => return self.panel_move(room),
+            _ if p.shows_links() => return self.link_command(key, arrived),
             _ if p.pending.is_some() => return,
             "reload" => {
                 if matches!(p.page, Page::Customize(_)) {

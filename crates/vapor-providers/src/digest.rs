@@ -187,7 +187,7 @@ fn parse(stdout: &[u8], model: &str, input: &Input<'_>) -> Attempt {
 }
 
 fn argv(model: &str, effort: &str, reserved_microfuel: u64) -> Vec<String> {
-    let system = "Summarize the supplied conversation data. Output only the requested JSON object, without Markdown.";
+    let system = "Summarize the supplied conversation data. Output only the requested JSON object without code fences.";
     let usd = format!(
         "{}.{:08}",
         reserved_microfuel / 100_000_000,
@@ -382,6 +382,47 @@ mod tests {
         .unwrap();
         assert!(!prompt.contains("hunter2"), "{prompt}");
         assert!(prompt.contains("@db.example.com/app."), "{prompt}");
+    }
+
+    // [sessions.chapters] The client must return a JSON object.
+    #[test]
+    fn inline_markdown_belongs_in_summary_strings() {
+        let source = Input {
+            turn: 2,
+            previous_chapter: "",
+            current_chapter: "The guide is **ready**.",
+            request: "Test the parser.",
+            response: "The parser passed. Which file should I check?",
+        };
+        let request = prompt(&source).unwrap();
+        let format = request
+            .split("\n\n")
+            .find(|section| section.contains("inline Markdown"))
+            .expect("summary formatting instructions");
+        for field in [
+            "turn_summary",
+            "chapter_summary",
+            "finalized_chapter.summary",
+        ] {
+            assert!(format.contains(field), "{field}");
+        }
+        let args = argv("claude-sonnet-4-6", "low", 2_500_000);
+        let system = &args.windows(2).find(|a| a[0] == "--system-prompt").unwrap()[1];
+        assert!(system.contains("JSON") && !system.contains("without Markdown"));
+
+        let summary = "The `parser` **passed**. The next file awaits a decision.";
+        let mut answer = json!({
+            "turn_summary":summary, "chapter_title":"Test the parser",
+            "chapter_summary":summary, "starts_chapter":true,
+            "finalized_chapter":{"title":"Review the guide","summary":source.current_chapter},
+            "outcome":"asked", "asks":["Which file should I check?"]
+        });
+        let digest = parse_answer(&answer.to_string(), &source).0.unwrap();
+        assert_eq!(serde_json::to_value(digest).unwrap(), answer);
+        let fenced = format!("```json\n{answer}\n```");
+        assert!(parse_answer(&fenced, &source).0.is_none());
+        answer["turn_summary"] = json!("**Passed**.\nChoose a file.");
+        assert!(parse_answer(&answer.to_string(), &source).0.is_none());
     }
 
     #[test]

@@ -1067,7 +1067,7 @@ fn a_pasted_text_takes_a_few_rows() {
     let rows = text(&record(std::slice::from_ref(&ran), 60, 90, false));
     assert_eq!(rows[1], "Ran     step 1");
     assert_eq!(rows[6..], ["        step 6", "        19 more lines", ""]);
-    assert_eq!(one_row(&ran, Tone::Text).text(), "Ran     step 1…");
+    assert_eq!(one_row(&ran, 40, Tone::Text).text(), "Ran     step 1…");
 }
 
 #[test]
@@ -1099,7 +1099,7 @@ fn a_step_that_failed_says_so_in_one_word() {
     let reds: Vec<_> = rows.iter().map(red).collect();
     assert_eq!(reds, [true, false, false, false]);
     // In a tile the word is as quiet as the others there.
-    let row = one_row(&ran, Tone::Quiet);
+    let row = one_row(&ran, 40, Tone::Quiet);
     assert!(row.text().ends_with("  failed") && !red(&row));
     for line in &mut ran.lines {
         line.kind = LineKind::Plain;
@@ -1129,6 +1129,37 @@ fn a_long_edit_says_how_many_of_its_lines_are_missing() {
     assert_eq!(last(200, 90), "        176 more lines");
     // The same count when the preview has no room for the ones that came.
     assert_eq!(last(200, 12), "        192 more lines");
+}
+
+// [sessions.chapters] [screen.widths]
+#[test]
+fn markdown_reaches_the_compact_session_and_chapter_previews() {
+    let mut home = busy();
+    let mut session = home.sessions[0].clone();
+    session.state = SessionState::Done;
+    session.summary = "**Ready** on `main`".into();
+    let mut chapter = home.chapters.remove(0);
+    chapter.summary = "See [test results](https://github.com/demo/app/pull/51)".into();
+    let moments = [moment(MomentKind::Said, "Found **nine** fixes.")];
+    for width in [40, 60, 80] {
+        let cx = cx(width, 40);
+        let inline = activity::inline(&session, &moments, width.into(), 4);
+        for (line, word) in inline.iter().zip(["Ready", "nine"]) {
+            assert!(
+                line.left.iter().any(|p| matches!(p, Piece::Text {
+                text, tone: Tone::Markdown(mark), ..
+            } if text == word && mark.bold)),
+                "{line:?}"
+            );
+        }
+        let lines = subtitle(&session, &home, &cx, 2, Tone::Dim);
+        assert_eq!(text(&lines), ["Ready on main"]);
+        let (lines, _) = newest(&[&chapter], &cx, &|s, _| Marked::default().plain(s));
+        assert_eq!(lines[1].text(), "See test results #51");
+        assert!(lines[1].left.iter().any(|p| matches!(p, Piece::Text {
+            tap: Some(tap), tone: Tone::Markdown(mark), ..
+        } if mark.pull && markdown::WebLink::is_tap(tap))));
+    }
 }
 
 #[test]
@@ -1430,7 +1461,7 @@ fn a_rough_day_has_a_tile_and_a_preview_for_every_session() {
     assert_eq!(long.collect::<Vec<_>>(), [25, 1, 1, 1]);
     let answer = home.session("s5").unwrap();
     let rows = text(&preview(answer, home.recent("s5"), &[], &home, &cx(81, 80)));
-    assert!(rows.contains(&"- #412, #415, and #420".into()), "{rows:?}");
+    assert!(rows.contains(&"• #412, #415, and #420".into()), "{rows:?}");
 }
 
 // [screen.widths] [screen.fast]

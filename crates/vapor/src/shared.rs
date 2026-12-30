@@ -259,7 +259,7 @@ pub(crate) fn session_row(task: &TaskRecord) -> String {
         task.project,
         task.provider.as_str(),
         task.title,
-        vapor_proto::home::session_message(&task.headline)
+        vapor_home::markdown::plain(vapor_proto::home::session_message(&task.headline))
     ))
 }
 
@@ -420,6 +420,8 @@ mod tests {
             !row.contains(['\n', '\u{1b}', '\u{202e}']) && !row.to_lowercase().contains("private")
         );
         assert!(row.ends_with("Review"));
+        task.headline = "**Merged** [the fix](https://github.com/demo/app/pull/12).".into();
+        assert!(session_row(&task).ends_with("Merged the fix #12."));
         // [queue.unsure] An older daemon can keep a dialog's placeholder after work resumes.
         task.headline = "Waiting for your answer".into();
         assert!(!session_row(&task).contains("your answer"));
