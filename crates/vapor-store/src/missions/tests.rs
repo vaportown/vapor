@@ -366,6 +366,29 @@ fn the_sessions_of_a_mission_are_found_through_the_index() {
     assert!(plan(&all).contains("core_tasks_mission"), "{}", plan(&all));
 }
 
+// Home reads this many times a second while sessions work, and a log can have thousands of lines.
+#[test]
+fn shepherd_is_found_without_reading_the_log_of_every_mission() {
+    let db = store();
+    start(&db, "notes/shepherd/");
+    let shepherd = start(&db, "shepherd/4f2a");
+    let found = db.shepherd_missions().unwrap();
+    assert_eq!(
+        found.into_iter().map(|m| m.id).collect::<Vec<_>>(),
+        [shepherd.id]
+    );
+    let guard = db.inner.lock().unwrap();
+    let plan = guard
+        .conn
+        .query(&format!("EXPLAIN QUERY PLAN {SHEPHERD_BRIEFS}"), &[])
+        .unwrap();
+    let steps: Vec<_> = plan.iter().map(|row| row.get_string(3)).collect();
+    assert!(
+        steps[0].starts_with("SEARCH mission_log USING INDEX mission_log_request"),
+        "{steps:?}"
+    );
+}
+
 #[test]
 fn a_step_worked_out_before_somebody_wrote_changes_nothing() {
     let db = store();

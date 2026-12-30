@@ -441,6 +441,11 @@ fn start_key(key: &str) -> String {
     format!("start/{key}")
 }
 
+/// The missions that began as Shepherd. Home reads this with every change on the screen.
+/// `LIKE` ignores case, so it can't search the index and would go through every log entry.
+pub(crate) const SHEPHERD_BRIEFS: &str = "SELECT mission_id FROM mission_log
+     WHERE kind='brief' AND request_id GLOB 'start/shepherd/*'";
+
 fn started_by(conn: &SqliteConn, request_id: &str) -> Result<Option<MissionRecord>, String> {
     conn.query_cached(
         "SELECT mission_id FROM mission_log WHERE request_id=?1 AND kind='brief'",
@@ -2136,11 +2141,7 @@ impl VaporStore {
     fn shepherd_missions_in(conn: &SqliteConn) -> Result<Vec<MissionRecord>, String> {
         conn.query_cached(
             &format!(
-                "SELECT {COLUMNS} FROM missions
-                 WHERE id IN (
-                     SELECT mission_id FROM mission_log
-                     WHERE kind='brief' AND request_id LIKE 'start/shepherd/%'
-                 )
+                "SELECT {COLUMNS} FROM missions WHERE id IN ({SHEPHERD_BRIEFS})
                  ORDER BY updated DESC,id"
             ),
             &[],
