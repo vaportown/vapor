@@ -21,6 +21,7 @@ fn cx(width: u16) -> Cx {
         pictures: false,
         room: Some(9 + curve),
         tall: false,
+        foot: true,
         tiles: false,
         beside: None,
     }

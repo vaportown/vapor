@@ -1675,6 +1675,7 @@ mod tests {
         pictures: false,
         room: None,
         tall: false,
+        foot: true,
         tiles: false,
         beside: None,
     };

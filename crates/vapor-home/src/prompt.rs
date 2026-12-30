@@ -523,7 +523,7 @@ impl Prompt {
     /// the text.
     fn news_in_foot(&self, home: &Home, cx: &Cx) -> Option<News> {
         // The keys of the voice need the last row.
-        let free = !cx.tall && cx.focused && self.voice.now().is_none();
+        let free = cx.foot && !cx.tall && cx.focused && self.voice.now().is_none();
         self.news(home, cx)
             .filter(|news| free && !news.microphone && news.rows(cx).len() == 1)
     }
@@ -1162,6 +1162,8 @@ impl Prompt {
         if self.review.is_some() {
             return Did::Done;
         }
+        // In a low pane, the words about a selection would hide what Enter says.
+        self.field.let_go();
         // [prompt.names] The heading shows a name after a command, and Enter only takes it.
         if let Some((at, name)) = self.asked(home) {
             self.under = Under::Nothing;
@@ -1200,8 +1202,6 @@ impl Prompt {
         if why.is_none() && !lacks && self.asks(&self.field, &self.pick, home) {
             (self.under, self.said) = (Under::Nothing, None);
             self.anyway = Some((self.field.text().into(), self.pick.wanted(home)));
-            // In a low pane, the words about a selection would hide the question.
-            self.field.let_go();
             return Did::Done;
         }
         let prompt = self.field.text().trim_end().trim_start_matches('\n');
@@ -2807,6 +2807,7 @@ mod tests {
                     pictures: false,
                     room: None,
                     tall: false,
+                    foot: true,
                     tiles: false,
                     beside: None,
                 },
