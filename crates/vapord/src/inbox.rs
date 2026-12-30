@@ -670,6 +670,9 @@ fn store_error(err: impl std::fmt::Display) -> (StatusCode, String) {
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct InboxClaimQuery {
+    /// A wrapper that can check this session's follow-up settings at delivery.
+    #[serde(default)]
+    merge_summary: bool,
     #[serde(default)]
     readiness: Option<String>,
     #[serde(default)]
@@ -728,12 +731,60 @@ async fn claim(
         if !query.supports_leave && state.inbox_reserved(&session) {
             return Ok(None);
         }
-        state.claim_session_message(&session, readiness, supports_btw)
+        let mut claimed = state.claim_session_message(&session, readiness, supports_btw)?;
+        if query.merge_summary
+            && readiness == SessionDeliveryState::IdlePrompt
+            && let Some(message) = &mut claimed
+        {
+            merge_summary(&state, &session, message);
+        }
+        Ok::<_, io::Error>(claimed)
     })
     .await
     .map_err(store_error)?
     .map(Json)
     .map_err(store_error)
+}
+
+/// [sessions.open] Ask once, in the original receipt, never in a separate
+/// turn. Uncertain reads leave the receipt intact.
+fn merge_summary(state: &DaemonState, wrapper: &str, message: &mut InboxMessage) {
+    use vapor_core::landing::{LandingState, MERGE_SUMMARY, is_merged_line};
+    if message.offered_before
+        || message.delivery_mode != MessageDeliveryMode::MainTurn
+        || vapor_core::landing::split_message_key(&message.id).is_none()
+        || !is_merged_line(&message.text)
+        || !crate::settings::is_on(state, vapor_proto::settings::Setting::ContinueTurns)
+    {
+        return;
+    }
+    let Some(task) = state.live_wrapper_task(wrapper) else {
+        return;
+    };
+    if !crate::home::finish::settled(state, &task, wrapper) {
+        return;
+    }
+    let since = crate::tasks::state_since(&task);
+    let verified = |json: &str| {
+        serde_json::from_str::<LandingState>(json)
+            .is_ok_and(|landing| landing.settled_merge_after(since))
+    };
+    if let Ok(db) = state.vapor_store()
+        && db.session_can_summarize_merge(
+            &state.host_id().0,
+            &task.id,
+            wrapper,
+            &message.id,
+            since,
+            verified,
+        ) == Ok(true)
+    {
+        let text = format!("{}{MERGE_SUMMARY}", message.text);
+        let limit = max_inbox_text_chars(message.delivery_mode);
+        if vapor_proto::selection_effects::inbox_line_exact(&text, limit).is_ok() {
+            message.text = text;
+        }
+    }
 }
 
 /// Validates a caller-supplied correlation identifier: 1..=64 ASCII `[A-Za-z0-9._-]`.

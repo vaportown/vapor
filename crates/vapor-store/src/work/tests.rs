@@ -1103,9 +1103,9 @@ fn neither_a_new_watch_nor_a_new_turn_can_be_lost_at_completion() {
             id: "b",
             phase: "merged",
             next_poll: None,
-            head_sha: None,
+            head_sha: Some("abc"),
             merge_sha: None,
-            state_json: "{}",
+            state_json: r#"{"head_sha":"abc","repo":"demo/client","pr":8}"#,
         },
         3,
         1,
@@ -1119,7 +1119,36 @@ fn neither_a_new_watch_nor_a_new_turn_can_be_lost_at_completion() {
     assert!(!may_finish());
     let (id, _) = db.inbox_claim("wrapper", 4).unwrap().unwrap();
     assert!(!may_finish());
+    let may_summarize = |message: &str| {
+        db.session_can_summarize_merge("local", "author", "wrapper", message, 3, |_| true)
+            .unwrap()
+    };
+    assert!(may_summarize(&id));
+    assert!(!may_summarize("landing/a/merged"));
+    // A second watch with no matching receipt cannot disappear behind this one.
+    assert!(
+        !db.session_can_summarize_merge("local", "author", "wrapper", &id, 1, |_| true)
+            .unwrap()
+    );
+    assert!(
+        !db.session_can_summarize_merge("local", "author", "wrapper", &id, 3, |_| false)
+            .unwrap()
+    );
+    db.landing_save(
+        &LandingSave {
+            id: "b",
+            phase: "merged",
+            next_poll: None,
+            head_sha: Some("def"),
+            merge_sha: None,
+            state_json: r#"{"head_sha":"abc","repo":"demo/client","pr":8}"#,
+        },
+        4,
+    )
+    .unwrap();
+    assert!(!may_summarize(&id));
     assert!(db.inbox_settle("wrapper", &id, "sent", 5).unwrap());
+    assert!(!may_summarize(&id));
     assert!(may_finish());
     register("c", 9);
     assert!(!may_finish());

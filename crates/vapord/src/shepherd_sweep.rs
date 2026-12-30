@@ -283,6 +283,23 @@ pub(crate) fn collect_and_evaluate(
                     None
                 }
             };
+            let mut delayed = BTreeMap::<String, Vec<(String, String)>>::new();
+            if request.stale_after_secs > 0
+                && let Some(through) = now.checked_sub(request.stale_after_secs)
+            {
+                match db.waiting_merge_receipts(&host_id.0, through, MAX_RECORDS) {
+                    Ok(rows) => {
+                        truncated |= rows.len() >= MAX_RECORDS;
+                        for (watch, session, wrapper) in rows {
+                            delayed.entry(watch).or_default().push((session, wrapper));
+                        }
+                    }
+                    Err(_) => unknowns.push(SweepUnknown {
+                        scope: "landing delivery".into(),
+                        reason: "Vapor could not check pending merge notices.".into(),
+                    }),
+                }
+            }
             let landings = match db.landings(&host_id.0, MAX_RECORDS) {
                 Ok(rows) => {
                     if rows.len() >= MAX_RECORDS {
@@ -290,17 +307,22 @@ pub(crate) fn collect_and_evaluate(
                     }
                     rows.into_iter()
                         .map(|row| {
-                            let detail = if matches!(
+                            let (detail, required_ready) = if matches!(
                                 row.phase.as_str(),
                                 "failed" | "checking" | "merging"
                             ) {
                                 serde_json::from_str::<vapor_core::landing::LandingState>(
                                     &row.state_json,
                                 )
-                                .map(|state| crate::landing::base_detail(&state.detail).to_owned())
+                                .map(|state| {
+                                    (
+                                        crate::landing::base_detail(&state.detail).to_owned(),
+                                        state.required_ready,
+                                    )
+                                })
                                 .unwrap_or_default()
                             } else {
-                                String::new()
+                                (String::new(), false)
                             };
                             let sessions = row
                                 .sessions
@@ -309,6 +331,8 @@ pub(crate) fn collect_and_evaluate(
                                 .flat_map(|s| std::iter::once(s.session).chain(s.wrapper_session))
                                 .collect();
                             LandingFact {
+                                delayed_receipts: delayed.remove(&row.id).unwrap_or_default(),
+                                required_ready,
                                 id: row.id,
                                 repo: row.repo,
                                 pr: row.pr,
@@ -1576,6 +1600,85 @@ mod tests {
             1
         );
         assert!(report.findings.is_empty());
+    }
+
+    // [shepherd.disk] A late message needs a different remedy from an open PR.
+    #[test]
+    fn a_merge_notice_waiting_overnight_is_reported_only_to_its_idle_recipient() {
+        use vapor_store::landings::{InboxPut, LandingSave, NewLanding};
+        let dir = crate::TempDir::new("sweep-merge");
+        let state = test_daemon(&dir);
+        let now = DaemonState::now_secs();
+        let before = now - 12 * 3600;
+        let mut watcher = task(&state, "watcher", &dir, TaskState::Idle);
+        watcher.pid = None;
+        watcher.updated_at_secs = before;
+        state.hold_tasks().upsert(watcher);
+        let db = state.vapor_store().unwrap();
+        db.landing_register(
+            &NewLanding {
+                id: "done",
+                host: &state.host_id().0,
+                repo: "example/repo",
+                pr: 7,
+                url: "https://github.com/example/repo/pull/7",
+                merge: false,
+                merge_method: "squash",
+                upgrade_merge: false,
+                preserve_merge: false,
+                phase: "checking",
+                state_json: "{}",
+                session: Some(("watcher", Some("vapor-watcher"))),
+            },
+            before,
+        )
+        .unwrap();
+        db.landing_save(
+            &LandingSave {
+                id: "done",
+                phase: "merged",
+                head_sha: None,
+                merge_sha: None,
+                state_json: "{}",
+                next_poll: None,
+            },
+            before + 1,
+        )
+        .unwrap();
+        let sweep = || collect_and_evaluate(&state, &SessionSweepRequest::default());
+        assert!(sweep().findings.is_empty());
+        db.inbox_put(
+            &InboxPut {
+                id: "landing/done/merged/to/watcher",
+                session: "watcher",
+                wrapper_session: "vapor-watcher",
+                source: "landing",
+                text: "Private notice.",
+            },
+            before + 2,
+        )
+        .unwrap();
+        let report = sweep();
+        let [finding] = report.findings.as_slice() else {
+            panic!("{report:?}")
+        };
+        assert_eq!(finding.session_id.as_deref(), Some("watcher"));
+        assert!(finding.next_step.contains("merged") && !finding.next_step.contains("Private"));
+        let mut watcher = state.get_task("watcher").unwrap();
+        let original = watcher.clone();
+        watcher.session_id = Some(vapor_proto::SessionId("replacement".into()));
+        state.hold_tasks().upsert(watcher);
+        assert!(sweep().findings.is_empty());
+        state.hold_tasks().upsert(original);
+        assert!(
+            db.waiting_merge_receipts(&state.host_id().0, before + 1, 10)
+                .unwrap()
+                .is_empty()
+        );
+        let (id, _) = db.inbox_claim("vapor-watcher", now).unwrap().unwrap();
+        assert_eq!(sweep().findings.len(), 1);
+        assert!(db.inbox_settle("vapor-watcher", &id, "sent", now).unwrap());
+        assert!(sweep().findings.is_empty());
     }
 
     // [shepherd.disk]

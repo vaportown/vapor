@@ -310,6 +310,7 @@ fn dst_landing_seeds_keep_invariants_under_faults() {
         "{recall_merged} recalls found a merged pull request, {recall_refused} were refused"
     );
     for kind in [
+        NotifyKind::ChecksPassed,
         NotifyKind::Failed,
         NotifyKind::Merged,
         NotifyKind::AdvisoryFailed,

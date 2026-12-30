@@ -7213,16 +7213,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 inbox.suit(active.provider);
                 let no_dialogs_or_block = inbox_no_dialogs_base && !followup.typing();
-                let (mut inbox_seen, _, _) = compute_inbox_readiness(
+                let (mut inbox_seen, prompt, _) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
                     view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
                     active.inbox_activity(&view, &tracker, &approver, &inbox),
-                    inbox.holding(),
+                    // Inspect the prompt for the message already in hand.
+                    // The poller below counts that message as a blocker.
+                    false,
                     link.readiness.is_some(),
                 );
+                inbox.check_merge_summary(prompt, turns.followups > 0);
                 inbox.verify_selection_recipient(
                     inbox_child,
                     active.provider,

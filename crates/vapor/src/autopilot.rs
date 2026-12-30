@@ -2274,7 +2274,32 @@ fn inbox_line(text: &str) -> String {
     inbox_line_with_limit(text, INBOX_MAX_TEXT)
 }
 
+/// The unchanged receipt, before or after the wrapper adds its prefix.
+pub(crate) fn merge_news(message: &InboxMessage) -> Option<&str> {
+    use vapor_core::landing::{MERGE_SUMMARY, is_merged_line, split_message_key};
+    split_message_key(&message.id)?;
+    let news = message.text.strip_suffix(MERGE_SUMMARY)?;
+    is_merged_line(news.strip_prefix(INBOX_PREFIX).unwrap_or(news)).then_some(news)
+}
+
 impl Inbox {
+    // [sessions.open] A delivery can wait for more than one frame. Drop
+    // the request on an interruption, but leave a paste in flight intact.
+    pub(crate) fn check_merge_summary(
+        &mut self,
+        prompt: vapor_proto::SessionDeliveryState,
+        enabled: bool,
+    ) {
+        if enabled && prompt == vapor_proto::SessionDeliveryState::IdlePrompt {
+            return;
+        }
+        for message in &mut self.waiting {
+            if let Some(news) = merge_news(message) {
+                message.text.truncate(news.len());
+            }
+        }
+    }
+
     #[must_use]
     pub fn new(pace: Pace) -> Self {
         Self {
@@ -5811,6 +5836,38 @@ mod tests {
         inbox.tick(seen, &TermModes::default(), &mut |_| {
             panic!("the screen is read only to decide on Enter")
         })
+    }
+
+    // [sessions.open] A notice can wait in the wrapper after the HTTP claim.
+    #[test]
+    fn a_new_turn_or_disabled_followups_keep_only_the_merge_result() {
+        use vapor_proto::SessionDeliveryState::{ActivelyWorking, HumanActive, IdlePrompt};
+        let news = "Pull request o/r#7 merged.";
+        let request = format!("{news}{}", vapor_core::landing::MERGE_SUMMARY);
+        let start = Instant::now();
+        for (prompt, enabled, expected) in [
+            (IdlePrompt, true, request.as_str()),
+            (IdlePrompt, false, news),
+            (HumanActive, true, news),
+            (ActivelyWorking, true, news),
+        ] {
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(message("landing/l7/merged", &request));
+            inbox.check_merge_summary(prompt, enabled);
+            inbox.check_merge_summary(IdlePrompt, true);
+            assert_eq!(
+                blind(&mut inbox, quiet(start, Duration::ZERO)),
+                InboxAction::Nothing
+            );
+            let typed = format!("{INBOX_PREFIX}{expected}");
+            assert_eq!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                InboxAction::Type(typed.clone().into_bytes())
+            );
+            // Never edit the text used to verify an in-progress paste.
+            inbox.check_merge_summary(HumanActive, false);
+            assert_eq!(inbox.needs_enter(), Some(typed.as_str()));
+        }
     }
 
     /// An inbox whose message [`INBOX_ID`] has been typed and awaits Enter. Returns it
