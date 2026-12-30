@@ -913,10 +913,11 @@ impl Screen {
     }
 
     /// Whether the text of the prompt has a row in this frame, or the hint while it is empty. A
-    /// page can cover it and leave other rows of the prompt.
+    /// page can cover it and leave other rows of the prompt, and the comparison of layouts shows
+    /// only a copy of it.
     fn prompt_in_view(&self) -> bool {
         let mut rows = self.frame.rows.iter();
-        rows.any(|r| r.which == Which::Prompt && r.key == "prompt")
+        !self.reviewing() && rows.any(|r| r.which == Which::Prompt && r.key == "prompt")
     }
 
     pub(crate) fn more_comes(&mut self, more: bool) {

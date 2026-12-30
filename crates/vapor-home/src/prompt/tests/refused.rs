@@ -554,7 +554,18 @@ impl Shown {
 
     /// The box is empty and in view.
     fn boxed(&mut self) -> bool {
-        self.words().contains(HINT)
+        !self.compares() && self.words().contains(HINT)
+    }
+
+    /// The comparison of layouts is open. Two of its pages show a copy of the whole screen.
+    fn compares(&mut self) -> bool {
+        let mut rows = self.screen.frame().rows.iter();
+        rows.any(|row| row.key.starts_with("layout."))
+    }
+
+    /// The box has a row on the screen.
+    fn in_view(&mut self) -> bool {
+        !self.compares() && self.screen.frame().rows.iter().any(|r| r.key == "prompt")
     }
 
     /// Where a tap does this.
@@ -609,6 +620,8 @@ impl Shown {
         }
         s.wait(500);
         assert!(!s.boxed(), "{page}, {cols}x{rows}: {}", s.words());
+        let copies = page.starts_with("ctrl+o tab");
+        assert_eq!(s.words().contains(HINT), copies, "{page}, {cols}x{rows}");
         s
     }
 
@@ -624,7 +637,7 @@ impl Shown {
 
     /// Whether the list of models is open.
     fn listing(&mut self) -> bool {
-        self.screen.frame().rows.iter().any(|row| row.key == LIST)
+        !self.compares() && self.screen.frame().rows.iter().any(|row| row.key == LIST)
     }
 
     /// One prompt was refused while somebody wrote the next one.
@@ -809,7 +822,7 @@ fn an_enter_sends_the_prompt_that_came_back_only_once_it_was_in_view() {
 
 /// How each page opens that covers the text of the prompt, and the keys back to it. Letters on
 /// the first ones begin a prompt.
-const PAGES: [(&str, &str); 8] = [
+const PAGES: [(&str, &str); 10] = [
     ("?", ""),
     ("mission", ""),
     ("?", "esc"),
@@ -818,6 +831,9 @@ const PAGES: [(&str, &str); 8] = [
     ("down enter", "esc esc"),
     ("ctrl+t", "esc"),
     ("ctrl+o", "esc"),
+    // The screen before and after, with a copy of the box.
+    ("ctrl+o tab", "esc esc"),
+    ("ctrl+o tab tab", "esc esc"),
 ];
 const SIZES: [(u16, u16); 3] = [(40, 24), (60, 30), (80, 30)];
 
@@ -1296,6 +1312,8 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
     let mut returned: Option<(String, u64)> = None;
     // The heading when the list opened, and the choice of each prompt that waits.
     let (mut opened, mut own) = (String::new(), Vec::new());
+    // A page covers an open list and leaves it open.
+    let mut covered = false;
     // A letter counts a moment later.
     let mut letter = false;
     let acts = walk.acts.into_iter().flat_map(|act| match act {
@@ -1305,7 +1323,8 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
     for act in acts {
         let before = s.kept();
         let what = format!("{act:?} at {}", s.ms);
-        let listed = s.listing() && before.text.is_empty();
+        let (lists, was_covered) = (s.listing(), covered);
+        let listed = lists && before.text.is_empty();
         let chosen = s.chosen();
         let mut refused = None;
         let by_hand = matches!(act, Act::Keys(_) | Act::Paste | Act::Tap(_));
@@ -1352,6 +1371,7 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
             still = s.ms + 400;
         }
         let after = s.kept();
+        covered = (lists || covered) && !s.listing() && !s.in_view();
         if after.pending > before.pending {
             let read = returned.as_ref().is_none_or(|(text, since)| {
                 !before.text.contains(text.trim()) || s.ms >= since + 400
@@ -1366,6 +1386,7 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
             prop_assert_eq!(after.text.trim_end(), &waited[0], "{}", what);
             prop_assert_eq!(&before.text, "", "{}", what);
             prop_assert!(s.ms >= still, "{what}: between two keys");
+            prop_assert!(s.in_view(), "{what}: behind a page");
             // It has the model that it was sent with, unless the open list has another one.
             let own = own.remove(0);
             let picked = listed && chosen != opened;
@@ -1378,7 +1399,7 @@ fn no_prompt_is_lost(walk: Walk) -> Result<(), TestCaseError> {
             let seen = words.split(' ').any(|on_screen| on_screen.ends_with(word));
             prop_assert!(seen, "{what}: {word} is out of view in {words}");
             returned = Some((waited[0].clone(), s.ms));
-        } else if !listed && s.listing() && after.text.is_empty() {
+        } else if !listed && !was_covered && s.listing() && after.text.is_empty() {
             opened = s.chosen();
         }
         // An acting letter takes a little longer.
