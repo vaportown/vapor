@@ -7,6 +7,9 @@
 
 use super::*;
 
+/// Leave time for a redraw or the rest of a paste over a slow terminal.
+const RETURN_WINDOW: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Panel {
     Aside,
@@ -88,11 +91,12 @@ pub(super) struct Draft {
     size: (usize, usize),
     panel: Option<Panel>,
     text: Vec<u8>,
-    paste: bool,
+    paste: Option<Instant>,
     refused: bool,
     shortcut: Option<Shortcut>,
     /// The person closed the panel. A different dialog or turn cancels the paste.
-    returning: Option<u64>,
+    returning: Option<Instant>,
+    working: bool,
     progress: u64,
     epoch: u64,
     discard_paste: bool,
@@ -100,11 +104,11 @@ pub(super) struct Draft {
 
 impl Draft {
     pub(super) fn holding(&self) -> bool {
-        self.paste || self.refused || !self.text.is_empty()
+        self.paste.is_some() || self.refused || !self.text.is_empty()
     }
 
     pub(super) fn watches(&self) -> bool {
-        self.panel.is_some() || self.returning.is_some() || self.paste
+        self.panel.is_some() || self.returning.is_some() || self.paste.is_some()
     }
 
     fn clear(&mut self) {
@@ -112,7 +116,12 @@ impl Draft {
         self.refused = false;
         self.shortcut = None;
         self.returning = None;
-        self.discard_paste = self.paste;
+        self.discard_paste = self.paste.is_some();
+    }
+
+    fn paste_stalled(&self) -> bool {
+        self.paste
+            .is_some_and(|last| last.elapsed() >= RETURN_WINDOW)
     }
 
     fn lone_key(&self, advertised: &[u8]) -> Option<u8> {
@@ -133,23 +142,36 @@ impl Draft {
     /// Only whole terminal inputs reach this reader. Reports, pointer events, and
     /// navigation keys keep their destination, also between pieces of a word.
     pub(super) fn pass(&mut self, whole: &[u8]) -> Vec<u8> {
+        // A missing end marker cannot turn the rest of a paste into keys.
+        // Only a separate clear after the pause discards the unfinished paste.
+        if whole == b"\x15" && self.paste_stalled() {
+            self.paste = None;
+            self.clear();
+            return Vec::new();
+        }
         let mut pass = Vec::new();
         for (kind, part) in terminal_inputs(whole) {
             match part {
-                b"\x1b[201~" if self.paste => {
-                    self.paste = false;
+                b"\x1b[201~" if self.paste.is_some() => {
+                    self.paste = None;
                     self.discard_paste = false;
                 }
-                _ if self.discard_paste => {}
-                _ if self.paste => {
-                    for &byte in part {
-                        self.push(byte);
+                _ if self.paste.is_some() => {
+                    self.paste = Some(Instant::now());
+                    if !self.discard_paste {
+                        for &byte in part {
+                            self.push(byte);
+                        }
                     }
                 }
                 _ if kind == TerminalInput::Report => pass.extend_from_slice(part),
-                b"\x1b" | b"\x1b[27u" if self.holding() && self.panel.is_some() => {
+                _ if kind == TerminalInput::Pointer => {
                     self.shortcut = None;
-                    self.returning = Some(self.progress);
+                    pass.extend_from_slice(part);
+                }
+                b"\x1b" | b"\x1b[27u" if self.panel.is_some() => {
+                    self.shortcut = None;
+                    self.returning = Some(Instant::now());
                     pass.extend_from_slice(part);
                 }
                 b"\r" | b"\n" | b"\x1b[13u" | b"\x1b[13;1u" if self.holding() => {
@@ -161,7 +183,7 @@ impl Draft {
                 }
                 b"\x1b[200~" => {
                     self.shortcut = None;
-                    self.paste = true;
+                    self.paste = Some(Instant::now());
                 }
                 [0x1b, ..] => {
                     self.shortcut = None;
@@ -179,11 +201,14 @@ impl Draft {
                             0x7f | 8 if self.holding() => {
                                 while self.text.pop().is_some_and(|b| (b & 0xc0) == 0x80) {}
                             }
-                            b' ' if self.panel == Some(Panel::Aside) && !self.holding() => {
+                            b' ' if self.panel == Some(Panel::Aside)
+                                && !self.holding()
+                                && self.returning.is_none() =>
+                            {
                                 pass.push(byte)
                             }
                             0x20..=0x7e | 0x80..=0xff => {
-                                if !self.holding() && whole.len() == 1 {
+                                if !self.holding() && self.returning.is_none() && whole.len() == 1 {
                                     self.shortcut = Some(Shortcut::Typed);
                                 }
                                 self.push(byte);
@@ -202,25 +227,28 @@ impl Draft {
         pass
     }
 
-    fn observe(&mut self, client: &LivePty, panel: Option<Panel>, editor: bool) {
+    fn observe(&mut self, client: &LivePty, panel: Option<Panel>, view: &ScreenView) -> bool {
         let size = (client.screen.rows(), client.screen.cols());
         let epoch = client.screen.screen_epoch();
+        let working =
+            view.conversation_working() || client.turn_activity() == SessionActivity::Working;
         let changed = self.owner != Some(client.started)
             || self.conversation != client.native_id
             || self.size != size
-            || self.progress != client.progress_seq;
-        if !changed
-            && self.returning.is_some()
-            && panel.is_none()
-            && !editor
-            && client.screen.claude_panel_erased()
-        {
-            return;
+            || self.progress != client.progress_seq
+            || (!self.working && working)
+            || self
+                .returning
+                .is_some_and(|at| at.elapsed() >= RETURN_WINDOW);
+        let mut editor = false;
+        if !changed && self.returning.is_some() && panel.is_none() {
+            match destination(client, view) {
+                Destination::Redrawing => return false,
+                Destination::Editor => editor = true,
+                Destination::Other => {}
+            }
         }
-        if changed
-            || (self.panel != panel && !(editor && self.returning.is_some()))
-            || (panel.is_none() && !editor)
-        {
+        if changed || (!editor && (self.panel != panel || panel.is_none())) {
             self.clear();
             self.owner = Some(client.started);
             self.conversation.clone_from(&client.native_id);
@@ -229,14 +257,23 @@ impl Draft {
             self.shortcut = None;
         }
         self.panel = panel;
+        if editor && !self.holding() {
+            self.returning = None;
+        }
+        self.working = working;
         self.size = size;
         self.epoch = epoch;
         self.progress = client.progress_seq;
+        editor
     }
 
     fn notice(&self) -> Option<&'static str> {
-        if self.refused {
+        if self.paste_stalled() {
+            Some("Paste paused. Ctrl+U discards it.")
+        } else if self.refused {
             Some("Draft refused. Ctrl+U to clear.")
+        } else if self.returning.is_some() {
+            Some("Waiting for the editor.")
         } else if self.holding() && self.panel.is_some() {
             Some("Esc to edit draft. Ctrl+U clears it.")
         } else if self.panel.is_some() {
@@ -257,7 +294,7 @@ impl InputProgress {
     ) -> bool {
         let mut frames = 128;
         client.absorb_observing(chunk, answer, &mut |pty| {
-            if !self.counts().panel.holding() || pty.screen_erased() {
+            if !self.counts().panel.watches() || pty.screen_erased() {
                 return;
             }
             if frames == 0 {
@@ -267,20 +304,45 @@ impl InputProgress {
             frames -= 1;
             let view = ScreenView::read(pty);
             let panel = Panel::read(pty, &view).map(|(panel, _)| panel);
-            self.counts()
-                .panel
-                .observe(pty, panel, same_editor(pty, &view));
+            self.counts().panel.observe(pty, panel, &view);
         })
     }
 }
 
-fn same_editor(client: &LivePty, view: &ScreenView) -> bool {
-    view.at_empty_prompt
-        && !view.elsewhere
-        && !view.menu
-        && !client.screen.alternate()
-        && client.screen.redrawn()
-        && client.delivery_refusal(false, false).is_none()
+enum Destination {
+    Redrawing,
+    Editor,
+    Other,
+}
+
+/// The person can edit the same working composer. Only a verified empty
+/// editor takes a draft. A partial repaint can wait but cannot take text.
+fn destination(client: &LivePty, view: &ScreenView) -> Destination {
+    if client.provider != ProviderKind::Claude
+        || view.elsewhere
+        || view.agent_focus
+        || view.asks()
+        || view.dialog.is_some()
+        || view.approval.is_some()
+        || view.panel.is_some()
+        || client.screen.alternate()
+        || client.turn_activity() == SessionActivity::NeedsYou
+        || offers_paid_usage(&client.screen)
+        || is_limit_state(client.editor_state()).is_some()
+        || shows_draft(to_vt_provider(client.provider), &client.screen)
+    {
+        Destination::Other
+    } else if (view.at_empty_prompt || view.at_empty_working_composer) && client.screen.redrawn() {
+        Destination::Editor
+    } else if matches!(
+        view.classification,
+        ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
+    ) || client.screen.claude_panel_erased()
+    {
+        Destination::Redrawing
+    } else {
+        Destination::Other
+    }
 }
 
 impl InputRouter {
@@ -305,16 +367,15 @@ impl InputRouter {
         if !client.screen.frame_complete() || client.screen_erased() || client.looks.on() {
             return Ok(());
         }
-        let editor = same_editor(client, view);
         let mut keys = self.keys.lock().map_err(|err| err.to_string())?;
         let mut counts = self.input.counts();
         let seen = counts.read;
         let ready = seen == counts.flushed && counts.split_at.is_none();
         let draft = &mut counts.panel;
-        draft.observe(client, panel, editor);
+        let editor = draft.observe(client, panel, view);
         let mut write = None;
-        if ready && !draft.paste && !draft.refused && !draft.text.is_empty() {
-            let restoring = editor && draft.returning == Some(client.progress_seq);
+        if ready && draft.paste.is_none() && !draft.refused && !draft.text.is_empty() {
+            let restoring = editor && draft.returning.is_some();
             let send = if restoring {
                 let text = std::str::from_utf8(&draft.text)
                     .ok()
@@ -419,6 +480,22 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_paste_end_can_be_discarded_after_a_client_change() {
+        let mut draft = at(Panel::Model);
+        assert!(draft.pass(b"\x1b[200~partial").is_empty());
+        draft.clear();
+        draft.panel = None;
+        assert!(draft.pass(b"tail\r").is_empty());
+        assert!(draft.pass(b"\x15").is_empty());
+        assert!(draft.watches());
+        draft.paste = Some(Instant::now() - RETURN_WINDOW);
+        assert!(draft.notice().unwrap().contains("Ctrl+U"));
+        assert!(draft.pass(b"\x15").is_empty());
+        assert!(!draft.watches());
+        assert_eq!(draft.pass(b"fresh"), b"fresh");
+    }
+
+    #[test]
     fn a_classic_panel_keeps_a_bounded_paste_even_across_reads() {
         let paste = "\x1b[200~c文\tend\nline\x1b[201~\r";
         for split in 0..=paste.len() {
@@ -432,7 +509,7 @@ mod tests {
                 assert!(read.bytes.is_empty() && read.whole.is_empty(), "{split}");
             }
             assert_eq!(input.panel.text, "c文\tend\nline".as_bytes());
-            assert!(!input.panel.paste && input.panel.shortcut.is_none());
+            assert!(input.panel.paste.is_none() && input.panel.shortcut.is_none());
             assert!(
                 input
                     .panel

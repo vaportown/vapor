@@ -398,6 +398,111 @@ fn the_person_closes_the_classic_panel_to_edit_their_words() {
     }
 }
 
+// [queue.changed] Esc can reach the panel before the next word, and a mouse
+// report can arrive while the editor is redrawing.
+#[test]
+fn a_classic_draft_survives_the_return_to_the_editor() {
+    for (before, after, pointer) in [
+        ("", "next words", ""),
+        ("next words", "", "\x1b[<35;10;5M"),
+        ("next ", "words", "\x1b[<35;10;5M"),
+        ("", "", ""),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut sync = |client: &LivePty| {
+            router
+                .classic_panel(
+                    client,
+                    &ScreenView::read(client),
+                    &mut notice,
+                    &mut io::sink(),
+                )
+                .unwrap();
+        };
+        client.draw(after_turn(100, ASIDE).as_bytes());
+        sync(&client);
+        router.forward(before.as_bytes());
+        router.forward(b"\x1b");
+        router.forward(pointer.as_bytes());
+        router.forward(after.as_bytes());
+        assert_eq!(written.text(), format!("\x1b{pointer}"));
+        client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+        sync(&client);
+        router.forward(b".");
+        assert_eq!(written.text(), format!("\x1b{pointer}{before}{after}."));
+        assert_eq!(router.enters(), 0);
+    }
+}
+
+// [queue.changed] Esc can close the panel while the original turn is working.
+#[test]
+fn a_classic_draft_can_return_before_the_turn_finishes() {
+    for frame in [
+        vapor_vt::samples::CLAUDE_WORKING,
+        vapor_vt::samples::CLAUDE_IDLE,
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut sync = |client: &LivePty| {
+            router
+                .classic_panel(
+                    client,
+                    &ScreenView::read(client),
+                    &mut notice,
+                    &mut io::sink(),
+                )
+                .unwrap();
+        };
+        let panel = after_turn(100, ASIDE)
+            .replace("✻ Worked for 5s · done 1:30 PM", "✳ Thinking…")
+            .replace("⏵⏵ auto mode on", "esc to interrupt")
+            .replace(&report("done", ""), &report("working", ""));
+        client.draw(panel.as_bytes());
+        sync(&client);
+        router.forward(b"draft\r");
+        assert_eq!(written.text(), "");
+        router.forward(b"\x1b");
+        client.draw(frame.as_bytes());
+        sync(&client);
+        assert_eq!(written.text(), "\x1bdraft");
+        assert_eq!(router.enters(), 0);
+        assert!(router.has_draft());
+    }
+}
+
+// [queue.changed] A classic redraw need not use synchronized output.
+#[test]
+fn the_first_rows_of_a_redraw_cannot_discard_a_classic_draft() {
+    let idle = vapor_vt::samples::CLAUDE_IDLE;
+    let (mut client, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let mut notice = renewal::SwitchNotice::new();
+    let mut sync = |client: &LivePty| {
+        router
+            .classic_panel(
+                client,
+                &ScreenView::read(client),
+                &mut notice,
+                &mut io::sink(),
+            )
+            .unwrap();
+    };
+    client.draw(after_turn(100, ASIDE).as_bytes());
+    sync(&client);
+    router.forward(b"a draft");
+    router.forward(b"\x1b");
+    let (top, editor) = idle.split_at(idle.find('\n').unwrap() + 1);
+    client.draw(top.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "\x1b");
+    client.draw(editor.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "\x1ba draft");
+}
+
 // [queue.changed] Neither a long pause nor Enter before seeing the shortcut is a choice.
 #[test]
 fn a_classic_panel_shortcut_needs_enter_after_the_offer() {
