@@ -112,6 +112,23 @@ fn startup_exit_after_work_or_a_question_is_not_a_failed_launch() {
     }
 }
 
+/// `main` as Codex draws it beside an answered side chat, on 24 rows of 100 columns.
+fn beside_a_side_chat(main: &str) -> String {
+    let mut screen = VtScreen::new(24, 63, 0);
+    screen.feed(main.as_bytes());
+    let mut main = screen.visible_lines();
+    main.truncate(main.iter().rposition(|row| !row.is_empty()).unwrap() + 1);
+    let side = ["›", "", "  GPT-6.2-Astra high · ~/work", ""].map(String::from);
+    let row = |chat: &[String], row: usize| {
+        let row = (row + chat.len()).checked_sub(24);
+        row.map_or(String::new(), |row| chat[row].clone())
+    };
+    let rows: Vec<String> = (0..24)
+        .map(|n| format!("{:63}│{}", row(&main, n), row(&side, n)))
+        .collect();
+    format!("\x1b[2J\x1b[H{}", rows.join("\r\n"))
+}
+
 #[test]
 fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
     let (mut pty, _reader, _written, _) = idle_handoff_client();
@@ -171,6 +188,10 @@ fn only_an_advertised_approval_key_can_leave_the_editor_after_confirmed_work() {
     assert!(input(menu, b"", b"y", b"", true, work).has_draft());
     let occupied = work.replace("Ask Codex to do anything", "y");
     assert!(input(menu, b"", b"y", b"", false, &occupied).has_draft());
+    // Beside another chat, each choice's row goes on with that chat.
+    let (split, working) = (beside_a_side_chat(menu), beside_a_side_chat(work));
+    assert!(!input(&split, b"", b"y", b"", false, &working).has_draft());
+    assert!(input(&split, b"", b"x", b"", false, &working).has_draft());
     let router = input(menu, b"", b"y", b"\x1b[I", false, work);
     assert!(!router.has_draft());
     assert_eq!(router.enters(), 0);

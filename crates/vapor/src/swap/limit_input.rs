@@ -58,7 +58,8 @@ impl LimitTurns {
                 && before.current()
             {
                 let rows = active.screen.visible_lines();
-                if codex_choice_key(&rows, menu, key) {
+                let asking = vapor_vt::codex_request_rows(&rows, active.screen.cols());
+                if codex_choice_key(&asking, menu, key) {
                     self.shortcut = Some(Box::new(ApprovalShortcut {
                         generation: before.generation,
                         menu: menu.clone(),
