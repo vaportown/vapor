@@ -7,7 +7,7 @@
 //! Only a known name or command counts. Anything else stays in the prompt, so a client gets its
 //! own `/review`.
 
-use crate::cursor::Field;
+use crate::cursor::{Cut, Field};
 use crate::files::Found;
 use crate::picker::{has_connections, models, recent, restricted};
 use serde::{Deserialize, Serialize};
@@ -255,11 +255,15 @@ fn known(home: &Home) -> impl Iterator<Item = Word> {
         })
 }
 
+/// What stands behind this command, in whatever case somebody wrote it.
+fn behind<'a>(command: &str, word: &'a str) -> Option<&'a str> {
+    let (start, behind) = word.split_at_checked(command.len())?;
+    start.eq_ignore_ascii_case(command).then_some(behind)
+}
+
 /// The letters of a typed name, after its sign or its command.
 pub(crate) fn letters(word: &str) -> &str {
-    let name = word
-        .strip_prefix(MODEL)
-        .or_else(|| word.strip_prefix(EFFORT));
+    let name = behind(MODEL, word).or_else(|| behind(EFFORT, word));
     name.or_else(|| word.get(1..)).unwrap_or_default()
 }
 
@@ -269,9 +273,9 @@ pub(crate) fn matches(word: &str, home: &Home) -> Vec<Word> {
     let letters = letters(word);
     let start = letters.to_lowercase();
     let model = |w: &Word| matches!(w, Word::Client(_) | Word::Target(Target::Model(_)));
-    let mut found: Vec<Word> = if word.starts_with(MODEL) {
+    let mut found: Vec<Word> = if behind(MODEL, word).is_some() {
         known(home).filter(model).collect()
-    } else if word.starts_with(EFFORT) {
+    } else if behind(EFFORT, word).is_some() {
         let level = |w: &Word| matches!(w, Word::Effort(_));
         known(home).filter(level).collect()
     } else if word.starts_with('/') {
@@ -334,6 +338,79 @@ pub(crate) fn typing(field: &Field) -> Option<Range<usize>> {
     let start = before.len() - word.len();
     // A long paste shows as a label, so nobody can see a name in it.
     (!field.folded(start)).then_some(start..before.len())
+}
+
+/// `/model` or `/effort` at the start of the prompt with the name after it, wherever the cursor
+/// is. Gives their place, and the command as [`matches`] reads it.
+pub(crate) fn asked(field: &Field) -> Option<(Range<usize>, String)> {
+    let text = field.text();
+    let start = text.len() - text.trim_start().len();
+    let (command, after) = [MODEL, EFFORT].into_iter().find_map(|command| {
+        let after = behind(command.trim_end(), &text[start..])?;
+        let apart = after.starts_with(char::is_whitespace);
+        apart.then_some((command, after.trim_start()))
+    })?;
+    let name = after.split(char::is_whitespace).next()?;
+    if name.is_empty() || field.folded(start) {
+        return None;
+    }
+    let end = text.len() - after.len() + name.len();
+    // Quotes and a comma belong to the sentence. Nobody can see a name in a folded paste.
+    let name = name.trim_matches(|c: char| c.is_ascii_punctuation());
+    let name = if field.folded(end - 1) { "" } else { name };
+    Some((start..end, format!("{command}{name}")))
+}
+
+/// The same, unless Esc made it ordinary text.
+pub(crate) fn untaken(field: &Field) -> Option<(Range<usize>, String)> {
+    let (at, command) = asked(field)?;
+    let verb = command.find(' ').unwrap_or(command.len());
+    let text = |(part, name): (&Range<usize>, &str)| {
+        // Esc on the command alone counts for each name after it.
+        let after = command.strip_prefix(name);
+        *part == (at.start..at.start + verb)
+            && after.is_some_and(|after| after.is_empty() || after.starts_with(' '))
+    };
+    (!field.kept().any(text)).then_some((at, command))
+}
+
+/// The name that begins here is ordinary text, for as long as its first word stands here.
+pub(crate) fn keep(field: &mut Field, name: Range<usize>) {
+    let typed = field.text()[name.clone()].trim_end();
+    let word = typed.find(char::is_whitespace).unwrap_or(typed.len());
+    let command = spelled(field, &name);
+    field.keep(name.start..name.start + word, command);
+}
+
+/// Whether Esc made the name that somebody types here ordinary text. A command that is no longer
+/// about the name from then, or about the start of it, is a new one.
+pub(crate) fn is_text(field: &Field, name: &Range<usize>) -> bool {
+    let mut here = field.kept().filter(|(at, _)| at.start == name.start);
+    here.any(|(_, kept)| !kept.contains(' ') || spelled(field, name).starts_with(kept))
+}
+
+/// The name that begins here, as [`matches`] reads it.
+fn spelled(field: &Field, name: &Range<usize>) -> String {
+    let asked = asked(field).filter(|(at, _)| at.start == name.start);
+    let typed = || field.text()[name.clone()].trim_end().to_lowercase();
+    asked.map_or_else(typed, |(_, command)| command)
+}
+
+/// What the name in [`asked`] stands for, if anybody has it.
+pub(crate) fn taken(command: &str, home: &Home) -> Option<Word> {
+    let letters = letters(command);
+    matches(command, home)
+        .into_iter()
+        .find(|word| word.is(letters))
+}
+
+/// Takes a name out of the text. The cursor stays at its letter.
+pub(crate) fn leave_out(field: &mut Field, mut name: Range<usize>) {
+    // The space that set it apart goes too, unless a folded paste holds it.
+    if field.text()[name.end..].starts_with(' ') && !field.folded(name.end) {
+        name.end += 1;
+    }
+    field.mend(name, Cut::default());
 }
 
 /// Takes the names off the start and the end of text that came in one piece. A name in the
@@ -513,5 +590,37 @@ mod tests {
         assert_eq!(split("@sol @max", true, true), "Sol max | ");
         assert_eq!(split("@folder of names", true, true), " | @folder of names");
         assert_eq!(split("  indented", true, true), " |   indented");
+    }
+
+    #[test]
+    fn a_name_after_a_command_counts_only_at_the_start() {
+        for (text, found) in [
+            (
+                "/model sonet Fix it",
+                Some(("/model sonet", "/model sonet")),
+            ),
+            (" /effort \thigh", Some(("/effort \thigh", "/effort high"))),
+            ("/model\nopus", Some(("/model\nopus", "/model opus"))),
+            ("/model opus, go", Some(("/model opus,", "/model opus"))),
+            ("/model \"opus\"", Some(("/model \"opus\"", "/model opus"))),
+            (
+                "/model gpt-6.3!",
+                Some(("/model gpt-6.3!", "/model gpt-6.3")),
+            ),
+            ("/model - go", Some(("/model -", "/model "))),
+            ("/model", None),
+            ("/model ", None),
+            ("/models are here", None),
+            ("/effortless work", None),
+            ("see /model opus", None),
+            ("@model opus", None),
+            ("", None),
+        ] {
+            let mut field = Field::default();
+            assert!(text.is_empty() || field.paste(text));
+            let seen = asked(&field).map(|(at, command)| (text[at].to_owned(), command));
+            let found = found.map(|(at, command)| (at.to_owned(), command.to_owned()));
+            assert_eq!(seen, found, "{text:?}");
+        }
     }
 }

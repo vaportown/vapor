@@ -52,6 +52,15 @@ fn only_the_folder_follows_the_words() {
             assert!(line.contains("Esc"), "{line}");
             assert!(line.width() <= usize::from(t.cx.width), "{line}");
         }
+        // The lowest panes have no last row, so there it stands under the text.
+        t.cx.foot = false;
+        let rows = t.prompt.lines(&t.home, &t.cx);
+        t.cx.foot = true;
+        assert!(
+            rows.iter()
+                .any(|row| row.text().contains("Auto · orchard.test")),
+            "{cols}"
+        );
     }
     t.press("back");
     assert_eq!(t.prompt.pick.choice(&t.home), before);
@@ -107,6 +116,57 @@ fn esc_or_a_tap_keeps_the_previous_folder_for_this_prompt() {
         t.paste("fix orchard.test");
         assert_eq!(folder(&t), ORCHARD);
     }
+}
+
+fn chosen_folder(t: &Try) -> String {
+    t.prompt.pick.choice(&t.home).folder.unwrap()
+}
+
+// [prompt.choice] [prompt.names]
+#[test]
+fn the_row_of_the_folder_offers_esc_only_where_it_undoes_the_folder() {
+    let drafts = [
+        ("fix orchard.test", ""),
+        ("/model sonnet fix orchard.test", ""),
+        ("/effort high fix orchard.test", ""),
+        ("/model sonet fix orchard.test", ""),
+        ("/model sonet fix orchard.test", "enter"),
+    ];
+    let mut wrong = Vec::new();
+    for (tall, foot) in [(false, true), (true, true), (false, false)] {
+        for cols in [40, 60, 80] {
+            for (draft, key) in drafts {
+                let mut t = Try::empty();
+                enable(&mut t);
+                (t.cx.tall, t.cx.foot) = (tall, foot);
+                t.cx.width = Margins::of(cols).width;
+                t.paste(draft);
+                t.press(key);
+                assert_eq!(chosen_folder(&t), ORCHARD);
+                for press in 1.. {
+                    let offers = |line: &Line| line.text().contains("Esc undo");
+                    let offered = match foot {
+                        true => t.lines().iter().any(offers),
+                        false => t.prompt.lines(&t.home, &t.cx).iter().any(offers),
+                    };
+                    t.press("esc");
+                    let undone = chosen_folder(&t) != ORCHARD;
+                    // A narrow row can shorten the words, or leave them out.
+                    if offered && !undone || cols == 80 && undone && !offered {
+                        wrong.push(format!(
+                            "{cols} columns, tall: {tall}, foot: {foot}, {draft:?} {key}, Esc {press}: offered {offered}, undone {undone}"
+                        ));
+                    }
+                    if undone {
+                        break;
+                    }
+                    assert!(press < 4, "{draft}");
+                }
+            }
+        }
+    }
+    let all = wrong.join("\n");
+    assert!(wrong.is_empty(), "{} times:\n{all}", wrong.len());
 }
 
 // [prompt.choice] [prompt.start]
@@ -326,14 +386,15 @@ fn interrupted_starts_keep_the_project_and_key_until_the_person_changes_folder()
     t.press("enter");
     assert_eq!(t.sent[2], t.sent[0]);
     t.refuse("The folder changed.");
-    for tall in [false, true] {
-        t.cx.tall = tall;
-        assert!(
-            t.lines()
-                .iter()
-                .any(|line| line.text().contains("Esc undo"))
-        );
+    for (tall, foot) in [(false, true), (true, true), (false, false)] {
+        (t.cx.tall, t.cx.foot) = (tall, foot);
+        // Beside what the refusal says, and not in the last row.
+        let rows = t.prompt.lines(&t.home, &t.cx);
+        let shows = |words: &str| rows.iter().any(|row| row.text().contains(words));
+        assert!(shows("Esc undo"), "tall: {tall}, foot: {foot}");
+        assert_eq!(shows("The folder changed."), tall || !foot);
     }
+    t.cx.foot = true;
     t.press("esc enter");
     sent(&t, API, false);
     assert_ne!(t.starts()[3].0, t.starts()[0].0);

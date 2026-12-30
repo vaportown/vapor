@@ -25,6 +25,7 @@ const WIDE: Cx = Cx {
     pictures: false,
     room: None,
     tall: false,
+    foot: true,
     tiles: false,
     beside: None,
 };

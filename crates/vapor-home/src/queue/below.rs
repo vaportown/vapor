@@ -483,6 +483,7 @@ impl Below {
             pictures: false,
             room: Some(0),
             tall: false,
+            foot: false,
             tiles: false,
             beside: None,
         }

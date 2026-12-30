@@ -1570,6 +1570,11 @@ impl Folders {
         path.clone().into_iter().chain(known.cloned()).collect()
     }
 
+    /// No folder has these letters, so Enter has nothing to take.
+    pub(crate) fn finds_none(&self, home: &Home, me: Option<&str>) -> bool {
+        self.matches(home, me).is_empty()
+    }
+
     pub(crate) fn chosen(&self, home: &Home, me: Option<&str>) -> Option<String> {
         // Enter arriving with Tab must not choose the unfinished path.
         if self.pending.is_some() {
@@ -1643,6 +1648,7 @@ pub(crate) mod tests {
         pictures: false,
         room: None,
         tall: false,
+        foot: true,
         tiles: false,
         beside: None,
     };
@@ -1999,7 +2005,7 @@ pub(crate) mod tests {
                     let list = Chooser::open(&pick, &home);
                     let mut lines = list.lines(&pick, &home, &cx);
                     let keys = ends::of_prompt(&cx, true);
-                    lines.push(ends::place(&pick, &home, &cx, &keys, None));
+                    lines.push(ends::place(&pick, &home, &cx, &keys, true, None));
                     // The loop may cut what the list says about a mission.
                     for line in lines.iter().filter(|l| l.key != "Mission") {
                         let used = usize::from(line.indent) + width(&line.left);

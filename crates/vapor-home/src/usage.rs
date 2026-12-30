@@ -2553,6 +2553,7 @@ fn usage_pane(width: u16, now: Secs) -> Cx {
         pictures: false,
         room: Some(3),
         tall: false,
+        foot: true,
         tiles: false,
         beside: None,
     }

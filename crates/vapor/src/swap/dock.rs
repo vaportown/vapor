@@ -746,18 +746,23 @@ mod tests {
             pane.key(format!("\x1b[<0;10;{row}M\x1b[<0;10;{row}m").as_bytes());
             pane.switch(0);
             assert_eq!((pane.rows.here(), pane.text()), (here, was.clone()));
-            // Nor does a button that went down on the card.
+            // Nor does a button that goes down or up there.
             let (col, line) = pane
                 .rows
                 .find(["Ctrl+Q answer", "Esc close"][usize::from(here)]);
             assert!(line > usize::from(row));
-            for up in usize::from(row)..line {
-                pane.key(format!("\x1b[<0;{col};{line}M").as_bytes());
+            let blank = usize::from(row)..line;
+            for (down, up) in blank.flat_map(|blank| [(line, blank), (blank, line)]) {
+                pane.key(format!("\x1b[<0;{col};{down}M").as_bytes());
                 pane.rows.wait(100);
                 pane.rows
                     .sort(format!("\x1b[<0;{col};{up}m").as_bytes(), false);
                 pane.switch(0);
-                assert_eq!((pane.rows.here(), pane.text()), (here, was.clone()), "{up}");
+                assert_eq!(
+                    (pane.rows.here(), pane.text()),
+                    (here, was.clone()),
+                    "{down} {up}"
+                );
             }
         }
     }

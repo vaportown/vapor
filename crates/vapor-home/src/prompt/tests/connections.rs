@@ -67,6 +67,56 @@ fn named_connections_need_a_choice_and_keep_the_draft_on_cancel_or_lost_reply() 
     }
 }
 
+// [prompt.names] [prompt.choice]
+#[test]
+fn a_name_after_a_command_keeps_the_draft_before_a_connection_is_chosen() {
+    let mut t = fresh(120);
+    t.paste(TEXT);
+    t.press("home space left /model space sonet");
+    let draft = format!("/model sonet {TEXT}");
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    // A connection has to be chosen as always.
+    t.press("enter");
+    assert!(matches!(t.prompt.under, Under::Models(_)));
+    assert_eq!((t.text(), t.sent.len()), (&*draft, 0));
+    t.press("down enter");
+    assert!(matches!(t.prompt.under, Under::Nothing));
+    assert!(t.foot().ends_with("Enter check name"), "{}", t.foot());
+    // The question comes last, so that another Enter is the answer.
+    t.press("enter");
+    assert_eq!(
+        t.line(),
+        "/model doesn't know sonet. Press Enter again to send it anyway."
+    );
+    assert_eq!((t.text(), t.sent.len()), (&*draft, 0));
+    t.press("enter");
+    let starts = t.starts();
+    assert_eq!((starts.len(), &*starts[0].1), (1, draft.trim()));
+}
+
+// [prompt.choice] [prompt.models]
+#[test]
+fn the_last_row_names_keys_that_work_while_no_connection_is_chosen() {
+    let mut t = fresh(120);
+    t.paste(TEXT);
+    // Enter opens the list, also beside a message.
+    t.prompt.say(Tone::Low, "Nothing changed.", 0);
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    // In the open list it does nothing until something is chosen.
+    t.press("enter ctrl+s");
+    assert!(matches!(t.prompt.under, Under::Models(_)));
+    assert!(t.foot().ends_with("Esc undo"), "{}", t.foot());
+    t.press("enter");
+    assert!(matches!(t.prompt.under, Under::Models(_)));
+    t.press("down");
+    assert!(t.foot().ends_with("Enter choose"), "{}", t.foot());
+    // Tab does nothing in the list of folders, and no model is chosen either.
+    let mut t = fresh(120);
+    t.press("@folder enter zzz");
+    assert!(matches!(t.prompt.under, Under::Folders(..)));
+    assert_eq!(t.foot().trim(), "Esc undo");
+}
+
 // [prompt.choice] [screen.tap]
 #[test]
 fn a_tap_follows_the_revision_and_a_replacement_cannot_take_the_draft() {
