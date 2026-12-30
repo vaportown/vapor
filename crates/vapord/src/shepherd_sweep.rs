@@ -839,7 +839,7 @@ impl Inspections {
     }
 }
 
-fn run_git(folder: &Path, args: &[&str], deadline: Instant) -> Result<String, String> {
+pub(crate) fn run_git(folder: &Path, args: &[&str], deadline: Instant) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args([
         "--no-optional-locks",

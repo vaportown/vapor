@@ -3,6 +3,8 @@
 
 //! Disk checks and a mission preview work offline. Watching or starting work takes an explicit command.
 
+mod reclaim;
+
 use crate::client::{self, VaporClient};
 use crate::shared::label;
 use std::io::Write;
@@ -19,6 +21,10 @@ use vapor_proto::shepherd_sweep::{
 pub(super) enum Action {
     Help,
     Mission(Vec<String>),
+    Reclaim {
+        action: vapor_proto::reclaim::Action,
+        json: bool,
+    },
     Sweep {
         request: SessionSweepRequest,
         json: bool,
@@ -120,6 +126,7 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
                 Action::Mission(rest)
             });
         }
+        Some("reclaim") => return reclaim::parse(args),
         Some("sweep") => return parse_sweep(args),
         Some(cmd @ ("check" | "watch" | "status" | "pause")) => cmd,
         _ => return Err("Run `vapor shepherd --help` for the commands.".into()),
@@ -572,6 +579,9 @@ async fn sweep(mut request: SessionSweepRequest, json: bool) -> Result<i32, Stri
 pub(super) async fn run(action: Action) -> Result<i32, String> {
     if let Action::Mission(args) = action {
         return crate::mission::shepherd(&args).await;
+    }
+    if let Action::Reclaim { action, json } = action {
+        return reclaim::run(action, json).await;
     }
     if let Action::Sweep { request, json } = action {
         return sweep(request, json).await;

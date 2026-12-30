@@ -19,6 +19,7 @@ pub mod missions;
 pub mod monitors;
 pub mod network;
 pub mod pool_governor;
+pub mod reclaim;
 pub mod selection_effects;
 pub mod session_approval;
 pub mod session_input;
@@ -1311,6 +1312,18 @@ impl InboxMessage {
     /// One delivery window, including time spent waiting for a free editor.
     pub const LIVE_SECS: u64 = 120;
 
+    /// A numbered instruction for a worker, distinct from chat and effect keys.
+    #[must_use]
+    pub fn is_worker_instruction(id: &str) -> bool {
+        id.strip_prefix("mission/")
+            .and_then(|tail| tail.split_once('/'))
+            .is_some_and(|(mission, number)| {
+                !mission.is_empty()
+                    && number.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && number.parse::<u64>().is_ok()
+            })
+    }
+
     /// Limit only time-sensitive session messages and replies. A pull request
     /// reminder can also use side chat and follows its own relevance rules.
     #[must_use]
@@ -1352,6 +1365,8 @@ impl InboxSettle {
     pub const EXPIRED: &'static str = "expired";
     /// The wrapper typed and submitted the message, and the session started working.
     pub const SENT: &'static str = "sent";
+    /// Enter may have reached the client. Repeating the instruction could run it twice.
+    pub const UNCONFIRMED: &'static str = "unconfirmed";
     /// The wrapper typed the message and left it for the person to submit. The session
     /// has not received it.
     pub const LEFT_IN_EDITOR: &'static str = "left_in_editor";

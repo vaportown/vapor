@@ -21,6 +21,7 @@ pub(crate) mod models;
 pub(crate) mod needs;
 pub(crate) mod projects;
 mod recent;
+pub(crate) mod reclaim;
 pub(crate) mod sessions;
 mod snapshot;
 pub(crate) mod usage;
@@ -54,6 +55,7 @@ pub(crate) struct Signal {
     looks: recent::Looks,
     sights: live::Sights,
     disk: disk::Monitor,
+    reclaim: reclaim::Monitor,
     pub(crate) manual: crate::awake::Manual,
     update: vapor_store::locks::Mutex<wire::Update>,
 }
@@ -215,6 +217,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
             Err(No::new(Refusal::Failed, "Open this session from Vapor."))
         }
         HomeRequest::View { subject, edit } => views::act(state, subject, edit).await,
+        HomeRequest::Reclaim { action } => reclaim::act(state, action).await,
         HomeRequest::DiskWatch { action } => disk::act(state, action).await,
         HomeRequest::Start {
             key,

@@ -1022,6 +1022,8 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
         format!("[✓] {:<31}{says}", setting.label())
     };
     let mut all = vec![
+        "Preview optional disk cleanup in a Git checkout".to_owned(),
+        "vapor shepherd reclaim --dry-run".to_owned(),
         "Default effort for new sessions    Best uses up your limits sooner.".to_owned(),
         "(•) Best                           Opus max, Astra persistent, Neon xhigh.".to_owned(),
         "( ) Balanced                       Opus, Astra, and Neon at medium.".to_owned(),
@@ -1273,7 +1275,7 @@ fn the_list_follows_the_daemon_and_keeps_what_the_person_chose() {
     press(&mut part, &home, &[Code::Down, Code::Down, Code::Enter]);
     (all[2], all[4]) = ("[ ] Claim usage resets", "> [ ] Continue incomplete turns");
     assert_eq!(listed(&part, &home), all);
-    assert!(rows(&part, &home)[6].ends_with(why));
+    assert!(rows(&part, &home)[8].ends_with(why));
     assert_eq!(foot(&part, &home, 76), "You can't change this here.");
     let to = |did| match did {
         Did::And(Then::Ask(HomeRequest::Set { to, .. })) => Vec::from_iter(to),
@@ -1327,12 +1329,12 @@ fn the_whole_list_shows_at_once_from_54_by_24_on() {
     // Terminals of 54 by 24 and of 80 by 24 leave 19 rows for it. At 54 columns, shorter
     // switch descriptions move to the footer so the whole list and button fit without scrolling.
     assert_eq!(shown(50, 19), 19);
-    assert_eq!(shown(76, 19), 16);
+    assert_eq!(shown(76, 19), 19);
     // With more rows, all switch sentences show, and at last space between the switches.
-    assert_eq!(shown(50, 24), 24);
-    assert_eq!(shown(50, 30), 24);
-    assert_eq!(shown(50, 31), 31);
-    assert_eq!(shown(50, 5), 19);
+    assert_eq!(shown(50, 27), 27);
+    assert_eq!(shown(50, 33), 27);
+    assert_eq!(shown(50, 34), 34);
+    assert_eq!(shown(50, 5), 22);
 }
 
 // [settings.first-run] [screen.guard]
@@ -1522,6 +1524,36 @@ fn adding_multiple_logins_fits_a_short_row_while_it_runs() {
         Client::Antigravity,
     ]));
     assert_eq!(button().trim(), "Adding 3 logins…");
+}
+
+// [shepherd.disk] The hint survives a redraw. It cannot turn cleanup on.
+#[test]
+fn first_run_shows_a_preview_without_attaching_cleanup_to_shepherd() {
+    let home = sample::defaults();
+    for width in [27, 40, 60, 80] {
+        let cx = Cx {
+            width,
+            rows: 19,
+            ..WIDE
+        };
+        let mut part = asked(&home);
+        for _ in 0..2 {
+            let lines = part.lines(&home, &cx);
+            let hint = lines
+                .iter()
+                .take_while(|l| l.key == "words")
+                .map(|l| {
+                    assert!(l.tap.is_none() && !l.asks);
+                    l.text()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(hint.ends_with("vapor shepherd reclaim --dry-run"), "{hint}");
+            assert_eq!(part.tap(&Tap("shepherd".into()), &home, &cx), Did::Done);
+            part.changed(&home, &cx);
+        }
+        assert_eq!(part.tap(&Tap("Keep".into()), &home, &cx), keeps(None, &[]));
+    }
 }
 
 #[derive(Debug)]

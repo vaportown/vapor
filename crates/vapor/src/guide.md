@@ -223,6 +223,8 @@ The person can run `vapor shepherd watch --dir . --reserve 10GiB --recover 15GiB
 
 If a write fails, `vapor shepherd status` shows whether the daemon will retry a warning or a recovery. A restart drops the pending change and restores the last saved state.
 
+Disk cleanup starts off on each machine. Only the person outside a session can run `vapor shepherd reclaim --dry-run` at a Git checkout root. It previews ignored build caches and explains skips. The default idle period is seven days. Use `--idle 14d` for a longer wait. The person can use the preview’s plan ID with `--apply PLAN` for one removal or `--schedule PLAN --below 10GiB` for hourly checks of the listed paths, including future builds. Keep the same folder and idle period. Scheduled removal needs free space below the chosen threshold. Check schedules and recent results with `vapor shepherd reclaim --status`. The person can stop one schedule with `vapor shepherd reclaim --pause --dir .` or all with `vapor shepherd reclaim --pause`. A disk warning, a health check, and setup grant no permission to remove files.
+
 ## Find earlier work
 
 `vapor search "<words>" [--project <name>]` searches session titles and summaries on this host and prints JSON. Search before you ask the person something Vapor may know. `vapor event ls` lists what happened on this host, in order, and `vapor event tail` follows it.

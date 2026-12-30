@@ -48,10 +48,10 @@ pub use classify::{
 };
 pub use claude_screen::{ClaudeLimitNotice, claude_limit_in_history};
 pub use codex_screen::{
-    CodexEditor, codex_dialog_visible, codex_editor, codex_editor_at_width, codex_holds_messages,
-    codex_limit_in_history, codex_limit_in_history_at_width, codex_logo_frame,
-    codex_model_change_lines, codex_model_offer, codex_recap_card_lines, codex_reply_ambiguous,
-    codex_working_session,
+    CodexEditor, CodexLimitNotice, codex_dialog_visible, codex_editor, codex_editor_at_width,
+    codex_holds_messages, codex_limit_in_history, codex_limit_in_history_at_width,
+    codex_limit_notices_at_width, codex_logo_frame, codex_model_change_lines, codex_model_offer,
+    codex_recap_card_lines, codex_reply_ambiguous, codex_working_session,
 };
 pub use dialog::{ClientDialog, ClientPrompts, client_dialog_lines, client_prompts};
 pub use dock::{Dock, give_back, rows_below_cursor};

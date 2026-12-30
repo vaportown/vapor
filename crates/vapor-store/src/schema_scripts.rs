@@ -10,6 +10,7 @@ pub const SCRIPTS: &[&str] = &[
     include_str!("landings.sql"),
     include_str!("notifications.sql"),
     include_str!("disk_watch.sql"),
+    include_str!("reclaim.sql"),
     include_str!("definitions.sql"),
     include_str!("harness_health.sql"),
     include_str!("harness_quota_history.sql"),

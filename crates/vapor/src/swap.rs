@@ -807,6 +807,7 @@ struct LivePty {
     heartbeat: Option<Arc<renewal::Shared>>,
     /// Enters Vapor has written to this client.
     enters_written: std::cell::Cell<u64>,
+    codex_notices: limit::CodexNotices,
     /// Answers Claude Code's questions about a conversation another account started.
     copier: AccountCopier,
     /// What answers for the folders that the person added in this session.
@@ -1158,6 +1159,13 @@ impl LivePty {
         since == Some(self.enters_written.get())
     }
 
+    fn record_enter(&self) {
+        if self.provider == ProviderKind::Codex && self.only_opened() {
+            self.codex_notices.remember(&self.screen);
+        }
+        self.enters_written.set(self.enters_written.get() + 1);
+    }
+
     fn assemble(
         spec: &SpawnSpec,
         account: AccountRecord,
@@ -1337,6 +1345,7 @@ impl LivePty {
             settings: None,
             heartbeat: None,
             enters_written: std::cell::Cell::new(0),
+            codex_notices: Default::default(),
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
             copy_watch: None,
             known_conversations: None,
@@ -1768,6 +1777,7 @@ impl LivePty {
         self.modes.feed(chunk);
         let mut reported = false;
         let watching = self.agy.as_ref().is_some_and(agy_opus::Client::watching);
+        let submitted = self.opening_history.is_some() && self.codex_notices.pending();
         let mut remaining = chunk;
         while let Some(&byte) = remaining.first() {
             // One PTY read can include the working frame and the subsequent
@@ -1788,7 +1798,17 @@ impl LivePty {
             {
                 observe(self);
             }
+            let cursor = self.screen.cursor();
+            let before = remaining.len();
             let event = self.screen.feed_next(&mut remaining);
+            if submitted {
+                self.codex_notices.observe(
+                    &mut self.screen,
+                    cursor,
+                    byte,
+                    before - remaining.len(),
+                );
+            }
             if synchronized && self.screen.frame_complete() && !remaining.is_empty() {
                 self.note_draft_aside();
                 observe(self);
@@ -1887,6 +1907,20 @@ impl LivePty {
         }
     }
 
+    /// When supervision reports work, only a foreground turn can release
+    /// a refused handoff or confirm submission of an inbox prompt.
+    fn work_is_foreground(&self, view: &ScreenView) -> bool {
+        if view.agent_focus {
+            return false;
+        }
+        self.provider != ProviderKind::Claude
+            || at_work(view.classification)
+            || self
+                .reported
+                .as_ref()
+                .is_none_or(ReportedStatuses::foreground_working)
+    }
+
     fn supervision_status(&mut self, view: &ScreenView) -> Option<Status> {
         let reported = self.reported.as_ref().map(ReportedStatuses::current);
         if let Some(blocked) = &self.blocked_handoff {
@@ -1899,6 +1933,7 @@ impl LivePty {
                 && self.screen.frame_complete()
                 && self.screen.drawn_since_resize()
                 && working
+                && self.work_is_foreground(view)
                 && view.dialog.is_none()
                 && is_limit_state(view.classification).is_none()
                 && !offers_paid_usage(&self.screen)
@@ -1916,6 +1951,51 @@ impl LivePty {
                 screen_status(view.classification)
             }
         })
+    }
+
+    fn inbox_draft_at_limit(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && self.screen.claude_draft_at_limit()
+            && !(self.only_opened()
+                && vapor_vt::claude_limit_in_history(&self.screen.visible_lines()))
+    }
+
+    /// Keep supervision working for the jobs. Only the inbox can use the free
+    /// foreground editor, including while it checks the echo of its own paste.
+    fn inbox_activity(
+        &self,
+        view: &ScreenView,
+        tracker: &StatusTracker,
+        approver: &Approver,
+        inbox: &Inbox,
+    ) -> SessionDeliveryState {
+        // After Enter, an unchanged frame can still show a past refusal.
+        // Give the client time to replace the draft and report progress.
+        if view.agent_focus || (inbox.needs_enter().is_some() && self.inbox_draft_at_limit()) {
+            return SessionDeliveryState::HumanActive;
+        }
+        if tracker.is_idle() {
+            SessionDeliveryState::IdlePrompt
+        } else if !tracker.is_working() {
+            SessionDeliveryState::HumanActive
+        } else if self.work_is_foreground(view) {
+            SessionDeliveryState::ActivelyWorking
+        } else if self.refused.get()
+            || self.paid.waits()
+            || self.blocked_handoff.is_some()
+            || view.asks()
+            || view.working_question
+            || approver.engaged()
+            || inbox.bound_to_prompt()
+            || !self
+                .reported
+                .as_ref()
+                .is_some_and(ReportedStatuses::background_only)
+        {
+            SessionDeliveryState::HumanActive
+        } else {
+            SessionDeliveryState::TurnDoneBackgroundRunning
+        }
     }
 
     /// What has the keyboard instead of Claude Code's editor. `lines` are the visible rows, and
@@ -2120,7 +2200,7 @@ impl LivePty {
         // Leave can arrive after a paste, before the writer accepts Enter.
         let sent = self.send_keys_if(bytes, || !self.reserved() && allowed())?;
         if sent && submits(bytes) {
-            self.enters_written.set(self.enters_written.get() + 1);
+            self.record_enter();
         }
         Ok(sent)
     }
@@ -2244,8 +2324,8 @@ impl LivePty {
     }
 
     /// Takes in what a complete frame shows of a refusal, or of a turn after it.
-    fn note_limit_menu(&self, cls: ScreenClassification) {
-        if at_work(cls) {
+    fn note_limit_menu(&self, cls: ScreenClassification, agent_focus: bool) {
+        if !agent_focus && at_work(cls) {
             self.refused.set(false);
         }
         if !is_stop_screen(cls) {
@@ -2328,7 +2408,8 @@ impl LivePty {
 
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
-        if !self.only_opened() {
+        let opened = self.only_opened();
+        if !opened && (self.provider != ProviderKind::Codex || self.opening_history.is_none()) {
             return self.paid.at_limit(state, &self.screen);
         }
         match state {
@@ -2338,12 +2419,15 @@ impl LivePty {
                 ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
             }
             ScreenClassification::Codex(CodexState::UsageLimitRefusal)
-                if vapor_vt::codex_limit_in_history_at_width(
-                    &self.screen.visible_lines(),
-                    Some(self.screen.cols()),
-                ) =>
+                if self.codex_notices.historical(&self.screen, opened) =>
             {
-                ScreenClassification::Codex(CodexState::EmptyInputBox)
+                // The composer and footer can change while the old notice stays put.
+                // While waiting, neither charge this login nor offer the editor again.
+                ScreenClassification::Codex(if opened {
+                    CodexState::EmptyInputBox
+                } else {
+                    CodexState::Unknown
+                })
             }
             _ => state,
         }
@@ -2365,7 +2449,8 @@ impl LivePty {
         }
         let view = ScreenView::read(self);
         let native = self.turn_activity();
-        (native == SessionActivity::NeedsYou
+        (view.agent_focus
+            || native == SessionActivity::NeedsYou
             || (!entered && (native == SessionActivity::Working || at_work(view.classification)))
             || (!typed && shows_draft(to_vt_provider(self.provider), &self.screen))
             || view.approval.is_some()
@@ -2882,17 +2967,19 @@ fn compute_inbox_readiness(
     view_at_empty_working_composer: bool,
     frame_complete: bool,
     no_dialogs_or_block: bool,
-    tracker_idle: bool,
-    tracker_working: bool,
+    activity: SessionDeliveryState,
     inbox_holding: bool,
     has_readiness_channel: bool,
 ) -> (Observed, SessionDeliveryState, bool) {
+    let available = activity != SessionDeliveryState::HumanActive;
     let inbox_seen = Observed {
         at_empty_prompt: (view_at_empty_prompt || view_at_empty_working_composer)
             && frame_complete
-            && (tracker_idle || tracker_working),
-        working: seen.working || view_at_empty_working_composer,
-        clear_to_submit: no_dialogs_or_block && (tracker_idle || tracker_working),
+            && available,
+        working: available
+            && (view_at_empty_working_composer
+                || activity == SessionDeliveryState::ActivelyWorking),
+        clear_to_submit: no_dialogs_or_block && available,
         ..seen
     };
     let person_quiet = inbox_seen
@@ -2907,7 +2994,7 @@ fn compute_inbox_readiness(
     } else if inbox_seen.working {
         SessionDeliveryState::ActivelyWorking
     } else {
-        SessionDeliveryState::IdlePrompt
+        activity
     };
     let poll_ready = if has_readiness_channel {
         delivery_state != SessionDeliveryState::HumanActive
@@ -4595,7 +4682,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         judged_progress = active.native_progress;
                         // Background work reports on after a refusal, and that ends no wait.
-                        if is_limit_state(cls).is_none() && !active.refused.get() {
+                        if !view.agent_focus
+                            && !(active.provider == ProviderKind::Claude
+                                && active
+                                    .reported
+                                    .as_ref()
+                                    .is_some_and(ReportedStatuses::background_only))
+                            && is_limit_state(cls).is_none()
+                            && !active.refused.get()
+                        {
                             self.own_wait.take();
                             writer_recheck = None;
                             park = None;
@@ -4609,7 +4704,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                     }
-                    if at_work(cls)
+                    if view.conversation_working()
                         && active.screen.frame_complete()
                         && active.screen.drawn_since_resize()
                     {
@@ -4651,7 +4746,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_reason.is_some()
                             || (limit.walked && parked_transcript_failure.is_some()),
                     );
-                    match limit.read(cls, router.enters() + active.enters_written.get()) {
+                    match limit.read(&view, router.enters() + active.enters_written.get()) {
                         LimitHold::Release => {
                             park = None;
                             parked_transcript_failure = None;
@@ -4754,7 +4849,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 approver.emit(record);
                             }
                             router.set_at_limit(true);
-                            match limit.read(cls, router.enters() + active.enters_written.get()) {
+                            match limit.read(&view, router.enters() + active.enters_written.get()) {
                                 LimitHold::Release => {
                                     park = None;
                                     parked_transcript_failure = None;
@@ -5624,10 +5719,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             SwitchMissedWhy::Client
                         };
                         self.switch_missed(&active, &mut limit, why);
-                        limit.read(
-                            view.classification,
-                            router.enters() + active.enters_written.get(),
-                        );
+                        limit.read(&view, router.enters() + active.enters_written.get());
                         router.set_at_limit(is_limit_state(view.classification).is_some());
                         continue;
                     }
@@ -5757,10 +5849,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         observed.writer_seen = true;
                     }
-                    limit.read(
-                        view.classification,
-                        router.enters() + active.enters_written.get(),
-                    );
+                    limit.read(&view, router.enters() + active.enters_written.get());
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
                     began_anew = anew;
@@ -5862,17 +5951,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The rotation may have taken in more of the client's output
                     // while it waited: a turn that began meanwhile ends the latch.
                     view = ScreenView::read(&active);
-                    if at_work(view.classification) {
+                    if view.conversation_working() {
                         self.switch_missed(&active, &mut limit, SwitchMissedWhy::Client);
                         parked_transcript_failure = None;
                     }
                     let still_at_limit = is_limit_state(view.classification).is_some()
                         || parked_transcript_failure.is_some();
                     router.set_at_limit(still_at_limit);
-                    let held = limit.read(
-                        view.classification,
-                        router.enters() + active.enters_written.get(),
-                    );
+                    let held = limit.read(&view, router.enters() + active.enters_written.get());
                     // With no replacement, keep the original visible and
                     // choose only the client's option to wait here.
                     if held == LimitHold::Release {
@@ -6434,6 +6520,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if active.native_id.replace(session.id).is_some() {
                         failures.opened_at = Some(SystemTime::now());
                         let written = active.enters_written.get();
+                        active.codex_notices = Default::default();
                         active.opening_history = Some((router.enters(), written));
                         view = ScreenView::read(&active);
                     }
@@ -6912,6 +6999,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             let at_empty_prompt = view.at_empty_prompt
+                && !view.agent_focus
                 && !verifying_handoff
                 && tracker.is_idle()
                 && active.screen.frame_complete()
@@ -6928,6 +7016,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 working: tracker.is_working(),
                 last_typed_ms,
                 clear_to_submit: !verifying_handoff
+                    && !view.agent_focus
                     && view.dialog.is_none()
                     && view.folder_question.is_none()
                     && view.account_copy.is_none()
@@ -6961,7 +7050,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Both automatic paths need the complete sentence in the focused
             // editor. A different draft, a dialog or a clipped echo cannot submit.
             let draft_shown = |text: &str| {
-                view.approval.is_none()
+                !view.agent_focus
+                    && view.approval.is_none()
                     && vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
                         == Some(vapor_vt::PromptEcho::Complete)
             };
@@ -7142,8 +7232,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
-                    tracker.is_idle(),
-                    tracker.is_working(),
+                    active.inbox_activity(&view, &tracker, &approver, &inbox),
                     inbox.holding(),
                     link.readiness.is_some(),
                 );
@@ -7164,7 +7253,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     });
                 }
                 let allow_working_draft = inbox.typing_allows_working();
+                let waiting_for_enter = inbox.needs_enter().is_some();
                 let mut inbox_draft_shown = |text: &str| {
+                    // A retry also needs a free editor. The first Enter was
+                    // checked in inbox_activity, before the echo wait.
+                    if view.agent_focus || (!waiting_for_enter && active.inbox_draft_at_limit()) {
+                        return false;
+                    }
                     let echo = if allow_working_draft {
                         vapor_vt::prompt_echo_while_working(
                             to_vt_provider(active.provider),
@@ -7176,7 +7271,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
                     view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
                 };
-                let waiting_for_enter = inbox.needs_enter().is_some();
                 if no_dialogs_or_block
                     && !inbox.typing()
                     && let Some(message) = inbox.current_message()
@@ -7593,8 +7687,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
-                    tracker.is_idle(),
-                    tracker.is_working(),
+                    active.inbox_activity(&view, &tracker, &approver, &inbox),
                     inbox.holding(),
                     link.readiness.is_some(),
                 );
@@ -7621,15 +7714,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && !router.has_draft()
                         && router.input_current(input_at_detection)
                         && active.output_current();
-                    let clear = if view.working_session.is_some() {
+                    let clear = if view.working_session.is_some() && tracker.is_working() {
                         compute_inbox_readiness(
                             seen,
                             false,
                             true,
                             active.screen.frame_complete(),
                             no_dialogs_or_block,
-                            false,
-                            tracker.is_working(),
+                            SessionDeliveryState::ActivelyWorking,
                             inbox.holding(),
                             true,
                         )
@@ -10664,6 +10756,8 @@ struct ScreenView {
     /// Claude Code's editor is empty and writes to an open agent or to the person's team. What
     /// Vapor types for the session may not go there.
     elsewhere: bool,
+    /// An open agent, team, or list takes the keys even with a draft in view.
+    agent_focus: bool,
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
@@ -10689,6 +10783,7 @@ impl Default for ScreenView {
             panel: None,
             side_question: false,
             elsewhere: false,
+            agent_focus: false,
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
@@ -10699,10 +10794,15 @@ impl Default for ScreenView {
 }
 
 impl ScreenView {
+    fn conversation_working(&self) -> bool {
+        !self.agent_focus && at_work(self.classification)
+    }
+
     // A permission review can keep the session working while the menu
     // disappears for one frame. Wait until the client confirms progress.
     fn inbox_open(&self, tracker: &StatusTracker, approver: &Approver) -> bool {
-        !approver.menu_pending()
+        !self.agent_focus
+            && !approver.menu_pending()
             && self.dialog.is_none()
             && self.folder_question.is_none()
             && self.account_copy.is_none()
@@ -10715,6 +10815,7 @@ impl ScreenView {
     // Only network recovery can retry it. The last saved reply may be older.
     fn allows_review(&self, checking_route: bool) -> bool {
         !checking_route
+            && !self.agent_focus
             && self.network == network::Frame::Other
             && self.approval.is_none()
             && self.folder_question.is_none()
@@ -10772,7 +10873,7 @@ impl ScreenView {
 
     fn read(pty: &LivePty) -> Self {
         let provider = to_vt_provider(pty.provider);
-        let unknown = || {
+        let unknown = |agent_focus| {
             let classification = match provider {
                 vapor_vt::ProviderKind::ClaudeCode => {
                     ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
@@ -10796,6 +10897,7 @@ impl ScreenView {
                 panel: None,
                 side_question: false,
                 elsewhere: false,
+                agent_focus,
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
@@ -10804,9 +10906,13 @@ impl ScreenView {
             }
         };
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
-            return unknown();
+            return unknown(false);
         }
-        let lines = vapor_vt::client_rows(provider, &pty.screen);
+        let (lines, agent_focus) = if pty.provider == ProviderKind::Claude {
+            pty.screen.claude_rows_and_agent_focus()
+        } else {
+            (vapor_vt::client_rows(provider, &pty.screen), false)
+        };
         let cols = pty.screen.cols();
         // A fragment of either repaint can mix old path rows with a new
         // choice. Never let the private size admit a client or drive other menus.
@@ -10816,7 +10922,7 @@ impl ScreenView {
         if pty.looks.folder() {
             return Self {
                 folder_question: folder_question.filter(|q| !pty.clipped_folder(q)),
-                ..unknown()
+                ..unknown(agent_focus)
             };
         }
         let cursor = Some(pty.screen.cursor());
@@ -10826,9 +10932,11 @@ impl ScreenView {
             let state = classify_lines(provider, &lines, Some(cols), cursor);
             pty.paid.at_limit(state, &pty.screen)
         };
-        pty.note_limit_menu(classification);
+        pty.note_limit_menu(classification, agent_focus);
         if is_limit_state(classification).is_some() && !pty.limit_frame_current(classification) {
-            return unknown();
+            // A newer progress report supersedes the limit. Keep the selection
+            // since another editor can have exactly the same draft.
+            return unknown(agent_focus);
         }
         if is_stop_screen(classification) {
             pty.refused.set(true);
@@ -10865,6 +10973,7 @@ impl ScreenView {
                 && dialog.is_none()
                 && !at_work(classification)
                 && pty.screen.claude_writes_elsewhere(),
+            agent_focus,
             at_empty_working_composer: editor.empty_while_working,
             network: network::frame(classification, &lines, cols),
             mode: mode::on_screen(pty.provider, &lines),
@@ -14007,6 +14116,13 @@ mod tests {
         );
     }
 
+    fn main_view(classification: ScreenClassification) -> ScreenView {
+        ScreenView {
+            classification,
+            ..ScreenView::default()
+        }
+    }
+
     /// Every state a screen can read as, but a turn at work.
     const NOT_AT_WORK: [ScreenClassification; 14] = [
         ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
@@ -14069,20 +14185,20 @@ mod tests {
         for run in &runs {
             let mut latch = SET;
             for cls in run {
-                latch.read(*cls, 3);
+                latch.read(&main_view(*cls), 3);
                 assert_eq!(latch, SET, "{run:?}");
             }
             // A turn at work ends it.
             for work in AT_WORK {
                 let mut after = latch.clone();
-                after.read(work, 3);
+                after.read(&main_view(work), 3);
                 assert_eq!(after, LimitLatch::default(), "{run:?} then {work:?}");
             }
             // So does an Enter, even when no screen at work is ever read: the next limit
             // is a new one, and is walked and claimed for.
             let mut after = latch;
             let limit = ScreenClassification::Codex(CodexState::UsageLimitRefusal);
-            assert_eq!(after.read(limit, 4), LimitHold::Leave);
+            assert_eq!(after.read(&main_view(limit), 4), LimitHold::Leave);
             assert_eq!(after, LimitLatch::default(), "{run:?} then an Enter");
         }
     }
@@ -14136,11 +14252,11 @@ mod tests {
             let mut latch = LimitLatch::default();
             latch.set_walked(0, true);
             for cls in [CodexState::Unknown, CodexState::RateLimitWarning] {
-                latch.read(ScreenClassification::Codex(cls), 0);
+                latch.read(&main_view(ScreenClassification::Codex(cls)), 0);
                 assert!(latch.walked);
             }
             assert_eq!(
-                latch.read(ScreenClassification::Codex(end), 0),
+                latch.read(&main_view(ScreenClassification::Codex(end)), 0),
                 LimitHold::Release
             );
             assert_eq!(latch, LimitLatch::default());
@@ -14162,23 +14278,26 @@ mod tests {
                 Some(reason) => LimitHold::Keep(reason),
                 None => LimitHold::Leave,
             };
-            assert_eq!(latch.read(cls, 0), expected, "{cls:?}");
+            assert_eq!(latch.read(&main_view(cls), 0), expected, "{cls:?}");
         }
         assert_eq!(
-            latch.read(limit, 0),
+            latch.read(&main_view(limit), 0),
             LimitHold::Keep("Claude usage limit reached")
         );
         // Once a turn begins, the hold ends at the first screen that is not a limit.
-        latch.read(AT_WORK[0], 0);
+        latch.read(&main_view(AT_WORK[0]), 0);
         assert_eq!(
             latch.read(
-                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+                &main_view(ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)),
                 0
             ),
             LimitHold::Release
         );
         // A limit no walk was made for is left to the walk.
-        assert_eq!(LimitLatch::default().read(limit, 0), LimitHold::Leave);
+        assert_eq!(
+            LimitLatch::default().read(&main_view(limit), 0),
+            LimitHold::Leave
+        );
     }
 
     /// Room on a login doesn't end this wait. The daemon hides a session at its limit from the
@@ -14401,7 +14520,7 @@ mod tests {
                 let mut latch = SET;
                 for part in [&bytes[..split], &bytes[split..]] {
                     screen.feed(part);
-                    latch.read(classify(provider, &screen), enters);
+                    latch.read(&main_view(classify(provider, &screen)), enters);
                 }
                 latch
             })
@@ -14501,7 +14620,7 @@ mod tests {
                     let cls = classify(provider, &screen);
                     seen.insert(cls);
                     assert!(!at_work(cls), "{provider:?} split at {split}: {cls:?}");
-                    latch.read(cls, 3);
+                    latch.read(&main_view(cls), 3);
                     assert_eq!(
                         latch, SET,
                         "{provider:?} {redraw:?} split at {split}: {cls:?}"
@@ -16571,6 +16690,7 @@ mod tests {
             settings: None,
             heartbeat: None,
             enters_written: Cell::new(0),
+            codex_notices: Default::default(),
             copier: AccountCopier::new(false, None, now, Pace::default()),
             copy_watch: None,
             known_conversations: None,
