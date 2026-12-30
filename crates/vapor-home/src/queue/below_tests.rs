@@ -1696,8 +1696,19 @@ proptest! {
         let (mut cols, mut rows) = (104, 39);
         let mut pane = Pane::new(cols, rows, samples.clone());
         let mut asks: Vec<_> = samples.iter().map(super::version).collect();
+        let line = |row: &String, cols: u16| {
+            let mut screen = VtScreen::new(2, cols.into(), 0);
+            screen.feed(format!("{row}\x1b[2;1H").as_bytes());
+            let lines = screen.visible_lines();
+            assert!(lines[1].trim().is_empty(), "{cols}: {row:?}");
+            // The highlight goes from row to row, and their words stay where they are.
+            lines[0].trim_end().replace('▸', " ")
+        };
         // What each row of the terminal says, and since when.
-        let mut stood: HashMap<u16, (String, u64)> = HashMap::new();
+        let mut stood: HashMap<u16, (String, u64)> = (rows - pane.below.height()..)
+            .zip(pane.below.print())
+            .map(|(at, row)| (at, (line(&row, cols), pane.ms - HOLD)))
+            .collect();
         let mut pressed = None;
         for step in steps {
             let first = rows - pane.below.height();
@@ -1783,14 +1794,8 @@ proptest! {
             prop_assert_eq!(pane.below.needs().count() > 0, height > 0 && !asks.is_empty());
             stood.retain(|row, _| (rows - height..rows).contains(row));
             for (at, row) in (rows - height..rows).zip(pane.below.print()) {
-                let mut screen = VtScreen::new(2, cols.into(), 0);
-                screen.feed(format!("{row}\x1b[2;1H").as_bytes());
-                let lines = screen.visible_lines();
-                prop_assert!(lines[1].trim().is_empty(), "{cols}: {row:?}");
-                // The highlight goes from row to row, and their words stay where they are.
-                let line = lines[0].trim_end().replace('▸', " ");
-                let same = stood.get(&at).is_some_and(|(was, _)| *was == line);
-                if !same {
+                let line = line(&row, cols);
+                if stood.get(&at).is_none_or(|(was, _)| *was != line) {
                     stood.insert(at, (line, pane.ms));
                 }
             }
