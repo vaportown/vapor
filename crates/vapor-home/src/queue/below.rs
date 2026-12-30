@@ -237,7 +237,6 @@ impl Below {
     fn turn_away(&mut self) {
         if std::mem::take(&mut self.here) {
             // Nobody sees any more what is selected here.
-            self.end_press();
             self.selection.moves_on();
             if let Some(field) = self.queue.field() {
                 field.let_go();
