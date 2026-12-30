@@ -20,7 +20,7 @@ def models(home):
     for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
         prompt = f"Write a {client} note"
         me.type(prompt)
-        me.sees(prompt, "· Astra", "· max")  # The choice of the last one was for that one alone.
+        me.sees(prompt, "· Astra", "· persistent")  # The previous choice was for one start.
         me.key("tab")
         me.sees("MODELS", "Opus", "Astra", "Neon", "Mission", "EFFORT")
         me.picture(f"models-{client}")
@@ -146,8 +146,9 @@ def commands(home):
 def used_up(home):
     home.login("claude", five=100, five_resets=1.5)
     home.begin()
+    home.wait_for_logins(1)
     me = home.screen()
-    me.sees("Empty, back")
+    me.sees("· Opus", "back at")
     me.type("Fix the upload")
     me.key("enter")
     me.sees("No login has room for", "Fix the upload")
@@ -293,7 +294,7 @@ def two_enters(home):
 
 @journey("prompt.start", limit=60)
 def preview(home):
-    """The preview beside the prompt goes to what was just started, as Enter would."""
+    """The list beside the prompt shows the new session. Enter opens that session."""
     home.login("claude")
     home.begin()
     me = home.screen()
@@ -302,5 +303,7 @@ def preview(home):
         me.type(prompt)
         me.key("enter")
         me.sees("Started")
-        home.check(comes(lambda: any(prompt in row[50:105] for row in me.rows()[:3]), 5), f"the preview doesn't show “{prompt}”")
+        home.check(comes(lambda: any(prompt in row[50:] for row in me.rows()[:6]), 5), f"the list doesn't show “{prompt}”")
         me.picture("started")
+        me.key("enter")
+        home.front(prompt)

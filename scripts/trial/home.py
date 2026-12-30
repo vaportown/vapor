@@ -161,6 +161,13 @@ class Home:
 
     # Clients and their logins
 
+    def subscription_order(self, *clients):
+        """Give a new profile the same private config file as Settings."""
+        path = self.root / ".config/vapor/config.toml"
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.touch(mode=0o600, exist_ok=False)
+        path.write_text(f"[defaults]\norder = {json.dumps(clients)}\n")
+
     def install(self, client):
         """Puts a stand-in for a client on the PATH."""
         file = self.bin / client
