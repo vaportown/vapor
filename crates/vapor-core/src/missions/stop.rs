@@ -15,8 +15,10 @@ pub(super) const STOP_LIMIT: &str = "auto-stop-limit";
 pub const ARCHIVE: &str = "Archive";
 /// Choice on a lifecycle notice that dismisses the notice and leaves the mission paused.
 pub const KEEP_PAUSED: &str = "Keep paused";
+pub const KEEP_RESULT: &str = "Keep in Missions";
 /// The manager reports on the brief. The chat can take another question.
-pub const COMPLETION_TITLE: &str = "Mission paused. The manager marked the brief complete.";
+pub const COMPLETION_TITLE: &str =
+    "The manager marked the brief complete. Scheduled checks stopped.";
 /// Choice on a bound question that ends the mission as failed.
 pub const END_FAILED: &str = "End as failed";
 /// How long Vapor waits for an answer to a bound question before ending the mission as failed.
@@ -174,7 +176,7 @@ fn session_busy(seen: Option<&SeenSession>) -> bool {
     })
 }
 
-fn worker_busy(worker: &Worker, seen: Option<&SeenSession>) -> bool {
+pub(super) fn worker_busy(worker: &Worker, seen: Option<&SeenSession>) -> bool {
     match worker.stage {
         Stage::Queued | Stage::Opening { .. } => true,
         Stage::Open => worker.owes || worker.tell.is_some() || session_busy(seen),
@@ -189,7 +191,9 @@ impl Manager {
     /// [missions.stop] Saved assignments that rule out a finished mission,
     /// even before the daemon gets fresh session reports.
     pub fn has_pending_work(&self) -> bool {
-        self.workers.iter().any(|w| worker_busy(w, None)) || self.supervision().is_some()
+        self.expected_findings.is_some()
+            || self.workers.iter().any(|w| worker_busy(w, None))
+            || self.supervision().is_some()
     }
 
     /// [missions.stop] Older daemons logged assignments without a separate ID.
@@ -207,6 +211,9 @@ impl Manager {
             watch.once && line == format!("Set wait {key}. {}", watch.rule.reason).trim()
         }) || self.watches.objectives.iter().any(|(key, objective)| {
             objective.open() && line == format!("Objective {key} is {}.", objective.state)
+        }) || self.findings.iter().any(|(key, item)| {
+            item.state == vapor_proto::missions::Disposition::Open
+                && line.starts_with(&format!("{:?} {key} · ", item.priority))
         })
     }
 }
@@ -478,11 +485,11 @@ impl Work<'_> {
             if self.step.manager.stop.asked.take().is_some() {
                 self.step.withdraw.push(STOP_LIMIT.into());
             }
-            let summary = if self.step.status_line.trim().is_empty() {
-                "Vapor stopped the scheduled checks.".to_owned()
-            } else {
-                self.step.status_line.clone()
-            };
+            let mut summary = self.step.status_line.clone();
+            let counts = findings::summary(&self.step.manager.findings);
+            if !counts.is_empty() {
+                summary = format!("Findings at completion · {counts}\n{summary}");
+            }
             self.line(
                 Author::Vapor,
                 EntryKind::Decision,
@@ -494,7 +501,7 @@ impl Work<'_> {
                 title: COMPLETION_TITLE.into(),
                 body: summary,
                 failed: false,
-                choices: vec![ARCHIVE.into(), KEEP_PAUSED.into()],
+                choices: vec![ARCHIVE.into(), KEEP_RESULT.into()],
             });
             return;
         }

@@ -71,6 +71,7 @@ fn mission(id: &str, title: &str, state: MissionState) -> Mission {
         chat: Some(format!("{id}-chat")),
         workers: Vec::new(),
         waiting: Vec::new(),
+        findings: Vec::new(),
         log: Vec::new(),
         updated: NOW - 3 * 86_400,
         code: String::new(),
@@ -1742,12 +1743,14 @@ fn auto_stop_finished_and_failed_missions_render_at_narrow_and_wide_sizes() {
         until: Some(NOW + 1_800),
     });
     home.missions = vec![finished, failed, paused_at_bound];
+    assert!(heading(&home, 80).contains("1 complete"));
+    assert!(heading(&home, 80).contains("2 paused"));
 
-    // Both narrow (48) and wide (76) tables show `done`, `needs you`, and `✗ ... failed`.
+    // Both layouts distinguish a completed brief from pauses and failures.
     for width in [48, 76] {
         let drawn = text(&Missions::default().lines(&home, &tall(width, 3)));
         assert!(drawn.contains("Verify DNS"), "{width}: {drawn}");
-        assert!(drawn.contains("done"), "{width}: {drawn}");
+        assert!(drawn.contains("complete"), "{width}: {drawn}");
         assert!(drawn.contains("Wait for build"), "{width}: {drawn}");
         assert!(drawn.contains("needs you"), "{width}: {drawn}");
         assert!(drawn.contains("✗ Check release"), "{width}: {drawn}");
@@ -1761,7 +1764,7 @@ fn auto_stop_finished_and_failed_missions_render_at_narrow_and_wide_sizes() {
     press_in(&mut part, &home, &cx, &[Code::Right]);
     let bound_details = draw(&part, &home, 76);
     assert!(
-        bound_details.contains("stops when done, max 2 checks, until 6:30pm"),
+        bound_details.contains("stops when the brief is met, max 2 checks, until 6:30pm"),
         "{bound_details}"
     );
     assert!(
@@ -1771,11 +1774,11 @@ fn auto_stop_finished_and_failed_missions_render_at_narrow_and_wide_sizes() {
     assert!(!bound_details.contains("Check now"), "{bound_details}");
     assert!(!bound_details.contains(" Pause "), "{bound_details}");
 
-    // Move to finished auto-stopped mission: also shows auto-stop facts + Resume + Archive.
+    // A stopped schedule has no future checks.
     press_in(&mut part, &home, &cx, &[Code::Esc, Code::Down, Code::Right]);
     let details = draw(&part, &home, 76);
     assert!(
-        details.contains("stops when done, max 3 checks"),
+        details.contains("Brief complete. Checks stopped."),
         "{details}"
     );
     assert!(
@@ -1784,6 +1787,72 @@ fn auto_stop_finished_and_failed_missions_render_at_narrow_and_wide_sizes() {
     );
     assert!(!details.contains("Check now"), "{details}");
     assert!(!details.contains(" Pause "), "{details}");
+}
+
+// [missions.stop] [screen.widths] A handoff can change while the report is open.
+#[test]
+fn a_report_shows_ownership_and_verification_while_open() {
+    use vapor_proto::home::FindingLine;
+    for width in [40, 60, 80, 124] {
+        let mut home = Home::empty();
+        let mut report = mission("audit", "Check uploads", MissionState::Done);
+        report.auto_stop = Some(Default::default());
+        report.status = "The audit found a duplicate upload.".into();
+        report.findings = vec![FindingLine {
+            text: "Current findings · 1 unassigned".into(),
+            mission: None,
+        }];
+        home.missions.push(report);
+        let cx = tall(width, 30);
+        let mut part = entered(&home, &cx);
+        assert!(
+            update(&home.missions[0], &home, &cx)
+                .text()
+                .contains("1 unassigned")
+        );
+        press_in(&mut part, &home, &cx, &[Code::Right]);
+        assert!(
+            draw(&part, &home, width).contains("1 unassigned"),
+            "{width}"
+        );
+        home.missions[0].findings = vec![
+            FindingLine {
+                text: "Current findings · 1 verified".into(),
+                mission: None,
+            },
+            FindingLine {
+                text: "Owner m-fix · archived".into(),
+                mission: Some("m-fix".into()),
+            },
+        ];
+        home.missions
+            .push(mission("m-fix", "Fix the upload", MissionState::Archived));
+        part.changed(&home, &cx);
+        let latest = update(&home.missions[0], &home, &cx).text();
+        assert!(latest.contains("1 verified") && !latest.contains("unassigned"));
+        let shown = draw(&part, &home, width);
+        assert!(
+            shown.contains("Owner m-fix") && shown.contains("1 verified"),
+            "{width}: {shown}"
+        );
+        assert!(!shown.contains("unassigned"));
+        assert!(shown.contains("Archive"));
+        let link = part
+            .lines(&home, &cx)
+            .into_iter()
+            .find(|line| line.text().contains("Owner m-fix"))
+            .unwrap()
+            .tap
+            .unwrap();
+        assert_eq!(part.tap(&link, &home, &cx), Did::Done);
+        assert_eq!(at(&part, &home, &cx), "m-fix");
+        assert!(part.open());
+        home.missions.pop();
+        part.changed(&home, &cx);
+        let prior = at(&part, &home, &cx);
+        assert_eq!(part.tap(&link, &home, &cx), Did::Done);
+        assert_eq!(at(&part, &home, &cx), prior);
+    }
 }
 
 // [missions.list] Refresh the same mission in place as the person replays a check.

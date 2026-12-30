@@ -157,11 +157,24 @@ impl Bed {
     }
 
     fn answer_turn(&mut self, status: &str, done: bool, next_secs: Secs, actions: Vec<Act>) {
+        let totals = findings::totals(&self.manager.findings);
+        self.answer_report(status, done, next_secs, actions, Some(totals));
+    }
+
+    fn answer_report(
+        &mut self,
+        status: &str,
+        done: bool,
+        next_secs: Secs,
+        actions: Vec<Act>,
+        totals: Option<vapor_proto::missions::FindingTotals>,
+    ) {
         let id = self.manager.turn.as_ref().expect("expected turn").id;
         let step = self.view().ended(
             id,
             Outcome::Answer(
                 ManagerAnswer {
+                    totals,
                     status: status.into(),
                     next_check: String::new(),
                     done,
@@ -211,10 +224,12 @@ fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
     );
     assert_eq!(bed.notices.len(), 1);
     assert_eq!(bed.notices[0].key, LIFECYCLE);
-    assert!(bed.notices[0].title.contains("paused"));
-    assert!(bed.notices[0].title.contains("manager"));
+    assert_eq!(
+        bed.notices[0].title,
+        "The manager marked the brief complete. Scheduled checks stopped."
+    );
     assert!(!bed.notices[0].failed);
-    assert_eq!(bed.notices[0].choices, vec![ARCHIVE, KEEP_PAUSED]);
+    assert_eq!(bed.notices[0].choices, vec![ARCHIVE, "Keep in Missions"]);
     assert!(bed.notices[0].body.contains("propagated and verified"));
 
     // Subsequent looks schedule nothing further.
@@ -222,6 +237,300 @@ fn auto_stop_shuts_off_cleanly_when_done_and_opens_review_notice() {
     assert_eq!(bed.mission.status, Status::Paused);
     assert_eq!(bed.mission.check_at, None);
     assert_eq!(bed.manager.turn, None);
+}
+
+fn finding(n: u32, state: &str, detail: &str) -> Act {
+    serde_json::from_value(serde_json::json!({
+        "do":"finding", "key":format!("case-{n}"), "priority":"P1",
+        "title":format!("Check record {n}"), "state":state, "detail":detail
+    }))
+    .unwrap()
+}
+
+// [missions.stop] Reporting a finding neither authorizes work nor hides it.
+#[test]
+fn a_report_keeps_all_findings_after_a_restart() {
+    let mut bed = Bed::new(StopPolicy::default());
+    for batch in 0..3 {
+        bed.wait(900);
+        let actions = (1..=8)
+            .map(|i| finding(batch * 8 + i, "reported", "Reproduce on a fresh record."))
+            .collect();
+        bed.answer_report(
+            "Audit delivered.",
+            batch == 2,
+            900,
+            actions,
+            Some(vapor_proto::missions::FindingTotals {
+                p0: 0,
+                p1: (batch + 1) * 8,
+            }),
+        );
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+    }
+    assert!(bed.mission.done);
+    assert!(
+        bed.notices[0]
+            .body
+            .contains("24 unassigned · 24 P1 pending"),
+        "{:?}",
+        bed.notices
+    );
+    let saved = serde_json::to_value(&bed.manager).unwrap();
+    assert_eq!(saved["findings"].as_object().unwrap().len(), 24);
+    assert_eq!(saved["findings"]["case-1"]["state"], "reported");
+    assert_eq!(saved["turns"]["findings"], 3);
+    assert!(bed.mission.check_at.is_none());
+}
+
+// [missions.stop] A final count is independent of the submitted actions.
+// Keep good records across a restart, but never close a partial report.
+#[test]
+fn a_report_must_reconcile_the_declared_priorities_before_it_can_finish() {
+    use vapor_proto::missions::FindingTotals;
+    for totals in [
+        None,
+        Some(FindingTotals { p0: 0, p1: 0 }),
+        Some(FindingTotals { p0: 1, p1: 0 }),
+        Some(FindingTotals { p0: 0, p1: 2 }),
+    ] {
+        let mut bed = Bed::new(StopPolicy::default());
+        bed.wait(120);
+        bed.answer_report(
+            "Audit delivered.",
+            true,
+            DAY,
+            vec![finding(1, "reported", "Check the retry.")],
+            totals,
+        );
+        assert!(!bed.mission.done);
+        assert!(bed.mission.status_line.contains("P0"));
+        assert!(bed.notices.is_empty());
+        assert_eq!(bed.mission.check_at, Some(bed.now + 5 * MINUTE));
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+        assert_eq!(bed.manager.findings.len(), 1);
+        bed.wait(5 * MINUTE);
+        let correction = if totals.is_some_and(|t| t.p0 > 0 || t.p1 > 1) {
+            vec![
+                serde_json::from_value(serde_json::json!({
+                    "do": "correct_count", "reason":"Two rows describe the same P1."
+                }))
+                .unwrap(),
+            ]
+        } else {
+            vec![]
+        };
+        bed.answer_report(
+            "One P1 reported.",
+            true,
+            DAY,
+            correction,
+            Some(FindingTotals { p0: 0, p1: 1 }),
+        );
+        assert!(bed.mission.done);
+        assert!(bed.notices[0].body.contains("1 unassigned"));
+    }
+}
+
+// [missions.stop] A manager looking at a shorter log can count only
+// the first batch. Keep the earlier count across that turn and a restart.
+#[test]
+fn a_smaller_report_after_interrupting_a_batch_needs_a_correction() {
+    use vapor_proto::missions::FindingTotals;
+    let mut bed = Bed::new(StopPolicy::default());
+    let full = Some(FindingTotals { p0: 0, p1: 2 });
+    bed.wait(120);
+    bed.answer_report(
+        "Two P1s, one recorded.",
+        false,
+        900,
+        vec![finding(1, "reported", "Retry one upload.")],
+        full,
+    );
+    bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+    bed.wait(900);
+    bed.answer_turn("One P1 reported.", true, DAY, vec![]);
+    assert!(!bed.mission.done);
+    assert!(bed.mission.status_line.contains("2 P1"));
+    assert!(bed.notices.is_empty());
+    bed.wait(5 * MINUTE);
+    bed.answer_report(
+        "Both findings recorded.",
+        true,
+        DAY,
+        vec![finding(2, "reported", "Retry two uploads.")],
+        full,
+    );
+    assert!(bed.mission.done);
+    assert!(bed.notices[0].body.contains("2 unassigned"));
+}
+
+// [missions.stop] The last action can prevent or permit the same turn's completion.
+#[test]
+fn an_owned_finding_requires_evidence_or_a_reason_to_defer() {
+    for state in ["verified", "deferred"] {
+        let mut bed = Bed::new(StopPolicy::default());
+        bed.wait(120);
+        bed.answer_turn(
+            "Done.",
+            true,
+            900,
+            vec![finding(1, "open", "Replay the case.")],
+        );
+        assert!(!bed.mission.done);
+        assert!(bed.notices.is_empty());
+        assert!(bed.mission.check_at.is_some());
+        assert!(
+            bed.view()
+                .act(&Author::Chat, &finding(1, state, " "))
+                .is_err()
+        );
+        assert!(
+            bed.view()
+                .act(&Author::Chat, &finding(1, "reported", "Unassigned."))
+                .is_err()
+        );
+        assert!(
+            bed.view()
+                .act(&Author::Worker, &finding(1, state, "I checked."))
+                .is_err()
+        );
+        bed.wait(900);
+        bed.answer_turn(
+            "Reviewed.",
+            true,
+            900,
+            vec![finding(1, state, "See run 42.")],
+        );
+        assert!(bed.mission.done);
+        assert!(bed.notices[0].body.contains(&format!("1 {state}")));
+        let (step, _) = bed
+            .view()
+            .act(&Author::Chat, &finding(1, "open", "Replay again."))
+            .unwrap();
+        bed.apply_step(Some(step));
+        assert!(!bed.mission.done);
+        assert_eq!(bed.mission.status, Status::Paused);
+        assert!(bed.notices.is_empty());
+    }
+}
+
+// [missions.stop] Every key in a handoff is validated before the first
+// link changes. A retry after restart must not erase an owner's evidence.
+#[test]
+fn a_finding_batch_has_one_owner_and_never_evicts_an_older_entry() {
+    use vapor_proto::missions::{Disposition, Priority};
+    let mut report = Manager::default();
+    let mut owner = Manager::default();
+    let insert = |manager: &mut Manager, key: &str| {
+        manager.record_finding(
+            &Author::Manager,
+            key,
+            Some(Priority::P1),
+            Some("Retry"),
+            Disposition::Reported,
+            "Check a lost reply.",
+        )
+    };
+    for n in 0..findings::MAX_FINDINGS {
+        insert(&mut report, &format!("case-{n}")).unwrap();
+    }
+    assert!(insert(&mut report, "extra").is_err());
+    assert!(insert(&mut report, "bad key").is_err());
+    assert!(report.findings.contains_key("case-0"));
+    let mut source = Bed::new(StopPolicy::default()).mission;
+    source.id = "m-report".into();
+    let mut target = source.clone();
+    target.id = "m-fix".into();
+    let accept = |a: &mut Manager, b: &mut Manager, keys: &[&str]| {
+        let keys = keys.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        findings::take(a, &source, b, &target, None, &keys, T0)
+    };
+    insert(&mut owner, "case-1").unwrap();
+    for keys in [
+        &[][..],
+        &["case-0", "case-1"],
+        &["case-0", "case-0"],
+        &["case-0", "unknown"],
+    ] {
+        let before = (report.clone(), owner.clone());
+        assert!(accept(&mut report, &mut owner, keys).is_err());
+        assert_eq!((&report, &owner), (&before.0, &before.1));
+    }
+    owner.plan.notify_only = true;
+    assert!(accept(&mut report, &mut owner, &["case-0"]).is_err());
+    owner.plan.notify_only = false;
+    let keys = ["case-0", "case-2"];
+    assert_eq!(accept(&mut report, &mut owner, &keys).unwrap(), keys);
+    assert!(findings::summary(&report.findings).contains("126 unassigned"));
+    assert!(findings::summary(&report.findings).contains("2 assigned"));
+    assert!(owner.has_pending_work());
+    for key in keys {
+        owner
+            .record_finding(
+                &Author::Manager,
+                key,
+                None,
+                None,
+                Disposition::Verified,
+                "Run 17 passed.",
+            )
+            .unwrap();
+    }
+    let mut owner = Manager::decode(&owner.json()).unwrap();
+    let mut report = Manager::decode(&report.json()).unwrap();
+    let evidence = owner.clone();
+    assert!(accept(&mut report, &mut owner, &keys).unwrap().is_empty());
+    assert_eq!(owner, evidence);
+    assert!(!owner.has_pending_work());
+    assert!(
+        report
+            .record_finding(
+                &Author::Manager,
+                keys[0],
+                None,
+                None,
+                Disposition::Open,
+                "One more try."
+            )
+            .is_err()
+    );
+}
+
+// [missions.stop] [missions.chat] An answer waiting for the chat has not
+// reached the person. Once published it keeps its own time and counts.
+#[test]
+fn a_finding_in_the_chat_requires_a_fresh_answer_until_publication() {
+    for state in ["reported", "deferred", "verified"] {
+        let mut bed = Bed::new(StopPolicy::default());
+        bed.wait(120);
+        bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Working;
+        bed.answer_turn("No findings.", true, DAY, vec![]);
+        assert!(bed.mission.done && bed.notices.is_empty());
+        let add = finding(1, state, "See run 42.");
+        let (step, _) = bed.view().act(&Author::Chat, &add).unwrap();
+        bed.apply_step(Some(step));
+        bed.manager = Manager::decode(&bed.manager.json()).unwrap();
+        bed.seen.sessions.get_mut("m-dns-chat").unwrap().doing = Doing::Idle { since: bed.now };
+        bed.look();
+        assert!(!bed.mission.done && bed.notices.is_empty());
+        assert_eq!(bed.mission.status, Status::Active);
+        assert_eq!(bed.mission.check_at, Some(bed.now + WRITING));
+        bed.wait(WRITING);
+        assert_eq!(bed.manager.turns, 2);
+        bed.answer_turn("One finding.", true, DAY, vec![]);
+        assert_eq!(bed.notices.len(), 1);
+        let dated = bed.notices[0].body.clone();
+        assert!(dated.contains("One finding."));
+        let later = finding(2, "reported", "Inspect the next upload.");
+        let (step, _) = bed.view().act(&Author::Chat, &later).unwrap();
+        bed.apply_step(Some(step));
+        bed.look();
+        assert_eq!(bed.notices[0].body, dated);
+        assert_eq!(bed.manager.findings.len(), 2);
+        assert!(finished(&bed.mission, &bed.manager));
+        assert!(bed.mission.check_at.is_none());
+    }
 }
 
 // [missions.stop] [missions.chat] The chat may be acting on the person's
@@ -428,6 +737,7 @@ fn completion_waits_for_a_gap_in_the_log_even_after_a_restart() {
     bed.apply_step(step);
     let turn = bed.manager.turn.as_ref().unwrap().id;
     let reply = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "All done.".into(),
         next_check: String::new(),
         done: true,

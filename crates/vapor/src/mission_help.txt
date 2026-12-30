@@ -20,6 +20,10 @@ For a reminder in this open conversation, use vapor monitor.
   vapor mission cancel KEY [--mission ID] [--json]
   vapor mission signal NAME --key ID [--mission ID] [--json]
   vapor mission track KEY --state STATE --evidence TEXT [--next TEXT] [--mission ID] [--json]
+  vapor mission finding KEY --state STATE --detail TEXT [--priority P1 --title TEXT]
+                            [--mission ID] [--json]
+  vapor mission take KEY [KEY ...] --from REPORT_ID [--mission ID]
+                     [--replace-owner STOPPED_ID] [--json]
 
   vapor mission log "TEXT" [--result | --problem] [--to MISSION]
   vapor mission worker start "BRIEF" [--model NAME] [--effort LEVEL] [--mission MISSION]
@@ -64,13 +68,25 @@ On a rule, --for requires a continuous match. --until expires the rule at an RFC
 On a signal, reuse --key for retries. Track states are open, working, blocked, uncertain,
 done, and dropped. Give --next for unfinished work. See docs/missions.md for examples.
 
+Use finding to keep a report and its repair together. Supply a title and a priority from
+P0 to P3 on the first entry. A mission keeps up to 128 findings. Give the next step for
+reported (unassigned) or open (owned here), the evidence for verified, or the reason for
+deferred. An open finding prevents completion. A report can finish with unassigned findings.
+
+Run take in the receiving chat or name the receiving mission from your terminal. Use the
+report's ID and one or more keys. A chat can accept findings from a stopped report in the
+same folder. Neither mission resumes. Use show on either mission to check the owner and
+the latest result. From your terminal, add --replace-owner STOPPED_ID to move open
+findings from a paused or archived owner. Check its workers before handing off.
+
 Set --target for weekly fuel pacing. --flex lets work wait when the forecast is high. Only
 a higher --limit permits increases, up to a tenth of the target for each new result and assignment.
 From your terminal, edit with --replace-plan and repeat any --judge, --github-run, --for,
 --target, --source, --watches, --watch, --wait, --maintain, or related options to keep. The schedule and limit stay unless changed separately.
 
-Add --until-done to stop when the manager verifies the result. Use --max-checks N to
-count manager checks, or --until 6h (or an RFC3339 timestamp) for a time limit.
+Add --until-done to stop scheduled checks when the manager marks the brief complete.
+Use --max-checks N to count manager checks, or --until 6h (or an RFC3339 timestamp)
+for a time limit.
 At either limit, Vapor pauses and asks whether to extend the mission. If you leave the
 question unanswered, Vapor ends the mission as failed.
 

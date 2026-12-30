@@ -395,6 +395,9 @@ fn state(mission: &Mission, cx: &Cx) -> Token {
             words.or(5, format!("{used}% limit"))
         }
         (MissionState::Working, _) => Token::new(Tone::Working, "working"),
+        (MissionState::Done, _) if !active(mission) => {
+            dim("brief complete".into()).or(5, "complete")
+        }
         (MissionState::Done, _) => dim("done".into()),
         (MissionState::Resting, _) => mission
             .next_check
@@ -508,7 +511,7 @@ fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
 /// before adding the next check or the comparison bar.
 fn update(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     let width = cx.width.saturating_sub(2);
-    let mut words = status(mission);
+    let mut words = list_status(mission);
     if words.is_empty() {
         words = mission.every.map(every).unwrap_or_else(|| models(mission));
     }
@@ -583,10 +586,13 @@ fn below(mission: &Mission, scale: Scale, words: &str, cx: &Cx, more: bool) -> L
     }
 }
 
-/// Auto-stop policy in words, such as `stops when done, max 5 checks`.
+/// Auto-stop policy in words, such as `stops when the brief is met, max 5 checks`.
 fn auto_stop(mission: &Mission, cx: &Cx) -> Option<String> {
     let policy = mission.auto_stop?;
-    let mut parts = vec!["stops when done".to_owned()];
+    if mission.state == MissionState::Done && mission.next_check.is_none() {
+        return Some("Brief complete. Checks stopped.".into());
+    }
+    let mut parts = vec!["stops when the brief is met".to_owned()];
     if let Some(max) = policy.max_checks {
         let word = if max == 1 { "check" } else { "checks" };
         parts.push(format!("max {max} {word}"));
@@ -638,6 +644,28 @@ fn under(left: Vec<Piece>) -> Line {
 fn words_in(tone: Tone, rows: Vec<(String, Join)>) -> impl Iterator<Item = Line> {
     let words = move |(row, join)| under(vec![Piece::new(tone, row)]).joined(join);
     rows.into_iter().map(words)
+}
+
+fn finding_lines<'a>(
+    mission: &'a Mission,
+    home: &'a Home,
+    width: usize,
+) -> impl Iterator<Item = Line> + 'a {
+    mission.findings.iter().flat_map(move |entry| {
+        let to = entry
+            .mission
+            .as_deref()
+            .filter(|id| by_id(home, id).is_some());
+        let tone = if to.is_some() {
+            Tone::Changed
+        } else {
+            Tone::Text
+        };
+        words_in(tone, flow(&entry.text, width, 0)).map(move |mut line| {
+            line.tap = to.map(|id| Tap(format!("reveal {id}")));
+            line
+        })
+    })
 }
 
 /// Work belongs to the mission, even when a session has the same id.
@@ -709,6 +737,18 @@ fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
     sessions
         .filter(|s| s.state != SessionState::Closed)
         .collect()
+}
+
+/// [missions.stop] A receiving mission can verify a repair after the
+/// manager's final line. Keep the dated report in the details.
+fn list_status(mission: &Mission) -> String {
+    if mission.state == MissionState::Done
+        && !active(mission)
+        && let Some(counts) = mission.findings.first()
+    {
+        return one_line(&counts.text);
+    }
+    status(mission)
 }
 
 /// The manager's line, or the start of the brief until there is one.
@@ -912,7 +952,7 @@ impl Missions {
             let words = if more && !cx.tiles {
                 String::new()
             } else {
-                status(mission)
+                list_status(mission)
             };
             let below = below(mission, scale, &words, cx, more);
             lines.extend(Some(below).filter(|row| !more || !row.left.is_empty()));
@@ -933,19 +973,22 @@ impl Missions {
     }
 
     fn details(&self, mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
+        let width = Self::detail_width(cx);
+        let findings = finding_lines(mission, home, width);
         if cx.tiles {
             let mut lines = self.actions(mission, cx, home);
+            lines.extend(findings);
             lines.extend(self.workers(mission, home, cx));
             return lines;
         }
-        let width = Self::detail_width(cx);
         let status = status(mission);
         let mut lines: Vec<_> = words_in(Tone::Text, flow(&status, width, 0)).collect();
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
-        let has_work = !work.is_empty();
+        let has_work = !work.is_empty() || !mission.findings.is_empty();
         if has_work {
             lines.extend(self.actions(mission, cx, home));
+            lines.extend(findings);
             lines.extend(work);
         }
         // Its first line stands above as long as the manager has said nothing.
@@ -1064,15 +1107,27 @@ impl Part for Missions {
         let archived = in_order(home, true).len();
         let missions = in_order(home, false);
         let active = missions.iter().filter(|m| active(m)).count();
-        let paused = missions.len() - active;
+        let complete = missions
+            .iter()
+            .filter(|m| m.state == MissionState::Done && !self::active(m))
+            .count();
+        let paused = missions.len() - active - complete;
         let count = |n, word| (n > 0).then(|| Token::new(Tone::Dim, format!("{n} {word}")));
+        let complete = count(complete, "complete").map(|words| match active + paused {
+            0 => words,
+            _ => words.or(9, ""),
+        });
         // A row of the list says so too.
         let paused = count(paused, "paused").map(|words| match active {
             0 => words,
             _ => words.or(10, ""),
         });
         let archived = count(archived, "archived").map(|words| words.or(20, "").tap("archived"));
-        let left = count(active, "active").into_iter().chain(paused).collect();
+        let left = count(active, "active")
+            .into_iter()
+            .chain(paused)
+            .chain(complete)
+            .collect();
         let head = Head::of(Which::Missions).left(left);
         Some(head.right(archived.into_iter().collect()).tap("count"))
     }
@@ -1451,6 +1506,9 @@ impl Part for Missions {
                 Tone::Title,
                 tiles::begin(&mission.title, width, 3, 0),
             ));
+        }
+        if !(cx.tiles && self.shows_more(mission)) {
+            lines.extend(finding_lines(mission, home, width));
         }
         lines.extend(work(mission, home, width));
         lines.extend(facts(mission, width, cx));

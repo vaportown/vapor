@@ -194,6 +194,7 @@ impl Bench {
             chat: None,
             workers: Vec::new(),
             waiting: Vec::new(),
+            findings: Vec::new(),
             log: Vec::new(),
             updated: 0,
             code: String::new(),
@@ -326,6 +327,39 @@ fn the_prompt_holds_what_the_next_decision_needs() {
         "The last try",
     ] {
         assert!(!prompt.contains(words), "{words:?} is in:\n{prompt}");
+    }
+}
+
+// [missions.stop] A repair can outlive the worker and the visible log.
+#[test]
+fn the_manager_gets_unfinished_findings_and_the_limits_of_a_report() {
+    let mut bench = Bench::new();
+    bench.manager.expected_findings = Some(vapor_proto::missions::FindingTotals { p0: 2, p1: 25 });
+    bench.manager.findings = serde_json::from_value(json!({
+        "restart":{"priority":"P1","title":"Retry the upload","state":"open",
+        "detail":"Run the interruption test.","from":"m-audit"}
+    }))
+    .unwrap();
+    for n in 0..24 {
+        let mut item = bench.manager.findings["restart"].clone();
+        item.title = format!("Check upload {n}");
+        item.detail = format!("Reproduce upload {n} after a network interruption.");
+        bench.manager.findings.insert(format!("case-{n}"), item);
+    }
+    let prompt = bench.prompt();
+    for expected in [
+        "finding",
+        "m-audit",
+        "restart",
+        "Run the interruption test.",
+        "Reproduce upload 9 after a network interruption.",
+        "Earlier report awaiting reconciliation · 2 P0 and 25 P1.",
+        "correct_count",
+        "Report-only",
+        "verification evidence",
+        "never grants permission",
+    ] {
+        assert!(prompt.contains(expected), "{expected}");
     }
 }
 
