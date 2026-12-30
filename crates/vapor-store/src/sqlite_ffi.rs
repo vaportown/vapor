@@ -5,6 +5,7 @@
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OpenFlags, ToSql, params_from_iter};
 use std::path::Path;
+use std::time::Duration;
 use vapor_os::rusqlite;
 
 /// Typed SQLite parameter or column value.
@@ -445,23 +446,35 @@ impl SqliteConn {
         let mut stmt = self.0.prepare(sql).map_err(text)?;
         rows_of(&mut stmt, params)
     }
-    fn immediate(&self) -> Result<rusqlite::Transaction<'_>, String> {
+    fn immediate(&self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
         rusqlite::Transaction::new_unchecked(&self.0, rusqlite::TransactionBehavior::Immediate)
-            .map_err(text)
     }
 
-    /// Reserve the writer without waiting behind another database's writer.
-    /// Restore the connection's timeout on success and on contention.
-    pub fn try_immediate(&self) -> Result<rusqlite::Transaction<'_>, String> {
+    fn busy_timeout(&self) -> Result<Duration, String> {
         let ms = self
             .query_cached("PRAGMA busy_timeout", &[])?
             .first()
             .ok_or("Unable to read the SQLite busy timeout")?
             .get_u64(0);
-        self.set_busy_timeout(std::time::Duration::ZERO)?;
+        Ok(Duration::from_millis(ms))
+    }
+
+    fn immediate_for(
+        &self,
+        wait: Duration,
+        restore: Duration,
+    ) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+        self.0.busy_timeout(wait)?;
         let tx = self.immediate();
-        self.set_busy_timeout(std::time::Duration::from_millis(ms))?;
+        self.0.busy_timeout(restore)?;
         tx
+    }
+
+    /// Reserve the writer without waiting behind another database's writer.
+    /// Restore the connection's timeout on success and on contention.
+    pub fn try_immediate(&self) -> Result<rusqlite::Transaction<'_>, String> {
+        self.immediate_for(Duration::ZERO, self.busy_timeout()?)
+            .map_err(text)
     }
 
     /// Keep multiple reads on the same WAL snapshot while another process writes.
@@ -476,10 +489,39 @@ impl SqliteConn {
     }
 
     pub fn with_tx<T>(&self, apply: impl FnOnce(&Self) -> Result<T, String>) -> Result<T, String> {
-        let tx = self.immediate()?;
+        let tx = self.immediate().map_err(text)?;
         let result = apply(self)?;
         tx.commit().map_err(text)?;
         Ok(result)
+    }
+
+    /// [missions.recover] A worker checks permission on a separate connection
+    /// to the same file. Join the store's queue only for the attempt to get
+    /// the writer. Never hold the queue while waiting on another connection
+    /// or sending. The check must not reenter the store or wait for a reply.
+    pub fn with_worker_check_until<T>(
+        &self,
+        store: &crate::VaporStore,
+        deadline: &crate::Deadline,
+        check: impl FnOnce(&Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let timeout = self.busy_timeout()?;
+        let turn = store.gate.acquire_urgent_until(deadline)?;
+        let tx = self.immediate_for(Duration::ZERO, timeout);
+        drop(turn);
+        let tx = match tx {
+            Err(err) if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                let left = deadline.left().min(timeout);
+                if left.is_zero() {
+                    return Err(text(err));
+                }
+                self.immediate_for(left, timeout).map_err(text)?
+            }
+            other => other.map_err(text)?,
+        };
+        let value = check(self)?;
+        tx.commit().map_err(text)?;
+        Ok(value)
     }
 
     /// Runs `apply` in an `IMMEDIATE` transaction without waiting behind
