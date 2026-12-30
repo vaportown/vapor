@@ -515,8 +515,7 @@ impl Below {
             // The client draws everything again when its size changes. So the rows only become
             // more, until something else is asked.
             let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-            let most = self.rows.saturating_sub(2);
-            self.height = rows.min(self.most()).max(self.height).min(most);
+            self.height = rows.min(self.most()).max(self.height);
         }
         let margins = Margins::of(self.cols);
         let scroll = &mut self.scroll;
