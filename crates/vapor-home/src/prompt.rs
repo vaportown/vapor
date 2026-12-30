@@ -2624,7 +2624,7 @@ impl Part for Prompt {
     }
 
     fn has_draft(&self) -> bool {
-        !self.free()
+        !self.free() || !self.unsent.is_empty()
     }
 
     fn is_busy(&self) -> bool {

@@ -360,6 +360,21 @@ fn the_last_row_is_about_the_prompt_that_came_back() {
     assert_eq!(starts[2..], starts[..1]);
 }
 
+/// Vapor takes nobody who has a draft to a new question.
+// [prompt.start] [queue.first]
+#[test]
+fn a_prompt_that_waits_is_a_draft_although_the_box_is_empty() {
+    let mut t = Try::new();
+    t.press("enter");
+    assert!(!t.prompt.has_draft());
+    let (why, say) = (Refusal::Rex, WHY.into());
+    t.prompt
+        .reply(HomeReply::Refused { why, say }, &t.home, &t.cx);
+    assert_eq!((t.text(), t.prompt.has_draft()), ("", true));
+    t.still();
+    assert_eq!((t.text(), t.prompt.has_draft()), (TEXT, true));
+}
+
 /// Other words in the same place promise nothing.
 // [prompt.start]
 #[test]
@@ -879,7 +894,8 @@ fn a_prompt_never_comes_back_into_a_box_that_is_just_going_out_of_view() {
         s.press("enter", 400);
         assert!(s.reads(), "{}", s.words());
     };
-    let covers: [(&str, fn(&mut Shown), fn(&mut Shown)); 2] = [
+    type Step = fn(&mut Shown);
+    let covers: [(&str, Step, Step); 2] = [
         ("tab", small, |s| s.resize(80, 24)),
         ("down", page, |s| s.press("esc esc", 10)),
     ];
@@ -929,6 +945,28 @@ fn an_enter_never_sends_a_prompt_that_came_back_right_before_a_page_opened() {
         s.press("enter", 400);
         assert_eq!((s.starts.len(), &*s.text()), (2, ""), "{opens}");
     }
+}
+
+// Until Esc, every letter belongs to the paste.
+// [prompt.start] [screen.letters]
+#[test]
+fn a_prompt_waits_until_a_paste_that_stopped_halfway_has_ended() {
+    let mut s = Shown::new();
+    s.paste(TEXT);
+    s.press("enter", 500);
+    s.wait(5_000);
+    s.screen.input(Input::PasteStopped("one".into()), s.ms);
+    s.press("ctrl+c", 500);
+    s.refuse(0);
+    s.wait(5_000);
+    assert_eq!(s.text(), "", "the rest can still come");
+    s.press("t w o", 1);
+    s.wait(5_000);
+    assert_eq!(s.text(), "two");
+    s.press("esc", 500);
+    s.press("ctrl+c", 500);
+    s.wait(5_000);
+    assert_eq!(s.text(), TEXT);
 }
 
 /// Typing never waits, so a tap puts the cursor there at once.

@@ -264,6 +264,8 @@ pub struct Screen {
     prompt_returned: Option<Since>,
     /// Since when somebody could read a prompt that came back because it didn't start.
     came_back: Option<Since>,
+    /// The loop holds the first part of a key or a paste.
+    more_comes: bool,
     /// Since when words are on screen that nobody may send unread. See [`Part::misheard`].
     unread: Option<Since>,
     /// The open list, where it began, and whether it needed the whole column.
@@ -390,6 +392,7 @@ impl Screen {
             focus,
             prompt_returned: None,
             came_back: None,
+            more_comes: false,
             unread: None,
             open: None,
             list_at: None,
@@ -915,10 +918,17 @@ impl Screen {
         rows.any(|r| r.which == Which::Prompt && r.key == "prompt")
     }
 
+    pub(crate) fn more_comes(&mut self, more: bool) {
+        self.more_comes = more;
+    }
+
     /// [prompt.start] When a prompt that didn't start can come back into the empty box. Out of
-    /// view, or right after a key, it would run into what somebody types next.
+    /// view, right after a key, or in the middle of a paste, it would run into what comes next.
     fn prompt_due(&self) -> Option<u64> {
-        let waits = self.parts[Which::Prompt as usize].waits() && self.prompt_in_view();
+        let waits = self.parts[Which::Prompt as usize].waits()
+            && self.prompt_in_view()
+            && !self.more_comes
+            && !self.paste_stopped();
         waits.then(|| self.still_until.max(self.last_key + HOLD))
     }
 
