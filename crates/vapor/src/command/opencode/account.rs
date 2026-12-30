@@ -251,8 +251,8 @@ pub(super) fn choose_model(
     let mut offset = 0usize;
 
     loop {
-        let (items, hidden, notice) = if !searching && query.is_empty() {
-            (curated.clone(), 0, None)
+        let (items, hidden) = if !searching && query.is_empty() {
+            (curated.clone(), 0)
         } else {
             let filter = SearchFilter {
                 query: (!query.is_empty()).then(|| query.clone()),
@@ -261,7 +261,14 @@ pub(super) fn choose_model(
                 ..SearchFilter::default()
             };
             let res = filter.search(catalog, signals);
-            (res.matches, res.hidden_by_defaults, res.exact_notice)
+            if let Some(notice) = res.exact_notice {
+                eprintln!("{notice}");
+            }
+            // A typed ID goes straight to the price review, after the same filters as search.
+            if let Some(exact) = res.matches.iter().find(|item| item.offer.id == query) {
+                return Ok(Some(exact.offer.id.clone()));
+            }
+            (res.matches, res.hidden_by_defaults)
         };
 
         let end = (offset + PAGE).min(items.len());
@@ -296,9 +303,6 @@ pub(super) fn choose_model(
                 end,
                 items.len()
             );
-        }
-        if let Some(notice) = notice {
-            eprintln!("{notice}");
         }
         if visible.is_empty() {
             eprintln!("No matches. {SEARCH}");
@@ -350,9 +354,6 @@ pub(super) fn choose_model(
                     && let Some(choice) = visible.get(index)
                 {
                     return Ok(Some(choice.offer.id.clone()));
-                }
-                if let Some(exact) = catalog.get(text) {
-                    return Ok(Some(exact.id.clone()));
                 }
                 searching = true;
                 query = text.to_owned();

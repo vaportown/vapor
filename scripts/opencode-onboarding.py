@@ -148,6 +148,8 @@ def replay_openrouter(unit, env, home):
         args = [str(unit), "--ignored", "--quiet", "--nocapture", "--exact",
                 "command::opencode::broker::tests::standalone_openrouter"]
         interact(args, paid, project, width, [
+            (b"number or search", b"mistralai/mistral-5-flash\r"),
+            (b"exact match exceeds the default price filter", b""),
             (b"vapor opencode --model", b""), (b"mistralai/mistral-5-flash", b""),
             (b"edits, commands, and web access", b""), (b"24 model steps", b""),
             (b"start in this folder", b"\r"),

@@ -2347,6 +2347,21 @@ async fn standalone_openrouter() {
     // inspecting the catalog nor previewing a model reserves a request.
     let original = wallet.read().unwrap();
     let catalog = account.router.catalog(&login, true).await.unwrap();
+    // [prompt.models] Typing a full ID shows the price warning before returning
+    // the choice, without requiring a second prompt or starting a paid request.
+    let mut expensive = models();
+    expensive["data"][0]["pricing"]["completion"] = json!("0.000016");
+    let expensive = Catalog::parse(&expensive)
+        .unwrap()
+        .apply_zdr(&ZdrDirectory::parse(&zdr_listing()).unwrap(), true);
+    let chosen = super::super::account::choose_model(
+        &expensive,
+        &SearchSignals::default(),
+        true,
+        super::super::model_query,
+    )
+    .unwrap();
+    assert_eq!(chosen.as_deref(), Some(MODEL));
     assert!(
         listed(&catalog, &SearchFilter::default())
             .unwrap()
