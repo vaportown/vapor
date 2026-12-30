@@ -231,6 +231,8 @@ If a write fails, `vapor shepherd status` shows whether the daemon will retry a 
 
 Disk cleanup starts off on each machine. Only the person outside a session can run `vapor shepherd reclaim --dry-run` at a Git checkout root. It previews ignored build caches and explains skips. The default idle period is seven days. Use `--idle 14d` for a longer wait. The person can use the preview’s plan ID with `--apply PLAN` for one removal or `--schedule PLAN --below 10GiB` for hourly checks of the listed paths, including future builds. Keep the same folder and idle period. Scheduled removal needs free space below the chosen threshold. Check schedules and recent results with `vapor shepherd reclaim --status`. The person can stop one schedule with `vapor shepherd reclaim --pause --dir .` or all with `vapor shepherd reclaim --pause`. A disk warning, a health check, and setup grant no permission to remove files.
 
+Keep test reports and project copies separate from files the test runner can regenerate. Shepherd checks only `.test/cache` inside a checkout’s `.test` folder. The runner must create a fresh, Git-ignored cache with its own standard `CACHEDIR.TAG` each time it recreates that folder. Never tag a folder of past results. Mission cleanup keeps ignored output under `.test`.
+
 ## Find earlier work
 
 `vapor search "<words>" [--project <name>]` searches session titles and summaries on this host and prints JSON. Search before you ask the person something Vapor may know. `vapor event ls` lists what happened on this host, in order, and `vapor event tail` follows it.

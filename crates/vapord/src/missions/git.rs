@@ -329,6 +329,15 @@ fn unlocked(folder: &Path, at: &Path) -> bool {
 }
 
 pub(crate) fn in_cache(at: &Path, path: &Path) -> bool {
+    // A test run can put reports and project copies next to caches. Leave
+    // this tree out of Git cleanup, even if the runner tags the whole tree.
+    if path
+        .iter()
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".test"))
+    {
+        return false;
+    }
     path.ancestors().any(|dir| {
         let Some(name) = dir.file_name() else {
             return false;
@@ -781,6 +790,26 @@ mod tests {
         tidy(&app, &kept(&state)[0], &Merge::GitHub(tip.clone())).unwrap_err();
         assert!(work.exists());
         assert_eq!(run(&app, &["rev-parse", &worker.branch]), tip);
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn a_tag_on_test_output_does_not_make_reports_or_nested_projects_disposable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let output = root.join(".test");
+        std::fs::create_dir_all(output.join("copies/node_modules")).unwrap();
+        std::fs::create_dir(output.join("cache")).unwrap();
+        std::fs::write(output.join("cache/CACHEDIR.TAG"), TAG).unwrap();
+        std::fs::write(output.join("CACHEDIR.TAG"), TAG).unwrap();
+        for path in [
+            ".test/",
+            ".test/cache/",
+            ".test/results.json",
+            ".test/copies/node_modules/",
+        ] {
+            assert!(!in_cache(root, Path::new(path)), "{path}");
+        }
     }
 
     #[test]

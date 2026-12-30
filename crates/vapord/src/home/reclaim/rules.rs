@@ -89,6 +89,7 @@ enum Kind {
     Node,
     Python,
     Swift,
+    Test,
 }
 
 pub(super) struct Rule(pub &'static str, Kind);
@@ -101,6 +102,7 @@ pub(super) const CACHES: &[Rule] = &[
     Rule(".pytest_cache", Kind::Python),
     Rule(".mypy_cache", Kind::Python),
     Rule(".ruff_cache", Kind::Python),
+    Rule(".test/cache", Kind::Test),
     Rule(".build/arm64-apple-macosx/debug/ModuleCache", Kind::Swift),
     Rule(".build/arm64-apple-macosx/release/ModuleCache", Kind::Swift),
     Rule(".build/x86_64-apple-macosx/debug/ModuleCache", Kind::Swift),
@@ -171,8 +173,21 @@ impl Rule {
         }
         match root.join(self.0).symlink_metadata() {
             Ok(m) if m.is_dir() => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(self.1, Kind::Test) => {
+                Err("No dedicated cache here. Shepherd keeps other files in .test.")
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             _ => Err(UNSAFE),
+        }
+    }
+
+    // The tag moves with the cache. A tag on its parent never covers it.
+    fn has_tag(&self, root: &Path) -> bool {
+        let path = Path::new(self.0);
+        match root.join(path).symlink_metadata() {
+            Ok(m) => m.is_dir() && tagged(root, path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => tagged(root, &self.sibling()),
+            Err(_) => false,
         }
     }
 
@@ -194,16 +209,11 @@ impl Rule {
                     .any(|p| regular(p))
             }
             Kind::Swift => regular("Package.swift") && regular(".build/build.db"),
-            Kind::Python => {
-                let path = Path::new(self.0);
-                let staged = self.sibling();
-                let folder = if root.join(path).symlink_metadata().is_ok() {
-                    path
-                } else {
-                    &staged
-                };
-                regular("pyproject.toml") && tagged(root, folder)
+            Kind::Python => regular("pyproject.toml") && self.has_tag(root),
+            Kind::Test if !self.has_tag(root) => {
+                return Err("A test cache needs its own valid .test/cache/CACHEDIR.TAG.");
             }
+            Kind::Test => true,
         };
         if !recognized {
             return Err("The project or cache marker is missing.");

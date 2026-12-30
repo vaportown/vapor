@@ -35,6 +35,7 @@ VAPORD_LONG_RUN=(
   command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path
   command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon
   home::reclaim::tests::schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement
+  home::reclaim::tests::test_output_needs_a_dedicated_ignored_cache_with_its_own_tag
   missions::desk::tests::a_failed_git_probe_never_starts_a_worker_in_the_original_folder
   missions::desk::tests::a_mission_requires_the_latest_field_pass_across_a_restart
   missions::desk::tests::a_worker_waits_until_git_works_again_and_the_log_says_so_once
