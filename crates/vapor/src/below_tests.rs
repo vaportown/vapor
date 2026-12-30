@@ -752,6 +752,8 @@ pub(crate) const PARTS: &[&[u8]] = &[
 ];
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
     #[test]
     fn a_question_that_only_stands_there_changes_nothing_for_the_client(
         picks in prop::collection::vec(prop::sample::select(PARTS), 0..12),

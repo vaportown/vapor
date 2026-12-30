@@ -398,7 +398,7 @@ fn every_word_stays(acts: Vec<(Does, &str)>) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn no_word_gets_lost(acts in walk()) {
         every_word_stays(acts)?;

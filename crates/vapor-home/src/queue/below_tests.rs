@@ -1686,12 +1686,17 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
-proptest! {
-    /// Whatever happens, the client keeps rows, the keys go to something that is on screen, and
-    /// an answer is for a question that this session asks. A click that sends anything is on a
-    /// row of the terminal that has shown the same words for a moment.
-    #[test]
-    fn any_input_leaves_a_whole_card(steps in prop::collection::vec(step(), 1..60)) {
+/// Whatever happens, the client keeps rows, the keys go to something that is on screen, and an
+/// answer is for a question that this session asks. A click that sends anything is on a row of
+/// the terminal that has shown the same words for a moment.
+fn walk(cases: u32) {
+    let config = ProptestConfig {
+        cases,
+        max_shrink_iters: 2_000,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    };
+    proptest!(config, |(steps in prop::collection::vec(step(), 1..60))| {
         let samples = samples();
         let (mut cols, mut rows) = (104, 39);
         let mut pane = Pane::new(cols, rows, samples.clone());
@@ -1704,10 +1709,13 @@ proptest! {
             // The highlight goes from row to row, and their words stay where they are.
             lines[0].trim_end().replace('▸', " ")
         };
-        // What each row of the terminal says, and since when.
-        let mut stood: HashMap<u16, (String, u64)> = (rows - pane.below.height()..)
+        // What each row of the terminal shows, which words these are, and since when.
+        let mut stood: HashMap<u16, (String, String, u64)> = (rows - pane.below.height()..)
             .zip(pane.below.print())
-            .map(|(at, row)| (at, (line(&row, cols), pane.ms - HOLD)))
+            .map(|(at, row)| {
+                let words = line(&row, cols);
+                (at, (row, words, pane.ms - HOLD))
+            })
             .collect();
         let mut pressed = None;
         for step in steps {
@@ -1740,6 +1748,8 @@ proptest! {
                     (cols, rows) = (to_cols, to_rows);
                     pane.cols = cols;
                     pane.below.resize(cols, rows, pane.ms);
+                    // No row may run over the new edge, also one that hasn't changed.
+                    stood.values_mut().for_each(|(row, ..)| row.clear());
                     None
                 }
                 Step::Needs(at) => {
@@ -1768,7 +1778,7 @@ proptest! {
                 // In a narrow window, the blank row below an answer belongs to it.
                 let near = |row: u16| row.checked_sub(1).filter(|_| cols <= 50);
                 let on = [down, up].into_iter().flat_map(|row| [Some(row), near(row)]);
-                let still = |(_, since): &(String, u64)| since + HOLD <= at;
+                let still = |(.., since): &(String, String, u64)| since + HOLD <= at;
                 let on = on.flatten().filter_map(|row| stood.get(&row));
                 prop_assert!(on.clone().any(still), "{asked:?} at {at}: {:?}", on.collect::<Vec<_>>());
             }
@@ -1786,20 +1796,35 @@ proptest! {
             // The rows show everything that has changed.
             let shows = pane.below.print();
             pane.below.place(false);
-            prop_assert_eq!(shows, pane.below.print());
+            prop_assert_eq!(&shows, &pane.below.print());
             let height = pane.below.height();
             prop_assert!(height == 0 || rows >= LOWEST && height <= rows - 2);
             prop_assert!(!pane.below.here() || height > 0);
-            prop_assert_eq!(pane.below.print().len(), usize::from(height));
+            prop_assert_eq!(shows.len(), usize::from(height));
             prop_assert_eq!(pane.below.needs().count() > 0, height > 0 && !asks.is_empty());
             stood.retain(|row, _| (rows - height..rows).contains(row));
-            for (at, row) in (rows - height..rows).zip(pane.below.print()) {
-                let line = line(&row, cols);
-                if stood.get(&at).is_none_or(|(was, _)| *was != line) {
-                    stood.insert(at, (line, pane.ms));
+            for (at, row) in (rows - height..rows).zip(shows) {
+                let was = stood.get(&at);
+                if was.is_some_and(|(was, ..)| *was == row) {
+                    continue;
                 }
+                let words = line(&row, cols);
+                let since = was.filter(|(_, was, _)| *was == words);
+                let since = since.map_or(pane.ms, |(.., since)| *since);
+                stood.insert(at, (row, words, since));
             }
             pane.below.shown(pane.ms);
         }
-    }
+    });
+}
+
+#[test]
+fn any_input_leaves_a_whole_card() {
+    walk(32);
+}
+
+#[test]
+#[ignore = "It takes too long in a debug build. The speed test's build runs it."]
+fn any_input_leaves_a_whole_card_on_thousands_of_days() {
+    walk(1_500);
 }

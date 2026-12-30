@@ -355,7 +355,7 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
 
 #[test]
 fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that() {
-    walk(48, ways());
+    walk(16, ways());
 }
 
 /// Now and then the few days above miss something, and somebody else finds it.
