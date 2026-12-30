@@ -221,7 +221,7 @@ pub(crate) fn account_room(account: &AccountRecord, now: u64) -> String {
     use vapor_core::ranking::{left_at, operator_hold};
     match &account.readiness {
         AccountReadiness::SignedOut => "signed out".into(),
-        held if operator_hold(held) => "on hold".into(),
+        held if operator_hold(held) => "paused".into(),
         AccountReadiness::Ready => left_at(account, now).map_or_else(
             || "usage unknown".into(),
             |left| format!("{}% left", left / 100),
@@ -321,8 +321,8 @@ mod tests {
         };
         for (readiness, words) in [
             (AccountReadiness::SignedOut, "signed out"),
-            (hold_readiness("travel".into(), None), "on hold"),
-            (hold_readiness("travel".into(), Some(90)), "on hold"),
+            (hold_readiness("travel".into(), None), "paused"),
+            (hold_readiness("travel".into(), Some(90)), "paused"),
             (full, "empty"),
         ] {
             assert_eq!(account_room(&login(readiness, usage.clone()), 10), words);

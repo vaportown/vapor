@@ -33,11 +33,10 @@ use vapor_providers::session_options::WithOptions;
 
 use crate::events_v2::{Guard, HostRule, record_harness_changed};
 use crate::logins::{By, ByThePerson, read_new};
-use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
+use crate::state::{DaemonState, DispatchError, FocusError, LoginEdit, RemoveAccountStateError};
 use crate::tokens::Writer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub(crate) const DEFAULT_HOLD_REASON: &str = "held by operator";
 
 /// Share the typed slice decoder with the CLI. Keep duplicate fields for
 /// Serde to reject and keep private payload fragments out of error replies.
@@ -175,12 +174,14 @@ fn scoped_router(
         crate::model_dispatch::routes(state.clone(), rule, auth_token.clone())
     };
     let mut login_changes = Router::new()
-        .route("/v1/accounts", post(upsert_account))
+        .route(
+            "/v1/accounts",
+            post(upsert_account).patch(update_login_details),
+        )
         .route("/v1/accounts/new", post(add_harness))
         .route("/v1/accounts/add", post(add_from_command))
         .route("/v1/accounts/import", post(import_accounts))
         .route("/v1/accounts/{id}", delete(remove_account))
-        .route("/v1/accounts/{id}/hold", post(hold_account))
         .route("/v1/accounts/{id}/unhold", post(unhold_account));
     if local {
         login_changes = login_changes
@@ -649,6 +650,20 @@ async fn upsert_account(
         .map(|(_, row)| row)
 }
 
+// [usage.actions] A sign-in can update a name or recover a folder after
+// Resume. It cannot recreate the login, its pause, or its previous reading.
+async fn update_login_details(
+    State(state): State<DaemonState>,
+    _: By,
+    Json(account): Json<AccountRecord>,
+) -> Result<Json<AccountRecord>, (StatusCode, String)> {
+    state
+        .save_login(account, LoginEdit::Details)
+        .await
+        .map(|(row, _)| Json(row))
+        .map_err(registration_error)
+}
+
 #[derive(Deserialize)]
 struct AddOptions {
     allocate: bool,
@@ -671,13 +686,21 @@ async fn save_login(
     allocate: bool,
     relabel: bool,
 ) -> Result<(StatusCode, Json<AccountRecord>), (StatusCode, String)> {
+    // [usage.actions] An older client can't create a pause by saving a whole login.
+    // The ledger preserves one already on disk across a fresh sign-in.
+    if vapor_core::ranking::operator_hold(&account.readiness) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Vapor handles usage limits automatically. Omit the login hold.".into(),
+        ));
+    }
     let before = if allocate {
         None
     } else {
         state.account(&account.id).await.map(|row| row.readiness)
     };
     let (saved, added) = state
-        .save_login(account, allocate, relabel)
+        .save_login(account, LoginEdit::Save { allocate, relabel })
         .await
         .map_err(registration_error)?;
     let signed_out = |readiness: &AccountReadiness| {
@@ -735,14 +758,9 @@ async fn import_accounts(
 struct AccountCommand {
     #[serde(default, alias = "hostId", deserialize_with = "provided")]
     host_id: Option<String>,
-    #[serde(default, deserialize_with = "provided")]
-    reason: Option<Option<String>>,
-    #[serde(default, deserialize_with = "provided")]
-    until_secs: Option<Option<u64>>,
 }
 
-// The outer Option tracks key presence. A hold accepts null for its optional
-// fields. Other commands must omit them. A host, if supplied, must be a string.
+// A supplied host must be a string, even when the field is optional.
 fn provided<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<T>, D::Error> {
@@ -754,7 +772,6 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
 
     async fn from_request(req: Request, state: &DaemonState) -> Result<Self, StatusCode> {
         let remove = req.method() == axum::http::Method::DELETE;
-        let hold = !remove && req.uri().path().ends_with("/hold");
         // A vector preserves repeated keys, including percent-encoded aliases.
         let pairs = axum::extract::Query::<Vec<(String, String)>>::try_from_uri(req.uri())
             .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -766,9 +783,6 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
             Some(b'{') => serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_REQUEST)?,
             _ => return Err(StatusCode::BAD_REQUEST),
         };
-        if !hold && (command.reason.is_some() || command.until_secs.is_some()) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
         let mut saw_force = false;
         for (key, value) in pairs.0 {
             match key.as_str() {
@@ -790,37 +804,10 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
     }
 }
 
-async fn hold_account(
-    State(state): State<DaemonState>,
-    Path(id): Path<String>,
-    By(by): By,
-    command: AccountCommand,
-) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    let reason = command
-        .reason
-        .flatten()
-        .map(|r| r.trim().to_string())
-        .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| DEFAULT_HOLD_REASON.to_string());
-    let until = command.until_secs.flatten();
-
-    match state
-        .hold_account_until(&AccountId(id.clone()), reason, until)
-        .await
-        .map_err(internal_error)?
-    {
-        Some(acc) => {
-            record_harness_changed(&state, "harness.held", &acc.id, &by);
-            Ok(Json(acc))
-        }
-        None => Err((StatusCode::NOT_FOUND, format!("harness '{id}' not found"))),
-    }
-}
-
 async fn unhold_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
-    By(by): By,
+    _: ByThePerson,
     _command: AccountCommand,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     match state
@@ -828,10 +815,7 @@ async fn unhold_account(
         .await
         .map_err(internal_error)?
     {
-        Some(acc) => {
-            record_harness_changed(&state, "harness.released", &acc.id, &by);
-            Ok(Json(acc))
-        }
+        Some(acc) => Ok(Json(acc)),
         None => Err((StatusCode::NOT_FOUND, format!("harness '{id}' not found"))),
     }
 }
@@ -1519,7 +1503,7 @@ mod tests {
             "GET /v1/events",
             "GET /v1/tasks",
             "GET /v1/accounts",
-            "POST /v1/accounts/none/hold",
+            "POST /v1/accounts/none/unhold",
             "DELETE /v1/accounts/none",
             "POST /v1/tasks/none/resume",
             "POST /v1/leases/release",

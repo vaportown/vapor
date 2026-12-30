@@ -9,17 +9,20 @@ import XCTest
 final class MissionReportPauseTests: XCTestCase {
     private let resume = #"{"resume":{"revision":7}}"#
     private let limited = #""limited""#
+    private let assigned = #"[{"text":"Current findings · 1 open"},{"text":"Owner m-fix · working","mission":"m-fix"}]"#
 
     private func mission(
-        _ pause: String? = nil, state: String = "paused", failed: Bool = false, until: UInt64? = nil
+        _ pause: String? = nil, state: String = "paused", failed: Bool = false, until: UInt64? = nil,
+        findings: String? = nil
     ) throws -> MissionSummary {
         let report = pause.map { #","report_pause":\#($0)"# } ?? ""
         let stop = until.map { #","auto_stop":{"until":\#($0)}"# } ?? ""
+        let current = findings.map { #","findings":\#($0)"# } ?? ""
         let json = #"""
         {
             "id":"m-1", "title":"Check updates", "state":"\#(state)", "failed":\#(failed),
             "checks":{"required":[{"id":"dns","digest":"0123456789abcdef"}]},
-            "status":"Review changes."\#(report)\#(stop)
+            "status":"Review changes."\#(report)\#(stop)\#(current)
         }
         """#
         return try JSONDecoder().decode(MissionSummary.self, from: Data(json.utf8))
@@ -31,6 +34,19 @@ final class MissionReportPauseTests: XCTestCase {
         XCTAssertNotEqual(scheduled, try mission())
         XCTAssertNotEqual(scheduled, try mission(limited))
         XCTAssertNotEqual(scheduled, try mission(#"{"resume":{"revision":8}}"#))
+    }
+
+    // [missions.stop] The saved report can stay the same as a repair changes hands.
+    func testTheCardKeepsCurrentFindingsBesideTheDatedReport() throws {
+        let report = try mission(state: "done")
+        let owner = try mission(state: "done", findings: assigned)
+        let verified = try mission(state: "done", findings: #"[{"text":"Current findings · 1 verified"}]"#)
+        XCTAssertNotEqual(report, owner)
+        XCTAssertNotEqual(owner, verified)
+        XCTAssertEqual(owner.findings, "Current findings · 1 open\nOwner m-fix · working")
+        XCTAssertEqual(verified.findings, "Current findings · 1 verified")
+        XCTAssertEqual(report.status, verified.status)
+        XCTAssertEqual(report, try mission(state: "done", findings: #"[{"unexpected":1}]"#))
     }
 
     func testUnknownOrMalformedPauseKeepsTheOrdinaryCard() throws {
@@ -98,6 +114,9 @@ final class MissionReportPauseTests: XCTestCase {
             let ordinary = try render(mission(), width: width)
             XCTAssertGreaterThan(try render(mission(resume), width: width), ordinary)
             XCTAssertGreaterThan(try render(mission(limited), width: width), ordinary)
+            let report = try render(mission(state: "done"), width: width)
+            let owner = try render(mission(state: "done", findings: assigned), width: width)
+            XCTAssertGreaterThan(owner, report)
         }
     }
 }

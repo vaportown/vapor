@@ -162,6 +162,9 @@ pub(crate) fn session_ended(state: &DaemonState) {
     }
 }
 
+/// Earlier versions wrote this when the person supplied no reason.
+const DEFAULT_HOLD_REASON: &str = "held by operator";
+
 /// What the person or a session did with each login last.
 fn changes(state: &DaemonState) -> BTreeMap<AccountId, Change> {
     const TYPES: [(&str, Changed); 4] = [

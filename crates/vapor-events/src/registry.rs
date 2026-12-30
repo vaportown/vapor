@@ -125,7 +125,7 @@ pub const FAMILIES: &[Family] = &[
             live(fact("harness.added")),
             live(state("harness.updated")),
             live(fact("harness.removed")),
-            live(fact("harness.held")),
+            fact("harness.held"),
             live(fact("harness.released")),
             live(fact("harness.signed_in")),
             fact("harness.signed_out"),

@@ -351,7 +351,7 @@ pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
     };
     Some(match outlook {
         Outlook::NotSetUp => return None,
-        Outlook::NoneUsable => "Every login is on hold or signed out".into(),
+        Outlook::NoneUsable => "Every login is paused or signed out".into(),
         Outlook::NotRead => "Reading usage…".into(),
         Outlook::Depleted { at, resets, .. } if at <= now => match resets {
             Some(end) => format!("Sessions paused {}", until(end, now, utc_offset)),
@@ -731,7 +731,7 @@ mod tests {
         assert_eq!(says(Outlook::TooSoon { left }), "62% left, no forecast yet");
         assert_eq!(
             says(Outlook::NoneUsable),
-            "Every login is on hold or signed out"
+            "Every login is paused or signed out"
         );
         assert_eq!(says(Outlook::NotRead), "Reading usage…");
         assert_eq!(line(Outlook::NotSetUp, NOW, 0), None);
@@ -746,7 +746,7 @@ mod tests {
             phone("82% expires from Mon 1pm"),
             "82% expires from Mon 1pm"
         );
-        let held = "Every login is on hold or signed out";
+        let held = "Every login is paused or signed out";
         assert_eq!(phone(held), held, "it has no shorter form");
     }
 

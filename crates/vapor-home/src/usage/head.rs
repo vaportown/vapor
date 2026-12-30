@@ -111,7 +111,7 @@ impl Says {
                 let held = |login: &&Login| matches!(login.state, LoginState::OnHold { .. });
                 let own = usage.logins.iter().filter(|of| of.client == client.client);
                 match own.clone().any(|login| held(&login)) {
-                    true => word(Tone::Caution, "on hold"),
+                    true => word(Tone::Caution, "paused"),
                     false => word(Tone::Low, "sign in"),
                 }
             }
@@ -324,10 +324,10 @@ fn why(login: &Login, cx: &Cx) -> String {
     let until = |at| forecast::until(at, cx.now, cx.utc_offset);
     match &login.state {
         LoginState::SignedOut => "signed out".into(),
-        LoginState::OnHold { until: None, .. } => "on hold".into(),
+        LoginState::OnHold { until: None, .. } => "paused until you resume".into(),
         LoginState::OnHold {
             until: Some(at), ..
-        } => format!("on hold {}", until(*at)),
+        } => format!("paused {}", until(*at)),
         LoginState::Parked => "one sign-in at a time".into(),
         LoginState::Kept => "kept for missions".into(),
         LoginState::Empty => match super::short_limit(login) {

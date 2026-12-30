@@ -413,7 +413,6 @@ pub const COMMANDS: &[CommandSpec] = &[
             "health",
             "resets",
             "switch",
-            "hold",
             "unhold",
             "rm",
             "claim-reset",

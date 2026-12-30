@@ -485,6 +485,12 @@ struct MissionRequirementCard: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
 
+            if !mission.findings.isEmpty {
+                Text(mission.findings)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: hasProblem ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                     .foregroundStyle(hasProblem ? .orange : .green)
@@ -791,7 +797,7 @@ private func missionStateLabel(_ state: MissionState) -> String {
     case .needsYou: return "Needs you"
     case .waitingForUsage: return "Waiting for usage"
     case .working: return "Working"
-    case .done: return "Done"
+    case .done: return "Brief complete"
     case .resting: return "Resting"
     case .paused: return "Paused"
     case .archived: return "Archived"

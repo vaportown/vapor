@@ -13,7 +13,7 @@ use crate::client::{DaemonEndpoint, RequestFailure};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::time::Duration;
-use vapor_core::missions::grouped;
+use vapor_core::missions::{findings, grouped};
 use vapor_core::usage_outlook::{clock, when};
 use vapor_home::missions::doing;
 use vapor_home::view::age;
@@ -215,8 +215,13 @@ fn parse(
                     }
                 }
                 if !launch.plan.notify_only {
+                    let outcome = if auto_stop.is_some() {
+                        "When the manager marks the brief complete, scheduled checks stop. A report can leave unassigned findings. Say which repairs to make and how to verify them."
+                    } else {
+                        "Confirm the outcome and evidence."
+                    };
                     review.extend([
-                        "Confirm the outcome and evidence.".into(),
+                        outcome.into(),
                         "Check access and allowed actions in the worker folder.".into(),
                         "Decide what to skip, retry, report, or escalate.".into(),
                     ]);
@@ -377,7 +382,34 @@ fn parse(
                 edit: edit(&args, brief, now, &read)?,
             }
         }
-        "watch" | "wait" | "cancel" | "track" | "signal"
+        "take" => {
+            let args = Args::read(
+                rest,
+                &["--json"],
+                &["--from", "--mission", "--replace-owner"],
+            )?;
+            let mut unique = std::collections::BTreeSet::new();
+            if !(1..=findings::MAX_FINDINGS).contains(&args.words.len())
+                || args
+                    .words
+                    .iter()
+                    .any(|key| !vapor_proto::watches::valid_name(key) || !unique.insert(*key))
+            {
+                return Err("Give one or more distinct finding keys.".into());
+            }
+            json = args.has("--json");
+            Request::Take {
+                from: args
+                    .get("--from")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Name the reporting mission with --from ID.")?
+                    .into(),
+                mission: args.get("--mission").map(Into::into),
+                replace_owner: args.get("--replace-owner").map(Into::into),
+                keys: args.words.into_iter().map(Into::into).collect(),
+            }
+        }
+        "watch" | "wait" | "cancel" | "track" | "finding" | "signal"
             if !rest.iter().any(|arg| arg == "--json-stdin") =>
         {
             let (request, wants_json) = watch::arrange(verb, rest)?;
@@ -803,7 +835,7 @@ fn shepherd_plan(
 }
 
 pub(crate) async fn shepherd(args: &[String]) -> Result<i32, String> {
-    run_plan(shepherd_plan(args, read_stdin)?, now()).await
+    run_plan(shepherd_plan(args, read_stdin)?).await
 }
 
 fn now() -> Secs {
@@ -813,11 +845,10 @@ fn now() -> Secs {
 }
 
 pub async fn run(args: &[String]) -> Result<i32, String> {
-    let now = now();
-    run_plan(parse(args, now, read_stdin)?, now).await
+    run_plan(parse(args, now(), read_stdin)?).await
 }
 
-async fn run_plan(plan: Plan, now: Secs) -> Result<i32, String> {
+async fn run_plan(plan: Plan) -> Result<i32, String> {
     let (request, json) = match plan {
         Plan::Follow { mission, log } => return follow(mission, log).await,
         Plan::Preview(text) => {
@@ -837,6 +868,8 @@ async fn run_plan(plan: Plan, now: Secs) -> Result<i32, String> {
     let text = if json {
         json_reply(&reply)?
     } else {
+        // [missions.stop] A stop limit can pass while the daemon reconnects.
+        let now = now();
         let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
         words(&request, &reply, now, offset)
     };
@@ -1104,6 +1137,11 @@ fn state(shown: &Shown, now: Secs, offset: i32) -> String {
             ),
             "check",
         ),
+        None if shown.state == vapor_proto::home::MissionState::Done
+            && shown.mission.check_at.is_none() =>
+        {
+            ("brief complete, scheduled checks stopped".into(), "check")
+        }
         None => match doing(shown.state, workers, now, offset) {
             Some(action) => (action, "check"),
             None => ("active".into(), "next check"),
@@ -1114,7 +1152,9 @@ fn state(shown: &Shown, now: Secs, offset: i32) -> String {
         .check_at
         .map(|at| format!("{label} {}", when(at, now, offset)));
     let checks = shown.mission.checks.as_ref().map(Checks::summary);
-    let parts = [Some(action), check, checks];
+    let counts = (!shown.findings.is_empty()).then(|| findings::summary(&shown.findings));
+    let earlier = shown.expected_findings.map(findings::earlier_count);
+    let parts = [Some(action), check, checks, earlier, counts];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
@@ -1138,7 +1178,9 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         id_and_state(shown, now, offset),
         mission.folder.clone(),
     ];
-    if let (Some(every), Some(next)) = (mission.every_secs, mission.run_at) {
+    if mission.check_at.is_some()
+        && let (Some(every), Some(next)) = (mission.every_secs, mission.run_at)
+    {
         let next = when(next, now, offset);
         lines.push(format!(
             "{} every {}, next {next}",
@@ -1166,8 +1208,10 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
             effort.name()
         ));
     }
-    if let Some(policy) = mission.auto_stop {
-        let mut parts = vec!["Stops automatically when done".to_owned()];
+    let complete =
+        shown.state == vapor_proto::home::MissionState::Done && mission.check_at.is_none();
+    if !complete && let Some(policy) = mission.auto_stop {
+        let mut parts = vec!["Checks stop when the brief is complete".to_owned()];
         if let Some(max) = policy.max_checks {
             let word = if max == 1 { "check" } else { "checks" };
             parts.push(format!("at most {max} manager {word}"));
@@ -1192,9 +1236,9 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
                 "  vapor mission resume {} --after-report {}",
                 mission.id, mission.revision
             ));
-        } else if let Some(at) = plan.report_at.filter(|at| *at > now) {
+        } else if !complete && let Some(at) = plan.report_at.filter(|at| *at > now) {
             lines.push(format!("Pause and report at {}", clock(at, now, offset)));
-        } else if let Some(at) = plan.report_at {
+        } else if !complete && let Some(at) = plan.report_at {
             lines.push(format!(
                 "Report deadline passed at {}",
                 clock(at, now, offset)
@@ -1236,6 +1280,36 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
     lines.extend(used(mission.limit, shown.fuel));
     if !mission.status_line.is_empty() {
         lines.push(mission.status_line.clone());
+    }
+    if !shown.findings.is_empty() {
+        lines.extend([String::new(), "Findings".into()]);
+        let mut items: Vec<_> = shown.findings.iter().collect();
+        items.sort_by_key(|(_, item)| item.priority);
+        for (key, item) in items {
+            let mut who = match item.state {
+                vapor_proto::missions::Disposition::Reported => String::new(),
+                vapor_proto::missions::Disposition::Transferred => {
+                    format!(" · sent to {}", item.to.as_deref().unwrap_or("unknown"))
+                }
+                _ => format!(" · owner {}", item.to.as_ref().unwrap_or(&mission.id)),
+            };
+            if let Some(id) = &item.to {
+                who.push_str(&format!(" ({})", findings::link_state(shown.links.get(id))));
+            }
+            if let Some(id) = &item.from {
+                who.push_str(&format!(
+                    " · from {id} ({})",
+                    findings::link_state(shown.links.get(id))
+                ));
+            }
+            lines.push(format!(
+                "  {:?} {key} · {} · {}{who}",
+                item.priority,
+                item.title,
+                findings::label(item.state)
+            ));
+            lines.push(format!("    {}", item.detail));
+        }
     }
     if !shown.workers.is_empty() {
         lines.extend([String::new(), "Workers".into()]);

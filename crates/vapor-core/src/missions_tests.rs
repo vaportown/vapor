@@ -320,6 +320,7 @@ impl Bed {
 
     fn answer(&mut self, next: Secs, done: bool, actions: Vec<Act>) {
         let answer = ManagerAnswer {
+            totals: Some(Default::default()),
             status: "It goes on.".into(),
             next_check: String::new(),
             done,
@@ -454,6 +455,7 @@ fn a_turn_never_marks_a_gap_in_the_log_as_read() {
         ..bed.view()
     };
     let answer = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "Waiting.".into(),
         next_check: String::new(),
         done: false,
@@ -508,6 +510,7 @@ fn a_later_worker_result_cannot_replace_the_one_the_manager_read() {
         ..bed.view()
     };
     let answer = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "Noted.".into(),
         next_check: String::new(),
         done: false,
@@ -554,6 +557,50 @@ fn workers_cant_keep_the_manager_from_working() {
     bed.answer(T0 + DAY, false, Vec::new());
     assert_eq!(bed.mission.read_to, 3);
     assert_eq!(bed.turn().why, "A worker finished.");
+}
+
+// [missions.recover] A problem in the work is different from a failed manager turn.
+#[test]
+fn worker_problem_reports_point_to_the_log_without_copying_the_text() {
+    let mut bed = Bed::checked();
+    bed.write(Author::Worker, EntryKind::Result, "Done.");
+    let result = bed.last().clone();
+    bed.write(Author::Worker, EntryKind::Problem, "private\nsecond line");
+    let first = bed.last().clone();
+    assert_eq!(
+        reasons(false, &[&first]),
+        format!("A worker reported a problem in log entry {}.", first.seq)
+    );
+
+    bed.write(Author::Worker, EntryKind::Problem, "another private report");
+    let second = bed.last().clone();
+    assert_eq!(
+        reasons(false, &[&first, &second]),
+        format!(
+            "Worker reports flagged problems in log entries {} and {}.",
+            first.seq, second.seq
+        )
+    );
+    bed.write(Author::Worker, EntryKind::Note, "not a problem");
+    bed.write(Author::Worker, EntryKind::Problem, "another report");
+    let third = bed.last().clone();
+    assert_eq!(
+        reasons(false, &[&result, &first, &second, &third]),
+        format!(
+            "A worker finished. Worker reports flagged problems in log entries {}, {}, {}.",
+            first.seq, second.seq, third.seq
+        )
+    );
+
+    bed.write(Author::Worker, EntryKind::Problem, "one more");
+    let fourth = bed.last();
+    assert_eq!(
+        reasons(true, &[&first, &second, &third, fourth]),
+        format!(
+            "The next check is due. 4 worker reports flagged problems. See log entry {} for the latest.",
+            fourth.seq
+        )
+    );
 }
 
 #[test]
@@ -1671,6 +1718,7 @@ fn a_status_has_no_password() {
     let mut bed = Bed::new();
     bed.wait(120);
     let answer = ManagerAnswer {
+        totals: Some(Default::default()),
         status: "It runs with TOKEN=hunter2.".into(),
         next_check: String::new(),
         done: false,
