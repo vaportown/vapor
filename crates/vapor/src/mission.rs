@@ -803,7 +803,7 @@ fn shepherd_plan(
 }
 
 pub(crate) async fn shepherd(args: &[String]) -> Result<i32, String> {
-    run_plan(shepherd_plan(args, read_stdin)?, now()).await
+    run_plan(shepherd_plan(args, read_stdin)?).await
 }
 
 fn now() -> Secs {
@@ -813,11 +813,10 @@ fn now() -> Secs {
 }
 
 pub async fn run(args: &[String]) -> Result<i32, String> {
-    let now = now();
-    run_plan(parse(args, now, read_stdin)?, now).await
+    run_plan(parse(args, now(), read_stdin)?).await
 }
 
-async fn run_plan(plan: Plan, now: Secs) -> Result<i32, String> {
+async fn run_plan(plan: Plan) -> Result<i32, String> {
     let (request, json) = match plan {
         Plan::Follow { mission, log } => return follow(mission, log).await,
         Plan::Preview(text) => {
@@ -837,6 +836,8 @@ async fn run_plan(plan: Plan, now: Secs) -> Result<i32, String> {
     let text = if json {
         json_reply(&reply)?
     } else {
+        // [missions.stop] A stop limit can pass while the daemon reconnects.
+        let now = now();
         let offset = vapor_os::terminal::utc_offset(now).unwrap_or(0);
         words(&request, &reply, now, offset)
     };
