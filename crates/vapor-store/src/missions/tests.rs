@@ -991,6 +991,71 @@ fn worker_timeout_cannot_repeat_an_instruction_claimed_before_the_save() {
     }
 }
 
+// [missions.recover] A stale timeout must also lose a race to an uncertain Enter.
+#[test]
+fn an_uncertain_enter_invalidates_a_reopen_without_claiming_delivery() {
+    let db = store();
+    let (id, key) = waiting_instruction(&db);
+    assert!(db.inbox_claim("wrapper", NOW).unwrap().is_some());
+    let now = NOW + crate::landings::INBOX_CLAIM_SECS;
+    let reopen = timeout_step(&db, &id, &key, now);
+    assert!(
+        db.inbox_settle("wrapper", &key, "unconfirmed", now)
+            .unwrap()
+    );
+    assert_eq!(
+        db.mission_delivery("worker", &key, now).unwrap(),
+        Delivery::MayHaveSent
+    );
+    assert!(!db.step_mission(HOST, &reopen, now).unwrap());
+    let saved = db.managed_mission(&id).unwrap().unwrap();
+    let manager: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+    let tell = &manager["workers"][0]["tell"];
+    assert_eq!(tell["key"], key);
+    assert_eq!(tell["uncertain"], true);
+    assert_ne!(tell["delivered"], true);
+}
+
+// [missions.recover] The reset poll and the wrapper's receipt use separate queues.
+#[test]
+fn an_inbox_reset_racing_enter_preserves_only_an_attempted_instruction() {
+    for (claimed, expired) in [(false, false), (true, false), (true, true)] {
+        let db = store();
+        let (id, key) = waiting_instruction(&db);
+        if claimed {
+            assert_eq!(db.inbox_claim("wrapper", NOW).unwrap().unwrap().0, key);
+        }
+        let now = NOW + crate::landings::INBOX_CLAIM_SECS;
+        let reopen = timeout_step(&db, &id, &key, now);
+        if expired {
+            db.inbox_claim_with("wrapper", now, |_, _| Ok(Default::default()))
+                .unwrap();
+            assert_eq!(db.inbox("worker").unwrap()[0].state, "queued");
+        }
+        assert_eq!(db.inbox_reset("wrapper", Some("worker"), now).unwrap(), 1);
+        assert!(
+            !db.inbox_settle("wrapper", &key, InboxSettle::UNCONFIRMED, now)
+                .unwrap()
+        );
+        let saved = db.managed_mission(&id).unwrap().unwrap();
+        let manager: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+        let tell = &manager["workers"][0]["tell"];
+        assert_eq!(tell["uncertain"] == true, claimed);
+        assert_ne!(tell["delivered"], true);
+        let expected = if claimed {
+            InboxSettle::UNCONFIRMED
+        } else {
+            crate::landings::INBOX_STALE
+        };
+        assert_eq!(
+            db.inbox("worker").unwrap()[0].outcome.as_deref(),
+            Some(expected)
+        );
+        assert_eq!(db.step_mission(HOST, &reopen, now).unwrap(), !claimed);
+        assert!(db.inbox_claim("wrapper", now + 1).unwrap().is_none());
+    }
+}
+
 // [missions.recover] A slow wrapper can confirm after its claim expired.
 #[test]
 fn worker_timeout_cannot_repeat_an_instruction_confirmed_after_expiry() {

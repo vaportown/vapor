@@ -11,6 +11,7 @@ use crate::host_identity::{load_host_id, local_hostname};
 use crate::mission_routing::{capture, claude_catalog, executable, local_catalogs};
 #[cfg(test)]
 use crate::opencode::routing::reviewed_by_id;
+use crate::opencode::routing::{GLM_5_4, KIMI_PRO, MISTRAL_FLASH};
 use crate::stage::stage_atomic_with;
 use crate::{antigravity, claude_usage, codex_rpc};
 use serde::{Deserialize, Serialize};
@@ -586,9 +587,9 @@ const fn guess(family: Family) -> (&'static str, &'static [Effort]) {
         Family::Helium => ("gemini-helium", GEMINI),
         Family::AntigravityOpus => ("claude-opus-5-5", &[Low, Medium, High]),
         Family::AntigravitySonnet => ("claude-sonnet-5-5", &[Low, Medium, High]),
-        Family::Kimi => ("moonshotai/kimi-k3", &[]),
-        Family::Glm => ("z-ai/glm-5.4", &[]),
-        Family::Mistral => ("mistralai/mistral-5-flash", &[]),
+        Family::Kimi => (KIMI_PRO.id, &[]),
+        Family::Glm => (GLM_5_4.id, &[]),
+        Family::Mistral => (MISTRAL_FLASH.id, &[]),
         Family::DeepSeek | Family::OpenRouter | Family::Local => ("", &[]),
     }
 }
@@ -1027,7 +1028,7 @@ mod tests {
             args(Family::Neon, None),
             "--model gemini-4-neon-xhigh --effort xhigh"
         );
-        assert_eq!(args(Family::Kimi, high), "--model moonshotai/kimi-k3");
+        assert_eq!(args(Family::Kimi, high), "--model moonshotai/kimi-k3.1-pro");
         assert_eq!(args(Family::Local, None), "--local");
         assert_eq!(args(Family::OpenRouter, None), "");
         for (family, name) in [

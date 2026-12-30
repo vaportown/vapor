@@ -16,13 +16,16 @@ impl Catalog for Offers {
                 continue;
             }
             if !all && id == "lab/extra" {
-                found.hidden += 1;
-            } else {
-                found.models.push(Model {
-                    id: id.to_owned().try_into().unwrap(),
-                    price: "$1/$2/M".into(),
-                });
+                if query != id {
+                    found.hidden += 1;
+                    continue;
+                }
+                found.exact_notice = Some("Exact match exceeds the default price filter.");
             }
+            found.models.push(Model {
+                id: id.to_owned().try_into().unwrap(),
+                price: "$1/$2/M".into(),
+            });
         }
         found
     }
@@ -124,6 +127,34 @@ fn openrouter_search_filters_the_catalog_and_keeps_the_draft_until_enter() {
             matches!(t.sent.last(), Some(HomeRequest::Start { choice, .. })
             if choice.openrouter_model.is_none() && choice.target != Target::Model(Family::OpenRouter))
         );
+    }
+}
+
+// [screen.widths] [prompt.models]
+#[test]
+fn an_exact_match_explains_the_price_filter_until_the_query_changes() {
+    for width in [36, 54, 120] {
+        let mut t = Try::new();
+        t.cx.width = Margins::of(width).width;
+        let answer = Arc::new(OnceLock::new());
+        t.prompt.openrouter.pending = Arc::downgrade(&answer);
+        t.press("@openrouter enter");
+        t.paste("lab/extra");
+        answer.set(Ok(Box::new(Offers))).unwrap();
+        t.prompt.changed(&t.home, &t.cx);
+        let drawn = t.drawn(width);
+        assert!(
+            drawn.contains("Exact match") && drawn.contains("[lab/extra]"),
+            "{drawn}"
+        );
+        t.press("x enter");
+        let drawn = t.drawn(width);
+        assert!(
+            drawn.contains("No matches") && !drawn.contains("Exact match"),
+            "{drawn}"
+        );
+        assert!(t.sent.is_empty());
+        assert_eq!(t.text(), TEXT);
     }
 }
 

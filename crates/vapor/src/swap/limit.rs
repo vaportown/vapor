@@ -4,7 +4,157 @@
 //! Keep one refusal tied to the original conversation across polling,
 //! redraws, failed launches and subsequent walks of the harness pool.
 
+use std::hash::{DefaultHasher, Hasher};
+
 use super::*;
+
+type NoticeId = (usize, u64);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NoticeStart {
+    row_id: u64,
+    column: usize,
+}
+
+struct Repaint {
+    start: NoticeStart,
+    alternate: bool,
+    remaining: usize,
+    hash: DefaultHasher,
+}
+
+/// Remember only the notices above the two editors at Enter. A scroll can
+/// move the same notice to another row without Codex writing a new one.
+#[derive(Default)]
+pub(super) struct CodexNotices {
+    previous: Cell<[Option<NoticeId>; 2]>,
+    repaint: Option<Repaint>,
+    // Each screen and pane can have multiple copies above its editor.
+    written: [[Vec<NoticeStart>; 2]; 2],
+}
+
+impl CodexNotices {
+    fn fingerprint(notice: &vapor_vt::CodexLimitNotice) -> NoticeId {
+        let mut length = 0;
+        let mut hash = DefaultHasher::new();
+        for ch in notice.text.chars().filter(|c| !c.is_whitespace()) {
+            length += 1;
+            hash.write_u32(ch as u32);
+        }
+        (length, hash.finish())
+    }
+
+    pub(super) fn remember(&self, screen: &VtScreen) {
+        let notices =
+            vapor_vt::codex_limit_notices_at_width(&screen.visible_lines(), screen.cols());
+        self.previous
+            .set(notices.map(|n| n.as_ref().map(Self::fingerprint)));
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.previous.get() != [None; 2]
+    }
+
+    pub(super) fn historical(&self, screen: &VtScreen, opened: bool) -> bool {
+        let lines = screen.visible_lines();
+        if !vapor_vt::codex_limit_in_history_at_width(&lines, Some(screen.cols())) {
+            return false;
+        }
+        if opened {
+            return true;
+        }
+        let previous = self.previous.get();
+        let notices = vapor_vt::codex_limit_notices_at_width(&lines, screen.cols());
+        for (pane, notice) in notices.into_iter().enumerate() {
+            let Some(notice) = notice else { continue };
+            let rewritten = self.written[usize::from(screen.alternate())][pane]
+                .iter()
+                .any(|start| {
+                    start.column == notice.column && screen.row_id(notice.row) == Some(start.row_id)
+                });
+            if rewritten || previous[pane] != Some(Self::fingerprint(&notice)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// A full rewrite can leave every cell unchanged. Follow the characters
+    /// printed by each VT step, starting at a notice mark in a pane margin.
+    /// Never attribute a cursor move, erase or scroll to the text it exposes.
+    pub(super) fn observe(
+        &mut self,
+        screen: &mut VtScreen,
+        (row, start): (usize, usize),
+        first: u8,
+        consumed: usize,
+    ) {
+        let (next, end) = screen.cursor();
+        self.repaint
+            .take_if(|paint| paint.alternate != screen.alternate());
+        let printed = if first.is_ascii() {
+            let cells = &screen.grid()[next];
+            // Writing the last column leaves the cursor there. The following
+            // character can wrap onto the next row, scrolling at the bottom.
+            let col = if start + 1 == cells.len() && end == 1 {
+                0
+            } else if row == next && (start < end || start + 1 == cells.len() && start == end) {
+                start
+            } else {
+                return;
+            };
+            if !first.is_ascii_graphic() && first != b' ' || cells[col] != char::from(first) {
+                return;
+            }
+            &cells[col..(col + consumed).min(cells.len())]
+        } else if end > 0 && (row, start) != (next, end) {
+            let col = end - 1;
+            let cells = &screen.grid()[next];
+            if matches!(cells[col], '■' | '•') && (col == 0 || cells[col - 1] == '│') {
+                self.repaint =
+                    self.previous.get()[usize::from(col != 0)].and_then(|(remaining, _)| {
+                        Some(Repaint {
+                            start: NoticeStart {
+                                row_id: screen.track_row(next)?,
+                                column: col,
+                            },
+                            alternate: screen.alternate(),
+                            remaining,
+                            hash: DefaultHasher::new(),
+                        })
+                    });
+            }
+            &screen.grid()[next][col..end]
+        } else {
+            return;
+        };
+        let Some(paint) = &mut self.repaint else {
+            return;
+        };
+        for &ch in printed.iter().filter(|ch| !ch.is_whitespace()) {
+            paint.hash.write_u32(ch as u32);
+            paint.remaining = paint.remaining.saturating_sub(1);
+            if paint.remaining == 0 {
+                let pane = usize::from(paint.start.column != 0);
+                if self.previous.get()[pane].is_some_and(|(_, id)| id == paint.hash.finish()) {
+                    let written = &mut self.written[usize::from(paint.alternate)][pane];
+                    // Keep one start per row. Discard recycled rows in batches
+                    // so only a completed rewrite can require a screen scan.
+                    if written.len() >= screen.rows().saturating_mul(2) {
+                        let live: HashSet<_> = (0..screen.rows())
+                            .filter_map(|row| screen.row_id(row))
+                            .collect();
+                        written.retain(|start| live.contains(&start.row_id));
+                    }
+                    written.retain(|start| start.row_id != paint.start.row_id);
+                    written.push(paint.start);
+                }
+                self.repaint = None;
+                break;
+            }
+        }
+    }
+}
 
 /// Remember when the refusal or picker first appeared across writer
 /// retries and redraws. Later input and work belong to the original.
@@ -351,7 +501,8 @@ impl LimitLatch {
     /// Takes in one read of the screen and the count of Enters sent to the client so far.
     /// A refusal lasts until a new turn. An advisory also ends at an empty
     /// composer or a hard refusal. A partial redraw ends neither.
-    pub(super) fn read(&mut self, cls: ScreenClassification, enters: u64) -> LimitHold {
+    pub(super) fn read(&mut self, view: &ScreenView, enters: u64) -> LimitHold {
+        let cls = view.classification;
         if self.warning_only
             && matches!(
                 cls,
@@ -363,7 +514,8 @@ impl LimitLatch {
             *self = Self::default();
             return LimitHold::Release;
         }
-        if at_work(cls) || enters != self.enters_at {
+        // [limit.switch] An agent shares the quota, but its work can't redeem this turn.
+        if view.conversation_working() || enters != self.enters_at {
             *self = Self::default();
         }
         match is_limit_state(cls) {
@@ -566,6 +718,7 @@ mod tests {
             settings: None,
             heartbeat: None,
             enters_written: Cell::new(0),
+            codex_notices: Default::default(),
             copier: AccountCopier::new(false, None, now, Pace::default()),
             copy_watch: None,
             known_conversations: None,

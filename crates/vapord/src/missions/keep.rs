@@ -306,6 +306,7 @@ pub(super) fn manager(
         if let (Some(session), Some(tell)) = (&worker.session, &mut worker.tell)
             && tell.at.is_some()
             && !tell.delivered
+            && !tell.uncertain
         {
             let db = state.vapor_store().map_err(|_| DELIVERY)?;
             let delivery = db
@@ -313,6 +314,7 @@ pub(super) fn manager(
                 .map_err(|_| DELIVERY)?;
             tell.claimed = delivery == Delivery::Claimed;
             tell.delivered = delivery == Delivery::Delivered;
+            tell.uncertain = delivery == Delivery::MayHaveSent;
         }
     }
     Ok(manager)

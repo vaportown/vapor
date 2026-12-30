@@ -570,6 +570,16 @@ impl ClaudeLimitNotice {
 }
 
 impl crate::VtScreen {
+    /// A refusal can arrive with a pasted draft. Keep that draft in the
+    /// editor without classifying the screen as ready for a login switch.
+    #[must_use]
+    pub fn claude_draft_at_limit(&self) -> bool {
+        self.frame_complete()
+            && self.drawn_since_resize()
+            && composer(&rows(self))
+                .is_some_and(|editor| !editor.empty && editor.limit_notice.is_some())
+    }
+
     /// Read the notice separately from keyboard state. A menu offering credits
     /// does not mean Claude will continue on paid usage.
     #[must_use]
@@ -635,12 +645,17 @@ impl crate::VtScreen {
         if !self.frame_complete() || !self.drawn_since_resize() {
             return false;
         }
-        // A draft hides the hint in the editor. In the list under it, the conversation has an empty
-        // mark then. A long list or a low window can leave out the open agent and its filled one.
         let lines = self.visible_lines();
         own_words(self, &lines).is_some_and(|(row, at)| begin_like(&lines[row][at..], &ELSEWHERE))
-            || listed_agents(&lines)
-                .is_some_and(|agents| listed_agent(&lines[agents.start]) == Some(("◯", "main")))
+            || agent_open_in_list(&lines)
+    }
+
+    /// The same rows as `client_rows`, and whether the keys go to an agent,
+    /// its list, or the team. Read the recipient before removing a menu mark
+    /// or an editor hint. An agent's draft can hide the hint entirely.
+    #[must_use]
+    pub fn claude_rows_and_agent_focus(&self) -> (Vec<String>, bool) {
+        rows_and_focus(self)
     }
 
     /// Whether the person put a draft aside with Ctrl+S and hasn't sent it since. Claude puts it
@@ -1078,6 +1093,10 @@ fn listed_agent(row: &str) -> Option<(&str, &str)> {
 /// a person's own status line, which can look the same, right under the editor.
 fn listed_agents(lines: &[String]) -> Option<Range<usize>> {
     let (_, bottom, last) = composer_bounds(lines)?;
+    agents_below(lines, bottom, last)
+}
+
+fn agents_below(lines: &[String], bottom: usize, last: usize) -> Option<Range<usize>> {
     let agent = |row: usize| listed_agent(&lines[row]);
     let main = (bottom + 2..=last).rfind(|&row| {
         is_blank(&lines[row - 1]) && agent(row).is_some_and(|(_, name)| name == "main")
@@ -1093,8 +1112,10 @@ fn listed_agents(lines: &[String]) -> Option<Range<usize>> {
 fn pointed_agent(screen: &crate::VtScreen, lines: &[String]) -> Option<usize> {
     let (row, col) = screen.cursor();
     let points = |line: &String| is_pointer_row(line) && indent(line) == col;
-    let listed = listed_agents(lines)?.contains(&row);
-    (listed && lines.get(row).is_some_and(points)).then_some(row)
+    if !lines.get(row).is_some_and(points) {
+        return None;
+    }
+    listed_agents(lines)?.contains(&row).then_some(row)
 }
 
 /// The screen without that list. Each agent shows its task there, which can say anything, and its
@@ -1127,6 +1148,13 @@ fn words_from(
     .then_some((row, at))
 }
 
+// The conversation has an empty mark when another transcript is open.
+// A short window can leave the open agent itself out of the visible list.
+fn agent_open_in_list(lines: &[String]) -> bool {
+    listed_agents(lines)
+        .is_some_and(|agents| listed_agent(&lines[agents.start]) == Some(("◯", "main")))
+}
+
 /// The rows of the screen without the client's [`own_words`], so that its editor reads as the empty
 /// one it is. Two kinds stay, because nobody may type there for the conversation: a message that
 /// comes back, and the hint of an editor that writes to somebody else. Once a limit has stopped the
@@ -1138,11 +1166,16 @@ fn words_from(
 /// the editor. Without either, the mark stays: the editor of the conversation is empty then and
 /// doesn't get the keys, and the client doesn't show whether its turn runs.
 pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
+    rows_and_focus(screen).0
+}
+
+fn rows_and_focus(screen: &crate::VtScreen) -> (Vec<String>, bool) {
     let mut lines = screen.visible_lines();
     let listed = pointed_agent(screen, &lines);
     let words = own_words(screen, &lines);
     let says = |hints: &[&str]| words.is_some_and(|(row, at)| begin_like(&lines[row][at..], hints));
     let (comes_back, elsewhere) = (says(&COMES_BACK), says(&ELSEWHERE));
+    let agent_focus = listed.is_some() || elsewhere || agent_open_in_list(&lines);
     let limited = (elsewhere || listed.is_some())
         && composer_bounds(&lines)
             .is_some_and(|(top, bottom, _)| live_notice(&lines, top, bottom).is_some());
@@ -1155,7 +1188,7 @@ pub(crate) fn rows(screen: &crate::VtScreen) -> Vec<String> {
     if let Some(row) = listed.filter(|_| limited || elsewhere) {
         lines[row] = lines[row].replacen(POINTERS, " ", 1);
     }
-    lines
+    (lines, agent_focus)
 }
 
 /// The composer's rows: the rule above the draft, the rule under it, and the screen's last
@@ -1234,14 +1267,18 @@ pub(crate) fn composer_with_status(lines: &[String]) -> Option<(Composer, &[Stri
     }
     let single_line = matches!(mark, '❯' | '>') && more.iter().all(|l| is_blank(l));
     let empty = single_line && draft.trim().is_empty();
-    let working = status
+    // A task title under the editor can quote the client's progress hint.
+    let agents = agents_below(lines, bottom, last);
+    let working = status.iter().enumerate().any(|(row, l)| {
+        !agents
+            .as_ref()
+            .is_some_and(|range| range.contains(&(bottom + 1 + row)))
+            && split_once_norm(l, "esc to interrupt").is_some()
+    }) || lines[top.saturating_sub(ACTIVITY_ROWS)..top]
         .iter()
-        .any(|l| split_once_norm(l, "esc to interrupt").is_some())
-        || lines[top.saturating_sub(ACTIVITY_ROWS)..top]
-            .iter()
-            .rev()
-            .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
-            .is_some_and(|l| is_progress_row(l));
+        .rev()
+        .find(|l| !is_blank(l) && !l.starts_with(char::is_whitespace) && !is_pointer_row(l))
+        .is_some_and(|l| is_progress_row(l));
     // One cell a character: the first letter follows the mark and its space.
     let ours = single_line && (placeholder(prompt) || (working && held_hint(prompt)));
     let placeholder = ours.then(|| {
@@ -2117,6 +2154,15 @@ mod tests {
         let top = rows.iter().position(|l| l == RULE).unwrap();
         rows[top] = named.into();
         assert!(composer(&rows).is_some_and(|c| c.empty));
+    }
+
+    #[test]
+    fn a_reviewer_title_is_not_the_main_turn_status() {
+        for (hint, expected) in [("  ? for shortcuts", false), ("  esc to interrupt", true)] {
+            let status = [hint, "", "  ⏺ main", "  ◯ reviewer  Check esc to interrupt"];
+            let rows = composed(&["⏺ Done."], &["❯ Vapor: Check result"], &status);
+            assert_eq!(composer(&rows).unwrap().working, expected);
+        }
     }
 
     #[test]

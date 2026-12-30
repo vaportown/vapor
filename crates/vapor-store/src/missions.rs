@@ -20,7 +20,6 @@ use vapor_notify::{
     Answer, AnswerKind, AnswerPath, Content, How, Need, Origin, Reason, Refs, Request,
     RequestAction, Resolution, Urgency,
 };
-use vapor_proto::TaskRecord;
 use vapor_proto::home::{MissionAct, Secs};
 use vapor_proto::missions::edit_log::{
     CHANGED_FOLDER, CHANGED_MODELS, CHANGED_SCHEDULE, CHANGED_TITLE, CHANGED_WORKER_LIMIT,
@@ -32,6 +31,7 @@ use vapor_proto::missions::{
 };
 use vapor_proto::missions::{Checks, Launch, Plan, check_ids};
 use vapor_proto::verification::Requirement;
+use vapor_proto::{InboxSettle, TaskRecord};
 
 /// The chat can improve the brief before the manager looks at it for the first time.
 pub const FIRST_CHECK_SECS: u64 = 120;
@@ -135,9 +135,12 @@ pub struct NewNotice {
 /// What the wrapper has acknowledged for one instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
+    /// There is no receipt of submission. The normal timeout still applies.
     Unconfirmed,
     Claimed,
     Delivered,
+    /// The wrapper tried to submit. Neither success nor a safe retry is known.
+    MayHaveSent,
 }
 
 /// A mission, as the manager reads it.
@@ -2273,12 +2276,15 @@ impl VaporStore {
     ) -> Result<Delivery, String> {
         self.read_missions(|conn| {
             let rows = conn.query_cached(
-                "SELECT state,claimed_at FROM session_inbox WHERE id=?1 AND session=?2
+                "SELECT state,claimed_at,outcome FROM session_inbox WHERE id=?1 AND session=?2
                  AND source='mission'",
                 &[key.into(), session.into()],
             )?;
             Ok(match rows.first() {
                 Some(row) if row.text(0) == "delivered" => Delivery::Delivered,
+                Some(row) if row.text(0) == "failed" && row.text(2) == InboxSettle::UNCONFIRMED => {
+                    Delivery::MayHaveSent
+                }
                 Some(row)
                     if row.text(0) == "claimed"
                         && now.saturating_sub(row.get_u64(1))
@@ -2548,6 +2554,7 @@ fn tell_key(key: &str) -> Option<(&str, &str)> {
 fn pending_tell(worker: &serde_json::Value, session: &str, key: &str) -> bool {
     worker["session"] == session
         && worker["tell"]["delivered"] != true
+        && worker["tell"]["uncertain"] != true
         && worker["tell"]["key"] == key
         && worker["tell"]["at"].is_u64()
 }
@@ -2560,7 +2567,7 @@ pub(crate) fn tell_changed(conn: &SqliteConn, key: &str) -> Result<(), String> {
         return Ok(());
     };
     let rows = conn.query_cached(
-        "SELECT CAST(m.manager AS BLOB),i.session,i.state FROM missions m
+        "SELECT CAST(m.manager AS BLOB),i.session,i.state,i.outcome FROM missions m
          JOIN session_inbox i ON i.id=?2 AND i.source='mission' WHERE m.id=?1",
         &[id.into(), key.into()],
     )?;
@@ -2571,10 +2578,15 @@ pub(crate) fn tell_changed(conn: &SqliteConn, key: &str) -> Result<(), String> {
             .iter()
             .position(|worker| pending_tell(worker, row.text(1), key))
     {
-        if row.text(2) == "delivered" {
+        let receipt = match row.text(2) {
+            "delivered" => Some("delivered"),
+            "failed" if row.text(3) == InboxSettle::UNCONFIRMED => Some("uncertain"),
+            _ => None,
+        };
+        if let Some(field) = receipt {
             // [missions.recover] A pause can outlast inbox retention. Save
             // the receipt with its instruction before cleanup can erase it.
-            let path = format!("$.workers[{index}].tell.delivered");
+            let path = format!("$.workers[{index}].tell.{field}");
             conn.execute_cached(
                 "UPDATE missions SET manager=json_set(manager,?2,json('true')),
                  revision=revision+1 WHERE id=?1",
