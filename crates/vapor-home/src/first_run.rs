@@ -1933,7 +1933,24 @@ impl Page<'_> {
     /// (permissions and summary pricing) always stay visible above the button; in a
     /// compact 24-row pane, shorter descriptions move to the footer while highlighted.
     fn list(&mut self, list: &List, sent: bool) {
-        let rows = list.rows(self.cx, usize::from(self.cx.rows).saturating_sub(2), true);
+        // Keep the preview outside the switches and their consent text. Never
+        // make a person scroll to confirm a list that would otherwise fit.
+        let height = usize::from(self.cx.rows);
+        let command = "vapor shepherd reclaim --dry-run";
+        self.words(Tone::Dim, "Preview optional disk cleanup in a Git checkout");
+        self.words(Tone::Dim, command);
+        self.gap();
+        let room = height.saturating_sub(self.lines.len() + 2);
+        let rows = list.rows(self.cx, room, true);
+        if rows.lines.len() < height && rows.lines.len() + self.lines.len() >= height {
+            self.lines.clear();
+            // A 54 by 24 terminal has one spare row above the switches.
+            let hint = format!("Preview cleanup  {command}");
+            if rows.lines.len() + 1 < height && hint.width() <= usize::from(self.cx.width) {
+                self.words(Tone::Dim, &hint);
+            }
+        }
+        let start = self.lines.len();
         self.short = rows.short;
         self.lines.extend(rows.lines);
         // The space above the button goes when that brings all of it into view.
@@ -1943,6 +1960,7 @@ impl Page<'_> {
         let button = self.lines.len();
         let mut price = button;
         for (item, at) in list.items.iter().zip(rows.at) {
+            let at = start + at;
             if item.what == What::Switch(Setting::SummarizeSessions) {
                 price = at;
             }

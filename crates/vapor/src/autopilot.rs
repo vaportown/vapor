@@ -2132,7 +2132,7 @@ pub const INBOX_STALE: &str = "stale";
 /// Outcome of a message longer than the inline typing limit; nothing of it was typed.
 pub const INBOX_TOO_LONG: &str = InboxSettle::TOO_LONG;
 /// The wrapper wrote to the client but could not confirm delivery.
-pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
+pub const INBOX_UNCONFIRMED: &str = InboxSettle::UNCONFIRMED;
 /// What another Vapor can say about a message. Any other word counts as unconfirmed.
 const INBOX_OUTCOMES: [&str; 9] = [
     InboxSettle::SENT,
@@ -2150,6 +2150,13 @@ const INBOX_OUTCOMES: [&str; 9] = [
 // same IDs without any separate field for the delivery policy.
 fn mission_prompt(id: &str) -> bool {
     id.starts_with("mission/") && id.contains("#fx=")
+}
+
+// [missions.turn] Both a numbered worker instruction and a monitor wake
+// can start a turn before the client redraws the editor. Only the older
+// effect keys use the refusal policy in untyped_on_exit.
+fn single_enter(id: &str) -> bool {
+    mission_prompt(id) || id.starts_with("monitor/") || InboxMessage::is_worker_instruction(id)
 }
 
 /// Only an untyped Mission prompt is safe to refuse when the session ends.
@@ -2215,6 +2222,15 @@ struct InboxTyping {
 }
 
 impl InboxTyping {
+    // A refused write restores the Enter count. A partial write cannot.
+    fn interrupted(&self, before_enter: &'static str) -> &'static str {
+        if self.enters > 0 && InboxMessage::is_worker_instruction(&self.message.id) {
+            INBOX_UNCONFIRMED
+        } else {
+            before_enter
+        }
+    }
+
     fn started(&self, now: Instant) -> InboxStep {
         InboxStep::Started {
             retry_at: Some((now + self.grace).min(self.settle_by)),
@@ -2325,6 +2341,15 @@ impl Inbox {
         self.waiting.front().is_some_and(|message| {
             message.delivery_mode == vapor_proto::MessageDeliveryMode::BtwSideChat
         })
+    }
+
+    /// Reviewed input belongs to the idle recipient that claimed it.
+    pub(crate) fn bound_to_prompt(&self) -> bool {
+        self.typing
+            .as_ref()
+            .map(|t| &t.message)
+            .or_else(|| self.waiting.front())
+            .is_some_and(|message| message.selection_binding.is_some())
     }
 
     /// A focused side tab can acknowledge a submitted question without
@@ -2530,7 +2555,8 @@ impl Inbox {
         if self.unconfirmed.take().is_some()
             && let Some(typing) = self.typing.take()
         {
-            self.settle(typing.message.id, INBOX_WRITE_FAILED);
+            let outcome = typing.interrupted(INBOX_WRITE_FAILED);
+            self.settle(typing.message.id, outcome);
         }
     }
 
@@ -2577,10 +2603,11 @@ impl Inbox {
         self.unconfirmed = None;
         self.idle_since = None;
         if let Some(typing) = self.typing.take() {
-            let outcome = if mission_prompt(&typing.message.id) {
+            let id = &typing.message.id;
+            let outcome = if mission_prompt(id) || id.starts_with("monitor/") {
                 INBOX_UNCONFIRMED
             } else {
-                INBOX_SESSION_ENDED
+                typing.interrupted(INBOX_SESSION_ENDED)
             };
             self.settle(typing.message.id, outcome);
         }
@@ -2594,7 +2621,8 @@ impl Inbox {
         self.unconfirmed = None;
         self.idle_since = None;
         if let Some(typing) = self.typing.take() {
-            self.settle(typing.message.id, INBOX_STALE);
+            let outcome = typing.interrupted(INBOX_STALE);
+            self.settle(typing.message.id, outcome);
         }
         while let Some(message) = self.waiting.pop_front() {
             self.settle(message.id, INBOX_STALE);
@@ -2748,10 +2776,9 @@ impl Inbox {
                     return InboxAction::Nothing;
                 }
                 InboxStep::Started { .. } => {
-                    // A stale frame can show the draft after the client accepted
-                    // Enter. A Mission prompt has no receiver-side deduplication.
+                    // A stale frame can show the draft after the client accepted Enter.
                     let draft = draft_shown(&typing.message.text);
-                    if draft && mission_prompt(&typing.message.id) {
+                    if draft && single_enter(&typing.message.id) {
                         INBOX_UNCONFIRMED
                     } else if draft {
                         // Enter was taken as part of a paste, or not at all: the
@@ -4414,6 +4441,13 @@ mod tests {
                 Status::needs_you(AttentionKind::Permission, "Waiting for your approval")
             );
         }
+        report.kind = None;
+        report.message = Some("Choose a folder".into());
+        assert_eq!(
+            Status::from_report(&report),
+            Status::needs_you(AttentionKind::Question, "Choose a folder")
+        );
+        report.kind = Some(BlockedKind::Permission);
         report.message = Some("Allow Bash: cargo test".to_string());
         assert_eq!(
             Status::from_report(&report),
@@ -6514,11 +6548,73 @@ mod tests {
 
     #[test]
     fn a_mission_prompt_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
-        const PROMPT: &str = "mission/child#fx=1:1.0";
+        check_one_enter("mission/child#fx=1:1.0");
+    }
+
+    // [missions.turn] A wrapper can see the old draft after the worker accepts Enter.
+    #[test]
+    fn a_worker_instruction_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
+        let id = "mission/m-12345678/1";
+        check_one_enter(id);
+        assert_eq!(untyped_on_exit(id), INBOX_SESSION_ENDED);
+        assert!(!single_enter("mission/m-12345678/weaker"));
+        assert!(!single_enter("mission//1"));
+        assert!(!single_enter("mission/m-12345678/1/2"));
+        assert!(!single_enter("mission/m-12345678/+2"));
+    }
+
+    #[test]
+    fn a_monitor_wake_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
+        check_one_enter("monitor/timer/1");
+    }
+
+    #[test]
+    fn a_worker_replaced_before_enter_was_not_submitted() {
+        let id = "mission/m-12345678/1";
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message(id, "Check lint failed."));
+        let start = Instant::now();
+        assert_eq!(
+            blind(&mut inbox, quiet(start, Duration::ZERO)),
+            InboxAction::Nothing
+        );
+        assert!(matches!(
+            blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+            InboxAction::Type(_)
+        ));
+        inbox.client_replaced();
+        assert_eq!(inbox.session_ended(), [(id.into(), INBOX_SESSION_ENDED)]);
+    }
+
+    #[test]
+    fn a_worker_interrupted_during_enter_has_an_uncertain_receipt() {
+        for interrupt in [Inbox::write_failed, Inbox::conversation_reset] {
+            let id = "mission/m-12345678/1";
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(message(id, "Check lint failed."));
+            let start = Instant::now();
+            assert_eq!(
+                blind(&mut inbox, quiet(start, Duration::ZERO)),
+                InboxAction::Nothing
+            );
+            assert!(matches!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                InboxAction::Type(_)
+            ));
+            assert_eq!(
+                step(&mut inbox, drafted(start, IDLE_SETTLE + ENTER_DELAY), true),
+                enter()
+            );
+            interrupt(&mut inbox);
+            assert_eq!(inbox.session_ended(), [(id.into(), INBOX_UNCONFIRMED)]);
+        }
+    }
+
+    fn check_one_enter(id: &str) {
         for replace in [false, true] {
             let start = Instant::now();
             let mut inbox = Inbox::new(Pace::default());
-            let offer = || message(PROMPT, "Check lint failed.");
+            let offer = || message(id, "Check lint failed.");
             inbox.offer(offer());
             assert_eq!(
                 blind(&mut inbox, quiet(start, Duration::ZERO)),
@@ -6542,11 +6638,11 @@ mod tests {
             let last = entered + ANSWER_GRACE;
             assert_eq!(
                 step(&mut inbox, drafted(start, last), true),
-                settled(PROMPT, INBOX_UNCONFIRMED),
+                settled(id, INBOX_UNCONFIRMED),
                 "client replaced: {replace}"
             );
             inbox.offer(offer());
-            assert_eq!(inbox.session_ended(), [(PROMPT.into(), INBOX_UNCONFIRMED)]);
+            assert_eq!(inbox.session_ended(), [(id.into(), INBOX_UNCONFIRMED)]);
         }
     }
 

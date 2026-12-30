@@ -409,9 +409,15 @@ impl Attempts {
             *self = Self::default();
             return Response::Waiting;
         }
+        // [limit.wait] Another editor can show work or a fresh refusal while
+        // the continuation is waiting for a reply in the main conversation.
+        if view.agent_focus {
+            return Response::Waiting;
+        }
         let now = Instant::now();
-        let mut worked =
-            at_work(view.classification) || client.turn_activity() == SessionActivity::Working;
+        let mut worked = view.conversation_working()
+            || client.turn_activity() == SessionActivity::Working
+                && client.work_is_foreground(view);
         // A repaint can increment the epoch even when it restores the
         // original refusal. The log can still prove another failed turn.
         let mut refused = client.screen_digest != sent.digest
@@ -481,6 +487,7 @@ impl LivePty {
         };
         editor
             && !view.elsewhere
+            && !view.agent_focus
             && self.output_current()
             && !view.model_change
             && view.dialog.is_none()
@@ -575,6 +582,7 @@ impl LivePty {
             current()
                 && pty.turn_progress() == progress
                 && pty.turn_activity() == SessionActivity::Idle
+                && !view.agent_focus
                 && !at_work(view.classification)
                 && view.classification
                     != ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)

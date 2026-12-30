@@ -1257,7 +1257,13 @@ fn a_terminal_of_24_rows_shows_the_whole_list() {
     for cols in [54, 80, 156] {
         let mut screen = opened(sample::defaults(), true, cols, 24);
         let shown = text(&mut screen);
-        for words in ["Default effort", "Money,", "cents a day.", "Keep these"] {
+        for words in [
+            "vapor shepherd reclaim --dry-run",
+            "Default effort",
+            "Money,",
+            "cents a day.",
+            "Keep these",
+        ] {
             assert!(shown.contains(words), "{words} at {cols}\n{shown}");
         }
         keeps(&press(&mut screen, Code::Enter, 1_000));

@@ -391,8 +391,10 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         eprintln!("vapord: failed to settle sessions left over from before a restart: {err}");
     }
     if let Err(err) = state.recall_wrappers() {
+        crate::home::reclaim::missing_wrappers(&state);
         eprintln!("vapord: could not read back which sessions run: {err}");
     }
+    let reclaim = crate::spawn_background(crate::home::reclaim::run(state.clone()));
     let mission_supervisor = state.spawn_mission_supervisor();
     let landing_supervisor = state.spawn_landing_supervisor();
     let monitor_supervisor = state.spawn_monitor_supervisor();
@@ -494,6 +496,7 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     if let Some(sender) = telemetry_sender {
         sender.abort();
     }
+    reclaim.abort();
     disk_watch.abort();
     network_watch.abort();
     notification_clock.abort();

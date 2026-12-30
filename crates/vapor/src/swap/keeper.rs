@@ -351,6 +351,14 @@ impl LivePty {
         if touched && !pending.entered {
             return Ok(pending.give_up(self, TAKEN_OVER, now));
         }
+        // The open agent can be working or have the very same words in its editor.
+        // Wait for a fresh look at the conversation before accepting a turn or retrying Enter.
+        if view.agent_focus {
+            pending.empty = None;
+            pending.shown = None;
+            self.keeper = Some(pending);
+            return Ok(Update::Waiting);
+        }
         // Never miss a brief working frame between timed editor checks.
         let complete = self.screen.frame_complete() && self.screen.drawn_since_resize();
         let working = self.turn_activity() == SessionActivity::Working
@@ -368,6 +376,8 @@ impl LivePty {
                 .is_none();
         if sent
             && working
+            // A named job can keep the client busy without accepting this prompt.
+            && self.work_is_foreground(view)
             && complete
             && view.dialog.is_none()
             && is_limit_state(view.classification).is_none()

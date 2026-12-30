@@ -35,6 +35,8 @@ struct ReportedRecord {
     status: Status,
     modal_dialog: bool,
     named_question: bool,
+    // Supervision also treats errors and answered questions as idle.
+    claude_state: Option<ProgramStatus>,
 }
 
 impl ReportedRecord {
@@ -93,6 +95,7 @@ impl ReportedStatuses {
             status,
             modal_dialog,
             named_question,
+            claude_state: (report.app == "claude-code").then_some(report.state),
         });
     }
 
@@ -202,6 +205,40 @@ impl ReportedStatuses {
         self.records.iter().filter(beside).count() as u32
     }
 
+    pub(super) fn foreground_working(&self) -> bool {
+        self.records.iter().any(|record| {
+            record.id.is_none() && record.claude_state == Some(ProgramStatus::Working)
+        })
+    }
+
+    /// Claude Code explicitly finished its turn and only named jobs are working.
+    /// A missing or evicted report is not evidence that the turn finished.
+    pub(super) fn background_only(&self) -> bool {
+        let mut finished = false;
+        let mut running = false;
+        for record in &self.records {
+            match record.status.activity {
+                SessionActivity::NeedsYou => return false,
+                SessionActivity::Working => {
+                    if own(record.id.as_deref())
+                        || record.claude_state != Some(ProgramStatus::Working)
+                    {
+                        return false;
+                    }
+                    running = true;
+                }
+                SessionActivity::Idle if record.id.is_none() => {
+                    finished = matches!(
+                        record.claude_state,
+                        Some(ProgramStatus::Idle | ProgramStatus::Done)
+                    );
+                }
+                SessionActivity::Idle => {}
+            }
+        }
+        finished && running
+    }
+
     /// What the client says it does, once it has said anything.
     pub(super) fn activity(&self) -> Option<SessionActivity> {
         (!self.records.is_empty()).then(|| self.current().activity)
@@ -243,6 +280,40 @@ impl ReportedStatuses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [queue.unsure] [queue.changed]
+    #[test]
+    fn background_work_never_hides_a_question_or_an_unidentified_dialog() {
+        let report = |state, text: &str| {
+            let mut report = StatusReport::from_vapor(state, text);
+            report.app = "claude-code".into();
+            report
+        };
+        let mut pane = ReportedStatuses::default();
+        let mut job = report(ProgramStatus::Working, "Run tests");
+        job.id = Some("build".into());
+        pane.update(job);
+        assert!(!pane.background_only());
+        pane.update(report(ProgramStatus::Done, ""));
+        assert!(pane.background_only());
+
+        let mut question = report(ProgramStatus::Blocked, "Which build?");
+        question.id = Some("worker/1".into());
+        question.kind = Some(BlockedKind::Question);
+        pane.update(question.clone());
+        assert!(!pane.background_only());
+        let dialog = report(ProgramStatus::Blocked, "dialog open");
+        pane.update(dialog.clone());
+        assert_eq!(pane.current(), Status::from_report(&question));
+        assert!(!pane.background_only());
+        pane.clear(Some("worker"));
+        assert_eq!(pane.current(), Status::from_report(&dialog));
+        assert!(!pane.background_only());
+        pane.update(report(ProgramStatus::Done, ""));
+        assert!(pane.background_only());
+        pane.clear(Some("build"));
+        assert!(!pane.background_only());
+    }
 
     // [queue.unsure] [queue.changed]
     #[test]

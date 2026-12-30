@@ -1392,6 +1392,61 @@ fn only_the_workers_own_delivery_survives_a_restart_as_proof() {
     );
 }
 
+// [missions.recover] The client can accept Enter and answer after a stale frame.
+#[test]
+fn an_uncertain_enter_survives_restart_and_the_next_instruction() {
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.finish(&worker, "First page.");
+    bed.wait(30);
+    let tell = |text: &str| Act::Tell {
+        session: "w1".into(),
+        text: text.into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell("Publish once.")).unwrap();
+    bed.desk.look(bed.clock()).unwrap();
+    let pending = bed.worker(&id).tell.unwrap();
+    let put = vapor_store::landings::InboxPut {
+        id: &pending.key,
+        session: &worker,
+        wrapper_session: "wrapper",
+        text: &pending.text,
+        source: "mission",
+    };
+    let db = bed.db();
+    assert!(db.inbox_put(&put, bed.now()).unwrap());
+    assert_eq!(
+        db.inbox_claim("wrapper", bed.now()).unwrap().unwrap().0,
+        pending.key
+    );
+    assert!(
+        db.inbox_settle("wrapper", &pending.key, "unconfirmed", bed.now())
+            .unwrap()
+    );
+    drop(db);
+    bed.writes(&worker, &[], "Published once.");
+    bed.lose(&worker);
+    bed.restart();
+    bed.clients([says("Check the receipt.", bed.now() + DAY, json!([]))]);
+    bed.wait(180);
+    assert_eq!(bed.panes(), [worker]);
+    assert!(bed.worker(&id).tell.is_none());
+    assert_eq!(
+        bed.log(&id, EntryKind::Result).last().unwrap(),
+        "Published once."
+    );
+    assert_eq!(
+        bed.log(&id, EntryKind::Problem)
+            .iter()
+            .filter(|s| s.contains("confirm"))
+            .count(),
+        1
+    );
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell("Read the log.")).unwrap();
+    assert_eq!(bed.worker(&id).say.as_deref(), Some("Read the log."));
+}
+
 // [missions.stop]
 #[test]
 fn a_saved_message_is_checked_again_before_it_leaves_the_daemon() {
