@@ -481,6 +481,7 @@ impl LivePty {
         };
         editor
             && !view.elsewhere
+            && !view.agent_focus
             && self.output_current()
             && !view.model_change
             && view.dialog.is_none()
@@ -575,6 +576,7 @@ impl LivePty {
             current()
                 && pty.turn_progress() == progress
                 && pty.turn_activity() == SessionActivity::Idle
+                && !view.agent_focus
                 && !at_work(view.classification)
                 && view.classification
                     != ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog)

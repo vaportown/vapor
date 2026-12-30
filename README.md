@@ -130,7 +130,7 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 
 ### Choose a model and folder
 
-Press Tab for models, Shift+Tab for effort, and Up for earlier prompts. Each session keeps its own model, including in Antigravity.
+Press Tab for models, Shift+Tab for effort, and Up for earlier prompts. After you choose a model, press Enter or keep typing to return to your draft. Each session keeps its own model, including in Antigravity.
 
 Run `vapor` in your project folder. An empty prompt takes that folder. From your home folder, the prompt keeps the last one you used. Check the heading before sending. For a subscription, it shows the model, effort, and login. When that login has no room, Vapor can suggest another. For a connection, check the model and payer label. Press Tab to choose between them.
 
@@ -145,6 +145,8 @@ Type `@` to see available names. If the list includes Sol, max, and the folder `
 The same list finds files in that folder, and their paths stay in the prompt. A `/` at the start lists commands, such as `/model`, `/effort`, `/mission`, and `/resume`. Any other word after it goes to the client, so `/review` works as it does there.
 
 On a Mac with macOS 26 or later, press F2 and speak. Space pauses, Esc takes back what you said, and Enter starts the session after your last word. A program on your Mac [turns the sound into words](docs/voice.md).
+
+Drag over your prompt, or hold Shift and press the arrow keys, to select text. Ctrl+C copies it, Ctrl+X cuts it, and Ctrl+Y puts back what you cut or copied last. Every text input works this way.
 
 Press `?` to see the keys. A click or a tap works too. [The guide](https://vapor.town/docs) lists the names.
 
@@ -214,7 +216,7 @@ Vapor never uses a [connection](docs/connections.md) as a fallback. If the API o
 
 At a subscription limit, Vapor claims the login's free reset if at least a third of a week comes back and the next reset is more than a day away. Otherwise it moves the session to another login of the same client, soonest reset first. If none has room, Vapor claims a free reset there or tries another client. With nothing left, the session waits, shows which login is back first, and goes on by itself. You can [turn off claims or switching](docs/settings.md) separately. With switching off, the session waits for its own login. A session on a [separate login](docs/logins.md) stays there, too. OpenCode sessions stay with the model you chose.
 
-Claude Code can go on with paid credits once a login is full. Vapor stops that turn while no tool runs, and the session moves or waits. After that, only a message that you send yourself uses credits. No session moves by itself to a login that shows no limits, because that one can be billed per token, unless you have no other. A new session starts there only if you choose **New session** on its page under **Usage**, name its folder in the terminal, or have no other login of its client that is signed in. Claude Code's fast mode costs extra too. A session starts with it off, even if you left it on before. Type `/fast` to turn it on.
+Claude Code can go on with paid credits once a login is full. Vapor stops that turn while no tool runs, and the session moves or waits. After that, no turn goes on with credits until you press Enter in the conversation yourself. In an agent's transcript, Esc can stop the agent, so Vapor waits until you return to the main conversation. With a draft that you wrote during an answer, Vapor waits until Claude Code shows that the turn runs. No session moves by itself to a login that shows no limits, because that one can be billed per token, unless you have no other. A new session starts there only if you choose **New session** on its page under **Usage**, name its folder in the terminal, or have no other login of its client that is signed in. Claude Code's fast mode costs extra too. A session starts with it off, even if you left it on before. Type `/fast` to turn it on.
 
 A Claude Code or Codex session opens the same conversation on the next login of its client, in the folder or worktree where it works. A folder that you added with `/add-dir` or `--add-dir` goes along until you take it out. Vapor asks it to continue a turn that was cut off, then sends the messages that waited in Claude Code. Codex sends its waiting messages itself before the switch. While it holds one back, Vapor waits and tells you. Vapor types nothing after a finished answer. If the conversation doesn't open, or Codex refuses it there, and on every other switch, a new conversation starts in the same pane. Review its handoff before relying on context from the previous client. If you type a draft while the replacement starts, Vapor cancels the switch and leaves your text in the original session.
 

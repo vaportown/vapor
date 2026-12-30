@@ -18,15 +18,19 @@ use super::follow::KeptRows;
 use super::{CompletedTurn, MAX_PRIOR_TURNS, leaves_open, turn_id};
 use crate::claude::{
     AssistantMessage, BackgroundTracker, HELD_ROW, Inbox, arrived, extract_text_content,
-    main_record, parse_claude_turn, request_text, same_answer, strip_media_from_jsonl_line,
+    final_message, main_record, parse_claude_turn, request_text, same_answer,
+    strip_media_from_jsonl_line,
 };
 use crate::interrupted::{
     CONTINUE_PROMPT, WINDOW_MS, claude_failed, claude_refused, claude_transient,
     claude_turn_failure, record_ms,
 };
+use crate::stage::STOPPED;
 
 /// A kept row, and its number in the file.
 type Kept = (u64, Arc<str>);
+
+type Turn = Option<(Option<bool>, u64)>;
 
 /// More failures than any policy retries.
 const MAX_FAILURES: usize = 64;
@@ -67,6 +71,8 @@ pub(super) struct Fold {
     /// never ends, so no answer waits for them.
     left: HashSet<String>,
     inbox: Inbox,
+    /// Whether a turn runs, if the newest row about that can tell, and the time of that row.
+    turn: Turn,
 }
 
 /// The rows of `text` that a reader needs, in order. Nothing while the last row is unfinished.
@@ -107,7 +113,10 @@ impl KeptRows for Fold {
             Ok(row) if row.is_object() => self.observe(&row, line),
             Ok(_) => {}
             // Whatever a damaged row said, it came after the rows before it.
-            Err(_) => self.went_on(&json!({"type": "user"})),
+            Err(_) => {
+                self.went_on(&json!({"type": "user"}));
+                self.turn = None;
+            }
         }
     }
 
@@ -117,8 +126,9 @@ impl KeptRows for Fold {
             .filter(|job| !self.left.contains(&job.id))
             .collect();
         let waiting = self.inbox.waiting();
-        let held = (!jobs.is_empty() || !waiting.is_empty()).then(|| -> Kept {
-            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting});
+        let held = (self.rows > 0).then(|| -> Kept {
+            let row = json!({"type": HELD_ROW, "jobs": jobs, "waiting": waiting,
+                "turn": self.turn});
             (u64::MAX, row.to_string().into())
         });
         // Where one row is kept twice, the later copy is the fuller one.
@@ -151,11 +161,16 @@ impl Fold {
         self.inbox.observe(row);
         match row["type"].as_str() {
             Some("assistant") if main_record(row) => self.message(row, line),
-            Some("user" | "system") if is_note(row) => {}
+            Some("user" | "system") if is_note(row) => {
+                if row["subtype"] == "turn_duration" {
+                    self.turn = tells(row, Some(false));
+                }
+            }
             // While a limit stands, the client adds the result of a job without a request to
             // the model. It waits for the next one, like a message in the queue.
             Some("user") if arrived(row).is_some() => {
                 self.open = false;
+                self.turn = tells(row, None);
                 self.wait(row, "");
             }
             Some("user") => self.user(row, line),
@@ -166,14 +181,14 @@ impl Fold {
             }
             Some("attachment" | "system") => self.went_on(row),
             Some("queue-operation") => self.queue(row),
+            Some(HELD_ROW) => self.turn = held_turn(row),
             _ => {}
         }
     }
 
     /// One part of an answer, or the client's own record of a failed request.
     fn message(&mut self, row: &Value, line: &str) {
-        let failed = claude_failed(row) || row["message"]["model"] == "<synthetic>";
-        let kept = if failed {
+        let kept = if by_client(row) {
             self.keep_whole(line)
         } else {
             self.keep(row, true)
@@ -188,6 +203,9 @@ impl Fold {
             self.speaks = false;
         }
         self.open = true;
+        // A hook can send the model back to work after its last answer.
+        let goes_on = (!final_message(row)).then_some(true);
+        self.turn = tells(row, if by_client(row) { Some(false) } else { goes_on });
         self.last = None;
         self.waiting.clear();
         self.newest.push(kept.clone());
@@ -242,6 +260,13 @@ impl Fold {
         }
         let request = request_text(row);
         self.went_on(row);
+        // Until its first answer, a message can be taken back, and nothing says so.
+        let runs = match &request {
+            _ if !results.is_empty() => Some(true),
+            Some(text) if text.starts_with(STOPPED) => Some(false),
+            _ => None,
+        };
+        self.turn = tells(row, runs);
         if request.is_none() {
             if !results.is_empty() && record_ms(&row["timestamp"]).is_some() {
                 self.work.clone_from(&self.last);
@@ -369,6 +394,36 @@ pub(crate) fn answer_without_tool(rows: &str) -> Option<(u64, String)> {
         }
     }
     began.filter(|_| open.is_empty())
+}
+
+/// Whether the last turn broke off, at a failure or because somebody stopped it, and nothing has
+/// followed. `rows` are kept ones, where the client's notes on a turn that ended are gone.
+pub(super) fn broke_off(rows: &str) -> bool {
+    (rows.lines().rev())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["type"] != HELD_ROW)
+        .is_some_and(|row| {
+            by_client(&row) || request_text(&row).is_some_and(|text| text.starts_with(STOPPED))
+        })
+}
+
+/// What the kept `rows` say about whether a turn runs.
+pub(super) fn turn_runs(rows: &str) -> Turn {
+    held_turn(&serde_json::from_str(rows.lines().last()?).ok()?)
+}
+
+fn held_turn(held: &Value) -> Turn {
+    Some((held["turn"][0].as_bool(), held["turn"][1].as_u64()?))
+}
+
+/// What `row` tells of its turn. Without a time, it can be from any turn.
+fn tells(row: &Value, runs: Option<bool>) -> Turn {
+    Some((runs, record_ms(&row["timestamp"])?))
+}
+
+/// Whether the client wrote this message itself, such as a refusal, and no model did.
+fn by_client(row: &Value) -> bool {
+    claude_failed(row) || row["message"]["model"] == "<synthetic>"
 }
 
 /// The calls in this row that ask the person something, if there are any.
@@ -643,7 +698,8 @@ pub(super) mod tests {
     const NOTICE: &str = "<task-notification>\n<task-id>job1</task-id>\n<status>completed</status>\n</task-notification>";
 
     fn system(subtype: &str, content: &str) -> Value {
-        json!({"parentUuid": "p", "type": "system", "subtype": subtype, "content": content})
+        json!({"parentUuid": "p", "type": "system", "subtype": subtype, "timestamp": at(4),
+            "content": content})
     }
 
     fn queue(operation: &str, content: &str) -> Value {
@@ -802,6 +858,246 @@ pub(super) mod tests {
         for next in [&taken_back[0], &job[1], &job[2]] {
             let rows = [request("Build it."), server_error(), next.clone()];
             assert_eq!(claude_turn_failure(&text(&rows)), None, "{rows:?}");
+        }
+    }
+
+    /// A notice on the screen can be older than the turn that runs. The rows tell.
+    #[test]
+    fn a_turn_that_broke_off_is_the_last_word_until_something_follows_it() {
+        let notes = [
+            system("informational", "Set to continue at 6pm."),
+            system("turn_duration", ""),
+        ];
+        let news = [
+            queue("enqueue", NOTICE),
+            queue("dequeue", ""),
+            request(NOTICE),
+        ];
+        let says = |stop: Value| part("m", stop, json!({"type": "text", "text": "I look."}));
+        let step = [call("b", "Bash", json!({})), result("b", "ok", json!("ok"))];
+        let stopped = |what: &str| {
+            let text = format!("{STOPPED}{what}]");
+            let mut row = request("");
+            row["message"]["content"] = json!([{"type": "text", "text": text}]);
+            row
+        };
+        let first = [refusal()];
+        for (broke_off, after) in [
+            (true, vec![]),
+            (true, notes.to_vec()),
+            // The client asks again with the news, and the limit still stands.
+            (true, [&news[..], &[refusal()], &notes].concat()),
+            (true, [&news[..], &[server_error()]].concat()),
+            (
+                true,
+                [&news[..], &[says(Value::Null), stopped("")]].concat(),
+            ),
+            (
+                true,
+                [&news[..], &step, &[stopped(" for tool use")]].concat(),
+            ),
+            (false, [&notes[..], &news[..1]].concat()),
+            (false, news[..2].to_vec()),
+            (false, news.to_vec()),
+            (false, [&news[..], &[says(Value::Null)]].concat()),
+            (false, [&news[..], &step[..1]].concat()),
+            (false, [&news[..], &step].concat()),
+            (
+                false,
+                [&news[..], &[says(json!("end_turn"))], &notes[1..]].concat(),
+            ),
+            (false, [&[stopped("")], &news[..1]].concat()),
+            (false, vec![request("Go on.")]),
+        ] {
+            for agent_runs in [false, true] {
+                let started = json!({"agentId": "one", "status": "async_launched"});
+                let agent = [
+                    call("a", "Agent", json!({})),
+                    result("a", "started", started),
+                ];
+                let before = &agent[..if agent_runs { 2 } else { 0 }];
+                let rows = [&[request("Build it.")], before, &first, &after].concat();
+                let kept = compact(&text(&rows)).unwrap();
+                assert!(kept.contains(HELD_ROW) || !agent_runs, "{kept}");
+                assert_eq!(super::broke_off(&kept), broke_off, "{kept}");
+                let again = compact(&kept).unwrap();
+                assert_eq!(super::broke_off(&again), broke_off, "{again}");
+            }
+        }
+        for rows in [
+            &[][..],
+            &[request("Build it.")],
+            &[request("Build it."), answer("Built.")],
+        ] {
+            assert!(!super::broke_off(&compact(&text(rows)).unwrap_or_default()));
+        }
+    }
+
+    /// A turn can run while the screen hides it, and so can the agents that outlast it. Its rows
+    /// tell, but not after a message, which the person can take back, and not between the last
+    /// answer and the row that closes the turn. Claude Code writes no such row beside a teammate.
+    #[test]
+    fn a_turn_runs_until_the_client_says_that_it_ended() {
+        const RUNS: Option<bool> = Some(true);
+        const OVER: Option<bool> = Some(false);
+        let marked = |mark: &str, text: &str| {
+            let mut row = request(text);
+            row[mark] = json!(true);
+            row
+        };
+        let hook = |kind: &str| json!({"parentUuid": "p", "type": "attachment", "attachment": {"type": kind}});
+        let says = |stop: Value| [part("m", stop, json!({"type": "text", "text": "I look."}))];
+        let news = [
+            queue("enqueue", NOTICE),
+            queue("dequeue", ""),
+            request(NOTICE),
+        ];
+        let sent = [request("Go on.")];
+        let step = [call("b", "Bash", json!({})), result("b", "ok", json!("ok"))];
+        let works = [&sent[..], &step].concat();
+        let begins = says(Value::Null);
+        let last = [&works[..], &says(json!("end_turn"))].concat();
+        let ended = [system("turn_duration", "")];
+        let stopped = [request(&format!("{STOPPED}]"))];
+        let (limited, failed) = ([refusal()], [server_error()]);
+        // The client writes a last answer of its own, or marks one of the model as failed.
+        let (mut own, mut cut) = (says(json!("stop_sequence")), says(Value::Null));
+        own[0]["message"]["model"] = json!("<synthetic>");
+        cut[0]["isApiErrorMessage"] = json!(true);
+        let hook_ran = [system("stop_hook_summary", "")];
+        let feedback = [marked("isMeta", "Stop hook feedback:\n[check]: Not yet.")];
+        let caveat = [marked("isMeta", "<local-command-caveat>The person ran it.")];
+        let compacted = [
+            system("compact_boundary", "Conversation compacted"),
+            hook("date"),
+            marked("isCompactSummary", "They want a parser."),
+            hook("skill_listing"),
+        ];
+        // It comes by itself, in a row like that of a message from the person.
+        let mate = [request(
+            "Another Claude session sent a message:\n<teammate-message>Done.</teammate-message>",
+        )];
+        let mut after = vec![
+            (OVER, vec![]),
+            // The first answer comes in, or the person took the message back.
+            (None, vec![&sent[..]]),
+            (RUNS, vec![&sent, &begins]),
+            (RUNS, vec![&sent, &step[..1]]),
+            // The next answer comes in, or it waits for its agents.
+            (RUNS, vec![&works]),
+            (RUNS, vec![&works, &compacted]),
+            // The client goes on by itself, unless the limit stands.
+            (None, vec![&news]),
+            (RUNS, vec![&news, &begins]),
+            // A hook can send the model back to work after its last answer.
+            (None, vec![&last]),
+            (None, vec![&last, &feedback, &hook_ran]),
+            (RUNS, vec![&last, &feedback, &hook_ran, &begins]),
+            (OVER, vec![&last, &ended]),
+            // A teammate goes on, so the client doesn't close the turn.
+            (None, vec![&last, &mate]),
+            (RUNS, vec![&last, &mate, &begins]),
+            // Somebody stopped it, or it failed.
+            (OVER, vec![&works, &stopped]),
+            (None, vec![&works, &stopped, &last]),
+            (OVER, vec![&sent, &begins, &stopped]),
+            (OVER, vec![&works, &limited]),
+            (OVER, vec![&works, &limited, &ended]),
+            (OVER, vec![&works, &failed]),
+            (OVER, vec![&works, &own]),
+            (OVER, vec![&works, &cut]),
+            // A message waits in the client.
+            (RUNS, vec![&works, &news[..1]]),
+            (OVER, vec![&last, &ended, &news[..1]]),
+        ];
+        let hooks = [
+            "hook_success",
+            "hook_non_blocking_error",
+            "hook_blocking_error",
+            "hook_stopped_continuation",
+        ]
+        .map(|kind| [hook(kind)]);
+        for hook in &hooks {
+            after.push((None, vec![&last, hook, &hook_ran]));
+            after.push((OVER, vec![&last, hook, &hook_ran, &ended]));
+            after.push((OVER, vec![&works, hook, &ended]));
+        }
+        // What the person runs in the client. Only an answer shows that the model was asked, too.
+        let ran = |text: &str| [&caveat[..], &[request(text)]].concat();
+        let shell = [
+            ran("<bash-input>ls</bash-input>"),
+            vec![request(
+                "<bash-stdout>a</bash-stdout><bash-stderr></bash-stderr>",
+            )],
+        ]
+        .concat();
+        let login = ran("<command-name>/login</command-name>");
+        let compact_now = ran("<command-name>/compact</command-name>");
+        let refused = [system("informational", "Blocked by hook: No.")];
+        after.extend([
+            (None, vec![&shell[..]]),
+            (None, vec![&login]),
+            (OVER, vec![&compacted, &compact_now]),
+            (OVER, vec![&refused]),
+        ]);
+
+        let started = json!({"agentId": "one", "status": "async_launched"});
+        let agent = [
+            call("a", "Agent", json!({})),
+            result("a", "started", started),
+        ];
+        let mut cases = Vec::new();
+        for agent in [&agent[..], &[]] {
+            let built = [&[request("Build it.")], agent, &[answer("Built.")], &ended].concat();
+            for (runs, then) in &after {
+                cases.push((*runs, [&built[..], &then.concat()].concat()));
+            }
+        }
+        // `/clear` begins a new file.
+        let clear = ran("<command-name>/clear</command-name>");
+        cases.extend([
+            (None, vec![]),
+            (None, clear.clone()),
+            (None, [&hooks[0][..], &clear].concat()),
+            (None, sent.to_vec()),
+            (RUNS, works.clone()),
+            (None, last.clone()),
+            (None, [&last[..], &hooks[0]].concat()),
+            (RUNS, [&last[..], &feedback, &begins].concat()),
+            (OVER, [&last[..], &ended].concat()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conversation.jsonl");
+        for (runs, rows) in cases {
+            for (runs, torn) in [(runs, ""), (None, "{\"type\":\"user\n")] {
+                let rows = text(&rows) + torn;
+                std::fs::write(&path, &rows).unwrap();
+                let tail = read_turn_tail(ProviderKind::Claude, &path).unwrap();
+                let said = tail.turn_runs();
+                assert_eq!(said.and_then(|(runs, _)| runs), runs, "{rows}");
+                let kept = compact(tail.records()).unwrap_or_default();
+                assert_eq!(super::turn_runs(&kept), said, "{rows}");
+            }
+        }
+        // With the time of the newest row about it. A row without one can be from any time.
+        let (mut timeless, mut later) = (ended[0].clone(), feedback[0].clone());
+        timeless["timestamp"].take();
+        later["timestamp"] = json!(at(5));
+        for (said, rows) in [
+            (Some((None, 0)), &sent.to_vec()),
+            (Some((RUNS, 1)), &[&sent[..], &begins].concat()),
+            (Some((RUNS, 2)), &works),
+            (Some((RUNS, 2)), &[&works[..], &[later]].concat()),
+            (Some((None, 1)), &last),
+            (Some((None, 0)), &[&works[..], &news].concat()),
+            (Some((OVER, 0)), &[&works[..], &stopped].concat()),
+            (Some((OVER, 3)), &[&works[..], &limited].concat()),
+            (Some((OVER, 4)), &[&last[..], &ended].concat()),
+            (None, &[&last[..], &[timeless]].concat()),
+        ] {
+            let said = said.map(|(runs, second)| (runs, record_ms(&json!(at(second))).unwrap()));
+            let kept = compact(&text(rows)).unwrap();
+            assert_eq!(super::turn_runs(&kept), said, "{kept}");
         }
     }
 

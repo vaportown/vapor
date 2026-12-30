@@ -135,6 +135,8 @@ pub struct Row {
     pub start: u16,
     /// The column of the text cursor.
     pub cursor: Option<u16>,
+    /// The columns of selected text. In the row with the cursor, it stands in for the cursor.
+    pub selected: Option<Range<u16>>,
     pub marked: bool,
     pub edge: Option<char>,
     pub tap: Option<Tap>,
@@ -317,6 +319,7 @@ impl Frame {
         let quiet = |line: Line| Line {
             marked: detail && line.marked,
             cursor: None,
+            selected: None,
             ..line
         };
         let asks = lines.iter().filter(|line| line.asks).count();
@@ -603,6 +606,10 @@ fn fit(which: Which, line: Line, margins: Margins) -> Row {
         metadata,
         start,
         cursor: line.cursor.map(|c| start.saturating_add(c).min(last)),
+        selected: line.selected.map(|cells| {
+            let at = |cell: u16| start.saturating_add(cell).min(margins.end());
+            at(cells.start)..at(cells.end)
+        }),
         marked: line.marked,
         edge: line.edge,
         tap: line.tap,

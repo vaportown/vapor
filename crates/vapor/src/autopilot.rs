@@ -2132,7 +2132,7 @@ pub const INBOX_STALE: &str = "stale";
 /// Outcome of a message longer than the inline typing limit; nothing of it was typed.
 pub const INBOX_TOO_LONG: &str = InboxSettle::TOO_LONG;
 /// The wrapper wrote to the client but could not confirm delivery.
-pub const INBOX_UNCONFIRMED: &str = "unconfirmed";
+pub const INBOX_UNCONFIRMED: &str = InboxSettle::UNCONFIRMED;
 /// What another Vapor can say about a message. Any other word counts as unconfirmed.
 const INBOX_OUTCOMES: [&str; 9] = [
     InboxSettle::SENT,
@@ -2156,12 +2156,7 @@ fn mission_prompt(id: &str) -> bool {
 // can start a turn before the client redraws the editor. Only the older
 // effect keys use the refusal policy in untyped_on_exit.
 fn single_enter(id: &str) -> bool {
-    mission_prompt(id)
-        || id.starts_with("monitor/")
-        || id
-            .strip_prefix("mission/")
-            .and_then(|tail| tail.split_once('/'))
-            .is_some_and(|(mission, number)| !mission.is_empty() && number.parse::<u64>().is_ok())
+    mission_prompt(id) || id.starts_with("monitor/") || InboxMessage::is_worker_instruction(id)
 }
 
 /// Only an untyped Mission prompt is safe to refuse when the session ends.
@@ -2227,6 +2222,15 @@ struct InboxTyping {
 }
 
 impl InboxTyping {
+    // A refused write restores the Enter count. A partial write cannot.
+    fn interrupted(&self, before_enter: &'static str) -> &'static str {
+        if self.enters > 0 && InboxMessage::is_worker_instruction(&self.message.id) {
+            INBOX_UNCONFIRMED
+        } else {
+            before_enter
+        }
+    }
+
     fn started(&self, now: Instant) -> InboxStep {
         InboxStep::Started {
             retry_at: Some((now + self.grace).min(self.settle_by)),
@@ -2551,7 +2555,8 @@ impl Inbox {
         if self.unconfirmed.take().is_some()
             && let Some(typing) = self.typing.take()
         {
-            self.settle(typing.message.id, INBOX_WRITE_FAILED);
+            let outcome = typing.interrupted(INBOX_WRITE_FAILED);
+            self.settle(typing.message.id, outcome);
         }
     }
 
@@ -2598,10 +2603,11 @@ impl Inbox {
         self.unconfirmed = None;
         self.idle_since = None;
         if let Some(typing) = self.typing.take() {
-            let outcome = if single_enter(&typing.message.id) {
+            let id = &typing.message.id;
+            let outcome = if mission_prompt(id) || id.starts_with("monitor/") {
                 INBOX_UNCONFIRMED
             } else {
-                INBOX_SESSION_ENDED
+                typing.interrupted(INBOX_SESSION_ENDED)
             };
             self.settle(typing.message.id, outcome);
         }
@@ -2615,7 +2621,8 @@ impl Inbox {
         self.unconfirmed = None;
         self.idle_since = None;
         if let Some(typing) = self.typing.take() {
-            self.settle(typing.message.id, INBOX_STALE);
+            let outcome = typing.interrupted(INBOX_STALE);
+            self.settle(typing.message.id, outcome);
         }
         while let Some(message) = self.waiting.pop_front() {
             self.settle(message.id, INBOX_STALE);
@@ -6553,11 +6560,54 @@ mod tests {
         assert!(!single_enter("mission/m-12345678/weaker"));
         assert!(!single_enter("mission//1"));
         assert!(!single_enter("mission/m-12345678/1/2"));
+        assert!(!single_enter("mission/m-12345678/+2"));
     }
 
     #[test]
     fn a_monitor_wake_gets_one_enter_even_if_the_receiver_has_not_redrawn() {
         check_one_enter("monitor/timer/1");
+    }
+
+    #[test]
+    fn a_worker_replaced_before_enter_was_not_submitted() {
+        let id = "mission/m-12345678/1";
+        let mut inbox = Inbox::new(Pace::default());
+        inbox.offer(message(id, "Check lint failed."));
+        let start = Instant::now();
+        assert_eq!(
+            blind(&mut inbox, quiet(start, Duration::ZERO)),
+            InboxAction::Nothing
+        );
+        assert!(matches!(
+            blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+            InboxAction::Type(_)
+        ));
+        inbox.client_replaced();
+        assert_eq!(inbox.session_ended(), [(id.into(), INBOX_SESSION_ENDED)]);
+    }
+
+    #[test]
+    fn a_worker_interrupted_during_enter_has_an_uncertain_receipt() {
+        for interrupt in [Inbox::write_failed, Inbox::conversation_reset] {
+            let id = "mission/m-12345678/1";
+            let mut inbox = Inbox::new(Pace::default());
+            inbox.offer(message(id, "Check lint failed."));
+            let start = Instant::now();
+            assert_eq!(
+                blind(&mut inbox, quiet(start, Duration::ZERO)),
+                InboxAction::Nothing
+            );
+            assert!(matches!(
+                blind(&mut inbox, quiet(start, IDLE_SETTLE)),
+                InboxAction::Type(_)
+            ));
+            assert_eq!(
+                step(&mut inbox, drafted(start, IDLE_SETTLE + ENTER_DELAY), true),
+                enter()
+            );
+            interrupt(&mut inbox);
+            assert_eq!(inbox.session_ended(), [(id.into(), INBOX_UNCONFIRMED)]);
+        }
     }
 
     fn check_one_enter(id: &str) {

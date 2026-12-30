@@ -1817,7 +1817,7 @@ impl VaporStore {
                 ],
             )?;
             if changed > 0 {
-                if outcome == InboxSettle::SENT {
+                if matches!(outcome, InboxSettle::SENT | InboxSettle::UNCONFIRMED) {
                     crate::missions::tell_changed(conn, id)?;
                 }
                 conn.execute(
@@ -1854,11 +1854,29 @@ impl VaporStore {
         let mut guard = self.lock();
         let host = self.device_hex16();
         let changed = guard.conn.with_tx(|conn| {
+            // [missions.recover] A reset can overtake a receipt on its way to
+            // the daemon. Even an expired claim may have submitted the text.
+            let attempts = conn.query_cached(
+                "SELECT id FROM session_inbox WHERE wrapper_session = ?1
+                 AND state IN ('queued', 'claimed') AND source = 'mission'
+                 AND claimed_at IS NOT NULL",
+                &[wrapper_session.into()],
+            )?;
             let retired = conn.execute(
                 "UPDATE session_inbox SET state = 'failed', outcome = ?2, settled_at = ?3, \
                  carrier = NULL WHERE wrapper_session = ?1 AND state IN ('queued', 'claimed')",
                 &[wrapper_session.into(), INBOX_STALE.into(), now.into()],
             )?;
+            for row in &attempts {
+                let id = row.text(0);
+                if InboxMessage::is_worker_instruction(id) {
+                    conn.execute_cached(
+                        "UPDATE session_inbox SET outcome = ?2 WHERE id = ?1",
+                        &[id.into(), InboxSettle::UNCONFIRMED.into()],
+                    )?;
+                    crate::missions::tell_changed(conn, id)?;
+                }
+            }
             conn.execute(
                 "DELETE FROM landing_wait_messages WHERE wrapper_session = ?1 OR session = ?2",
                 &[wrapper_session.into(), opt_text(session_record)],
