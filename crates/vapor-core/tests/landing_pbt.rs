@@ -479,6 +479,7 @@ proptest! {
                                 prop_assert_eq!(&state.head_sha, sha);
                                 prop_assert_eq!(state.phase, LandingPhase::Checking);
                                 prop_assert!(state.required_ready && !state.merge && !known.held);
+                                prop_assert!(!known.conflict);
                                 prop_assert!(matches!(state.detail.as_str(), "checks passed" | "draft"));
                             }
                             Some(Line::Failed { sha }) => {
@@ -516,6 +517,7 @@ proptest! {
                                 prop_assert_eq!(&state.head_sha, sha);
                                 if state.merge_missing() && !state.timed_out() {
                                     prop_assert!(state.merge && state.required_ready && !known.held);
+                                    prop_assert!(!known.conflict);
                                     prop_assert_eq!(&state.detail, vapor_core::landing::MERGE_MISSING);
                                 }
                             }

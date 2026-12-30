@@ -1133,6 +1133,57 @@ async fn a_conflict_line_waits_until_github_answers_again() {
     }
 }
 
+// [land.commit] GitHub's merge queue can take the pull request before a session reads that
+// it conflicted. The session reads that line only if the branch conflicts afterwards too.
+#[tokio::test]
+async fn a_conflict_line_waits_while_a_merge_queue_holds_the_pull_request() {
+    for (base, conflicts) in [("main", true), ("main", false), ("release", true)] {
+        let mut world = World::new("queued-conflict").await;
+        world.session("w1").await;
+        world.land("w1").await;
+        world.review("w1", SHA_A, "main").await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        world.tick().await;
+        assert_eq!(world.forge.merges().len(), 1);
+        let answer = |world: &World, queued, conflicting| {
+            world.forge.set(|a| {
+                let pr = a.pr.as_mut().unwrap();
+                pr.base_ref = base.into();
+                (pr.in_merge_queue, pr.conflicting) = (queued, Some(conflicting));
+            });
+        };
+        let conflict = async |world: &World| {
+            let mut told = false;
+            while let Some((key, text)) = world.claim("w1").await {
+                world.settle("w1", &key, "sent").await;
+                told |= text.contains("has merge conflicts");
+            }
+            told
+        };
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().conflicting = Some(true));
+        world.tick().await;
+
+        // Vapor withdraws its request, because the session only watches or the base moved.
+        // The poll that finds a new base does no more than that.
+        answer(&world, true, false);
+        if base == "main" {
+            world.register("w1", false).await;
+        }
+        world.tick().await;
+        for _ in 0..3 {
+            world.tick().await;
+            assert!(!conflict(&world).await, "{base}");
+        }
+
+        answer(&world, false, conflicts);
+        world.tick().await;
+        world.tick().await;
+        assert_eq!(conflict(&world).await, conflicts, "{base}");
+    }
+}
+
 // [land.commit] Without a failed check, a poll reads the pull request twice. The base can
 // move in between, and GitHub then has no answer yet for the second read.
 #[tokio::test]

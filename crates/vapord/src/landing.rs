@@ -3946,9 +3946,7 @@ impl DaemonState {
             db.landing_queue_published(&row.id, &warning)?;
         }
         if state.detail != MERGE_QUEUE_WARNING {
-            state.phase = LandingPhase::Merging;
-            state.detail = MERGE_QUEUE_WARNING.into();
-            state.in_merge_queue = true;
+            state.wait_in_queue();
             state.merge = row.merge;
             self.publish_landing(row, &state).await;
             self.save_landing(db, row, &state, now, 0, &[])?;
@@ -5009,15 +5007,18 @@ mod tests {
         assert!(with("isDraft", true.into()).unwrap().draft);
         // No answer yet is not an answer that the branch merges.
         assert_eq!(open.conflicting, None);
-        for (key, answer, conflicting) in [
-            ("mergeable", "CONFLICTING", Some(true)),
-            ("mergeStateStatus", "DIRTY", Some(true)),
-            ("mergeable", "MERGEABLE", Some(false)),
-            ("mergeable", "UNKNOWN", None),
-            ("mergeStateStatus", "UNKNOWN", None),
+        for (mergeable, status, conflicting) in [
+            ("CONFLICTING", "UNKNOWN", Some(true)),
+            ("UNKNOWN", "DIRTY", Some(true)),
+            ("MERGEABLE", "DIRTY", Some(true)),
+            ("MERGEABLE", "UNKNOWN", Some(false)),
+            ("UNKNOWN", "UNKNOWN", None),
         ] {
-            let view = with(key, answer.into()).unwrap();
-            assert_eq!(view.conflicting, conflicting, "{key} {answer}");
+            let mut value: Value = serde_json::from_str(PR_OPEN).unwrap();
+            value["mergeable"] = mergeable.into();
+            value["mergeStateStatus"] = status.into();
+            let view = parse_pr(&value.to_string(), 20).unwrap();
+            assert_eq!(view.conflicting, conflicting, "{mergeable} {status}");
         }
         for text in ["", "{", "[]", "HTTP 401: Bad credentials"] {
             assert!(parse_pr(text, 20).is_err(), "{text}");

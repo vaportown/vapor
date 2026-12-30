@@ -485,8 +485,9 @@ pub enum LandingNow<'a> {
 /// before the merge is stale. A refused merge names the head commit of a
 /// landing that is `checking`, or that ended on it when 24 hours passed. A
 /// conflict names the head commit too, and was GitHub's last answer on it.
-/// While GitHub works out again whether the branch merges, a line that names
-/// the conflict waits. Every other line was sent by a step the state records.
+/// While GitHub works out again whether the branch merges, or holds it in a merge
+/// queue, a line that names the conflict waits. Every other line was sent by a
+/// step the state records.
 /// Of the lines that are true, only the newest is typed: a merge says more than
 /// a refused merge before it, and a failure after the merge says more than the
 /// merge. A failure on the merged commit is the exception: the merge does not
@@ -998,7 +999,7 @@ impl LandingState {
     }
 
     /// Whether the landing keeps a conflict that the latest poll did not confirm, since
-    /// GitHub works out again whether the branch merges.
+    /// GitHub works out again whether the branch merges or holds it in a merge queue.
     #[must_use]
     pub fn conflict_unsettled(&self) -> bool {
         self.conflict_unsettled
@@ -1242,8 +1243,21 @@ impl LandingState {
         {
             self.merge_attempts = self.merge_attempts.max(1);
             self.phase = LandingPhase::Merging;
+            self.conflicting = Some(self.conflict_known());
             self.detail.clear();
         }
+    }
+
+    /// [land.commit] GitHub's merge queue holds a pull request whose merge the daemon
+    /// withdraws, so the landing waits until it leaves. A conflict known from before it
+    /// entered waits for the next poll.
+    pub fn wait_in_queue(&mut self) {
+        let conflicting = self.conflict_known();
+        self.conflicting = Some(conflicting);
+        self.conflict_unsettled = conflicting;
+        self.phase = LandingPhase::Merging;
+        self.detail = MERGE_QUEUE_WARNING.to_owned();
+        self.in_merge_queue = true;
     }
 
     fn poll(
@@ -5175,6 +5189,37 @@ mod tests {
         }
     }
 
+    // [land.commit] The daemon can ask for the merge again, find the request it lost in a
+    // crash, or find the pull request in a merge queue. None of them answers whether the
+    // branch merges.
+    #[test]
+    fn a_conflict_outlasts_a_new_request_and_a_merge_queue() {
+        use LineFate::{Stale, Type, Wait};
+        let passed = [check("build", Bucket::Pass)];
+        let changes: [(fn(&mut LandingState), LineFate); 3] = [
+            (LandingState::retry_merge, Type),
+            (|s| s.recover_merge_attempt(A, "main", 1_020), Type),
+            (LandingState::wait_in_queue, Wait),
+        ];
+        for (at, (change, fate)) in changes.into_iter().enumerate() {
+            for alone in [false, true] {
+                let mut s = new();
+                go(&mut s, answer(Some(true), &passed), 1_010);
+                if alone {
+                    s = in_detail_alone(&s, CONFLICTING);
+                }
+                change(&mut s);
+                assert_eq!(conflict_line(&s), fate, "{at} {alone}");
+                assert!(go(&mut s, answer(None, &passed), 1_030).is_empty());
+                assert_eq!(conflict_line(&s), Wait, "{at} {alone}");
+                assert!(go(&mut s, answer(Some(true), &passed), 1_050).is_empty());
+                assert_eq!(conflict_line(&s), Type, "{at} {alone}");
+                go(&mut s, answer(Some(false), &passed), 1_070);
+                assert_eq!(conflict_line(&s), Stale, "{at} {alone}");
+            }
+        }
+    }
+
     // [land.commit] A watch that ends after 24 hours reports the conflict it last knew.
     #[test]
     fn a_watch_that_times_out_drops_a_conflict_only_if_the_branch_merges() {
@@ -5193,25 +5238,28 @@ mod tests {
         }
     }
 
-    // [land.commit] An earlier daemon recorded a conflict in the detail alone.
+    /// The state as an earlier daemon stored it, which recorded a conflict in the detail
+    /// alone.
+    fn in_detail_alone(state: &LandingState, detail: &str) -> LandingState {
+        let mut stored = serde_json::to_value(state).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        assert!(fields.remove("conflicting").is_some());
+        assert!(fields.remove("conflict_unsettled").is_some());
+        fields["detail"] = detail.into();
+        serde_json::from_value(stored).unwrap()
+    }
+
+    // [land.commit]
     #[test]
     fn a_conflict_that_an_earlier_daemon_stored_stands_too() {
         use LineFate::{Stale, Type, Wait};
-        let earlier = |state: &LandingState, detail: &str| {
-            let mut stored = serde_json::to_value(state).unwrap();
-            let fields = stored.as_object_mut().unwrap();
-            assert!(fields.remove("conflicting").is_some());
-            assert!(fields.remove("conflict_unsettled").is_some());
-            fields["detail"] = detail.into();
-            serde_json::from_value::<LandingState>(stored).unwrap()
-        };
         let mut first = new();
         go(&mut first, answer(Some(true), &[]), 1_010);
         for detail in [
             CONFLICTING,
             "has merge conflicts; no live session to message",
         ] {
-            let mut s = earlier(&first, detail);
+            let mut s = in_detail_alone(&first, detail);
             assert_eq!(conflict_line(&s), Type);
             assert!(go(&mut s, answer(None, &[]), 1_010 + NO_CHECKS_SECS).is_empty());
             assert_eq!((s.detail.as_str(), conflict_line(&s)), (CONFLICTING, Wait));
@@ -5228,7 +5276,7 @@ mod tests {
         assert_eq!(conflict_line(&s), Wait);
 
         go(&mut first, Observation::ForgeError, 1_001 + MAX_AGE_SECS);
-        assert_eq!(conflict_line(&earlier(&first, TIMED_OUT)), Type);
+        assert_eq!(conflict_line(&in_detail_alone(&first, TIMED_OUT)), Type);
 
         // The line about a passed retry names the conflict too.
         let mut s = new();
@@ -5242,7 +5290,7 @@ mod tests {
         let [Effect::Notify { key, .. }] = &told[..] else {
             panic!("{told:?}");
         };
-        let mut s = earlier(&s, RERUN_CONFLICT);
+        let mut s = in_detail_alone(&s, RERUN_CONFLICT);
         assert!(go(&mut s, answer(None, &passed), 1_050).is_empty());
         assert_eq!(s.detail, RERUN_CONFLICT);
         assert_eq!(judge_lines(&[key], LandingNow::Stored(&s)), [Wait]);
