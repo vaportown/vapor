@@ -199,6 +199,9 @@ fn write_models(
         result.matches.len(),
         if result.matches.len() == 1 { "" } else { "es" }
     )?;
+    if let Some(notice) = result.exact_notice {
+        writeln!(output, "{notice}")?;
+    }
     for item in &result.matches {
         writeln!(
             output,
@@ -248,7 +251,7 @@ pub(super) fn choose_model(
     let mut offset = 0usize;
 
     loop {
-        let (items, hidden): (Vec<RankedOffer<'_>>, usize) = if !searching && query.is_empty() {
+        let (items, hidden) = if !searching && query.is_empty() {
             (curated.clone(), 0)
         } else {
             let filter = SearchFilter {
@@ -258,6 +261,13 @@ pub(super) fn choose_model(
                 ..SearchFilter::default()
             };
             let res = filter.search(catalog, signals);
+            if let Some(notice) = res.exact_notice {
+                eprintln!("{notice}");
+            }
+            // A typed ID goes straight to the price review, after the same filters as search.
+            if let Some(exact) = res.matches.iter().find(|item| item.offer.id == query) {
+                return Ok(Some(exact.offer.id.clone()));
+            }
             (res.matches, res.hidden_by_defaults)
         };
 
@@ -344,9 +354,6 @@ pub(super) fn choose_model(
                     && let Some(choice) = visible.get(index)
                 {
                     return Ok(Some(choice.offer.id.clone()));
-                }
-                if let Some(exact) = catalog.get(text) {
-                    return Ok(Some(exact.id.clone()));
                 }
                 searching = true;
                 query = text.to_owned();
@@ -534,6 +541,7 @@ impl openrouter::Catalog for Models {
         openrouter::Matches {
             models,
             hidden: results.hidden_by_defaults,
+            exact_notice: results.exact_notice,
         }
     }
 }
