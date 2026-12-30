@@ -103,6 +103,15 @@ fn check(name: &str, bucket: Bucket) -> Check {
     }
 }
 
+/// A check of an app. It has no log.
+fn app(name: &str, bucket: Bucket) -> Check {
+    Check {
+        workflow: String::new(),
+        link: "https://ci.example/build/7".into(),
+        ..check(name, bucket)
+    }
+}
+
 impl FakeForge {
     /// An open pull request at `SHA_A` whose one required check still runs.
     fn new() -> Arc<Self> {
@@ -1021,6 +1030,106 @@ async fn a_rerun_wakes_the_original_watcher_after_a_restart() {
     assert_eq!(world.claim("w1").await, None);
     assert_eq!(world.phase(&record).0, LandingPhase::Failed);
     assert!(world.forge.merges().is_empty());
+}
+
+// [land.commit] A check that asks for action can pass on the same commit, after an
+// approval for example. The merge the person asked for goes ahead then.
+#[tokio::test]
+async fn a_check_that_asks_for_action_holds_the_merge_until_it_passes() {
+    let mut world = World::on_disk("asks-for-action").await;
+    let record = world.session("w1").await;
+    world.land("w1").await;
+    let checks = |dco, required| Ok(vec![app("DCO", dco), check("Required", required)]);
+    let asks = Bucket::ActionRequired;
+    world
+        .forge
+        .set(|a| a.checks = checks(asks, Bucket::Pending));
+    world.tick().await;
+    let (key, text) = world.claim("w1").await.expect("DCO asks for action");
+    assert!(
+        text.starts_with(
+            "The check DCO asks for action on pull request vaportown/vapor#84 at commit aaaaaaa. "
+        ),
+        "{text}"
+    );
+    assert!(text.contains("leave that to a maintainer"), "{text}");
+    world.settle("w1", &key, "sent").await;
+
+    // Neither another poll nor a daemon that started again repeats the line.
+    let now = world.now;
+    let mut world = world.restart().await;
+    world.now = now;
+    world.forge.set(|a| a.checks = checks(asks, Bucket::Pass));
+    world.tick().await;
+    world.tick().await;
+    assert_eq!(world.claim("w1").await, None);
+    let detail = "action requested by DCO".to_owned();
+    assert_eq!(world.phase(&record), (LandingPhase::Checking, detail));
+    assert!(world.forge.merges().is_empty());
+
+    world
+        .forge
+        .set(|a| a.checks = checks(Bucket::Pass, Bucket::Pass));
+    world.tick().await;
+    assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
+}
+
+// [land.commit] A check can run again before a busy session reads the request, and a check
+// that asks once more is no news.
+#[tokio::test]
+async fn a_request_for_action_waits_while_its_check_runs_again() {
+    let mut world = World::new("asks-again").await;
+    let _record = world.session("w1").await;
+    world.register("w1", false).await;
+    for bucket in [Bucket::ActionRequired, Bucket::Pending] {
+        world.forge.set(|a| a.checks = Ok(vec![app("DCO", bucket)]));
+        world.tick().await;
+    }
+    assert_eq!(world.claim("w1").await, None);
+    let asks = Bucket::ActionRequired;
+    world.forge.set(|a| a.checks = Ok(vec![app("DCO", asks)]));
+    world.tick().await;
+    let (_, text) = world.claim("w1").await.expect("DCO asks once more");
+    assert!(
+        text.starts_with("The check DCO asks for action on "),
+        "{text}"
+    );
+}
+
+// [land.commit] A maintainer can leave an approval open for days. A session that was busy
+// reads what asks for action and the log of what failed meanwhile.
+#[tokio::test]
+async fn a_failure_beside_a_check_that_asks_for_action_comes_with_its_log() {
+    let mut world = World::new("beside-a-request").await;
+    world.forge.set(|a| a.log = Ok("the log\n".into()));
+    let record = world.session("w1").await;
+    world.register("w1", false).await;
+    let asks = Bucket::ActionRequired;
+    let checks = |travis, lint| {
+        Ok(vec![
+            app("Cloud Build", asks),
+            app("DCO", asks),
+            app("Travis CI", travis),
+            check("lint", lint),
+        ])
+    };
+    // The line names what asks for action when the session reads it.
+    for (travis, lint) in [(asks, Bucket::Pending), (Bucket::Pass, Bucket::Fail)] {
+        world.forge.set(|a| a.checks = checks(travis, lint));
+        world.tick().await;
+    }
+    for part in [
+        "The checks Cloud-Build and DCO ask for action on pull request vaportown/vapor#84 at commit aaaaaaa. ",
+        "The check lint failed on pull request vaportown/vapor#84 at commit aaaaaaa. The end of its log is in ",
+    ] {
+        let (key, text) = world.claim("w1").await.expect("a line for each");
+        assert!(text.starts_with(part), "{text}");
+        world.settle("w1", &key, "sent").await;
+    }
+    world.tick().await;
+    assert_eq!(world.claim("w1").await, None);
+    let detail = "lint failed".to_owned();
+    assert_eq!(world.phase(&record), (LandingPhase::Failed, detail));
 }
 
 #[tokio::test]

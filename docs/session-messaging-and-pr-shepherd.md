@@ -31,9 +31,9 @@ Use `--external` for work in another project. Inside Vapor, `track` picks up the
 <a id="background-supervisor-and-ground-truth-revival"></a>
 ### How Vapor handles an update
 
-By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, new feedback from a reviewer, then inactivity.
+By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, a check that asks for action, a workflow that GitHub holds, new feedback from a reviewer, then inactivity.
 
-- **Session running.** Conflicts, failed checks, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw` in Codex or Antigravity. In Claude Code it waits for a main prompt too. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
+- **Session running.** Conflicts, failed checks, requests for action, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw` in Codex or Antigravity. In Claude Code it waits for a main prompt too. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
 - **Session ended.** Check the recorded commit against the latest one on GitHub before you resume work. See `vapor prs --help` for how to list and acknowledge pending reminders.
 - **Upstream change merged.** Vapor triggers the registered follow-up once. For the parser example, check which version contains the fix, rerun the empty-input case, then decide whether to remove the workaround.
 

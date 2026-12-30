@@ -131,15 +131,55 @@ fn failing(seen: &Observation) -> bool {
     matches!(seen, Observation::Poll { checks, .. } if checks.iter().any(|c| c.bucket.failed()))
 }
 
+fn asking(seen: &Observation) -> bool {
+    matches!(seen, Observation::Poll { checks, .. }
+        if checks.iter().any(|c| c.bucket == Bucket::ActionRequired))
+}
+
 fn can_wait(state: &LandingState, key: &str) -> bool {
     !state.phase.is_final()
         && (!state.notified(key)
-            || (state.phase == LandingPhase::Failed
-                && matches!(
-                    state.detail.as_str(),
-                    vapor_core::landing::RERUN_INCOMPLETE | vapor_core::landing::RERUN_PENDING
-                )
-                && matches!(Line::parse(key), Some(Line::Rerun { sha }) if sha == state.head_sha)))
+            || match Line::parse(key) {
+                Some(Line::Rerun { sha }) => {
+                    sha == state.head_sha
+                        && state.phase == LandingPhase::Failed
+                        && (state.asks_for_action()
+                            || matches!(
+                                state.detail.as_str(),
+                                vapor_core::landing::RERUN_INCOMPLETE
+                                    | vapor_core::landing::RERUN_PENDING
+                            ))
+                }
+                Some(Line::CheckAction { sha }) => {
+                    sha == state.head_sha
+                        && state.phase != LandingPhase::Advisory
+                        && state.asks.is_empty()
+                }
+                _ => false,
+            })
+}
+
+/// Whether GitHub held a workflow of the stored head commit when its runs could last be read.
+#[derive(Clone, Default)]
+struct Held {
+    head: String,
+    held: bool,
+}
+
+impl Held {
+    fn see(&mut self, seen: &Observation) {
+        let Observation::Poll { pr, .. } = seen else {
+            return;
+        };
+        if pr.head_sha.is_empty() {
+            return;
+        }
+        if pr.head_sha != self.head {
+            self.head.clone_from(&pr.head_sha);
+            self.held = false;
+        }
+        self.held = pr.action_required.unwrap_or(self.held);
+    }
 }
 
 proptest! {
@@ -192,6 +232,7 @@ proptest! {
                             return Err(TestCaseError::fail("a merge was queued without a poll"));
                         };
                         prop_assert!(!failing(&seen), "queued with a failed check");
+                        prop_assert!(!asking(&seen), "queued while a check asked for action");
                         prop_assert!(before.merge, "queued for a landing that only watches");
                         prop_assert_eq!(sha, &pr.head_sha, "queued for a stale head");
                         prop_assert!(pr.state == PrState::Open && !pr.draft);
@@ -349,7 +390,9 @@ proptest! {
     /// may stop after it queued a step's lines and before it stored the step. Every
     /// line typed is true of the landing when it is typed, a landing that merged
     /// tells the session so, and a failure that stays true on the final head is
-    /// typed in the end.
+    /// typed in the end. A check that asks for action once more is no news, so the line
+    /// about it is dropped only when its commit, its base, or the watch is over. The line
+    /// about a held workflow is also dropped when the hold ends or a check fails.
     #[test]
     fn a_line_is_typed_only_while_it_is_true_and_a_merge_always_reaches_the_session(
         run in prop::collection::vec(
@@ -363,24 +406,27 @@ proptest! {
         let mut queued: Vec<String> = Vec::new();
         let mut settled: BTreeSet<String> = BTreeSet::new();
         let mut typed: Vec<String> = Vec::new();
-        // Lines settled untyped as superseded or stale.
-        let mut dropped: Vec<String> = Vec::new();
         // The head commits in the order the stored state took them.
         let mut heads: Vec<String> = Vec::new();
+        let mut runs = Held::default();
         let ask = |state: &LandingState,
+                       held: bool,
                        queued: &mut Vec<String>,
-                       typed: &mut Vec<String>,
-                       dropped: &mut Vec<String>|
+                       typed: &mut Vec<String>|
          -> Result<(), TestCaseError> {
             let waiting: Vec<&str> = queued.iter().map(String::as_str).collect();
             let fates = judge_lines(&waiting, LandingNow::Stored(state));
-            // One line, or a failure on the merged commit and the merge.
-            let picked: Vec<&str> = waiting
-                .iter()
-                .zip(&fates)
-                .filter(|(_, f)| **f == LineFate::Type)
-                .map(|(k, _)| *k)
-                .collect();
+            // One line, or a failure on the merged commit and the merge. One request for
+            // action and one held workflow can come beside it.
+            let (mut requests, mut holds, mut picked) = (Vec::new(), Vec::new(), Vec::new());
+            for (key, _) in waiting.iter().zip(&fates).filter(|(_, f)| **f == LineFate::Type) {
+                match Line::parse(key) {
+                    Some(Line::CheckAction { .. }) => requests.push(*key),
+                    Some(Line::WorkflowAction { .. }) => holds.push(*key),
+                    _ => picked.push(*key),
+                }
+            }
+            prop_assert!(requests.len() <= 1 && holds.len() <= 1, "{:?} {:?}", requests, holds);
             prop_assert!(
                 picked.len() <= 1
                     || (picked.len() == 2
@@ -412,8 +458,17 @@ proptest! {
                             }
                             Some(Line::WorkflowAction { sha }) => {
                                 prop_assert_eq!(&state.head_sha, sha);
-                                prop_assert!(!state.required_ready);
-                                prop_assert_eq!(&state.detail, vapor_core::landing::WORKFLOW_ACTION);
+                                prop_assert!(held && !state.required_ready);
+                            }
+                            Some(Line::CheckAction { sha }) => {
+                                prop_assert_eq!(&state.head_sha, sha);
+                                prop_assert!(!state.required_ready && !state.asks.is_empty());
+                                prop_assert!(matches!(
+                                    state.phase,
+                                    LandingPhase::Checking
+                                        | LandingPhase::Merging
+                                        | LandingPhase::Failed
+                                ));
                             }
                             Some(Line::MergeFailed { sha } | Line::Conflicting { sha }) => {
                                 prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
@@ -431,8 +486,30 @@ proptest! {
                         typed.push((*key).to_owned());
                         done.push((*key).to_owned());
                     }
-                    LineFate::Superseded | LineFate::Stale => {
-                        dropped.push((*key).to_owned());
+                    LineFate::Superseded => {
+                        // A line gives way only to one that is typed in its place.
+                        let typed = match Line::parse(key) {
+                            Some(Line::CheckAction { .. }) => &requests,
+                            Some(Line::WorkflowAction { .. }) => &holds,
+                            _ => &picked,
+                        };
+                        prop_assert!(!typed.is_empty(), "{} gave way to nothing", key);
+                        done.push((*key).to_owned());
+                    }
+                    LineFate::Stale => {
+                        let on_head = |sha: &str| sha == state.head_sha;
+                        let watched = matches!(
+                            state.phase,
+                            LandingPhase::Checking | LandingPhase::Merging
+                        );
+                        let lost = match Line::parse(key) {
+                            Some(Line::CheckAction { sha }) => {
+                                on_head(sha) && (watched || state.phase == LandingPhase::Failed)
+                            }
+                            Some(Line::WorkflowAction { sha }) => on_head(sha) && watched && held,
+                            _ => false,
+                        };
+                        prop_assert!(!lost, "{} dropped in {:?}", key, state);
                         done.push((*key).to_owned());
                     }
                 }
@@ -442,7 +519,8 @@ proptest! {
         };
         for (seen, crash, asks) in run {
             now += 20;
-            let before = state.clone();
+            let before = (state.clone(), runs.clone());
+            runs.see(&seen);
             for effect in step(&mut state, seen, now) {
                 if let Effect::Notify { key, .. } = effect
                     && settled.insert(key.clone())
@@ -452,21 +530,21 @@ proptest! {
             }
             if asks {
                 // The lines are queued and the step is not stored yet.
-                ask(&before, &mut queued, &mut typed, &mut dropped)?;
+                ask(&before.0, before.1.held, &mut queued, &mut typed)?;
             }
             if crash {
                 // The step is lost: the daemon starts again from the stored state.
-                state = before;
+                (state, runs) = before;
             }
             if heads.last() != Some(&state.head_sha) {
                 heads.push(state.head_sha.clone());
             }
             if asks {
-                ask(&state, &mut queued, &mut typed, &mut dropped)?;
+                ask(&state, runs.held, &mut queued, &mut typed)?;
             }
         }
         // The wrapper keeps asking once the landing is quiet.
-        ask(&state, &mut queued, &mut typed, &mut dropped)?;
+        ask(&state, runs.held, &mut queued, &mut typed)?;
         let waits = queued.iter().all(|key| can_wait(&state, key));
         prop_assert!(waits, "left queued: {:?} in {:?}", queued, state.phase);
         if matches!(state.phase, LandingPhase::Merged | LandingPhase::Advisory) {
@@ -487,6 +565,13 @@ proptest! {
             prop_assert!(typed.contains(&head_failure) || typed.iter().any(|key|
                 matches!(Line::parse(key), Some(Line::Rerun {sha}) if sha == state.head_sha)),
                 "{} never typed: {:?}", head_failure, typed);
+        }
+        if state.asks_for_action() && !returned {
+            prop_assert!(
+                typed.iter().any(|key|
+                    matches!(Line::parse(key), Some(Line::CheckAction { sha }) if sha == state.head_sha)),
+                "{:?} ask for action, and no line said so: {:?}", state.asks, typed
+            );
         }
         if let Some(last) = typed.last() {
             prop_assert_eq!(typed.iter().filter(|t| *t == last).count(), 1);
