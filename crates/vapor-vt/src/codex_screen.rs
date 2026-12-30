@@ -2074,13 +2074,28 @@ pub(crate) fn main_lacks_the_keyboard(lines: &[String], columns: usize) -> Optio
     lacks_the_keyboard(lines, columns).filter(|_| !named)
 }
 
-/// Whether Codex heads this chat as an agent that the person only watches. It never asks, though its
-/// answer can quote a request. In one pane or beside Main, only the tabs come above the heading.
+fn watch_heading(row: &str) -> bool {
+    let row = row.trim_end();
+    row == "Watch only" || row.ends_with(" · Watch only")
+}
+
+/// An agent that the person only watches can quote a request. Only the tabs come above its heading.
 pub(crate) fn only_watched(lines: &[String]) -> bool {
-    lines.iter().take(2).any(|row| {
-        let row = row.trim_end();
-        row == "Watch only" || row.ends_with(" · Watch only")
-    })
+    lines.iter().take(2).any(|row| watch_heading(row))
+}
+
+/// A box or a wide character in Main can interrupt the divider. The bottom part of the
+/// split then leaves out the heading. Read the right edge above it without measuring Main.
+pub(crate) fn watch_heading_above(lines: &[String], pane_rows: usize) -> bool {
+    lines
+        .iter()
+        .rev()
+        .skip_while(|row| is_blank(row))
+        .skip(pane_rows)
+        .any(|row| {
+            row.rsplit_once('│')
+                .is_some_and(|(_, right)| watch_heading(right))
+        })
 }
 
 /// Reads the bottom of a single Codex pane.

@@ -160,6 +160,18 @@ fn an_agent_that_the_person_only_watches_never_asks() {
         assert_eq!(read(&format!(" Agents\r\n{quoted}"), 96), None, "{heading}");
         let (text, cols) = beside(quoted.trim_end(), &["›", "", STATUS], false);
         assert_eq!(read(&text, cols), None, "{heading}");
+        // A box in Main or a character whose width differs between terminals can
+        // interrupt the divider below the heading, or on the heading itself.
+        for row in [1, 2] {
+            for mark in ["│", "\u{1fae9}\u{200d}\u{1f1e9}"] {
+                let mut rows: Vec<_> = text.split("\r\n").map(String::from).collect();
+                rows[row].replace_range(..1, mark);
+                let text = rows.join("\r\n");
+                assert_eq!(read(&text, cols), None, "{row} {mark:?}");
+                let inline = format!("$ codex\r\n\r\n{text}");
+                assert_eq!(read(&inline, cols), None, "{row} {mark:?}");
+            }
+        }
     }
     // Words of the conversation don't make a chat such an agent.
     for row in [

@@ -329,10 +329,16 @@ pub fn read_approval_request_lines(
     // of the side chat could pass for a request.
     let (mut request, certain) = match read_pane(provider, &left, divider) {
         Some(request) => (request, codex_screen::lacks_the_keyboard(&right, rest)?),
-        None => (
-            read_pane(provider, &right, rest)?,
-            codex_screen::main_lacks_the_keyboard(&left, divider)?,
-        ),
+        None => {
+            let request = read_pane(provider, &right, rest)?;
+            if codex_screen::watch_heading_above(lines, right.len()) {
+                return None;
+            }
+            (
+                request,
+                codex_screen::main_lacks_the_keyboard(&left, divider)?,
+            )
+        }
     };
     if !certain {
         request.unclear.get_or_insert(EITHER_CHAT);
