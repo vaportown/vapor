@@ -1,20 +1,19 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! What the queue asks and says about usage: whether a login that was put on hold while it was
-//! full comes off hold, and that no login has room for hours.
+//! Usage requests for logins paused in an earlier release and work waiting for a reset.
 
+use super::DEFAULT_HOLD_REASON;
 use super::{Change, Changed, act, changes, read};
 use crate::claude_login::{settle, tell};
 use crate::home::{No, sessions};
-use crate::http::DEFAULT_HOLD_REASON;
 use crate::resets::{YES, item};
 use crate::state::DaemonState;
 use vapor_core::usage_outlook::{clock, login_name};
 use vapor_events::Timestamp;
 use vapor_notify::{Content, Reason};
 use vapor_proto::home::{LoginAct, Outlook, Secs};
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord, QuotaWindow};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord};
 use vapor_providers::model_cache::client;
 use vapor_store::VaporStore;
 
@@ -26,10 +25,7 @@ pub(in crate::home) const SIGN_IN: &str = "usage-sign-in:";
 const EMPTY: &str = "usage-empty";
 /// A shorter wait needs nobody.
 const LONG: Secs = 3 * 3_600;
-/// The meters may show a limit some minutes after a session reached it.
-const LATE: Secs = 10 * 60;
-/// In basis points: a login with this much left counts as full, and one with a tenth has room.
-const NOTHING: u16 = 100;
+/// In basis points, the minimum room to suggest resuming a login.
 const ROOM: u16 = 1_000;
 
 struct Item {
@@ -84,7 +80,7 @@ fn look(state: &DaemonState, now: Secs) -> Result<(), String> {
     let changes = changes(state);
     let mut items = Vec::new();
     for login in &logins {
-        items.extend(held(&db, login, &logins, changes.get(&login.id), now)?);
+        items.extend(held(login, &logins, changes.get(&login.id), now));
     }
     let told = open.iter().any(|row| row.key == EMPTY);
     items.extend(empty(state, &logins, told, now));
@@ -109,60 +105,37 @@ pub(in crate::home) fn name(login: &AccountRecord, all: &[AccountRecord]) -> Str
     login_name(client(login.provider), login.display_name(), others)
 }
 
-/// A login that was full when someone put it on hold, and has room again. A hold with an end
-/// needs no question.
+/// [usage.actions] Only an older version could write this pause. Its event can
+/// have expired. Offer recovery without guessing why it was set or lifting it.
 fn held(
-    db: &VaporStore,
     login: &AccountRecord,
     all: &[AccountRecord],
     change: Option<&Change>,
     now: Secs,
-) -> Result<Option<Item>, String> {
+) -> Option<Item> {
     let AccountReadiness::Held { reason } = &login.readiness else {
-        return Ok(None);
+        return None;
     };
-    let held = change.filter(|change| change.what == Changed::Held);
-    let (Some(since), Some(usage)) = (held.map(|change| change.at), &login.usage) else {
-        return Ok(None);
-    };
-    let read = usage.observed_at_secs > since;
-    if !read || least(usage.weekly.as_ref(), usage.five_hour.as_ref(), now) < Some(ROOM) {
-        return Ok(None);
+    let usage = login.usage.as_ref()?;
+    let since = change
+        .filter(|c| c.what == Changed::Held)
+        .map_or(0, |c| c.at);
+    if usage.observed_at_secs <= since || vapor_core::ranking::left_at(login, now)? < ROOM {
+        return None;
     }
-    // A reset can arrive before the ten minutes are up. Check the hold first,
-    // then each delayed reading at the time it arrived.
-    let until = now.min(since.saturating_add(LATE));
-    let readings = db.usage_readings_from(&login.id, since, until)?;
-    let full = readings.iter().any(|read| {
-        let at = since.max(read.from_secs);
-        least(Some(&read.weekly), read.five_hour.as_ref(), at).is_some_and(|left| left <= NOTHING)
-    });
-    if !full {
-        return Ok(None);
+    let mut body = "An earlier release paused this login. Resume lets Vapor use it for new sessions and automatic switches.".to_owned();
+    if !reason.trim().is_empty() && reason != DEFAULT_HOLD_REASON {
+        body.push_str(&format!(
+            " The reason was “{}”.",
+            reason.trim().trim_end_matches('.')
+        ));
     }
-    let mut body = "It was used up when it was put on hold, and it has reset since.".to_owned();
-    if reason != DEFAULT_HOLD_REASON {
-        body.push_str(&format!(" The reason given was: {reason}"));
-    }
-    let title = format!("{} has room again. Take it off hold?", name(login, all));
-    Ok(Some(Item {
+    let title = format!("{} is paused. Resume this login?", name(login, all));
+    Some(Item {
         key: format!("{HELD}{}", login.id.0),
-        content: item(Some(&login.id), title, body, Some("Take it off hold")),
+        content: item(Some(&login.id), title, body, Some("Resume")),
         since,
-    }))
-}
-
-/// What the fullest limit of a login has left at `at`.
-fn least(week: Option<&QuotaWindow>, five_hour: Option<&QuotaWindow>, at: Secs) -> Option<u16> {
-    let left = |window: &QuotaWindow| {
-        let over = window.resets_at_secs.is_some_and(|resets| resets <= at);
-        if over {
-            10_000
-        } else {
-            window.used.remaining()
-        }
-    };
-    Some(left(week?).min(five_hour.map_or(10_000, left)))
+    })
 }
 
 fn moment(at: Secs, now: Secs) -> String {
@@ -316,7 +289,7 @@ mod tests {
     use std::time::Duration;
     use vapor_core::ranking::hold_readiness;
     use vapor_proto::home::{Given, Reply};
-    use vapor_proto::{AttentionKind, BasisPoints, TaskAttention, UsageSnapshot};
+    use vapor_proto::{AttentionKind, BasisPoints, QuotaWindow, TaskAttention, UsageSnapshot};
 
     const HOUR: Secs = 3_600;
     const DAY: Secs = 24 * HOUR;
@@ -529,6 +502,28 @@ mod tests {
         assert!(texts(&state).is_empty());
     }
 
+    // [usage.actions] A login can outlive the event that recorded the pause.
+    #[tokio::test]
+    async fn a_full_login_can_ask_to_resume_after_the_log_rolls_over() {
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let mut row = with(week(now, 100, now + HOUR));
+        row.readiness = hold_readiness("a review".into(), None);
+        state.upsert_account(row.clone()).await.unwrap();
+        look(&state, now).unwrap();
+        assert!(texts(&state).is_empty());
+        row.usage = Some(week(now + DAY, 0, now + 7 * DAY));
+        state.upsert_account(row.clone()).await.unwrap();
+        assert!(changes(&state).is_empty());
+        look(&state, now + DAY).unwrap();
+        assert_eq!(texts(&state).len(), 1);
+        assert!(texts(&state)[0].contains("a review"));
+        assert_eq!(
+            state.account(&row.id).await.unwrap().readiness,
+            row.readiness
+        );
+    }
+
     // [usage.actions]
     #[tokio::test(start_paused = true)]
     async fn a_login_that_has_room_again_asks_once_to_come_off_hold() {
@@ -536,11 +531,6 @@ mod tests {
         let (now, id) = (DaemonState::now_secs(), login("codex:work", 0, 0).id);
         // It was full when it was put on hold, and has been read again since.
         let hold = async |at, read, usage| {
-            state
-                .vapor_store()
-                .unwrap()
-                .keep_usage_reading(&id, &week(at, 100, at + HOUR), at)
-                .unwrap();
             let held = BTreeMap::from([(id.clone(), change(at))]);
             *lock(&state.usage_notes().changed) = Some(held);
             state
@@ -550,8 +540,8 @@ mod tests {
             let reason = DEFAULT_HOLD_REASON.into();
             state.hold_account(&id, reason).await.unwrap();
         };
-        let asks = "Codex work has room again. Take it off hold?\n\
-                    It was used up when it was put on hold, and it has reset since.";
+        let asks = "Codex work is paused. Resume this login?\n\
+                    An earlier release paused this login. Resume lets Vapor use it for new sessions and automatic switches.";
         hold(now - DAY, now - HOUR, 4).await;
         for _ in 0..2 {
             look(&state, now).unwrap();
@@ -570,7 +560,7 @@ mod tests {
             panic!("no answers")
         };
         let labels: Vec<_> = answers.iter().map(|answer| &answer.label).collect();
-        assert_eq!(labels, ["Take it off hold", "Dismiss"]);
+        assert_eq!(labels, ["Resume", "Dismiss"]);
         hold(now + DAY, now + 2 * DAY, 100).await;
         look(&state, now + 2 * DAY).unwrap();
         assert!(texts(&state).is_empty());
@@ -593,17 +583,12 @@ mod tests {
         row.id.0 = "antigravity:ana-example".into();
         row.label = "ana@example.test".into();
         row.readiness = hold_readiness(DEFAULT_HOLD_REASON.into(), None);
-        let at = now - DAY;
-        let db = state.vapor_store().unwrap();
-        db.keep_usage_reading(&row.id, &week(at, 100, at + HOUR), now)
-            .unwrap();
-        *lock(&state.usage_notes().changed) = Some(BTreeMap::from([(row.id.clone(), change(at))]));
         state.upsert_account(row.clone()).await.unwrap();
         let check = |name: &str| {
             look(&state, now).unwrap();
             let need = needs::read(&state).remove(0);
             assert_eq!(need.from, name);
-            assert!(need.text.starts_with(&format!("{name} has room again.")));
+            assert!(need.text.starts_with(&format!("{name} is paused.")));
         };
         check("Antigravity ana");
         row.id.0 = "antigravity:other".into();
@@ -613,90 +598,38 @@ mod tests {
     }
 
     #[test]
-    fn only_a_hold_that_began_at_a_limit_is_questioned() {
-        let state = DaemonState::new(Default::default(), None, None);
-        let db = state.vapor_store().unwrap();
-        let now = DaemonState::now_secs();
-        let at = now - DAY;
-        // What the login read around the hold, and what the item says.
-        let asks = |before: &[UsageSnapshot], after: UsageSnapshot, readiness: AccountReadiness| {
-            let mut row = with(after);
-            row.id.0 = format!("codex:{}", before.len());
-            for usage in before {
-                db.keep_usage_reading(&row.id, usage, now).unwrap();
-            }
-            row.readiness = readiness;
-            let item = held(&db, &row, &[], Some(&change(at)), now).unwrap();
-            item.map(|item| item.content.body.unwrap())
-        };
-        let hold = |reason: &str| hold_readiness(reason.into(), None);
-        let room = || week(now - 60, 3, now + 6 * DAY);
-        let full = week(at - HOUR, 100, now - HOUR);
-        assert!(asks(&[], room(), hold("travel")).is_none(), "nobody knows");
-        let some = [week(at - HOUR, 60, now - HOUR)];
-        assert!(asks(&some, room(), hold("travel")).is_none());
-
-        // The meter shows the limit a few minutes after the hold.
-        let late = [some[0].clone(), week(at + 300, 100, now - HOUR)];
-        let why = asks(&late, room(), hold("used up")).unwrap();
-        assert!(why.ends_with("The reason given was: used up"), "{why}");
-        let until = hold_readiness("travel".into(), Some(now + DAY));
-        assert!(asks(&late, room(), until).is_none(), "it lifts by itself");
-        assert!(
-            asks(&late, full, hold("used up")).is_none(),
-            "not read since"
-        );
-
-        // The five hours were used up, and most of the week was left.
-        let mut five_hours = week(at - 60, 40, now + 3 * DAY);
-        five_hours.five_hour = Some(QuotaWindow {
+    fn recovery_waits_for_room_and_skips_pauses_with_an_end_time() {
+        let now = 1_800_000_000;
+        let mut login = with(week(now, 10, now + DAY));
+        let ask =
+            |login: &AccountRecord| held(login, &[], Some(&change(now - HOUR)), now).is_some();
+        assert!(!ask(&login));
+        login.readiness = hold_readiness("travel".into(), Some(now + HOUR));
+        assert!(!ask(&login));
+        login.readiness = hold_readiness("travel".into(), None);
+        assert!(ask(&login));
+        login.usage.as_mut().unwrap().five_hour = Some(QuotaWindow {
             used: BasisPoints::FULL,
-            resets_at_secs: Some(at + 2 * HOUR),
+            resets_at_secs: Some(now + HOUR),
             window_secs: 5 * HOUR,
         });
-        let ago = |hours| week(at - hours * HOUR, 40, now + 3 * DAY);
-        let three = [ago(20), ago(10), five_hours];
-        assert!(asks(&three, room(), hold("used up")).is_some());
-    }
-
-    // Finding 6. [usage.actions]
-    #[test]
-    fn a_quick_reset_cannot_hide_a_limit_at_the_hold() {
-        let at = 1_800_000_000;
-        let now = at + 15 * 60;
-        let reading = |time, used, reset| {
-            let mut usage = week(time, 40, at + 3 * DAY);
-            usage.five_hour = Some(QuotaWindow {
-                used: BasisPoints::from_percent(used),
-                resets_at_secs: Some(reset),
+        assert!(!ask(&login));
+        login.usage = Some(week(now - DAY, 10, now + DAY));
+        assert!(!ask(&login));
+        // A passed reset alone doesn't confirm that the login has room.
+        login.usage = Some(week(now - 60, 100, now - 30));
+        assert!(!ask(&login));
+        // Some logins report a five-hour limit alone.
+        login.usage = Some(UsageSnapshot {
+            observed_at_secs: now,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints::ZERO,
+                resets_at_secs: Some(now + HOUR),
                 window_secs: 5 * HOUR,
-            });
-            usage
-        };
-        let asks = |first, reset, delayed: Option<Secs>| {
-            let db = VaporStore::open_in_memory("test-host").unwrap();
-            let room = reading(at + 14 * 60, 0, at + 5 * HOUR);
-            let mut row = with(room.clone());
-            row.readiness = hold_readiness(DEFAULT_HOLD_REASON.into(), None);
-            let save = |usage| db.keep_usage_reading(&row.id, &usage, now).unwrap();
-            save(reading(at - 60, first, reset));
-            if let Some(time) = delayed {
-                save(reading(time, 100, reset));
-            }
-            save(room);
-            held(&db, &row, &[], Some(&change(at)), now)
-                .unwrap()
-                .is_some()
-        };
-        let reset = at + 5 * 60;
-        assert!(asks(100, reset, None));
-        assert!(asks(95, reset, Some(at + 3 * 60)));
-        assert!(!asks(100, at, None), "already reset at the hold");
-        assert!(!asks(95, reset, None), "no reading showed a limit");
-
-        let reset = at + 12 * 60;
-        assert!(asks(95, reset, Some(at + 10 * 60)));
-        assert!(!asks(95, reset, Some(at + 10 * 60 + 1)));
+            }),
+            ..Default::default()
+        });
+        assert!(ask(&login));
     }
 
     // Finding 4. [missions.wait] [missions.reserve]

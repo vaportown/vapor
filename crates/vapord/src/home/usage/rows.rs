@@ -4,8 +4,8 @@
 //! The logins as the screen lists them, and what the forecast knows about each.
 
 use super::Banked;
+use super::DEFAULT_HOLD_REASON;
 use crate::auto_claim::unattended_allowed;
-use crate::http::DEFAULT_HOLD_REASON;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -352,7 +352,7 @@ fn append(
 fn state(row: &AccountRecord, kept: bool, now: Secs) -> LoginState {
     let on_hold = |until, reason: &str| LoginState::OnHold {
         until,
-        // The person knows who held it.
+        // Omit the placeholder that older versions wrote.
         reason: match reason {
             DEFAULT_HOLD_REASON => String::new(),
             reason => reason.to_owned(),

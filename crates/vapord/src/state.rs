@@ -2754,9 +2754,9 @@ impl DaemonState {
         Ok((applied.response, !applied.changed.is_empty()))
     }
 
-    /// Marks an account as `AccountReadiness::Held { reason }` without clobbering `usage` or
-    /// racing with background probes.
-    pub async fn hold_account(
+    /// Simulate a pause written by an earlier release.
+    #[cfg(test)]
+    pub(crate) async fn hold_account(
         &self,
         account_id: &AccountId,
         reason: String,
@@ -2766,7 +2766,8 @@ impl DaemonState {
 
     /// Holds a harness, until `until` (Unix seconds) when given: then the hold lifts by
     /// itself at that time.
-    pub async fn hold_account_until(
+    #[cfg(test)]
+    pub(crate) async fn hold_account_until(
         &self,
         account_id: &AccountId,
         reason: String,
@@ -3146,16 +3147,17 @@ impl DaemonState {
         account_id: &AccountId,
     ) -> io::Result<Option<AccountRecord>> {
         use vapor_providers::claude_auth;
-        let (revision, profile, released) = {
+        let (revision, profile) = {
             let ledger = self.inner.ledger.read().await;
             let Some(row) = ledger.get_account(account_id) else {
                 return Ok(None);
             };
-            // Releasing an operator hold cannot lift a provider restriction.
-            let held = vapor_providers::interrupted::account_held(row);
-            if held && !vapor_core::ranking::timed_hold(&row.readiness) {
+            // [usage.actions] Only a saved pause can be resumed. A delayed answer
+            // must leave a more recent limit, sign-out, or provider restriction alone.
+            if !vapor_core::ranking::operator_hold(&row.readiness) {
                 return Ok(Some(row.clone()));
             }
+            let held = vapor_providers::interrupted::account_held(row);
             let home = self.effective_home_dir();
             let profile = if held || !crate::trail::local_enrollment(row, self.host_id()) {
                 None
@@ -3164,9 +3166,9 @@ impl DaemonState {
             } else {
                 claude_auth::enrolled_default(row, &home).then_some(None)
             };
-            let released = profile.is_some() && vapor_core::ranking::operator_hold(&row.readiness);
-            (ledger.account_revision(account_id), profile, released)
+            (ledger.account_revision(account_id), profile)
         };
+        let verify_usage = profile.is_some();
         let native = match profile {
             Some(path) => {
                 let bin = claude_auth::bin();
@@ -3194,7 +3196,7 @@ impl DaemonState {
                 native,
                 Self::now_secs(),
             );
-            if released {
+            if verify_usage {
                 self.usage_payers().require_fresh(account_id);
             }
             updated
@@ -3203,10 +3205,17 @@ impl DaemonState {
             self.persist().await?;
             self.mission_accounts_changed();
             self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+            crate::events_v2::record_harness_changed(
+                self,
+                "harness.released",
+                account_id,
+                &crate::tokens::Writer::Person,
+            );
             // [limit.switch] A hold can span a change of payer. Ask for a
             // reading after the release and keep the login out of automatic
             // switches until its own meter answers. The command need not wait.
-            if released && stored.readiness == AccountReadiness::Ready && stored.usage.is_none() {
+            if verify_usage && stored.readiness == AccountReadiness::Ready && stored.usage.is_none()
+            {
                 let _ = self.probe_local_usage_shared(Duration::ZERO).await;
             }
         }
@@ -6163,6 +6172,36 @@ mod tests {
                 state.account(&login.id).await.unwrap().readiness,
                 held.readiness
             );
+        }
+    }
+
+    // [usage.actions] A stale Resume must not sign a login in or undo a usage limit.
+    #[tokio::test]
+    async fn a_stale_resume_keeps_the_providers_latest_reading() {
+        let now = DaemonState::now_secs();
+        for readiness in [
+            AccountReadiness::SignedOut,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(now + 60),
+                reason: "usage limit".into(),
+            },
+        ] {
+            let state = DaemonState::new(Default::default(), None, None);
+            let login = metered_account(&state, "codex:work", now).await;
+            let row = state
+                .inner
+                .ledger
+                .write()
+                .await
+                .set_account_readiness(&login.id, readiness)
+                .unwrap();
+            let events = state.subscribe();
+            assert_eq!(
+                state.unhold_account(&login.id).await.unwrap(),
+                Some(row.clone())
+            );
+            assert_eq!(state.account(&login.id).await, Some(row));
+            assert!(events.is_empty());
         }
     }
 

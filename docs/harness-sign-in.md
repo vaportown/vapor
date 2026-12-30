@@ -37,7 +37,7 @@ Replace `claude:work` with your ID. To sign in yourself, on macOS or Linux, run 
 vapor harness login claude:work
 ```
 
-Signing in keeps any hold you set. To end it, run `vapor harness unhold claude:work` with your harness ID.
+If an earlier release paused a login, signing in keeps that pause. Open the login in Usage and choose **Resume**, or run `vapor harness unhold claude:work` with your harness ID in your own terminal. Usage limits recover automatically.
 
 `vapor harness renew` works in these steps:
 

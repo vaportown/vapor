@@ -356,7 +356,7 @@ fn login_check(row: &AccountRecord) -> Option<Check> {
         let reason = reason.trim_end_matches('.');
         return Some(Check::fine(
             "logins",
-            format!("{id} is on hold: {reason}. To end it, run `vapor harness unhold {id}`."),
+            format!("{id} is paused ({reason}). To resume it, run `vapor harness unhold {id}`."),
         ));
     }
     if logins::needed_sign_in(&row.readiness) {
@@ -567,11 +567,11 @@ mod tests {
             "⚠ claude:a is the same account as another login, so Vapor doesn't use it.\n  \
              Run `vapor harness rm claude:a`.\n"
         );
-        // A hold is somebody's choice, and its reason is any text that they typed.
+        // A pause in an older release could have any reason.
         for until in [None, Some(9)] {
             assert_eq!(
                 shown(hold_readiness("for \x1b[2Jwork.".into(), until)),
-                "✓ claude:a is on hold: for  [2Jwork. To end it, run `vapor harness unhold claude:a`.\n"
+                "✓ claude:a is paused (for  [2Jwork). To resume it, run `vapor harness unhold claude:a`.\n"
             );
         }
     }

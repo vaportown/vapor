@@ -20,9 +20,8 @@ use vapor_os::secrets::Zeroizing;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse, EmitEventRequest,
-    HandoffReceipt, HealthResponse, HoldAccountRequest, ImportAccountsResponse, Lease, LeaseToken,
-    PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict, RemoveAccountResponse,
-    TaskRecord,
+    HandoffReceipt, HealthResponse, ImportAccountsResponse, Lease, LeaseToken, PoolEvent,
+    PoolSnapshot, ProviderKind, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
 };
 use vapor_providers::onboarding::{EnrollmentScan, LocalAccountInventory};
 
@@ -570,13 +569,19 @@ impl LocalPoolStore {
     }
 
     /// Marks an account as `Held` in the local pool without clobbering `usage`.
-    pub fn hold_account(&self, id: &AccountId, reason: String) -> Result<AccountRecord, String> {
+    #[cfg(test)]
+    pub(crate) fn hold_account(
+        &self,
+        id: &AccountId,
+        reason: String,
+    ) -> Result<AccountRecord, String> {
         self.hold_account_until(id, reason, None)
     }
 
     /// Holds a harness, until `until` (Unix seconds) when given, when the hold lifts by
     /// itself.
-    pub fn hold_account_until(
+    #[cfg(test)]
+    pub(crate) fn hold_account_until(
         &self,
         id: &AccountId,
         reason: String,
@@ -601,6 +606,10 @@ impl LocalPoolStore {
                 .ledger
                 .get_account(id)
                 .ok_or_else(|| format!("harness `{}` not found", id.0))?;
+            // [usage.actions] Ignore a stale Resume after a sign-in or a new limit.
+            if !vapor_core::ranking::operator_hold(&row.readiness) {
+                return Ok(row.clone());
+            }
             let profile = std::env::var_os("HOME").and_then(|home| {
                 let home = Path::new(&home);
                 let path = claude_auth::enrolled_profile(row, home)?;
@@ -1104,10 +1113,16 @@ impl VaporClient {
     /// Saves a login (`POST /v1/accounts`).
     pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
         vapor_providers::connections::allow_subscriptions()?;
-        if let Some(pool) = self.pool_file().await {
-            return pool.save_account(account.clone(), AccountEdit::SignIn);
+        // [usage.actions] A sign-in can echo a pause from an older snapshot.
+        // Only the ledger knows whether that pause is in effect when the save arrives.
+        let mut account = std::borrow::Cow::Borrowed(account);
+        if vapor_core::ranking::operator_hold(&account.readiness) {
+            account.to_mut().readiness = vapor_proto::AccountReadiness::Ready;
         }
-        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+        if let Some(pool) = self.pool_file().await {
+            return pool.save_account(account.into_owned(), AccountEdit::SignIn);
+        }
+        let body = serde_json::to_vec(account.as_ref()).map_err(|e| e.to_string())?;
         self.change_login("POST", "/v1/accounts", Some(&body), IO_TIMEOUT)
             .await
     }
@@ -1240,32 +1255,6 @@ impl VaporClient {
             return Err(format!("Harness resets returned HTTP {}.", response.status));
         }
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
-    }
-
-    /// Holds a harness (`POST /v1/accounts/{id}/hold`), until `until` (Unix seconds) when
-    /// given, when the hold lifts by itself.
-    pub async fn hold_account_until(
-        &self,
-        account_id: &AccountId,
-        reason: Option<&str>,
-        until: Option<u64>,
-    ) -> Result<AccountRecord, String> {
-        let reason = reason
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .unwrap_or("held by operator")
-            .to_string();
-        if let Some(pool) = self.pool_file().await {
-            return pool.hold_account_until(account_id, reason, until);
-        }
-        let body = serde_json::to_vec(&HoldAccountRequest {
-            reason: Some(reason),
-            until_secs: until,
-        })
-        .map_err(|e| e.to_string())?;
-        let path = login_path(account_id, "/hold");
-        self.change_login("POST", &path, Some(&body), IO_TIMEOUT)
-            .await
     }
 
     /// Releases an operator hold (`POST /v1/accounts/{id}/unhold`).
@@ -3377,6 +3366,51 @@ mod tests {
     }
 
     #[cfg(unix)]
+    // [usage.actions] A second sign-in can finish after the person chose Resume.
+    #[tokio::test]
+    async fn a_stale_sign_in_cannot_restore_a_pause() {
+        for until in [None, Some(now_secs() + 60)] {
+            let store = LocalPoolStore::in_memory();
+            let row = sample_account("codex:home");
+            let mut login = AccountRecord {
+                provider: ProviderKind::Codex,
+                ..row
+            };
+            login.readiness = vapor_core::ranking::hold_readiness("old".into(), until);
+            store.upsert_account(login.clone()).unwrap();
+            let client = VaporClient::standalone(store);
+            let saved = client.upsert_account(&login).await.unwrap();
+            assert_eq!(saved.readiness, login.readiness);
+            let resumed = client.unhold_account(&login.id).await.unwrap();
+            assert_eq!(resumed.readiness, AccountReadiness::Ready);
+            let saved = client.upsert_account(&login).await.unwrap();
+            assert_eq!(saved.readiness, resumed.readiness);
+        }
+    }
+
+    // [usage.actions] A repeated Resume can arrive after a provider or sign-in change.
+    #[test]
+    fn a_stale_resume_preserves_a_login_that_isnt_paused_offline() {
+        for readiness in [
+            AccountReadiness::SignedOut,
+            AccountReadiness::Limited {
+                resets_at_secs: None,
+                reason: vapor_providers::interrupted::CLAUDE_ACCOUNT_HELD.into(),
+            },
+            AccountReadiness::Limited {
+                resets_at_secs: Some(now_secs() + 60),
+                reason: "usage limit".into(),
+            },
+        ] {
+            let store = LocalPoolStore::in_memory();
+            let mut row = sample_account("claude:away");
+            row.readiness = readiness;
+            store.upsert_account(row.clone()).unwrap();
+            assert_eq!(store.unhold_account(&row.id).unwrap(), row);
+            assert_eq!(store.snapshot().unwrap().accounts, [row]);
+        }
+    }
+
     #[test]
     fn standalone_unhold_checks_native_claude_without_changing_other_profiles() {
         use std::{env, process::Command};
@@ -4595,7 +4629,7 @@ exit 1
         // The v1 requests below, and the GET /v2/meta a lifecycle report asks first: this
         // daemon answers 404, so the report goes through v1 as it does on an older one.
         let server = tokio::spawn(async move {
-            for _ in 0..15 {
+            for _ in 0..14 {
                 let mut sock = accept_tcp_bounded(&listener).await;
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -4626,12 +4660,6 @@ exit 1
                         skipped: vec![AccountId("codex:existing".into())],
                     };
                     ("200 OK", serde_json::to_string(&resp).unwrap())
-                } else if first_line.starts_with("POST /v1/accounts/claude:a/hold ") {
-                    let mut acc = sample_account("claude:a");
-                    acc.readiness = AccountReadiness::Held {
-                        reason: "maintenance".into(),
-                    };
-                    ("200 OK", serde_json::to_string(&acc).unwrap())
                 } else if first_line.starts_with("POST /v1/accounts/claude:a/unhold ") {
                     (
                         "200 OK",
@@ -4757,17 +4785,6 @@ exit 1
         let imported = client.import_accounts().await.unwrap();
         assert_eq!(imported.imported.len(), 1);
         assert_eq!(imported.skipped, vec![AccountId("codex:existing".into())]);
-
-        let held = client
-            .hold_account_until(&AccountId("claude:a".into()), Some("maintenance"), None)
-            .await
-            .unwrap();
-        assert_eq!(
-            held.readiness,
-            AccountReadiness::Held {
-                reason: "maintenance".into()
-            }
-        );
 
         let unheld = client
             .unhold_account(&AccountId("claude:a".into()))

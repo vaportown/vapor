@@ -344,7 +344,7 @@ pub(crate) fn address(row: &AccountRecord) -> Option<String> {
         .or_else(|| claude_auth::address_in_name(&row.label).map(str::to_ascii_lowercase))
 }
 
-/// Why somebody set this login aside with `vapor harness hold`.
+/// The saved reason for a pause from an earlier release.
 pub(crate) fn hold(readiness: &AccountReadiness) -> Option<&str> {
     match readiness {
         AccountReadiness::Held { reason } => Some(reason),

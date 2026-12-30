@@ -37,7 +37,7 @@ VIEWS = {
     "long": (lambda me: me.type("Rename the export button, then look at every place that still says Download. " * 4), ("Rename", "says Download."), ("ctrl+u",)),
     "found": (lambda me: (me.key("ctrl+f"), me.type("keys")), ("keys", "Rotate"), ("esc", "esc")),
     "nothing": (lambda me: (me.key("ctrl+f"), me.type("zzqq")), ("zzqq", "nothing found"), ("esc", "esc")),
-    "login": (open_login, ("5 hours", "Hold…"), ("esc",)),
+    "login": (open_login, ("5 hours", "Read again"), ("esc",)),
     "settings": (open_settings, ("Renew sign-ins", "close"), ("esc",)),
 }
 DAY = {

@@ -874,7 +874,6 @@ async fn harness_commands_never_ignore_a_host_in_the_json_body() {
     ] {
         let mut statuses = Vec::new();
         for (method, suffix) in [
-            ("POST", "/hold"),
             ("POST", "/unhold"),
             ("POST", "/claim-reset"),
             ("DELETE", ""),
@@ -882,7 +881,7 @@ async fn harness_commands_never_ignore_a_host_in_the_json_body() {
             let path = format!("/v1/accounts/antigravity:a{suffix}{query}");
             statuses.push(http_request(addr, method, &path, Some(body)).await.0);
         }
-        assert_eq!(statuses, [expected; 4], "{query} {body}");
+        assert_eq!(statuses, [expected; 3], "{query} {body}");
     }
     assert_eq!(state.snapshot().await.accounts, before);
     assert!(events.is_empty());
@@ -897,10 +896,9 @@ async fn harness_commands_never_ignore_a_host_in_the_json_body() {
         )
         .await
         .0,
-        200,
+        404,
     );
     for (method, suffix, body) in [
-        ("POST", "/hold", r#"{"hostId":"desk:2","reason":"review"}"#),
         ("POST", "/unhold", r#"{"host_id":"desk:2"}"#),
         ("POST", "/claim-reset", r#"{"hostId":"desk:2"}"#),
         ("DELETE", "", r#"{"host_id":"desk:2"}"#),
@@ -908,22 +906,13 @@ async fn harness_commands_never_ignore_a_host_in_the_json_body() {
         let (status, response) =
             http_request(addr, method, &format!("{path}{suffix}"), Some(body)).await;
         assert_eq!(status, 200, "{method} {suffix} {response}");
-        if suffix == "/hold" {
-            let account: AccountRecord = serde_json::from_str(&response).unwrap();
-            assert_eq!(
-                account.readiness,
-                AccountReadiness::Held {
-                    reason: "review".into()
-                }
-            );
-        }
     }
     assert!(state.snapshot().await.accounts.is_empty());
     server.abort();
 }
 
 #[tokio::test]
-async fn hold_unhold_and_claim_reset_require_the_addressed_host() {
+async fn unhold_and_claim_reset_require_the_addressed_host() {
     let home = tempfile::tempdir().unwrap();
     let state = DaemonState::new(RoutingPolicy::default(), None, None)
         .with_host_id(HostId("desk:2".into()))
@@ -942,16 +931,16 @@ async fn hold_unhold_and_claim_reset_require_the_addressed_host() {
         ("host_id=desk%FF", 400),
     ] {
         let mut statuses = Vec::new();
-        for action in ["hold?", "unhold?", "claim-reset?"] {
+        for action in ["unhold?", "claim-reset?"] {
             let path = format!("/v1/accounts/antigravity:a/{action}{target}");
             statuses.push(http_request(addr, "POST", &path, None).await.0);
         }
-        assert_eq!(statuses, [expected; 3], "{target}");
+        assert_eq!(statuses, [expected; 2], "{target}");
     }
     assert_eq!(state.snapshot().await.accounts, before);
     assert!(events.is_empty());
 
-    for action in ["hold?host_id=desk%3A2", "unhold?hostId=desk:2"] {
+    for action in ["unhold?host_id=desk%3A2", "unhold?hostId=desk:2"] {
         let path = format!("/v1/accounts/antigravity:a/{action}");
         assert_eq!(http_request(addr, "POST", &path, None).await.0, 200);
     }
@@ -970,7 +959,7 @@ async fn hold_unhold_and_claim_reset_require_the_addressed_host() {
 }
 
 #[tokio::test]
-async fn hold_unhold_and_delete_account_endpoints() {
+async fn only_a_saved_hold_can_be_resumed_before_deleting_the_login() {
     let dir = unique_temp_dir("hold-delete");
     let state_path = dir.join("pool.json");
     let profile_dir = dir.join("profile-claude-a");
@@ -1008,40 +997,36 @@ async fn hold_unhold_and_delete_account_endpoints() {
     state.upsert_account(acc.clone()).await.unwrap();
     let _ = rx.recv().await;
 
-    // Hold with omitted body -> default reason "held by operator", preserves usage.
-    let (status, body) = http_request(addr, "POST", "/v1/accounts/claude:a/hold", None).await;
-    assert_eq!(status, 200);
-    let held: AccountRecord = serde_json::from_str(&body).expect("parse held");
+    // [usage.actions] A retired endpoint cannot put an active login on hold.
+    for body in [
+        None,
+        Some(r#"{"reason":"review"}"#),
+        Some(r#"{"until_secs":2000000000}"#),
+    ] {
+        let (status, _) = http_request(addr, "POST", "/v1/accounts/claude:a/hold", body).await;
+        assert_eq!(status, 404);
+    }
     assert_eq!(
-        held.readiness,
-        AccountReadiness::Held {
-            reason: "held by operator".to_string()
-        }
+        state.snapshot().await.accounts[0].readiness,
+        AccountReadiness::Ready
     );
-    assert_eq!(held.usage, acc.usage);
-    let ev = rx.recv().await.unwrap();
-    assert!(matches!(
-        ev,
-        PoolEvent::AccountUpdated(a) if a.readiness == AccountReadiness::Held { reason: "held by operator".into() }
-    ));
-
-    // Hold with explicit reason.
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        "/v1/accounts/claude:a/hold",
-        Some(r#"{"reason":"quota audit"}"#),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let held2: AccountRecord = serde_json::from_str(&body).expect("parse held2");
+    assert!(rx.is_empty());
+    // Simulate an earlier release. Registration also refuses old hold payloads.
+    let paused = AccountRecord {
+        readiness: AccountReadiness::Held {
+            reason: "review".into(),
+        },
+        ..acc.clone()
+    };
+    let body = serde_json::to_string(&paused).unwrap();
     assert_eq!(
-        held2.readiness,
-        AccountReadiness::Held {
-            reason: "quota audit".to_string()
-        }
+        http_request(addr, "POST", "/v1/accounts", Some(&body))
+            .await
+            .0,
+        400
     );
-    assert_eq!(held2.usage, acc.usage);
+    assert!(rx.is_empty());
+    state.upsert_account(paused).await.unwrap();
     let _ = rx.recv().await;
 
     // Unhold -> Ready, preserves usage.
@@ -2987,24 +2972,13 @@ async fn a_legacy_limit_is_telemetry_and_a_timed_hold_stops_leasing() {
         }
     };
     assert_eq!(row("claude:a").await.readiness, AccountReadiness::Ready);
-    state
-        .hold_account(&AccountId("claude:a".into()), "maintenance".into())
-        .await
-        .unwrap();
-
-    // A hold until a time is a state that lifts by itself.
-    let (status, body) = http_request(
-        addr,
-        "POST",
-        "/v1/accounts/claude:b/hold",
-        Some(&format!(
-            r#"{{"reason":"weekly limit","until_secs":{}}}"#,
-            now + 5
-        )),
-    )
-    .await;
-    assert_eq!(status, 200);
-    let held: AccountRecord = serde_json::from_str(&body).unwrap();
+    // Restore both forms that an older release could have written.
+    let mut a = row("claude:a").await;
+    a.readiness = vapor_core::ranking::hold_readiness("maintenance".into(), None);
+    state.upsert_account(a).await.unwrap();
+    let mut b = row("claude:b").await;
+    b.readiness = vapor_core::ranking::hold_readiness("weekly limit".into(), Some(now + 5));
+    let held = state.upsert_account(b).await.unwrap();
     assert_eq!(
         vapor_core::ranking::lifts_at(&held.readiness),
         Some(now + 5)
