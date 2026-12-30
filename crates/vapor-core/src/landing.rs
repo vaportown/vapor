@@ -874,10 +874,13 @@ impl LandingState {
             && !(self.checks_total > 0 && self.checks_passed == self.checks_total)
     }
 
-    /// Whether a line on this commit said that the failed check passed on retry.
+    /// Whether a line on this commit and base said that the failed check passed on retry.
     fn told_passed(&self) -> bool {
         let passed = format!("rerun/{}/passed/", self.head_sha);
-        self.notified.iter().any(|key| key.starts_with(&passed))
+        self.notified.iter().any(|key| {
+            key.starts_with(&passed)
+                && notice_version(key).is_some_and(|(_, base)| base == self.retargets)
+        })
     }
 
     /// Whether the landing was cancelled and waits for [`Observation::Recall`].
@@ -896,8 +899,9 @@ impl LandingState {
     /// Whether GitHub's last answer on this commit and base was a conflict. An earlier
     /// daemon recorded that in the detail alone.
     fn conflict_known(&self) -> bool {
-        self.conflicting
-            .unwrap_or_else(|| self.detail.starts_with(CONFLICTING))
+        self.conflicting.unwrap_or_else(|| {
+            self.detail.starts_with(CONFLICTING) || self.detail.starts_with(RERUN_CONFLICT)
+        })
     }
 
     /// Whether this landing is on `sha` or previously observed `sha`.
@@ -1755,8 +1759,12 @@ pub fn verify_step(
         _ => None,
     };
     let failing = poll.is_some_and(|(_, checks)| checks.iter().any(|c| c.bucket.failed()));
-    // Without an answer, the last one on the same commit and base stands.
-    let same = |pr: &PrView| before.head_sha == pr.head_sha && before.base_ref == pr.base_ref;
+    // Without an answer, the last one on the same commit and base stands. A state from
+    // before Vapor recorded the base names none.
+    let same = |pr: &PrView| {
+        before.head_sha == pr.head_sha
+            && (before.base_ref.is_empty() || before.base_ref == pr.base_ref)
+    };
     let held = poll.is_some_and(|(pr, _)| {
         pr.action_required
             .unwrap_or(same(pr) && before.workflow_held)
@@ -3239,31 +3247,33 @@ mod tests {
         }
 
         // A line said that the retry passed, so the check's next failure is news. After a
-        // retry that failed too, or on a commit whose failure was told, it is not.
+        // retry that failed too, or on a commit or base whose failure was told, it is not.
         let lint = |bucket, job| Check {
             link: JOB.replace("22", job),
             ..check("lint", bucket)
         };
-        for (retry, head, last, news) in [
-            (Bucket::Pass, A, Bucket::Pending, true),
-            (Bucket::Fail, A, Bucket::Pending, false),
-            (Bucket::Pass, B, Bucket::Fail, false),
+        for (retry, head, base, last, news) in [
+            (Bucket::Pass, A, "main", Bucket::Pending, true),
+            (Bucket::Fail, A, "main", Bucket::Pending, false),
+            (Bucket::Pass, B, "main", Bucket::Fail, false),
+            (Bucket::Pass, A, "release", Bucket::Fail, false),
         ] {
             let mut s = new();
-            for (sha, seen, now) in [
-                (A, lint(Bucket::Fail, "22"), 1_010),
-                (A, lint(retry, "23"), 1_030),
-                (head, lint(last, "24"), 1_050),
-            ] {
-                go(&mut s, poll(open(sha), &[seen], &[]), now);
-            }
-            let pr = PrView {
-                state: PrState::Merged,
+            go(
+                &mut s,
+                poll(open(A), &[lint(Bucket::Fail, "22")], &[]),
+                1_010,
+            );
+            go(&mut s, poll(open(A), &[lint(retry, "23")], &[]), 1_030);
+            let mut pr = PrView {
+                base_ref: base.into(),
                 ..open(head)
             };
+            go(&mut s, poll(pr.clone(), &[lint(last, "24")], &[]), 1_050);
+            pr.state = PrState::Merged;
             let effects = go(&mut s, poll(pr, &[lint(Bucket::Fail, "24")], &[]), 1_070);
             let line = notify(ADVISORY_FAILED_KEY, NotifyKind::AdvisoryFailed);
-            assert_eq!(effects.contains(&line), news, "{retry:?} {head}");
+            assert_eq!(effects.contains(&line), news, "{retry:?} {head} {base}");
         }
 
         // The check that the session heard about still fails, though another one sorts first.
@@ -4485,12 +4495,21 @@ mod tests {
         for (sha, base) in [(B, "main"), (A, "release")] {
             let mut s = new();
             go(&mut s, answer(Some(true), &passed), 1_010);
-            let next = PrView {
-                base_ref: base.into(),
-                conflicting: None,
-                ..open(sha)
+            let next = |conflicting| {
+                let pr = PrView {
+                    base_ref: base.into(),
+                    conflicting,
+                    ..open(sha)
+                };
+                poll(pr, &passed, &["build"])
             };
-            let effects = go(&mut s, poll(next, &passed, &["build"]), 1_030);
+            // One that conflicts as well has its own line.
+            let mut both = s.clone();
+            let effects = go(&mut both, next(Some(true)), 1_030);
+            let key = both.head_notice(NotifyKind::Conflicting);
+            assert_eq!(effects, [notify(&key, NotifyKind::Conflicting)]);
+            assert_eq!(conflict_line(&both), LineFate::Stale);
+            let effects = go(&mut s, next(None), 1_030);
             assert_eq!(effects, [queue(sha)]);
             assert!(!s.conflict_unsettled() && s.detail.is_empty());
             assert_eq!(conflict_line(&s), LineFate::Stale);
@@ -4631,8 +4650,34 @@ mod tests {
             go(&mut s, answer(Some(false), &[]), 1_400);
             assert_eq!(conflict_line(&s), Stale);
         }
+
+        // A still earlier one did not record the base.
+        let mut stored = serde_json::to_value(&first).unwrap();
+        stored["base_ref"] = "".into();
+        let mut s: LandingState = serde_json::from_value(stored).unwrap();
+        let asks = [status("DCO", Bucket::ActionRequired)];
+        go(&mut s, answer(None, &asks), 1_030);
+        assert_eq!(conflict_line(&s), Wait);
+
         go(&mut first, Observation::ForgeError, 1_001 + MAX_AGE_SECS);
         assert_eq!(conflict_line(&earlier(&first, TIMED_OUT)), Type);
+
+        // The line about a passed retry names the conflict too.
+        let mut s = new();
+        let failed = [check("build", Bucket::Fail)];
+        go(&mut s, answer(Some(false), &failed), 1_010);
+        let passed = [Check {
+            link: JOB.replace("22", "23"),
+            ..check("build", Bucket::Pass)
+        }];
+        let told = go(&mut s, answer(Some(true), &passed), 1_030);
+        let [Effect::Notify { key, .. }] = &told[..] else {
+            panic!("{told:?}");
+        };
+        let mut s = earlier(&s, RERUN_CONFLICT);
+        assert!(go(&mut s, answer(None, &passed), 1_050).is_empty());
+        assert_eq!(s.detail, RERUN_CONFLICT);
+        assert_eq!(judge_lines(&[key], LandingNow::Stored(&s)), [Wait]);
     }
 
     #[test]

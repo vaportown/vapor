@@ -511,9 +511,15 @@ fn parse_reviewed_pr(out: &str, pr: u64) -> Result<PrView, String> {
                 ..last
             }
         };
+        let conflict = snapshot
+            .as_ref()
+            .and_then(|last: &PrView| last.conflicting)
+            .filter(|conflicting| *conflicting);
         if snapshot.is_some_and(changed) {
             return Err(incomplete.into());
         }
+        // A conflict stands until GitHub answers again.
+        view.conflicting = view.conflicting.or(conflict);
         snapshot = Some(view);
         for review in page_nodes(&value["latestReviews"], index + 1 < pages.len(), &mut total)? {
             seen += 1;
@@ -5010,6 +5016,8 @@ mod tests {
             ("UNKNOWN", "MERGEABLE", Some(false)),
             ("MERGEABLE", "UNKNOWN", None),
             ("MERGEABLE", "CONFLICTING", Some(true)),
+            ("CONFLICTING", "UNKNOWN", Some(true)),
+            ("CONFLICTING", "MERGEABLE", Some(false)),
         ] {
             let mut pages = pages.clone();
             for (page, answer) in pages.iter_mut().zip([first, last]) {
@@ -5284,37 +5292,73 @@ echo "$said" >> calls
 exec cat "$reply"
 "#;
 
+    /// Runs `test` again in a process of its own, where `gh` is [`GH`]. There it returns
+    /// the home folder that holds the replies.
+    fn home_with_gh(test: &str) -> Option<PathBuf> {
+        const CHILD: &str = "VAPORD_TEST_GH_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return std::env::var_os("HOME").map(PathBuf::from);
+        }
+        let home = tempfile::tempdir().unwrap();
+        vapor_test_support::write_ready_script(home.path().join("gh"), GH, 0o755);
+        let path = format!("{}:/usr/bin:/bin", home.path().display());
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env_clear()
+            .envs([
+                (CHILD, "1"),
+                ("GH_HOST", "elsewhere.example.com"),
+                ("PATH", &path),
+            ])
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        let failed = String::from_utf8_lossy(&ended.stderr);
+        assert!(
+            ended.status.success() && said.contains("1 passed"),
+            "{said}\n{failed}"
+        );
+        None
+    }
+
+    // [land.commit] The branch can start to conflict after the poll that found it ready.
+    #[tokio::test]
+    async fn the_last_read_before_a_merge_refuses_a_conflict() {
+        const TEST: &str = "landing::tests::the_last_read_before_a_merge_refuses_a_conflict";
+        let Some(home) = home_with_gh(TEST) else {
+            return;
+        };
+        for (mergeable, goes_on) in [
+            ("CONFLICTING", false),
+            ("UNKNOWN", true),
+            ("MERGEABLE", true),
+        ] {
+            let mut page = review_page(Value::Null, &[], 0, false);
+            let pr = &mut page["data"]["repository"]["pullRequest"];
+            pr["url"] = "https://github.com/o/r/pull/20".into();
+            pr["mergeable"] = mergeable.into();
+            std::fs::write(home.join("view"), page.to_string()).unwrap();
+            let read = GhForge::merge_view(None, "o/r", 20, HEAD, None).await;
+            match read {
+                Ok(_) => assert!(goes_on, "{mergeable}"),
+                Err(MergeFailure::Refused(why)) => {
+                    assert!(!goes_on, "{mergeable}: {why}");
+                    assert_eq!(why, "The pull request changed before the merge.");
+                }
+                Err(_) => panic!("{mergeable}"),
+            }
+        }
+    }
+
     // [land.commit] The daemon asks the host of the pull request. A read of a fork's workflow
     // runs that fails says nothing about them, and the next poll reads them again.
     #[tokio::test]
     async fn gh_reads_the_head_its_checks_and_the_runs_of_a_fork() {
         const TEST: &str = "landing::tests::gh_reads_the_head_its_checks_and_the_runs_of_a_fork";
-        const CHILD: &str = "VAPORD_TEST_GH_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            vapor_test_support::write_ready_script(home.path().join("gh"), GH, 0o755);
-            let path = format!("{}:/usr/bin:/bin", home.path().display());
-            let ended = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST, "--nocapture"])
-                .env_clear()
-                .envs([
-                    (CHILD, "1"),
-                    ("GH_HOST", "elsewhere.example.com"),
-                    ("PATH", &path),
-                ])
-                .env("HOME", home.path())
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&ended.stdout);
-            let failed = String::from_utf8_lossy(&ended.stderr);
-            assert!(
-                ended.status.success() && said.contains("1 passed"),
-                "{said}\n{failed}"
-            );
+        let Some(home) = home_with_gh(TEST) else {
             return;
-        }
-
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        };
         let put = |file: &str, reply: Option<Value>| {
             let file = home.join(file);
             match reply {

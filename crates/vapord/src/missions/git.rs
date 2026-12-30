@@ -630,12 +630,10 @@ mod tests {
         let long = format!("{blob}    1024\tasset\n{blob}       4\tweb/a.txt");
         for (short, needs) in [(true, 30), (false, 30), (true, 299), (false, 299)] {
             let git = |args: &[&str], limit: Duration| match args {
-                [.., "--format=%(objectsize)", "HEAD"] if !short => {
-                    Err("git ls-tree: usage".into())
-                }
                 _ if limit < Duration::from_secs(needs) => Err("git ls-tree: timed out".into()),
-                [.., "--long", "HEAD"] => Ok(long.clone()),
-                _ => Ok("1024\n4".to_owned()),
+                [.., "--format=%(objectsize)", "HEAD"] if short => Ok("1024\n4".to_owned()),
+                [.., "--long", "HEAD"] if !short => Ok(long.clone()),
+                _ => Err("git ls-tree: usage".into()),
             };
             assert_eq!(tree_bytes("HEAD", git), Some(1028), "{short} {needs}");
         }
