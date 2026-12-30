@@ -34,7 +34,7 @@ const AFTER: Secs = 10;
 pub(super) struct Facts {
     pub(super) change: Option<Change>,
     pub(super) steps: Vec<Live>,
-    pub(super) pull: Option<Pull>,
+    pub(super) pulls: Vec<Pull>,
     /// What a terminal shows goes on right now. A record can know only what has ended.
     pub(super) runs: Option<Doing>,
     pub(super) doing: Option<Doing>,
@@ -148,7 +148,7 @@ impl Line {
             Vec::new()
         };
         // A pull request goes on, or ends, after the turn.
-        live.extend(facts.pull.and_then(|pull| pull.live(clock)));
+        live.extend(facts.pulls.iter().filter_map(|pull| pull.live(clock)));
         if working {
             let doing = self.calm.show(doing, now, clock);
             live.extend(doing.map(Live::Doing));

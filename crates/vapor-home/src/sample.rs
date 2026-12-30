@@ -218,6 +218,7 @@ fn live() -> Vec<Now> {
         of,
     };
     let pull = |number, state, passed, checks| Live::Pull {
+        repo: None,
         number,
         state,
         passed,
@@ -949,6 +950,7 @@ fn missions() -> Vec<Mission> {
                 checks: None,
                 auto_stop: None,
                 failed: false,
+                report_pause: None,
             }
         })
         .collect();

@@ -301,6 +301,9 @@ pub struct Worker {
     /// The log says that it is silent, or that it can't start yet.
     #[serde(default)]
     pub silent: bool,
+    /// [missions.recover] The latest reason it couldn't start, even after the notice scrolls away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_wait: Option<String>,
     /// It can't start because no login has room for it.
     #[serde(default)]
     pub no_usage: bool,
@@ -1227,7 +1230,7 @@ impl<'a> View<'a> {
     pub fn plan(self) -> Option<Step> {
         let mut work = Work::new(self);
         if work.active() && self.manager.expired(self.now) {
-            work.pause_and_report("The report time arrived.");
+            work.report_deadline();
             return work.finish();
         }
         work.tidy();
@@ -1254,6 +1257,10 @@ impl<'a> View<'a> {
     pub fn begin(self, id: u64) -> Option<Step> {
         let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
         if self.manager.blocks_assignments(self.now)
+            || self
+                .mission
+                .auto_stop
+                .is_some_and(|policy| policy.expired(self.now))
             || !self.manager.queued
             || self.seen.turn != Some(id)
             || self.mission.status != Status::Active
@@ -1365,7 +1372,7 @@ impl<'a> View<'a> {
         let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
         let mut work = Work::new(self);
         if work.active() && self.manager.expired(self.now) {
-            work.pause_and_report("The report time arrived.");
+            work.report_deadline();
             return work.finish();
         }
         // A signal or timer can become due while the manager is thinking,
@@ -2181,6 +2188,9 @@ impl<'a> Work<'a> {
     /// The manager hears of it once, and may choose another model or another way.
     fn cant_start(&mut self, i: usize, why: &str) {
         let worker = &mut self.step.manager.workers[i];
+        // A later check can find a different obstacle without needing another manager turn.
+        let why = failure_reason(why);
+        worker.start_wait = Some(why.clone());
         if std::mem::replace(&mut worker.silent, true) {
             return;
         }
@@ -2198,6 +2208,7 @@ impl<'a> Work<'a> {
         };
         let worker = &mut self.step.manager.workers[i];
         worker.failed = worker.failed.saturating_add(1);
+        worker.start_wait = None;
         let why = failure_reason(why);
         worker.failure = Some(why.clone());
         worker.retry_at = retry_at(self.view.now, worker.failed);
@@ -2323,6 +2334,7 @@ impl<'a> Work<'a> {
             result_after: 0,
             wrote_result: false,
             silent: false,
+            start_wait: None,
             no_usage: false,
             landing: None,
         });
@@ -2422,6 +2434,9 @@ impl<'a> Work<'a> {
             EntryKind::Answer | EntryKind::Message | EntryKind::Problem => {
                 e.author != Author::Manager
             }
+            // [missions.stop] A progress report stays in the log across a
+            // resume. It must not wake a quiet wait as if a worker finished.
+            EntryKind::Result if e.author == Author::Vapor && e.session.is_none() => false,
             // [missions.stop] A scheduled result can meet the brief. Wait for the
             // worker to finish before asking the manager to decide.
             EntryKind::Result => {
@@ -2990,7 +3005,11 @@ impl<'a> Work<'a> {
         let quiet = &mut manager.scheduled_results;
         quiet.retain(|seq| *seq > self.step.read_to);
         let mut spare = manager.workers.iter().filter(|w| w.ended()).count();
-        manager.workers.retain(|w| {
+        manager.workers.retain_mut(|w| {
+            // A pane can open by request, by hand, or before a saved reply arrives.
+            if !matches!(w.stage, Stage::Queued | Stage::Opening { asked: false, .. }) {
+                w.start_wait = None;
+            }
             if spare <= REMEMBERED || !w.ended() || w.holds_place() {
                 return true;
             }
@@ -3136,6 +3155,7 @@ fn unchanged(view: View<'_>) -> Step {
 
 fn reasons(due: bool, waking: &[&Entry]) -> String {
     let mut why = Vec::new();
+    let mut reports = Vec::new();
     if due {
         why.push("The next check is due.");
     }
@@ -3158,6 +3178,10 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
                 "The mission reached its limit, or is below it again."
             }
             EntryKind::Message => "Another mission wrote.",
+            EntryKind::Problem if entry.author == Author::Worker => {
+                reports.push(entry.seq);
+                continue;
+            }
             EntryKind::Problem => "Something went wrong.",
             EntryKind::Result => "A worker finished.",
             EntryKind::Decision => "The person decided something.",
@@ -3166,6 +3190,21 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
         if !why.contains(&reason) {
             why.push(reason);
         }
+    }
+    // [missions.recover] Keep worker text in the log. The reason goes to
+    // both the person and the manager and can cover a full page of entries.
+    let detail;
+    if let Some(last) = reports.last() {
+        detail = match reports.as_slice() {
+            [n] => format!("A worker reported a problem in log entry {n}."),
+            [a, b] => format!("Worker reports flagged problems in log entries {a} and {b}."),
+            [a, b, c] => format!("Worker reports flagged problems in log entries {a}, {b}, {c}."),
+            _ => format!(
+                "{} worker reports flagged problems. See log entry {last} for the latest.",
+                reports.len()
+            ),
+        };
+        why.push(&detail);
     }
     if why.is_empty() {
         why.push("The log has many new entries.");

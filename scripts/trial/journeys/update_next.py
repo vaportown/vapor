@@ -65,6 +65,23 @@ def sessions(home):
     me.all_well()
 
 
+@journey("screen.restart", limit=290)
+def in_place(home):
+    """The service starts another release in its own process while a session works. The open screen changes to that release in its tab, and
+    keeps the prompt that wasn't sent."""
+    home.approvals("off")
+    home.plan(**{"Write the text": [["work", 900, "Writing"]]})
+    me = Person(home, clients=("claude",), moves=True, since=LAST)
+    writer = me.session("writer", "Write the text")
+    screen = me.update()
+    screen.type("Order the paint")
+    screen.sees("Order the paint")
+    me.starts_over(writer)
+    screen.sees("Order the paint", within=60)
+    screen.picture("back")
+    me.all_well()
+
+
 @journey("limit.wait", limit=290)
 def waits(home):
     """Two sessions wait at their limit during the update: one of Codex for two minutes, and one of Claude for days, until the person claims a

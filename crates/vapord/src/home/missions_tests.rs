@@ -776,6 +776,60 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
     }
 }
 
+// [missions.stop] Only a person looking at this report can remove its deadline.
+#[tokio::test]
+async fn resume_after_report_rechecks_the_caller_and_the_plan() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "report").await;
+    let db = state.vapor_store().unwrap();
+    let at = DaemonState::now_secs() - 1;
+    let edit = Edit {
+        plan: Some(wire::Plan {
+            report_at: Some(at),
+            judge: true,
+            ..Default::default()
+        }),
+        schedule: Some(Schedule::Every {
+            secs: 3600,
+            next: at + 3600,
+        }),
+        ..Default::default()
+    };
+    db.edit_mission(&id, &edit, Author::Person, None, at - 120)
+        .unwrap();
+    assert_eq!(look(&db, &id, at, None), 0);
+    let (_, chat) = session(&state, "chat", Some((&id, Role::Chat))).await;
+    let report = db.mission_record(&id).unwrap().unwrap();
+    assert_eq!(report.status, Status::Paused);
+    let revision = report.revision;
+    assert_eq!(
+        read(&state, &[], &[])[0].report_pause,
+        Some(vapor_proto::home::ReportPause::Resume { revision })
+    );
+    let action = MissionAct::ResumeAfterReport { revision };
+    let request = Request::Set {
+        mission: Some(id.clone()),
+        act: action,
+    };
+    assert!(refused(&ask(&state, &chat, &request).await));
+    assert!(act(&state, id.clone(), MissionAct::Resume).await.is_err());
+    state.connections_only_for_test(true);
+    assert!(act(&state, id.clone(), action).await.is_err());
+    state.connections_only_for_test(false);
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), report);
+    let Said::Mission { mission } = ask(&state, "person", &request).await else {
+        panic!("the report could not resume")
+    };
+    assert_eq!(mission.mission.status, Status::Active);
+    let plan = mission.plan.as_ref().unwrap();
+    assert_eq!(plan.report_at, None);
+    assert!(plan.judge);
+    assert_eq!(mission.mission.run_at, report.run_at);
+    assert_eq!(read(&state, &[], &[])[0].report_pause, None);
+    assert!(refused(&ask(&state, "person", &request).await));
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), mission.mission);
+}
+
 // [missions.wait] [missions.turn] The person can ask for a review between timer ticks.
 #[tokio::test]
 async fn check_now_does_not_spend_a_watch_or_move_the_worker() {
@@ -1531,15 +1585,34 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
         since: 1,
         asked: true,
     };
-    assert_eq!(says(opening.clone(), closed, rests, 4, on), "starts");
-    // The list has its session.
-    assert_eq!(says(opening, works, rests, 4, on), "");
+    assert_eq!(says(opening.clone(), closed, rests, 4, on), "is starting");
+    // The session list groups launching and working tasks together.
+    assert_eq!(says(opening.clone(), works, rests, 4, on), "is starting");
+    for visible in [
+        rests,
+        SessionState::NeedsYou,
+        SessionState::WaitingForUsage { until: None },
+    ] {
+        assert_eq!(says(opening.clone(), visible, rests, 4, on), "");
+    }
     assert_eq!(says(Stage::Open, works, rests, 4, on), "");
     let ended = Stage::Ended {
         why: vapor_core::missions::Why::Stopped,
         closing: false,
     };
     assert_eq!(says(ended, closed, rests, 4, on), "");
+
+    // [missions.recover] A failed worker needs the manager's attention even
+    // when its last log entry has scrolled away. Never hide a running retry.
+    let failed = Stage::Ended {
+        why: vapor_core::missions::Why::Failed,
+        closing: false,
+    };
+    assert_eq!(
+        says(failed.clone(), closed, rests, 4, on),
+        "closed after a failure"
+    );
+    assert_eq!(says(failed, works, rests, 4, on), "");
 
     let says = |worker: Hired| waits(&worker, &mission, &Manager::default(), |_| None).unwrap();
     // No login has room for it, or Git fails.
@@ -1552,7 +1625,28 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
             silent: true,
             ..worker("w2", stage)
         };
+        let mut kept = serde_json::to_value(&silent).unwrap();
         assert_eq!(says(silent), "can't start yet");
+        kept["start_wait"] = json!("The worktree needs 20 MiB plus a 300 MiB reserve.");
+        let blocked: Hired = serde_json::from_value(kept).unwrap();
+        if matches!(blocked.stage, Stage::Opening { .. }) {
+            for state in [
+                SessionState::NeedsYou,
+                SessionState::WaitingForUsage { until: None },
+                rests,
+            ] {
+                // The reason for a previous attempt must not cover a newer
+                // question, usage limit, or result from the worker.
+                assert_eq!(
+                    waits(&blocked, &mission, &Manager::default(), |_| Some(state)),
+                    None
+                );
+            }
+        }
+        assert_eq!(
+            says(blocked),
+            "can't start yet (The worktree needs 20 MiB plus a 300 MiB reserve)"
+        );
     }
     let failed = |retry_at| Hired {
         retry_at,
@@ -1569,6 +1663,56 @@ async fn a_worker_that_isnt_open_says_what_it_waits_for() {
     let queued = worker("w2", Stage::Queued);
     let words = waits(&queued, &mission, &full, |_| None);
     assert_eq!(words.as_deref(), Some("waits for the limit"));
+}
+
+// [missions.list] A launch record can exist before the wrapper registers.
+#[tokio::test]
+async fn a_worker_that_isnt_open_does_not_count_as_working() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "opening").await;
+    let (task_id, _) = session(&state, "first", Some((&id, Role::Worker))).await;
+    let mut task = state.get_task(&task_id).unwrap();
+    task.state = TaskState::Launching;
+    task.session_id = None;
+    task.account_id = None;
+    state.hold_tasks().upsert(task);
+    let (_, sessions, ..) = super::super::sessions::read(&state, &[]);
+    assert_eq!(
+        session_state(&sessions)(&task_id),
+        Some(SessionState::Working)
+    );
+    let db = state.vapor_store().unwrap();
+    let mut listed = db.list_missions(Some(&id), 0).unwrap().remove(0);
+    let hire = |stage: Stage| -> Hired {
+        serde_json::from_value(json!({
+            "name": "w1", "session": task_id, "stage": stage, "model": "sol", "brief": "Test it.",
+        }))
+        .unwrap()
+    };
+    let mut manager = Manager {
+        workers: vec![hire(Stage::Opening {
+            since: 1,
+            asked: true,
+        })],
+        ..Manager::default()
+    };
+    listed.manager = manager.json();
+    let row = on_the_screen(&listed, &sessions, &[], str::to_string);
+    assert_eq!(
+        worker_state(&manager.workers[0], session_state(&sessions)),
+        None
+    );
+    assert_eq!(row.waiting, ["w1 is starting: Test it."]);
+    assert!(row.workers.is_empty());
+    manager.workers[0] = hire(Stage::Open);
+    listed.manager = manager.json();
+    let row = on_the_screen(&listed, &sessions, &[], str::to_string);
+    assert!(row.waiting.is_empty());
+    assert_eq!(
+        worker_state(&manager.workers[0], session_state(&sessions)),
+        Some(SessionState::Working)
+    );
+    assert_eq!(row.workers, [task_id]);
 }
 
 #[tokio::test]

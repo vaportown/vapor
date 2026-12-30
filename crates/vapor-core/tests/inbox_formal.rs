@@ -399,8 +399,13 @@ fn senders_complete_unique_and_merge_notice_boundary() {
         assert!(unique.contains(required), "missing sender `{required}`");
     }
 
-    // Only a bare merge notice prefixed by `PREFIX` counts as a notice.
+    // [land.commit] Only the fixed response format can accompany the merge.
     let merge = merged_line(&["vaportown/vapor#42".to_owned()]);
+    let summary = vapor_core::landing::MERGE_SUMMARY;
+    assert!(is_notice(&format!("{PREFIX}{merge}{summary}")));
+    for extra in [summary, " Run the release.", "x"] {
+        assert!(!is_notice(&format!("{PREFIX}{merge}{summary}{extra}")));
+    }
     assert!(is_notice(&format!("{PREFIX}{merge}")));
     assert!(is_notice(&format!("  {PREFIX}{merge}  ")));
     assert!(!is_notice(&merge));

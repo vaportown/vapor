@@ -88,6 +88,7 @@ fn a_landing_rerun_replaces_the_old_check_in_the_tile_and_preview() {
     home.live = vec![Now {
         id: session.id.clone(),
         live: vec![Live::Pull {
+            repo: None,
             number: 8,
             state: PullState::Failed,
             passed: 2,
@@ -909,6 +910,7 @@ fn what_goes_on_has_rows_of_its_own_that_move_nothing_below() {
     let change = now(SessionState::Working, &change).0;
     assert_eq!(change, ["Now", "Compacting its conversation", "", ""]);
     let pull = Live::Pull {
+        repo: None,
         number: 402,
         state: PullState::Merged,
         passed: 7,
