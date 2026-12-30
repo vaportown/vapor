@@ -62,19 +62,29 @@ fn fresh(proposal: &Finish) -> bool {
         .is_some_and(|ms| ms <= 1_000)
 }
 
-fn eligible(state: &DaemonState, task: &TaskRecord, wrapper: &str, pid: u32) -> bool {
+/// [sessions.open] A merge can finish while another job or question keeps
+/// the turn open. Asking for a recap and closing a pane both need a quiet turn.
+pub(crate) fn settled(state: &DaemonState, task: &TaskRecord, wrapper: &str) -> bool {
     task.state == TaskState::Idle
         && task.attention.is_none()
         && !state.home_signal().looks.working_in(&task.id)
         && task.host_id.as_ref() == Some(state.host_id())
-        && task.pid == Some(pid)
         && task.session_id.as_ref().is_some_and(|s| s.0 == wrapper)
-        && sessions::client(task) != vapor_proto::home::Client::OpenCode
-        && actions::opened_here(task)
         && actions::ended(task).is_none()
         && mission_of(task).is_none()
         && !task.uses_connection()
         && !crate::tasks::cut_off(task)
+        && ![TurnEnd::Checking, TurnEnd::Input]
+            .iter()
+            .any(|end| task.headline == end.label())
+        && matches!(Sights::read(state, &task.id), (0, None))
+}
+
+fn eligible(state: &DaemonState, task: &TaskRecord, wrapper: &str, pid: u32) -> bool {
+    settled(state, task, wrapper)
+        && task.pid == Some(pid)
+        && sessions::client(task) != vapor_proto::home::Client::OpenCode
+        && actions::opened_here(task)
         && actions::conversation(task).is_some_and(|(native, account)| {
             !account.is_empty()
                 && state.with_tasks(|tasks| {
@@ -87,10 +97,6 @@ fn eligible(state: &DaemonState, task: &TaskRecord, wrapper: &str, pid: u32) -> 
                 }) == Some(true)
         })
         && !task.facets.contains_key(vapor_proto::RESUME_FACET)
-        && ![TurnEnd::Checking, TurnEnd::Input]
-            .iter()
-            .any(|end| task.headline == end.label())
-        && matches!(Sights::read(state, &task.id), (0, None))
 }
 
 pub(crate) async fn propose(

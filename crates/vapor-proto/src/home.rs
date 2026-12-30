@@ -848,6 +848,9 @@ pub enum Live {
     Steps { name: String, done: u32, of: u32 },
     /// A pull request that `vapor land` watches.
     Pull {
+        /// [sessions.live] Two finished watches can share a number.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
         number: u64,
         state: PullState,
         passed: u32,
@@ -2669,6 +2672,7 @@ mod tests {
         home.sessions = vec![session("s0", "Fix the flaky upload test")];
         home.apply(*change).unwrap();
         let pull = |state, passed| Live::Pull {
+            repo: None,
             number: 596,
             state,
             passed,

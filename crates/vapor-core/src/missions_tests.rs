@@ -556,6 +556,50 @@ fn workers_cant_keep_the_manager_from_working() {
     assert_eq!(bed.turn().why, "A worker finished.");
 }
 
+// [missions.recover] A problem in the work is different from a failed manager turn.
+#[test]
+fn worker_problem_reports_point_to_the_log_without_copying_the_text() {
+    let mut bed = Bed::checked();
+    bed.write(Author::Worker, EntryKind::Result, "Done.");
+    let result = bed.last().clone();
+    bed.write(Author::Worker, EntryKind::Problem, "private\nsecond line");
+    let first = bed.last().clone();
+    assert_eq!(
+        reasons(false, &[&first]),
+        format!("A worker reported a problem in log entry {}.", first.seq)
+    );
+
+    bed.write(Author::Worker, EntryKind::Problem, "another private report");
+    let second = bed.last().clone();
+    assert_eq!(
+        reasons(false, &[&first, &second]),
+        format!(
+            "Worker reports flagged problems in log entries {} and {}.",
+            first.seq, second.seq
+        )
+    );
+    bed.write(Author::Worker, EntryKind::Note, "not a problem");
+    bed.write(Author::Worker, EntryKind::Problem, "another report");
+    let third = bed.last().clone();
+    assert_eq!(
+        reasons(false, &[&result, &first, &second, &third]),
+        format!(
+            "A worker finished. Worker reports flagged problems in log entries {}, {}, {}.",
+            first.seq, second.seq, third.seq
+        )
+    );
+
+    bed.write(Author::Worker, EntryKind::Problem, "one more");
+    let fourth = bed.last();
+    assert_eq!(
+        reasons(true, &[&first, &second, &third, fourth]),
+        format!(
+            "The next check is due. 4 worker reports flagged problems. See log entry {} for the latest.",
+            fourth.seq
+        )
+    );
+}
+
 #[test]
 fn a_note_changes_nothing_for_a_turn() {
     let mut bed = Bed::new();
