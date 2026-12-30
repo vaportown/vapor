@@ -29,11 +29,13 @@ pub(super) fn upgrade_fence(conn: &SqliteConn, record: &Record, edit: &Edit) -> 
             return Err("Wait until the mission can start work.".into());
         }
         let active = conn.query_cached(
-            "SELECT 1 FROM missions WHERE id=?1
+            &format!(
+                "SELECT 1 FROM missions WHERE id=?1
              AND NOT EXISTS (SELECT 1 FROM mission_auto_stop WHERE mission_id=?1
                               AND (until_secs<=?2 OR max_checks<=coalesce(json_extract(manager,'$.stop.checks'),0)))
-             AND NOT EXISTS (SELECT 1 FROM mission_log WHERE mission_id=?1 AND kind='brief'
-                             AND request_id LIKE 'start/shepherd/%')",
+             AND id NOT IN ({})",
+                crate::missions::SHEPHERD_BRIEFS
+            ),
             &[id.as_str().into(), job.changed.into()],
         )?;
         if active.is_empty() {

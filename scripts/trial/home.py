@@ -480,6 +480,20 @@ class Screen:
         self.act(f"taps {words}")
         self.home.app.click(*self.place(words, row, cols))
 
+    def select(self, words, to=None):
+        """Drags the pointer from the first letter of these words to their last one, or to the last one of `to`."""
+        to = to or words
+        self.place(words), self.place(to)
+        self.act(f"drags over {words}" if to == words else f"drags from {words} to {to}")
+        (x, y), (end, below) = self.place(words), self.place(to)
+        self.home.app.drag((x - len(words) // 2, y), (end - len(to) // 2 + len(to) - 1, below))
+
+    def copied(self, words):
+        """Waits until these words are what the clipboard got last."""
+        copies = self.home.app.copies
+        until(lambda: copies[-1:] == [words], lambda: f"the clipboard got {copies[-3:]}, not “{words}”")
+        self.home.say("copied", words)
+
     def size(self, cols, rows, theme=None):
         self.home.app.resize(cols, rows, theme)
         until(lambda: (self.tape.read().cols, self.tape.screen.rows) == (cols, rows), f"the {self.name} didn't get its new size")

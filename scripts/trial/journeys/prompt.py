@@ -1,7 +1,8 @@
 # Copyright 2026 XTE Industries LLC
 # SPDX-License-Identifier: MIT
 
-"""The prompt and what it starts: the list of models, names, earlier prompts, a login without room, two Enters, and a restart of the screen."""
+"""The prompt and what it starts: the list of models, names, earlier prompts, selected text, a login without room, two Enters, and a restart
+of the screen."""
 import sys
 
 from home import choice, comes, until
@@ -14,17 +15,21 @@ def models(home):
     for client in ("claude", "codex", "agy"):
         home.login(client)
     home.begin()
+    home.wait_for_logins(3)
     me = home.screen()
     for client, name, model in (("claude", "Sonnet", "sonnet"), ("codex", "Sol", "sol"), ("agy", "Helium", "helium")):
         prompt = f"Write a {client} note"
         me.type(prompt)
-        me.sees(prompt, "Claude · Opus", "· max")  # The choice of the last one was for that one alone.
+        me.sees(prompt, "· Opus", "· max")  # The choice of the last one was for that one alone.
         me.key("tab")
-        me.sees("MODELS", "Claude", "Codex", "Mission", "EFFORT")
+        me.sees("MODELS", "Opus", "Astra", "Neon", "Mission", "EFFORT")
         me.picture(f"models-{client}")
         me.tap(name)
         me.sees(f"· {name}")
         me.tap("low")
+        me.key("enter")  # It only chooses, and the prompt stays for the next one.
+        me.misses("MODELS")
+        me.sees(f"❯ {prompt}", f"· {name}", "· low")
         me.key("enter")
         me.sees(f"Started {name}")
         new = home.client(prompt)
@@ -37,6 +42,41 @@ def models(home):
         me.sees(f"❯ Write a {client} note")
     me.key("down", "down", "down")
     me.sees("Describe the work")
+
+
+@journey("screen.select", "prompt.models", limit=100, new=True)
+def select(home):
+    """What somebody selects, copies, or cuts is on the clipboard, and the draft stays while it gets another model."""
+    home.login("claude")
+    home.begin()
+    me = home.screen()
+    me.sees("Describe the work")
+    me.paste("Fix the upload\nThen run every test")
+    me.select("the upload")
+    me.sees("10 letters selected", "C copy")  # The column is narrow, so the key is ⌃C.
+    me.picture("selected")
+    me.key("ctrl+c")
+    me.copied("the upload")
+    me.sees("Copied 10 letters", "Fix the upload")
+    me.tap("run every test")
+    me.key("ctrl+a", "ctrl+k")
+    me.copied("Then run every test")
+    me.misses("run every test")
+    me.key("ctrl+y")
+    me.sees("Then run every test")
+    me.key("tab")
+    me.sees("MODELS", "choose")
+    me.tap("Sonnet")
+    me.key("enter")  # It only chooses.
+    me.misses("MODELS")
+    me.sees("· Sonnet", "Fix the upload", "Then run every test")
+    me.key("ctrl+a", "ctrl+a", "super+c")
+    me.copied("Fix the upload\nThen run every test")
+    me.picture("copied")
+    me.key("enter")
+    me.sees("Started Sonnet")
+    new = home.client("Fix the upload")
+    home.check(new["first"] == "Fix the upload\nThen run every test", f"the client got “{new['first']}”")
 
 
 @journey("prompt.names", limit=100)
@@ -91,7 +131,7 @@ def used_up(home):
     home.login("claude", five=100, five_resets=1.5)
     home.begin()
     me = home.screen()
-    me.sees("5h limit")
+    me.sees("Empty, back")
     me.type("Fix the upload")
     me.key("enter")
     me.sees("No login has room for", "Fix the upload")
@@ -145,7 +185,7 @@ def stays(home):
     home.begin()
     home.vapor("settings", "switch-logins", "off")
     me = home.screen()
-    me.sees("Claude · Opus", "5h limit")
+    me.sees("· Opus ·", "back at")
     me.picture("stays")
     me.type("Fix the upload")
     me.key("enter")
@@ -169,10 +209,10 @@ def two_enters(home):
     me.type("Then write the notes")
     me.key("tab")
     me.tap("Sonnet")
-    me.sees("Claude · Sonnet")  # The list has the name before the tap has arrived, too.
+    me.sees("· Sonnet")  # The list has the name before the tap has arrived, too.
     me.end()
     again = home.screen("again")
-    again.sees("Then write the notes", "Claude · Sonnet")
+    again.sees("❯ Then write the notes", "· Sonnet")
     again.picture("after-restart")
 
 

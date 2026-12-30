@@ -1479,7 +1479,8 @@ impl VaporStore {
 
     /// Queues a message. Returns `false`, storing nothing, when a message was
     /// already stored under `put.id`, whatever became of it. Also deletes messages
-    /// older than [`INBOX_KEEP_SECS`], except pending notices for unread work.
+    /// older than [`INBOX_KEEP_SECS`], except recent mission claims and receipts
+    /// and pending notices for unread work.
     pub fn inbox_put(&self, put: &InboxPut<'_>, now: u64) -> Result<bool, String> {
         self.inbox_put_with_meta(put, None, now)
     }
@@ -1538,14 +1539,21 @@ impl VaporStore {
                 message_id = Self::landing_message_id(conn, put.id, put.session)?;
             }
             let cutoff = [now.saturating_sub(INBOX_KEEP_SECS).into()];
-            // A hold or pause can outlast inbox retention. Preserve the
-            // original claim ID until this delivery settles or is superseded.
+            // [missions.recover] [work.request] Work notices share the stored
+            // source with mission instructions. Only instructions need recent
+            // delivery evidence after a pause. Keep unread work until opened.
             conn.execute(
                 "DELETE FROM session_inbox WHERE created < ?1 AND NOT (
-                    source = 'mission' AND state IN ('queued', 'claimed') AND EXISTS (
-                        SELECT 1 FROM work_delivery d JOIN work_records w ON w.id = d.work
-                        WHERE d.message = session_inbox.id AND d.session = session_inbox.session
-                          AND d.opened IS NULL AND w.open = 1
+                    source = 'mission' AND (
+                        (id GLOB 'mission/*' AND (
+                            (state = 'claimed' AND COALESCE(claimed_at, 0) >= ?1)
+                            OR (state = 'delivered' AND COALESCE(settled_at, 0) >= ?1)
+                        ))
+                        OR (state IN ('queued', 'claimed') AND EXISTS (
+                            SELECT 1 FROM work_delivery d JOIN work_records w ON w.id = d.work
+                            WHERE d.message = session_inbox.id AND d.session = session_inbox.session
+                              AND d.opened IS NULL AND w.open = 1
+                        ))
                     )
                  )",
                 &cutoff,
@@ -1741,6 +1749,7 @@ impl VaporStore {
             if claimed == 0 {
                 return Ok(None);
             }
+            crate::missions::tell_changed(conn, &claim.id)?;
             for carried in claim.carries.iter().filter(|id| **id != claim.id) {
                 conn.execute(
                     "UPDATE session_inbox SET state = 'claimed', claimed_at = ?3, carrier = ?4 \
@@ -1808,6 +1817,9 @@ impl VaporStore {
                 ],
             )?;
             if changed > 0 {
+                if matches!(outcome, InboxSettle::SENT | InboxSettle::UNCONFIRMED) {
+                    crate::missions::tell_changed(conn, id)?;
+                }
                 conn.execute(
                     "UPDATE session_inbox SET state = ?3, outcome = ?4, settled_at = ?5, \
                      carrier = NULL WHERE carrier = ?1 AND wrapper_session = ?2 \
@@ -1842,11 +1854,29 @@ impl VaporStore {
         let mut guard = self.lock();
         let host = self.device_hex16();
         let changed = guard.conn.with_tx(|conn| {
+            // [missions.recover] A reset can overtake a receipt on its way to
+            // the daemon. Even an expired claim may have submitted the text.
+            let attempts = conn.query_cached(
+                "SELECT id FROM session_inbox WHERE wrapper_session = ?1
+                 AND state IN ('queued', 'claimed') AND source = 'mission'
+                 AND claimed_at IS NOT NULL",
+                &[wrapper_session.into()],
+            )?;
             let retired = conn.execute(
                 "UPDATE session_inbox SET state = 'failed', outcome = ?2, settled_at = ?3, \
                  carrier = NULL WHERE wrapper_session = ?1 AND state IN ('queued', 'claimed')",
                 &[wrapper_session.into(), INBOX_STALE.into(), now.into()],
             )?;
+            for row in &attempts {
+                let id = row.text(0);
+                if InboxMessage::is_worker_instruction(id) {
+                    conn.execute_cached(
+                        "UPDATE session_inbox SET outcome = ?2 WHERE id = ?1",
+                        &[id.into(), InboxSettle::UNCONFIRMED.into()],
+                    )?;
+                    crate::missions::tell_changed(conn, id)?;
+                }
+            }
             conn.execute(
                 "DELETE FROM landing_wait_messages WHERE wrapper_session = ?1 OR session = ?2",
                 &[wrapper_session.into(), opt_text(session_record)],

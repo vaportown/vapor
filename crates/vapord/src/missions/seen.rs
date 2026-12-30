@@ -305,6 +305,9 @@ fn landing(task: &TaskRecord) -> Option<(String, String)> {
     let what = match landing.phase {
         LandingPhase::Failed => "a check failed on",
         LandingPhase::Abandoned => "Vapor stopped watching",
+        _ if crate::landing::base_detail(&landing.detail) == vapor_core::landing::MERGE_MISSING => {
+            "check the missing merge request for"
+        }
         _ if landing.merge_refused => "the merge was refused for",
         _ => return None,
     };
@@ -325,6 +328,21 @@ mod tests {
     use std::fs;
     use vapor_proto::AccountReadiness;
     use vapor_providers::claude::slug_for_cwd;
+
+    #[test]
+    fn a_missing_queue_entry_needs_attention_without_claiming_a_refusal() {
+        let mut task = task("m-1-w1");
+        task.facets.insert(
+            vapor_proto::LANDING_FACET.into(),
+            json!({
+                "repo":"o/r","pr":7,"url":"https://github.com/o/r/pull/7",
+                "phase":"checking","merge":true,"checks_passed":1,"checks_total":1,
+                "detail":vapor_core::landing::MERGE_MISSING
+            }),
+        );
+        let (_, text) = landing(&task).unwrap();
+        assert!(text.contains("queue entry") && !text.contains("refused"));
+    }
 
     #[test]
     fn a_failed_start_or_resume_is_distinct_from_losing_a_running_session() {

@@ -31,9 +31,9 @@ Use `--external` for work in another project. Inside Vapor, `track` picks up the
 <a id="background-supervisor-and-ground-truth-revival"></a>
 ### How Vapor handles an update
 
-By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, new feedback from a reviewer, then inactivity.
+By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, a check that asks for action, a workflow that GitHub holds, new feedback from a reviewer, then inactivity.
 
-- **Session running.** Conflicts, failed checks, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw` in Codex or Antigravity. In Claude Code it waits for a main prompt too. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
+- **Session running.** Conflicts, failed checks, requests for action, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw` in Codex or Antigravity. In Claude Code it waits for a main prompt too. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
 - **Session ended.** Check the recorded commit against the latest one on GitHub before you resume work. See `vapor prs --help` for how to list and acknowledge pending reminders.
 - **Upstream change merged.** Vapor triggers the registered follow-up once. For the parser example, check which version contains the fix, rerun the empty-input case, then decide whether to remove the workaround.
 
@@ -74,7 +74,7 @@ Put flags before `--` when the message begins with a dash, as in `vapor msg send
 
 For `btw` and `urgent`, the host wakes the recipient when it queues a message. The wrapper can type into the first free editor it recognizes during a turn. It checks the full draft before pressing Enter. Both modes expire two minutes after the host queues the message, even if a side question falls back to a main prompt. The inbox records the outcome as `expired`. Use `--mode main` for work that can wait longer.
 
-Claude Code holds a message that arrives during a turn. Its model reads the message with the next tool result, or as the next prompt if the turn ends first. Vapor leaves Claude Code's own `/btw` to you. That command answers in a panel that keeps the keyboard until you close it, and the conversation sees neither the question nor the answer.
+Claude Code holds a message that arrives during a turn. Its model reads the message with the next tool result, or as the next prompt if the turn ends first. Claude Code can move a running command to the background so that the model reads the message sooner. The command keeps running. Vapor leaves Claude Code's own `/btw` to you. That command answers in a panel that keeps the keyboard until you close it, and the conversation sees neither the question nor the answer.
 
 If the host omits the deadline, the wrapper can limit only the time it holds a `btw` or `urgent` message. The wrapper applies [updates](../README.md#update) at an idle prompt.
 

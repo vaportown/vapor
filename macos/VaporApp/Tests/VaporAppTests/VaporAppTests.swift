@@ -242,7 +242,7 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(state.version, 2)
         XCTAssertEqual(state.needs.count, 1)
         XCTAssertEqual(state.needs[0].kind, .missionResult)
-        XCTAssertEqual(NotificationCoordinator.makePayload(for: state.needs[0]).subtitle, "Mission finished")
+        XCTAssertEqual(NotificationCoordinator.makePayload(for: state.needs[0]).subtitle, "Mission result")
         XCTAssertEqual(state.needs[0].openTarget, "m1")
 
         // Out-of-order version gap is rejected so the watcher reopens cleanly.
@@ -807,6 +807,41 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(rexOpened.withLock { $0 }, 1)
     }
 
+    // [screen.foot] A switch can work while Vapor can't save it. The feed often follows the reply.
+    @MainActor
+    func testAWakeWarningStaysOnlyBesideTheSwitchThatIsNotSaved() throws {
+        _ = NSApplication.shared
+        for (why, stays) in [("unsaved", true), ("failed", false), ("changed", false)] {
+            let say = "This is the reason."
+            let server = try MockLoopbackServer { request, fd in
+                sendText(fd, request.hasPrefix("POST /v1/home/act")
+                    ? "HTTP/1.0 200 OK\r\n\r\n{\"result\":\"refused\",\"why\":\"\(why)\",\"say\":\"\(say)\"}"
+                    : "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"version\":\"0.8.5\"}")
+            }
+            defer { server.stop() }
+            let owner = VaporPopoverController(daemonClient: DaemonClient(
+                endpoint: .tcp(host: "127.0.0.1", port: server.port), tokenProvider: { "test-local-token" }))
+            func show(_ mode: WakeMode) {
+                owner.wake = WakeState(mode: mode, support: "display")
+            }
+            func warned() -> Bool { owner.buildContextMenu().item(withTitle: say) != nil }
+
+            show(.automatic)
+            let keep = try XCTUnwrap(owner.buildContextMenu().item(withTitle: "Keep awake"))
+            XCTAssertTrue(NSApplication.shared.sendAction(try XCTUnwrap(keep.action), to: keep.target, from: keep))
+            let deadline = Date().addingTimeInterval(10)
+            while !warned(), Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.02))
+            }
+            XCTAssertTrue(warned(), why)
+            // A switch that didn't change here can still change elsewhere.
+            show(.awake)
+            XCTAssertEqual(warned(), stays, why)
+            show(.unlocked)
+            XCTAssertFalse(warned(), why)
+        }
+    }
+
     // [queue.first] The socket can split a question or its UTF-8 characters at any byte.
     func testEverySplitOfAQuestionAndItsWithdrawal() {
         let snapshot = #"{"all":{"version":1,"needs":[]}}"#
@@ -1193,6 +1228,61 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(reports, ["\u{1b}[?997;2n"])
     }
 
+    // The program copies with OSC 52. Only whole text may replace what is on the clipboard.
+    func testGhosttyEngineHandsOverCopiedTextAndRefusesReads() throws {
+        let engine = try GhosttyTerminalEngine(cols: 80, rows: 24, cellWidthPx: 16, cellHeightPx: 32, isDark: true)
+        defer { engine.close() }
+        var copied: [String] = []
+        var replies = Data()
+        engine.onClipboardWrite = { copied.append($0) }
+        engine.onWritePTY = { replies.append($0) }
+        func copy(_ base64: String, to target: String = "c", end: String = "\u{1b}\\") -> [String] {
+            copied = []
+            engine.writeVT(Data("\u{1b}]52;\(target);\(base64)\(end)".utf8))
+            return copied
+        }
+        func base64(_ text: String) -> String { Data(text.utf8).base64EncodedString() }
+
+        let text = "First line\n\tひとつ 🔎"
+        XCTAssertEqual(copy(base64(text)), [text])
+        XCTAssertEqual(copy(base64(text), end: "\u{07}"), [text])
+        copied = []
+        for byte in "\u{1b}]52;c;\(base64(text))\u{1b}\\".utf8 { engine.writeVT(Data([byte])) }
+        XCTAssertEqual(copied, [text], "The PTY can split a copy anywhere")
+        XCTAssertFalse(engine.writeVT(Data("\u{1b}[?2026h".utf8)))
+        XCTAssertEqual(copy(base64(text)), [text], "A held frame must not hold the clipboard")
+        engine.writeVT(Data("\u{1b}[?2026l".utf8))
+
+        for (payload, target, reason) in [
+            ("Q2Fm6Q==", "c", "Latin-1 bytes are not UTF-8"), ("Q2Fm@@@@", "c", "not Base64"), ("", "c", "a request to clear"),
+            (base64(text), "p", "the X11 selection, which a Mac does not have"), ("?", "c", "a request to read"),
+        ] {
+            XCTAssertEqual(copy(payload, to: target), [], reason)
+        }
+        XCTAssertEqual(replies, Data(), "The program can never read the clipboard")
+
+        // OSC 5522 shares the callback. It can offer more than one text, and it shows the engine's reply.
+        func offer(_ parts: [(mime: String, text: String)]) -> String {
+            (copied, replies) = ([], Data())
+            let data = parts.map { "\u{1b}]5522;type=wdata:mime=\(base64($0.mime));\(base64($0.text))\u{1b}\\" }.joined()
+            engine.writeVT(Data("\u{1b}]5522;type=write\u{1b}\\\(data)\u{1b}]5522;type=wdata\u{1b}\\".utf8))
+            return String(decoding: replies, as: UTF8.self)
+        }
+        XCTAssertEqual(offer([("text/plain", text)]), "\u{1b}]5522;type=write:status=DONE\u{1b}\\")
+        XCTAssertEqual(copied, [text])
+        for (parts, status) in [([("text/plain", "")], "EINVAL"), ([("text/html", text)], "ENOSYS"),
+                                ([("text/plain", text), ("text/html", text)], "ENOSYS")] {
+            XCTAssertEqual(offer(parts), "\u{1b}]5522;type=write:status=\(status)\u{1b}\\")
+            XCTAssertEqual(copied, [])
+        }
+
+        let large = String(repeating: "é", count: 512 * 1024)
+        XCTAssertTrue(copy(base64(large)) == [large])
+        // libghostty-vt drops an oversized sequence whole, so half a text never lands on the clipboard.
+        XCTAssertTrue(copy(base64(String(repeating: large, count: 16))).isEmpty)
+        XCTAssertEqual(copy(base64("next")), ["next"])
+    }
+
     func testGhosttyEngineSynchronizedRenderHoldAndRepeatedLifecycleCycles() throws {
         let rgba1x1 = Data([232, 93, 42, 255]).base64EncodedString()
         for cycle in 0..<20 {
@@ -1273,16 +1363,16 @@ final class VaporAppTests: XCTestCase {
                 }
             )
             defer { session.stop(waitForExit: true) }
-            // Keep the same deadline for both child startup and the round trip.
-            let deadline = Date().addingTimeInterval(5)
-            guard XCTWaiter.wait(for: [ready], timeout: 5) == .completed else {
+            // The first Python on a busy Mac can need more than five seconds to start.
+            // That says nothing about the round trip, which keeps a limit of its own.
+            guard XCTWaiter.wait(for: [ready], timeout: 30) == .completed else {
                 return XCTFail("The child did not reach the input prompt.")
             }
             session.reduceMotion(false)
             session.reduceMotion(false)
             session.reduceMotion(true)
             session.write(Data("draft\n".utf8))
-            wait(for: [done], timeout: max(0, deadline.timeIntervalSinceNow))
+            wait(for: [done], timeout: 5)
             session.reduceMotion(false)
         }
     }

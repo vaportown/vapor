@@ -10,7 +10,7 @@ use crate::ends;
 use crate::fit::Token;
 use crate::picker::{Hit, around, shown, tail, thumb};
 use crate::run::Event;
-use crate::view::{CellWidth, Code, Cx, Foot, Key, LIST, Line, Piece, Tap, Tone, wrap};
+use crate::view::{CellWidth, Code, Cx, Foot, Key, LIST, Line, Piece, Tap, Tone};
 use std::sync::{Arc, OnceLock, Weak, mpsc::Sender};
 use vapor_proto::home::OpenRouterModel;
 
@@ -23,6 +23,7 @@ pub trait Catalog: std::fmt::Debug + Send + Sync {
 pub struct Matches {
     pub models: Vec<Model>,
     pub hidden: usize,
+    pub exact_notice: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +148,10 @@ impl Search {
         }
     }
 
+    pub(crate) fn tap(&mut self, tap: &Tap, cell: u16, cx: &Cx) -> bool {
+        self.field.tap_in("search", tap, cell, cx)
+    }
+
     pub(crate) fn foot(&self, cx: &Cx) -> Foot {
         let mut keys = vec![Token::new(Tone::Dim, "Esc back").tap(Hit::Undo.tap())];
         if self.failed() || self.chosen().is_some() {
@@ -169,7 +174,7 @@ impl Search {
         } else {
             "Find a model or try effort:high"
         };
-        let mut lines = self.field.lines("search", hint, &Cx { rows: 1, ..*cx });
+        let mut lines = self.field.lines_in("search", hint, cx);
         let width = usize::from(cx.width);
         if !self.ready {
             lines.push(Line::new(
@@ -179,11 +184,7 @@ impl Search {
             return lines;
         }
         if let Some(Err(why)) = self.answer.get() {
-            lines.extend(
-                wrap(why, width, 0)
-                    .into_iter()
-                    .map(|text| Line::new(LIST, vec![Piece::new(Tone::Low, text)])),
-            );
+            lines.extend(Line::flow(LIST, Tone::Low, why, width));
             return lines;
         }
         let models = &self.found.models;
@@ -203,6 +204,9 @@ impl Search {
             keys.insert(0, Piece::new(Tone::Dim, arrows));
         }
         lines.push(Line::heading(LIST, label).right(keys));
+        if let Some(notice) = self.found.exact_notice {
+            lines.extend(Line::flow(LIST, Tone::Dim, notice, width));
+        }
         if models.is_empty() {
             let why = if self.field.text().len() > 256 {
                 "Shorten the search."

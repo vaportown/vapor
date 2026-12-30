@@ -48,12 +48,16 @@ fn claim(r: &Record) -> Value {
 }
 
 pub(super) fn mission(f: &Fixture) -> String {
+    mission_from(f, "release")
+}
+
+fn mission_from(f: &Fixture, key: &str) -> String {
     f.state
         .vapor_store()
         .unwrap()
         .create_mission(
             &NewMission {
-                key: "release".into(),
+                key: key.into(),
                 title: "Release".into(),
                 brief: "Check an upgrade".into(),
                 folder: f.dir.path().join("app").display().to_string(),
@@ -221,6 +225,22 @@ async fn a_mission_worker_cannot_claim_outside_its_mission() {
     f.send(&worker, operation(1, 1, proposal()), CONFLICT).await;
     f.send("person", operation(1, 1, proposal()), CONFLICT)
         .await;
+}
+
+// [work.request] Shepherd looks after every project. An upgrade needs a mission of its own.
+#[tokio::test]
+async fn a_project_mission_can_take_an_upgrade_and_shepherd_cannot() {
+    for (key, status) in [("release", OK), ("shepherd/4f2a", CONFLICT)] {
+        let f = Fixture::new();
+        let (_, author) = f.session("author", "app", None);
+        let m = mission_from(&f, key);
+        f.send(&author, start(), OK).await;
+        let give = change(1, json!({"transfer":{"to":{"mission":m}}}));
+        f.send("person", give, OK).await;
+        let reply = f.send("person", operation(1, 2, proposal()), status).await;
+        let refused = reply.to_string().contains("outside Shepherd");
+        assert_eq!(refused, status == CONFLICT, "{key}: {reply}");
+    }
 }
 
 // [work.request] A proposal can arrive while the review result is queued.

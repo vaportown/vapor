@@ -70,16 +70,17 @@ fn fresh(cols: u16, prepare: Prepare) -> (Screen, Receiver<Event>) {
 fn open(cols: u16, prepare: Prepare) -> (Screen, Receiver<Event>) {
     let (mut screen, events) = fresh(cols, prepare);
     screen.input(Input::Key(Key::plain(Code::Tab)), 300);
-    // Down visits each visible row. Narrow panes can wrap a client over several rows.
+    // Down visits each visible row. Narrow panes can wrap a client over several rows. The last
+    // row names the release of the highlighted model.
     for _ in 0..24 {
-        if draw(&mut screen).contains("choose") {
+        if draw(&mut screen).contains(MODEL) {
             break;
         }
         screen.input(Input::Key(Key::plain(Code::Down)), 300);
     }
     assert!(events.try_recv().is_err());
     let text = draw(&mut screen);
-    assert!(text.contains("choose"), "{text}");
+    assert!(text.contains(MODEL) && text.contains("choose"), "{text}");
     screen.input(enter(), 900);
     assert!(starts(&mut screen).is_empty());
     (screen, events)
@@ -202,6 +203,38 @@ fn paid_start_requires_the_visible_quote_at_the_time_of_the_key_or_tap() {
             [(_, HomeRequest::StartOpenRouter { choice, prompt, review: Some(review), .. })]
                 if prompt == WORK && review.model.as_str() == MODEL && choice.folder.as_deref() == Some("/src/api")
                 && choice.target == Target::Model(FAMILY)));
+    }
+}
+
+// [screen.select] [screen.guard] [prompt.start]
+#[test]
+fn paid_action_stays_beside_its_price_while_text_is_selected() {
+    for cols in [40, 80, 120] {
+        let (mut screen, events) = open(cols, quote);
+        screen.input(enter(), 1_500);
+        learned(&mut screen, &events, 2_000);
+        screen.input(Input::Key(Key::plain(Code::All)), 2_600);
+        let text = draw(&mut screen);
+        assert!(
+            text.contains("start paid") && text.contains(MODEL),
+            "{text}"
+        );
+        assert!(!text.contains("selected"), "{text}");
+        let copy = Key {
+            ctrl: true,
+            ..Key::plain(Code::Char('c'))
+        };
+        screen.input(Input::Key(copy), 3_000);
+        assert!(
+            screen
+                .effects()
+                .iter()
+                .any(|e| matches!(e, Effect::Copy(text) if text == WORK))
+        );
+        let text = draw(&mut screen);
+        assert!(text.contains("start paid") && text.contains(WORK), "{text}");
+        screen.input(enter(), 3_900);
+        assert_eq!(starts(&mut screen).len(), 1, "{text}");
     }
 }
 
@@ -367,6 +400,39 @@ fn paid_search_keeps_the_selected_id_until_a_reviewed_enter() {
                 if choice.openrouter_model.as_ref() == Some(&review.model)
                    && review.model.as_str() == MODEL));
     }
+}
+
+// [prompt.models] [prompt.choice]
+#[test]
+fn a_tap_that_leaves_the_search_asks_for_the_price_in_the_new_folder() {
+    let mut t = Try::new();
+    t.cx.tall = true;
+    crate::sample::name_models(&mut t.home);
+    release(&mut t.home, MODEL);
+    t.home.choices.folders = vec!["/src/api".into(), "/src/site".into()];
+    let (updates, events) = channel();
+    t.prompt.paid.source = Some((quote, updates));
+    let answer = std::sync::Arc::default();
+    t.prompt.openrouter.pending = std::sync::Arc::downgrade(&answer);
+    t.press("tab");
+    t.tap("Kimi K3.1 Pro");
+    wake(&events);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.foot().contains("start paid"), "{}", t.drawn(80));
+    t.press("tab");
+    t.tap("/src/api");
+    t.press("down enter");
+    t.tap("Search OpenRouter");
+    assert!(matches!(t.prompt.under, Under::OpenRouter(..)));
+    let mut lines = t.lines().into_iter();
+    let draft = lines.find(|line| line.key == "prompt").unwrap();
+    t.prompt.tap_at(&draft.tap.unwrap(), 4, &t.home, &t.cx);
+    assert_eq!(folder(&t), "/src/site");
+    wake(&events);
+    t.prompt.changed(&t.home, &t.cx);
+    assert!(t.foot().contains("start paid"), "{}", t.drawn(80));
+    assert!(t.sent.is_empty());
+    assert_eq!(t.text(), TEXT);
 }
 
 // [prompt.choice] [screen.guard]
@@ -675,4 +741,29 @@ fn paid_control_in_an_interrupted_paste_cannot_resolve_the_charge() {
     learned(&mut screen, &events, 6_000);
     assert!(draw(&mut screen).contains("Ctrl+R"));
     assert!(starts(&mut screen).is_empty());
+}
+
+// [screen.guard] [screen.select]
+#[test]
+fn quick_taps_on_put_back_pay_nothing() {
+    for cols in [40, 60, 80, 120, 219] {
+        let (mut screen, events) = open(cols, quote);
+        screen.input(enter(), 1_500);
+        learned(&mut screen, &events, 2_000);
+        screen.input(Input::Key(Key::plain(Code::All)), 2_600);
+        screen.input(Input::Key(Key::plain(Code::Cut)), 3_000);
+        draw(&mut screen);
+        screen.shown(3_005);
+        starts(&mut screen);
+        let Input::Tap { col, row } = tap(&mut screen, "put back") else {
+            unreachable!()
+        };
+        for ms in [4_000, 4_150, 4_300, 4_600] {
+            screen.input(Input::Press { col, row }, ms);
+            screen.input(Input::Release { col, row }, ms + 40);
+            let shown = draw(&mut screen);
+            screen.shown(ms + 45);
+            assert!(starts(&mut screen).is_empty(), "{cols}\n{shown}");
+        }
+    }
 }

@@ -8,6 +8,7 @@ mod added_folder;
 mod antigravity_screen;
 pub mod approval;
 pub mod classify;
+mod claude_question;
 mod claude_screen;
 mod codex_screen;
 mod dialog;
@@ -15,6 +16,7 @@ pub mod folder_question;
 mod imports_question;
 mod menu_end;
 pub mod osc7501;
+mod panel;
 pub mod question;
 mod resume_question;
 mod rows;
@@ -45,10 +47,10 @@ pub use classify::{
 };
 pub use claude_screen::{ClaudeLimitNotice, claude_limit_in_history};
 pub use codex_screen::{
-    CodexEditor, codex_dialog_visible, codex_editor, codex_editor_at_width, codex_holds_messages,
-    codex_limit_in_history, codex_limit_in_history_at_width, codex_logo_frame,
-    codex_model_change_lines, codex_model_offer, codex_recap_card_lines, codex_reply_ambiguous,
-    codex_working_session,
+    CodexEditor, CodexLimitNotice, codex_dialog_visible, codex_editor, codex_editor_at_width,
+    codex_holds_messages, codex_limit_in_history, codex_limit_in_history_at_width,
+    codex_limit_notices_at_width, codex_logo_frame, codex_model_change_lines, codex_model_offer,
+    codex_recap_card_lines, codex_reply_ambiguous, codex_working_session,
 };
 pub use dialog::{ClientDialog, ClientPrompts, client_dialog_lines, client_prompts};
 pub use folder_question::{
@@ -61,6 +63,7 @@ pub use osc7501::{
     BlockedKind, CAPABILITY_REPLY, ProgramStatus, StatusFrame, StatusReport, VAPOR_APP_NAME,
     encode_osc_7501, encode_status_report, parse_osc_7501_payload, sanitize_osc_message,
 };
+pub use panel::{ClaudePanel, claude_panel, claude_reported_panel};
 pub use resume_question::{ResumeQuestion, read_resume_question};
 pub use screen::{UnreadControl, VtScreen};
 pub use side_question::claude_side_question_open;

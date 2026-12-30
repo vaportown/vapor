@@ -312,6 +312,23 @@ pub(crate) async fn actions_need_attention(
     workflow_action(&serde_json::from_str(&out.stdout).ok()?, repo, pr, sha)
 }
 
+/// Reads the checks of a commit. A workflow that GitHub holds has no check, so the
+/// workflow `runs` of an open pull request from a fork are read too.
+async fn read_checks(
+    value: &Value,
+    view: &mut PrView,
+    out: &str,
+    runs: impl Future<Output = Option<bool>>,
+) -> Result<CommitChecks, String> {
+    let reply = parse_commit_checks(out, &view.head_sha)?;
+    // A separate status can pass before a fork workflow starts. A failed
+    // check can pass later on this commit, while GitHub holds a workflow.
+    if view.state == PrState::Open && value["isCrossRepository"] == true {
+        view.action_required = runs.await;
+    }
+    Ok(reply)
+}
+
 fn workflow_action(page: &Value, repo: &str, pr: u64, sha: &str) -> Option<bool> {
     struct Workflow {
         id: u64,
@@ -548,6 +565,8 @@ fn check_context(node: &Value) -> Result<(Check, Option<CheckRun<'_>>), String> 
         "SUCCESS" => Bucket::Pass,
         "NEUTRAL" | "SKIPPED" => Bucket::Skipping,
         "CANCELLED" => Bucket::Cancel,
+        // An app or a script ends a check so to ask for a change or an approval. GitHub
+        // creates no check for a workflow it holds.
         "ACTION_REQUIRED" => Bucket::ActionRequired,
         "FAILURE" | "ERROR" | "TIMED_OUT" | "STARTUP_FAILURE" | "STALE" => Bucket::Fail,
         _ => Bucket::Pending,
@@ -1141,20 +1160,10 @@ impl Forge for GhForge {
             let mut view = parse_view(&value, pr)?;
             let checks = async {
                 let id = text(&value, "id", "a pull request")?;
-                let out = graphql_on_host(host, &checks_args(repo, id, &view.head_sha)?).await?;
-                let reply = parse_commit_checks(&out, &view.head_sha)?;
-                // A separate status can pass before a fork workflow starts.
-                if view.state == PrState::Open
-                    && value["isCrossRepository"] == true
-                    && !reply
-                        .checks
-                        .iter()
-                        .any(|c| c.bucket.failed() || c.bucket == Bucket::ActionRequired)
-                {
-                    view.action_required =
-                        actions_need_attention(host, repo, pr, &view.head_sha).await;
-                }
-                Ok(reply)
+                let sha = view.head_sha.clone();
+                let out = graphql_on_host(host, &checks_args(repo, id, &sha)?).await?;
+                let runs = actions_need_attention(host, repo, pr, &sha);
+                read_checks(&value, &mut view, &out, runs).await
             }
             .await;
             Ok((view, checks))
@@ -1386,6 +1395,24 @@ impl LandingNotes {
             notes: self,
             id: id.to_owned(),
         })
+    }
+
+    async fn hold_for_retry(&self, id: &str) -> Result<Busy<'_>, LandError> {
+        let mut rx = self.subscribe_changed();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(REGISTER_SECS);
+        loop {
+            if let Some(guard) = self.hold(id) {
+                return Ok(guard);
+            }
+            if tokio::time::timeout_at(deadline, rx.changed())
+                .await
+                .is_err()
+            {
+                return self.hold(id).ok_or_else(|| {
+                    store_error("Vapor is checking this pull request. Try the merge request again.")
+                });
+            }
+        }
     }
 
     /// A finished landing can still have waiters that need to acknowledge it.
@@ -2123,14 +2150,74 @@ fn fit(labels: &[String], phrases: &[String], line: impl Fn(&str, &str) -> Strin
         .unwrap_or_else(|| line(bare, last))
 }
 
+/// How many of the checks that ask for action a message names.
+const ASKS_NAMED: usize = 5;
+
+/// The names of the checks that ask for action, as a line can carry them.
+fn asking_names(asks: &[Check]) -> Vec<String> {
+    let mut names: Vec<String> = asks
+        .iter()
+        .map(|check| sanitize_check_name(&check.name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The words that say which checks ask for action, the fullest first: `The checks A, B,
+/// and C ask for action`, then `The checks A, B, and 1 more ask for action`.
+fn who_asks(names: &[String]) -> Vec<String> {
+    if let [name] = names {
+        return vec![format!("The check {name} asks for action")];
+    }
+    let most = names.len().min(ASKS_NAMED);
+    let named = (1..=most).rev().map(|shown| {
+        let mut list = names[..shown].to_vec();
+        if shown < names.len() {
+            list.push(format!("{} more", names.len() - shown));
+        }
+        let list = vapor_core::usage_outlook::series(&list);
+        format!("The checks {list} ask for action")
+    });
+    let mut named: Vec<String> = named.collect();
+    if named.is_empty() {
+        named.push("A check asks for action".into());
+    }
+    named
+}
+
+/// The line about checks that ask for action, after the words of [`who_asks`]. The
+/// repository in its command gives way first, since the line names it already.
+fn check_action_line(who: &str, many: bool, label: &str, state: &LandingState) -> String {
+    let sha = short(&state.head_sha);
+    let (them, one) = if many { ("them", "one") } else { ("it", "it") };
+    let line = |of: &str| {
+        format!(
+            "{who} on pull request {label} at commit {sha}. Run `gh pr checks {}{of}` to find {them}. If {one} asks for a change, such as a sign-off, fix the commits and push to the same branch. If {one} waits for approval, leave that to a maintainer. Vapor keeps watching.",
+            state.pr
+        )
+    };
+    // Without a host, `gh` can look for the repository on github.com.
+    let host = ghe_host_for_url(&state.url).ok().flatten();
+    let host = host.map_or_else(String::new, |host| format!("{host}/"));
+    let full = line(&format!(" -R {host}{}", state.repo));
+    if valid_repo(&state.repo) && full.chars().count() <= LINE_MAX {
+        full
+    } else {
+        line("")
+    }
+}
+
 /// The one line a session is sent, which the wrapper types after `Vapor: `. Every
 /// part is fixed text, a number, seven hex digits, a sanitized check name, the
-/// repository a landing took, or the path of a file this daemon wrote.
+/// repository a landing took, its GitHub Enterprise host, or the path of a file this
+/// daemon wrote.
 ///
 /// A pull request is named with its repository, `owner/name#84`. In the rare line
 /// that would pass [`LINE_MAX`] that way (a long repository, check name, and log
 /// path at once), it is named `name#84`, then the path gives way to the folder it
-/// is in, and only then is the pull request named by its number alone.
+/// is in, and only then is the pull request named by its number alone. In a line about
+/// checks that ask for action, a count takes the place of their names in the same way.
 pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> String {
     let pr = state.pr;
     let sha = short(&state.head_sha);
@@ -2139,8 +2226,23 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
         .as_ref()
         .map_or_else(|| "check".to_owned(), |c| sanitize_check_name(&c.name));
     let labels = pr_labels(&state.repo, pr);
-    let phrases = Log::of(log).phrases(&state.repo, pr);
+    let asking = asking_names(&state.asks);
+    let phrases = match kind {
+        NotifyKind::CheckAction => who_asks(&asking),
+        _ => Log::of(log).phrases(&state.repo, pr),
+    };
     fit(&labels, &phrases, |label, log| match kind {
+        NotifyKind::ChecksPassed => {
+            let draft = if base_detail(&state.detail) == vapor_core::landing::DRAFT {
+                " The pull request is a draft."
+            } else {
+                ""
+            };
+            let next = vapor_core::landing::WATCH_NEXT;
+            format!(
+                "Required checks passed on {label} at commit {sha}.{draft} This watch queues no merge. {next}"
+            )
+        }
         NotifyKind::Failed => failure_line(FailedOn::Watched, label, &check, sha, log),
         NotifyKind::Rerun => {
             let result = match base_detail(&state.detail) {
@@ -2159,9 +2261,11 @@ pub fn message(kind: NotifyKind, state: &LandingState, log: Option<&Path>) -> St
         NotifyKind::NoChecks => format!(
             "No check ran on pull request {label} at commit {sha} within five minutes, so Vapor did not merge it and stopped watching."
         ),
+        NotifyKind::MergeFailed if state.merge_missing() => merge_missing_line(label, sha, false),
         NotifyKind::MergeFailed => merge_failed_line(label, sha, false),
         NotifyKind::Conflicting => conflicting_line(label, sha, false),
         NotifyKind::WorkflowAction => workflow_action_line(label, sha),
+        NotifyKind::CheckAction => check_action_line(log, asking.len() > 1, label, state),
     })
 }
 
@@ -2194,6 +2298,17 @@ fn conflicting_again(state: &LandingState) -> String {
 fn review_withdrawn(label: &str) -> String {
     format!(
         "Pull request {label} changed its head or base. Vapor withdrew the merge request and kept watching. Check GitHub for a queued merge. Review the current destination and commit before requesting another merge."
+    )
+}
+
+fn merge_missing_line(label: &str, sha: &str, stopped: bool) -> String {
+    let watch = if stopped {
+        "Vapor stopped watching after 24 hours."
+    } else {
+        "Vapor keeps watching."
+    };
+    format!(
+        "GitHub reported pull request {label} open at commit {sha} twice with auto-merge off and no queue entry. {watch} Check whether someone withdrew the request. Confirm permission, review, and the destination before requesting another merge."
     )
 }
 
@@ -2241,7 +2356,13 @@ fn merge_failed_again(state: &LandingState) -> String {
     fit(
         &pr_labels(&state.repo, state.pr),
         &[String::new()],
-        |label, _| merge_failed_line(label, sha, true),
+        |label, _| {
+            if state.merge_missing() {
+                merge_missing_line(label, sha, true)
+            } else {
+                merge_failed_line(label, sha, true)
+            }
+        },
     )
 }
 
@@ -2282,9 +2403,9 @@ fn review_needed(row: &LandingRow, record: &str, key: &str) -> bool {
 ///
 /// Each landing's queued lines are judged by [`judge_lines`] against the landing
 /// as it is stored now: a line that is no longer true, or that a newer true line
-/// of its landing supersedes, is settled untyped, and a line whose step is not
-/// stored yet waits. Of what is left, the oldest is typed, and a message from any
-/// other sender keeps its place.
+/// of its landing supersedes, is settled untyped, and a line that has to wait
+/// ([`LineFate::Wait`]) stays queued. Of what is left, the oldest is typed, and a
+/// message from any other sender keeps its place.
 ///
 /// A line is written for the landing as it stands. A merged line is written
 /// from the landing, so it names the repository even when it was queued by an
@@ -2380,6 +2501,16 @@ pub(crate) fn plan_inbox(
             }
             let at = *at;
             match (Line::parse(key), &row, stored) {
+                (Some(Line::ChecksPassed { .. }), Some(row), Some(state)) => {
+                    // A registration or cancellation can precede the next poll.
+                    if row.merge || row.cancel_requested.is_some() || row.next_poll.is_none() {
+                        fates[at] = Some(LineFate::Stale);
+                    } else if review.is_some() {
+                        fates[at] = Some(LineFate::Superseded);
+                    } else {
+                        texts.insert(at, message(NotifyKind::ChecksPassed, state, None));
+                    }
+                }
                 (Some(Line::Merged), Some(row), _) => {
                     merges.insert(at, (row.repo.clone(), row.pr));
                     merged_at = Some(at);
@@ -2401,6 +2532,10 @@ pub(crate) fn plan_inbox(
                 (Some(Line::Rerun { .. }), _, Some(state)) => {
                     // A conflict can appear or clear while the session is busy.
                     texts.insert(at, message(NotifyKind::Rerun, state, None));
+                }
+                (Some(Line::CheckAction { .. }), _, Some(state)) => {
+                    // So can another check that asks for action.
+                    texts.insert(at, message(NotifyKind::CheckAction, state, None));
                 }
                 (Some(Line::MergeFailed { .. }), _, Some(state)) if state.timed_out() => {
                     texts.insert(at, merge_failed_again(state));
@@ -2702,11 +2837,13 @@ impl DaemonState {
             row.next_poll.is_some() && !active_waiter && self.landing_reader(row) == Some(false);
         for (id, outcome) in db.landing_failed_lines(&row.id).map_err(store_error)? {
             let label = match notice_key(&id).and_then(|(_, key)| Line::parse(key)) {
+                Some(Line::ChecksPassed { .. }) => "Passing checks message",
                 Some(Line::Failed { .. }) => "Check failure message",
                 Some(Line::Rerun { .. }) => "Check rerun message",
                 Some(Line::MergeFailed { .. }) => "Merge failure message",
                 Some(Line::Conflicting { .. }) => "Merge-conflict message",
                 Some(Line::WorkflowAction { .. }) => "Workflow action message",
+                Some(Line::CheckAction { .. }) => "Check action message",
                 Some(Line::Merged) => "Merge message",
                 Some(Line::AdvisoryFailed) => "Advisory check message",
                 Some(Line::NoChecks) => "No-checks message",
@@ -2828,6 +2965,19 @@ impl DaemonState {
         } else {
             None
         };
+        // [land.commit] Both ways of registering can renew a blocked
+        // request. An older registration in flight when the queue entry
+        // disappeared cannot authorize another attempt.
+        let retry = if let (Some(old), Some(approved)) = (active, &review)
+            && let Ok(saved) = serde_json::from_str::<LandingState>(&old.state_json)
+            && saved.head_sha == approved.head
+            && saved.base_ref == approved.base
+            && let Some(request) = saved.blocked_merge_request()
+        {
+            Some((self.landing_notes().hold_for_retry(&old.id).await?, request))
+        } else {
+            None
+        };
         // The task may have changed while the forge answered.
         if session_scoped && self.registration_for(writer, req)?.as_ref() != bound {
             return Err(LandError::Forbidden(
@@ -2863,7 +3013,7 @@ impl DaemonState {
                 })
             })
             .transpose()?;
-        let (row, created) = joined(db.landing_join_after_lookup(
+        let (mut row, created) = joined(db.landing_join_after_lookup(
             &new,
             session_scoped,
             now,
@@ -2872,6 +3022,36 @@ impl DaemonState {
             review.as_ref(),
         ))?;
         drop(delivery);
+        // The supervisor can have taken another step while we waited.
+        // The join rechecked the watch, its owners, and any withdrawal.
+        if let Some((_, request)) = &retry
+            && !created
+            && row.merge
+            && row.review == review
+            && let Some(approved) = &review
+            && let Ok(mut current) = serde_json::from_str::<LandingState>(&row.state_json)
+            && current.blocked_merge_request() == Some(*request)
+            && current.head_sha == approved.head
+            && current.base_ref == approved.base
+        {
+            current.merge = true;
+            current.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
+            current.retry_merge();
+            row.state_json = serde_json::to_string(&current).map_err(store_error)?;
+            let save = LandingSave {
+                id: &row.id,
+                phase: current.phase.as_str(),
+                head_sha: row.head_sha.as_deref(),
+                merge_sha: row.merge_sha.as_deref(),
+                state_json: &row.state_json,
+                next_poll: Some(now),
+            };
+            if !db.landing_save(&save, now).map_err(store_error)? {
+                return Err(LandError::UnknownLanding);
+            }
+            self.landing_notes().clear_merge_refusal(&row.id);
+        }
+        drop(retry);
         if session_scoped
             && req.merge
             && row.merge
@@ -3027,7 +3207,7 @@ impl DaemonState {
         let bound = self.registration_for(writer, &req)?;
         let db = self.landing_store()?;
         let JoinedLanding {
-            mut row,
+            row,
             created,
             recipient,
             initial_view,
@@ -3035,19 +3215,14 @@ impl DaemonState {
         } = self
             .join_landing(&db, writer, &req, bound.as_ref(), true)
             .await?;
-        let now = self.landing_notes().now_secs();
         let explicit_expected = req.expected_head_sha.as_deref().filter(|s| valid_sha(s));
         let target_sha = explicit_expected.unwrap_or(initial_view.head_sha.as_str());
         let pre_head = pre_head.as_deref();
         let parsed_current = serde_json::from_str::<LandingState>(&row.state_json).ok();
-        // A retarget or workflow approval can change the result on the same commit.
-        let stale_poll = parsed_current
-            .as_ref()
-            .filter(|state| {
-                state.base_ref != initial_view.base_ref
-                    || base_detail(&state.detail) == WORKFLOW_ACTION
-            })
-            .map(|state| state.observations);
+        // [land.commit] A merge, close, or rerun can leave the head
+        // unchanged. An earlier head can also return after a force-push.
+        // Use history to tolerate replica lag below, but always poll again.
+        let stale_poll = parsed_current.as_ref().map(|state| state.observations);
         let mut effective_watched_sha = target_sha.to_owned();
         let stale_sha = if created {
             explicit_expected
@@ -3079,58 +3254,6 @@ impl DaemonState {
         if let Some(mut current) = parsed_current {
             current.merge = row.merge;
             current.merge_method = MergeMethod::parse(&row.merge_method).unwrap_or_default();
-            if !created
-                && req.merge
-                && row.merge
-                && base_detail(&current.detail) == "the merge could not be queued"
-            {
-                let mut rx = notes.subscribe_changed();
-                let _ = *rx.borrow_and_update();
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(REGISTER_SECS);
-                let held = loop {
-                    if let Some(guard) = notes.hold(&row.id) {
-                        break Some(guard);
-                    }
-                    if tokio::time::timeout_at(deadline, rx.changed())
-                        .await
-                        .is_err()
-                    {
-                        break notes.hold(&row.id);
-                    }
-                };
-                if let Some(_held) = held
-                    && let Some(fresh_row) = db.landing(&row.id).map_err(store_error)?
-                    && fresh_row.next_poll.is_some()
-                    && fresh_row.cancel_requested.is_none()
-                    && let Ok(mut fresh_state) =
-                        serde_json::from_str::<LandingState>(&fresh_row.state_json)
-                {
-                    fresh_state.merge = fresh_row.merge;
-                    fresh_state.merge_method =
-                        MergeMethod::parse(&fresh_row.merge_method).unwrap_or_default();
-                    if fresh_row.merge
-                        && base_detail(&fresh_state.detail) == "the merge could not be queued"
-                    {
-                        fresh_state.retry_merge();
-                        notes.clear_merge_refusal(&fresh_row.id);
-                        let reset_json =
-                            serde_json::to_string(&fresh_state).map_err(store_error)?;
-                        let save = LandingSave {
-                            id: &fresh_row.id,
-                            phase: fresh_state.phase.as_str(),
-                            head_sha: fresh_row.head_sha.as_deref(),
-                            merge_sha: fresh_row.merge_sha.as_deref(),
-                            state_json: &reset_json,
-                            next_poll: Some(now),
-                        };
-                        db.landing_save(&save, now).map_err(store_error)?;
-                        if let Some(reloaded) = db.landing(&fresh_row.id).map_err(store_error)? {
-                            row = reloaded;
-                        }
-                        current = fresh_state;
-                    }
-                }
-            }
             self.publish_landing(&row, &current).await;
         }
         let waiter_id = format!(
@@ -3278,6 +3401,30 @@ impl DaemonState {
 
         let rerun = format!("vapor land --no-merge --wait {}", row.url);
 
+        // An earlier failure on this commit can have passed on retry. What a check asks for
+        // is the work left.
+        if state.asks_for_action() {
+            let asking = asking_names(&state.asks);
+            let one = if asking.len() > 1 { "one" } else { "it" };
+            let mut summary = format!(
+                "{} on pull request {repo}#{pr} at commit {sha}.",
+                who_asks(&asking)[0]
+            );
+            let links = state.asks.iter().map(|check| brief(&check.link));
+            for link in links.filter(|link| !link.is_empty()).take(ASKS_NAMED) {
+                summary.push_str(&format!("\nCheck URL: {link}"));
+            }
+            summary.push_str(&format!(
+                "\nIf {one} asks for a change, such as a sign-off, fix the commits, push to the same branch, and run `{rerun}` again. If {one} waits for approval, leave that to a maintainer."
+            ));
+            if state.phase == LandingPhase::Failed {
+                summary.push_str(
+                    "\nA check failed on this commit earlier, so Vapor waits for a new commit.",
+                );
+            }
+            return Ok((Some((1, summary)), record));
+        }
+
         if state.phase == LandingPhase::Failed {
             let check_name = state
                 .failed_check
@@ -3400,7 +3547,13 @@ impl DaemonState {
                         record,
                     ));
                 }
-                "the merge could not be queued" => {
+                vapor_core::landing::MERGE_MISSING => {
+                    return Ok((
+                        Some((1, merge_missing_line(&format!("{repo}#{pr}"), sha, false))),
+                        record,
+                    ));
+                }
+                vapor_core::landing::MERGE_REFUSED => {
                     let summary = match self.landing_notes().merge_refusal(&row.id, &state.head_sha)
                     {
                         Some(refusal) => format!(
@@ -4164,17 +4317,41 @@ impl DaemonState {
         }
         // Invalidate ownership before any subsequent effect or publication.
         // An unavailable poll gives no evidence either way.
-        if row.merge_sha.is_some()
+        let at = now.saturating_add(started.elapsed().as_secs());
+        let mut state = serde_json::from_str::<LandingState>(&row.state_json);
+        if let Some(sha) = row.merge_sha.as_deref()
             && row.cancel_requested.is_none()
             && (merged_head.is_some()
                 || matches!(&seen, Observation::Poll { pr, .. } if !(pr.auto_merge || pr.in_merge_queue)))
         {
-            db.landing_merge_sha(id, None)?;
+            // [land.commit] A restart can find only the write recorded by
+            // landing_begin_merge. Save the attempt and clear its ownership
+            // atomically so another interruption cannot repeat the write.
+            if row.merge
+                && let Observation::Poll { pr, .. } = &seen
+                && pr.state == PrState::Open
+                && pr.head_sha == sha
+                && let Ok(state) = &mut state
+            {
+                state.recover_merge_attempt(sha, &pr.base_ref, at);
+                let save = LandingSave {
+                    id,
+                    phase: state.phase.as_str(),
+                    head_sha: Some(sha),
+                    merge_sha: None,
+                    state_json: &serde_json::to_string(&state).map_err(|e| e.to_string())?,
+                    next_poll: Some(at),
+                };
+                if !db.landing_save(&save, at)? {
+                    return Ok(());
+                }
+            } else {
+                db.landing_merge_sha(id, None)?;
+            }
             row.merge_sha = None;
             row.merge_event = None;
         }
-        let at = now.saturating_add(started.elapsed().as_secs());
-        let Ok(mut state) = serde_json::from_str::<LandingState>(&row.state_json) else {
+        let Ok(mut state) = state else {
             // A state this build cannot read is never acted on: the landing ends.
             // A cancel still keeps its promise about the merge the landing queued.
             if row.cancel_requested.is_some() && row.merge_sha.is_some() {
@@ -5454,6 +5631,7 @@ mod tests {
             workflow: "CI".into(),
             link: String::new(),
         });
+        state.asks = vec![asks("sign\noff `$(halt)` @all")];
         let log = Path::new("/home/u/.local/state/vapor/landings/l-1/358e171-build.log");
         let failed = message(NotifyKind::Failed, &state, Some(log));
         assert_eq!(
@@ -5484,10 +5662,14 @@ mod tests {
             NotifyKind::Merged,
             NotifyKind::NoChecks,
             NotifyKind::MergeFailed,
+            NotifyKind::CheckAction,
         ] {
             let line = message(kind, &state, None);
             assert!(line.starts_with(char::is_uppercase), "{line}");
-            assert!(!line.contains("reboot") && !line.contains('\n'), "{line}");
+            assert!(
+                !line.contains("reboot") && !line.contains(['$', '@', '\n']),
+                "{line}"
+            );
             // Every line names the repository: two have the same number.
             assert!(line.contains("vaportown/vapor#84"), "{line}");
         }
@@ -5501,8 +5683,92 @@ mod tests {
             message(NotifyKind::Merged, &state, None),
             "Pull request #84 merged."
         );
+        for kind in [NotifyKind::Failed, NotifyKind::CheckAction] {
+            let line = message(kind, &state, None);
+            assert!(
+                line.contains(" pull request #84 ")
+                    && line.contains("Run `gh pr checks 84` to find it."),
+                "{line}"
+            );
+        }
+    }
+
+    fn asks(name: &str) -> Check {
+        Check {
+            name: name.into(),
+            bucket: Bucket::ActionRequired,
+            workflow: String::new(),
+            link: String::new(),
+        }
+    }
+
+    // [land.commit] One line covers every check that asks for action.
+    #[test]
+    fn a_line_names_the_checks_that_ask_for_action_as_far_as_they_fit() {
+        let mut state = LandingState::new("acme/door", 7, "", true, 0);
+        state.head_sha = HEAD.into();
+        state.asks = vec![asks("DCO")];
+        assert_eq!(
+            message(NotifyKind::CheckAction, &state, None),
+            "The check DCO asks for action on pull request acme/door#7 at commit 358e171. Run `gh pr checks 7 -R acme/door` to find it. If it asks for a change, such as a sign-off, fix the commits and push to the same branch. If it waits for approval, leave that to a maintainer. Vapor keeps watching."
+        );
+        let mut line = |names: &[&str], repo: &str| {
+            assert!(valid_repo(repo), "{repo}");
+            state.repo = repo.into();
+            state.asks = names.iter().map(|name| asks(name)).collect();
+            let line = message(NotifyKind::CheckAction, &state, None);
+            assert!("Vapor: ".len() + line.chars().count() <= 500, "{line}");
+            line
+        };
+        assert_eq!(
+            line(&["Cloud Build", "DCO"], "acme/door"),
+            "The checks Cloud-Build and DCO ask for action on pull request acme/door#7 at commit 358e171. Run `gh pr checks 7 -R acme/door` to find them. If one asks for a change, such as a sign-off, fix the commits and push to the same branch. If one waits for approval, leave that to a maintainer. Vapor keeps watching."
+        );
+        // Two names that read the same are one check to the reader.
+        assert!(line(&["a b", "a  b"], "acme/door").starts_with("The check a-b asks for action "));
         assert!(
-            message(NotifyKind::Failed, &state, None).contains("Run `gh pr checks 84` to find it.")
+            line(&["a", "b", "c", "d", "e"], "acme/door")
+                .starts_with("The checks a, b, c, d, and e ask for action on ")
+        );
+        assert!(
+            line(&["a", "b", "c", "d", "e", "f", "g"], "acme/door")
+                .starts_with("The checks a, b, c, d, e, and 2 more ask for action on ")
+        );
+        // Long names give way to a count, and the command's repository before them.
+        let long = ["a", "b", "c"].map(|first| first.repeat(CHECK_NAME_MAX));
+        let long = long.each_ref().map(String::as_str);
+        let [a, b, _] = long;
+        let two = line(&long[..2], "acme/door");
+        assert!(
+            two.starts_with(&format!("The checks {a} and {b} ask for action on "))
+                && two.contains("acme/door#7 ")
+                && two.contains(" -R acme/door`"),
+            "{two}"
+        );
+        let three = line(&long, "acme/door");
+        assert!(
+            three.starts_with(&format!(
+                "The checks {a}, {b}, and 1 more ask for action on "
+            )) && three.contains("acme/door#7 ")
+                && three.contains(" -R acme/door`"),
+            "{three}"
+        );
+        let repo = format!("{}/{}", "o".repeat(15), "n".repeat(15));
+        let two = line(&long[..2], &repo);
+        assert!(
+            two.starts_with(&format!("The checks {a} and {b} ask for action on "))
+                && two.contains(&format!(" pull request {repo}#7 "))
+                && two.contains(" Run `gh pr checks 7` to find them. "),
+            "{two}"
+        );
+        // Without the host, `gh` can look for the repository on github.com.
+        state.repo = "acme/door".into();
+        state.url = "https://github.acme.example/acme/door/pull/7".into();
+        state.asks = vec![asks("DCO")];
+        let line = message(NotifyKind::CheckAction, &state, None);
+        assert!(
+            line.contains(" Run `gh pr checks 7 -R github.acme.example/acme/door` to find it. "),
+            "{line}"
         );
     }
 
@@ -5518,6 +5784,9 @@ mod tests {
             workflow: "CI".into(),
             link: String::new(),
         });
+        state.asks = (0..12)
+            .map(|n| asks(&format!("{n}-{}", "c".repeat(200))))
+            .collect();
         let longest = PathBuf::from(format!("/{}", "p".repeat(LOG_PATH - 1)));
         let deep = PathBuf::from(format!("/{}", "p".repeat(150)));
         // A repository of an ordinary length, the whole check name, and a deep path.
@@ -5568,6 +5837,7 @@ mod tests {
                 NotifyKind::Merged,
                 NotifyKind::NoChecks,
                 NotifyKind::MergeFailed,
+                NotifyKind::CheckAction,
             ] {
                 for log in [None, Some(longest.as_path())] {
                     let line = message(kind, &state, log);
@@ -5635,12 +5905,14 @@ mod tests {
             let line = message(kind, &state, None);
             match kind {
                 NotifyKind::Merged => news(line),
-                NotifyKind::Failed
+                NotifyKind::ChecksPassed
+                | NotifyKind::Failed
                 | NotifyKind::Rerun
                 | NotifyKind::AdvisoryFailed
                 | NotifyKind::NoChecks
                 | NotifyKind::MergeFailed
                 | NotifyKind::WorkflowAction
+                | NotifyKind::CheckAction
                 | NotifyKind::Conflicting => work(line),
             }
         };
@@ -5652,6 +5924,7 @@ mod tests {
                 conflicting: false,
                 action_required: false,
                 failed_check: None,
+                asking_check: None,
                 latest_external_activity_at: None,
                 latest_external_author: None,
                 latest_external_excerpt: None,
@@ -5763,6 +6036,8 @@ mod tests {
                         landing(NotifyKind::MergeFailed),
                         landing(NotifyKind::Conflicting),
                         landing(NotifyKind::WorkflowAction),
+                        landing(NotifyKind::ChecksPassed),
+                        landing(NotifyKind::CheckAction),
                         again(FailedOn::Merged),
                         again(FailedOn::TimedOut),
                         work(conflicting_again(&state)),
@@ -6523,6 +6798,177 @@ mod tests {
         );
     }
 
+    // [land.commit] An app or a script ends a check with `action_required` to ask for
+    // something, such as a sign-off. That says nothing about a workflow GitHub holds.
+    #[tokio::test]
+    async fn a_check_that_asks_for_action_is_named_to_the_waiter() {
+        let script = serde_json::json!({"event":"pull_request","workflow":{"name":"Review"}});
+        for (name, link, run) in [
+            ("DCO", "https://probot.github.io/apps/dco/", Value::Null),
+            ("Approval", "https://github.com/o/r/runs/7", script),
+        ] {
+            let h = WaitHarness::new().await;
+            let mut pr = h.forge.0.lock().unwrap().pr.clone();
+            let head = pr.head_sha.clone();
+            let page = |conclusion: &str| {
+                serde_json::json!([{"data":{"repository":{"object":{
+                    "oid":head, "statusCheckRollup":{"contexts":{
+                        "totalCount":1, "pageInfo":{"hasNextPage":false}, "nodes":[{
+                            "__typename":"CheckRun", "name":name, "status":"COMPLETED",
+                            "conclusion":conclusion, "startedAt":"2026-12-29T09:00:00Z",
+                            "detailsUrl":link, "isRequired":true, "checkSuite":{"workflowRun":run}
+                        }]
+                    }}
+                }}}}])
+                .to_string()
+            };
+            // GitHub holds workflows of forks only.
+            let own = serde_json::json!({"isCrossRepository":false});
+            let asks = page("ACTION_REQUIRED");
+            read_checks(&own, &mut pr, &asks, async { panic!("read the runs") })
+                .await
+                .unwrap();
+            // It holds one of this commit too. The check comes first.
+            let fork = serde_json::json!({"isCrossRepository":true});
+            let read = read_checks(&fork, &mut pr, &asks, async { Some(true) })
+                .await
+                .unwrap();
+            assert_eq!(pr.action_required, Some(true), "{name}");
+            h.forge.update(|f| {
+                (f.pr, f.checks, f.required) = (pr.clone(), read.checks, read.required)
+            });
+            let request = serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false});
+            let start = "/v1/landings/wait";
+            let (_, first) = h
+                .http("POST", start, Some(WAIT_TOKEN), Some(request.clone()))
+                .await;
+            let id = first["landing"]["id"].as_str().unwrap();
+            let db = h.state.landing_store().unwrap();
+            let now = db.landing(id).unwrap().unwrap().created;
+            h.state.landing_tick(now + 1).await.unwrap();
+            let poll = |waiter: &Value| serde_json::json!({"waiter_id":waiter["waiter_id"],"timeout_ms":0});
+            let path = format!("/v1/landings/{id}/wait");
+            let (_, told) = h
+                .http("POST", &path, Some(WAIT_TOKEN), Some(poll(&first)))
+                .await;
+            assert_eq!(told["exit_code"], 1, "{told}");
+            let summary = told["summary"].as_str().unwrap();
+            let asked =
+                format!("The check {name} asks for action on pull request o/r#7 at commit ");
+            assert!(summary.starts_with(&asked), "{summary}");
+            assert!(
+                summary.contains(&format!("\nCheck URL: {link}\n")),
+                "{summary}"
+            );
+            assert!(
+                summary.contains("push to the same branch, and run `vapor land "),
+                "{summary}"
+            );
+            assert!(summary.contains("leave that to a maintainer"), "{summary}");
+            assert!(!summary.contains(WORKFLOW_ACTION), "{summary}");
+            assert_eq!(db.landing(id).unwrap().unwrap().phase, "checking");
+
+            // It can pass on the same commit. The next waiter hears of that, not of the
+            // request the last poll found.
+            let read = read_checks(&fork, &mut pr, &page("SUCCESS"), async { Some(false) })
+                .await
+                .unwrap();
+            h.forge.update(|f| (f.pr, f.checks) = (pr, read.checks));
+            let (_, next) = h.http("POST", start, Some(WAIT_TOKEN), Some(request)).await;
+            let (_, stale) = h
+                .http("POST", &path, Some(WAIT_TOKEN), Some(poll(&next)))
+                .await;
+            assert_eq!(stale["done"], false, "{stale}");
+            h.state.landing_tick(now + 22).await.unwrap();
+            let (_, passed) = h
+                .http("POST", &path, Some(WAIT_TOKEN), Some(poll(&next)))
+                .await;
+            assert_eq!(passed["exit_code"], 0, "{passed}");
+        }
+    }
+
+    // [land.commit] A failure that passed on retry leaves what the other checks ask for.
+    #[tokio::test]
+    async fn the_waiter_of_a_failed_watch_hears_which_checks_ask_for_action() {
+        let h = WaitHarness::new().await;
+        h.adopt_session("original").await;
+        let request = wait_for_original();
+        let watch = h.state.register_landing(request).await.unwrap().landing;
+        let now = DaemonState::now_secs();
+        let lint = h.forge.0.lock().unwrap().checks[0].clone();
+        let app = |name, link: &str| Check {
+            link: link.into(),
+            ..asks(name)
+        };
+        for (at, bucket) in [
+            (5, Bucket::Fail),
+            (605, Bucket::Fail),
+            (1_205, Bucket::Pass),
+        ] {
+            let lint = Check {
+                bucket,
+                ..lint.clone()
+            };
+            let build = app("Cloud Build", "https://ci.example/build/1");
+            let checks = vec![lint, build, app("DCO", "https://ci.example/dco/2")];
+            h.forge.update(|f| f.checks = checks);
+            h.state.landing_tick(now + at).await.unwrap();
+        }
+        let db = h.state.landing_store().unwrap();
+        let (told, record) = h
+            .state
+            .evaluate_wait(&db, &watch.id, None, None, None)
+            .unwrap();
+        assert_eq!(record.phase, LandingPhase::Failed);
+        let (code, summary) = told.expect("a result");
+        assert_eq!(code, 1);
+        assert!(
+            summary.starts_with(
+                "The checks Cloud-Build and DCO ask for action on pull request vaportown/vapor#85 at commit 358e171.\nCheck URL: https://ci.example/build/1\nCheck URL: https://ci.example/dco/2\nIf one asks for a change, "
+            ),
+            "{summary}"
+        );
+        assert!(
+            summary.ends_with(
+                "\nA check failed on this commit earlier, so Vapor waits for a new commit."
+            ),
+            "{summary}"
+        );
+    }
+
+    // [land.commit] A workflow that GitHub holds has no check. The other checks of the
+    // commit, or none at all, say nothing about it.
+    #[tokio::test]
+    async fn the_runs_of_a_fork_are_read_whatever_its_checks_say() {
+        let fork = serde_json::json!({"isCrossRepository":true});
+        let mut pr = WaitFakeForge::new().0.lock().unwrap().pr.clone();
+        let mut page = serde_json::json!([{"data":{"repository":{"object":{
+            "oid":pr.head_sha, "statusCheckRollup":null
+        }}}}]);
+        let mut pages = vec![page.to_string()];
+        for state in ["SUCCESS", "PENDING", "FAILURE"] {
+            page[0]["data"]["repository"]["object"]["statusCheckRollup"] = serde_json::json!({
+                "contexts":{"totalCount":1, "pageInfo":{"hasNextPage":false}, "nodes":[{
+                    "__typename":"StatusContext", "context":"lint", "state":state,
+                    "targetUrl":null, "isRequired":true
+                }]}
+            });
+            pages.push(page.to_string());
+        }
+        for page in &pages {
+            pr.action_required = None;
+            read_checks(&fork, &mut pr, page, async { Some(true) })
+                .await
+                .unwrap();
+            assert_eq!(pr.action_required, Some(true), "{page}");
+        }
+        // A pull request that merged waits for nothing.
+        pr.state = PrState::Merged;
+        read_checks(&fork, &mut pr, &pages[0], async { panic!("read the runs") })
+            .await
+            .unwrap();
+    }
+
     // [land.commit]
     #[tokio::test]
     async fn workflow_action_reaches_the_waiter_without_ending_the_watch() {
@@ -6618,6 +7064,342 @@ mod tests {
         let (_, current) = h.http("POST", &path, Some(WAIT_TOKEN), Some(poll)).await;
         assert_eq!(current["done"], true, "{current}");
         assert_eq!(current["exit_code"], 0);
+    }
+
+    // [land.commit] The head can stay the same after a close, a merge, or
+    // a rerun. A previous passing result must not answer the new waiter.
+    #[tokio::test]
+    async fn rejoining_a_passing_watch_waits_for_the_outcome_on_github() {
+        for state in [PrState::Closed, PrState::Merged, PrState::Open] {
+            let h = WaitHarness::new().await;
+            let register = || {
+                h.http(
+                    "POST",
+                    "/v1/landings/wait",
+                    Some(WAIT_TOKEN),
+                    Some(serde_json::json!({
+                        "repo":"o/r", "pr":7, "url":"", "merge":false
+                    })),
+                )
+            };
+            let (status, first) = register().await;
+            assert_eq!(status, 200, "{first}");
+            let id = first["landing"]["id"].as_str().unwrap();
+            let now = DaemonState::now_secs();
+            h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+            h.state.landing_tick(now + 1).await.unwrap();
+            h.forge.update(|f| {
+                f.pr.state = state;
+                if state == PrState::Open {
+                    f.checks[0].bucket = Bucket::Pending;
+                }
+            });
+            let (status, next) = register().await;
+            assert_eq!(status, 200, "{next}");
+            let path = format!("/v1/landings/{id}/wait");
+            let poll = || {
+                h.http(
+                    "POST",
+                    &path,
+                    Some(WAIT_TOKEN),
+                    Some(serde_json::json!({
+                        "waiter_id":next["waiter_id"], "timeout_ms":0
+                    })),
+                )
+            };
+            let (_, stale) = poll().await;
+            assert_eq!(stale["done"], false, "{state:?} {stale}");
+            h.state.landing_tick(now + 2).await.unwrap();
+            let (_, reply) = poll().await;
+            assert_eq!(reply["done"], state != PrState::Open, "{state:?} {reply}");
+            if state != PrState::Open {
+                assert_eq!(reply["exit_code"], u8::from(state == PrState::Closed));
+                let outcome = if state == PrState::Closed {
+                    "closed without merging"
+                } else {
+                    "merged"
+                };
+                assert!(
+                    reply["summary"].as_str().unwrap().contains(outcome),
+                    "{reply}"
+                );
+            }
+        }
+    }
+
+    // [land.commit] A passing draft reaches its idle reader once, even
+    // when an interruption lets a hold arrive before delivery.
+    #[tokio::test]
+    async fn a_passing_draft_waits_for_its_reader_and_does_not_queue_a_merge() {
+        use vapor_proto::SessionDeliveryState::{ActivelyWorking, IdlePrompt};
+        let h = WaitHarness::new().await;
+        let (session, token) = h.adopt_session("author").await;
+        let watch =
+            serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false,"types_lines":true});
+        let (status, reply) = h
+            .http("POST", "/v1/landings", Some(&token), Some(watch))
+            .await;
+        assert_eq!(status, 200, "{reply}");
+        let now = DaemonState::now_secs();
+        let db = h.state.landing_store().unwrap();
+        let claim = |ready| {
+            h.state
+                .claim_session_message("author", ready, false)
+                .unwrap()
+        };
+        h.forge.update(|f| {
+            f.pr.draft = true;
+            f.checks[0].bucket = Bucket::Pass;
+        });
+        h.state.landing_tick(now + 1).await.unwrap();
+        assert_eq!(db.inbox(&session).unwrap().len(), 1);
+        assert!(claim(ActivelyWorking).is_none());
+        h.forge.update(|f| f.pr.labels = vec!["hold".into()]);
+        h.state.landing_tick(now + 301).await.unwrap();
+        assert!(claim(IdlePrompt).is_none());
+        h.forge.update(|f| f.pr.labels.clear());
+        h.state.landing_tick(now + 601).await.unwrap();
+        let ready = claim(IdlePrompt).unwrap();
+        assert!(
+            ready.text.contains("o/r#7") && ready.text.contains("draft"),
+            "{ready:?}"
+        );
+        assert!(ready.text.contains("permission") && !ready.text.contains("merged"));
+        db.inbox_settle("author", &ready.id, "sent", now + 602)
+            .unwrap();
+        h.state.landing_tick(now + 901).await.unwrap();
+        assert!(claim(IdlePrompt).is_none());
+        assert_eq!(db.inbox(&session).unwrap().len(), 1);
+        assert!(h.forge.0.lock().unwrap().merges.is_empty());
+    }
+
+    // [land.commit] A successful write does not prove that GitHub kept it.
+    #[tokio::test]
+    async fn a_lost_queue_entry_reports_once_and_waits_for_a_new_merge_request() {
+        use vapor_proto::SessionDeliveryState::IdlePrompt;
+        let h = WaitHarness::new().await;
+        let (session, token) = h.adopt_session("author").await;
+        let mut request =
+            serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":true,"types_lines":true});
+        let (status, result) = h
+            .http("POST", "/v1/landings", Some(&token), Some(request.clone()))
+            .await;
+        assert_eq!(status, 200, "{result}");
+        let db = h.state.landing_store().unwrap();
+        let id = result["landing"]["id"].as_str().unwrap();
+        let now = db.landing(id).unwrap().unwrap().created;
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+        h.state.landing_tick(now + 1).await.unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
+        h.forge.update(|f| f.pr.in_merge_queue = true);
+        h.state.landing_tick(now + 301).await.unwrap();
+        h.forge.update(|f| f.pr.in_merge_queue = false);
+        h.state.landing_tick(now + 601).await.unwrap();
+        assert!(db.inbox(&session).unwrap().is_empty());
+        h.state.landing_tick(now + 901).await.unwrap();
+        assert_eq!(db.landing(id).unwrap().unwrap().phase, "checking");
+        let notice = h
+            .state
+            .claim_session_message("author", IdlePrompt, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            notice.text.contains("o/r#7") && notice.text.contains("queue entry"),
+            "{notice:?}"
+        );
+        assert!(notice.text.contains("permission") && notice.text.contains("review"));
+        db.inbox_settle("author", &notice.id, "sent", now + 902)
+            .unwrap();
+        h.state.landing_tick(now + 12 * 3600).await.unwrap();
+        assert_eq!(db.inbox(&session).unwrap().len(), 1);
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
+        // A rerun can temporarily replace the reason in the display. Keep
+        // a fresh request, but wait until the checks pass again to use it.
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pending);
+        h.state.landing_tick(now + 12 * 3600 + 61).await.unwrap();
+        request["upgrade_merge"] = true.into();
+        // Two callers saw the first loss. Hold one at the supervisor
+        // while the other renews and loses the second request.
+        let busy = h.state.landing_notes().hold(id).unwrap();
+        let writer = Writer::Session {
+            session: "author".into(),
+        };
+        let delayed = h
+            .state
+            .register_landing_as(&writer, serde_json::from_value(request.clone()).unwrap());
+        tokio::pin!(delayed);
+        tokio::select! {
+            biased;
+            _ = &mut delayed => panic!("renewed during a supervisor step"),
+            () = std::future::ready(()) => {}
+        }
+        drop(busy);
+        let (status, result) = h
+            .http("POST", "/v1/landings", Some(&token), Some(request))
+            .await;
+        assert_eq!(status, 200, "{result}");
+        h.state.landing_tick(now + 12 * 3600 + 122).await.unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD]);
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Pass);
+        h.state.landing_tick(now + 12 * 3600 + 183).await.unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD, HEAD]);
+        // A second loss on the same commit belongs to the new request. A
+        // receipt for the first warning must not silence the next one.
+        for offset in [300, 600, 900] {
+            h.state
+                .landing_tick(now + 12 * 3600 + offset)
+                .await
+                .unwrap();
+        }
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD, HEAD]);
+        assert_eq!(db.inbox(&session).unwrap().len(), 2);
+        let renewed = h
+            .state
+            .claim_session_message("author", IdlePrompt, false)
+            .unwrap()
+            .unwrap();
+        assert_ne!(renewed.id, notice.id);
+        assert!(renewed.text.contains("queue entry"), "{renewed:?}");
+        delayed.await.unwrap();
+        h.state.landing_tick(now + 13 * 3600).await.unwrap();
+        assert_eq!(h.forge.0.lock().unwrap().merges, [HEAD, HEAD]);
+    }
+
+    // [land.commit] [sessions.open] Two watches can finish while the same
+    // answer is on screen. Their one delivery must leave the pane open.
+    #[tokio::test]
+    async fn only_the_last_clean_merge_can_request_a_summary_of_an_older_answer() {
+        use vapor_proto::{SessionDeliveryState::IdlePrompt, TaskState, settings::Setting};
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Case {
+            Complete,
+            Answered,
+            Watching,
+            Closed,
+            Disabled,
+            OlderWrapper,
+            Reviewed,
+            OtherHead,
+            OtherBase,
+        }
+        use Case::*;
+        for case in [
+            Complete,
+            Answered,
+            Watching,
+            Closed,
+            Disabled,
+            OlderWrapper,
+            Reviewed,
+            OtherHead,
+            OtherBase,
+        ] {
+            let h = WaitHarness::new().await;
+            let (session, wrapper, token) = h.adopt_session_tokens("reader").await;
+            crate::settings::set(
+                &h.state,
+                [(Setting::ContinueTurns, case != Disabled)].into(),
+                false,
+            )
+            .await
+            .unwrap();
+            let db = h.state.landing_store().unwrap();
+            let watch = |pr: u64| serde_json::json!({"repo":"o/r","pr":pr,"url":"","merge":pr == 7 && matches!(case, Reviewed | OtherHead | OtherBase),"types_lines":true});
+            for pr in [7, 8] {
+                let (status, reply) = h
+                    .http("POST", "/v1/landings", Some(&token), Some(watch(pr)))
+                    .await;
+                assert_eq!(status, 200, "{reply}");
+            }
+            let now = DaemonState::now_secs();
+            let mut task = h.state.get_task(&session).unwrap();
+            task.state = TaskState::Idle;
+            task.updated_at_secs = if case == Answered {
+                now + 10
+            } else {
+                now - 12 * 3600
+            };
+            h.state.hold_tasks().upsert(task);
+            h.forge.update(|f| {
+                f.pr.state = PrState::Merged;
+                if case == OtherHead {
+                    f.pr.head_sha = SHA_NEXT.into();
+                    f.run_head = SHA_NEXT.into();
+                } else if case == OtherBase {
+                    f.pr.base_ref = "other".into();
+                }
+                f.pr.merge_commit = Some("c".repeat(40));
+                f.checks[0].bucket = Bucket::Pass;
+            });
+            h.state.landing_tick(now + 1).await.unwrap();
+            if matches!(case, Watching | Closed) {
+                h.forge.update(|f| {
+                    f.checks[0].bucket = Bucket::Pending;
+                    f.pr.state = if case == Closed {
+                        PrState::Closed
+                    } else {
+                        PrState::Open
+                    };
+                    f.pr.merge_commit = None;
+                });
+                let (status, _) = h
+                    .http("POST", "/v1/landings", Some(&token), Some(watch(9)))
+                    .await;
+                assert_eq!(status, 200);
+                h.state.landing_tick(now + 60).await.unwrap();
+            }
+            let claim = || {
+                h.state
+                    .claim_session_message("reader", IdlePrompt, false)
+                    .unwrap()
+            };
+            let path = if case == OlderWrapper {
+                "/v1/sessions/reader/inbox"
+            } else {
+                "/v1/sessions/reader/inbox?merge_summary=true"
+            };
+            let (status, body) = h.http("GET", path, Some(&wrapper), None).await;
+            assert_eq!(status, 200, "{body}");
+            let m: vapor_proto::InboxMessage = serde_json::from_value(body).unwrap();
+            assert!(m.text.contains("#7") && m.text.contains("#8"), "{m:?}");
+            let summary = m.text.contains("final summary");
+            assert_eq!(
+                summary,
+                matches!(case, Complete | Reviewed),
+                "{case:?} {m:?}"
+            );
+            assert!(
+                !db.session_can_finish(&h.state.host_id().0, &session, "reader")
+                    .unwrap()
+            );
+            if case == Complete {
+                // Lose the reply and let the claim expire. Each receipt
+                // returns separately, without a second summary request.
+                db.inbox_claim_with("reader", now + 300, |_, _| {
+                    Ok(vapor_store::landings::InboxPlan {
+                        drop: Vec::new(),
+                        claim: None,
+                    })
+                })
+                .unwrap();
+                for _ in 0..2 {
+                    let (status, body) = h.http("GET", path, Some(&wrapper), None).await;
+                    assert_eq!(status, 200, "{body}");
+                    let retry: vapor_proto::InboxMessage = serde_json::from_value(body).unwrap();
+                    assert!(
+                        retry.offered_before && retry.text.ends_with(" merged."),
+                        "{retry:?}"
+                    );
+                    assert!(
+                        db.inbox_settle("reader", &retry.id, "sent", now + 301)
+                            .unwrap()
+                    );
+                }
+            } else {
+                assert!(db.inbox_settle("reader", &m.id, "sent", now + 2).unwrap());
+            }
+            assert!(claim().is_none());
+        }
     }
 
     // [land.commit]
@@ -8409,6 +9191,57 @@ mod tests {
         );
     }
 
+    // [land.commit] A return to a previously seen head can be a force-push.
+    // Only the next poll can distinguish it from a lagging replica.
+    #[tokio::test]
+    async fn rejoining_after_a_force_push_back_to_an_earlier_commit_waits_for_its_checks() {
+        let h = WaitHarness::new().await;
+        let register = || {
+            h.http(
+                "POST",
+                "/v1/landings/wait",
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({"repo":"o/r","pr":7,"url":"","merge":false})),
+            )
+        };
+        let (_, first) = register().await;
+        let id = first["landing"]["id"].as_str().unwrap();
+        let now = DaemonState::now_secs();
+        h.state.landing_tick(now + 1).await.unwrap();
+        h.forge.update(|f| {
+            f.pr.head_sha = SHA_NEXT.into();
+            f.run_head = SHA_NEXT.into();
+            f.checks[0].bucket = Bucket::Pass;
+        });
+        h.state.landing_tick(now + 22).await.unwrap();
+        h.forge.update(|f| {
+            f.pr.head_sha = HEAD.into();
+            f.run_head = HEAD.into();
+            f.checks[0].bucket = Bucket::Pending;
+        });
+        let (_, next) = register().await;
+        let path = format!("/v1/landings/{id}/wait");
+        let poll = || {
+            h.http(
+                "POST",
+                &path,
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({"waiter_id":next["waiter_id"],"timeout_ms":0})),
+            )
+        };
+        let (_, cached) = poll().await;
+        assert_eq!(cached["done"], false, "{cached}");
+        h.state.landing_tick(now + 23).await.unwrap();
+        let (_, current) = poll().await;
+        assert_eq!(current["done"], false, "{current}");
+        assert_eq!(current["landing"]["head_sha"], HEAD);
+        h.forge.update(|f| f.checks[0].bucket = Bucket::Fail);
+        h.state.landing_tick(now + 44).await.unwrap();
+        let (_, failed) = poll().await;
+        assert_eq!(failed["done"], true, "{failed}");
+        assert_eq!(failed["exit_code"], 1, "{failed}");
+    }
+
     #[tokio::test]
     async fn wait_mode_handles_stale_sha_inversion_push_lag_and_preserves_created_on_retry() {
         let h = WaitHarness::new().await;
@@ -8487,6 +9320,20 @@ mod tests {
             .await;
         assert_eq!(inverted["stale_sha"], Value::Null, "{inverted}");
         let inv_waiter = inverted["waiter_id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/landings/{landing_id}/wait");
+        let (_, cached) = h
+            .http(
+                "POST",
+                &path,
+                Some(WAIT_TOKEN),
+                Some(serde_json::json!({
+                    "waiter_id":inv_waiter,"timeout_ms":0
+                })),
+            )
+            .await;
+        assert_eq!(cached["done"], false, "{cached}");
+        h.forge.update(|f| f.pr.head_sha = SHA_NEXT.into());
+        h.state.landing_tick(t0 + 26).await.unwrap();
         let (_, inv_done) = h
             .http(
                 "POST",

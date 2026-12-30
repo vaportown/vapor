@@ -8,7 +8,7 @@ For unfinished or blocked work, report the work number and whether Vapor found a
 
 If `network_waits` lists sessions while `network.state` is online, run `vapor shepherd sweep --json` again two minutes later. Report any sessions that still wait then. Leave retries to Vapor and the person.
 
-For a stalled landing, compare `vapor land --list` with the pull request on GitHub. Report the blocker and the next step. Passing checks on a retry do not confirm a merge.
+For a stalled landing, compare `vapor land --list` with the pull request on GitHub. Report the blocker and the next step. For passing checks, check the requested stopping point, draft, review, and hold. Passing checks on a retry do not confirm a merge. When GitHub confirms a merge and the notice is waiting, report the delivery delay and leave the session and pull request alone.
 
 For `stalled_limit`, compare `vapor harness resets --json` with `vapor sessions`. Report a session that remains idle after a usage limit. Leave retries to Vapor and the person.
 

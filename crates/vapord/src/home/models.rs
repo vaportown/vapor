@@ -1215,7 +1215,7 @@ fn the_opencode_row_names_the_reviewed_release_and_says_who_pays() {
         families
     );
     for (family, id) in [
-        (Family::Kimi, "moonshotai/kimi-k3"),
+        (Family::Kimi, "moonshotai/kimi-k3.1-pro"),
         (Family::Glm, "z-ai/glm-5.4"),
         (Family::Mistral, "mistralai/mistral-5-flash"),
     ] {

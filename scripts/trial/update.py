@@ -7,6 +7,7 @@
     writer = me.session("writer", "Write the text")
     me.update()                                    the installer, then `vapor`
     me.go_back()                                   the commands of the way back
+    me.starts_over(writer)                         or the service goes back by itself, and stays the same process
     me.has(writer)                                 in the same process, listed once, with one lease
 
 The installer is the real `scripts/install.sh`. `curl.py` gives it both releases, and `service.py` stands in for launchd or systemd."""
@@ -49,14 +50,14 @@ class Session:
 
 class Person:
     def __init__(self, home, clients=("claude", "codex", "agy"), system=False, moves=False, since="0.7.85", **used):
-        """`used` is what these logins have used, as `home.login` takes it. `since` is the release that the person has. With `moves`, the journey waits until sessions run
-        the new program. Whoever builds the programs as a release holds them, without debug assertions and staged by
+        """`used` is what these logins have used, as `home.login` takes it. `since` is the release that the person has. With `moves`, the journey waits until sessions
+        or the service change to another release by themselves. Whoever builds the programs as a release holds them, without debug assertions and staged by
         `scripts/stage-runtime.sh`, sets VAPOR_TRIAL_ASSERTIONS to `off`."""
         if os.environ.get("VAPOR_TRIAL_ASSERTIONS") != "off":
             if not old.one_program(home.bin):
                 raise Skip("an update needs one program under the names vapor and vapord, as a release holds it, and these are two")
             if moves:
-                raise Skip("these programs were built with debug assertions, and then no session moves into an update")
+                raise Skip("these programs were built with debug assertions, and then nothing moves into another release by itself")
         self.home, self.old, self.target, self.system, self.screens = home, since, old.TARGET, system, 0
         del home.env["VAPOR_DISABLE_UPDATES"]  # `curl.py` answers instead.
         if [int(n) for n in since.split(".")] < [0, 8, 3]:  # Such a session takes Claude Code's suggestion for the person's draft, and stays.
@@ -178,6 +179,7 @@ print(json.dumps(answer))'
         # The installed release and the candidate can expect different formats.
         released = {f"0.8.{n}": n + 1 for n in range(6)}
         released.update({f"0.8.{n}": 7 for n in range(6, 14)})
+        released["0.8.20"] = 14
         version = self.version()
         number = FORMAT if version == self.new else released.get(version, FORMAT)
         return self.ask("GET", f"/v1/home/feed?format={number}", read=lambda answer: json.loads(answer.readline()))["all"]
@@ -214,7 +216,7 @@ print(json.dumps(answer))'
         screen = self.home.screen(f"screen-{self.screens}")
         screen.sees("Describe the work", within=60)  # Vapor itself waits that long for the new service.
         # The prompt comes first, and the rest a moment later.
-        until(lambda: any(words in screen.text() for words in ("Keep these", "Add a login…")), "the screen has only the prompt", 40)
+        until(lambda: any(words in screen.text() for words in ("Keep these", "USAGE")), "the screen has only the prompt", 40)
         if "Keep these" in screen.text():  # What Vapor does by itself, listed once, with the person's own values.
             screen.picture("list")
             time.sleep(0.6)  # A new row takes no Enter for 400 ms.
@@ -250,6 +252,39 @@ print(json.dumps(answer))'
         self.home.vapor("update", "--rollback")
         self.home.vapor("daemon", "restart", "--force")
         self.runs(self.old)
+
+    def service(self):
+        """The process of the service, as the system knows it."""
+        if MAC:
+            said = self.home.run("launchctl", "print", f"gui/{os.getuid()}/town.vapor.vapord").stdout
+        else:
+            said = self.home.run("systemctl", "--user", "show", "vapord.service", "--property=MainPID").stdout
+        found = re.search(r"^(?:\tpid = |MainPID=)(\d+)$", said, re.MULTILINE)
+        return found and int(found[1])
+
+    def starts_over(self, *sessions):
+        """The service starts in its own process: on a Mac when `vapor` asks for a restart, and everywhere when another release is installed.
+        launchd refuses the first start of each release, and tries again only ten seconds later. Nobody asks it for one."""
+        home, first = self.home, self.service()
+        home.vapor("daemon", "restart")
+        self.runs(self.new)
+        now = self.service()
+        home.check(first and now and (now == first) == MAC, f"before `vapor daemon restart` the service was process {first}, and now it is {now}")
+        home.vapor("update", "--rollback")
+        last = time.monotonic()
+
+        def back():
+            nonlocal last
+            version = self.version()
+            if version == self.new:
+                last = time.monotonic()
+            return version == self.old
+        until(back, "the service doesn't start the release that is installed", 90)
+        home.say(f"nobody answered for {time.monotonic() - last:.1f} s")
+        after = self.service()
+        home.check(after == now, f"the service was process {now} in the new release, and in the earlier one it is {after}")
+        self.runs(self.old)
+        self.has(*sessions)
 
     def session(self, name, prompt, client="claude", *flags):
         """Starts a client in a tab of its own, and types a prompt."""

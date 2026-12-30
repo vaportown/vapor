@@ -653,8 +653,49 @@ pub fn direct_children() -> Vec<u32> {
     pids
 }
 
+/// Clears away the programs that a daemon left behind when it started this one in its own place
+/// ([`crate::update::start_over`]), each as soon as it ends. Call it before this process starts
+/// anything itself.
+pub fn clear_inherited() {
+    #[cfg(unix)]
+    for pid in direct_children() {
+        let wait = move || {
+            let (pid, status) = (pid.cast_signed(), std::ptr::null_mut());
+            // SAFETY: this waits for one child, and gives up once something else cleared it away.
+            while unsafe { libc::waitpid(pid, status, 0) } == -1
+                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {}
+        };
+        let _ = std::thread::Builder::new()
+            .name("inherited".into())
+            .spawn(wait);
+    }
+}
+
+/// From here on, a signal that stops this process ends it at once, with this status. It is for a
+/// daemon that is about to start again and doesn't read those signals any more. The next program
+/// has the defaults.
+pub fn end_when_stopped(status: u8) {
+    #[cfg(unix)]
+    {
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static STATUS: AtomicI32 = AtomicI32::new(0);
+        extern "C" fn end(_: libc::c_int) {
+            // SAFETY: a signal handler may call this. It ends the process and does nothing else.
+            unsafe { libc::_exit(STATUS.load(Ordering::Relaxed)) }
+        }
+        STATUS.store(status.into(), Ordering::Relaxed);
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: the handler has the type that the system calls.
+            unsafe { libc::signal(signal, end as *const () as libc::sighandler_t) };
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = status;
+}
+
 /// The programs that `pid` started, with those that ended and that it hasn't cleared away.
-fn children(pid: u32) -> Vec<i32> {
+pub(crate) fn children(pid: u32) -> Vec<i32> {
     #[cfg(target_os = "linux")]
     {
         let mut found = Vec::new();
@@ -683,6 +724,31 @@ fn children(pid: u32) -> Vec<i32> {
         let _ = pid;
         Vec::new()
     }
+}
+
+/// The program that runs in the process `pid` and its arguments. Empty once it ended.
+#[cfg(target_os = "macos")]
+pub(crate) fn arguments(pid: i32) -> Vec<String> {
+    let mut question = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // Arguments and variables can't take more. The system refuses a larger buffer.
+    let mut answer = vec![0_u8; 1 << 20];
+    let mut size = answer.len();
+    let buffer = answer.as_mut_ptr().cast();
+    // SAFETY: the system writes no more than `size` bytes, and then how many it wrote.
+    let failed = unsafe {
+        let nothing = std::ptr::null_mut();
+        libc::sysctl(question.as_mut_ptr(), 3, buffer, &mut size, nothing, 0)
+    };
+    answer.truncate(if failed == 0 { size } else { 0 });
+    // How many there are, the program's file, zeros up to a word, the arguments, and variables.
+    let Some((count, text)) = answer.split_first_chunk() else {
+        return Vec::new();
+    };
+    let count = usize::try_from(i32::from_ne_bytes(*count)).unwrap_or(0);
+    let words = text.split(|byte| *byte == 0).skip(1);
+    let words = words.skip_while(|word| word.is_empty()).take(count);
+    let words = words.map(|word| String::from_utf8_lossy(word).into_owned());
+    words.collect()
 }
 
 #[cfg(target_os = "macos")]
@@ -735,6 +801,22 @@ fn resident_bytes(status: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_child_has_its_arguments_until_it_ends() {
+        let mut child = Command::new("/bin/cat")
+            .args(["-", "", "two words"])
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id().cast_signed();
+        assert_eq!(arguments(pid), ["/bin/cat", "-", "", "two words"]);
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        assert!(arguments(pid).is_empty());
+    }
 
     #[test]
     fn only_a_mac_runs_a_thread_before_others() {

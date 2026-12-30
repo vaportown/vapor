@@ -19,26 +19,34 @@ const URL: &str = "https://github.com/o/r/pull/7";
 // [sessions.live] A held workflow can have zero checks or an earlier merge request.
 #[test]
 fn workflow_action_takes_precedence_over_check_and_merge_progress() {
-    for (phase, queued) in [
-        (LandingPhase::Checking, false),
-        (LandingPhase::Merging, false),
-        (LandingPhase::Merging, true),
-    ] {
-        let mut watch = vapor_store::landings::SessionLanding {
-            session: "one".into(),
-            repo: "o/r".into(),
-            pr: 7,
-            phase,
-            queued,
-            cancelling: false,
-            state_json: json!({"detail": vapor_core::landing::WORKFLOW_ACTION}).to_string(),
-        };
-        assert_eq!(
-            landing_line(&watch).as_deref(),
-            Some("CI needs action on o/r#7")
-        );
-        watch.cancelling = true;
-        assert_eq!(landing_line(&watch).as_deref(), Some("o/r#7 cancelling"));
+    let check = format!("{}Cloud Build", vapor_core::landing::CHECK_ACTION);
+    for detail in [vapor_core::landing::WORKFLOW_ACTION, &check] {
+        for (phase, queued) in [
+            (LandingPhase::Checking, false),
+            (LandingPhase::Merging, false),
+            (LandingPhase::Merging, true),
+        ] {
+            let mut watch = watch(phase, detail);
+            watch.queued = queued;
+            assert_eq!(
+                landing_line(&watch).as_deref(),
+                Some("CI needs action on o/r#7")
+            );
+            watch.cancelling = true;
+            assert_eq!(landing_line(&watch).as_deref(), Some("o/r#7 cancelling"));
+        }
+    }
+}
+
+fn watch(phase: LandingPhase, detail: &str) -> vapor_store::landings::SessionLanding {
+    vapor_store::landings::SessionLanding {
+        session: "one".into(),
+        repo: "o/r".into(),
+        pr: 7,
+        phase,
+        queued: false,
+        cancelling: false,
+        state_json: json!({"detail": detail}).to_string(),
     }
 }
 
@@ -53,17 +61,15 @@ fn a_rerun_reports_its_latest_checks_without_copying_forge_text() {
         (RERUN_PENDING, "rerunning checks"),
         ("an untrusted job name", "checks failed"),
     ] {
-        let watch = vapor_store::landings::SessionLanding {
-            session: "one".into(),
-            repo: "o/r".into(),
-            pr: 7,
-            phase: LandingPhase::Failed,
-            queued: false,
-            cancelling: false,
-            state_json: json!({"detail": detail}).to_string(),
-        };
-        assert_eq!(landing_line(&watch), Some(format!("o/r#7 {expected}")));
+        let line = landing_line(&watch(LandingPhase::Failed, detail));
+        assert_eq!(line, Some(format!("o/r#7 {expected}")));
     }
+    // What a check asks for is the work left after a failure that passed on retry.
+    let asks = format!("{}an untrusted job name", vapor_core::landing::CHECK_ACTION);
+    assert_eq!(
+        landing_line(&watch(LandingPhase::Failed, &asks)).as_deref(),
+        Some("CI needs action on o/r#7")
+    );
 }
 
 /// A forge with one pull request and its checks.
@@ -199,6 +205,7 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
 
     let line = |state, passed, checks| {
         Some(Live::Pull {
+            repo: matches!(state, Merged | ClosedUnmerged).then(|| "o/r".into()),
             number: 7,
             state,
             passed,
@@ -206,7 +213,7 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
         })
     };
     let mut pulls = Pulls::default();
-    let first = pulls.read(&state, "a").unwrap();
+    let first = &pulls.read(&state, "a")[0];
     assert_eq!(first.live(now), line(Checking, 0, 0));
 
     let same: fn(&mut PrView) = |_| {};
@@ -246,12 +253,90 @@ async fn a_line_follows_the_pull_request_from_its_first_check_to_its_end() {
         }
         now += 600;
         state.landing_tick(now).await.unwrap();
-        let pull = pulls.read(&state, "a").unwrap();
+        let pull = &pulls.read(&state, "a")[0];
         assert_eq!(pull.live(now), shown);
     }
-    let pull = pulls.read(&state, "a").unwrap();
+    let pull = &pulls.read(&state, "a")[0];
     assert!(pull.live(now + AFTER - 1).is_some());
     assert_eq!(pull.live(now + AFTER * 2), None);
+}
+
+// [sessions.live] A person can come back to the same answer after a night away.
+#[test]
+fn a_result_newer_than_the_idle_turn_outlives_the_recent_activity_window() {
+    let state = daemon();
+    let mut a = task("a");
+    a.state = vapor_proto::TaskState::Idle;
+    a.facets.insert(LANDING_FACET.into(), json!({}));
+    state.hold_tasks().upsert(a.clone());
+    let mut pulls = Pulls::default();
+    let later = 130 + 12 * 3600;
+    lands(&state, "l1", 7, "{}", 100);
+    step(&state, "l1", "merged", r#"{"merged_at":130}"#, 130);
+    assert!(matches!(
+        pulls.read(&state, "a")[0].live(later),
+        Some(Live::Pull {
+            repo: Some(ref repo),
+            number: 7,
+            state: PullState::Merged,
+            ..
+        }) if repo == "o/r"
+    ));
+    a.updated_at_secs = later;
+    state.hold_tasks().upsert(a);
+    assert!(pulls.read(&state, "a").is_empty());
+}
+
+// [sessions.live] A second result cannot displace the first. A new answer
+// leaves both behind, even inside the ordinary recent-activity window.
+#[test]
+fn every_result_since_the_answer_survives_a_fresh_read() {
+    let state = daemon();
+    let mut a = task("a");
+    a.state = vapor_proto::TaskState::Idle;
+    a.updated_at_secs = 100;
+    a.facets.insert(LANDING_FACET.into(), json!({}));
+    state.hold_tasks().upsert(a.clone());
+    lands(&state, "old", 6, "{}", 80);
+    step(&state, "old", "merged", r#"{"merged_at":90}"#, 150);
+    lands(&state, "one", 7, "{}", 91);
+    lands(&state, "two", 8, "{}", 92);
+    step(&state, "one", "merged", r#"{"merged_at":120}"#, 120);
+    let mut pulls = Pulls::default();
+    for cache in [&mut pulls, &mut Pulls::default()] {
+        let mixed = cache.read(&state, "a");
+        assert_eq!(mixed.len(), 2);
+        assert_eq!((mixed[0].number, mixed[0].state), (8, PullState::Checking));
+        assert_eq!((mixed[1].number, mixed[1].state), (7, PullState::Merged));
+        assert!(mixed[1].live(120 + 12 * 3600).is_some());
+    }
+    step(
+        &state,
+        "two",
+        "abandoned",
+        r#"{"detail":"closed without merging"}"#,
+        130,
+    );
+    for cache in [&mut pulls, &mut Pulls::default()] {
+        let results = cache.read(&state, "a");
+        assert_eq!(results.len(), 2);
+        assert_eq!(
+            (results[0].number, results[0].state),
+            (8, PullState::ClosedUnmerged)
+        );
+        assert_eq!(
+            (results[1].number, results[1].state),
+            (7, PullState::Merged)
+        );
+        assert!(
+            results
+                .iter()
+                .all(|pull| pull.live(130 + 12 * 3600).is_some())
+        );
+    }
+    a.updated_at_secs = 131;
+    state.hold_tasks().upsert(a);
+    assert!(pulls.read(&state, "a").is_empty());
 }
 
 #[test]
@@ -261,6 +346,7 @@ fn one_that_goes_on_comes_before_one_that_ended() {
     let mut shown = || {
         pulls
             .read(&state, "a")
+            .first()
             .map(|pull| (pull.number, pull.state))
     };
     assert_eq!(shown(), None);
@@ -285,9 +371,9 @@ async fn a_new_conversation_leaves_the_pull_request_of_the_one_before() {
     state.hold_tasks().upsert(a);
     lands(&state, "l1", 1, "{}", 100);
     let mut pulls = Pulls::default();
-    assert!(pulls.read(&state, "a").is_some());
+    assert!(!pulls.read(&state, "a").is_empty());
     state.reset_session_inbox("wrapper").unwrap();
-    assert_eq!(pulls.read(&state, "a"), None);
+    assert!(pulls.read(&state, "a").is_empty());
 }
 
 #[test]
@@ -295,7 +381,7 @@ fn the_store_is_read_when_it_has_the_step() {
     let state = daemon();
     lands(&state, "l1", 1, "{}", 100);
     let mut pulls = Pulls::default();
-    let mut shown = || pulls.read(&state, "a").map(|pull| pull.state);
+    let mut shown = || pulls.read(&state, "a").first().map(|pull| pull.state);
     assert_eq!(shown(), Some(PullState::Checking));
     // The session's record has it first.
     state.set_task_facet("a", LANDING_FACET, json!({"phase": "failed"}));

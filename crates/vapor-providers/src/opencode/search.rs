@@ -263,6 +263,8 @@ pub struct SearchResult<'a> {
     /// explicit `--max-price`, explicit `--min-bench`) that were hidden only by
     /// default price, traffic, or benchmark-floor filters.
     pub hidden_by_defaults: usize,
+    /// Explain an exact ID that would be absent from ordinary search.
+    pub exact_notice: Option<&'static str>,
 }
 
 impl SearchFilter {
@@ -296,6 +298,7 @@ impl SearchFilter {
 
         let mut matches = Vec::new();
         let mut hidden_by_defaults = 0usize;
+        let mut exact_notice = None;
 
         for offer in catalog.offers() {
             // Explicit hard constraints never count as hidden_by_defaults.
@@ -349,22 +352,34 @@ impl SearchFilter {
                 true
             };
 
-            if passes_default_price && passes_default_traffic {
-                matches.push(RankedOffer {
-                    offer,
-                    reviewed,
-                    programming_rank,
-                    benchmark,
+            // [prompt.models] A full ID can reveal a model, never lift an explicit
+            // filter, change its quote, or grant permission to use it.
+            if !passes_default_price || !passes_default_traffic {
+                if !offer.id.eq_ignore_ascii_case(&raw_query) {
+                    hidden_by_defaults += 1;
+                    continue;
+                }
+                exact_notice = Some(if !passes_default_price {
+                    "Exact match exceeds the default price filter."
+                } else if benchmark.is_some() {
+                    "Exact match is below the default benchmark score."
+                } else {
+                    "Exact match has fewer hosts than the default filter requires."
                 });
-            } else {
-                hidden_by_defaults += 1;
             }
+            matches.push(RankedOffer {
+                offer,
+                reviewed,
+                programming_rank,
+                benchmark,
+            });
         }
 
         matches.sort_by(|a, b| sort_key(a, &raw_query).cmp(&sort_key(b, &raw_query)));
         SearchResult {
             matches,
             hidden_by_defaults,
+            exact_notice,
         }
     }
 }
@@ -397,31 +412,18 @@ fn reviewed_index(reviewed: Option<&Reviewed>) -> usize {
 fn sort_key<'a>(
     item: &RankedOffer<'a>,
     raw_query: &str,
-) -> (u8, u8, u16, usize, u8, u16, u16, Usd, &'a str) {
-    // 1. Exact ID match first when searching.
-    let exact = if !raw_query.is_empty() && item.offer.id.eq_ignore_ascii_case(raw_query) {
-        0
-    } else {
-        1
-    };
-    // 2. Band: programming top list OR curated first, then benchmarked, then rest.
-    let band = if item.programming_rank.is_some() || item.reviewed.is_some() {
-        0
-    } else if item.benchmark.is_some() {
-        1
-    } else {
-        2
-    };
-    let prog = item.programming_rank.unwrap_or(u16::MAX);
+) -> (bool, usize, u16, u8, u16, u16, Usd, &'a str) {
+    // Keep the same suggestions in Home and the terminal, even if traffic changes.
+    let partial = !item.offer.id.eq_ignore_ascii_case(raw_query);
     let rev_pos = reviewed_index(item.reviewed);
+    let prog = item.programming_rank.unwrap_or(u16::MAX);
     let bench_prio = item.benchmark.map_or(u8::MAX, |b| b.kind.priority());
     let inv_bench = u16::MAX - item.benchmark.map_or(0, |b| b.score_tenths);
     let inv_zdr = u16::MAX - item.offer.zdr_endpoints;
     (
-        exact,
-        band,
-        prog,
+        partial,
         rev_pos,
+        prog,
         bench_prio,
         inv_bench,
         inv_zdr,
@@ -505,6 +507,96 @@ mod tests {
         ] {
             assert!(found(invalid).is_empty(), "{invalid}");
         }
+    }
+
+    // [prompt.models] A longer ID sharing the same prefix cannot replace a named model.
+    #[test]
+    fn exact_models_respect_explicit_limits_and_suggestions_precede_traffic() {
+        let k3 = "moonshotai/kimi-k3";
+        let pro = "moonshotai/kimi-k3.1-pro";
+        let mistral = "mistralai/mistral-5-flash";
+        let niche = "lab/niche";
+        let busy = "lab/popular";
+        let mut old = fixture(k3, "1e-7");
+        old["pricing"]["completion"] = json!("0.0000159");
+        let mut closed = fixture(niche, "1e-7");
+        closed["is_open_weight"] = json!(false);
+        let raw = Catalog::parse(&json!({"data":[
+            old, fixture(pro, "1e-7"), fixture(mistral, "1e-7"), closed, fixture(busy, "1e-7")
+        ]}))
+        .unwrap();
+        let hosts =
+            [k3, pro, mistral, niche, busy].map(|id| zdr_fixture(id, "host", "1e-7", "1e-6", true));
+        let catalog = raw.apply_zdr(&ZdrDirectory::parse(&json!({"data":hosts})).unwrap(), true);
+        let signals = SearchSignals {
+            programming: parse_programming_ranks(&json!({"data":[{"id":busy},{"id":mistral}]})),
+            ..SearchSignals::default()
+        };
+        let find = |q: &str, options: SearchFilter| {
+            SearchFilter {
+                query: Some(q.into()),
+                ..options
+            }
+            .search(&catalog, &signals)
+            .matches
+            .into_iter()
+            .map(|m| m.offer.id.as_str())
+            .collect::<Vec<_>>()
+        };
+        let exact = SearchFilter {
+            query: Some(k3.into()),
+            ..Default::default()
+        }
+        .search(&catalog, &signals);
+        assert_eq!(exact.hidden_by_defaults, 0);
+        assert!(exact.exact_notice.unwrap().contains("price"));
+        assert_eq!(
+            find(" MOONSHOTAI/KIMI-K3 ", SearchFilter::default()),
+            [k3, pro]
+        );
+        assert_eq!(find("kimi-k3", SearchFilter::default()), [pro]);
+        assert_eq!(find("", SearchFilter::default()), [pro, mistral, busy]);
+        assert_eq!(find(niche, SearchFilter::default()), [niche]);
+        assert!(find("lab/nich", SearchFilter::default()).is_empty());
+        assert_eq!(
+            find(
+                k3,
+                SearchFilter {
+                    max_output: Usd::per_million_limit("15"),
+                    ..SearchFilter::default()
+                }
+            ),
+            [pro]
+        );
+        assert!(
+            find(
+                niche,
+                SearchFilter {
+                    open_weight_only: true,
+                    ..SearchFilter::default()
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            find(
+                niche,
+                SearchFilter {
+                    min_bench: Some(50),
+                    ..SearchFilter::default()
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            SearchFilter {
+                query: Some(pro.into()),
+                ..SearchFilter::default()
+            }
+            .search(&raw, &signals)
+            .matches
+            .is_empty()
+        );
     }
 
     #[test]

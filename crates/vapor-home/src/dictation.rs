@@ -19,7 +19,7 @@
 use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::cursor::Field;
+use crate::cursor::{Cut, Field};
 use crate::fit::Token;
 use crate::guide;
 use crate::view::{Code, Key, Tone};
@@ -71,7 +71,7 @@ pub struct Dictation {
 #[derive(Debug, Clone)]
 struct Spoken {
     /// The text and the cursor before it, which Esc brings back.
-    text: String,
+    before: Cut,
     at: usize,
     /// What the last words take the place of, once the person has gone on.
     draft: Option<Draft>,
@@ -95,6 +95,11 @@ struct Draft {
     from: usize,
     /// The text up to their end. When it has changed, the person has corrected them already.
     text: String,
+    /// What was selected in their place. It comes back when nobody says a word. Until the first
+    /// one is there, it still stands at the end of `text`.
+    instead: Cut,
+    /// There was a word to read.
+    said: bool,
     /// The last words have come, and more of them go behind them.
     corrected: bool,
 }
@@ -254,7 +259,7 @@ impl Dictation {
                 self.microphone_denied = false;
                 self.close_guide();
                 self.spoken = Some(Spoken {
-                    text: field.text().to_owned(),
+                    before: field.whole(),
                     at: field.at(),
                     draft: None,
                     send: false,
@@ -320,13 +325,13 @@ impl Dictation {
 
     /// True when an Enter waits for the last words. The paste belongs to the next text then, and
     /// the field stays as it is.
-    pub fn paste(&mut self, text: &str) -> bool {
+    pub fn paste(&mut self, text: &str, whole: bool) -> bool {
         let Some(spoken) = self.spoken.as_mut().filter(|spoken| spoken.send) else {
             return false;
         };
-        // A long one comes in pieces.
         match spoken.next.last_mut() {
-            Some(Later::Paste(before)) => before.push_str(text),
+            // The rest of a paste that stopped on its way.
+            Some(Later::Paste(before)) if !whole => before.push_str(text),
             _ => spoken.next.push(Later::Paste(text.into())),
         }
         true
@@ -357,12 +362,16 @@ impl Dictation {
         if now.state == State::Finishing {
             return;
         }
-        let from = field.at();
+        let from = field.sides().0.len();
+        let instead = field.copy().unwrap_or_default();
         put(field, &now.draft);
         if let Some(spoken) = &mut self.spoken {
+            let end = field.text().len() - field.sides().1.len();
             spoken.draft = Some(Draft {
                 from,
-                text: field.text()[..field.at()].to_owned(),
+                text: field.text()[..end].to_owned(),
+                instead,
+                said: !now.draft.is_empty(),
                 corrected: false,
             });
         }
@@ -375,10 +384,8 @@ impl Dictation {
         if let Some(voice) = &self.voice {
             voice.cancel();
         }
-        if let Some(Spoken { text, at, .. }) = self.spoken.take()
-            && field.text() != text
-        {
-            field.go_back(&text, at);
+        if let Some(Spoken { before, at, .. }) = self.spoken.take() {
+            field.go_back(before, at);
         }
     }
 
@@ -443,7 +450,7 @@ impl Dictation {
         if in_text || draft.is_empty() {
             return None;
         }
-        let (before, after) = field.text().split_at(field.at());
+        let (before, after) = field.sides();
         Some(field.with(&fitted(before, &draft, after)))
     }
 
@@ -496,8 +503,15 @@ impl Dictation {
 /// Puts what was typed and pasted into the text, because the Enter before it sent nothing. It was
 /// meant for the next text, so it begins a row.
 pub(crate) fn write(field: &mut Field, later: Vec<Later>) {
-    let before = field.text()[..field.at()].chars().next_back();
-    if !later.is_empty() && before.is_some_and(|c| c != '\n') {
+    if later.is_empty() {
+        return;
+    }
+    // That Enter was about all of the text, so what is selected stays.
+    if field.selected().is_some() {
+        field.move_to_end();
+    }
+    let before = field.sides().0.chars().next_back();
+    if before.is_some_and(|c| c != '\n') {
         field.insert("\n");
     }
     for input in later {
@@ -513,39 +527,58 @@ pub(crate) fn write(field: &mut Field, later: Vec<Later>) {
     }
 }
 
-/// Puts words at the cursor, with the spaces that they need.
+/// Puts words at the cursor or in the place of the selection, with the spaces that they need.
 fn put(field: &mut Field, words: &str) -> bool {
-    let (before, after) = field.text().split_at(field.at());
+    let (before, after) = field.sides();
     words.is_empty() || field.insert(&fitted(before, words, after))
 }
 
 /// Puts words in the place of a draft, unless the person has changed it. More words go behind
 /// them.
-fn correct(field: &mut Field, draft: Draft, words: &str) -> (Draft, bool) {
+fn correct(field: &mut Field, mut draft: Draft, words: &str) -> (Draft, bool) {
+    if !draft.said && !field.text().starts_with(&draft.text) {
+        // Something else took the place of what was selected, and the words go in front of it.
+        draft.text.truncate(draft.from);
+        draft.instead = Cut::default();
+    }
     let Some(after) = field.text().strip_prefix(&*draft.text) else {
         return (draft, true);
     };
     let (before, old) = draft.text.split_at(draft.from);
+    let said = if draft.said { old } else { "" };
     // Letters that stand right behind the draft belong to its last word, so the period that the
     // last words bring doesn't come between them.
-    let joined = old.chars().next_back().is_some_and(|c| !c.is_whitespace());
-    let goes_on = old.ends_with(char::is_alphanumeric) && after.starts_with(char::is_alphanumeric);
+    let joined = said.chars().next_back().is_some_and(|c| !c.is_whitespace());
+    let goes_on = said.ends_with(char::is_alphanumeric) && after.starts_with(char::is_alphanumeric);
     let words = if goes_on {
         words.trim_end_matches(['.', ',', ';', ':', '!', '?', '…'])
     } else {
         words
     };
     let new = match words {
-        "" => String::new(),
-        words => fitted(before, words, if joined { "" } else { after }),
+        "" => draft.instead.clone(),
+        words => Cut::plain(fitted(before, words, if joined { "" } else { after })),
     };
-    if new != old && !field.mend(draft.from..draft.text.len(), &new) {
-        return (draft, false);
+    let text = format!("{before}{}", new.text());
+    // The words from before can be the same and still bring back where they came from.
+    if new.text() != old || draft.said && words.is_empty() {
+        // The cursor goes behind words that take the place of what is selected, and otherwise it
+        // stays where the person goes on.
+        let selected = !draft.said && field.selected() == Some(old) && field.sides().0 == before;
+        let fits = if selected {
+            field.insert(new.text())
+        } else {
+            field.mend(draft.from..draft.text.len(), new)
+        };
+        if !fits {
+            return (draft, false);
+        }
     }
-    let text = format!("{before}{new}");
     let draft = Draft {
         from: text.len(),
         text,
+        instead: Cut::default(),
+        said: true,
         corrected: true,
     };
     (draft, true)

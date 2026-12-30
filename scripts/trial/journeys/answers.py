@@ -58,7 +58,7 @@ def reject(home):
         raise Miss(f"typing in the prompt answered a request: {answers(home)}")
     me.tap("Reject")
     me.sees("git push origin notes", "Rename the settings page")
-    me.misses("rm -rf build")
+    me.misses("rm -rf build", cols=54)
     me.tap("Reject")
     me.misses("Reject")
     me.picture("both-rejected")
@@ -157,11 +157,13 @@ def longer_than_its_pane(home):
     me.picture("cut")
     home.check("Allow once" not in me.text(), "it offers Allow once before the whole command was on the screen")
     me.tap("Show all")
-    me.sees("rm -f build/part-01.o")
-    for _ in range(12):
-        if "Allow once" in me.text():
-            break
+    me.sees("Review all 81 lines", "rm -f build/part-01.o")
+    # The answers stand above the first page, but none counts before the last page was on the screen.
+    me.tap("Allow once")
+    me.sees("Read these rows first.")
+    while "81/81" not in (page := me.text()):
         me.key("down")
+        until(lambda: me.text() != page, "the next page doesn't come")
     me.sees("rm -f build/part-80.o", "Allow once")
     me.picture("whole")
     me.tap("Allow once")

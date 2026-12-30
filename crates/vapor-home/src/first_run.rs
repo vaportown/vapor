@@ -14,7 +14,7 @@ use crate::layout::is_blank;
 use crate::settings::{self, Chosen, Item, List, What};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, From, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
-    cut, wrap,
+    cut, flow,
 };
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug};
@@ -1462,10 +1462,8 @@ impl Page<'_> {
     }
 
     fn words(&mut self, tone: Tone, words: &str) {
-        for row in wrap(words, self.cx.width.into(), 0) {
-            let line = Line::new("words", vec![Piece::new(tone, row)]);
-            self.lines.push(line);
-        }
+        let rows = Line::flow("words", tone, words, self.cx.width.into());
+        self.lines.extend(rows);
     }
 
     /// Inline visual keycap cue for the Rex `Cmd+J` and `Option+Cmd+[` shortcuts.
@@ -1585,19 +1583,20 @@ impl Page<'_> {
                 left.push(Piece::new(detail_tone, detail));
             }
             let mut line = Line::new(row_key.as_str(), left);
-            line.right = vec![Piece::new(action_tone, action)];
+            line.right = vec![Piece::tap(action_tone, action, act.key())];
             line.tap = Some(tap);
             self.lines.push(line);
         } else {
             let shown_id = cut(id, width.saturating_sub(right_reserved));
             let mut line = Line::new(row_key.as_str(), vec![Piece::new(Tone::Text, shown_id)]);
-            line.right = vec![Piece::new(action_tone, action)];
+            line.right = vec![Piece::tap(action_tone, action, act.key())];
             line.tap = Some(tap.clone());
             self.lines.push(line);
             if !detail.is_empty() {
-                for wrapped in wrap(detail, width.saturating_sub(2).max(1), 0) {
+                for (wrapped, join) in flow(detail, width.saturating_sub(2).max(1), 0) {
                     let mut sub =
-                        Line::new(row_key.as_str(), vec![Piece::new(detail_tone, wrapped)]);
+                        Line::new(row_key.as_str(), vec![Piece::new(detail_tone, wrapped)])
+                            .joined(join);
                     sub.indent = 2;
                     sub.tap = Some(tap.clone());
                     self.lines.push(sub);
@@ -1877,7 +1876,11 @@ impl Page<'_> {
         ];
         let mut line = Line::new(name(client), left);
         if let Some(act) = act {
-            line.right = vec![Piece::new(Tone::Text, act.words(word, self.running))];
+            line.right = vec![Piece::tap(
+                Tone::Text,
+                act.words(word, self.running),
+                act.key(),
+            )];
             line.tap = Some(Tap(act.key()));
             self.stops.push(Stop {
                 act,
@@ -1930,7 +1933,24 @@ impl Page<'_> {
     /// (permissions and summary pricing) always stay visible above the button; in a
     /// compact 24-row pane, shorter descriptions move to the footer while highlighted.
     fn list(&mut self, list: &List, sent: bool) {
-        let rows = list.rows(self.cx, usize::from(self.cx.rows).saturating_sub(2), true);
+        // Keep the preview outside the switches and their consent text. Never
+        // make a person scroll to confirm a list that would otherwise fit.
+        let height = usize::from(self.cx.rows);
+        let command = "vapor shepherd reclaim --dry-run";
+        self.words(Tone::Dim, "Preview optional disk cleanup in a Git checkout");
+        self.words(Tone::Dim, command);
+        self.gap();
+        let room = height.saturating_sub(self.lines.len() + 2);
+        let rows = list.rows(self.cx, room, true);
+        if rows.lines.len() < height && rows.lines.len() + self.lines.len() >= height {
+            self.lines.clear();
+            // A 54 by 24 terminal has one spare row above the switches.
+            let hint = format!("Preview cleanup  {command}");
+            if rows.lines.len() + 1 < height && hint.width() <= usize::from(self.cx.width) {
+                self.words(Tone::Dim, &hint);
+            }
+        }
+        let start = self.lines.len();
         self.short = rows.short;
         self.lines.extend(rows.lines);
         // The space above the button goes when that brings all of it into view.
@@ -1940,6 +1960,7 @@ impl Page<'_> {
         let button = self.lines.len();
         let mut price = button;
         for (item, at) in list.items.iter().zip(rows.at) {
+            let at = start + at;
             if item.what == What::Switch(Setting::SummarizeSessions) {
                 price = at;
             }

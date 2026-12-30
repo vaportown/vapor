@@ -12,7 +12,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use vapor_os::service::{
-    launchctl_domain, launchctl_service_target, missing_launch_agent, run_launchctl,
+    launchctl_domain, launchctl_service_target, missing_launch_agent, restart_in_place,
+    run_launchctl,
 };
 
 use crate::client::VaporClient;
@@ -364,20 +365,30 @@ fn bootstrap_launch_agent(domain: &str, plist: &str) -> Result<(), String> {
     ))
 }
 
-/// `launchctl bootout`, then waits for `launchd` to let go of the job. `vapord` finishes
-/// the requests it holds before it exits, and `launchd` gives it 20 seconds, so the job
-/// can outlast the command by that long. `bootstrap` fails until it is gone.
+/// `launchctl bootout`, then waits for `launchd` to let go of the job. Returns whether there
+/// was one. `vapord` finishes the requests it holds before it exits, and `launchd` gives it 20
+/// seconds, so the job can outlast the command by that long. Until it is gone, `bootstrap`
+/// fails, a start takes it for the running service, and it has the database open. An open
+/// screen starts a missing service once, so another process of that name has to end too.
 #[cfg(target_os = "macos")]
-fn bootout_launch_agent(service: &str) {
-    let _ = run_launchctl(&["bootout", service]);
+fn bootout_launch_agent(service: &str) -> Result<bool, String> {
+    let (mut ending, mut why) = (None, String::new());
     for _ in 0..125 {
-        match run_launchctl(&["print", service]) {
-            Ok(print) if print.status.success() => {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
-            _ => return,
+        let print = run_launchctl(&["print", service])?;
+        if !print.status.success() {
+            return Ok(ending.is_some());
+        }
+        let job = parse_launchctl_print_output(&String::from_utf8_lossy(&print.stdout));
+        if ending == Some(job.pid) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        } else {
+            let out = run_launchctl(&["bootout", service])?;
+            why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            ending = Some(job.pid);
         }
     }
+    let failed = format!("Vapor's service didn't end within 25 seconds. Try again. {why}");
+    Err(failed.trim_end().to_string())
 }
 
 /// Brings an installed plist written by an earlier `vapor` up to date. `Ok(true)` when the
@@ -538,7 +549,7 @@ fn install(opts: &InstallOptions, first_run: bool) -> Result<(), String> {
         let domain = launchctl_domain()?;
         let service = launchctl_service_target()?;
         // Unload any previous instance before bootstrapping the updated plist.
-        bootout_launch_agent(&service);
+        bootout_launch_agent(&service)?;
 
         let plist_str = plist_path.to_string_lossy().into_owned();
         bootstrap_launch_agent(&domain, &plist_str)?;
@@ -595,12 +606,16 @@ pub async fn restart_daemon(force: bool) -> Result<(), String> {
     restart_service(action, true)
 }
 
-/// Restarts the service, as long as it is the process that `action` names.
+/// Restarts the service, as long as it runs the program that `action` names.
 fn restart_service(action: restart::ServiceAction, announce: bool) -> Result<(), String> {
     if crate::systemd::applies() {
-        if let restart::ServiceAction::Restart(pid) = action
+        if let restart::ServiceAction::Restart {
+            program,
+            force: false,
+            ..
+        } = action
             && vapor_os::service::managed_service()?
-                != vapor_os::service::ManagedService::Running(pid)
+                != vapor_os::service::ManagedService::Running(program)
         {
             return Err(
                 "could not verify the same local service immediately before restart".into(),
@@ -633,10 +648,21 @@ fn start_launch_agent(action: restart::ServiceAction, announce: bool) -> Result<
         return Err("could not verify whether the local LaunchAgent is already loaded".into());
     }
     let state = parse_launchctl_print_output(&String::from_utf8_lossy(&printed.stdout));
-    if let restart::ServiceAction::Restart(expected) = action
-        && (!loaded || state.state.as_deref() != Some("running") || state.pid != Some(expected))
+    let mut itself = None;
+    if let restart::ServiceAction::Restart {
+        program,
+        in_place,
+        force,
+    } = action
     {
-        return Err("could not verify the same local service immediately before restart".into());
+        let running = loaded && state.state.as_deref() == Some("running");
+        let same = running && state.program() == Some(program);
+        if !same && !force {
+            return Err(
+                "could not verify the same local service immediately before restart".into(),
+            );
+        }
+        itself = (same && in_place).then_some(program);
     }
     let restart = action != restart::ServiceAction::Start;
     if loaded && !restart && state.pid.is_some_and(|pid| pid > 0) {
@@ -648,7 +674,9 @@ fn start_launch_agent(action: restart::ServiceAction, announce: bool) -> Result<
     // Upgrading a loaded plist requires bootout. Only a deliberate restart may do that.
     let reconfigure =
         announce && (!loaded || restart) && upgrade_installed_launch_agent(&plist_path)?;
-    if loaded && !reconfigure {
+    if loaded && !reconfigure && itself.is_some_and(|runs| restart_in_place(&service, runs)) {
+        // The daemon has done it.
+    } else if loaded && !reconfigure {
         let mut args = vec!["kickstart"];
         if restart {
             args.push("-k");
@@ -670,7 +698,7 @@ fn start_launch_agent(action: restart::ServiceAction, announce: bool) -> Result<
             ));
         }
         if loaded {
-            bootout_launch_agent(&service);
+            bootout_launch_agent(&service)?;
         }
         bootstrap_launch_agent(&domain, &plist_path.to_string_lossy())?;
         if reconfigure {
@@ -695,18 +723,11 @@ pub fn stop_daemon() -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let service = launchctl_service_target()?;
-        let print_out = run_launchctl(&["print", &service])?;
-        if !print_out.status.success() {
+        if bootout_launch_agent(&launchctl_service_target()?)? {
+            println!("Stopped `{LAUNCH_AGENT_LABEL}`.");
+        } else {
             println!("`{LAUNCH_AGENT_LABEL}` is not loaded.");
-            return Ok(());
         }
-        let out = run_launchctl(&["bootout", &service])?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("`launchctl bootout {service}` failed: {stderr}"));
-        }
-        println!("Stopped `{LAUNCH_AGENT_LABEL}`.");
         Ok(())
     }
 }
@@ -731,20 +752,25 @@ pub fn uninstall_daemon() -> Result<(), String> {
         let plist_path = default_plist_path(&home);
         let service = launchctl_service_target()?;
 
-        let _ = run_launchctl(&["bootout", &service]);
-        if plist_path.exists() {
+        // Without its file, an open screen can't start the service again. It ends in any case.
+        let removed = if plist_path.exists() {
             fs::remove_file(&plist_path)
-                .map_err(|e| format!("failed to remove plist `{}`: {e}", plist_path.display()))?;
-        }
+                .map_err(|e| format!("failed to remove plist `{}`: {e}", plist_path.display()))
+        } else {
+            Ok(())
+        };
+        let ended = bootout_launch_agent(&service);
+        // The screen writes these out, and nothing else would take them away.
+        let voice = vapor_home::voice::remove()
+            .map_err(|e| format!("couldn't remove the program that listens: {e}"));
+        let guide = vapor_home::guide::remove()
+            .map_err(|e| format!("couldn't remove the setup guide helper: {e}"));
+        removed.and(ended).and(voice).and(guide)?;
         println!(
             "Uninstalled LaunchAgent `{LAUNCH_AGENT_LABEL}` ({}).",
             plist_path.display()
         );
-        // The screen writes these out, and nothing else would take them away.
-        vapor_home::voice::remove()
-            .map_err(|e| format!("couldn't remove the program that listens: {e}"))?;
-        vapor_home::guide::remove()
-            .map_err(|e| format!("couldn't remove the setup guide helper: {e}"))
+        Ok(())
     }
 }
 
@@ -784,6 +810,7 @@ pub async fn status_daemon() -> Result<i32, String> {
                 loaded: false,
                 state: None,
                 pid: None,
+                execs: None,
             })
         }
     };
@@ -1133,6 +1160,7 @@ gui/501/town.vapor.vapord = {
     active count = 1
     state = running
     pid = 4242
+    execs = 2
     resource coalition = {
         state = active
         pid = 12345
@@ -1143,5 +1171,6 @@ gui/501/town.vapor.vapord = {
         assert!(status.loaded);
         assert_eq!(status.state.as_deref(), Some("running"));
         assert_eq!(status.pid, Some(4242));
+        assert_eq!(status.execs, Some(2));
     }
 }

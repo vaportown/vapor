@@ -30,7 +30,8 @@ use crate::state::DaemonState;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICK: Duration = Duration::from_secs(15);
 /// The exit status that tells launchd (`KeepAlive` on a failed exit) and systemd
-/// (`RestartForceExitStatus`) to start the daemon again: `EX_TEMPFAIL`.
+/// (`RestartForceExitStatus`) to start the daemon again: `EX_TEMPFAIL`. An update doesn't
+/// need them: see [`restart_process`].
 pub const RESTART_EXIT: u8 = 75;
 
 /// The command the daemon was started as, and the program it led to then.
@@ -106,8 +107,9 @@ fn app_runtime(program: &Path) -> bool {
     program.ends_with("vapord") && vapor_os::paths::app_helpers(program).is_some()
 }
 
-/// Remembers the command this daemon runs as, when it is an installed release: the
-/// installer's link or file, never a build folder. Returns whether it is one.
+/// Remembers the command this daemon runs as, so that it can start it again. Returns whether
+/// it is an installed release, whose updates it follows: the installer's link or file, never
+/// a build folder.
 fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {
     if cfg!(debug_assertions) {
         return false;
@@ -131,10 +133,8 @@ fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {
     let installed = app_runtime(&program)
         || program.starts_with(&versions)
         || command.parent() == Some(ctx.layout.bin_dir.as_path());
-    if !installed {
-        return false;
-    }
-    if let Some(marker) = ctx.layout.mark_running(&program, VERSION)
+    if installed
+        && let Some(marker) = ctx.layout.mark_running(&program, VERSION)
         && let Ok(mut slot) = MARKER.lock()
     {
         *slot = Some(marker);
@@ -147,7 +147,12 @@ fn remember_start(ctx: Option<&vapor_update::Context>) -> bool {
     if let Ok(mut slot) = STARTED.lock() {
         *slot = Some(started);
     }
-    true
+    installed
+}
+
+/// Whether this daemon knows the command that [`restart_process`] starts.
+pub(crate) fn restarts_in_place() -> bool {
+    STARTED.lock().is_ok_and(|started| started.is_some())
 }
 
 /// The version the daemon's command leads to now, when that is another program.
@@ -345,6 +350,13 @@ pub fn spawn(
     })
 }
 
+/// The programs that start the daemon again when it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceManager {
+    Launchd,
+    Systemd,
+}
+
 /// Set by the launchd property list and systemd unit `vapor daemon install` writes, so
 /// the daemon knows a supervisor restarts it.
 pub const SUPERVISOR_ENV: &str = "VAPOR_SUPERVISOR";
@@ -353,10 +365,10 @@ pub const SUPERVISOR_ENV: &str = "VAPOR_SUPERVISOR";
 const LAUNCHD_JOB_ENV: &str = "XPC_SERVICE_NAME";
 
 /// The variable systemd sets to the process id of a unit's main process.
-const SYSTEMD_MAIN_ENV: &str = "SYSTEMD_EXEC_PID";
+pub(crate) const SYSTEMD_MAIN_ENV: &str = "SYSTEMD_EXEC_PID";
 
-/// Whether a service manager runs this process as the daemon's own job. That manager
-/// then decides what follows the exit.
+/// The service manager that runs this process as the daemon's own job. It then decides
+/// what follows the exit.
 ///
 /// A program the daemon starts inherits the daemon's environment. Each rule therefore
 /// also checks that this process is the job:
@@ -365,24 +377,36 @@ const SYSTEMD_MAIN_ENV: &str = "SYSTEMD_EXEC_PID";
 ///   installed before the property list set the variable.
 /// - systemd is named in [`SUPERVISOR_ENV`], and [`SYSTEMD_MAIN_ENV`] is this process.
 ///   A systemd that does not set the second variable is taken at its word.
-fn supervised(var: impl Fn(&str) -> Option<String>, pid: u32, parent: Option<u32>) -> bool {
+fn supervisor(
+    var: impl Fn(&str) -> Option<String>,
+    pid: u32,
+    parent: Option<u32>,
+) -> Option<ServiceManager> {
     let named = var(SUPERVISOR_ENV);
     let launchd = parent == Some(1)
         && (named.as_deref() == Some("launchd")
             || var(LAUNCHD_JOB_ENV).as_deref() == Some(vapor_os::service::LAUNCH_AGENT_LABEL));
     let systemd = named.as_deref() == Some("systemd")
         && var(SYSTEMD_MAIN_ENV).is_none_or(|main| main == pid.to_string());
-    launchd || systemd
+    if launchd {
+        Some(ServiceManager::Launchd)
+    } else {
+        systemd.then_some(ServiceManager::Systemd)
+    }
 }
 
-/// Whether a service manager runs this process as the daemon's own job.
-fn under_service() -> bool {
+fn service_manager() -> Option<ServiceManager> {
     let pid = std::process::id();
-    supervised(
+    supervisor(
         |key| std::env::var(key).ok(),
         pid,
         vapor_os::peer::parent_pid(pid),
     )
+}
+
+/// Whether a service manager runs this process as the daemon's own job.
+pub(crate) fn under_service() -> bool {
+    service_manager().is_some()
 }
 
 /// The exit status after a stop signal: [`RESTART_EXIT`] under a service manager, and
@@ -401,23 +425,30 @@ pub fn stopped_by_signal() -> ExitCode {
     ExitCode::from(stop_status(under_service()))
 }
 
-/// Ends this daemon so the new release starts: under the launchd or systemd service
-/// `vapor daemon install` writes, by exiting with [`RESTART_EXIT`], which both restart;
-/// otherwise by replacing this process with the command it was started as, with the
-/// same arguments.
+/// From here on, a stop signal ends this daemon at once, with the status from [`stop_status`].
+/// Nobody reads the signals any more, and whoever stops the daemon doesn't want the next one.
+pub(crate) fn end_when_stopped() {
+    vapor_os::process::end_when_stopped(stop_status(under_service()));
+}
+
+/// Starts the installed release in the place of this process: the command the daemon was
+/// started as, with the same arguments. For launchd and systemd the service goes on, so they
+/// have nothing to start. After an update launchd would refuse to: it holds a rule that names
+/// the program of the last release, ends the first start of the next one, and tries again ten
+/// seconds later. This returns only when that fails. [`RESTART_EXIT`] then asks them for it.
 pub fn restart_process() -> ExitCode {
     forget_start();
-    if under_service() {
-        return ExitCode::from(RESTART_EXIT);
-    }
     let command = STARTED
         .lock()
         .ok()
         .and_then(|s| s.clone())
         .map(|s| s.command);
     if let Some(command) = command {
-        let err = vapor_os::update::exec(
+        // When a daemon ends, launchd ends its helpers, and systemd lets them go on.
+        let end_helpers = service_manager() == Some(ServiceManager::Launchd);
+        let err = vapor_os::update::start_over(
             std::process::Command::new(command).args(std::env::args_os().skip(1)),
+            end_helpers,
         );
         eprintln!("vapord: could not start the installed release: {err}");
     }
@@ -428,16 +459,15 @@ pub fn restart_process() -> ExitCode {
 mod tests {
     use super::*;
 
-    /// The exit status after a stop signal for process 4321 with these variables and
-    /// this parent.
-    fn status(pairs: &[(&str, &str)], parent: Option<u32>) -> u8 {
+    /// The service manager of process 4321 with these variables and this parent.
+    fn manager(pairs: &[(&str, &str)], parent: Option<u32>) -> Option<ServiceManager> {
         let var = |key: &str| {
             pairs
                 .iter()
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| value.to_string())
         };
-        stop_status(supervised(var, 4321, parent))
+        supervisor(var, 4321, parent)
     }
 
     /// A stop signal that reaches a daemon under its service ends it with the status
@@ -445,29 +475,85 @@ mod tests {
     /// a daemon started by a program that inherited the service's environment.
     #[test]
     fn a_stop_signal_under_a_service_asks_for_a_restart() {
+        use ServiceManager::{Launchd, Systemd};
+        assert_eq!((stop_status(true), stop_status(false)), (RESTART_EXIT, 0));
         let job = [(LAUNCHD_JOB_ENV, vapor_os::service::LAUNCH_AGENT_LABEL)];
         let launchd = [(SUPERVISOR_ENV, "launchd")];
         let systemd = [(SUPERVISOR_ENV, "systemd")];
 
-        assert_eq!(status(&[], Some(1)), 0);
-        assert_eq!(status(&[(SUPERVISOR_ENV, "tmux")], Some(1)), 0);
+        assert_eq!(manager(&[], Some(1)), None);
+        assert_eq!(manager(&[(SUPERVISOR_ENV, "tmux")], Some(1)), None);
 
         // launchd: named by the property list, or by the label on an earlier install.
-        assert_eq!(status(&launchd, Some(1)), RESTART_EXIT);
-        assert_eq!(status(&job, Some(1)), RESTART_EXIT);
+        assert_eq!(manager(&launchd, Some(1)), Some(Launchd));
+        assert_eq!(manager(&job, Some(1)), Some(Launchd));
         // A program the job started inherits both variables and has another parent.
-        assert_eq!(status(&launchd, Some(77)), 0);
-        assert_eq!(status(&job, Some(77)), 0);
-        assert_eq!(status(&job, None), 0);
+        assert_eq!(manager(&launchd, Some(77)), None);
+        assert_eq!(manager(&job, Some(77)), None);
+        assert_eq!(manager(&job, None), None);
         let app = [(LAUNCHD_JOB_ENV, "application.example")];
-        assert_eq!(status(&app, Some(1)), 0);
+        assert_eq!(manager(&app, Some(1)), None);
 
         // systemd: the unit's main process, or a systemd that does not say which it is.
-        assert_eq!(status(&systemd, Some(77)), RESTART_EXIT);
+        assert_eq!(manager(&systemd, Some(77)), Some(Systemd));
         let main = [systemd[0], (SYSTEMD_MAIN_ENV, "4321")];
-        assert_eq!(status(&main, Some(77)), RESTART_EXIT);
+        assert_eq!(manager(&main, Some(77)), Some(Systemd));
         let child = [systemd[0], (SYSTEMD_MAIN_ENV, "77")];
-        assert_eq!(status(&child, Some(77)), 0);
+        assert_eq!(manager(&child, Some(77)), None);
+    }
+
+    // [screen.restart]
+    /// launchd refuses the first start of another release and tries again ten seconds later.
+    /// The service therefore doesn't end between two releases.
+    #[test]
+    #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
+    fn the_next_release_starts_in_the_place_of_the_service() {
+        const NEXT: &str = "VAPORD_TEST_NEXT_RELEASE";
+        const NAME: &str = "update::tests::the_next_release_starts_in_the_place_of_the_service";
+        if let Some(command) = std::env::var_os(NEXT).map(PathBuf::from) {
+            assert!(under_service() && !restarts_in_place());
+            *STARTED.lock().unwrap() = Some(Started {
+                program: command.clone(),
+                command,
+                stamp: None,
+            });
+            assert!(restarts_in_place());
+            assert_eq!(restart_process(), ExitCode::from(RESTART_EXIT));
+            std::process::exit(RESTART_EXIT.into());
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let next = folder.path().join("vapord");
+        let old = |script: &str| {
+            vapor_test_support::write_executable(&next, script, 0o755);
+            let old = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--include-ignored", "--nocapture"])
+                .env(NEXT, &next)
+                .env(SUPERVISOR_ENV, "systemd")
+                .env_remove(SYSTEMD_MAIN_ENV)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = old.id();
+            let ended = old.wait_with_output().unwrap();
+            let said = [ended.stdout, ended.stderr].concat();
+            let said = String::from_utf8_lossy(&said).into_owned();
+            (pid, ended.status.code(), said)
+        };
+        let (pid, code, said) = old("#!/bin/sh\necho \"next: $$ $*\"\n");
+        assert_eq!(code, Some(0), "{said}");
+        assert!(
+            said.contains(&format!("next: {pid} --exact {NAME}")),
+            "{said}"
+        );
+        // The service manager starts one that can't be started like this.
+        let (_, code, said) = old("#!/nowhere/sh\n");
+        assert_eq!(code, Some(i32::from(RESTART_EXIT)), "{said}");
+        assert!(
+            said.contains("could not start the installed release"),
+            "{said}"
+        );
     }
 
     /// A session doesn't hold up an update. A manager that thinks does, and no other begins.

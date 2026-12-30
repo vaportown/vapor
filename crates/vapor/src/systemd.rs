@@ -3,9 +3,9 @@
 
 //! `vapor daemon` on Linux: `vapord` as a systemd user service (`vapord.service`), managed
 //! with `systemctl --user`. The unit restarts `vapord` when it exits with a failure
-//! status, and when it exits with 75: to restart itself into an installed update, or
-//! after a stop signal that did not come from `systemctl --user stop`. A user
-//! service stops when its user's last session ends unless lingering is on
+//! status, and when it exits with 75: after a stop signal that did not come from
+//! `systemctl --user stop`, or when it couldn't start an installed update in its own
+//! place. A user service stops when its user's last session ends unless lingering is on
 //! (`loginctl enable-linger`).
 
 use sha2::{Digest, Sha256};
@@ -57,8 +57,9 @@ fn quote_arg(raw: &str) -> String {
 }
 
 /// The unit file. `Restart=on-failure` brings `vapord` back after a crash. Exit status 75
-/// (how `vapord` restarts into an update, and how it ends after a stop signal) counts as
-/// a clean exit that is always restarted; `systemctl --user stop` leaves it stopped.
+/// (how `vapord` ends after a stop signal, or when it can't start an update in its own
+/// place) counts as a clean exit that is always restarted; `systemctl --user stop` leaves
+/// it stopped.
 /// `KillMode=process` stops only `vapord` itself, so programs it started keep running
 /// across a restart.
 pub fn render_unit(cfg: &UnitConfig) -> String {
@@ -208,19 +209,31 @@ pub fn restart() -> Result<(), String> {
     systemctl_ok(&["restart", UNIT])
 }
 
+/// Ends the service. An open screen starts a missing service once, and that cancels a stop
+/// which still goes on. Several screens can be open.
+fn end() -> Result<(), String> {
+    let stop = || systemctl_ok(&["stop", UNIT]);
+    (0..4).fold(stop(), |ended, _| ended.or_else(|_| stop()))
+}
+
 pub fn stop() -> Result<(), String> {
-    systemctl_ok(&["stop", UNIT])?;
+    end()?;
     println!("Stopped `{UNIT}`.");
     Ok(())
 }
 
 pub fn uninstall(unit_path: &Path) -> Result<(), String> {
-    let _ = systemctl(&["disable", "--now", UNIT]);
-    if unit_path.exists() {
+    let _ = systemctl(&["disable", UNIT]);
+    // Without its file, an open screen can't start the service again. It ends in any case.
+    let removed = if unit_path.exists() {
         std::fs::remove_file(unit_path)
-            .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))?;
-    }
+            .map_err(|e| format!("failed to remove `{}`: {e}", unit_path.display()))
+    } else {
+        Ok(())
+    };
+    let _ = end();
     let _ = systemctl(&["daemon-reload"]);
+    removed?;
     println!("Uninstalled `{UNIT}` ({}).", unit_path.display());
     Ok(())
 }

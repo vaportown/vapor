@@ -513,7 +513,7 @@ pub(crate) fn low_foot(
 pub(crate) enum Enter {
     Start,
     Search,
-    /// A list is open, and nothing is written yet.
+    /// It takes what is highlighted in a list, and nothing starts.
     Choose,
     /// It does what a command says.
     Run,
@@ -532,7 +532,7 @@ pub(crate) fn keys_of(cx: &Cx, enter: Enter, open: bool) -> Vec<Token> {
     };
     let key = if cx.width < WORDS { "↵" } else { "Enter" };
     let undo = Token::new(Tone::Dim, "Esc undo").tap(Hit::Undo.tap());
-    let undo = open.then(|| undo.or(5, ""));
+    let undo = open.then(|| undo.or(5, "Esc").or(6, ""));
     let does = Token::new(Tone::Dim, format!("{key} {does}")).tap(hit.tap());
     let does = does.or(95, "");
     undo.into_iter().chain([does]).collect()
@@ -670,18 +670,14 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     }
 }
 
-/// Keep all three choices below the list, even when its heading scrolls away.
+/// Keep both choices below the list, even when its heading scrolls away.
 pub(crate) fn on_connection(c: &Selection, cx: &Cx, enter: Enter) -> Foot {
-    let keep = Token::new(Tone::Dim, "Tab keep")
-        .or(45, "⇥ keep")
-        .or(70, "⇥")
-        .tap(Hit::Models.tap());
     let undo = Token::new(Tone::Dim, "Esc undo")
         .or(50, "Esc")
         .tap(Hit::Undo.tap());
-    let mut right = vec![keep, undo];
+    let mut right = vec![undo];
     right.extend(keys_of(cx, enter, false));
-    // Room for "⇥ keep · Esc · ↵ choose" and the gap before the keys.
+    // Room for "Esc undo · Enter choose" and the gap before the keys.
     Foot {
         left: payer(c, cx.width.saturating_sub(25)),
         right,

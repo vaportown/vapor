@@ -127,7 +127,27 @@ pub(crate) fn read(state: &DaemonState, sessions: &[Session], needs: &[Need]) ->
 }
 
 fn session_state(sessions: &[Session]) -> impl Fn(&str) -> Option<SessionState> + Copy {
-    |id| sessions.iter().find(|s| s.id == id).map(|s| s.state)
+    |id| {
+        let session = sessions.iter().find(|s| s.id == id)?;
+        Some(super::sessions::mission_activity(
+            session.state,
+            session.turn_end,
+        ))
+    }
+}
+
+// [missions.list] The list groups launching and working tasks together.
+// Wait for the manager to confirm the opening before counting work. Keep
+// questions, usage limits, and results visible even if they arrive first.
+fn worker_state(
+    worker: &Hired,
+    state: impl Fn(&str) -> Option<SessionState>,
+) -> Option<SessionState> {
+    let activity = worker.session.as_deref().and_then(state)?;
+    if matches!(worker.stage, Stage::Opening { .. }) && activity == SessionState::Working {
+        return None;
+    }
+    Some(activity)
 }
 
 /// Only the list and the command see a pause. Keep the saved schedule and
@@ -144,12 +164,11 @@ fn for_display<'a>(
         && mission.auto_stop.is_some()
         && mission.status != Status::Archived
         && (!finished_with_sessions(&mission, &manager, session_state(sessions))
-            // [queue.changed] A worker's declared question can outlive its session.
+            // [queue.changed] A declared question can outlive its session.
             || needs.iter().any(|need| {
                 need.kind == vapor_proto::home::NeedKind::Question
                     && need.mission.as_ref() == Some(&mission.id)
                     && need.session.is_some()
-                    && need.session != mission.chat
             }))
         && mission
             .checks
@@ -158,7 +177,13 @@ fn for_display<'a>(
     {
         let mission = mission.to_mut();
         mission.done = false;
-        mission.status_line = "Vapor hasn’t confirmed the result.".into();
+        mission.status_line = match mission.chat.as_deref().and_then(session_state(sessions)) {
+            Some(SessionState::Working) => "The chat is working.",
+            Some(SessionState::NeedsYou) => "The chat needs your answer.",
+            Some(SessionState::WaitingForUsage { .. }) => "The chat is waiting for usage.",
+            _ => "Vapor hasn’t confirmed the result.",
+        }
+        .into();
     }
     if let Some(problem) = problem {
         let mission = mission.to_mut();
@@ -213,8 +238,11 @@ fn on_the_screen(
         Status::Archived => (WORDS, 3),
         _ => (BRIEF, LINES),
     };
-    let open = manager.workers.iter().filter(|w| w.holds_place());
     let state = session_state(sessions);
+    let open = manager.workers.iter().filter(|w| {
+        w.holds_place()
+            && (!matches!(w.stage, Stage::Opening { .. }) || worker_state(w, state).is_some())
+    });
     let waiting = manager.workers.iter().filter_map(|worker| {
         let why = waits(worker, mission, &manager, state)?;
         // Its session gets the same title.
@@ -243,6 +271,29 @@ fn on_the_screen(
         checks: mission.checks.clone(),
         failed: mission.status == Status::Paused
             && manager.stop.outcome == Some(StopOutcome::Failed),
+        report_pause: (mission.status == Status::Paused && !mission.done)
+            .then(|| {
+                manager
+                    .plan
+                    .reported_deadline(manager.wake.reported_at, manager.wake.observed_at.is_some())
+            })
+            .flatten()
+            .map(|_| {
+                use vapor_proto::home::ReportPause;
+                let stop = &manager.stop;
+                if mission.auto_stop.is_some_and(|p| {
+                    p.holds_report(
+                        u64::from(stop.checks),
+                        stop.asked.is_some() || stop.outcome.is_some(),
+                    )
+                }) {
+                    ReportPause::Limited
+                } else {
+                    ReportPause::Resume {
+                        revision: mission.revision,
+                    }
+                }
+            }),
     }
 }
 
@@ -265,20 +316,33 @@ fn waits(
     manager: &Manager,
     state: impl Fn(&str) -> Option<SessionState>,
 ) -> Option<String> {
-    let state = |w: &Hired| w.session.as_deref().and_then(&state);
+    let state = |w: &Hired| worker_state(w, &state);
     match worker.stage {
+        Stage::Ended {
+            why: vapor_core::missions::Why::Failed,
+            closing: false,
+        } if mission.status == Status::Active
+            && state(worker).is_none_or(|s| s == SessionState::Closed) =>
+        {
+            Some("closed after a failure".into())
+        }
         Stage::Open | Stage::Ended { .. } => None,
         Stage::Queued if mission.status != Status::Active => Some("waits".into()),
         Stage::Queued if manager.limit.full.is_some() => Some("waits for the limit".into()),
         Stage::Queued if manager.limit.count == Count::Fails => Some("waits for the count".into()),
-        // The log says why.
+        // The worker can ask a question or finish before the manager clears
+        // the reason why an earlier attempt had to wait.
+        Stage::Opening { .. } if state(worker).is_some_and(|s| s != SessionState::Closed) => None,
         Stage::Queued | Stage::Opening { asked: false, .. } if worker.silent => {
-            Some("can't start yet".into())
+            Some(match &worker.start_wait {
+                Some(why) => {
+                    let why = redact_secrets(why);
+                    format!("can't start yet ({})", why.trim_end_matches('.'))
+                }
+                None => "can't start yet".into(),
+            })
         }
-        Stage::Opening { .. } => {
-            let open = state(worker).is_some_and(|state| state != SessionState::Closed);
-            (!open).then(|| "starts".into())
-        }
+        Stage::Opening { .. } => Some("is starting".into()),
         Stage::Queued if worker.retry_at > DaemonState::now_secs() => {
             Some("waits for its next try".into())
         }
@@ -678,7 +742,10 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: MissionAct) -> Rep
 async fn set(state: &DaemonState, id: String, act: MissionAct) -> Result<(), No> {
     let daemon = state.clone();
     db(state, move |db, now| {
-        let starts = matches!(act, MissionAct::Resume | MissionAct::Reopen);
+        let starts = matches!(
+            act,
+            MissionAct::Resume | MissionAct::ResumeAfterReport { .. } | MissionAct::Reopen
+        );
         if (starts || act == MissionAct::CheckNow)
             && let Some(mission) = db.mission_record(&id)?
         {
@@ -1368,6 +1435,18 @@ async fn answer(
             show(state, caller, id, 0).await
         }
         Request::Set { mission, act } => {
+            if matches!(act, MissionAct::ResumeAfterReport { .. }) {
+                if *caller != Caller::Person {
+                    return Err(No::new(
+                        Refusal::Failed,
+                        "Only the person can remove a report deadline.",
+                    ));
+                }
+                // Never fall back to a matching title after a mission is gone.
+                let id = mission.ok_or_else(|| No::new(Refusal::Failed, NAME))?;
+                set(state, id.clone(), act).await?;
+                return show(state, caller, id, 0).await;
+            }
             let mission = find(state, caller, mission, NAME).await?;
             let id = mission.id;
             caller.may_change(&id)?;
@@ -1578,7 +1657,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                 let doing = session_state(&sessions);
                 let workers = manager.workers.iter().map(|w| Worker {
                     waits: waits(w, &mission, &manager, doing),
-                    state: w.session.as_deref().and_then(doing),
+                    state: worker_state(w, doing),
                     name: w.name.clone(),
                     model: w.model,
                     effort: w.effort,
@@ -1589,6 +1668,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     plan: (manager.plan != wire::Plan::default()).then(|| manager.plan.clone()),
                     progress: Some(serde_json::json!({
                         "wake": manager.wake,
+                        "stop": manager.stop,
                         "pace": manager.pace,
                         "watches":{
                             "rules": manager.watches.rules,

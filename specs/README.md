@@ -41,7 +41,7 @@ The screen must catch up if storage and the connection recover, stay available, 
 
 ## Updating, rolling back, and restarting the daemon
 
-[UpdateLifecycle](UpdateLifecycle.tla) interleaves background auto-updates, manual updates, manual and withdrawn-release rollbacks, crash injection between filesystem writes (`rollback.json`, `config.toml`, `current`, and `install.json`), and the daemon drain loop (`missions::hold` and two consecutive quiet ticks before `RESTART_EXIT`).
+[UpdateLifecycle](UpdateLifecycle.tla) interleaves background auto-updates, manual updates, manual and withdrawn-release rollbacks, crash injection between filesystem writes (`rollback.json`, `config.toml`, `current`, and `install.json`), and the daemon drain loop (`missions::hold` and two consecutive quiet ticks before the daemon starts `current` in its own place).
 
 The model checks that no restart interrupts an active mission manager turn or pull request landing step, no downgrade occurs outside an explicit rollback, auto-update never reinstalls a paused or withdrawn release, every crash leaves `current` valid and preserves a rollback pause across a second rollback (`paused_folder`), and an installed release eventually triggers a restart once active jobs finish under fair ticks.
 

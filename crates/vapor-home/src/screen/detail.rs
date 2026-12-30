@@ -177,7 +177,7 @@ impl Reader {
 }
 
 impl Replies {
-    fn read_only(&self) -> bool {
+    pub(super) fn read_only(&self) -> bool {
         self.reader.as_ref().is_some_and(Reader::read_only)
     }
 
@@ -204,6 +204,14 @@ impl Replies {
 
     pub(super) fn wake_at(&self) -> Option<u64> {
         self.reader.as_ref().filter(|r| r.finished.is_none())?.next
+    }
+
+    /// The open reply. On its way to the session, it can only be read, and a session that ended
+    /// or a request takes none.
+    pub(super) fn field(&mut self) -> Option<&mut Field> {
+        let reader = self.reader.as_ref().filter(|r| !r.read_only())?;
+        let draft = self.drafts.get_mut(&reader.id)?;
+        draft.pending.is_none().then_some(&mut draft.field)
     }
 
     pub(super) fn shown(&mut self, ms: u64) {
@@ -234,7 +242,7 @@ impl Replies {
         }
     }
 
-    pub(super) fn paste(&mut self, text: &str) -> bool {
+    pub(super) fn paste(&mut self, text: &str, whole: bool) -> bool {
         let Some(reader) = &self.reader else {
             return false;
         };
@@ -246,7 +254,7 @@ impl Replies {
             return true;
         }
         draft.note.clear();
-        if !self.voice.paste(text) {
+        if !self.voice.paste(text, whole) {
             self.voice.stop(&mut draft.field);
             if !draft.field.paste(text) {
                 draft.note = "Paste too long. Shorten it and try again.".into();
@@ -428,6 +436,7 @@ impl Screen {
     }
 
     fn leave_detail(&mut self) {
+        self.let_go();
         let Some(reader) = self.replies.reader.take() else {
             return;
         };
@@ -653,7 +662,7 @@ impl Screen {
         });
     }
 
-    fn detail_key(&mut self, key: Key, arrived: u64) {
+    pub(super) fn detail_key(&mut self, key: Key, arrived: u64) {
         if self.replies.finished() {
             return self.finished_key(key, arrived);
         }
@@ -733,7 +742,8 @@ impl Screen {
             Code::End if reading => reader.scroll(isize::MAX),
             _ if reading => {}
             Code::Char('s') if key.ctrl => self.submit_reply(true, arrived),
-            Code::Char('x') if key.ctrl => self.check_reply(true),
+            // Before that, the field cuts what is selected.
+            Code::Char('x') if key.ctrl && draft.pending.is_some() => self.check_reply(true),
             // A missing receipt must never turn a repeated Enter into a retry.
             Code::Char('n')
                 if key.ctrl
@@ -779,7 +789,9 @@ impl Screen {
                 self.replies.reader.as_mut().unwrap().scroll(by.into());
             }
             Input::Tap { col, row } => {
-                if self.shown_at.is_none_or(|ms| ms > arrived) {
+                if self.shown_at.is_none_or(|ms| ms > arrived)
+                    && !self.is_as_seen((col, row), arrived)
+                {
                     return true;
                 }
                 if self.columns.side.is_some() && self.columns.region(col) != Region::Side {
@@ -805,6 +817,7 @@ impl Screen {
                     let margin = self.columns.conversation();
                     let in_main = col >= margin.from && col < margin.end() && row < self.rows;
                     if in_main && self.paste_notice.is_none() && !self.replies.voice.is_open() {
+                        let cx = self.reply_cx();
                         let reader = self.replies.reader.as_ref().unwrap();
                         let draft = self.replies.drafts.get_mut(&reader.id).unwrap();
                         if draft.pending.is_none() {
@@ -817,7 +830,8 @@ impl Screen {
                                     !non_empty(r) || matches!(r.key.as_str(), "reply" | "buttons")
                                 });
                             if on_composer {
-                                draft.field.move_to_end();
+                                draft.field.tap_beside(&cx);
+                                self.selection.beside();
                             }
                         }
                     }
@@ -832,7 +846,9 @@ impl Screen {
                     }
                     return true;
                 }
-                if !self.replies.finished() && self.view_tap(&hit.tap.0) {
+                if !self.replies.finished()
+                    && (self.view_tap(&hit.tap.0) || self.selection_tap(&hit.tap.0, arrived))
+                {
                     return true;
                 }
                 let cx = self.reply_cx();

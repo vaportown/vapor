@@ -125,7 +125,7 @@ fn goes_on(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
             Live::Output { count, .. } => {
                 let seconds = vapor_proto::home::OUTPUT_WINDOW;
                 right.push(
-                    Token::new(Tone::Flow, format!("{count} output tokens/{seconds}s"))
+                    Token::new(Tone::Working, format!("{count} output tokens/{seconds}s"))
                         .or(2, format!("{count} out/{seconds}s"))
                         .or(5, ""),
                 );
@@ -142,6 +142,13 @@ fn goes_on(session: &Session, live: &[Live]) -> (Vec<Token>, Vec<Token>) {
     (left, right)
 }
 
+pub(crate) fn pull_label(repo: Option<&str>, number: u64) -> String {
+    match repo {
+        Some(repo) if vapor_core::landing::valid_repo(repo) => format!("{repo}#{number}"),
+        _ => format!("PR #{number}"),
+    }
+}
+
 /// One of the things that go on, as the nth word of the row. The first one stays longest.
 fn told(live: &Live, nth: usize) -> Option<Token> {
     let gone = if nth == 0 { 9 } else { 5 };
@@ -156,6 +163,7 @@ fn told(live: &Live, nth: usize) -> Option<Token> {
             })
         }
         Live::Pull {
+            repo,
             number,
             state,
             passed,
@@ -178,7 +186,8 @@ fn told(live: &Live, nth: usize) -> Option<Token> {
                 PullState::Conflicting => Tone::Caution,
                 _ => Tone::Dim,
             };
-            let word = Token::new(tone, format!("PR #{number}{long}"));
+            let label = pull_label(repo.as_deref(), *number);
+            let word = Token::new(tone, format!("{label}{long}"));
             let word = word.or(3, format!("#{number}{short}"));
             Some(if nth == 0 { word } else { word.or(7, "") })
         }

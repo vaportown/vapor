@@ -884,6 +884,7 @@ async fn a_pull_request_goes_on_after_the_turn() {
     bed.shows(None, &[], &["a"]);
     assert!(screen.next().await);
     let pull = Live::Pull {
+        repo: None,
         number: 7,
         state: PullState::Checking,
         passed: 2,

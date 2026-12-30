@@ -145,6 +145,19 @@ impl<'a> View<'a> {
 }
 
 impl Work<'_> {
+    pub(super) fn report_deadline(&mut self) {
+        // A temporary rate limit says nothing about the work that remains.
+        if self.step.status_line == HOURLY_WAIT {
+            self.step.status_line = self
+                .step
+                .manager
+                .before_hourly_wait
+                .take()
+                .unwrap_or_default();
+        }
+        self.pause_and_report("Vapor paused automatically at the report time.");
+    }
+
     pub(super) fn pause_and_report(&mut self, reason: &str) {
         self.step.status = Status::Paused;
         self.step.done = false;
@@ -171,10 +184,14 @@ impl Work<'_> {
             .checks
             .as_ref()
             .map_or(String::new(), |c| format!(" {}", c.summary()));
-        let body = format!(
-            "{reason} Paused after {} manager turns. {active} workers remain. {status}{checks}",
-            manager.turns
-        );
+        let turns = manager.turns;
+        let turn = if turns == 1 { "turn" } else { "turns" };
+        let workers = if active == 1 {
+            "worker remains"
+        } else {
+            "workers remain"
+        };
+        let body = format!("{reason} {turns} manager {turn}. {active} {workers}. {status}{checks}");
         self.step.status_line = body.trim().to_owned();
         self.step.notices.push(Notice {
             key: vapor_proto::missions::PROGRESS_REPORT.into(),

@@ -4,8 +4,8 @@
 use super::*;
 use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
-use crate::view::Tap;
-use vapor_proto::home::{Moment, MomentKind, TurnEnd};
+use crate::view::{Join, Tap, flow};
+use vapor_proto::home::{Live, Moment, MomentKind, PullState, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
 /// Wrap once per width and update. Each keystroke visits only the visible rows.
@@ -14,7 +14,8 @@ pub(super) struct Cache {
     stamp: Option<(u64, u64, Page, u16)>,
     prompt: Option<(String, Option<String>)>,
     work: Vec<Card>,
-    rows: Vec<(Tone, String)>,
+    outcomes: Vec<Live>,
+    rows: Vec<(Tone, String, Join)>,
 }
 
 impl Cache {
@@ -24,12 +25,13 @@ impl Cache {
         }
         if !title.is_empty() {
             if !self.rows.is_empty() {
-                self.rows.push((Tone::Dim, String::new()));
+                self.rows.push((Tone::Dim, String::new(), Join::Line));
             }
-            self.rows.push((Tone::Name, title.to_owned()));
+            self.rows.push((Tone::Name, title.to_owned(), Join::Line));
         }
+        let rows = flow(text, width, 0).into_iter();
         self.rows
-            .extend(wrap(text, width, 0).into_iter().map(|s| (Tone::Text, s)));
+            .extend(rows.map(|(row, join)| (Tone::Text, row, join)));
     }
 
     /// The same request can gain a hint or an answer receipt. An update
@@ -99,9 +101,28 @@ impl Cache {
             page != Page::History
                 && matches!(&card.owner, Subject::Session(id) if id == &session.id)
         });
-        if self.stamp == Some(stamp) && self.work.iter().eq(work.clone()) {
+        // [sessions.live] A result can arrive without a new answer or work edit.
+        let show_results = page == Page::Latest
+            && session.state == SessionState::Done
+            && matches!(session.turn_end, None | Some(TurnEnd::Landing));
+        let outcomes = home.live(&session.id).iter().filter(|item| {
+            show_results
+                && matches!(
+                    item,
+                    Live::Pull {
+                        state: PullState::Merged | PullState::ClosedUnmerged,
+                        ..
+                    }
+                )
+        });
+        if self.stamp == Some(stamp)
+            && self.work.iter().eq(work.clone())
+            && self.outcomes.iter().eq(outcomes.clone())
+        {
             return;
         }
+        self.outcomes.clear();
+        self.outcomes.extend(outcomes.cloned());
         self.work.clear();
         self.work.extend(work.cloned());
         self.stamp = Some(stamp);
@@ -124,6 +145,39 @@ impl Cache {
                 if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
                 {
                     self.words("Pull requests", &session.summary, width);
+                }
+                if !self.outcomes.is_empty() {
+                    let title = if self.outcomes.len() == 1 {
+                        "Landing result"
+                    } else {
+                        "Landing results"
+                    };
+                    let results = self
+                        .outcomes
+                        .iter()
+                        .filter_map(|item| {
+                            let Live::Pull {
+                                repo,
+                                number,
+                                state,
+                                passed,
+                                checks,
+                            } = item
+                            else {
+                                return None;
+                            };
+                            let label = crate::doing::pull_label(repo.as_deref(), *number);
+                            Some(if *state == PullState::ClosedUnmerged {
+                                format!("{label} closed without merging.")
+                            } else if passed < checks {
+                                format!("{label} merged. {passed}/{checks} checks passed.")
+                            } else {
+                                format!("{label} merged.")
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.words(title, &results, width);
                 } else if current && session.state != SessionState::Done {
                     if let Some(need) = tiles::need(session, home) {
                         self.words("Needs you", &need.text, width);
@@ -136,8 +190,9 @@ impl Cache {
                 }
                 // Requests stay first. The activity tab has room for every detail.
                 let tab = if cx.width < 35 { "Log" } else { "Activity" };
+                let work = crate::work::summary(&self.work, width, tab).into_iter();
                 self.rows
-                    .extend(crate::work::summary(&self.work, width, tab));
+                    .extend(work.map(|(tone, text)| (tone, text, Join::Line)));
                 let start = asked.max(said).map_or(0, |i| i + 1);
                 if let Some(update) = moments[start..]
                     .iter()
@@ -385,8 +440,15 @@ impl Screen {
         for (y, line) in (0..top).zip(head) {
             add(y, line);
         }
-        for (y, (tone, text)) in (top..bottom).zip(reader.cache.rows.iter().skip(reader.offset)) {
-            add(y, words(*tone, text));
+        let rows = &reader.cache.rows;
+        let line = |nth: usize| {
+            let (tone, text, join) = &rows[nth];
+            words(*tone, text).joined(*join)
+        };
+        let room = bottom.saturating_sub(top).into();
+        let rows = layout::text(reader.offset, room, rows.len(), line);
+        for (y, line) in (top..bottom).zip(rows) {
+            add(y, line);
         }
         // The reply field stays mounted. Only use rows left after the conversation.
         if let Some(card) = attachment {
@@ -429,14 +491,17 @@ impl Screen {
             )
         };
         if reader.from_request.is_some() {
+            let mut left = Vec::new();
             if !available {
-                return vec![words(Tone::Caution, "Offline. Reconnecting…")];
+                left.push(Piece::new(Tone::Caution, "Offline. Reconnecting…"));
             }
-            return if question.is_some() {
-                vec![Line::new("buttons", Vec::new()).right(vec![review()])]
-            } else {
-                Vec::new()
-            };
+            if let Some(note) = self.selection.note() {
+                let gap = if available { "" } else { " · " };
+                left.push(Piece::new(Tone::Text, format!("{gap}{note}")));
+            }
+            let review = question.filter(|_| available).map(|_| review());
+            // An empty row stays, so the text doesn't move when one of them comes or goes.
+            return vec![Line::new("buttons", left).right(review.into_iter().collect())];
         }
         let session = self.home.session(&reader.id);
         let draft = &self.replies.drafts[&reader.id];
@@ -456,6 +521,8 @@ impl Screen {
             }
         }
         let timing = session.and_then(|s| reader.timing(s));
+        // The words about a selection stand beside a warning, and in the place of anything else.
+        let mut warns = true;
         let notice = if self.paste_notice.is_some() {
             "Paste interrupted"
         } else if !available {
@@ -472,18 +539,19 @@ impl Screen {
             correction(draft.field.text().trim())
         } else if session.is_none() || session.is_some_and(|s| s.state == SessionState::Closed) {
             "Session closed. Draft kept."
-        } else if session.is_some_and(|s| s.state == SessionState::NeedsYou) {
-            "Reply after the request."
-        } else if timing.is_none() {
-            if !reader.checked && reader.query.is_some() {
+        } else {
+            warns = false;
+            if session.is_some_and(|s| s.state == SessionState::NeedsYou) {
+                "Reply after the request."
+            } else if timing == Some(Timing::Queue) {
+                "Queue for the next turn"
+            } else if timing.is_some() {
+                "Reply"
+            } else if !reader.checked && reader.query.is_some() {
                 "Checking session…"
             } else {
                 "Reply unavailable. Open the pane."
             }
-        } else if timing == Some(Timing::Queue) {
-            "Queue for the next turn"
-        } else {
-            "Reply"
         };
         let mut buttons = vec![];
         if let Some(now) = voice.now() {
@@ -500,7 +568,7 @@ impl Screen {
                     0..0,
                     few(&note, usize::from(cx.width), 3)
                         .into_iter()
-                        .map(|s| words(Tone::Caution, s)),
+                        .map(|(s, join)| words(Tone::Caution, s).joined(join)),
                 );
             }
         } else {
@@ -587,18 +655,32 @@ impl Screen {
                 .sum::<usize>()
                 + 2
                 > usize::from(cx.width);
-            if wide_note && notice == draft.note && notice != SUBMITTED && self.rows >= 10 {
-                let lines = few(notice, usize::from(cx.width), 4);
-                input.splice(0..0, lines.into_iter().map(|s| words(Tone::Caution, s)));
-                if !buttons.is_empty() {
-                    input.push(Line::new("buttons", Vec::new()).right(buttons));
-                }
-            } else if wide_note && !buttons.is_empty() && self.rows >= 10 {
-                input.insert(0, Line::new("delivery", label));
-                input.push(Line::new("buttons", Vec::new()).right(buttons));
-            } else {
-                input.push(Line::new("buttons", label).right(buttons));
+            let wide_note = wide_note && self.rows >= 10;
+            // The words about a selection come and go. They never change how many rows there are,
+            // or the conversation would move under the pointer.
+            let says = self.selection.says(Some(&draft.field));
+            let says = says.map(|says| Piece::new(Tone::Text, says));
+            let draws = draft.pending.is_none() && self.paste_notice.is_none();
+            if draws && draft.field.selected().is_some() {
+                buttons = Self::selection_buttons(narrow).into();
             }
+            if wide_note && notice == draft.note && notice != SUBMITTED {
+                let lines = few(notice, usize::from(cx.width), 4).into_iter();
+                let lines = lines.map(|(s, join)| words(Tone::Caution, s).joined(join));
+                input.splice(0..0, lines);
+                label = Vec::from_iter(says);
+            } else if wide_note && !buttons.is_empty() {
+                input.insert(0, Line::new("delivery", label));
+                label = Vec::from_iter(says);
+            } else if let Some(says) = says {
+                if warns {
+                    label.push(Piece::new(Tone::Dim, " · "));
+                } else {
+                    label.clear();
+                }
+                label.push(says);
+            }
+            input.push(Line::new("buttons", label).right(buttons));
         }
         input
     }

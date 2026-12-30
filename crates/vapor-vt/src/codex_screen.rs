@@ -1380,27 +1380,24 @@ fn service_banner_start(lines: &[String], bottom: usize) -> Option<usize> {
 
 /// Codex can announce the switch before it updates the footer. Require the
 /// entire notice at the history margin, including its reason.
-fn automatic_switch(lines: &[String], bottom: usize) -> bool {
+fn automatic_switch_start(lines: &[String], bottom: usize) -> Option<usize> {
     if !ends_with_ci(lines[bottom].trim_end(), "limits.") {
-        return false;
+        return None;
     }
-    let Some(top) = (bottom.saturating_sub(3)..=bottom)
+    let top = (bottom.saturating_sub(3)..=bottom)
         .rev()
-        .find(|&row| lines[row].starts_with("• ") || lines[row].starts_with("■ "))
-    else {
-        return false;
-    };
+        .find(|&row| lines[row].starts_with("• ") || lines[row].starts_with("■ "))?;
     let mut words = lines[top..=bottom]
         .iter()
         .flat_map(|row| row.split_whitespace())
         .skip(1);
     if !eq_norm_words_iter(words.by_ref().take(3), "Automatically switched to") {
-        return false;
+        return None;
     }
     match words.next() {
         Some(model) if starts_with_ci(model, "gpt-") => {}
         Some("Luna") if words.next() == Some("Reserve") => {}
-        _ => return false,
+        _ => return None,
     }
     let mut words = words.peekable();
     let _ = words.next_if(|word| {
@@ -1408,7 +1405,7 @@ fn automatic_switch(lines: &[String], bottom: usize) -> bool {
             .iter()
             .any(|effort| effort.eq_ignore_ascii_case(word))
     });
-    eq_norm_words_iter(words, "due to usage limits.")
+    eq_norm_words_iter(words, "due to usage limits.").then_some(top)
 }
 
 /// Whether the block directly above the editor is Codex's notice that the account hit its
@@ -1422,23 +1419,19 @@ fn automatic_switch(lines: &[String], bottom: usize) -> bool {
 /// and a notice with any of them under it is conversation. Rows the client indents in
 /// history (quoted output, a message's later rows) are never the notice and never part of it.
 fn limit_notice_above(lines: &[String], editor: usize) -> bool {
-    let Some(mut bottom) = history_bottom(lines, editor) else {
-        return false;
-    };
+    limit_notice_rows(lines, editor).is_some()
+}
+
+fn limit_notice_rows(lines: &[String], editor: usize) -> Option<std::ops::RangeInclusive<usize>> {
+    let mut bottom = history_bottom(lines, editor)?;
     if let Some(heading) = service_banner_start(lines, bottom) {
-        let Some(previous) = lines[..heading].iter().rposition(|line| !is_blank(line)) else {
-            return false;
-        };
-        bottom = previous;
+        bottom = lines[..heading].iter().rposition(|line| !is_blank(line))?;
     }
     while completed_command_summary(&lines[bottom]) {
-        if bottom == 0 {
-            return false;
-        }
-        bottom -= 1;
+        bottom = bottom.checked_sub(1)?;
     }
-    if automatic_switch(lines, bottom) {
-        return true;
+    if let Some(top) = automatic_switch_start(lines, bottom) {
+        return Some(top..=bottom);
     }
     let mut top = bottom;
     while !lines[top].starts_with("■ ") {
@@ -1449,7 +1442,7 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
             || line.starts_with(char::is_whitespace)
             || line.starts_with(['›', '»', '•', '◦', '└', '⚠', '■', '─', '❯'])
         {
-            return false;
+            return None;
         }
         top -= 1;
     }
@@ -1468,12 +1461,13 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
     };
     if let Some(mut rest) = after_prefix("■ You've hit your usage limit") {
         // Keep "limits" out, but allow "limit for <model>".
-        return rest
+        let matched = rest
             .find(|c| !c.is_whitespace())
             .is_none_or(|c| !c.is_alphanumeric())
             || after_prefix("■ You've hit your usage limit for").is_some_and(|mut model| {
                 model.next().is_some_and(char::is_whitespace) && model.any(|c| !c.is_whitespace())
             });
+        return matched.then_some(top..=bottom);
     }
     [
         "■ You're out of credits.",
@@ -1487,6 +1481,7 @@ fn limit_notice_above(lines: &[String], editor: usize) -> bool {
     ]
     .iter()
     .any(|prefix| after_prefix(prefix).is_some())
+    .then_some(top..=bottom)
 }
 
 /// Words a dialog's heading or choice uses. Codex can keep its editor on screen under a
@@ -2089,6 +2084,51 @@ fn pane_limit_in_history(lines: &[String], columns: Option<usize>) -> bool {
 #[must_use]
 pub fn codex_limit_in_history(lines: &[String]) -> bool {
     codex_limit_in_history_at_width(lines, None)
+}
+
+/// The notice and its first cell in the visible grid, counting from zero.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CodexLimitNotice {
+    pub row: usize,
+    pub column: usize,
+    pub text: String,
+}
+
+/// The usage notice above each editor, even while it holds a draft. A caller
+/// comparing notices across Enter must check the screen state separately.
+#[must_use]
+pub fn codex_limit_notices_at_width(
+    lines: &[String],
+    columns: usize,
+) -> [Option<CodexLimitNotice>; 2] {
+    let notice = |rows: &[String], width, top, column| {
+        let editor = editor_at_width(rows, Some(width))?;
+        let range = limit_notice_rows(rows, editor.row)?;
+        Some(CodexLimitNotice {
+            row: top + *range.start(),
+            column,
+            text: rows[range].join("\n"),
+        })
+    };
+    if let Some((left, right, divider)) = split_side_panes_at_width(lines, Some(columns)) {
+        // Both panes end at the last nonblank row. Shell output can precede them.
+        let end = lines
+            .iter()
+            .rposition(|row| !is_blank(row))
+            .map_or(0, |at| at + 1);
+        let top = end.saturating_sub(left.len());
+        [
+            notice(&left, divider, top, 0),
+            notice(
+                &right,
+                columns.saturating_sub(divider + 1),
+                top,
+                divider + 1,
+            ),
+        ]
+    } else {
+        [notice(lines, columns, 0, 0), None]
+    }
 }
 
 /// Width-aware variant of [`codex_limit_in_history`].
@@ -4187,6 +4227,17 @@ mod tests {
             Some(150)
         ));
         assert!(codex_limit_in_history(&split_main_limited));
+        assert_eq!(
+            codex_limit_notices_at_width(&split_main_limited, 150),
+            [
+                Some(CodexLimitNotice {
+                    row: 2,
+                    column: 0,
+                    text: left_history_limit[2..4].join("\n"),
+                }),
+                None
+            ]
+        );
 
         // History limit in the side pane while Main is idle also matches.
         let left_idle = [
@@ -4215,6 +4266,20 @@ mod tests {
             Some(120)
         ));
         assert!(codex_limit_in_history(&split_side_limited));
+        let mut inline = split_side_limited.clone();
+        inline.insert(0, "Earlier output".to_owned());
+        inline.push(String::new());
+        assert_eq!(
+            codex_limit_notices_at_width(&inline, 120),
+            [
+                None,
+                Some(CodexLimitNotice {
+                    row: 1,
+                    column: 61,
+                    text: right_history_limit[0].to_owned(),
+                })
+            ]
+        );
 
         // Working, draft, or dialog in the other pane withholds both UsageLimit and history flag.
         let right_working = [

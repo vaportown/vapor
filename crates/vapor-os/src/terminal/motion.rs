@@ -3,7 +3,12 @@
 
 //! The desktop owns the write end of a pipe. Its only messages are '1' (reduce)
 //! and '0' (allow). They never reach the PTY, even while an editor has it.
+//!
+//! The Linux window reads a second pipe for what somebody copies, because its terminal ignores
+//! OSC 52. Each text ends with a NUL.
 
+#[cfg(unix)]
+use rustix::fs::OFlags;
 #[cfg(unix)]
 use std::fs::File;
 use std::process::Command;
@@ -17,17 +22,30 @@ const PIPE: &str = "VAPOR_DESKTOP_MOTION_PIPE";
 // identifies the pipe, never a descriptor number or path to read.
 #[cfg(unix)]
 const READER: i32 = 63;
+#[cfg(unix)]
+const COPIES: &str = "VAPOR_DESKTOP_COPY_PIPE";
+// Reserved by desktop.py in the same way.
+#[cfg(unix)]
+const WRITER: i32 = 62;
 
 struct Desktop {
     reduced: AtomicBool,
     #[cfg(unix)]
     pipe: Option<File>,
+    #[cfg(unix)]
+    copies: Option<File>,
 }
 
 static DESKTOP: LazyLock<Desktop> = LazyLock::new(|| Desktop {
     reduced: AtomicBool::new(std::env::var(INITIAL).as_deref() == Ok("1")),
     #[cfg(unix)]
-    pipe: std::env::var(PIPE).ok().and_then(|id| inherited(&id)),
+    pipe: std::env::var(PIPE)
+        .ok()
+        .and_then(|id| inherited(READER, &id, OFlags::NONBLOCK)),
+    #[cfg(unix)]
+    copies: std::env::var(COPIES)
+        .ok()
+        .and_then(|id| inherited(WRITER, &id, OFlags::WRONLY | OFlags::NONBLOCK)),
 });
 
 /// The desktop's preference. The person's VAPOR_REDUCE_MOTION overrides it separately.
@@ -35,17 +53,18 @@ pub fn desktop_reduces_motion() -> bool {
     DESKTOP.reduced.load(Relaxed)
 }
 
+/// The pipe at this descriptor, if it is the one that the desktop named and has this mode.
 #[cfg(unix)]
-fn inherited(id: &str) -> Option<File> {
+fn inherited(at: i32, id: &str, mode: OFlags) -> Option<File> {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
     // SAFETY: F_GETFD inspects the descriptor, F_DUPFD_CLOEXEC returns a new one.
     let fd = unsafe {
-        if libc::fcntl(READER, libc::F_GETFD) != 0 {
+        if libc::fcntl(at, libc::F_GETFD) != 0 {
             return None;
         }
-        libc::fcntl(READER, libc::F_DUPFD_CLOEXEC, 0)
+        libc::fcntl(at, libc::F_DUPFD_CLOEXEC, 0)
     };
     if fd < 0 {
         return None;
@@ -55,28 +74,30 @@ fn inherited(id: &str) -> Option<File> {
     let pipe = unsafe { File::from_raw_fd(fd) };
     let meta = pipe.metadata().ok()?;
     let flags = rustix::fs::fcntl_getfl(&pipe).ok()?;
-    use rustix::fs::OFlags;
     if !meta.file_type().is_fifo()
         || id != format!("{}:{}", meta.dev(), meta.ino())
-        || (flags & (OFlags::ACCMODE | OFlags::NONBLOCK)) != OFlags::NONBLOCK
+        || (flags & (OFlags::ACCMODE | OFlags::NONBLOCK)) != mode
     {
         return None;
     }
-    // SAFETY: keep the matching inherited reader private to this process.
-    (unsafe { libc::fcntl(READER, libc::F_SETFD, libc::FD_CLOEXEC) } == 0).then_some(pipe)
+    // SAFETY: keep the matching inherited pipe private to this process.
+    (unsafe { libc::fcntl(at, libc::F_SETFD, libc::FD_CLOEXEC) } == 0).then_some(pipe)
 }
 
-/// Only a replacement screen inherits the pipe, with the last value it read.
-pub fn pass_desktop_motion(command: &mut Command) {
+/// Only a replacement screen inherits the pipes, with the last value it read.
+pub fn pass_desktop_pipes(command: &mut Command) {
     #[cfg(unix)]
-    if DESKTOP.pipe.is_some() {
+    for (pipe, at) in [(&DESKTOP.pipe, READER), (&DESKTOP.copies, WRITER)] {
         use std::os::unix::process::CommandExt;
+        if pipe.is_none() {
+            continue;
+        }
         command.env(INITIAL, if desktop_reduces_motion() { "1" } else { "0" });
-        // SAFETY: the original reader lives for this process. Before exec
-        // change only its descriptor flags, using an async-signal-safe call.
+        // SAFETY: the original descriptor lives for this process. Before exec
+        // change only its flags, using an async-signal-safe call.
         unsafe {
-            command.pre_exec(|| {
-                libc::fcntl(READER, libc::F_SETFD, 0);
+            command.pre_exec(move || {
+                libc::fcntl(at, libc::F_SETFD, 0);
                 Ok(())
             });
         }
@@ -88,6 +109,11 @@ pub fn pass_desktop_motion(command: &mut Command) {
 #[cfg(unix)]
 pub(super) fn reader() -> Option<&'static File> {
     DESKTOP.pipe.as_ref()
+}
+
+#[cfg(unix)]
+pub(super) fn copies() -> Option<&'static File> {
+    DESKTOP.copies.as_ref()
 }
 
 #[cfg(unix)]
@@ -112,12 +138,14 @@ pub(super) fn update(pipe: &mut Option<&File>) -> Option<bool> {
 
 #[cfg(all(test, unix, feature = "pty-handover"))]
 #[test]
-// [screen.fast] [screen.restart] Preferences never become input or reach the editor.
-fn motion_follows_the_desktop_across_a_screen_restart() {
+// [screen.fast] [screen.restart] [screen.select] Preferences never become input, and the editor
+// gets neither pipe.
+fn the_desktop_keeps_its_pipes_across_a_screen_restart() {
     use super::{Heard, Terminal};
     use portable_pty::{PtySize, native_pty_system};
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
 
@@ -134,55 +162,87 @@ fn motion_follows_the_desktop_across_a_screen_restart() {
         let output = command.output().unwrap();
         assert_eq!(output.status.code(), Some(COMPLETED), "{output:?}");
     };
+    let on_a_terminal = || {
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(pair.master.tty_name().unwrap())
+            .unwrap();
+        (pair, Terminal::on(tty).unwrap())
+    };
     match std::env::var(STAGE).as_deref() {
         Ok("editor") => {
+            let (_pair, terminal) = on_a_terminal();
             assert!(reader().is_none(), "the editor inherited the pipe");
+            assert!(!terminal.copy_to_desktop("editor").unwrap());
+            // It has neither one under another number.
+            let pipes = [PIPE, COPIES].map(|name| std::env::var(name).unwrap());
+            for fd in 0..256 {
+                // SAFETY: fstat only fills in the zeroed value, and fails for a closed one.
+                let (found, stat) = unsafe {
+                    let mut stat: libc::stat = std::mem::zeroed();
+                    (libc::fstat(fd, &mut stat) == 0, stat)
+                };
+                let id = format!("{}:{}", stat.st_dev, stat.st_ino);
+                assert!(!found || !pipes.contains(&id), "{fd} is {id}");
+            }
             std::process::exit(COMPLETED);
         }
         Ok("replacement") => {
             assert!(reader().is_some());
             assert!(!desktop_reduces_motion(), "replayed the launch value");
+            let (_pair, terminal) = on_a_terminal();
+            assert!(terminal.copy_to_desktop("the last\0 one").unwrap());
             std::process::exit(COMPLETED);
         }
         Ok("screen") => {}
         _ => {
             // Duplicate only in a fresh child, even when another test owns fd 63.
             let pipe = File::from(crate::command_output::filled_pipe(b"10").unwrap());
-            rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK).unwrap();
-            let meta = pipe.metadata().unwrap();
+            rustix::fs::fcntl_setfl(&pipe, OFlags::NONBLOCK).unwrap();
+            let (mut copied, copies) = std::io::pipe().unwrap();
+            rustix::fs::fcntl_setfl(&copies, OFlags::NONBLOCK).unwrap();
+            // Neither may sit where the child puts the other one.
+            let high = |fd| File::from(rustix::io::fcntl_dupfd_cloexec(fd, 64).unwrap());
+            let (pipe, copies) = (high(OwnedFd::from(pipe)), high(copies.into()));
             let mut launch = child("screen");
-            launch
-                .env(INITIAL, "1")
-                .env(PIPE, format!("{}:{}", meta.dev(), meta.ino()));
-            // SAFETY: the child only maps the owned file and clears close-on-exec.
-            unsafe {
-                launch.pre_exec(move || {
-                    if libc::dup2(pipe.as_raw_fd(), READER) < 0
-                        || libc::fcntl(READER, libc::F_SETFD, 0) < 0
-                    {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
+            launch.env(INITIAL, "1");
+            for (pipe, name, at) in [(pipe, PIPE, READER), (copies, COPIES, WRITER)] {
+                let meta = pipe.metadata().unwrap();
+                launch.env(name, format!("{}:{}", meta.dev(), meta.ino()));
+                // SAFETY: the child only maps the owned file and clears close-on-exec.
+                unsafe {
+                    launch.pre_exec(move || {
+                        if libc::dup2(pipe.as_raw_fd(), at) < 0
+                            || libc::fcntl(at, libc::F_SETFD, 0) < 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
             }
             run(launch);
+            let mut texts = String::new();
+            copied.read_to_string(&mut texts).unwrap();
+            let (whole, cut) = texts.rsplit_once('\0').unwrap();
+            assert_eq!(whole, "Zwölf\nzwei\0the last one");
+            assert!(!cut.is_empty() && cut.len() < 100_000);
             return;
         }
     }
 
     // A stale identifier cannot close or consume the matching pipe.
-    assert!(inherited("0:0").is_none());
+    assert!(inherited(READER, "0:0", OFlags::NONBLOCK).is_none());
+    let mode = OFlags::WRONLY | OFlags::NONBLOCK;
+    assert!(inherited(WRITER, "0:0", mode).is_none());
     assert!(desktop_reduces_motion());
     assert!(reader().is_some());
-    let pair = native_pty_system().openpty(PtySize::default()).unwrap();
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY)
-        .open(pair.master.tty_name().unwrap())
-        .unwrap();
-    let terminal = Terminal::on(tty).unwrap();
+    let (pair, terminal) = on_a_terminal();
     terminal.raw().unwrap();
+    assert!(terminal.copy_to_desktop("Zwölf\nzwei").unwrap());
     let (mut ear, _stop) = terminal.listen().unwrap();
     let mut buffer = [0; 8];
     let mut keys = pair.master.take_writer().unwrap();
@@ -198,7 +258,26 @@ fn motion_follows_the_desktop_across_a_screen_restart() {
     }
     run(child("editor"));
     let mut replacement = child("replacement");
-    pass_desktop_motion(&mut replacement);
+    pass_desktop_pipes(&mut replacement);
     run(replacement);
+    // The window hangs and takes nothing more. A signal still ends the screen.
+    // SAFETY: the alarm only ends this child, in case the copy never does.
+    unsafe { libc::alarm(20) };
+    let signal = std::thread::spawn(|| {
+        let at_once = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let has_room = || {
+            let mut pipe = [PollFd::new(copies().unwrap(), PollFlags::OUT)];
+            poll(&mut pipe, Some(&at_once)).unwrap() > 0
+        };
+        while has_room() {
+            std::thread::yield_now();
+        }
+        signal_hook::low_level::raise(libc::SIGTERM).unwrap();
+    });
+    assert!(terminal.copy_to_desktop(&"x".repeat(100_000)).is_err());
+    signal.join().unwrap();
     std::process::exit(COMPLETED);
 }

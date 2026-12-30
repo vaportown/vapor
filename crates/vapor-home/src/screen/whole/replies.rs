@@ -55,7 +55,7 @@ fn offer(screen: &mut Screen, offer: Availability, ms: u64) {
     screen.frame();
 }
 
-fn pinned(idle: bool, cols: u16) -> Screen {
+pub(super) fn pinned(idle: bool, cols: u16) -> Screen {
     let mut home = sample::busy();
     home.needs.clear();
     let session = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
@@ -364,6 +364,44 @@ fn session_detail_cancels_only_the_queued_request_and_keeps_its_words() {
     press(&mut screen, Code::Esc, 3200);
     screen.read_session("s0".into());
     assert!(text(&mut screen).contains("Run this later"));
+}
+
+// [sessions.open] [screen.select]
+#[test]
+fn a_selection_in_a_reply_hides_no_warning() {
+    for idle in [true, false] {
+        for cols in [40, 80, 120] {
+            for copies in [false, true] {
+                let mut screen = pinned(idle, cols);
+                let screen = &mut screen;
+                screen.input(Input::Paste("Check the fixture".into()), 1_100);
+                press(screen, Code::All, 1_500);
+                if copies {
+                    control(screen, 'c', 1_600);
+                }
+                let warns = |screen: &mut Screen, words: &str| {
+                    let shown = text(screen);
+                    assert!(shown.contains(words), "{cols}, {copies}\n{shown}");
+                };
+                warns(screen, if copies { "Copied" } else { "17 letters" });
+                // The next look at the session finds another turn.
+                screen.shown(1_600);
+                screen.effects();
+                screen.settle(2_200);
+                let mut next = offered("s0", idle);
+                next.prompt_revision += 1;
+                offer(screen, next, 2_300);
+                warns(screen, "Turn changed");
+                let offline = FromDaemon::Offline {
+                    words: "Reconnecting".into(),
+                    stuck: true,
+                };
+                screen.daemon(offline, 3_100);
+                screen.settle(3_800);
+                warns(screen, "Offline.");
+            }
+        }
+    }
 }
 
 // [sessions.open]
@@ -1056,7 +1094,13 @@ fn session_tap(screen: &mut Screen, id: &str) -> Input {
     }
 }
 
-fn finished_screen(cols: u16) -> Screen {
+pub(super) fn finished_screen(cols: u16) -> Screen {
+    let more = "More detail\n".repeat(600);
+    finished_with(cols, &format!("First sentence\n{more}Last sentence"))
+}
+
+/// A finished session, open at its answer.
+pub(super) fn finished_with(cols: u16, answer: &str) -> Screen {
     let mut home = sample::busy();
     home.needs.clear();
     home.sessions.truncate(1);
@@ -1081,9 +1125,12 @@ fn finished_screen(cols: u16) -> Screen {
         session: "s0".into(),
         seq: 91,
         more: false,
-        moments: vec![serde_json::from_value(serde_json::json!({
-            "kind":MomentKind::Said,"text":format!("First sentence\n{}Last sentence", "More detail\n".repeat(600)), "at":sample::NOW
-        })).unwrap()],
+        moments: vec![
+            serde_json::from_value(serde_json::json!({
+                "kind":MomentKind::Said,"text":answer, "at":sample::NOW
+            }))
+            .unwrap(),
+        ],
     };
     screen.daemon(
         FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
@@ -1361,10 +1408,101 @@ fn returning_to_a_missing_answer_offers_reopening_without_reusing_a_preview() {
     assert_eq!(draft(&screen), "Keep this draft");
 }
 
+// [sessions.live] [screen.widths] The answer can be older than the outcome.
+#[test]
+fn a_result_arrives_above_the_same_answer_and_leaves_on_reset() {
+    use vapor_proto::home::{Live, Now, PullState};
+    for cols in [40, 60, 80, 120] {
+        let mut home = sample::busy();
+        home.sessions.truncate(1);
+        home.sessions[0].state = SessionState::Done;
+        home.sessions[0].turn_end = None;
+        home.needs.clear();
+        home.live.clear();
+        home.recent = vec![Recent {
+            session: "s0".into(),
+            seq: 999,
+            more: false,
+            moments: vec![
+                serde_json::from_value(serde_json::json!({
+                    "kind": MomentKind::Said, "text": "Waiting for checks.", "at": sample::NOW
+                }))
+                .unwrap(),
+            ],
+        }];
+        let mut screen = opened(home, true, cols, 39);
+        let tap = session_tap(&mut screen, "s0");
+        screen.input(tap, 1000);
+        let initial = text(&mut screen);
+        assert!(initial.contains("Waiting for checks."), "{cols}\n{initial}");
+        for (ms, state, expected) in [
+            (2_000, Some(PullState::Merged), "PR #7 merged"),
+            (
+                2_500,
+                Some(PullState::ClosedUnmerged),
+                "a/b#7 closed without merging",
+            ),
+            (3_000, None, ""),
+        ] {
+            let mut live: Vec<_> = state
+                .into_iter()
+                .map(|state| Live::Pull {
+                    repo: (state == PullState::ClosedUnmerged).then(|| "a/b".into()),
+                    number: 7,
+                    state,
+                    passed: 1,
+                    checks: 1,
+                })
+                .collect();
+            if state == Some(PullState::ClosedUnmerged) {
+                live.push(Live::Pull {
+                    repo: Some("c/d".into()),
+                    number: 7,
+                    state: PullState::Merged,
+                    passed: 1,
+                    checks: 2,
+                });
+            }
+            screen.daemon(
+                FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                    version: screen.home.version + 1,
+                    live: vec![Now {
+                        id: "s0".into(),
+                        live,
+                    }],
+                    ..HomeChange::default()
+                }))),
+                ms,
+            );
+            let shown = text(&mut screen);
+            let answer = shown
+                .find("Waiting for checks.")
+                .unwrap_or_else(|| panic!("{cols}\n{shown}"));
+            assert!(
+                shown[..answer].contains(expected),
+                "{cols} {state:?}\n{shown}"
+            );
+            assert_eq!(
+                shown[..answer].contains("LANDING RESULT"),
+                state.is_some(),
+                "{cols}\n{shown}"
+            );
+            assert_eq!(
+                shown[..answer].contains("c/d#7 merged. 1/2 checks passed."),
+                state == Some(PullState::ClosedUnmerged),
+                "{cols}\n{shown}"
+            );
+            if expected.is_empty() {
+                assert!(!shown.contains("#7"), "{cols}\n{shown}");
+            }
+        }
+    }
+}
+
 // [sessions.live] [screen.widths]
 #[test]
 fn landing_shows_holds_and_merges_until_a_request_needs_input() {
-    use vapor_proto::home::TurnEnd;
+    use vapor_proto::home::{Live, Now, PullState, TurnEnd};
     for cols in [40, 60, 80, 120] {
         let mut home = sample::busy();
         home.sessions.truncate(1);
@@ -1376,6 +1514,25 @@ fn landing_shows_holds_and_merges_until_a_request_needs_input() {
         s.state = SessionState::Done;
         s.turn_end = Some(TurnEnd::Landing);
         s.summary = "demo/app#7 held · demo/app#8 merging".into();
+        home.live.push(Now {
+            id: s.id.clone(),
+            live: vec![
+                Live::Pull {
+                    repo: None,
+                    number: 8,
+                    state: PullState::Ready,
+                    passed: 1,
+                    checks: 1,
+                },
+                Live::Pull {
+                    repo: Some("demo/lib".into()),
+                    number: 7,
+                    state: PullState::ClosedUnmerged,
+                    passed: 1,
+                    checks: 1,
+                },
+            ],
+        });
         let mut screen = opened(home, true, cols, 39);
         let shown = text(&mut screen);
         assert!(
@@ -1386,7 +1543,9 @@ fn landing_shows_holds_and_merges_until_a_request_needs_input() {
         screen.input(tap, 1000);
         let shown = text(&mut screen);
         assert!(
-            shown.contains("#7 held") && shown.contains("#8 merging"),
+            shown.contains("#7 held")
+                && shown.contains("#8 merging")
+                && shown.contains("demo/lib#7 closed without merging"),
             "{cols}\n{shown}"
         );
         let mut session = screen.home.sessions[0].clone();
@@ -1403,6 +1562,7 @@ fn landing_shows_holds_and_merges_until_a_request_needs_input() {
         assert!(
             shown.contains("Waiting for your input")
                 && !shown.contains("#7 held")
+                && !shown.contains("closed without merging")
                 && !shown.contains("Landing"),
             "{cols}\n{shown}"
         );

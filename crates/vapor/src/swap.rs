@@ -98,10 +98,10 @@ use vapor_providers::{adapter_for, antigravity, claude, codex, model_cache, stag
 use vapor_vt::screen::TerminalStatusEvent;
 use vapor_vt::{
     AccountCopyQuestion, AntigravityState, ApprovalRequest, CAPABILITY_REPLY, ClaudeCodeState,
-    CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification, StatusFrame,
-    VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501, offers_paid_usage,
-    read_account_copy_question_lines, read_approval_request_lines, read_folder_question_lines,
-    shows_draft,
+    ClaudePanel, CodexState, FolderQuestion, LimitedModel, ProgramStatus, ScreenClassification,
+    StatusFrame, VtScreen, classify, classify_lines, claude_limited_model, encode_osc_7501,
+    offers_paid_usage, read_account_copy_question_lines, read_approval_request_lines,
+    read_folder_question_lines, shows_draft,
 };
 
 use crate::approvals::{
@@ -142,6 +142,9 @@ const SCREEN_SCROLLBACK: usize = 256;
 /// Prompt delivery waits, in steps of [`Pace::enter_delay`]: at most this long for typed text
 /// to be drawn.
 const PROMPT_DRAWN_STEPS: u32 = 20;
+/// A resumed Claude Code works for a moment to note what was cut off, and no turn runs. The final
+/// check waits, in steps of [`Pace::enter_delay`], at most this long for it to rest.
+const RESUMED_REST_STEPS: u32 = 20;
 
 /// How a prompt typed into a client fared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +333,12 @@ impl WriterRecheck {
             generation,
             screen,
         })
+    }
+
+    /// The same for work that can end at any moment. The pause between two looks stays short.
+    fn often(self) -> Self {
+        let misses = self.misses.min(5);
+        Self { misses, ..self }
     }
 
     fn applies(self, now: Instant, generation: u64, screen: ScreenClassification) -> bool {
@@ -797,6 +806,7 @@ struct LivePty {
     heartbeat: Option<Arc<renewal::Shared>>,
     /// Enters Vapor has written to this client.
     enters_written: std::cell::Cell<u64>,
+    codex_notices: limit::CodexNotices,
     /// Answers Claude Code's questions about a conversation another account started.
     copier: AccountCopier,
     /// What answers for the folders that the person added in this session.
@@ -1148,6 +1158,13 @@ impl LivePty {
         since == Some(self.enters_written.get())
     }
 
+    fn record_enter(&self) {
+        if self.provider == ProviderKind::Codex && self.only_opened() {
+            self.codex_notices.remember(&self.screen);
+        }
+        self.enters_written.set(self.enters_written.get() + 1);
+    }
+
     fn assemble(
         spec: &SpawnSpec,
         account: AccountRecord,
@@ -1327,6 +1344,7 @@ impl LivePty {
             settings: None,
             heartbeat: None,
             enters_written: std::cell::Cell::new(0),
+            codex_notices: Default::default(),
             copier: AccountCopier::new(false, None, Instant::now(), Pace::default()),
             copy_watch: None,
             known_conversations: None,
@@ -1727,6 +1745,22 @@ impl LivePty {
         self.absorb_before(chunk, answer_query, limit_input::Boundary::Frame, observe)
     }
 
+    /// Takes in a chunk, then passes it on. Claude Code asks about status reports and for the
+    /// terminal's attributes in one write, and it takes the second answer as the last one. So
+    /// Vapor has to answer the first question before the terminal sees either.
+    fn absorb_and_show<W: Write>(
+        &mut self,
+        host: &mut W,
+        chunk: &[u8],
+        answer_query: bool,
+        observe: &mut dyn FnMut(&Self),
+    ) -> Result<bool, String> {
+        let reported = self.absorb_observing(chunk, answer_query, observe);
+        self.show(host, chunk)
+            .map_err(|e| format!("failed to write host output: {e}"))?;
+        Ok(reported)
+    }
+
     /// Observe a complete grid before the next terminal control can
     /// replace it. The caller selects which controls matter for its check.
     fn absorb_before(
@@ -1742,6 +1776,7 @@ impl LivePty {
         self.modes.feed(chunk);
         let mut reported = false;
         let watching = self.agy.as_ref().is_some_and(agy_opus::Client::watching);
+        let submitted = self.opening_history.is_some() && self.codex_notices.pending();
         let mut remaining = chunk;
         while let Some(&byte) = remaining.first() {
             // One PTY read can include the working frame and the subsequent
@@ -1762,7 +1797,17 @@ impl LivePty {
             {
                 observe(self);
             }
+            let cursor = self.screen.cursor();
+            let before = remaining.len();
             let event = self.screen.feed_next(&mut remaining);
+            if submitted {
+                self.codex_notices.observe(
+                    &mut self.screen,
+                    cursor,
+                    byte,
+                    before - remaining.len(),
+                );
+            }
             if synchronized && self.screen.frame_complete() && !remaining.is_empty() {
                 self.note_draft_aside();
                 observe(self);
@@ -1861,6 +1906,20 @@ impl LivePty {
         }
     }
 
+    /// When supervision reports work, only a foreground turn can release
+    /// a refused handoff or confirm submission of an inbox prompt.
+    fn work_is_foreground(&self, view: &ScreenView) -> bool {
+        if view.agent_focus {
+            return false;
+        }
+        self.provider != ProviderKind::Claude
+            || at_work(view.classification)
+            || self
+                .reported
+                .as_ref()
+                .is_none_or(ReportedStatuses::foreground_working)
+    }
+
     fn supervision_status(&mut self, view: &ScreenView) -> Option<Status> {
         let reported = self.reported.as_ref().map(ReportedStatuses::current);
         if let Some(blocked) = &self.blocked_handoff {
@@ -1873,6 +1932,7 @@ impl LivePty {
                 && self.screen.frame_complete()
                 && self.screen.drawn_since_resize()
                 && working
+                && self.work_is_foreground(view)
                 && view.dialog.is_none()
                 && is_limit_state(view.classification).is_none()
                 && !offers_paid_usage(&self.screen)
@@ -1892,11 +1952,74 @@ impl LivePty {
         })
     }
 
+    fn inbox_draft_at_limit(&self) -> bool {
+        self.provider == ProviderKind::Claude
+            && self.screen.claude_draft_at_limit()
+            && !(self.only_opened()
+                && vapor_vt::claude_limit_in_history(&self.screen.visible_lines()))
+    }
+
+    /// Keep supervision working for the jobs. Only the inbox can use the free
+    /// foreground editor, including while it checks the echo of its own paste.
+    fn inbox_activity(
+        &self,
+        view: &ScreenView,
+        tracker: &StatusTracker,
+        approver: &Approver,
+        inbox: &Inbox,
+    ) -> SessionDeliveryState {
+        // After Enter, an unchanged frame can still show a past refusal.
+        // Give the client time to replace the draft and report progress.
+        if view.agent_focus || (inbox.needs_enter().is_some() && self.inbox_draft_at_limit()) {
+            return SessionDeliveryState::HumanActive;
+        }
+        if tracker.is_idle() {
+            SessionDeliveryState::IdlePrompt
+        } else if !tracker.is_working() {
+            SessionDeliveryState::HumanActive
+        } else if self.work_is_foreground(view) {
+            SessionDeliveryState::ActivelyWorking
+        } else if self.refused.get()
+            || self.paid.waits()
+            || self.blocked_handoff.is_some()
+            || view.asks()
+            || view.working_question
+            || approver.engaged()
+            || inbox.bound_to_prompt()
+            || !self
+                .reported
+                .as_ref()
+                .is_some_and(ReportedStatuses::background_only)
+        {
+            SessionDeliveryState::HumanActive
+        } else {
+            SessionDeliveryState::TurnDoneBackgroundRunning
+        }
+    }
+
+    /// What has the keyboard instead of Claude Code's editor. `lines` are the visible rows, and
+    /// `menu` is whether they end in one.
+    fn claude_panel(&self, lines: &[String], menu: bool) -> Option<ClaudePanel> {
+        let cols = self.screen.cols();
+        let panel = vapor_vt::claude_panel(lines, cols);
+        let reported = self.reported.as_ref();
+        let waits = menu || reported.is_some_and(ReportedStatuses::unnamed_dialog);
+        // The alternate screen has no rows above it, and Claude Code fits its panels to it.
+        if !waits || self.screen.alternate() || matches!(panel, Some(ClaudePanel::Opened(_))) {
+            return panel;
+        }
+        let rows = self.screen.tail_text(SCREEN_SCROLLBACK + lines.len());
+        let rows: Vec<_> = rows.lines().map(str::to_owned).collect();
+        // The rows of a draft can still be there, over the dialog that took its place.
+        vapor_vt::claude_reported_panel(&rows, cols).or(panel)
+    }
+
     fn pending_question(&self, view: &ScreenView, answering: bool) -> Option<ScreenQuestion> {
         // A live answer panel takes priority over a delivery warning.
         // Keep the saved handoff available after the question clears.
         if view.person_question() {
-            Some(ScreenQuestion::Answer)
+            let asks = self.reported.as_ref().and_then(ReportedStatuses::question);
+            Some(ScreenQuestion::answer(asks))
         } else if self.blocked_handoff.is_some() || answering {
             None
         } else if view.model_change {
@@ -1909,21 +2032,24 @@ impl LivePty {
             Some(ScreenQuestion::Permission(
                 "Asking whether to copy this conversation from another account".into(),
             ))
-        } else if view.side_question
-            // The person can leave it open while nothing waits for it.
-            && (self.reported.as_ref()).is_some_and(ReportedStatuses::unnamed_dialog)
-        {
-            Some(ScreenQuestion::SideQuestion)
-        } else if view.menu
-            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
-            && (self.reported.as_ref())
-                .is_none_or(ReportedStatuses::allows_limit_dialog_beside_work)
-        {
-            Some(ScreenQuestion::Permission(
-                vapor_proto::CLIENT_CHOICES.into(),
-            ))
         } else {
-            None
+            let reported = self.reported.as_ref();
+            // A report that names the wait says more. Claude Code's "dialog open" doesn't.
+            let unnamed = reported.is_some_and(ReportedStatuses::waits_at_unnamed_dialog);
+            let menu =
+                view.menu && reported.is_none_or(ReportedStatuses::allows_limit_dialog_beside_work);
+            match &view.panel {
+                // The person can leave it open while nothing waits for it.
+                Some(ClaudePanel::Opened(title)) if unnamed => {
+                    Some(ScreenQuestion::behind_panel(title))
+                }
+                Some(ClaudePanel::Opened(title) | ClaudePanel::Titled(title))
+                    if unnamed || menu =>
+                {
+                    Some(ScreenQuestion::titled(title))
+                }
+                _ => menu.then(|| ScreenQuestion::Permission(vapor_proto::CLIENT_CHOICES.into())),
+            }
         }
     }
 
@@ -1937,7 +2063,7 @@ impl LivePty {
     ) -> Result<(), String> {
         let drawn = self.screen.frame_complete() && self.screen.drawn_since_resize();
         if let Some(blocked) = &self.blocked_handoff
-            && question != Some(ScreenQuestion::Answer)
+            && !matches!(question, Some(ScreenQuestion::Answer(_)))
         {
             // A live question temporarily outranks the unsent handoff. A
             // permission menu cannot resolve it, nor can a partial redraw.
@@ -1947,7 +2073,7 @@ impl LivePty {
             }
             return Ok(());
         }
-        let approval = if question == Some(ScreenQuestion::Answer) {
+        let approval = if matches!(question, Some(ScreenQuestion::Answer(_))) {
             None
         } else {
             approval
@@ -2073,7 +2199,7 @@ impl LivePty {
         // Leave can arrive after a paste, before the writer accepts Enter.
         let sent = self.send_keys_if(bytes, || !self.reserved() && allowed())?;
         if sent && submits(bytes) {
-            self.enters_written.set(self.enters_written.get() + 1);
+            self.record_enter();
         }
         Ok(sent)
     }
@@ -2197,8 +2323,8 @@ impl LivePty {
     }
 
     /// Takes in what a complete frame shows of a refusal, or of a turn after it.
-    fn note_limit_menu(&self, cls: ScreenClassification) {
-        if at_work(cls) {
+    fn note_limit_menu(&self, cls: ScreenClassification, agent_focus: bool) {
+        if !agent_focus && at_work(cls) {
             self.refused.set(false);
         }
         if !is_stop_screen(cls) {
@@ -2281,7 +2407,8 @@ impl LivePty {
 
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
-        if !self.only_opened() {
+        let opened = self.only_opened();
+        if !opened && (self.provider != ProviderKind::Codex || self.opening_history.is_none()) {
             return self.paid.at_limit(state, &self.screen);
         }
         match state {
@@ -2291,12 +2418,15 @@ impl LivePty {
                 ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox)
             }
             ScreenClassification::Codex(CodexState::UsageLimitRefusal)
-                if vapor_vt::codex_limit_in_history_at_width(
-                    &self.screen.visible_lines(),
-                    Some(self.screen.cols()),
-                ) =>
+                if self.codex_notices.historical(&self.screen, opened) =>
             {
-                ScreenClassification::Codex(CodexState::EmptyInputBox)
+                // The composer and footer can change while the old notice stays put.
+                // While waiting, neither charge this login nor offer the editor again.
+                ScreenClassification::Codex(if opened {
+                    CodexState::EmptyInputBox
+                } else {
+                    CodexState::Unknown
+                })
             }
             _ => state,
         }
@@ -2318,7 +2448,8 @@ impl LivePty {
         }
         let view = ScreenView::read(self);
         let native = self.turn_activity();
-        (native == SessionActivity::NeedsYou
+        (view.agent_focus
+            || native == SessionActivity::NeedsYou
             || (!entered && (native == SessionActivity::Working || at_work(view.classification)))
             || (!typed && shows_draft(to_vt_provider(self.provider), &self.screen))
             || view.approval.is_some()
@@ -2358,15 +2489,13 @@ impl LivePty {
             }
             match self.rx.try_recv() {
                 Ok(PtyEvent::Output(chunk)) => {
-                    self.show(host, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
-                    self.absorb_observing(&chunk, answer_query, &mut |pty| {
+                    self.absorb_and_show(host, &chunk, answer_query, &mut |pty| {
                         valid = valid && frames > 0 && accept(pty);
                         if valid {
                             frames -= 1;
                         }
-                    });
+                    })?;
                     if !valid {
                         return Ok(false);
                     }
@@ -2400,15 +2529,13 @@ impl LivePty {
                     switch_notice
                         .clear(host, &self.screen)
                         .map_err(|e| format!("failed to clear switch notice: {e}"))?;
-                    self.show(host, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     let mut valid = true;
-                    reported |= self.absorb_observing(&chunk, answer_query, &mut |_| {
+                    reported |= self.absorb_and_show(host, &chunk, answer_query, &mut |_| {
                         valid = valid && frames > 0;
                         if valid {
                             frames -= 1;
                         }
-                    });
+                    })?;
                     if !valid {
                         return Ok((false, reported));
                     }
@@ -2430,6 +2557,14 @@ impl LivePty {
 
     fn screen_erased(&self) -> bool {
         self.screen.grid().iter().rev().flatten().all(|c| *c == ' ')
+    }
+
+    /// Whether a resumed Claude Code runs with nothing but its own work in the way of a prompt.
+    fn only_has_to_rest(&mut self) -> bool {
+        self.resumed.is_some()
+            && matches!(self.child.try_wait(), Ok(None))
+            && self.delivery_refusal(true, true).is_none()
+            && !shows_draft(to_vt_provider(self.provider), &self.screen)
     }
 
     fn editor_current(&self) -> bool {
@@ -2829,17 +2964,19 @@ fn compute_inbox_readiness(
     view_at_empty_working_composer: bool,
     frame_complete: bool,
     no_dialogs_or_block: bool,
-    tracker_idle: bool,
-    tracker_working: bool,
+    activity: SessionDeliveryState,
     inbox_holding: bool,
     has_readiness_channel: bool,
 ) -> (Observed, SessionDeliveryState, bool) {
+    let available = activity != SessionDeliveryState::HumanActive;
     let inbox_seen = Observed {
         at_empty_prompt: (view_at_empty_prompt || view_at_empty_working_composer)
             && frame_complete
-            && (tracker_idle || tracker_working),
-        working: seen.working || view_at_empty_working_composer,
-        clear_to_submit: no_dialogs_or_block && (tracker_idle || tracker_working),
+            && available,
+        working: available
+            && (view_at_empty_working_composer
+                || activity == SessionDeliveryState::ActivelyWorking),
+        clear_to_submit: no_dialogs_or_block && available,
         ..seen
     };
     let person_quiet = inbox_seen
@@ -2854,7 +2991,7 @@ fn compute_inbox_readiness(
     } else if inbox_seen.working {
         SessionDeliveryState::ActivelyWorking
     } else {
-        SessionDeliveryState::IdlePrompt
+        activity
     };
     let poll_ready = if has_readiness_channel {
         delivery_state != SessionDeliveryState::HumanActive
@@ -4490,15 +4627,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_input = None;
                         warning_selection = None;
                     }
-                    active
-                        .show(&mut host_out, &chunk)
-                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     client_reported = limit_turns.absorb_output(
                         &mut active,
                         &chunk,
                         self.config.answer_status_query,
                         &mut approver,
                     );
+                    // Only now, for the reason that `absorb_and_show` names.
+                    active
+                        .show(&mut host_out, &chunk)
+                        .map_err(|e| format!("failed to write host output: {e}"))?;
                     context.titles.feed(&chunk);
                     // The person has asked for something, so a refusal counts from here on.
                     active
@@ -4515,7 +4653,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         judged_progress = active.native_progress;
                         // Background work reports on after a refusal, and that ends no wait.
-                        if is_limit_state(cls).is_none() && !active.refused.get() {
+                        if !view.agent_focus
+                            && !(active.provider == ProviderKind::Claude
+                                && active
+                                    .reported
+                                    .as_ref()
+                                    .is_some_and(ReportedStatuses::background_only))
+                            && is_limit_state(cls).is_none()
+                            && !active.refused.get()
+                        {
                             self.own_wait.take();
                             writer_recheck = None;
                             park = None;
@@ -4529,7 +4675,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                         }
                     }
-                    if at_work(cls)
+                    if view.conversation_working()
                         && active.screen.frame_complete()
                         && active.screen.drawn_since_resize()
                     {
@@ -4571,7 +4717,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         limit_reason.is_some()
                             || (limit.walked && parked_transcript_failure.is_some()),
                     );
-                    match limit.read(cls, router.enters() + active.enters_written.get()) {
+                    match limit.read(&view, router.enters() + active.enters_written.get()) {
                         LimitHold::Release => {
                             park = None;
                             parked_transcript_failure = None;
@@ -4674,7 +4820,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 approver.emit(record);
                             }
                             router.set_at_limit(true);
-                            match limit.read(cls, router.enters() + active.enters_written.get()) {
+                            match limit.read(&view, router.enters() + active.enters_written.get()) {
                                 LimitHold::Release => {
                                     park = None;
                                     parked_transcript_failure = None;
@@ -5320,13 +5466,16 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     continue;
                 }
                 // Claude Code can draw a refusal before it saves the request. The file ends with an
-                // older answer then, and a move from there would have to start again.
+                // older answer then, and a move from there would have to start again. The words can
+                // also outlast their limit, and an agent's view hides that the conversation works.
+                let goes_on = was_answered
+                    || (view.elsewhere && window.as_ref().is_some_and(|w| !w.broke_off()));
                 if active.provider == ProviderKind::Claude
                     && transcript_failure_id.is_none()
-                    && was_answered
-                    && misses < 4
+                    && goes_on
+                    && (misses < 4 || (view.elsewhere && failures.claude_busy()))
                 {
-                    writer_recheck = look_again();
+                    writer_recheck = look_again().map(WriterRecheck::often);
                     continue;
                 }
                 if codex_limit
@@ -5541,10 +5690,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             SwitchMissedWhy::Client
                         };
                         self.switch_missed(&active, &mut limit, why);
-                        limit.read(
-                            view.classification,
-                            router.enters() + active.enters_written.get(),
-                        );
+                        limit.read(&view, router.enters() + active.enters_written.get());
                         router.set_at_limit(is_limit_state(view.classification).is_some());
                         continue;
                     }
@@ -5674,10 +5820,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     {
                         observed.writer_seen = true;
                     }
-                    limit.read(
-                        view.classification,
-                        router.enters() + active.enters_written.get(),
-                    );
+                    limit.read(&view, router.enters() + active.enters_written.get());
                     router.set_at_limit(is_limit_state(view.classification).is_some());
                 } else if outcome == WalkOutcome::Committed {
                     began_anew = anew;
@@ -5779,17 +5922,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // The rotation may have taken in more of the client's output
                     // while it waited: a turn that began meanwhile ends the latch.
                     view = ScreenView::read(&active);
-                    if at_work(view.classification) {
+                    if view.conversation_working() {
                         self.switch_missed(&active, &mut limit, SwitchMissedWhy::Client);
                         parked_transcript_failure = None;
                     }
                     let still_at_limit = is_limit_state(view.classification).is_some()
                         || parked_transcript_failure.is_some();
                     router.set_at_limit(still_at_limit);
-                    let held = limit.read(
-                        view.classification,
-                        router.enters() + active.enters_written.get(),
-                    );
+                    let held = limit.read(&view, router.enters() + active.enters_written.get());
                     // With no replacement, keep the original visible and
                     // choose only the client's option to wait here.
                     if held == LimitHold::Release {
@@ -6348,6 +6488,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if active.native_id.replace(session.id).is_some() {
                         failures.opened_at = Some(SystemTime::now());
                         let written = active.enters_written.get();
+                        active.codex_notices = Default::default();
                         active.opening_history = Some((router.enters(), written));
                         view = ScreenView::read(&active);
                     }
@@ -6809,7 +6950,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 &mut tracker,
                 active
                     .pending_question(&view, answering)
-                    .or_else(|| questions.clipped(&active).then_some(ScreenQuestion::Answer)),
+                    .or_else(|| (questions.clipped(&active)).then(|| ScreenQuestion::answer(None))),
                 approver.notice(),
                 &mut host_out,
                 &mut last_osc_status,
@@ -6826,6 +6967,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             }
 
             let at_empty_prompt = view.at_empty_prompt
+                && !view.agent_focus
                 && !verifying_handoff
                 && tracker.is_idle()
                 && active.screen.frame_complete()
@@ -6842,6 +6984,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 working: tracker.is_working(),
                 last_typed_ms,
                 clear_to_submit: !verifying_handoff
+                    && !view.agent_focus
                     && view.dialog.is_none()
                     && view.folder_question.is_none()
                     && view.account_copy.is_none()
@@ -6875,7 +7018,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // Both automatic paths need the complete sentence in the focused
             // editor. A different draft, a dialog or a clipped echo cannot submit.
             let draft_shown = |text: &str| {
-                view.approval.is_none()
+                !view.agent_focus
+                    && view.approval.is_none()
                     && vapor_vt::prompt_echo(to_vt_provider(active.provider), &active.screen, text)
                         == Some(vapor_vt::PromptEcho::Complete)
             };
@@ -7050,17 +7194,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 inbox.suit(active.provider);
                 let no_dialogs_or_block = inbox_no_dialogs_base && !followup.typing();
-                let (mut inbox_seen, _, _) = compute_inbox_readiness(
+                let (mut inbox_seen, prompt, _) = compute_inbox_readiness(
                     seen,
                     view.at_empty_prompt,
                     view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
-                    tracker.is_idle(),
-                    tracker.is_working(),
-                    inbox.holding(),
+                    active.inbox_activity(&view, &tracker, &approver, &inbox),
+                    // Inspect the prompt for the message already in hand.
+                    // The poller below counts that message as a blocker.
+                    false,
                     link.readiness.is_some(),
                 );
+                inbox.check_merge_summary(prompt, turns.followups > 0);
                 inbox.verify_selection_recipient(
                     inbox_child,
                     active.provider,
@@ -7078,7 +7224,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     });
                 }
                 let allow_working_draft = inbox.typing_allows_working();
+                let waiting_for_enter = inbox.needs_enter().is_some();
                 let mut inbox_draft_shown = |text: &str| {
+                    // A retry also needs a free editor. The first Enter was
+                    // checked in inbox_activity, before the echo wait.
+                    if view.agent_focus || (!waiting_for_enter && active.inbox_draft_at_limit()) {
+                        return false;
+                    }
                     let echo = if allow_working_draft {
                         vapor_vt::prompt_echo_while_working(
                             to_vt_provider(active.provider),
@@ -7090,7 +7242,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     };
                     view.approval.is_none() && matches!(echo, Some(vapor_vt::PromptEcho::Complete))
                 };
-                let waiting_for_enter = inbox.needs_enter().is_some();
                 if no_dialogs_or_block
                     && !inbox.typing()
                     && let Some(message) = inbox.current_message()
@@ -7507,8 +7658,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     view.at_empty_working_composer,
                     active.screen.frame_complete() && rotation.phase() == RotationPhase::Running,
                     no_dialogs_or_block,
-                    tracker.is_idle(),
-                    tracker.is_working(),
+                    active.inbox_activity(&view, &tracker, &approver, &inbox),
                     inbox.holding(),
                     link.readiness.is_some(),
                 );
@@ -7535,15 +7685,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         && !router.has_draft()
                         && router.input_current(input_at_detection)
                         && active.output_current();
-                    let clear = if view.working_session.is_some() {
+                    let clear = if view.working_session.is_some() && tracker.is_working() {
                         compute_inbox_readiness(
                             seen,
                             false,
                             true,
                             active.screen.frame_complete(),
                             no_dialogs_or_block,
-                            false,
-                            tracker.is_working(),
+                            SessionDeliveryState::ActivelyWorking,
                             inbox.holding(),
                             true,
                         )
@@ -8000,6 +8149,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut outcome = WalkOutcome::Exhausted;
                 let mut retargeted_at = None;
                 let mut looks_again = 0;
+                let mut rest_steps = 0;
                 let mut turn = None;
                 let mut walk_signed_out: HashSet<AccountId> = HashSet::new();
                 // The next login goes on with the conversation that runs now, however the person
@@ -8442,6 +8592,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
                         RotationEffect::StageAndSpawnReplacement { lease, handoff } => {
                             looks_again = 0;
+                            rest_steps = 0;
                             admitted_rep_progress = None;
                             rep_compromised = false;
                             let same = running
@@ -8761,6 +8912,25 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     } else {
                                         std::thread::sleep(delay);
                                     }
+                                    queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                                    continue;
+                                }
+                                Decision::Discard {
+                                    record_miss: true, ..
+                                } if rest_steps < RESUMED_REST_STEPS
+                                    && pending_pty
+                                        .as_mut()
+                                        .is_some_and(LivePty::only_has_to_rest) =>
+                                {
+                                    rest_steps += 1;
+                                    if let Some(rep) = pending_pty.as_mut() {
+                                        let step = self.config.pace.enter_delay;
+                                        rep.pump(&mut io::sink(), true, step, |_| false)?;
+                                        admitted_rep_progress = Some(rep.progress_seq);
+                                    }
+                                    // Both clients get the whole check again.
+                                    rep_compromised = false;
+                                    looks_again = 0;
                                     queue.push_front(RotationEffect::CheckOriginalBeforeStop);
                                     continue;
                                 }
@@ -10551,11 +10721,15 @@ struct ScreenView {
     account_copy: Option<AccountCopyQuestion>,
     /// The client waits at a menu or a form that no reader above can name.
     menu: bool,
+    /// Claude Code shows a panel or a dialog that no reader above can name.
+    panel: Option<ClaudePanel>,
     /// Claude Code's answer to `/btw` stands in place of its editor until the person closes it.
     side_question: bool,
     /// Claude Code's editor is empty and writes to an open agent or to the person's team. What
     /// Vapor types for the session may not go there.
     elsewhere: bool,
+    /// An open agent, team, or list takes the keys even with a draft in view.
+    agent_focus: bool,
     at_empty_prompt: bool,
     /// Active turn in progress with an empty focused composer (for `/btw` / urgent delivery).
     at_empty_working_composer: bool,
@@ -10578,8 +10752,10 @@ impl Default for ScreenView {
             remembered: false,
             account_copy: None,
             menu: false,
+            panel: None,
             side_question: false,
             elsewhere: false,
+            agent_focus: false,
             at_empty_prompt: false,
             working_session: None,
             at_empty_working_composer: false,
@@ -10590,10 +10766,15 @@ impl Default for ScreenView {
 }
 
 impl ScreenView {
+    fn conversation_working(&self) -> bool {
+        !self.agent_focus && at_work(self.classification)
+    }
+
     // A permission review can keep the session working while the menu
     // disappears for one frame. Wait until the client confirms progress.
     fn inbox_open(&self, tracker: &StatusTracker, approver: &Approver) -> bool {
-        !approver.menu_pending()
+        !self.agent_focus
+            && !approver.menu_pending()
             && self.dialog.is_none()
             && self.folder_question.is_none()
             && self.account_copy.is_none()
@@ -10606,6 +10787,7 @@ impl ScreenView {
     // Only network recovery can retry it. The last saved reply may be older.
     fn allows_review(&self, checking_route: bool) -> bool {
         !checking_route
+            && !self.agent_focus
             && self.network == network::Frame::Other
             && self.approval.is_none()
             && self.folder_question.is_none()
@@ -10663,7 +10845,7 @@ impl ScreenView {
 
     fn read(pty: &LivePty) -> Self {
         let provider = to_vt_provider(pty.provider);
-        let unknown = || {
+        let unknown = |agent_focus| {
             let classification = match provider {
                 vapor_vt::ProviderKind::ClaudeCode => {
                     ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)
@@ -10684,8 +10866,10 @@ impl ScreenView {
                 remembered: false,
                 account_copy: None,
                 menu: false,
+                panel: None,
                 side_question: false,
                 elsewhere: false,
+                agent_focus,
                 at_empty_prompt: false,
                 working_session: None,
                 at_empty_working_composer: false,
@@ -10694,9 +10878,13 @@ impl ScreenView {
             }
         };
         if !pty.screen.frame_complete() || !pty.screen.drawn_since_resize() {
-            return unknown();
+            return unknown(false);
         }
-        let lines = vapor_vt::client_rows(provider, &pty.screen);
+        let (lines, agent_focus) = if pty.provider == ProviderKind::Claude {
+            pty.screen.claude_rows_and_agent_focus()
+        } else {
+            (vapor_vt::client_rows(provider, &pty.screen), false)
+        };
         let cols = pty.screen.cols();
         // A fragment of either repaint can mix old path rows with a new
         // choice. Never let the private size admit a client or drive other menus.
@@ -10706,7 +10894,7 @@ impl ScreenView {
         if pty.looks.folder() {
             return Self {
                 folder_question: folder_question.filter(|q| !pty.clipped_folder(q)),
-                ..unknown()
+                ..unknown(agent_focus)
             };
         }
         let cursor = Some(pty.screen.cursor());
@@ -10716,9 +10904,11 @@ impl ScreenView {
             let state = classify_lines(provider, &lines, Some(cols), cursor);
             pty.paid.at_limit(state, &pty.screen)
         };
-        pty.note_limit_menu(classification);
+        pty.note_limit_menu(classification, agent_focus);
         if is_limit_state(classification).is_some() && !pty.limit_frame_current(classification) {
-            return unknown();
+            // A newer progress report supersedes the limit. Keep the selection
+            // since another editor can have exactly the same draft.
+            return unknown(agent_focus);
         }
         if is_stop_screen(classification) {
             pty.refused.set(true);
@@ -10748,12 +10938,14 @@ impl ScreenView {
                 .then(|| vapor_vt::codex_working_session(&lines).map(str::to_owned))
                 .flatten(),
             menu: false,
+            panel: None,
             side_question: pty.provider == ProviderKind::Claude
                 && vapor_vt::claude_side_question_open(&lines),
             elsewhere: pty.provider == ProviderKind::Claude
                 && dialog.is_none()
                 && !at_work(classification)
                 && pty.screen.claude_writes_elsewhere(),
+            agent_focus,
             at_empty_working_composer: editor.empty_while_working,
             network: network::frame(classification, &lines, cols),
             mode: mode::on_screen(pty.provider, &lines),
@@ -10774,8 +10966,12 @@ impl ScreenView {
             || view.person_question()
             || is_limit_state(classification).is_some()
             || at_work(classification);
+        let menu = !known && vapor_vt::menu_waits(provider, &lines, cols);
         Self {
-            menu: !known && vapor_vt::menu_waits(provider, &lines, cols),
+            menu,
+            panel: (!known && pty.provider == ProviderKind::Claude)
+                .then(|| pty.claude_panel(&lines, menu))
+                .flatten(),
             ..view
         }
     }
@@ -11407,6 +11603,8 @@ struct ClaudeSession {
     /// another login change it.
     id: String,
     idle: bool,
+    /// A turn or an agent runs. Beside a command alone, the client says neither of the two.
+    busy: bool,
     /// Where it works. `/cd` and a worktree change it.
     folder: String,
 }
@@ -11434,6 +11632,7 @@ impl ClaudeSession {
         (record["pid"] == pid && vapor_providers::trail::uuid(id)).then(|| Self {
             id: id.to_owned(),
             idle: record["status"] == "idle",
+            busy: record["status"] == "busy",
             folder: record["cwd"].as_str().unwrap_or_default().to_owned(),
         })
     }
@@ -11827,6 +12026,7 @@ impl FailureReader {
             Some(ClaudeSession {
                 id: self.native_id.clone()?,
                 idle: false,
+                busy: false,
                 folder: self.cwd.clone(),
             })
         };
@@ -11841,6 +12041,10 @@ impl FailureReader {
             return launch();
         }
         ClaudeSession::of(root, pid, self.started_at)
+    }
+
+    fn claude_busy(&self) -> bool {
+        self.claude_session().is_some_and(|session| session.busy)
     }
 
     fn read_completed_turn(&mut self, last_output: Instant) -> CompletedTurnRead {
@@ -13188,6 +13392,7 @@ mod tests {
 
     mod answered;
     mod approval_input;
+    mod claude_question;
     mod continuity;
     mod free_resets;
     mod inbox;
@@ -13201,6 +13406,7 @@ mod tests {
     mod second_look;
     mod second_reading;
     mod side_question;
+    mod status_question;
     mod wish;
     mod worker;
 
@@ -13881,6 +14087,13 @@ mod tests {
         );
     }
 
+    fn main_view(classification: ScreenClassification) -> ScreenView {
+        ScreenView {
+            classification,
+            ..ScreenView::default()
+        }
+    }
+
     /// Every state a screen can read as, but a turn at work.
     const NOT_AT_WORK: [ScreenClassification; 14] = [
         ScreenClassification::ClaudeCode(ClaudeCodeState::LimitDialog),
@@ -13943,20 +14156,20 @@ mod tests {
         for run in &runs {
             let mut latch = SET;
             for cls in run {
-                latch.read(*cls, 3);
+                latch.read(&main_view(*cls), 3);
                 assert_eq!(latch, SET, "{run:?}");
             }
             // A turn at work ends it.
             for work in AT_WORK {
                 let mut after = latch.clone();
-                after.read(work, 3);
+                after.read(&main_view(work), 3);
                 assert_eq!(after, LimitLatch::default(), "{run:?} then {work:?}");
             }
             // So does an Enter, even when no screen at work is ever read: the next limit
             // is a new one, and is walked and claimed for.
             let mut after = latch;
             let limit = ScreenClassification::Codex(CodexState::UsageLimitRefusal);
-            assert_eq!(after.read(limit, 4), LimitHold::Leave);
+            assert_eq!(after.read(&main_view(limit), 4), LimitHold::Leave);
             assert_eq!(after, LimitLatch::default(), "{run:?} then an Enter");
         }
     }
@@ -13987,16 +14200,34 @@ mod tests {
     }
 
     #[test]
+    fn looks_at_work_that_can_end_at_any_moment_stay_frequent() {
+        let limit = ScreenClassification::ClaudeCode(ClaudeCodeState::ClientResetWait);
+        let quiet = Pace::default().output_quiet;
+        let (mut misses, mut often) = (0, 0);
+        for look in 0..20 {
+            let start = Instant::now();
+            let pause = |retry: WriterRecheck| retry.next.duration_since(start).as_secs();
+            let seldom = WriterRecheck::incomplete(misses, quiet, 1, limit);
+            let again = WriterRecheck::incomplete(often, quiet, 1, limit).often();
+            assert!(pause(again) <= 5, "{look}");
+            assert_eq!(pause(again), pause(seldom).min(5), "{look}");
+            assert!(again.applies(again.next, 1, limit));
+            (misses, often) = (seldom.misses, again.misses);
+        }
+        assert_eq!((misses, often), (20, 5));
+    }
+
+    #[test]
     fn parked_picker_does_not_hide_a_later_refusal_or_an_escape() {
         for end in [CodexState::UsageLimitRefusal, CodexState::EmptyInputBox] {
             let mut latch = LimitLatch::default();
             latch.set_walked(0, true);
             for cls in [CodexState::Unknown, CodexState::RateLimitWarning] {
-                latch.read(ScreenClassification::Codex(cls), 0);
+                latch.read(&main_view(ScreenClassification::Codex(cls)), 0);
                 assert!(latch.walked);
             }
             assert_eq!(
-                latch.read(ScreenClassification::Codex(end), 0),
+                latch.read(&main_view(ScreenClassification::Codex(end)), 0),
                 LimitHold::Release
             );
             assert_eq!(latch, LimitLatch::default());
@@ -14018,23 +14249,26 @@ mod tests {
                 Some(reason) => LimitHold::Keep(reason),
                 None => LimitHold::Leave,
             };
-            assert_eq!(latch.read(cls, 0), expected, "{cls:?}");
+            assert_eq!(latch.read(&main_view(cls), 0), expected, "{cls:?}");
         }
         assert_eq!(
-            latch.read(limit, 0),
+            latch.read(&main_view(limit), 0),
             LimitHold::Keep("Claude usage limit reached")
         );
         // Once a turn begins, the hold ends at the first screen that is not a limit.
-        latch.read(AT_WORK[0], 0);
+        latch.read(&main_view(AT_WORK[0]), 0);
         assert_eq!(
             latch.read(
-                ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown),
+                &main_view(ScreenClassification::ClaudeCode(ClaudeCodeState::Unknown)),
                 0
             ),
             LimitHold::Release
         );
         // A limit no walk was made for is left to the walk.
-        assert_eq!(LimitLatch::default().read(limit, 0), LimitHold::Leave);
+        assert_eq!(
+            LimitLatch::default().read(&main_view(limit), 0),
+            LimitHold::Leave
+        );
     }
 
     /// Room on a login doesn't end this wait. The daemon hides a session at its limit from the
@@ -14257,7 +14491,7 @@ mod tests {
                 let mut latch = SET;
                 for part in [&bytes[..split], &bytes[split..]] {
                     screen.feed(part);
-                    latch.read(classify(provider, &screen), enters);
+                    latch.read(&main_view(classify(provider, &screen)), enters);
                 }
                 latch
             })
@@ -14357,7 +14591,7 @@ mod tests {
                     let cls = classify(provider, &screen);
                     seen.insert(cls);
                     assert!(!at_work(cls), "{provider:?} split at {split}: {cls:?}");
-                    latch.read(cls, 3);
+                    latch.read(&main_view(cls), 3);
                     assert_eq!(
                         latch, SET,
                         "{provider:?} {redraw:?} split at {split}: {cls:?}"
@@ -15999,6 +16233,7 @@ mod tests {
         exited: Arc<AtomicBool>,
         pid: Option<u32>,
         on_poll: Option<Arc<dyn Fn() + Send + Sync>>,
+        each_poll: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
     impl std::fmt::Debug for FakeChild {
@@ -16023,6 +16258,9 @@ mod tests {
     impl Child for FakeChild {
         fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
             if let Some(poll) = self.on_poll.take() {
+                poll();
+            }
+            if let Some(poll) = &self.each_poll {
                 poll();
             }
             Ok(
@@ -16089,6 +16327,7 @@ mod tests {
         let said = ClaudeSession {
             id: current.into(),
             idle: true,
+            busy: false,
             folder: cwd.into(),
         };
         assert_eq!(reader.claude_session(), Some(said));
@@ -16422,6 +16661,7 @@ mod tests {
             settings: None,
             heartbeat: None,
             enters_written: Cell::new(0),
+            codex_notices: Default::default(),
             copier: AccountCopier::new(false, None, now, Pace::default()),
             copy_watch: None,
             known_conversations: None,

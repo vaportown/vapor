@@ -1743,6 +1743,27 @@ async fn a_persistent_draft_keeps_its_mode_even_after_a_change_of_default() {
 
 // [sessions.reopen]
 #[tokio::test]
+async fn reopening_a_paid_draft_keeps_its_model_after_the_shortcut_changes() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut start = session("one", "Check the build");
+    start.family = Family::Kimi;
+    start.effort = None;
+    let mut task = record(&state, "one".into(), start).unwrap();
+    task.state = TaskState::Exited;
+    let id = "moonshotai/kimi-k3";
+    task.facets.get_mut(Started::FACET).unwrap()["release"] = json!(id);
+    state.hold_tasks().upsert(task.clone());
+    let HomeReply::Draft { choice, .. } = open(&state, "one".into(), None).await.unwrap() else {
+        panic!("expected a draft")
+    };
+    assert_eq!(choice.target, Target::Model(Family::OpenRouter));
+    assert_eq!(choice.openrouter_model.unwrap().as_str(), id);
+    assert_eq!(state.get_task("one"), Some(task));
+}
+
+// [sessions.reopen]
+#[tokio::test]
 async fn opening_a_closed_session_without_a_conversation_only_returns_a_draft() {
     let fake = FakeRex::new();
     let state = daemon(&fake).await;
@@ -2305,6 +2326,42 @@ async fn a_start_that_nobody_registers_fails_by_itself() {
         begin(&state, new()).await.unwrap();
         assert_eq!(ended(&state.get_task(key).unwrap()), None);
     }
+}
+
+// [missions.recover] A later attempt can time out after a worker made progress.
+#[tokio::test]
+async fn a_reopen_timeout_distinguishes_the_saved_conversation_from_the_new_attempt() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let new = NewSession {
+        mission: Some(("m-1".into(), Role::Worker)),
+        ..session("m-1-w1", "Check the build.")
+    };
+    let mut task = record(&state, "m-1-w1".into(), new).unwrap();
+    task.facets.insert(
+        NATIVE_SESSION_FACET.into(),
+        json!({"id": "first", "account_id": "claude:a"}),
+    );
+    let first = task.facets.get(OPENING).cloned();
+    open_again(&mut task, "m-1-w1-2", Some("Check the tests.".into()));
+    task.rex_block = Some("b-2".into());
+    let deadline = task.updated_at_secs + STARTING.as_secs();
+    state.hold_tasks().upsert(task);
+
+    settle_timeout(&state, "m-1-w1", first.as_ref()).await;
+    let task = || state.get_task("m-1-w1").unwrap();
+    assert!(starting(&task()));
+    reap_starts(&state, deadline - 1).await;
+    assert!(starting(&task()));
+    reap_starts(&state, deadline).await;
+    let failed = task();
+    assert_eq!(failed.state, TaskState::Failed);
+    assert_eq!(
+        failed.headline,
+        "The client timed out while reopening the conversation."
+    );
+    assert_eq!(super::conversation(&failed), Some(("first", "claude:a")));
+    assert_eq!(failed.facets[RESUME_FACET]["prompt"], "Check the tests.");
 }
 
 #[tokio::test]
@@ -3174,7 +3231,7 @@ mod reviewed_openrouter {
         )
         .unwrap();
         let project = crate::home::projects::list(&state).pop().unwrap();
-        let model = "moonshotai/kimi-k3";
+        let model = "moonshotai/kimi-k3.1-pro";
         let mut start = request(Family::Kimi, model, &folder);
         start["project"] = json!(project);
         for (field, value) in [
@@ -3183,6 +3240,7 @@ mod reviewed_openrouter {
             ("/choice/folder", json!("/")),
             ("/project/identity", json!("replaced")),
             ("/review/model", json!("lab/other")),
+            ("/review/model", json!("moonshotai/kimi-k3")),
         ] {
             let mut other = start.clone();
             *other.pointer_mut(field).unwrap() = value;

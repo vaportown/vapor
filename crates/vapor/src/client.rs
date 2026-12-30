@@ -1620,13 +1620,27 @@ impl VaporClient {
         token: Option<&str>,
         timeout: Duration,
     ) -> Result<(u16, Vec<u8>), String> {
+        self.try_send(method, path, body, token, timeout)
+            .await
+            .map_err(RequestFailure::service_message)
+    }
+
+    /// A caller that waits for a restart needs to distinguish a refused
+    /// connection from a lost reply before turning the error into words.
+    pub(crate) async fn try_send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        token: Option<&str>,
+        timeout: Duration,
+    ) -> Result<(u16, Vec<u8>), RequestFailure> {
         let ep = self
             .endpoint
             .as_ref()
-            .ok_or("Connect to vapord to reach its /v2 routes.")?;
-        let response = dispatch_http(ep, method, path, body, token, CONNECT_TIMEOUT, timeout)
-            .await
-            .map_err(RequestFailure::service_message)?;
+            .ok_or_else(|| "Connect to vapord to reach its /v2 routes.".to_owned())?;
+        let response =
+            dispatch_http(ep, method, path, body, token, CONNECT_TIMEOUT, timeout).await?;
         Ok((response.status, response.body))
     }
 
@@ -1959,14 +1973,28 @@ impl VaporClient {
         readiness: vapor_proto::SessionDeliveryState,
         supports_btw: bool,
     ) -> Result<Option<vapor_proto::InboxMessage>, String> {
+        self.session_inbox_for_turn(session, readiness, supports_btw, false)
+            .await
+    }
+
+    pub(crate) async fn session_inbox_for_turn(
+        &self,
+        session: &str,
+        readiness: vapor_proto::SessionDeliveryState,
+        supports_btw: bool,
+        merge_summary: bool,
+    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
         let Some(ep) = &self.endpoint else {
             return Ok(None);
         };
-        let path = format!(
+        let mut path = format!(
             "{}?readiness={}&supports_btw={supports_btw}",
             inbox_path(session, None),
             readiness.as_str()
         );
+        if merge_summary {
+            path.push_str("&merge_summary=true");
+        }
         let requested = now_secs();
         let resp = self.req_async(ep, "GET", &path, None).await?;
         if resp.status != 200 {
@@ -2933,7 +2961,7 @@ async fn http_request_async(
     .await
 }
 
-enum RequestFailure {
+pub(crate) enum RequestFailure {
     Connect(std::io::Error),
     Other(String),
 }
@@ -2947,7 +2975,7 @@ impl RequestFailure {
         matches!(self, Self::Connect(error) if error.kind() == std::io::ErrorKind::PermissionDenied)
     }
 
-    fn service_message(self) -> String {
+    pub(crate) fn service_message(self) -> String {
         // A denied connect sent no bytes. After a timeout the host may have
         // queued the message already, so don't suggest sending it again.
         match self {
@@ -3033,10 +3061,11 @@ async fn plain_stream(
                 .await
                 .map_err(|_| format!("connect timeout to {host}:{port}"))?
                 .map_err(RequestFailure::Connect)?;
-            // `localhost` is whatever this computer's settings say.
+            // `localhost` is whatever this computer's settings say. A peer
+            // lookup fails after connect, so it cannot authorize a retry.
             if !stream
                 .peer_addr()
-                .map_err(RequestFailure::Connect)?
+                .map_err(|e| e.to_string())?
                 .ip()
                 .is_loopback()
             {
@@ -4958,6 +4987,7 @@ exit 1
                     epoch,
                     vapor_proto::SessionDeliveryState::IdlePrompt,
                     true,
+                    true,
                 )
                 .await
                 .unwrap()
@@ -4985,7 +5015,7 @@ exit 1
         assert_eq!(seen[..5], ["DELETE /v1/sessions/wrap-1/inbox HTTP/1.1"; 5]);
         assert_eq!(
             seen[5],
-            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true HTTP/1.1"
+            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true&merge_summary=true HTTP/1.1"
         );
     }
 

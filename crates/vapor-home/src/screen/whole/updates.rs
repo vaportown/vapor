@@ -4,7 +4,7 @@
 use super::*;
 use vapor_proto::home::{Live, MomentKind, Now, Recent, SessionInput};
 
-fn day() -> Home {
+pub(super) fn day() -> Home {
     let mut home = sample::busy();
     home.needs.clear();
     home.live.clear();
@@ -47,7 +47,7 @@ fn change(screen: &mut Screen, mut next: HomeChange, ms: u64) {
     screen.frame();
 }
 
-fn say(screen: &mut Screen, id: &str, words: &str, ms: u64) {
+pub(super) fn say(screen: &mut Screen, id: &str, words: &str, ms: u64) {
     let mut moment = sample::busy().recent.remove(0).moments.remove(0);
     moment.kind = MomentKind::Update;
     moment.at = sample::NOW + ms / 1000;

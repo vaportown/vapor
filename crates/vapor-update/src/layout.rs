@@ -191,7 +191,9 @@ impl Layout {
     }
 
     /// Points `bin_dir/<program>` at `current/<program>` for every program of the
-    /// release in `dir`, and removes links to programs it no longer has.
+    /// release in `dir`, and removes links to programs it no longer has. A link that is
+    /// right already is made again: macOS goes by the date of the link, not by what it leads
+    /// to, to see that a service has another program to start.
     fn link_commands(&self, dir: &Path) -> Result<(), UpdateError> {
         std::fs::create_dir_all(&self.bin_dir).map_err(io)?;
         let current = self.current_link();
@@ -204,13 +206,14 @@ impl Layout {
             programs.push(name.to_string());
             let link = self.bin_dir.join(name);
             let target = current.join(name);
-            if std::fs::read_link(&link).ok().as_deref() == Some(target.as_path()) {
-                continue;
-            }
             if link.is_dir() && !link.is_symlink() {
                 return Err(UpdateError::Io(format!("{} is a folder", link.display())));
             }
-            vapor_os::update::replace_with_symlink(&target, &link).map_err(io)?;
+            let right = std::fs::read_link(&link).is_ok_and(|now| now == target);
+            let made = vapor_os::update::replace_with_symlink(&target, &link);
+            if !right {
+                made.map_err(io)?;
+            }
         }
         // A program an older release had and this one does not (a renamed companion).
         for entry in std::fs::read_dir(&self.bin_dir).map_err(io)?.flatten() {
@@ -484,6 +487,37 @@ pub(crate) mod tests {
         assert_eq!(layout.current(), Some(again));
         assert!(layout.release_dir(&second).join("vapord").is_file());
         drop(held);
+    }
+
+    // [screen.restart]
+    /// A Mac starts the next release of a service without a complaint once the date of the
+    /// link that the service names has changed.
+    #[test]
+    fn every_switch_gives_the_command_links_a_new_date() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp("links-again");
+        let layout = layout(&root);
+        let switch = |version: &str| {
+            let archive = fake_archive(&root, version, "vapor-trail-0.6.6");
+            let release = layout.stage(&v(version), &archive).unwrap();
+            layout.activate(&release).unwrap();
+            let link = layout.bin_dir.join("vapord").symlink_metadata().unwrap();
+            assert!(link.is_symlink());
+            link.modified().unwrap()
+        };
+        let first = switch("0.8.0");
+        let second = switch("0.9.0");
+        assert!(first < second);
+
+        // A link in a folder that nobody may write to leads to the next release, too.
+        let allow = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&layout.bin_dir, mode).unwrap();
+        };
+        allow(0o555);
+        switch("0.9.1");
+        allow(0o755);
+        assert_eq!(layout.current_version(), Some(v("0.9.1")));
     }
 
     #[test]

@@ -81,6 +81,7 @@ fn mission(id: &str, title: &str, state: MissionState) -> Mission {
         checks: None,
         auto_stop: None,
         failed: false,
+        report_pause: None,
     }
 }
 
@@ -858,6 +859,31 @@ fn wrapped_choices_stay_in_view_below_a_long_brief() {
     }
 }
 
+// [screen.widths] [missions.list]
+#[test]
+fn enter_runs_the_highlighted_action_in_a_wrapped_mission_reader() {
+    let home = home();
+    let pane = Cx {
+        tiles: true,
+        ..cx(36)
+    };
+    let mut part = entered(&home, &pane);
+    press_in(&mut part, &home, &pane, &[Code::Enter, Code::Down]);
+    let archive = Did::And(Then::Ask(HomeRequest::Mission {
+        id: "ship".into(),
+        act: MissionAct::Archive,
+    }));
+    for (word, expected) in [("Archive", archive), ("Open chat", open_session("ship"))] {
+        let rows = part.preview("ship", &home, &pane);
+        let selected = rows.iter().find(|row| row.marked).unwrap();
+        assert!(selected.left.iter().any(|piece| {
+            matches!(piece, Piece::Text { text, tone: Tone::On, .. } if text.trim() == word)
+        }));
+        assert_eq!(press_in(&mut part, &home, &pane, &[Code::Enter]), expected);
+        press_in(&mut part, &home, &pane, &[Code::Up]);
+    }
+}
+
 // [screen.rows] [missions.list]
 #[test]
 fn wrapped_choices_stay_visible_when_the_detail_just_fits() {
@@ -1332,6 +1358,76 @@ fn the_list_has_the_newest_entries_of_a_log_and_the_preview_has_all() {
     let entries = |lines: &[Line]| text(lines).matches("Entry").count();
     assert_eq!(entries(&part.lines(&home, &tall(76, 40))), NEWEST);
     assert_eq!(entries(&part.preview("ship", &home, &beside(72, 60))), 9);
+}
+
+// [missions.stop] A past report is separate from Pause and Resume, including across redraws.
+#[test]
+fn only_a_current_report_can_resume_past_its_deadline() {
+    for width in [40, 60, 80] {
+        let mut home = Home::empty();
+        let mut row = mission("ship", "Ship", MissionState::Paused);
+        row.report_pause = Some(ReportPause::Resume { revision: 17 });
+        home.missions.push(row);
+        let cx = tall(width, 15);
+        let mut part = entered(&home, &cx);
+        let _ = part.tap(&Tap("mission ship".into()), &home, &cx);
+        let lines = part.lines(&home, &cx);
+        let drawn = text(&lines);
+        assert!(drawn.contains("report"), "{width}: {drawn}");
+        let tap = lines
+            .iter()
+            .flat_map(|line| &line.left)
+            .find_map(|piece| match piece {
+                Piece::Text { text, tap, .. } if text.trim() == "Resume past report" => tap.clone(),
+                _ => None,
+            })
+            .unwrap();
+        let resume = MissionAct::ResumeAfterReport { revision: 17 };
+        assert_eq!(asks(part.tap(&tap, &home, &cx)), ("ship".into(), resume));
+        assert_eq!(
+            part.tap(&Tap("action resume ship".into()), &home, &cx),
+            Did::Done
+        );
+        let did = press_in(&mut part, &home, &cx, &[Code::Right, Code::Enter]);
+        assert_eq!(asks(did), ("ship".into(), resume));
+        home.missions[0].report_pause = Some(ReportPause::Resume { revision: 18 });
+        part.changed(&home, &cx);
+        assert_eq!(part.tap(&tap, &home, &cx), Did::Done);
+        assert_eq!(
+            press_in(&mut part, &home, &cx, &[Code::Enter]),
+            open_session("ship")
+        );
+    }
+}
+
+// [missions.stop]
+#[test]
+fn the_resume_past_report_action_expires_while_home_is_open() {
+    for width in [40, 60, 80] {
+        let mut home = Home::empty();
+        let mut cx = tall(width, 15);
+        let mut row = mission("ship", "Ship", MissionState::Paused);
+        row.report_pause = Some(ReportPause::Resume { revision: 17 });
+        row.auto_stop = Some(vapor_proto::missions::StopPolicy {
+            until: Some(cx.now + 1),
+            max_checks: None,
+        });
+        home.missions.push(row);
+        let mut part = entered(&home, &cx);
+        let _ = part.tap(&Tap("mission ship".into()), &home, &cx);
+        let _ = press_in(&mut part, &home, &cx, &[Code::Right]);
+        let before = text(&part.lines(&home, &cx));
+        assert!(before.contains("Resume past report"), "{before}");
+        cx.now += 1;
+        let after = text(&part.lines(&home, &cx));
+        assert!(!after.contains("Resume"), "{after}");
+        assert!(after.contains("limit"), "{after}");
+        assert_eq!(
+            part.tap(&Tap("action report-17 ship".into()), &home, &cx),
+            Did::Done
+        );
+        assert_eq!(press_in(&mut part, &home, &cx, &[Code::Enter]), Did::Done);
+    }
 }
 
 // [missions.chat]

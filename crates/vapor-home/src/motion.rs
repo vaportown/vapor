@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Small motion: the sign of whatever works, the ring around a new start, and the light behind
-//! words that have just changed.
+//! words. Words never move or change color.
 
 use crate::pictures::{Image, transmit};
 use crate::theme::Rgb;
@@ -93,17 +93,25 @@ impl Spinner {
             .fold(0, |bits, n| bits | (1 << path[at.wrapping_add(n) % 8]));
         char::from_u32(0x2800 + dots).unwrap_or('●')
     }
+}
 
-    pub(crate) fn has_output(self) -> bool {
-        self.every < 4
-    }
+/// How strong a light is this many cells behind its front, from 0 to 3. The front is short, and
+/// the tail is longer.
+fn level(behind: f32) -> usize {
+    let share = 1.0 - behind.abs() / if behind > 0.0 { 8.0 } else { 4.0 };
+    [0.12, 0.42, 0.72].iter().filter(|&&at| share >= at).count()
+}
 
-    pub(crate) fn lit(self, step: usize, row: u16) -> bool {
-        self.has_output()
-            && (step / self.every)
-                .wrapping_add(usize::from(row))
-                .is_multiple_of(5)
-    }
+/// The light behind words about work that goes on. It moves two cells with each step, and the
+/// next one follows 13 seconds later. It leans, so that a list never shows it as a stripe.
+pub(crate) fn passing(step: usize, (x, y): (u16, u16)) -> usize {
+    /// From one light to the next, in cells. A power of two, so that no step is out of line.
+    const APART: usize = 128;
+    /// The cells that light up before the front comes.
+    const AHEAD: usize = 3;
+    let at = usize::from(x) + 2 * usize::from(y);
+    let behind = step.wrapping_mul(2).wrapping_add(AHEAD).wrapping_sub(at) % APART;
+    level(behind as f32 - AHEAD as f32)
 }
 
 /// A fresh change can light one place. Only the selected session can own a pass.
@@ -126,7 +134,7 @@ impl Cue {
         }
     }
 
-    /// One pass with a short front and a longer tail. The last frame restores the paper.
+    /// One pass. The last frame restores the paper.
     pub fn level(self, ms: u64, cell: u16, width: u16) -> usize {
         if !self.active(ms) {
             return 0;
@@ -143,9 +151,7 @@ impl Cue {
         };
         let step = (ms.saturating_sub(start) % Self::PASS / STEP) as f32;
         let front = step / 13.0 * (f32::from(width) + 10.0) - 3.0;
-        let distance = front - f32::from(cell);
-        let share = 1.0 - distance.abs() / if distance > 0.0 { 8.0 } else { 4.0 };
-        [0.12, 0.42, 0.72].iter().filter(|&&at| share >= at).count()
+        level(front - f32::from(cell))
     }
 }
 
@@ -218,8 +224,6 @@ mod tests {
             assert_eq!(draw(0).frame(4, 0), fast.frame(1, 0));
             assert_eq!(draw(50).frame(2, 0), fast.frame(1, 0));
             assert_ne!(fast.frame(0, 0), fast.frame(1, 0));
-            assert!(!draw(0).lit(0, 0));
-            assert!(fast.lit(0, 0));
         }
         for family in Family::ALL {
             let spin = Spinner::new(family.client(), Some(family), u64::MAX);
@@ -228,6 +232,40 @@ mod tests {
                 assert_eq!(dots.count_ones(), u32::from(spin.dots));
             }
         }
+    }
+
+    // [screen.rows]
+    #[test]
+    fn one_light_crosses_the_screen_and_then_rests() {
+        let row = |step, y| (0..100).map(move |x| passing(step, (x, y)));
+        let front = |step, y| row(step, y).position(|level| level == 3);
+        let mut dark = 0;
+        for step in 0..64 {
+            // It is one patch of a few cells.
+            let lit: Vec<_> = row(step, 0)
+                .enumerate()
+                .filter(|(_, level)| *level > 0)
+                .collect();
+            assert!(
+                lit.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
+                "{step}: {lit:?}"
+            );
+            assert!(lit.len() <= 12, "{step}: {lit:?}");
+            if let (Some(now), Some(next)) = (front(step, 0), front(step + 1, 0))
+                && now > 0
+            {
+                assert_eq!(next, now + 2);
+                assert_eq!(front(step, 1), Some(now - 2), "it leans");
+            }
+            dark += usize::from((0..40).all(|x| passing(step, (x, 0)) == 0));
+            // The next one is the same, also once the steps start over.
+            assert!(row(step, 0).eq(row(step + 64, 0)));
+            assert!(row(step, 9).eq(row(step.wrapping_sub(64), 9)));
+        }
+        assert!(
+            dark > 32,
+            "words of 40 cells rest for most of the time: {dark}"
+        );
     }
 
     fn strongest(frame: &Image) -> f32 {

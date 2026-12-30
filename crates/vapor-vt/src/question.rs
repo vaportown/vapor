@@ -6,11 +6,11 @@
 //! The question at the bottom of the active screen. A footer is evidence of a
 //! dialog, never authority to type. Only a complete, known control yields input.
 
-use crate::rows::{above_title_rule, is_decorative, split_once_hint_sep, strip_box_frame};
-use crate::{ProviderKind, codex_screen, dialog};
+use crate::rows::{is_decorative, strip_box_frame};
+use crate::{ProviderKind, claude_question, codex_screen, dialog};
 
-const MAX_ROWS: usize = 80;
-const MAX_BYTES: usize = 16_384;
+pub(crate) const MAX_ROWS: usize = 80;
+pub(crate) const MAX_BYTES: usize = 16_384;
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct Question {
@@ -27,7 +27,7 @@ pub struct Question {
     pub body: String,
     // Compare the hidden rows locally on every observation. They must never
     // appear in the form, its labels, model input, logs, or an echo.
-    private: Vec<String>,
+    pub(crate) private: Vec<String>,
 }
 
 impl Question {
@@ -132,7 +132,7 @@ pub fn echo_fits(text: &str, panel: &Question, (height, width): (usize, usize)) 
     true
 }
 
-fn safe(s: &str) -> bool {
+pub(crate) fn safe(s: &str) -> bool {
     !s.chars()
         .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
@@ -201,7 +201,7 @@ fn async_hints(binding: &str) -> bool {
 }
 
 // Match the final control cluster. A later editor, search, or status line ends it.
-fn footer(provider: ProviderKind, rows: &[&str]) -> Option<(Kind, usize, bool)> {
+fn footer(rows: &[&str]) -> Option<(Kind, usize, bool)> {
     for start in (rows.len().saturating_sub(5)..rows.len()).rev() {
         let text = rows[start..].join(" ");
         let parts = text
@@ -209,21 +209,15 @@ fn footer(provider: ProviderKind, rows: &[&str]) -> Option<(Kind, usize, bool)> 
             .filter(|s| !matches!(*s, "|" | "·"))
             .collect::<Vec<_>>()
             .join(" ");
-        match provider {
-            ProviderKind::ClaudeCode
-                if parts == "↑/↓ to navigate Enter to select Esc to cancel" =>
-            {
-                return Some((Kind::Claude, start, true));
-            }
-            ProviderKind::Codex if parts == "Press enter to confirm or esc to go back" => {
+        match parts.as_str() {
+            "Press enter to confirm or esc to go back" => {
                 return Some((Kind::Confirm, start, true));
             }
-            ProviderKind::Codex
-                if parts.contains(" submit ⌃] skip")
-                    && (parts.ends_with("main prompt")
-                        || parts.ends_with("next question")
-                        || parts.ends_with("prev question")
-                        || parts.ends_with("skip")) =>
+            _ if parts.contains(" submit ⌃] skip")
+                && (parts.ends_with("main prompt")
+                    || parts.ends_with("next question")
+                    || parts.ends_with("prev question")
+                    || parts.ends_with("skip")) =>
             {
                 let (key, rest) = parts.split_once(" submit ")?;
                 if key.split_whitespace().count() == 1 {
@@ -234,10 +228,8 @@ fn footer(provider: ProviderKind, rows: &[&str]) -> Option<(Kind, usize, bool)> 
                     ));
                 }
             }
-            ProviderKind::Codex
-                if (parts.contains(" to submit answer") || parts.contains(" to submit all"))
-                    && (parts.ends_with(" to interrupt")
-                        || parts.ends_with("to submit answer")) =>
+            _ if (parts.contains(" to submit answer") || parts.contains(" to submit all"))
+                && (parts.ends_with(" to interrupt") || parts.ends_with("to submit answer")) =>
             {
                 // An editor hint on the preceding line changes what can
                 // receive a key. Do not match a suffix of a wrapped footer.
@@ -323,8 +315,11 @@ fn read_panel(
     lines: &[String],
     screen: Option<&crate::VtScreen>,
 ) -> Option<Question> {
-    complete(provider, lines, screen)
-        .or_else(|| (provider == ProviderKind::Codex).then(|| clipped(lines))?)
+    match provider {
+        ProviderKind::ClaudeCode => claude_question::read(lines, screen.map(crate::VtScreen::cols)),
+        ProviderKind::Codex => complete(lines, screen).or_else(|| clipped(lines)),
+        ProviderKind::Antigravity => None,
+    }
 }
 
 // [queue.unsure] Some layouts have no control row at all. The heading
@@ -408,16 +403,7 @@ fn request_space(private: Vec<String>) -> Question {
     }
 }
 
-fn complete(
-    provider: ProviderKind,
-    lines: &[String],
-    screen: Option<&crate::VtScreen>,
-) -> Option<Question> {
-    let lines = match provider {
-        ProviderKind::ClaudeCode => above_title_rule(lines),
-        ProviderKind::Codex => lines,
-        ProviderKind::Antigravity => return None,
-    };
+fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Question> {
     // Avoid allocating on the frequent editor redraw path.
     if !lines
         .iter()
@@ -432,7 +418,6 @@ fn complete(
                 "next question",
                 "prev question",
                 "skip",
-                "cancel",
                 "go back",
             ]
             .iter()
@@ -454,7 +439,7 @@ fn complete(
         return None;
     }
     let end: Vec<_> = tail.iter().map(|s| strip_box_frame(s)).collect();
-    let (kind, index, known) = footer(provider, &end)?;
+    let (kind, index, known) = footer(&end)?;
     let binding = end[index..]
         .iter()
         .flat_map(|s| s.split_whitespace())
@@ -479,9 +464,7 @@ fn complete(
             // message must never widen the boundary into scrollback.
             Kind::Async => navigation && async_total(row).is_some(),
             Kind::Confirm => row == "Submit with unanswered questions?",
-            Kind::Claude => split_once_hint_sep(row)
-                .is_some_and(|(k, t)| k.trim() == "Ask" && !t.trim().is_empty()),
-            Kind::Queue => false,
+            Kind::Claude | Kind::Queue => false,
         }
     });
     // A single remaining question loses its counter. If navigation is
@@ -601,7 +584,6 @@ fn complete(
             format!("{counter} · auto-resolves")
         }
     });
-    let pointer = if kind == Kind::Claude { '❯' } else { '›' };
     let mut labels: Vec<String> = Vec::new();
     let mut selected = None;
     let mut text = false;
@@ -650,8 +632,8 @@ fn complete(
             clipped.body = format!("{row}\n{binding}");
             return Some(clipped);
         }
-        let pointed = row.starts_with(pointer);
-        let literal = row.strip_prefix(pointer).unwrap_or(row).trim_start();
+        let pointed = row.starts_with('›');
+        let literal = row.strip_prefix('›').unwrap_or(row).trim_start();
         if literal.contains("reverse-i-search:") || literal.ends_with('…') {
             valid = false;
         }

@@ -24,7 +24,7 @@ def from_brief_to_archive(home):
     me.key("tab")
     me.tap("Mission")
     me.picture("board")
-    me.key("enter")
+    me.key("tab", "enter")
     me.sees("1 active", "Keep the suite green")
     me.picture("new")
     worker = home.client("Fix the screen test", 200)
@@ -73,7 +73,7 @@ def at_its_limit(home):
     me.type("Keep the suite green")
     me.key("tab")
     me.tap("Mission")
-    me.key("enter")
+    me.key("tab", "enter")
     me.sees("1 active", "Keep the suite green")
     # The manager looks at a new mission after two minutes, but at once when the person changes it.
     home.vapor("mission", "edit", "Keep the suite green", "--limit", "2")

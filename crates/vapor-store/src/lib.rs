@@ -18,6 +18,7 @@ pub mod locks;
 pub mod missions;
 pub mod monitors;
 pub mod notifications;
+pub mod reclaim;
 mod schema;
 pub mod scrub;
 pub mod session_approval;
@@ -786,6 +787,118 @@ mod local_durability;
 mod tests {
     use super::*;
     use vapor_proto::{ProviderKind, TaskOrigin, TaskState};
+
+    // [missions.recover] A worker uses another connection. Make the normal
+    // writer finish only once the worker has joined the store's queue.
+    #[test]
+    fn a_worker_check_gets_the_writer_as_the_background_write_finishes() {
+        use std::sync::{Mutex, mpsc};
+        use std::time::Instant;
+
+        struct Handoff {
+            now: Instant,
+            release: mpsc::Sender<()>,
+            finished: Mutex<mpsc::Receiver<()>>,
+        }
+        impl WaitClock for Handoff {
+            fn now(&self) -> Instant {
+                self.now
+            }
+
+            fn pause(&self, _: Duration) {
+                self.release.send(()).unwrap();
+                self.finished.lock().unwrap().recv().unwrap();
+            }
+        }
+
+        let dir = TestDir::new("worker-turn");
+        let path = dir.join("store.db");
+        let store = VaporStore::open(&path, "host").unwrap();
+        let worker = SqliteConn::open_file(&path).unwrap();
+        worker.set_busy_timeout(Duration::ZERO).unwrap();
+        let (started, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let background = &store;
+            scope.spawn(move || {
+                background
+                    .write_tx(|_| {
+                        started.send(()).unwrap();
+                        let _ = resume.recv();
+                        Ok(())
+                    })
+                    .unwrap();
+                let _ = done.send(());
+            });
+            ready.recv().unwrap();
+            let clock = Arc::new(Handoff {
+                now: Instant::now(),
+                release,
+                finished: Mutex::new(finished),
+            });
+            let deadline = Deadline::after(clock, Duration::from_secs(5));
+            let result = worker.with_worker_check_until(&store, &deadline, |_| {
+                // The store is available for reads, but a concurrent pause
+                // cannot commit between checking permission and sending.
+                let _turn = store
+                    .gate
+                    .acquire_urgent_until(&Deadline::system(Duration::ZERO))?;
+                let other = store.inner.try_lock().unwrap();
+                assert!(other.conn.try_immediate().is_err());
+                Ok(1)
+            });
+            assert_eq!(result, Ok(1));
+        });
+        assert_eq!(store.gate.waiter_counts(), (0, 0));
+    }
+
+    // [missions.start-once] An expired turn must not reach the callback.
+    #[test]
+    fn a_worker_check_that_cannot_get_a_turn_does_not_send() {
+        let dir = TestDir::new("worker-busy");
+        let path = dir.join("store.db");
+        let store = VaporStore::open(&path, "host").unwrap();
+        let worker = SqliteConn::open_file(&path).unwrap();
+        let held = store.gate.acquire_normal();
+        let deadline = Deadline::system(Duration::ZERO);
+        let result = worker.with_worker_check_until(&store, &deadline, |_| Ok(()));
+        assert!(result.is_err());
+        assert_eq!(store.gate.waiter_counts(), (0, 0));
+        drop(held);
+        assert!(worker.try_immediate().is_ok());
+    }
+
+    // [missions.start-once] A separate process can hold the writer without
+    // using the gate. Keep the connection's timeout and roll back a failed
+    // check without calling it a second time.
+    #[test]
+    fn a_worker_check_restores_the_timeout_after_contention_and_rollback() {
+        let dir = TestDir::new("worker-rollback");
+        let path = dir.join("store.db");
+        let store = VaporStore::open(&path, "host").unwrap();
+        let worker = SqliteConn::open_file(&path).unwrap();
+        worker.set_busy_timeout(Duration::from_millis(19)).unwrap();
+        let other = SqliteConn::open_file(&path).unwrap();
+        let writer = other.try_immediate().unwrap();
+        let deadline = Deadline::system(Duration::ZERO);
+        let mut calls = 0;
+        let mut check = || {
+            worker.with_worker_check_until(&store, &deadline, |_| {
+                calls += 1;
+                Err::<(), _>("interrupted".into())
+            })
+        };
+        assert!(check().is_err());
+        drop(writer);
+        assert_eq!(check(), Err("interrupted".into()));
+        assert_eq!(calls, 1);
+        assert!(other.try_immediate().is_ok());
+        assert_eq!(
+            worker.query_cached("PRAGMA busy_timeout", &[]).unwrap()[0].get_u64(0),
+            19
+        );
+    }
 
     pub(super) fn sample_task(id: &str, title: &str, updated_at: u64) -> TaskRecord {
         TaskRecord {

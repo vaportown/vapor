@@ -351,13 +351,33 @@ impl LivePty {
         if touched && !pending.entered {
             return Ok(pending.give_up(self, TAKEN_OVER, now));
         }
+        // The open agent can be working or have the very same words in its editor.
+        // Wait for a fresh look at the conversation before accepting a turn or retrying Enter.
+        if view.agent_focus {
+            pending.empty = None;
+            pending.shown = None;
+            self.keeper = Some(pending);
+            return Ok(Update::Waiting);
+        }
         // Never miss a brief working frame between timed editor checks.
         let complete = self.screen.frame_complete() && self.screen.drawn_since_resize();
         let working = self.turn_activity() == SessionActivity::Working
             || (complete && at_work(view.classification));
         let typed = pending.pasted_on.is_some();
-        if (typed || kind == Kind::Own)
+        // A resumed client also works for a moment without a turn. Work is a receipt only after
+        // Enter or the notice below, and once the text has left the editor.
+        let sent = kind == Kind::Own
+            || (pending.entered || typed && pending.expired)
+                && vapor_vt::prompt_echo_while_working(
+                    to_vt_provider(self.provider),
+                    &self.screen,
+                    &pending.line,
+                )
+                .is_none();
+        if sent
             && working
+            // A named job can keep the client busy without accepting this prompt.
+            && self.work_is_foreground(view)
             && complete
             && view.dialog.is_none()
             && is_limit_state(view.classification).is_none()
@@ -371,8 +391,8 @@ impl LivePty {
             return Ok(Update::Waiting);
         }
         pending.next = now + SECOND;
-        if !typed && (working || input.router.has_draft()) {
-            // A message can wait for the end of a long turn, and for the person's own words.
+        if working && !(typed && sent) || !typed && input.router.has_draft() {
+            // Text can wait for the end of a long turn, and a message for the person's own words.
             pending.expires = now + DEADLINE;
         }
         let receipt = if typed {

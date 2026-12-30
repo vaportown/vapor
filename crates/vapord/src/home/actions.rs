@@ -425,11 +425,17 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             super::sessions::family(task.model.as_deref().unwrap_or_default(), client)
                 .unwrap_or_else(|| vapor_core::choice::first_model(&models::choices(state), client))
         });
+        // [sessions.reopen] A family shortcut can move. Return a paid draft
+        // with its exact model and require a fresh review before starting it.
+        let pinned = saved_options(&task)
+            .and_then(|options| options["model"].as_str())
+            .or_else(|| wanted.as_ref()?.release.as_deref());
+        let (family, openrouter_model) = match (Cost::for_family(family), pinned) {
+            (Cost::PerRequest, Some(id)) => (Family::OpenRouter, id.to_owned().try_into().ok()),
+            _ => (family, None),
+        };
         let choice = Choice {
-            openrouter_model: wanted
-                .as_ref()
-                .filter(|s| s.family == Family::OpenRouter)
-                .and_then(|s| s.release.clone()?.try_into().ok()),
+            openrouter_model,
             target: Target::Model(family),
             effort: wanted.as_ref().and_then(Started::choice_effort),
             ultra: wanted.is_some_and(|s| s.ultra == Some(true)),
@@ -1228,10 +1234,22 @@ async fn settle_locked(state: &DaemonState, task: TaskRecord, close_unclaimed: b
     if ended(&task).is_none() {
         let never = |task: &mut TaskRecord| {
             if task.session_id.is_none() {
+                let now = DaemonState::now_secs();
+                let reason = if matches!(mission_of(task), Some((_, Role::Worker)))
+                    && task.facets.contains_key(RESUME_FACET)
+                {
+                    if !close_unclaimed || overdue(task, now) {
+                        "The client timed out while reopening the conversation."
+                    } else {
+                        "The conversation didn't reopen."
+                    }
+                } else {
+                    NEVER_STARTED
+                };
                 task.state = TaskState::Failed;
-                task.headline = NEVER_STARTED.into();
-                task.updated_at_secs = DaemonState::now_secs();
-                lost::refused(task, NEVER_STARTED);
+                task.headline = reason.into();
+                task.updated_at_secs = now;
+                lost::refused(task, reason);
             }
         };
         state.change_session(&id, never).await;

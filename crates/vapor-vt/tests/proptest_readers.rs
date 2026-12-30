@@ -5,12 +5,13 @@
 
 use proptest::prelude::*;
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, CodexState, LimitedModel, ProviderKind,
+    AntigravityState, ClaudeCodeState, ClaudePanel, CodexState, LimitedModel, ProviderKind,
     ScreenClassification, VtScreen, classify, classify_antigravity_lines,
-    classify_claude_code_lines, classify_codex_lines, claude_limited_model_lines,
-    claude_side_question_open, has_empty_working_composer, menu_waits, read_account_copy_question,
-    read_account_copy_question_lines, read_approval_request, read_approval_request_lines,
-    read_folder_question, read_folder_question_lines,
+    classify_claude_code_lines, classify_codex_lines, claude_limited_model_lines, claude_panel,
+    claude_reported_panel, claude_side_question_open, has_empty_working_composer, menu_waits,
+    question::{Control, read_live_question, read_question},
+    read_account_copy_question, read_account_copy_question_lines, read_approval_request,
+    read_approval_request_lines, read_folder_question, read_folder_question_lines,
 };
 
 const RULE: &str = "────────────────────────────────────────────────────────────────────────";
@@ -61,9 +62,16 @@ const FRAGMENTS: &[&str] = &[
     "   2. Switch to usage credits (pay-as-you-go)",
     " Enter to confirm · Esc to cancel",
     "▔▔▔▔▔▔▔▔▔▔▔▔",
+    "❯ /btw Which input failed?",
     "  /btw Which input failed?",
     "  c to copy · f to fork · esc to close",
     "  esc to close",
+    "Background update waiting while this panel is open",
+    "3 background updates waiting while this pa…",
+    "  Settings  Status   Config   Usage   Stats",
+    "  Settings Error",
+    "  Auto mode can't check actions in",
+    "  this session",
     "❯ Press up to edit queued messages",
     "❯ Press up to edit queued mes…",
     "❯ Message @reviewer…",
@@ -150,6 +158,17 @@ const FRAGMENTS: &[&str] = &[
     "    Go Back",
     "  ❯ Go Back",
     "  Enter to confirm · Esc to cancel",
+    "  Ask · Parser",
+    "  Which parser should stay?",
+    "  │ Which parser should stay?",
+    "  │",
+    "  ❯ 1. Old",
+    "    1. Old",
+    "       Use the old one",
+    "    2. Type something else",
+    "  ❯ 2. Type something else",
+    "  ↑/↓ to navigate · enter to select · esc to cancel",
+    "  enter to select · esc to cancel",
 ];
 
 /// The rule Claude Code draws over its question about another account's conversation.
@@ -244,6 +263,18 @@ const BLOCKS: &[&[&str]] = &[
         "",
         "",
         "  Enter to confirm · Esc to cancel",
+    ],
+    // Claude Code's own question.
+    &[
+        RULE,
+        "  Ask · Parser",
+        "",
+        "  Which parser should stay?",
+        "  ❯ 1. Old",
+        "       Use the old one",
+        "    2. Type something else",
+        "",
+        "  ↑/↓ to navigate · enter to select · esc to cancel",
     ],
     // Codex: the folder question, the refusal above an editor, and both limit pickers.
     &[
@@ -445,6 +476,7 @@ fn every_block_alone_is_a_dialog_or_a_limit() {
     for block in BLOCKS {
         let lines: Vec<String> = block.iter().map(|row| (*row).to_owned()).collect();
         let read_by_some = read_account_copy_question_lines(&lines, 200).is_some()
+            || read_question(ProviderKind::ClaudeCode, &lines).is_some()
             || PROVIDERS.iter().any(|provider| {
                 read(*provider, &lines).0
                     || read_folder_question_lines(*provider, &lines, 200).is_some()
@@ -523,10 +555,30 @@ proptest! {
             prop_assert_eq!(wide.as_ref(), Some(&question));
             prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
         }
+        // Vapor moves the pointer to the choice with the number that the person picks.
+        if let Some(question) = read_question(ProviderKind::ClaudeCode, &lines) {
+            match question.control {
+                Control::Choices { labels, selected } => {
+                    prop_assert!((1..=labels.len()).contains(&selected));
+                }
+                _ => prop_assert!(false, "{:#?}", lines),
+            }
+            prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
+        }
         // A side question has the keyboard, so there is no editor and no menu to answer.
+        let panel = claude_panel(&lines, cols);
         if claude_side_question_open(&lines) {
             prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
             prop_assert!(!menu_waits(ProviderKind::ClaudeCode, &lines, cols));
+            prop_assert_eq!(&panel, &Some(ClaudePanel::Opened("/btw".into())));
+        }
+        let reported = claude_reported_panel(&lines, cols);
+        for panel in [panel, reported] {
+            if let Some(ClaudePanel::Opened(title) | ClaudePanel::Titled(title)) = panel {
+                // What stays of a command is one word.
+                prop_assert!(!title.starts_with('/') || !title.contains(' '), "{:?}", title);
+                prop_assert!(title.starts_with(|ch: char| ch == '/' || ch.is_alphanumeric()));
+            }
         }
         for provider in PROVIDERS {
             let _ = read(provider, &lines);
@@ -563,6 +615,9 @@ proptest! {
         for provider in PROVIDERS {
             let _ = menu_waits(provider, &screen.visible_lines(), cols);
             let _ = claude_side_question_open(&screen.visible_lines());
+            let _ = claude_panel(&screen.visible_lines(), cols);
+            let _ = claude_reported_panel(&screen.visible_lines(), cols);
+            let _ = read_live_question(provider, &screen, &screen.visible_lines());
             if let Some(request) = read_approval_request(provider, &screen) {
                 prop_assert!(request.selected < request.choice_count);
             }
@@ -570,7 +625,8 @@ proptest! {
     }
 
     /// Whatever stands above it, an editor that writes to an open agent or to the person's team
-    /// never reads as the empty editor of the conversation.
+    /// never reads as the empty editor of the conversation. The cursor can be in the list of agents.
+    /// A session at its limit can go on elsewhere from both, unless the agent works.
     #[test]
     fn an_editor_for_an_agent_or_the_team_never_reads_as_the_conversations_own(
         above in rows(40),
@@ -583,20 +639,31 @@ proptest! {
             "  ⚠ Usage limit reached · limit resets 10pm",
             "  ◯ main",
         ]),
+        listed in any::<bool>(),
     ) {
         let claude = ProviderKind::ClaudeCode;
+        let cursor = if listed {
+            "\r\n\r\n  ◯ main\r\n❯ ⏺ reviewer  Look for empty input\r"
+        } else {
+            "\x1b[35;3H"
+        };
         let above = above.join("\r\n");
         let mut screen = VtScreen::new(40, 72, 0);
         screen.feed(
             format!(
-                "{above}\x1b[34;1H\x1b[J{RULE}\r\n❯\u{a0}\x1b[2m{hint}\x1b[22m\r\n{RULE}\r\n{below}\x1b[35;3H"
+                "{above}\x1b[34;1H\x1b[J{RULE}\r\n❯\u{a0}\x1b[2m{hint}\x1b[22m\r\n{RULE}\r\n{below}{cursor}"
             )
             .as_bytes(),
         );
         let lines = screen.visible_lines();
         prop_assert!(screen.claude_writes_elsewhere(), "{:#?}", lines);
-        let empty = ScreenClassification::ClaudeCode(ClaudeCodeState::EmptyInputBox);
-        prop_assert_ne!(classify(claude, &screen), empty, "{:#?}", lines);
+        prop_assert_eq!(screen.claude_lists_agents(), listed, "{:#?}", lines);
+        let ScreenClassification::ClaudeCode(state) = classify(claude, &screen) else {
+            unreachable!()
+        };
+        prop_assert_ne!(state, ClaudeCodeState::EmptyInputBox, "{:#?}", lines);
+        let limited = matches!(state, ClaudeCodeState::ClientResetWait | ClaudeCodeState::Working);
+        prop_assert!(limited || !below.contains("Usage limit"), "{:?}: {:#?}", state, lines);
         prop_assert!(!has_empty_working_composer(claude, &screen), "{:#?}", lines);
     }
 
@@ -638,6 +705,10 @@ proptest! {
                 prop_assert_eq!(read_folder_question_lines(reader, &lines, 200), None);
                 prop_assert_eq!(read_approval_request_lines(reader, &lines, 200), None);
             }
+            if provider == ProviderKind::ClaudeCode {
+                prop_assert_eq!(claude_panel(&lines, 200), None, "{:?}: {:#?}", live, lines);
+                prop_assert!(read_question(provider, &lines).is_none(), "{:?}: {:#?}", live, lines);
+            }
 
             // The same rows drawn on a terminal, where long ones wrap.
             let mut screen = VtScreen::new(lines.len() + 8, 100, 0);
@@ -651,6 +722,9 @@ proptest! {
             prop_assert_eq!(read_approval_request(provider, &screen), None);
             prop_assert_eq!(read_account_copy_question(&screen), None);
             if provider == ProviderKind::ClaudeCode {
+                prop_assert_eq!(claude_panel(&shown, 100), None, "{:?} drawn: {:#?}", live, lines);
+                let question = read_live_question(provider, &screen, &shown);
+                prop_assert!(question.is_none(), "{:?} drawn: {:#?}", live, lines);
                 prop_assert_eq!(vapor_vt::read_resume_question(&screen), None);
                 prop_assert_eq!(vapor_vt::read_imports_question(&screen), None);
                 prop_assert_eq!(vapor_vt::read_added_folder(&screen), None);

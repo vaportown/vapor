@@ -4,7 +4,7 @@
 import Foundation
 
 /// Wire format version for `GET /v1/home/feed?format=...`, matching `vapor_proto::home::FORMAT`.
-public let homeWireFormat: UInt32 = 15
+public let homeWireFormat: UInt32 = 16
 
 public enum RexState: String, Codable, Equatable, Sendable {
     case connected
@@ -228,6 +228,15 @@ public enum MissionState: Equatable, Sendable, Decodable {
 }
 
 public struct MissionSummary: Equatable, Sendable, Decodable {
+    enum ReportPause: Equatable, Sendable {
+        case resume(revision: UInt64, until: UInt64?)
+        case limited
+    }
+
+    private struct StopPolicy: Decodable {
+        let until: UInt64?
+    }
+
     public struct Checks: Equatable, Sendable, Decodable {
         public struct Requirement: Equatable, Sendable, Decodable {
             public let id: String
@@ -265,6 +274,7 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
     public let checks: Checks?
     public let status: String
     public let failed: Bool
+    let reportPause: ReportPause?
 
     public init(
         id: String,
@@ -280,10 +290,13 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
         self.checks = checks
         self.status = status
         self.failed = failed
+        reportPause = nil
     }
 
     enum CodingKeys: String, CodingKey {
         case id, title, state, status, failed, checks
+        case reportPause = "report_pause"
+        case autoStop = "auto_stop"
     }
 
     public init(from decoder: Decoder) throws {
@@ -294,6 +307,23 @@ public struct MissionSummary: Equatable, Sendable, Decodable {
         checks = try container.decodeIfPresent(Checks.self, forKey: .checks)
         status = try container.decodeIfPresent(String.self, forKey: .status) ?? ""
         failed = try container.decodeIfPresent(Bool.self, forKey: .failed) ?? false
+        if state == .paused, !failed, container.contains(.reportPause) {
+            reportPause = try? Self.decodeReportPause(container)
+        } else {
+            reportPause = nil
+        }
+    }
+
+    private static func decodeReportPause(_ container: KeyedDecodingContainer<CodingKeys>) throws -> ReportPause? {
+        if (try? container.decode(String.self, forKey: .reportPause)) == "limited" {
+            return .limited
+        }
+        // Only the exact resume variant can suggest an action. Keep the card for unknown variants.
+        let variants = try container.decode([String: [String: UInt64]].self, forKey: .reportPause)
+        guard variants.count == 1, let resume = variants["resume"], resume.count == 1,
+              let revision = resume["revision"] else { return nil }
+        let until = try container.decodeIfPresent(StopPolicy.self, forKey: .autoStop)?.until
+        return .resume(revision: revision, until: until)
     }
 }
 

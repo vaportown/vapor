@@ -283,6 +283,7 @@ fn a_request_that_claude_code_does_not_show_whole_asks_the_person() {
     let unseen = "Proposed content cannot be shown in full — cannot be reviewed, so approval is \
                   one-time only (deny unless expected).";
     let read = claude_in(250, "Create file", &["a.txt"], &[unseen]);
+    assert_eq!(read.answerable(), None);
     assert_eq!((read.unclear, read.shown), (None, None));
 }
 

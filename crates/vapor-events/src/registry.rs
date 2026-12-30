@@ -412,6 +412,10 @@ pub const EVENTS_FEATURE: &str = "events";
 /// lifecycle reports on `POST /v2/events/reports`.
 pub const REPORTS_FEATURE: &str = "reports";
 
+/// The feature a daemon lists in `GET /v2/meta` when SIGUSR2 makes it start its command
+/// again in its own place, under the same process id.
+pub const RESTART_IN_PLACE_FEATURE: &str = "restart-in-place";
+
 /// The local session approval level that accepts launch-choice receipts.
 pub const LAUNCH_CHOICE_LEVEL: &str = "launch-choice-v1";
 

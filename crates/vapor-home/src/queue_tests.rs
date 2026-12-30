@@ -1787,7 +1787,8 @@ fn the_preview_answers_the_item_that_it_shows() {
 fn a_long_command_breaks_before_what_runs_next() {
     let request = |need: &Need, width| -> Vec<String> {
         let rows = super::request(need, width).into_iter();
-        rows.map(|row| Line::new("", vec![row]).text()).collect()
+        rows.map(|(row, _)| Line::new("", vec![row]).text())
+            .collect()
     };
     let check = "./scripts/check.sh --env staging";
     let mut need = keys();
@@ -2048,7 +2049,7 @@ fn the_lines_of_an_edit_have_their_own_colors() {
     need.text = "Edit file: README.md\n 9  fn a() {\n10 -    old\n10 +    new\n 1 -old\n+x".into();
     let tones: Vec<_> = super::request(&need, 60)
         .iter()
-        .map(|row| match row {
+        .map(|(row, _)| match row {
             Piece::Text { tone, .. } => *tone,
             _ => Tone::Dim,
         })
@@ -3857,7 +3858,7 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     all
 }
 
-/// The keys of a voice in the last row, as one word.
+/// The keys of a voice in the last row and where they stand, as one word.
 fn voice_keys(frame: &Frame) -> Option<String> {
     let mut rows = frame.rows.iter();
     let row = rows.find(|row| row.which == Which::Queue && row.key == "foot")?;
@@ -3868,7 +3869,11 @@ fn voice_keys(frame: &Frame) -> Option<String> {
     };
     row.spots.iter().any(voice).then(|| {
         let taps = row.spots.iter().filter(|spot| spot.tap.is_some());
-        taps.map(|spot| says(&spot.what)).collect()
+        let place = |spot: &Spot| {
+            let (x, y) = (row.margins.from, row.y);
+            format!("{}@{x},{y}", says(&spot.what))
+        };
+        taps.map(place).collect()
     })
 }
 
@@ -3924,6 +3929,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     // When the person sent spoken words, and what was there then. They go out later.
     let mut spoken: Vec<(u64, HashMap<String, u64>)> = Vec::new();
     let (mut on, mut does) = (None, None::<String>);
+    let mut tapped = None::<(u64, String)>;
     // Every word that was on screen for a moment, and since when those have been there that are
     // there right now.
     let (mut read, mut there) = (HashSet::new(), HashMap::<String, u64>::new());
@@ -3966,10 +3972,14 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                     let input = match act {
                         Act::Tap(_) => {
                             sends = ["↵ send", "↵", "Send"].contains(&says.as_str());
-                            // Nobody taps on keys that have only just come.
+                            // Nobody aims at keys that have only just come to this place.
                             let since = voiced.as_ref().and_then(|keys| there.get(keys));
                             let stood = since.is_some_and(|since| ms >= since + 400);
-                            cancels = says.starts_with("Esc") && stood;
+                            // The second of two quick taps is part of the first one.
+                            let again = tapped.replace((ms, says.clone()));
+                            let again =
+                                again.is_some_and(|(at, last)| ms < at + 400 && last == *says);
+                            cancels = says.starts_with("Esc") && stood && !again;
                             means = Some(says.clone());
                             Input::Tap { col, row }
                         }
@@ -4251,6 +4261,38 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
         key(Code::Down),
     ];
     assert_eq!(follow((160, 50), &lower), Ok(Vec::new()));
+    // The last words are on their way. "Esc cancel" gets under a tap in the same moment, so the
+    // tap was about what stood there before, and the answer goes out.
+    let moved = [
+        Act::Feed(vec![(2, 1)]),
+        key(Code::Down),
+        key(Code::F2),
+        Act::Hear(LISTENS),
+        Act::Hear(DRAFT),
+        Act::Wait(400),
+        key(Code::Enter),
+        Act::Wait(400),
+        Act::Resize(80, 13),
+        Act::Tap(3),
+        Act::Hear(WORDS),
+        Act::Hear(OVER),
+    ];
+    let sent = Ok(vec!["n2".to_owned()]);
+    assert_eq!(follow((80, 24), &moved), sent);
+    // Once the row has stood there for a moment, the same tap takes the answer back.
+    let stood = moved.iter().flat_map(|act| {
+        let wait = matches!(act, Act::Resize(..)).then_some(Act::Wait(400));
+        std::iter::once(act.clone()).chain(wait)
+    });
+    let stood: Vec<_> = stood.collect();
+    assert_eq!(follow((80, 24), &stood), Ok(Vec::new()));
+    // The first of two quick taps came too early, and the second is a part of it.
+    let twice = moved.iter().flat_map(|act| match act {
+        Act::Tap(n) => vec![Act::Wait(200), Act::Tap(*n), Act::Wait(200), Act::Tap(*n)],
+        act => vec![act.clone()],
+    });
+    let twice: Vec<_> = twice.collect();
+    assert_eq!(follow((80, 24), &twice), sent);
 }
 
 fn walk(cases: u32) {
@@ -4394,6 +4436,50 @@ fn finished_mission(result: &str) -> Need {
     }
 }
 
+// [missions.chat] [queue.first] [screen.widths] [screen.tap]
+#[test]
+fn a_finished_mission_distinguishes_a_later_idle_chat_from_the_result() {
+    let mut home = sample::busy();
+    let mission = &mut home.missions[0];
+    mission.state = vapor_proto::home::MissionState::Done;
+    mission.next_check = None;
+    let chat = mission.chat.clone().unwrap();
+    let mut result = finished_mission("The records match.");
+    result.mission = Some(mission.id.clone());
+    result.since = NOW - 13 * 3600;
+    home.needs = vec![result.clone()];
+    let pos = home.sessions.iter().position(|s| s.id == chat).unwrap();
+    let queue = entered(&home);
+    home.sessions[pos].updated = result.since;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+    home.sessions[pos].updated = NOW - 60;
+    for cols in [40, 60, 80, 122] {
+        let all = FromDaemon::Event(HomeEvent::All(Box::new(home.clone())));
+        let mut screen = at_the_queue((cols, 30), all);
+        let frame = screen.frame();
+        for words in ["Chat idle", "13h", "The records match."] {
+            assert!(
+                place(frame, words).is_some(),
+                "{cols}: {words} in {:?}",
+                on_screen(frame)
+            );
+        }
+        let (col, row) = place(frame, "Open mission").unwrap();
+        screen.input(Input::Tap { col, row }, 3_000);
+        let frame = screen.frame();
+        assert_eq!(frame.rows[frame.target().unwrap()].key, home.missions[0].id);
+        assert!(!asked(&mut screen).iter().any(|request| matches!(
+            request,
+            HomeRequest::Open { .. } | HomeRequest::Answer { .. }
+        )));
+    }
+    home.sessions[pos].state = SessionState::Working;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+    home.sessions[pos].state = SessionState::Done;
+    home.missions[0].chat = None;
+    assert!(!draw(&queue, &home, WIDE).contains("Chat idle"));
+}
+
 // [queue.unsure] [queue.changed] [screen.widths]
 #[test]
 fn a_dialog_and_a_result_are_not_two_questions() {
@@ -4482,7 +4568,7 @@ fn the_worker_and_mission_share_a_heading_before_the_task_wraps() {
 // [queue.first] [missions.list] [screen.tap] [screen.widths]
 #[test]
 fn a_mission_question_opens_its_own_details_without_starting_a_chat() {
-    for cols in [40, 60, 80, 122] {
+    for cols in [40, 60, 80, 92, 122, 218, 219] {
         let mut home = sample::busy();
         // Include an archived row and a list that has too little room for every mission.
         let mission = if cols == 80 {
@@ -4507,7 +4593,7 @@ fn a_mission_question_opens_its_own_details_without_starting_a_chat() {
         let all = FromDaemon::Event(HomeEvent::All(Box::new(home)));
         let mut screen = at_the_queue((cols, 30), all);
         let (col, row) = place(screen.frame(), "Open mission").expect("mission action");
-        if matches!(cols, 40 | 80) {
+        if matches!(cols, 40 | 80 | 218) {
             screen.input(Input::Tap { col, row }, 3_000);
         } else {
             for n in 0..4 {
@@ -4559,6 +4645,97 @@ fn a_mission_question_cannot_open_a_missing_mission_or_send_an_answer_instead() 
         press(&mut queue, &home, &[Code::Enter]),
         Did::And(Then::Say(CHOOSE.into()))
     );
+}
+
+// [queue.first] [screen.widths] [queue.changed]
+#[test]
+fn the_selected_request_uses_spare_rows_above_usage() {
+    let mut home = sample::busy();
+    let report = (1..=8)
+        .map(|n| format!("Report line {n}\n"))
+        .collect::<String>();
+    let title = vapor_core::missions::stop::COMPLETION_TITLE;
+    home.needs = vec![
+        Need {
+            text: format!("{title}\n{report}"),
+            ..finished_mission("")
+        },
+        store(),
+    ];
+    home.missions[0].id = "m-done".into();
+    for cols in [40, 60, 80, 122, 180] {
+        let event = |home: Home| FromDaemon::Event(HomeEvent::All(Box::new(home)));
+        let mut screen = at_the_queue((cols, 52), event(home.clone()));
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Report line 8").is_some(), "{cols}");
+        assert!(in_queue(frame, "Open mission").is_some(), "{cols}");
+        assert!(in_queue(frame, "Show actions").is_some(), "{cols}");
+        assert!(in_queue(frame, "Archive").is_none(), "{cols}");
+        assert!(place(frame, "Usage").is_some(), "{cols}");
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        assert!(in_queue(screen.frame(), "Archive").is_some(), "{cols}");
+        assert_eq!(answered(&mut screen, pressed(Code::Esc), 3_500), NONE);
+        let mut changed = home.clone();
+        changed.version += 1;
+        changed.needs[0].seen = "2".into();
+        changed.needs[0].text = "Revised report".into();
+        screen.daemon(event(changed), 4_000);
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Report line").is_none());
+        assert!(in_queue(frame, "Revised report").is_some());
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_100), NONE);
+    }
+}
+
+// [queue.first] Expanding a request keeps the other visible requests on screen.
+#[test]
+fn a_tall_request_keeps_the_other_requests_in_view() {
+    let mut home = sample::busy();
+    home.needs = vec![keys()];
+    for n in 1..=6 {
+        let name = format!("Request {n}");
+        home.needs
+            .push(need(&name, &name, "Continue?", Reply::Pane));
+    }
+    for rows in [3, 100] {
+        home.needs[0].text = "Next line\n".repeat(rows);
+        let mut screen = at_the_queue(
+            (80, 80),
+            FromDaemon::Event(HomeEvent::All(Box::new(home.clone()))),
+        );
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Request 6").is_some(), "{rows}");
+        assert!(place(frame, "Usage").is_some());
+    }
+}
+
+// [queue.show-all] [screen.rows]
+#[test]
+fn a_long_request_reaches_usage_and_keeps_the_reader_for_overflow() {
+    let mut home = sample::busy();
+    let report = (1..=100).map(|n| format!("Step {n}\n")).collect::<String>();
+    home.needs = vec![Need {
+        text: report,
+        ..keys()
+    }];
+    let mut screen = at_the_queue((150, 76), FromDaemon::Event(HomeEvent::All(Box::new(home))));
+    for rows in [76, 48, 62] {
+        screen.resize(150, rows);
+        let frame = screen.frame();
+        let (_, last) = in_queue(frame, "Show all").unwrap();
+        let (_, usage) = place(frame, "Usage").unwrap();
+        assert!(
+            usage > last && usage - last <= 3,
+            "{rows}: {last} to {usage}"
+        );
+        assert!(in_queue(frame, "Step 10").is_some());
+        assert!(in_queue(frame, "Step 100").is_none());
+        assert!(in_queue(frame, "Allow once").is_none());
+    }
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+    assert!(in_queue(screen.frame(), "Allow once").is_some());
+    assert_eq!(answered(&mut screen, pressed(Code::PageDown), 3_500), NONE);
+    assert!(place(screen.frame(), "Step 1").is_none());
 }
 
 // [queue.show-all] [screen.widths]

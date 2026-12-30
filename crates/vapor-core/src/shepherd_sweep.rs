@@ -18,7 +18,8 @@ use vapor_proto::work::Subject;
 use vapor_proto::{ProviderKind, TaskState, TrackedPrAction};
 
 use crate::landing::{
-    CONFLICTING, RERUN_CONFLICT, RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING, WORKFLOW_ACTION,
+    CHECK_ACTION, CHECKS_PASSED, CONFLICTING, DRAFT, MERGE_MISSING, MERGE_REFUSED, RERUN_CONFLICT,
+    RERUN_INCOMPLETE, RERUN_PASSED, RERUN_PENDING, ReviewBlock, WORKFLOW_ACTION,
 };
 use crate::secrets::redact_secrets;
 
@@ -151,6 +152,9 @@ pub struct LandingFact {
     /// Local evidence only. Never copy forge text into a suggested action.
     pub detail: String,
     pub merge_requested: bool,
+    pub required_ready: bool,
+    /// Session and wrapper pairs with a merge receipt older than the sweep threshold.
+    pub delayed_receipts: Vec<(String, String)>,
     pub head_sha: Option<String>,
     pub sessions: Vec<String>,
     pub updated_at_secs: u64,
@@ -260,16 +264,42 @@ fn landing_is_actionable(landing: &LandingFact, live: bool, input: &SweepInput) 
             .next_poll_secs
             .is_none_or(|due| input.now_secs.saturating_sub(due) >= input.stale_after_secs);
     overdue
+        || (landing.phase == "checking"
+            && ((!landing.merge_requested && landing.detail == CHECKS_PASSED)
+                || (landing.required_ready && landing.detail == DRAFT)
+                || matches!(landing.detail.as_str(), MERGE_REFUSED | MERGE_MISSING)
+                || landing.detail == ReviewBlock::Required.detail()
+                || landing.detail == ReviewBlock::ChangesRequested.detail()))
         || landing.cancel_requested
         || landing.detail == CONFLICTING
         || landing.detail == WORKFLOW_ACTION
+        || landing.detail.starts_with(CHECK_ACTION)
         || (is_failed_or_blocked_landing(&landing.phase, false) && landing.detail != RERUN_PENDING)
 }
 
 fn landing_next_step(landing: &LandingFact, live: bool) -> &'static str {
     match landing.detail.as_str() {
+        _ if landing.phase == "merged" => MERGE_WAITING,
         _ if landing.cancel_requested => {
             "Check `vapor land --list` and confirm the cancellation on GitHub."
+        }
+        CHECKS_PASSED if !landing.merge_requested => {
+            "Checks passed. This watch queues no merge. Check the requested stopping point, review, and merge permission."
+        }
+        DRAFT if landing.required_ready => {
+            "Checks passed on a draft. Check the requested stopping point, review, and merge permission."
+        }
+        MERGE_REFUSED => {
+            "The forge refused the merge. Check the review and branch rules on GitHub."
+        }
+        MERGE_MISSING => {
+            "GitHub reports no queued merge. Check for a withdrawal and confirm permission and review before another request."
+        }
+        detail if detail == ReviewBlock::Required.detail() => {
+            "GitHub requires an approving review. Check the review on the current commit."
+        }
+        detail if detail == ReviewBlock::ChangesRequested.detail() => {
+            "A reviewer requested changes. Check the review on the current commit."
         }
         RERUN_PASSED => {
             "Checks passed on retry. Check `vapor land --list` and verify the merge on GitHub. The failed watch waits for a new commit."
@@ -279,6 +309,9 @@ fn landing_next_step(landing: &LandingFact, live: bool) -> &'static str {
         }
         CONFLICTING => "Check `vapor land --list` and verify the merge conflicts on GitHub.",
         WORKFLOW_ACTION => "Inspect the workflow on GitHub. Vapor keeps watching the pull request.",
+        detail if detail.starts_with(CHECK_ACTION) => {
+            "A check asks for action. Open it on GitHub to see what it needs. Vapor keeps watching the pull request."
+        }
         RERUN_INCOMPLETE => {
             "Retry results are incomplete. Compare `vapor land --list` with the jobs on GitHub."
         }
@@ -291,6 +324,8 @@ fn landing_next_step(landing: &LandingFact, live: bool) -> &'static str {
         _ => "Check `vapor land --list` and review the pull request.",
     }
 }
+
+const MERGE_WAITING: &str = "GitHub merged the pull request. The session has a pending merge notice. Check its prompt and inbox delivery before requesting another update.";
 
 #[inline(never)]
 fn worktree_reasons(wt: &WorktreeEvidence) -> Vec<SweepReason> {
@@ -682,6 +717,15 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
             .iter()
             .enumerate()
             .filter(|(index, l)| {
+                // Receipt delivery belongs to a single conversation. It cannot
+                // turn an ended session into unmerged work, or transfer on resume.
+                if l.phase == "merged" {
+                    return health == Some(LiveHealth::Healthy)
+                        && s.state == TaskState::Idle
+                        && l.delayed_receipts.iter().any(|(id, wrapper)| {
+                            id == &s.id && s.wrapper_session_id.as_ref() == Some(wrapper)
+                        });
+                }
                 !covered_landings[*index]
                     && (!live_landings[*index] || health == Some(LiveHealth::Healthy))
                     && l.sessions
@@ -980,6 +1024,16 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
 
         let next_step = match (kind, linked_landings.as_slice()) {
             (SweepKind::StalledLanding, [(_, landing)]) => landing_next_step(landing, true),
+            (SweepKind::StalledLanding, watches)
+                if !watches.is_empty() && watches.iter().all(|(_, l)| l.phase == "merged") =>
+            {
+                "GitHub merged the pull requests. Check the session for pending merge notices."
+            }
+            (SweepKind::StalledLanding, watches)
+                if watches.iter().any(|(_, l)| l.phase == "merged") =>
+            {
+                "Check `vapor land --list` for open pull requests and the session for pending merge notices."
+            }
             (SweepKind::StalledLanding, _) => {
                 "Check `vapor land --list` and review the blocked pull requests."
             }
@@ -1967,6 +2021,8 @@ mod tests {
             pr: 7,
             phase: "checking".into(),
             merge_requested: false,
+            required_ready: false,
+            delayed_receipts: Vec::new(),
             head_sha: None,
             sessions: vec!["old".into()],
             updated_at_secs: 96_000,
@@ -2018,6 +2074,8 @@ mod tests {
             pr: 7,
             phase: "failed".into(),
             merge_requested: true,
+            required_ready: false,
+            delayed_receipts: Vec::new(),
             head_sha: Some("a".repeat(40)),
             sessions: vec!["vapor-watcher".into()],
             updated_at_secs: input.now_secs,
@@ -2046,10 +2104,64 @@ mod tests {
         input.landings[0].detail.clear();
         input.landings[0].phase = "checking".into();
         assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].merge_requested = false;
+        input.landings[0].detail = "checks passed".into();
+        let report = evaluate_session_sweep(&input);
+        assert_eq!(report.findings.len(), 1);
+        assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+        assert!(report.findings[0].next_step.contains("permission"));
+        input.landings[0].detail = DRAFT.into();
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].required_ready = true;
+        let report = evaluate_session_sweep(&input);
+        assert!(report.findings[0].next_step.contains("draft"));
+        let mut mixed = input.clone();
+        let mut done = mixed.landings[0].clone();
+        done.phase = "merged".into();
+        done.id = "another".into();
+        done.pr += 1;
+        done.next_poll_secs = None;
+        done.delayed_receipts = vec![("watcher".into(), "vapor-watcher".into())];
+        mixed.landings.push(done);
+        let report = evaluate_session_sweep(&mixed);
+        let step = &report.findings[0].next_step;
+        assert!(
+            step.contains("open pull requests") && step.contains("merge notices"),
+            "{step}"
+        );
+        input.sessions[0].state_since_secs += 1;
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].state_since_secs -= 1;
+        for reason in [ReviewBlock::ChangesRequested, ReviewBlock::Required] {
+            input.landings[0].detail = reason.detail().into();
+            assert!(
+                evaluate_session_sweep(&input).findings[0]
+                    .next_step
+                    .contains("review")
+            );
+        }
+        input.landings[0].detail = "held by the hold label".into();
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.landings[0].merge_requested = true;
+        input.landings[0].detail = MERGE_MISSING.into();
+        assert!(
+            evaluate_session_sweep(&input).findings[0]
+                .next_step
+                .contains("withdrawal")
+        );
         input.landings[0].detail = WORKFLOW_ACTION.into();
         let report = evaluate_session_sweep(&input);
         assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
         assert!(report.findings[0].next_step.contains("workflow"));
+        for phase in ["checking", "failed"] {
+            input.landings[0].phase = phase.into();
+            input.landings[0].detail = format!("{CHECK_ACTION}DCO");
+            let report = evaluate_session_sweep(&input);
+            assert_eq!(report.findings[0].kind, SweepKind::StalledLanding);
+            let next = &report.findings[0].next_step;
+            assert!(next.starts_with("A check asks for action. "), "{next}");
+        }
+        input.landings[0].phase = "checking".into();
         input.landings[0].detail.clear();
         input.landings[0].next_poll_secs = Some(input.now_secs - input.stale_after_secs);
         let report = evaluate_session_sweep(&input);
@@ -2143,6 +2255,8 @@ mod tests {
             pr: 101,
             phase: "checks_failed".into(),
             merge_requested: true,
+            required_ready: false,
+            delayed_receipts: Vec::new(),
             head_sha: Some("ccc333".into()),
             sessions: vec!["dead-session".into()],
             updated_at_secs: 96_000,
@@ -2282,6 +2396,8 @@ mod tests {
             pr: 101,
             phase: vapor_proto::LandingPhase::Abandoned.as_str().into(),
             merge_requested: false,
+            required_ready: false,
+            delayed_receipts: Vec::new(),
             head_sha: Some("sha101".into()),
             sessions: vec!["old-sess".into()],
             updated_at_secs: 10_000,
@@ -2313,6 +2429,8 @@ mod tests {
             pr: 102,
             phase: vapor_proto::LandingPhase::Advisory.as_str().into(),
             merge_requested: true,
+            required_ready: false,
+            delayed_receipts: Vec::new(),
             head_sha: Some("sha102".into()),
             sessions: vec!["adv-sess".into()],
             updated_at_secs: 99_800,
@@ -2336,6 +2454,8 @@ mod tests {
                 pr,
                 phase: phase.as_str().into(),
                 merge_requested: true,
+                required_ready: false,
+                delayed_receipts: Vec::new(),
                 head_sha: Some(format!("sha{pr}")),
                 sessions: Vec::new(),
                 updated_at_secs: 99_900,
@@ -2352,6 +2472,8 @@ mod tests {
             pr: 105,
             phase: vapor_proto::LandingPhase::Failed.as_str().into(),
             merge_requested: true,
+            required_ready: false,
+            delayed_receipts: Vec::new(),
             head_sha: Some("sha105".into()),
             sessions: Vec::new(),
             updated_at_secs: 99_700,

@@ -703,7 +703,7 @@ impl Seen {
         let recorded = self.record.as_mut().map_or(0, Record::beside);
         Facts {
             change: self.changes.read(state, session),
-            pull: self.pulls.read(state, session),
+            pulls: self.pulls.read(state, session),
             steps: self.record.as_mut().map_or_else(Vec::new, |record| {
                 record.steps(std::time::SystemTime::now())
             }),
