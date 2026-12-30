@@ -1037,6 +1037,31 @@ async fn only_a_saved_hold_can_be_resumed_before_deleting_the_login() {
     assert_eq!(unheld.usage, acc.usage);
     let _ = rx.recv().await;
 
+    // [usage.actions] A late sign-in may update the display name, but its
+    // old pause and old reading have no effect. It cannot recreate a login.
+    let mut details = AccountRecord {
+        label: "Updated name".into(),
+        readiness: vapor_core::ranking::hold_readiness("old".into(), Some(2_000_000_000)),
+        usage: None,
+        supports_images: !acc.supports_images,
+        ..acc.clone()
+    };
+    let body = serde_json::to_string(&details).unwrap();
+    let (status, body) = http_request(addr, "PATCH", "/v1/accounts", Some(&body)).await;
+    assert_eq!(status, 200, "{body}");
+    let updated: AccountRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(updated.label, details.label);
+    assert_eq!(updated.readiness, unheld.readiness);
+    assert_eq!(updated.usage, unheld.usage);
+    assert_eq!(updated.supports_images, unheld.supports_images);
+    let _ = rx.recv().await;
+    details.id = AccountId("claude:gone".into());
+    let body = serde_json::to_string(&details).unwrap();
+    let (status, _) = http_request(addr, "PATCH", "/v1/accounts", Some(&body)).await;
+    assert_eq!(status, 409);
+    assert_eq!(state.snapshot().await.accounts.len(), 1);
+    assert!(rx.is_empty());
+
     // Acquire a lease on claude:a so active_sessions == 1.
     let lease_req = AcquireLeaseRequest {
         session_id: SessionId("sess-del".into()),

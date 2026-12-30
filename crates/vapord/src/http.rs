@@ -33,7 +33,7 @@ use vapor_providers::session_options::WithOptions;
 
 use crate::events_v2::{Guard, HostRule, record_harness_changed};
 use crate::logins::{By, ByThePerson, read_new};
-use crate::state::{DaemonState, DispatchError, FocusError, RemoveAccountStateError};
+use crate::state::{DaemonState, DispatchError, FocusError, LoginEdit, RemoveAccountStateError};
 use crate::tokens::Writer;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -174,7 +174,10 @@ fn scoped_router(
         crate::model_dispatch::routes(state.clone(), rule, auth_token.clone())
     };
     let mut login_changes = Router::new()
-        .route("/v1/accounts", post(upsert_account))
+        .route(
+            "/v1/accounts",
+            post(upsert_account).patch(update_login_details),
+        )
         .route("/v1/accounts/new", post(add_harness))
         .route("/v1/accounts/add", post(add_from_command))
         .route("/v1/accounts/import", post(import_accounts))
@@ -647,6 +650,20 @@ async fn upsert_account(
         .map(|(_, row)| row)
 }
 
+// [usage.actions] A sign-in can update a name or recover a folder after
+// Resume. It cannot recreate the login, its pause, or its previous reading.
+async fn update_login_details(
+    State(state): State<DaemonState>,
+    _: By,
+    Json(account): Json<AccountRecord>,
+) -> Result<Json<AccountRecord>, (StatusCode, String)> {
+    state
+        .save_login(account, LoginEdit::Details)
+        .await
+        .map(|(row, _)| Json(row))
+        .map_err(registration_error)
+}
+
 #[derive(Deserialize)]
 struct AddOptions {
     allocate: bool,
@@ -683,7 +700,7 @@ async fn save_login(
         state.account(&account.id).await.map(|row| row.readiness)
     };
     let (saved, added) = state
-        .save_login(account, allocate, relabel)
+        .save_login(account, LoginEdit::Save { allocate, relabel })
         .await
         .map_err(registration_error)?;
     let signed_out = |readiness: &AccountReadiness| {

@@ -1184,6 +1184,14 @@ impl Prompt {
             self.say(Tone::Dim, "Press Tab to choose a model or connection.", 0);
             return Did::Done;
         }
+        if choice.searches_openrouter() {
+            self.say(
+                Tone::Dim,
+                "Press Enter to search OpenRouter for a model.",
+                0,
+            );
+            return Did::Done;
+        }
         if !self.pick.differs(home) {
             let words = match self.pick.default_model(home) {
                 Some(model) if home.choices.personal.models.contains(&model) => {

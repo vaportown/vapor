@@ -145,6 +145,11 @@ fn local_host_id() -> HostId {
     HostId(local_hostname())
 }
 
+pub(crate) enum LoginEdit {
+    Save { allocate: bool, relabel: bool },
+    Details,
+}
+
 /// Error returned by [`DaemonState::remove_account`].
 #[derive(Debug)]
 pub enum RemoveAccountStateError {
@@ -2558,15 +2563,21 @@ impl DaemonState {
         account: AccountRecord,
         allocate: bool,
     ) -> io::Result<(AccountRecord, bool)> {
-        self.save_login(account, allocate, !allocate).await
+        self.save_login(
+            account,
+            LoginEdit::Save {
+                allocate,
+                relabel: !allocate,
+            },
+        )
+        .await
     }
 
     /// Returns the saved login and whether it was new, under the same write lock.
     pub(crate) async fn save_login(
         &self,
         mut account: AccountRecord,
-        allocate: bool,
-        relabel: bool,
+        edit: LoginEdit,
     ) -> io::Result<(AccountRecord, bool)> {
         use vapor_providers::onboarding::Addition;
         self.subscription_access()?;
@@ -2589,6 +2600,13 @@ impl DaemonState {
             let mut live = self.inner.ledger.clone().write_owned().await;
             let mut next = writing.as_ref().map(|_| live.clone());
             let ledger = next.as_mut().unwrap_or(&mut live);
+            let (allocate, relabel) = match edit {
+                LoginEdit::Save { allocate, relabel } => (allocate, relabel),
+                LoginEdit::Details => {
+                    vapor_providers::onboarding::keep_login_status(ledger, &mut account)?;
+                    (false, true)
+                }
+            };
             let known = !allocate && ledger.get_account(&account.id).is_some();
             let label = (allocate && relabel).then(|| account.label.clone());
             let (addition, mut added) = self.prepare_login(ledger, &mut account, allocate).await?;
@@ -6211,9 +6229,10 @@ mod tests {
         let id = account.id.clone();
         state.upsert_account(account).await.unwrap();
         let now = DaemonState::now_secs();
-        state
+        let mut paused = state
             .hold_account_until(&id, "maintenance".into(), Some(now + 120))
             .await
+            .unwrap()
             .unwrap();
         state
             .inner
@@ -6235,6 +6254,21 @@ mod tests {
         assert_eq!(
             state.unhold_account(&id).await.unwrap().unwrap().readiness,
             unheld.readiness
+        );
+        // [usage.actions] A renewal begun before Resume can update the name,
+        // but the session still has to wait for its own reset.
+        paused.label = "New name".into();
+        let updated = state
+            .save_login(paused, LoginEdit::Details)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(updated.label, "New name");
+        assert_eq!(updated.readiness, unheld.readiness);
+        let ledger = state.inner.ledger.read().await;
+        assert_eq!(
+            vapor_core::lease::session_limit_noted_at(ledger.get_account(&id).unwrap(), now),
+            Some(Some(now))
         );
     }
 

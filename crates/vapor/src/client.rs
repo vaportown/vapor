@@ -521,6 +521,11 @@ impl LocalPoolStore {
                 };
             }
         } else if matches!(edit, AccountEdit::SignIn)
+            && vapor_core::ranking::operator_hold(&account.readiness)
+        {
+            vapor_providers::onboarding::keep_login_status(&guard.ledger, &mut account)
+                .map_err(|err| err.to_string())?;
+        } else if matches!(edit, AccountEdit::SignIn)
             && let Some(live) = guard.ledger.get_account(&account.id)
             && vapor_providers::onboarding::keep_login_restriction(live, &account)
         {
@@ -1111,20 +1116,20 @@ impl VaporClient {
         changed_login(status, &reply)
     }
 
-    /// Saves a login (`POST /v1/accounts`).
+    /// Saves a login. Only the ledger knows whether an earlier pause still applies.
     pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
         vapor_providers::connections::allow_subscriptions()?;
-        // [usage.actions] A sign-in can echo a pause from an older snapshot.
-        // Only the ledger knows whether that pause is in effect when the save arrives.
-        let mut account = std::borrow::Cow::Borrowed(account);
-        if vapor_core::ranking::operator_hold(&account.readiness) {
-            account.to_mut().readiness = vapor_proto::AccountReadiness::Ready;
-        }
         if let Some(pool) = self.pool_file().await {
-            return pool.save_account(account.into_owned(), AccountEdit::SignIn);
+            return pool.save_account(account.clone(), AccountEdit::SignIn);
         }
-        let body = serde_json::to_vec(account.as_ref()).map_err(|e| e.to_string())?;
-        self.change_login("POST", "/v1/accounts", Some(&body), IO_TIMEOUT)
+        // [usage.actions] Never turn a paused snapshot into a Ready observation.
+        let method = if vapor_core::ranking::operator_hold(&account.readiness) {
+            "PATCH"
+        } else {
+            "POST"
+        };
+        let body = serde_json::to_vec(account).map_err(|e| e.to_string())?;
+        self.change_login(method, "/v1/accounts", Some(&body), IO_TIMEOUT)
             .await
     }
 
@@ -3408,6 +3413,39 @@ mod tests {
             store.upsert_account(row.clone()).unwrap();
             assert_eq!(store.unhold_account(&row.id).unwrap(), row);
             assert_eq!(store.snapshot().unwrap().accounts, [row]);
+        }
+    }
+
+    // [usage.actions] A paused login snapshot can outlive both the pause and
+    // the reading it showed. Saving the name must not restore either one.
+    #[tokio::test]
+    async fn a_late_sign_in_keeps_a_newer_sign_out_or_session_limit() {
+        for readiness in [
+            AccountReadiness::SignedOut,
+            AccountReadiness::Limited {
+                resets_at_secs: Some(now_secs() + 3600),
+                reason: vapor_core::ranking::LIMIT_SEEN.into(),
+            },
+        ] {
+            let store = LocalPoolStore::in_memory();
+            let mut row = sample_account("codex:work");
+            row.provider = ProviderKind::Codex;
+            row.readiness = readiness.clone();
+            store.upsert_account(row.clone()).unwrap();
+            let mut paused = store
+                .hold_account_until(&row.id, "travel".into(), Some(now_secs() + 120))
+                .unwrap();
+            let client = VaporClient::standalone(store);
+            assert_eq!(
+                client.unhold_account(&row.id).await.unwrap().readiness,
+                readiness
+            );
+            paused.label = "New name".into();
+            paused.supports_images = !row.supports_images;
+            let saved = client.upsert_account(&paused).await.unwrap();
+            assert_eq!(saved.readiness, readiness);
+            assert_eq!(saved.label, paused.label);
+            assert_eq!(saved.supports_images, row.supports_images);
         }
     }
 
