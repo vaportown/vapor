@@ -1285,7 +1285,7 @@ pub fn name_models(home: &mut Home) {
     models.push(local);
     for model in models {
         let name = match model.family {
-            Family::Kimi => "Kimi K3",
+            Family::Kimi => "Kimi K3.1 Pro",
             Family::Glm => "GLM 5.4",
             Family::Mistral => "Mistral 5 Flash",
             Family::OpenRouter => "Search OpenRouter",

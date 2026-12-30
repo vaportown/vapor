@@ -1,7 +1,9 @@
 On macOS or Linux, run vapor opencode for guided setup.
 Choose l for local Ollama or o for OpenRouter.
 OpenRouter bills per request.
-OpenCode starts in auto mode by default, honoring Vapor's approval, continuation, and weekly allowance settings. These sessions run outside the subscription pool.
+OpenCode follows your approval, continuation, and weekly allowance settings.
+Muse Glimmer 1.5 and OpenRouter models outside the suggestions ask before using tools unless you choose --auto.
+These sessions run outside the subscription pool.
   status       Check installation and OpenRouter setup offline, with --json
   setup local  Let the person choose an Ollama model in a separate terminal
   setup        Install OpenCode and offer OpenRouter sign-in
@@ -9,7 +11,8 @@ OpenCode starts in auto mode by default, honoring Vapor's approval, continuation
   setup --json         Request the source chooser from a local app
   setup local --json   Request the Ollama terminal from a local app
   setup auto --json    Request the paid OpenRouter terminal from a local app
-  models [QUERY] Search OpenRouter models (defaults: ZDR, <=$15/M out, active traffic/benchmarks)
+  models [QUERY] List suggestions or search OpenRouter by price, activity, and benchmark
+  A full ID skips those defaults. ZDR and filters you set apply to exact matches.
   models effort:high  Find models that list high effort on OpenRouter
   models persistent   Find models that list persistent mode
   These filters show OpenRouter capabilities. They leave OpenCode settings alone.

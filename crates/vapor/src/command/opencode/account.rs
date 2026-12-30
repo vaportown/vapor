@@ -199,6 +199,9 @@ fn write_models(
         result.matches.len(),
         if result.matches.len() == 1 { "" } else { "es" }
     )?;
+    if let Some(notice) = result.exact_notice {
+        writeln!(output, "{notice}")?;
+    }
     for item in &result.matches {
         writeln!(
             output,
@@ -248,8 +251,8 @@ pub(super) fn choose_model(
     let mut offset = 0usize;
 
     loop {
-        let (items, hidden): (Vec<RankedOffer<'_>>, usize) = if !searching && query.is_empty() {
-            (curated.clone(), 0)
+        let (items, hidden, notice) = if !searching && query.is_empty() {
+            (curated.clone(), 0, None)
         } else {
             let filter = SearchFilter {
                 query: (!query.is_empty()).then(|| query.clone()),
@@ -258,7 +261,7 @@ pub(super) fn choose_model(
                 ..SearchFilter::default()
             };
             let res = filter.search(catalog, signals);
-            (res.matches, res.hidden_by_defaults)
+            (res.matches, res.hidden_by_defaults, res.exact_notice)
         };
 
         let end = (offset + PAGE).min(items.len());
@@ -293,6 +296,9 @@ pub(super) fn choose_model(
                 end,
                 items.len()
             );
+        }
+        if let Some(notice) = notice {
+            eprintln!("{notice}");
         }
         if visible.is_empty() {
             eprintln!("No matches. {SEARCH}");
@@ -534,6 +540,7 @@ impl openrouter::Catalog for Models {
         openrouter::Matches {
             models,
             hidden: results.hidden_by_defaults,
+            exact_notice: results.exact_notice,
         }
     }
 }

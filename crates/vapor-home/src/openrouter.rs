@@ -23,6 +23,7 @@ pub trait Catalog: std::fmt::Debug + Send + Sync {
 pub struct Matches {
     pub models: Vec<Model>,
     pub hidden: usize,
+    pub exact_notice: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -203,6 +204,9 @@ impl Search {
             keys.insert(0, Piece::new(Tone::Dim, arrows));
         }
         lines.push(Line::heading(LIST, label).right(keys));
+        if let Some(notice) = self.found.exact_notice {
+            lines.extend(Line::flow(LIST, Tone::Dim, notice, width));
+        }
         if models.is_empty() {
             let why = if self.field.text().len() > 256 {
                 "Shorten the search."

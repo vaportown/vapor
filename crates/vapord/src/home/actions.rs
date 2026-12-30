@@ -425,11 +425,17 @@ pub(crate) async fn open(state: &DaemonState, session: String, from: Option<Stri
             super::sessions::family(task.model.as_deref().unwrap_or_default(), client)
                 .unwrap_or_else(|| vapor_core::choice::first_model(&models::choices(state), client))
         });
+        // [sessions.reopen] A family shortcut can move. Return a paid draft
+        // with its exact model and require a fresh review before starting it.
+        let pinned = saved_options(&task)
+            .and_then(|options| options["model"].as_str())
+            .or_else(|| wanted.as_ref()?.release.as_deref());
+        let (family, openrouter_model) = match (Cost::for_family(family), pinned) {
+            (Cost::PerRequest, Some(id)) => (Family::OpenRouter, id.to_owned().try_into().ok()),
+            _ => (family, None),
+        };
         let choice = Choice {
-            openrouter_model: wanted
-                .as_ref()
-                .filter(|s| s.family == Family::OpenRouter)
-                .and_then(|s| s.release.clone()?.try_into().ok()),
+            openrouter_model,
             target: Target::Model(family),
             effort: wanted.as_ref().and_then(Started::choice_effort),
             ultra: wanted.is_some_and(|s| s.ultra == Some(true)),

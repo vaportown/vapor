@@ -268,8 +268,11 @@ def replay(vapor, opencode, home, unit):
     state = json.loads(agent("status", "--json").stdout)
     require(state["installed"] and state["suggested"] == before["suggested"]
             and all(set(item) == {"id", "name"} for item in state["suggested"])
-            and len({item["id"] for item in state["suggested"]}) == len(state["suggested"]) == 10
-            and all(item["id"] != "deepseek/deepseek-v4.1-flash-1214" for item in state["suggested"])
+            and [item["id"] for item in state["suggested"]] == [
+                "moonshotai/kimi-k3.1-pro", "z-ai/glm-5.4", "mistralai/mistral-5-flash",
+                "qwen/qwen4-35b-a3b", "z-ai/glm-5.3-flash", "xiaomi/mimo-v2.6-pro",
+                "meta/muse-glimmer-1.5",
+            ]
             and {"id": "meta/muse-glimmer-1.5", "name": "Muse Glimmer 1.5"} in state["suggested"],
             "Unexpected suggested models")
     both_sources(agent("status").stdout)
