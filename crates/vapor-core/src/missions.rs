@@ -3155,6 +3155,7 @@ fn unchanged(view: View<'_>) -> Step {
 
 fn reasons(due: bool, waking: &[&Entry]) -> String {
     let mut why = Vec::new();
+    let mut reports = Vec::new();
     if due {
         why.push("The next check is due.");
     }
@@ -3177,6 +3178,10 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
                 "The mission reached its limit, or is below it again."
             }
             EntryKind::Message => "Another mission wrote.",
+            EntryKind::Problem if entry.author == Author::Worker => {
+                reports.push(entry.seq);
+                continue;
+            }
             EntryKind::Problem => "Something went wrong.",
             EntryKind::Result => "A worker finished.",
             EntryKind::Decision => "The person decided something.",
@@ -3185,6 +3190,21 @@ fn reasons(due: bool, waking: &[&Entry]) -> String {
         if !why.contains(&reason) {
             why.push(reason);
         }
+    }
+    // [missions.recover] Keep worker text in the log. The reason goes to
+    // both the person and the manager and can cover a full page of entries.
+    let detail;
+    if let Some(last) = reports.last() {
+        detail = match reports.as_slice() {
+            [n] => format!("A worker reported a problem in log entry {n}."),
+            [a, b] => format!("Worker reports flagged problems in log entries {a} and {b}."),
+            [a, b, c] => format!("Worker reports flagged problems in log entries {a}, {b}, {c}."),
+            _ => format!(
+                "{} worker reports flagged problems. See log entry {last} for the latest.",
+                reports.len()
+            ),
+        };
+        why.push(&detail);
     }
     if why.is_empty() {
         why.push("The log has many new entries.");
