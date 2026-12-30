@@ -88,7 +88,7 @@ fn view(sha: &str) -> PrView {
         labels: Vec::new(),
         auto_merge: false,
         in_merge_queue: false,
-        conflicting: false,
+        conflicting: Some(false),
         action_required: Some(false),
         review: None,
     }
@@ -1018,7 +1018,7 @@ async fn a_rerun_wakes_the_original_watcher_after_a_restart() {
     // The base branch changes before the session can read the result.
     world
         .forge
-        .set(|a| a.pr.as_mut().unwrap().conflicting = true);
+        .set(|a| a.pr.as_mut().unwrap().conflicting = Some(true));
     world.tick().await;
     let (key, text) = world.claim("w1").await.expect("rerun passed");
     assert!(
@@ -1094,6 +1094,124 @@ async fn a_request_for_action_waits_while_its_check_runs_again() {
         text.starts_with("The check DCO asks for action on "),
         "{text}"
     );
+}
+
+// [land.commit] GitHub works out again whether a branch merges each time its base moves. A
+// session that is free just then reads of the conflict once GitHub confirms it, and never if
+// the branch merges.
+#[tokio::test]
+async fn a_conflict_line_waits_until_github_answers_again() {
+    for merges in [false, true] {
+        let mut world = World::new("unsettled-conflict").await;
+        let record = world.session("w1").await;
+        world.land("w1").await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        for conflicting in [Some(true), None, None] {
+            world
+                .forge
+                .set(|a| a.pr.as_mut().unwrap().conflicting = conflicting);
+            world.tick().await;
+        }
+        assert_eq!(world.claim("w1").await, None);
+        let detail = "has merge conflicts".to_owned();
+        assert_eq!(world.phase(&record), (LandingPhase::Checking, detail));
+        assert!(world.forge.merges().is_empty());
+
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().conflicting = Some(!merges));
+        world.tick().await;
+        let line = world.claim("w1").await;
+        if merges {
+            assert_eq!(line, None);
+            assert_eq!(world.forge.merges(), [(REPO.into(), PR, SHA_A.into())]);
+        } else {
+            let (_, text) = line.expect("the branch conflicts");
+            assert!(text.contains("has merge conflicts"), "{text}");
+            assert!(world.forge.merges().is_empty());
+        }
+    }
+}
+
+// [land.commit] GitHub's merge queue can take the pull request before a session reads that
+// it conflicted. The session reads that line only if the branch conflicts afterwards too.
+#[tokio::test]
+async fn a_conflict_line_waits_while_a_merge_queue_holds_the_pull_request() {
+    for (base, conflicts) in [("main", true), ("main", false), ("release", true)] {
+        let mut world = World::new("queued-conflict").await;
+        world.session("w1").await;
+        world.land("w1").await;
+        world.review("w1", SHA_A, "main").await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        world.tick().await;
+        assert_eq!(world.forge.merges().len(), 1);
+        let answer = |world: &World, queued, conflicting| {
+            world.forge.set(|a| {
+                let pr = a.pr.as_mut().unwrap();
+                pr.base_ref = base.into();
+                (pr.in_merge_queue, pr.conflicting) = (queued, Some(conflicting));
+            });
+        };
+        let conflict = async |world: &World| {
+            let mut told = false;
+            while let Some((key, text)) = world.claim("w1").await {
+                world.settle("w1", &key, "sent").await;
+                told |= text.contains("has merge conflicts");
+            }
+            told
+        };
+        world
+            .forge
+            .set(|a| a.pr.as_mut().unwrap().conflicting = Some(true));
+        world.tick().await;
+
+        // Vapor withdraws its request, because the session only watches or the base moved.
+        // The poll that finds a new base does no more than that.
+        answer(&world, true, false);
+        if base == "main" {
+            world.register("w1", false).await;
+        }
+        world.tick().await;
+        for _ in 0..3 {
+            world.tick().await;
+            assert!(!conflict(&world).await, "{base}");
+        }
+
+        answer(&world, false, conflicts);
+        world.tick().await;
+        world.tick().await;
+        assert_eq!(conflict(&world).await, conflicts, "{base}");
+    }
+}
+
+// [land.commit] Without a failed check, a poll reads the pull request twice. The base can
+// move in between, and GitHub then has no answer yet for the second read.
+#[tokio::test]
+async fn a_conflict_that_either_read_of_a_poll_reports_stops_the_merge() {
+    let (yes, no) = (Some(true), Some(false));
+    for (first, second, conflicts) in [
+        (yes, None, true),
+        (None, yes, true),
+        (no, yes, true),
+        (yes, no, false),
+        (no, None, false),
+    ] {
+        let mut world = World::new("conflict-between-reads").await;
+        world.session("w1").await;
+        world.land("w1").await;
+        world.forge.head(SHA_A, Bucket::Pass);
+        world.forge.set(|a| {
+            a.pr.as_mut().unwrap().conflicting = first;
+            a.pr_again = Some(PrView {
+                conflicting: second,
+                ..view(SHA_A)
+            });
+        });
+        world.tick().await;
+        let asked = usize::from(!conflicts);
+        assert_eq!(world.forge.merges().len(), asked, "{first:?} {second:?}");
+        assert_eq!(world.claim("w1").await.is_some(), conflicts);
+    }
 }
 
 // [land.commit] A maintainer can leave an approval open for days. A session that was busy
@@ -3823,7 +3941,7 @@ async fn only_the_newest_line_of_a_landing_is_typed() {
     assert_eq!(key, format!("landing/{id}/advisory_failed"));
     assert!(
         text.starts_with(
-            "Pull request vaportown/vapor#84 merged, and the check Required failed after the merge"
+            "Pull request vaportown/vapor#84 merged, and the check Required failed on its merged commit aaaaaaa. "
         ),
         "{text}"
     );

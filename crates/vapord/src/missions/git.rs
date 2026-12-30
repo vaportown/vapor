@@ -114,8 +114,20 @@ pub(super) fn copy_with_check(
 
 /// Count the whole tree even if the mission starts in a subdirectory. Git
 /// reports a dash for a submodule. The checkout doesn't populate submodules.
+/// A sparse checkout counts in full too. Git before 2.36 writes every file to
+/// the new worktree. A later one writes only the selected files, so the sum is
+/// the most that the checkout can need.
 pub(super) fn checkout_bytes(folder: &Path, commit: &str) -> Option<u64> {
-    let list = |how| quick(folder, &["ls-tree", "-r", "--full-tree", how, commit]).ok();
+    tree_bytes(commit, |args, limit| git(folder, args, limit))
+}
+
+/// Give the listing as long as the checkout. An older Git fetches each file
+/// that a partial clone lacks to measure it, one after the other.
+fn tree_bytes(
+    commit: &str,
+    git: impl Fn(&[&str], Duration) -> Result<String, String>,
+) -> Option<u64> {
+    let list = |how| git(&["ls-tree", "-r", "--full-tree", how, commit], CHECKOUT).ok();
     // Git before 2.36 has no `--format`, and a file that a partial clone hasn't
     // fetched ends it. The long listing marks that file as BAD and goes on.
     let sizes = list("--format=%(objectsize)").or_else(|| list("--long"))?;
@@ -609,6 +621,22 @@ mod tests {
         // An older Git fetches the file to measure it.
         let bytes = checkout_bytes(&dir.path().join("part"), "HEAD");
         assert!(matches!(bytes, Some(1024 | 1028)), "{bytes:?}");
+    }
+
+    // [shepherd.disk] The listing gets the time that the checkout gets.
+    #[test]
+    fn a_listing_can_take_as_long_as_the_checkout() {
+        let blob = "100644 blob 5626abf0f72e58d7a153368ba57db4c673c0e171";
+        let long = format!("{blob}    1024\tasset\n{blob}       4\tweb/a.txt");
+        for (short, needs) in [(true, 30), (false, 30), (true, 299), (false, 299)] {
+            let git = |args: &[&str], limit: Duration| match args {
+                _ if limit < Duration::from_secs(needs) => Err("git ls-tree: timed out".into()),
+                [.., "--format=%(objectsize)", "HEAD"] if short => Ok("1024\n4".to_owned()),
+                [.., "--long", "HEAD"] if !short => Ok(long.clone()),
+                _ => Err("git ls-tree: usage".into()),
+            };
+            assert_eq!(tree_bytes("HEAD", git), Some(1028), "{short} {needs}");
+        }
     }
 
     #[test]
