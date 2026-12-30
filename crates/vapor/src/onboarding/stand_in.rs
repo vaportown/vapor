@@ -108,18 +108,20 @@ echo "opened $1" >> "$HOME/calls"
 "#;
 
 /// `launchctl` and `systemctl`. The service is the process in `service-pid`, if there is one. A
-/// restart puts the new daemon in the place of an `old` one.
+/// restart puts the new daemon in the place of an `old` one, and so does the daemon itself when
+/// it is asked. launchd counts the programs in its process.
 const SERVICE: &str = r#"
 echo "service: $*" >> "$HOME/calls"
 pid=$(cat "$HOME/service-pid" 2> /dev/null)
 case "$*" in
 "print "*)
     [ -n "$pid" ] || { echo 'Could not find service "town.vapor.vapord"' >&2; exit 113; }
-    printf 'service = {\n\tstate = running\n\tpid = %s\n}\n' "$pid" ;;
+    if [ -f "$HOME/old" ]; then execs=1; else execs=2; fi
+    printf 'service = {\n\tstate = running\n\tpid = %s\n\texecs = %s\n}\n' "$pid" "$execs" ;;
 "--user show "*)
     if [ -n "$pid" ]; then printf 'LoadState=loaded\nActiveState=active\nMainPID=%s\n' "$pid"
     else printf 'LoadState=not-found\nActiveState=inactive\nMainPID=0\n'; fi ;;
-"kickstart -k "* | "--user restart "*) rm "$HOME/old" ;;
+"kickstart -k "* | "--user restart "* | "kill SIGUSR2 "*) rm "$HOME/old" ;;
 *) exit 9 ;;
 esac
 "#;

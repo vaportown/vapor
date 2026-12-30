@@ -148,90 +148,154 @@ fn print_help() {
     );
 }
 
-/// The signals that stop the daemon. Each handler is registered when this is called,
-/// before the daemon serves anything, so a SIGTERM that arrives as soon as the socket
-/// answers reaches the shutdown path instead of the default action, which kills the
-/// process before it persists and removes its socket. The returned future ends at the
+/// The signals that stop the daemon or start it again. Each handler is registered when its
+/// function is called, before the daemon serves anything, so a SIGTERM that arrives as soon
+/// as the socket answers reaches the shutdown path instead of the default action, which kills
+/// the process before it persists and removes its socket. The returned future ends at the
 /// first signal.
 #[cfg(unix)]
 mod shutdown {
+    use std::future::Future;
     use tokio::signal::unix::{SignalKind, signal};
 
-    pub(super) fn signals() -> impl std::future::Future<Output = ()> + Send {
-        let mut terminate = signal(SignalKind::terminate()).ok();
-        let mut interrupt = signal(SignalKind::interrupt()).ok();
+    fn arrives(kind: SignalKind) -> impl Future<Output = ()> + Send {
+        let mut heard = signal(kind).ok();
         async move {
-            let terminated = async {
-                match terminate.as_mut() {
-                    Some(sig) => drop(sig.recv().await),
-                    None => std::future::pending().await,
-                }
-            };
-            let interrupted = async {
-                match interrupt.as_mut() {
-                    Some(sig) => drop(sig.recv().await),
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                _ = terminated => {}
-                _ = interrupted => {}
+            match heard.as_mut() {
+                Some(signal) => drop(signal.recv().await),
+                None => std::future::pending().await,
             }
         }
     }
 
+    pub(super) fn stop() -> impl Future<Output = ()> + Send {
+        let terminated = arrives(SignalKind::terminate());
+        let interrupted = arrives(SignalKind::interrupt());
+        async move {
+            tokio::select! {
+                () = terminated => {}
+                () = interrupted => {}
+            }
+        }
+    }
+
+    /// SIGUSR2 asks the daemon to start its command again in its own place:
+    /// [`vapor_events::RESTART_IN_PLACE_FEATURE`]. A closing terminal sends SIGHUP, also to a
+    /// daemon that somebody started there by hand.
+    pub(super) fn start_again() -> impl Future<Output = ()> + Send {
+        arrives(SignalKind::user_defined2())
+    }
+
     #[cfg(test)]
     mod tests {
-        /// A SIGTERM raised right after the call, before the future is first polled,
-        /// still ends the future: the handler was in place. Run in a child copy of the
-        /// test binary, since without a handler the signal ends the process.
+        use crate::update::{RESTART_EXIT, SUPERVISOR_ENV, SYSTEMD_MAIN_ENV};
+        use nix::sys::signal::{Signal, raise};
+
+        const CHILD: &str = "VAPORD_SHUTDOWN_SIGNAL_CHILD";
+
+        /// A signal raised right after the calls, before a future is first polled, still
+        /// ends its own future: the handler was in place. Run in a child copy of the test
+        /// binary, since without a handler the signal ends the process, or is ignored, as
+        /// SIGUSR2 by a daemon that started in the place of another.
         #[test]
         #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
-        fn a_sigterm_right_after_registration_reaches_the_shutdown_path() {
-            const CHILD: &str = "VAPORD_SHUTDOWN_SIGNAL_CHILD";
-            const NAME: &str = "command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path";
-            if std::env::var_os(CHILD).is_some() {
+        fn a_signal_right_after_registration_reaches_the_shutdown_path() {
+            const NAME: &str = "command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path";
+            if let Ok(signal) = std::env::var(CHILD) {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap();
-                let ended = runtime.block_on(async {
-                    let stop = super::signals();
-                    nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
-                    tokio::time::timeout(std::time::Duration::from_secs(5), stop)
-                        .await
-                        .is_ok()
+                let heard = runtime.block_on(async {
+                    let (stop, start_again) = (super::stop(), super::start_again());
+                    raise(signal.parse::<Signal>().unwrap()).unwrap();
+                    tokio::select! {
+                        () = stop => 42,
+                        () = start_again => 43,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => 1,
+                    }
                 });
-                std::process::exit(if ended { 42 } else { 1 });
+                std::process::exit(heard);
             }
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--include-ignored", "--test-threads=1"])
-                .env(CHILD, "1")
-                .stdin(std::process::Stdio::null())
-                .output()
-                .unwrap();
-            assert_eq!(
-                out.status.code(),
-                Some(42),
-                "{:?}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            );
+            for (signal, heard) in [("SIGTERM", 42), ("SIGINT", 42), ("SIGUSR2", 43)] {
+                let out = std::process::Command::new("/bin/sh")
+                    .args(["-c", "trap '' USR2; exec \"$0\" \"$@\""])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME, "--include-ignored", "--test-threads=1"])
+                    .env(CHILD, signal)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .unwrap();
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(heard), "{signal}: {said}");
+            }
+        }
+
+        // [screen.restart]
+        /// Whoever stops a daemon while it ends its work to start again doesn't want the next
+        /// one. The last look finds a stop that came before it. A later one ends the process.
+        #[test]
+        #[ignore = "after the timed run: re-runs this binary as a child (scripts/long-tests.sh)"]
+        fn a_stop_in_the_last_moments_of_a_restart_ends_the_daemon() {
+            const NAME: &str =
+                "command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon";
+            const LATER: &str = "nobody stopped it so far";
+            if let Ok(part) = std::env::var(CHILD) {
+                let late = part.starts_with("late ");
+                let signal: Signal = part.trim_start_matches("late ").parse().unwrap();
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                let stopped = runtime.block_on(async {
+                    let stop = super::stop();
+                    if !late {
+                        raise(signal).unwrap();
+                    }
+                    crate::command::stopped_meanwhile(stop).await
+                });
+                if late && !stopped {
+                    println!("{LATER}");
+                    raise(signal).unwrap();
+                }
+                std::process::exit(if stopped && !late { 42 } else { 1 });
+            }
+            let late = i32::from(RESTART_EXIT);
+            for signal in ["SIGTERM", "SIGINT"] {
+                for (part, manager, code) in [
+                    (signal.to_owned(), "", 42),
+                    (format!("late {signal}"), "", 0),
+                    (format!("late {signal}"), "systemd", late),
+                ] {
+                    let out = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", NAME, "--include-ignored", "--nocapture"])
+                        .env(CHILD, &part)
+                        .env(SUPERVISOR_ENV, manager)
+                        .env_remove(SYSTEMD_MAIN_ENV)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .unwrap();
+                    let said = String::from_utf8_lossy(&out.stdout);
+                    assert_eq!(out.status.code(), Some(code), "{part}: {said}");
+                    assert_eq!(said.contains(LATER), code != 42, "{part}: {said}");
+                }
+            }
         }
     }
 }
 
 #[cfg(not(unix))]
 mod shutdown {
-    pub(super) fn signals() -> impl std::future::Future<Output = ()> + Send {
+    pub(super) fn stop() -> impl std::future::Future<Output = ()> + Send {
         async {
             let _ = tokio::signal::ctrl_c().await;
         }
     }
+
+    pub(super) fn start_again() -> impl std::future::Future<Output = ()> + Send {
+        std::future::pending()
+    }
 }
 
-/// Serves until a stop signal (`Ok(false)`) or until the daemon should restart into an
-/// installed release (`Ok(true)`).
+/// Serves until a stop signal (`Ok(false)`) or until the daemon should start its command
+/// again, which can lead to another release by then (`Ok(true)`).
 async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -267,7 +331,8 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     }
 
     // Before anything is bound or served: see `shutdown`.
-    let stop = shutdown::signals();
+    let mut stop = std::pin::pin!(shutdown::stop());
+    let start_again = shutdown::start_again();
 
     // Up to 0.7.84, a daemon doesn't take the lock on its database. While one runs at this
     // address, the start ends here, before it opens that database.
@@ -466,7 +531,8 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
     let restart = Arc::new(tokio::sync::Notify::new());
     let updates = crate::update::spawn(state.clone(), restart.clone(), shutdown_rx.clone());
     let restarting = tokio::select! {
-        () = stop => false,
+        () = &mut stop => false,
+        () = start_again => true,
         () = restart.notified() => true,
     };
     eprintln!("vapord shutting down...");
@@ -538,9 +604,18 @@ async fn run(mut cfg: CliConfig) -> Result<bool, String> {
         let _ = bridge.await;
     }
 
-    // Threads that still run may write. The system gives the lock back when the process ends.
+    // Threads that still run may write. The system gives the lock back when the process ends
+    // or becomes the next daemon.
     std::mem::forget(profile);
-    Ok(restarting)
+    Ok(restarting && !stopped_meanwhile(stop).await)
+}
+
+/// Whether someone stopped the daemon, as `vapor daemon stop` does, while it ended its work to
+/// start again. This is the last look: a stop that comes later ends the process itself.
+async fn stopped_meanwhile(stop: impl Future<Output = ()>) -> bool {
+    crate::update::end_when_stopped();
+    let moment = Duration::from_millis(1);
+    tokio::time::timeout(moment, stop).await.is_ok()
 }
 
 /// Until the next daemon starts, every session is without one. So this one doesn't wait for
@@ -551,41 +626,43 @@ const THREADS_END: Duration = Duration::from_secs(2);
 
 pub fn run_from_env() -> ExitCode {
     let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-    let code = runtime.block_on(run_to_end());
+    let ended = runtime.block_on(run_to_end());
     runtime.shutdown_timeout(THREADS_END);
-    code
+    ended.unwrap_or_else(crate::update::restart_process)
 }
 
-async fn run_to_end() -> ExitCode {
+/// The status to exit with, or none when the daemon should start its command again.
+async fn run_to_end() -> Option<ExitCode> {
     let cfg = match parse_args(std::env::args().skip(1)) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("error: {err}\nRun `vapord --help` for usage.");
-            return ExitCode::from(2);
+            return Some(ExitCode::from(2));
         }
     };
 
     if cfg.show_help {
         print_help();
-        return ExitCode::SUCCESS;
+        return Some(ExitCode::SUCCESS);
     }
 
     if cfg.show_version {
         println!("vapord {VERSION}");
-        return ExitCode::SUCCESS;
+        return Some(ExitCode::SUCCESS);
     }
 
+    vapor_os::process::clear_inherited();
     crate::telemetry::init();
     let outcome = run(cfg).await;
-    if !matches!(outcome, Ok(true)) {
-        crate::update::forget_start();
+    if outcome == Ok(true) {
+        return None;
     }
-    match outcome {
-        Ok(false) => crate::update::stopped_by_signal(),
-        Ok(true) => crate::update::restart_process(),
+    crate::update::forget_start();
+    Some(match outcome {
+        Ok(_) => crate::update::stopped_by_signal(),
         Err(err) => {
             eprintln!("vapord: {err}");
             ExitCode::FAILURE
         }
-    }
+    })
 }
