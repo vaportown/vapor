@@ -11,53 +11,78 @@ use vapor_proto::home::{Live, PullState, Secs};
 use vapor_proto::{LANDING_FACET, LandingPhase};
 use vapor_store::landings::LandingRow;
 
-/// How long a merged or closed one shows. After that, the session's summary says more.
+/// How long a result shows once the session has moved on.
 const AFTER: Secs = 60 * 60;
 /// The most of a session's landings that are looked at, the newest ones.
 const MOST: usize = 20;
 
-/// The pull request of one session. The store is read only after a landing took a step.
+/// One session's watches. Read the store only after a landing took a step.
 #[derive(Default)]
 pub(in crate::home) struct Pulls {
     /// What the session's record carries. Without it, no landing ever named the session.
     facet: Option<Value>,
     step: u64,
-    pull: Option<Pull>,
+    pulls: Vec<Pull>,
 }
 
 impl Pulls {
-    pub(in crate::home) fn read(&mut self, state: &DaemonState, session: &str) -> Option<Pull> {
+    pub(in crate::home) fn read(&mut self, state: &DaemonState, session: &str) -> Vec<Pull> {
         // Before the store, so that a step during the read brings it back here.
         let step = state.landing_notes().steps();
-        let facet =
-            state.with_tasks(|tasks| tasks.by_id(session)?.facets.get(LANDING_FACET).cloned());
-        let facet = facet.flatten();
-        if facet.is_none() {
+        let Some((facet, idle_since)) = state
+            .with_tasks(|tasks| {
+                let task = tasks.by_id(session)?;
+                let facet = task.facets.get(LANDING_FACET)?.clone();
+                let idle = (task.state == vapor_proto::TaskState::Idle)
+                    .then(|| crate::tasks::state_since(task));
+                Some((facet, idle))
+            })
+            .flatten()
+        else {
             *self = Self::default();
-        } else if step != self.step || facet != self.facet {
-            self.pull = stored(state, session);
-            (self.step, self.facet) = (step, facet);
+            return Vec::new();
+        };
+        if step != self.step || self.facet.as_ref() != Some(&facet) {
+            self.pulls = stored(state, session).unwrap_or_default();
+            (self.step, self.facet) = (step, Some(facet));
         }
-        self.pull
+        // [sessions.live] A settled answer can be older than the result.
+        // Reconsider on every read, even when the landing has stopped polling.
+        if let Some(since) = idle_since
+            && self.pulls.first().is_some_and(|p| p.ended.is_some())
+        {
+            return self
+                .pulls
+                .iter()
+                .take_while(|pull| pull.ended.is_some_and(|at| at >= since))
+                .cloned()
+                .map(|pull| Pull { keep: true, ..pull })
+                .collect();
+        }
+        self.pulls.first().cloned().into_iter().collect()
     }
 }
 
-/// The one that says most: one that goes on before one that ended, and then the newest.
-fn stored(state: &DaemonState, session: &str) -> Option<Pull> {
+/// Running watches first, then the most recent results. The session summary
+/// lists all running watches while the live line follows the newest one.
+fn stored(state: &DaemonState, session: &str) -> Option<Vec<Pull>> {
     let store = state.vapor_store().ok()?;
     let rows = store.landings_of(&state.host_id().0, session, MOST).ok()?;
-    let pulls = rows.iter().rev().filter_map(Pull::of);
-    pulls.max_by_key(|pull| pull.ended.unwrap_or(Secs::MAX))
+    let mut pulls: Vec<_> = rows.iter().filter_map(Pull::of).collect();
+    pulls.sort_by_key(|pull| pull.ended.map(std::cmp::Reverse));
+    Some(pulls)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(in crate::home) struct Pull {
+    repo: Option<String>,
     number: u64,
     state: PullState,
     passed: u32,
     checks: u32,
     /// When it was merged or closed.
     ended: Option<Secs>,
+    keep: bool,
 }
 
 /// The parts of a landing's stored state that a line needs.
@@ -100,7 +125,9 @@ pub(in crate::home) fn landing_line(row: &vapor_store::landings::SessionLanding)
         _ if detail == "draft" => "draft".into(),
         _ if detail.starts_with("has merge conflicts") => "merge conflicts".into(),
         _ if detail.contains("review") => "waiting for review".into(),
-        _ if detail == "the merge could not be queued" => "merge refused".into(),
+        _ if detail == vapor_core::landing::MERGE_REFUSED => "merge refused".into(),
+        _ if detail == vapor_core::landing::MERGE_MISSING => "merge request missing".into(),
+        _ if detail == vapor_core::landing::MERGE_RECHECK => "rechecking merge".into(),
         _ if checks.checks_total > checks.checks_passed => format!(
             "{}/{} checks passed",
             checks.checks_passed, checks.checks_total
@@ -138,17 +165,24 @@ impl Pull {
             LandingPhase::Abandoned => return None,
         };
         Some(Self {
+            repo: (ended.is_some() && vapor_core::landing::valid_repo(&row.repo))
+                .then(|| row.repo.clone()),
             number: row.pr,
             state,
             passed: checks.checks_passed,
             checks: checks.checks_total,
             ended,
+            keep: false,
         })
     }
 
-    pub(super) fn live(self, clock: Secs) -> Option<Live> {
-        let shows = self.ended.is_none_or(|ended| clock < ended + AFTER);
-        shows.then_some(Live::Pull {
+    pub(super) fn live(&self, clock: Secs) -> Option<Live> {
+        let shows = self.keep
+            || self
+                .ended
+                .is_none_or(|ended| clock < ended.saturating_add(AFTER));
+        shows.then(|| Live::Pull {
+            repo: self.repo.clone(),
             number: self.number,
             state: self.state,
             passed: self.passed,

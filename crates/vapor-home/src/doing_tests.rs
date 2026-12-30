@@ -34,11 +34,20 @@ fn shown(live: Vec<Live>, width: u16) -> String {
 
 // [sessions.live]
 #[test]
+fn a_result_names_its_repository_only_when_known() {
+    assert_eq!(pull_label(Some("demo/api"), 7), "demo/api#7");
+    assert_eq!(pull_label(Some("demo/\nwrong"), 7), "PR #7");
+    assert_eq!(pull_label(None, 7), "PR #7");
+}
+
+// [sessions.live]
+#[test]
 fn a_pull_request_with_conflicts_stands_out() {
     let mut home = sample::busy();
     let session = home.sessions[0].clone();
     let mut row = |state, width| {
         let pull = Live::Pull {
+            repo: None,
             number: 418,
             state,
             passed: 2,
@@ -70,6 +79,7 @@ fn the_least_important_words_go_first_and_no_word_is_cut_in_the_middle() {
             of: 8,
         };
         let pull = Live::Pull {
+            repo: None,
             number: 418,
             state: PullState::Checking,
             passed: 2,

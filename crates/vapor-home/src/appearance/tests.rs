@@ -111,6 +111,7 @@ fn checks(passed: u32, checks: u32) -> Now {
     Now {
         id: "s2".into(),
         live: vec![Live::Pull {
+            repo: None,
             number: 418,
             state: PullState::Checking,
             passed,
@@ -154,6 +155,7 @@ fn only_unambiguous_valid_values_get_a_label() {
     home.live.clear();
     let good = checks(2, 7);
     let bad = |number, state, passed, checks| Live::Pull {
+        repo: None,
         number,
         state,
         passed,

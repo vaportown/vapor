@@ -1408,6 +1408,97 @@ fn returning_to_a_missing_answer_offers_reopening_without_reusing_a_preview() {
     assert_eq!(draft(&screen), "Keep this draft");
 }
 
+// [sessions.live] [screen.widths] The answer can be older than the outcome.
+#[test]
+fn a_result_arrives_above_the_same_answer_and_leaves_on_reset() {
+    use vapor_proto::home::{Live, Now, PullState};
+    for cols in [40, 60, 80, 120] {
+        let mut home = sample::busy();
+        home.sessions.truncate(1);
+        home.sessions[0].state = SessionState::Done;
+        home.sessions[0].turn_end = None;
+        home.needs.clear();
+        home.live.clear();
+        home.recent = vec![Recent {
+            session: "s0".into(),
+            seq: 999,
+            more: false,
+            moments: vec![
+                serde_json::from_value(serde_json::json!({
+                    "kind": MomentKind::Said, "text": "Waiting for checks.", "at": sample::NOW
+                }))
+                .unwrap(),
+            ],
+        }];
+        let mut screen = opened(home, true, cols, 39);
+        let tap = session_tap(&mut screen, "s0");
+        screen.input(tap, 1000);
+        let initial = text(&mut screen);
+        assert!(initial.contains("Waiting for checks."), "{cols}\n{initial}");
+        for (ms, state, expected) in [
+            (2_000, Some(PullState::Merged), "PR #7 merged"),
+            (
+                2_500,
+                Some(PullState::ClosedUnmerged),
+                "a/b#7 closed without merging",
+            ),
+            (3_000, None, ""),
+        ] {
+            let mut live: Vec<_> = state
+                .into_iter()
+                .map(|state| Live::Pull {
+                    repo: (state == PullState::ClosedUnmerged).then(|| "a/b".into()),
+                    number: 7,
+                    state,
+                    passed: 1,
+                    checks: 1,
+                })
+                .collect();
+            if state == Some(PullState::ClosedUnmerged) {
+                live.push(Live::Pull {
+                    repo: Some("c/d".into()),
+                    number: 7,
+                    state: PullState::Merged,
+                    passed: 1,
+                    checks: 2,
+                });
+            }
+            screen.daemon(
+                FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                    version: screen.home.version + 1,
+                    live: vec![Now {
+                        id: "s0".into(),
+                        live,
+                    }],
+                    ..HomeChange::default()
+                }))),
+                ms,
+            );
+            let shown = text(&mut screen);
+            let answer = shown
+                .find("Waiting for checks.")
+                .unwrap_or_else(|| panic!("{cols}\n{shown}"));
+            assert!(
+                shown[..answer].contains(expected),
+                "{cols} {state:?}\n{shown}"
+            );
+            assert_eq!(
+                shown[..answer].contains("LANDING RESULT"),
+                state.is_some(),
+                "{cols}\n{shown}"
+            );
+            assert_eq!(
+                shown[..answer].contains("c/d#7 merged. 1/2 checks passed."),
+                state == Some(PullState::ClosedUnmerged),
+                "{cols}\n{shown}"
+            );
+            if expected.is_empty() {
+                assert!(!shown.contains("#7"), "{cols}\n{shown}");
+            }
+        }
+    }
+}
+
 // [sessions.live] [screen.widths]
 #[test]
 fn landing_shows_holds_and_merges_until_a_request_needs_input() {

@@ -5,7 +5,7 @@ use super::*;
 use crate::dictation::Taps;
 use crate::screen::panels::OPEN;
 use crate::view::{Join, Tap, flow};
-use vapor_proto::home::{Moment, MomentKind, TurnEnd};
+use vapor_proto::home::{Live, Moment, MomentKind, PullState, TurnEnd};
 use vapor_proto::work::{Card, Subject};
 
 /// Wrap once per width and update. Each keystroke visits only the visible rows.
@@ -14,6 +14,7 @@ pub(super) struct Cache {
     stamp: Option<(u64, u64, Page, u16)>,
     prompt: Option<(String, Option<String>)>,
     work: Vec<Card>,
+    outcomes: Vec<Live>,
     rows: Vec<(Tone, String, Join)>,
 }
 
@@ -100,9 +101,28 @@ impl Cache {
             page != Page::History
                 && matches!(&card.owner, Subject::Session(id) if id == &session.id)
         });
-        if self.stamp == Some(stamp) && self.work.iter().eq(work.clone()) {
+        // [sessions.live] A result can arrive without a new answer or work edit.
+        let show_results = page == Page::Latest
+            && session.state == SessionState::Done
+            && session.turn_end.is_none();
+        let outcomes = home.live(&session.id).iter().filter(|item| {
+            show_results
+                && matches!(
+                    item,
+                    Live::Pull {
+                        state: PullState::Merged | PullState::ClosedUnmerged,
+                        ..
+                    }
+                )
+        });
+        if self.stamp == Some(stamp)
+            && self.work.iter().eq(work.clone())
+            && self.outcomes.iter().eq(outcomes.clone())
+        {
             return;
         }
+        self.outcomes.clear();
+        self.outcomes.extend(outcomes.cloned());
         self.work.clear();
         self.work.extend(work.cloned());
         self.stamp = Some(stamp);
@@ -125,6 +145,38 @@ impl Cache {
                 if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
                 {
                     self.words("Pull requests", &session.summary, width);
+                } else if !self.outcomes.is_empty() {
+                    let title = if self.outcomes.len() == 1 {
+                        "Landing result"
+                    } else {
+                        "Landing results"
+                    };
+                    let results = self
+                        .outcomes
+                        .iter()
+                        .filter_map(|item| {
+                            let Live::Pull {
+                                repo,
+                                number,
+                                state,
+                                passed,
+                                checks,
+                            } = item
+                            else {
+                                return None;
+                            };
+                            let label = crate::doing::pull_label(repo.as_deref(), *number);
+                            Some(if *state == PullState::ClosedUnmerged {
+                                format!("{label} closed without merging.")
+                            } else if passed < checks {
+                                format!("{label} merged. {passed}/{checks} checks passed.")
+                            } else {
+                                format!("{label} merged.")
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.words(title, &results, width);
                 } else if current && session.state != SessionState::Done {
                     if let Some(need) = tiles::need(session, home) {
                         self.words("Needs you", &need.text, width);

@@ -1959,14 +1959,28 @@ impl VaporClient {
         readiness: vapor_proto::SessionDeliveryState,
         supports_btw: bool,
     ) -> Result<Option<vapor_proto::InboxMessage>, String> {
+        self.session_inbox_for_turn(session, readiness, supports_btw, false)
+            .await
+    }
+
+    pub(crate) async fn session_inbox_for_turn(
+        &self,
+        session: &str,
+        readiness: vapor_proto::SessionDeliveryState,
+        supports_btw: bool,
+        merge_summary: bool,
+    ) -> Result<Option<vapor_proto::InboxMessage>, String> {
         let Some(ep) = &self.endpoint else {
             return Ok(None);
         };
-        let path = format!(
+        let mut path = format!(
             "{}?readiness={}&supports_btw={supports_btw}",
             inbox_path(session, None),
             readiness.as_str()
         );
+        if merge_summary {
+            path.push_str("&merge_summary=true");
+        }
         let requested = now_secs();
         let resp = self.req_async(ep, "GET", &path, None).await?;
         if resp.status != 200 {
@@ -4958,6 +4972,7 @@ exit 1
                     epoch,
                     vapor_proto::SessionDeliveryState::IdlePrompt,
                     true,
+                    true,
                 )
                 .await
                 .unwrap()
@@ -4985,7 +5000,7 @@ exit 1
         assert_eq!(seen[..5], ["DELETE /v1/sessions/wrap-1/inbox HTTP/1.1"; 5]);
         assert_eq!(
             seen[5],
-            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true HTTP/1.1"
+            "GET /v1/sessions/wrap-1/inbox?readiness=idle_prompt&supports_btw=true&merge_summary=true HTTP/1.1"
         );
     }
 

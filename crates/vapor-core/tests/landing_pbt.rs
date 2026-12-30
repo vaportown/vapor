@@ -140,6 +140,9 @@ fn can_wait(state: &LandingState, key: &str) -> bool {
     !state.phase.is_final()
         && (!state.notified(key)
             || match Line::parse(key) {
+                Some(Line::ChecksPassed { sha }) => {
+                    sha == state.head_sha && state.phase == LandingPhase::Checking && !state.merge
+                }
                 Some(Line::Rerun { sha }) => {
                     sha == state.head_sha
                         && state.phase == LandingPhase::Failed
@@ -440,6 +443,12 @@ proptest! {
                     LineFate::Wait => prop_assert!(can_wait(state, key)),
                     LineFate::Type => {
                         match Line::parse(key) {
+                            Some(Line::ChecksPassed { sha }) => {
+                                prop_assert_eq!(&state.head_sha, sha);
+                                prop_assert_eq!(state.phase, LandingPhase::Checking);
+                                prop_assert!(state.required_ready && !state.merge && !held);
+                                prop_assert!(matches!(state.detail.as_str(), "checks passed" | "draft"));
+                            }
                             Some(Line::Failed { sha }) => {
                                 prop_assert!(
                                     state.phase == LandingPhase::Failed
@@ -470,7 +479,7 @@ proptest! {
                                         | LandingPhase::Failed
                                 ));
                             }
-                            Some(Line::MergeFailed { sha } | Line::Conflicting { sha }) => {
+                            Some(Line::MergeFailed { sha, .. } | Line::Conflicting { sha }) => {
                                 prop_assert!(state.phase == LandingPhase::Checking || state.timed_out());
                                 prop_assert_eq!(&state.head_sha, sha);
                             }

@@ -119,6 +119,7 @@ impl InboxWatch {
         epoch: u64,
         readiness: vapor_proto::SessionDeliveryState,
         btw: bool,
+        merge_summary: bool,
     ) -> Result<Option<vapor_proto::InboxMessage>, String> {
         // A concurrent enqueue after this point sets its own hint.
         self.notice_pending.store(false, Ordering::Release);
@@ -126,7 +127,7 @@ impl InboxWatch {
             return Ok(None);
         }
         client
-            .session_inbox_with_readiness(session, readiness, btw)
+            .session_inbox_for_turn(session, readiness, btw, merge_summary)
             .await
     }
 
