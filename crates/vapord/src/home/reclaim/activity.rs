@@ -150,7 +150,7 @@ pub(super) fn idle(state: &DaemonState, root: &Path, common: &Path) -> Result<()
     for row in managed {
         let mission = row.mission;
         if health.as_ref().is_some_and(|h| h.id == mission.id)
-            && mission.brief == missions::SHEPHERD_BRIEF
+            && built_in_health_check(&mission.brief)
             && Path::new(&mission.folder) == home
             && root != home
         {
@@ -168,6 +168,15 @@ pub(super) fn idle(state: &DaemonState, root: &Path, common: &Path) -> Result<()
         }
     }
     Ok(())
+}
+
+// Updating the default must not make a saved, unedited home check reserve
+// every project on the machine. Match all bytes, including whitespace.
+fn built_in_health_check(brief: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    // crates/vapor-proto/src/shepherd.txt before the GitHub inventory.
+    const LOCAL_ONLY: &str = "1e3be5abaa36a545b9f62f2f8d5a5b244636d01395278ccdc1f063cd9ce9fde8";
+    brief == missions::SHEPHERD_BRIEF || format!("{:x}", Sha256::digest(brief)) == LOCAL_ONLY
 }
 
 fn session_folders(

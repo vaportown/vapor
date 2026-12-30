@@ -459,7 +459,7 @@ impl VaporStore {
         Ok(())
     }
 
-    /// Lists tracked pull requests for `host`, newest updated first.
+    /// List open pull requests before history, newest updates first in each group.
     pub fn tracked_prs_list(
         &self,
         host: &str,
@@ -470,7 +470,7 @@ impl VaporStore {
                 &format!(
                     "SELECT {TRACKED_PR_COLS} FROM tracked_prs
                      WHERE host = ?1
-                     ORDER BY updated_at_secs DESC, created_at_secs DESC
+                     ORDER BY state='open' DESC, updated_at_secs DESC, created_at_secs DESC, id
                      LIMIT ?2"
                 ),
                 &[
@@ -480,6 +480,53 @@ impl VaporStore {
             )?;
             Ok(rows.iter().map(parse_tracked_pr_row).collect())
         })
+    }
+
+    /// Select the next batch for the background watcher. Advance even on a
+    /// failed forge read, without changing any PR's last observation. The
+    /// read-only health check and the person's list never move this cursor.
+    pub fn tracked_prs_to_inspect(
+        &self,
+        host: &str,
+        limit: usize,
+    ) -> Result<Vec<TrackedPrRecord>, String> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let key = format!("pr_sweep/{host}");
+        let guard = self.lock();
+        let (batch, advanced) = guard.conn.with_tx(|conn| {
+            let rows = conn.query(
+                &format!(
+                    "SELECT {TRACKED_PR_COLS} FROM tracked_prs
+                     WHERE host=?1 AND forge='github' AND
+                        (state='open' OR (state='merged' AND CASE WHEN json_valid(followup_json)
+                          THEN json_extract(followup_json,'$.triggered_at_secs') IS NULL ELSE 0 END))
+                     ORDER BY id <= coalesce((SELECT value FROM _vapor_meta WHERE key=?2),''), id
+                     LIMIT ?3"
+                ),
+                &[
+                    host.into(),
+                    key.as_str().into(),
+                    (limit.saturating_add(1) as u64).into(),
+                ],
+            )?;
+            let advanced = rows.len() > limit;
+            if advanced {
+                conn.execute(
+                    "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES(?1,?2)",
+                    &[key.as_str().into(), rows[limit - 1].text(0).into()],
+                )?;
+            }
+            Ok((
+                rows.iter().take(limit).map(parse_tracked_pr_row).collect(),
+                advanced,
+            ))
+        })?;
+        if advanced {
+            self.record_commit();
+        }
+        Ok(batch)
     }
 
     /// Deletes a tracked change request by `id`, full `url`, `group/project!number`
@@ -654,6 +701,45 @@ impl VaporStore {
         })
     }
 
+    /// [shepherd.disk] Keep the latest reminder for the current head and
+    /// separate post-merge obligations. Leave the delivery queue untouched.
+    pub fn pr_revivals_for_sweep(
+        &self,
+        host: &str,
+        limit: usize,
+    ) -> Result<Vec<(RevivalPacket, u64)>, String> {
+        self.read(|conn| {
+            let rows = conn.query(
+                "WITH tracked AS MATERIALIZED (
+                    SELECT id, url, state, head_sha FROM tracked_prs WHERE host=?1
+                 ), pending AS (
+                    SELECT event_key, created_at_secs, packet_json,
+                           json_extract(packet_json,'$.url') COLLATE NOCASE AS url,
+                           json_extract(packet_json,'$.head_sha') AS head,
+                           json_extract(packet_json,'$.action')='merged_followup' AS followup
+                    FROM pr_revivals WHERE host=?1 AND acked_at_secs IS NULL
+                 ), current AS (
+                    SELECT p.packet_json, p.created_at_secs, p.event_key,
+                           row_number() OVER (PARTITION BY p.url, p.followup
+                             ORDER BY p.created_at_secs DESC, p.event_key DESC) AS priority
+                    FROM pending p LEFT JOIN tracked t ON p.url=t.url
+                    WHERE p.followup OR t.id IS NULL OR
+                       (t.state='open' AND (t.head_sha='' OR t.head_sha=p.head))
+                 )
+                 SELECT packet_json, created_at_secs FROM current WHERE priority=1
+                 ORDER BY created_at_secs, event_key LIMIT ?2",
+                &[host.into(), (limit as u64).into()],
+            )?;
+            rows.iter()
+                .map(|row| {
+                    let packet = serde_json::from_str(row.text(0))
+                        .map_err(|_| "Invalid pull request reminder.".to_owned())?;
+                    Ok((packet, row.get_u64(1)))
+                })
+                .collect()
+        })
+    }
+
     /// Marks a persisted [`RevivalPacket`] acknowledged by `event_key`.
     pub fn pr_revival_ack(&self, host: &str, event_key: &str, now: u64) -> Result<bool, String> {
         let guard = self.lock();
@@ -707,15 +793,114 @@ mod tests {
     }
 
     #[test]
+    fn shepherd_pr_rotation_survives_failed_reads_and_keeps_merge_obligations() {
+        let store = VaporStore::open_in_memory("host-1").unwrap();
+        for n in 1..=7 {
+            let mut row = watched(n);
+            if n <= 3 {
+                row.state = "merged".into();
+                if n == 1 {
+                    row.followup = None;
+                } else if n == 2 {
+                    row.followup.as_mut().unwrap().triggered_at_secs = Some(10);
+                }
+            }
+            if n == 4 {
+                row.state = "closed".into();
+            }
+            if n == 5 {
+                row.forge = ForgeKind::GitLab;
+            }
+            store.tracked_pr_upsert("host-1", &row).unwrap();
+        }
+        store.tracked_pr_upsert("elsewhere", &watched(8)).unwrap();
+        let take = || {
+            store
+                .tracked_prs_to_inspect("host-1", 2)
+                .unwrap()
+                .into_iter()
+                .map(|row| row.pr)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(take(), [3, 6]);
+        // Neither inspection succeeded. The next batch must advance anyway.
+        assert_eq!(take(), [7, 3]);
+        assert_eq!(take(), [6, 7]);
+        assert!(
+            store
+                .tracked_prs_list("host-1", 10)
+                .unwrap()
+                .iter()
+                .all(|row| row.updated_at_secs == 100)
+        );
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn shepherd_pr_history_cannot_crowd_out_current_heads_or_consume_reminders() {
+        let store = VaporStore::open_in_memory("host-1").unwrap();
+        for n in 1..=4 {
+            let mut row = watched(n);
+            row.updated_at_secs = n;
+            if n > 2 {
+                row.state = "merged".into();
+            }
+            store.tracked_pr_upsert("host-1", &row).unwrap();
+            for attempt in 1..=4 {
+                let packet = RevivalPacket {
+                    event_key: format!("event-{n}-{attempt}"),
+                    forge: row.forge,
+                    repo: row.repo.clone(),
+                    pr: n,
+                    url: row.url.clone(),
+                    head_sha: if attempt == 4 {
+                        "old".into()
+                    } else {
+                        row.head_sha.clone()
+                    },
+                    action: if (n, attempt) == (4, 3) {
+                        TrackedPrAction::MergedFollowup
+                    } else {
+                        TrackedPrAction::ChecksFailed
+                    },
+                    summary: String::new(),
+                    evaluation_prompt: String::new(),
+                    origin_session: None,
+                };
+                store.pr_revival_put("host-1", &packet, attempt).unwrap();
+            }
+        }
+        let rows = store.tracked_prs_list("host-1", 2).unwrap();
+        assert_eq!(rows.iter().map(|r| r.pr).collect::<Vec<_>>(), [2, 1]);
+        let packets = store.pr_revivals_for_sweep("host-1", 3).unwrap();
+        let mut events = packets
+            .into_iter()
+            .map(|(p, _)| p.event_key)
+            .collect::<Vec<_>>();
+        events.sort();
+        assert_eq!(events, ["event-1-3", "event-2-3", "event-4-3"]);
+        assert_eq!(store.pr_revivals_list("host-1", 20).unwrap().len(), 16);
+    }
+
+    #[test]
     fn tracked_prs_upsert_save_list_and_delete() {
         let store = VaporStore::open_in_memory("host-1").unwrap();
-        let rec = TrackedPrRecord {
-            id: "pr-1".into(),
+        let rec = watched(1);
+        let stored = store.tracked_pr_upsert("host-1", &rec).unwrap();
+        assert_eq!(stored.id, "pr-1");
+        assert_eq!(store.tracked_prs_list("host-1", 50).unwrap().len(), 1);
+        assert!(store.tracked_pr_delete("host-1", "pr-1").unwrap());
+        assert!(store.tracked_prs_list("host-1", 50).unwrap().is_empty());
+    }
+
+    fn watched(pr: u64) -> TrackedPrRecord {
+        TrackedPrRecord {
+            id: format!("pr-{pr}"),
             forge: ForgeKind::GitHub,
             forge_host: String::new(),
             repo: "ystreet/turn-proto".into(),
-            pr: 121,
-            url: "https://github.com/ystreet/turn-proto/pull/121".into(),
+            pr,
+            url: format!("https://github.com/ystreet/turn-proto/pull/{pr}"),
             kind: TrackedPrKind::External,
             origin_session: Some("sess-a".into()),
             head_sha: "e593057".into(),
@@ -734,12 +919,7 @@ mod tests {
             }),
             created_at_secs: 100,
             updated_at_secs: 100,
-        };
-        let stored = store.tracked_pr_upsert("host-1", &rec).unwrap();
-        assert_eq!(stored.id, "pr-1");
-        assert_eq!(store.tracked_prs_list("host-1", 50).unwrap().len(), 1);
-        assert!(store.tracked_pr_delete("host-1", "pr-1").unwrap());
-        assert!(store.tracked_prs_list("host-1", 50).unwrap().is_empty());
+        }
     }
 
     #[test]

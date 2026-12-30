@@ -259,6 +259,7 @@ fn shepherd_mission_sends_the_preview_and_an_old_daemon_cannot_drop_the_schedule
         panic!()
     };
     assert_eq!(preview["brief"], brief.as_str());
+    assert!(brief.contains("vapor shepherd sweep --github --json"));
     assert!(brief.contains("Report the build volume."));
     assert_eq!(preview["folder"], folder.as_str());
     assert_eq!(schedule.model, Family::Neon);

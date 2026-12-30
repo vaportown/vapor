@@ -1,12 +1,14 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Local read-only session sweep (`POST /v1/shepherd/sweep`).
+//! Read-only session sweep (`POST /v1/shepherd/sweep`).
 //!
 //! Aggregates daemon tasks, live Rex pane layout, process liveness, Git
 //! worktree status, landings, tracked pull requests, unacknowledged revivals,
 //! mission logs, and open notifications, then delegates classification to
 //! `vapor_core::shepherd_sweep::evaluate_session_sweep`.
+
+mod github;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -19,6 +21,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
+use vapor_core::forge::parse_change_request_url;
 use vapor_core::shepherd_sweep::{
     LandingFact, MissionSessionRole, PrFact, RevivalFact, SessionEndKind, SessionFact, SweepInput,
     UpgradeFact, WorkFact, WorktreeFact, evaluate_session_sweep,
@@ -41,6 +44,7 @@ use crate::state::DaemonState;
 use crate::tokens::Writer;
 
 const MAX_RECORDS: usize = 200;
+const MAX_PR_RECORDS: usize = 2_000;
 const MAX_WORKTREES: usize = 64;
 const GIT_CMD_TIMEOUT: Duration = Duration::from_secs(3);
 const GIT_TOTAL_BUDGET: Duration = Duration::from_secs(15);
@@ -67,6 +71,9 @@ async fn handle_sweep(
         Ok(writer) => writer,
         Err((status, _)) => return status.into_response(),
     };
+    if request.github && (request.folder.is_some() || !request.include_missions) {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
     if let Writer::Session { session } | Writer::Wrapper { session } = caller {
         // Always pin session and wrapper callers to excluding only themselves so Shepherd
         // never flags itself and no session can hide findings about another session.
@@ -87,6 +94,16 @@ async fn handle_sweep(
 struct WorkFacts {
     work: Vec<WorkFact>,
     upgrades: Vec<UpgradeFact>,
+    prs: BTreeSet<(String, u64)>,
+}
+
+// Keep the short repository name on GitHub.com. A watch of the same
+// repository and number on an enterprise host belongs to a different PR.
+fn scoped_repo(url: &str, repo: String) -> String {
+    match parse_change_request_url(url, None) {
+        Ok(target) if target.host != "github.com" => format!("{}/{repo}", target.host),
+        _ => repo,
+    }
 }
 
 // [work.request] A request can outlive its session. Project identity spans
@@ -132,6 +149,14 @@ fn work_facts(
         Subject::Mission(id) => !request.include_missions || Some(id.as_str()) == own_mission,
     };
     for (r, conditions) in records {
+        if r.open()
+            && let Some(url) = r.target.as_ref().and_then(|target| target.url.as_deref())
+            && let Ok(target) = parse_change_request_url(url, None)
+        {
+            facts
+                .prs
+                .insert((scoped_repo(url, target.repo), target.number));
+        }
         if !r.open()
             || project.as_ref().is_some_and(|p| p != &r.project)
             || skip(&r.owner)
@@ -176,6 +201,14 @@ fn work_facts(
 pub(crate) fn collect_and_evaluate(
     state: &DaemonState,
     request: &SessionSweepRequest,
+) -> SessionSweepReport {
+    collect_with(state, request, github::read)
+}
+
+fn collect_with(
+    state: &DaemonState,
+    request: &SessionSweepRequest,
+    read_github: impl FnOnce() -> Option<Vec<vapor_core::shepherd_sweep::AuthoredPr>>,
 ) -> SessionSweepReport {
     let network = state.network().reading();
     let now = DaemonState::now_secs();
@@ -227,6 +260,7 @@ pub(crate) fn collect_and_evaluate(
             rex_status,
             network,
             network_waits: Vec::new(),
+            github: None,
             summary: Default::default(),
             findings: Vec::new(),
             unknowns: vec![SweepUnknown {
@@ -300,10 +334,17 @@ pub(crate) fn collect_and_evaluate(
                     }),
                 }
             }
-            let landings = match db.landings(&host_id.0, MAX_RECORDS) {
-                Ok(rows) => {
-                    if rows.len() >= MAX_RECORDS {
+            let landings = match db.landings_for_sweep(&host_id.0, MAX_PR_RECORDS + 1) {
+                Ok(mut rows) => {
+                    if rows.len() > MAX_PR_RECORDS {
                         truncated = true;
+                        if rows[MAX_PR_RECORDS].next_poll.is_some() {
+                            unknowns.push(SweepUnknown {
+                                scope: "landings".into(),
+                                reason: "More active watches than the sweep can check.".into(),
+                            });
+                        }
+                        rows.truncate(MAX_PR_RECORDS);
                     }
                     rows.into_iter()
                         .map(|row| {
@@ -334,7 +375,7 @@ pub(crate) fn collect_and_evaluate(
                                 delayed_receipts: delayed.remove(&row.id).unwrap_or_default(),
                                 required_ready,
                                 id: row.id,
-                                repo: row.repo,
+                                repo: scoped_repo(&row.url, row.repo),
                                 pr: row.pr,
                                 phase: row.phase,
                                 detail,
@@ -356,15 +397,22 @@ pub(crate) fn collect_and_evaluate(
                     Vec::new()
                 }
             };
-            let prs = match db.tracked_prs_list(&host_id.0, MAX_RECORDS) {
-                Ok(rows) => {
-                    if rows.len() >= MAX_RECORDS {
+            let prs = match db.tracked_prs_list(&host_id.0, MAX_PR_RECORDS + 1) {
+                Ok(mut rows) => {
+                    if rows.len() > MAX_PR_RECORDS {
                         truncated = true;
+                        if rows[MAX_PR_RECORDS].state == "open" {
+                            unknowns.push(SweepUnknown {
+                                scope: "prs".into(),
+                                reason: "More open pull requests than the sweep can check.".into(),
+                            });
+                        }
+                        rows.truncate(MAX_PR_RECORDS);
                     }
                     rows.into_iter()
                         .map(|r| PrFact {
                             id: r.id,
-                            repo: r.repo,
+                            repo: scoped_repo(&r.url, r.repo),
                             pr: r.pr,
                             state: r.state,
                             is_draft: r.is_draft,
@@ -385,15 +433,21 @@ pub(crate) fn collect_and_evaluate(
                     Vec::new()
                 }
             };
-            let revivals = match db.pr_revivals_with_created(&host_id.0, MAX_RECORDS) {
-                Ok(rows) => {
-                    if rows.len() >= MAX_RECORDS {
+            let revivals = match db.pr_revivals_for_sweep(&host_id.0, MAX_PR_RECORDS + 1) {
+                Ok(mut rows) => {
+                    if rows.len() > MAX_PR_RECORDS {
                         truncated = true;
+                        rows.truncate(MAX_PR_RECORDS);
+                        unknowns.push(SweepUnknown {
+                            scope: "pr_revivals".into(),
+                            reason: "More pending reminders than the sweep can check.".into(),
+                        });
                     }
                     rows.into_iter()
                         .map(|(r, created_at_secs)| RevivalFact {
                             event_key: r.event_key,
-                            repo: r.repo,
+                            head_sha: r.head_sha,
+                            repo: scoped_repo(&r.url, r.repo),
                             pr: r.pr,
                             action: r.action,
                             origin_session: r.origin_session,
@@ -743,6 +797,29 @@ pub(crate) fn collect_and_evaluate(
         });
     }
 
+    let github = if !request.github {
+        None
+    } else if unknowns.iter().any(|reading| {
+        matches!(
+            reading.scope.as_str(),
+            "work" | "vapor.db" | "prs" | "pr_revivals" | "landings" | "missions"
+        )
+    }) {
+        unknowns.push(SweepUnknown {
+            scope: "github".into(),
+            reason: "Vapor could not check local pull request ownership.".into(),
+        });
+        None
+    } else {
+        let reading = read_github();
+        if reading.is_none() {
+            unknowns.push(SweepUnknown {
+                scope: "github".into(),
+                reason: "Vapor could not read every open PR. Check GitHub CLI access and the limit of 2,000 open PRs.".into(),
+            });
+        }
+        reading
+    };
     unknowns.extend(git.unknowns);
     let input = SweepInput {
         now_secs: now,
@@ -756,6 +833,8 @@ pub(crate) fn collect_and_evaluate(
         worktrees: git.roots,
         prs,
         revivals,
+        github,
+        work_prs: work.prs,
         landings,
         work: work.work,
         upgrades: work.upgrades,
@@ -2144,6 +2223,73 @@ mod tests {
     }
 
     // [shepherd.disk]
+    #[test]
+    fn shepherd_pr_inventory_is_opt_in_read_only_and_independent_of_local_limits() {
+        use vapor_core::shepherd_sweep::AuthoredPr;
+        use vapor_proto::shepherd_sweep::PrOwner;
+        let dir = crate::TempDir::new("sweep-pr");
+        let state = test_daemon(&dir);
+        let store = state.vapor_store().unwrap();
+        let request = SessionSweepRequest::default();
+        let report = collect_with(&state, &request, || panic!("local sweep called GitHub"));
+        assert!(report.github.is_none());
+        let request = SessionSweepRequest {
+            github: true,
+            ..request
+        };
+        let before = store.commit_count();
+        let report = collect_with(&state, &request, || None);
+        assert!(report.github.is_none());
+        assert_eq!(
+            report
+                .unknowns
+                .iter()
+                .filter(|r| r.scope == "github")
+                .count(),
+            1
+        );
+        let count = MAX_RECORDS as u64 + 17;
+        let fetch = || {
+            Some(
+                (1..=count)
+                    .map(|pr| AuthoredPr {
+                        repo: "org/project".into(),
+                        pr,
+                        head_sha: "e".repeat(40),
+                        draft: false,
+                        auto_merge: false,
+                        held: pr == 1,
+                        archived: false,
+                        updated_at_secs: 1,
+                    })
+                    .collect(),
+            )
+        };
+        for _ in 0..2 {
+            let report = collect_with(&state, &request, fetch);
+            let github = report.github.unwrap();
+            assert_eq!(github.open, count as usize);
+            assert_eq!(github.held, 1);
+            assert_eq!(github.review.len(), count as usize - 1);
+            assert!(github.review.iter().all(|r| r.owner == PrOwner::Unknown));
+            assert_eq!(github.review.last().unwrap().pr, count);
+        }
+        assert_eq!(store.commit_count(), before);
+        assert!(state.list_tracked_prs().unwrap().is_empty());
+        assert!(state.list_pr_revivals().unwrap().is_empty());
+        assert_ne!(
+            scoped_repo(
+                "https://github.com/org/project/pull/7",
+                "org/project".into()
+            ),
+            scoped_repo(
+                "https://git.example.org/org/project/pull/7",
+                "org/project".into()
+            ),
+        );
+    }
+
+    // [shepherd.disk]
     #[tokio::test]
     async fn sweep_route_allows_local_person_and_session_while_refusing_pages() {
         let dir = crate::TempDir::new("sweep-http");
@@ -2173,6 +2319,19 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // Authenticated local person succeeds.
+        for body in [
+            r#"{"github":true,"folder":"/project"}"#,
+            r#"{"github":true,"include_missions":false}"#,
+        ] {
+            let req = Request::post(SWEEP_ROUTE)
+                .header("host", "127.0.0.1")
+                .header("authorization", format!("Bearer {local_tok}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
         let req = Request::post(SWEEP_ROUTE)
             .header("host", "127.0.0.1")
             .header("authorization", format!("Bearer {local_tok}"))

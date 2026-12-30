@@ -106,6 +106,7 @@ USAGE:
       After review and permission, use --merge with the full pull request URL.
   vapor land preference <url>            Check the base, head, and saved stopping point
   vapor prs list|track|untrack|sweep      Follow a review or request a reminder after it merges
+  vapor prs revivals [--json]             Read pending reminders after a session ends
   vapor monitor add|ls|show|done|rm       Wake an open session on a timer or GitHub run
   vapor mission --help                    Keep work going after the session closes
   vapor guidance [--help]                 Read standing instructions for this project
@@ -199,6 +200,7 @@ USAGE:
   vapor shepherd mission [--enable]       Preview a health check or start it every two hours
   vapor shepherd sweep [--since 7d] [--stale 30m] [--dir <folder>] [--no-missions] [--json]
       Sweep sessions, Rex panes, worktrees, pull requests, and landings for lost or unmerged work.
+  vapor shepherd sweep --github [--json]  Include open PRs you authored on GitHub.com
   vapor bug [--json]                      Print a link to a GitHub issue draft
   vapor presence network [--json]         Check the local network route
   vapor doctor [--json]                   Check services, logins, and settings files

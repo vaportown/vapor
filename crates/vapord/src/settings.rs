@@ -2034,7 +2034,13 @@ mod tests {
             missions[0].effort,
             Some(vapor_proto::missions::Shepherd::EFFORT)
         );
-        assert!(missions[0].brief.contains("vapor shepherd sweep --json"));
+        let brief = &missions[0].brief;
+        assert!(brief.contains("vapor shepherd sweep --github --json"));
+        assert!(brief.contains("github.review"));
+        assert!(brief.contains("at most five distinct PRs"));
+        assert!(brief.contains("last PR"));
+        assert!(brief.contains("next PR"));
+        assert!(brief.contains("Never close"));
 
         // Turning Shepherd off pauses it; turning it back on resumes without duplicating.
         set(&state, [(Shepherd, false)].into(), false)

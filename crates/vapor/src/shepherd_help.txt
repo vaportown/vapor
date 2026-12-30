@@ -11,6 +11,7 @@ Check disk space, preview cache cleanup, or look for unfinished work.
   vapor shepherd mission [--enable] [--folder PATH] [--every 2h]
                          [--model sol|sonnet|opus|neon] [--instructions-stdin] [--json]
   vapor shepherd sweep [--since 7d] [--stale 30m] [--dir <folder>] [--no-missions] [--json]
+  vapor shepherd sweep --github [--since 7d] [--stale 30m] [--json]
 
   vapor shepherd check --scratch 2GiB --reserve 10GiB --dir target
 
@@ -65,6 +66,7 @@ named .vapor-reclaim- followed by the cache name. Restore it only if the
 original path is absent. Shepherd never replaces a new cache on recovery.
 
 Run mission to preview one worker on Sol at low effort every two hours.
+The default brief includes a read-only check of your open GitHub PRs.
 Use --instructions-stdin to append project instructions to the brief.
 Add --enable to start the first check and keep using your logins.
 Repeating it for the same folder returns the mission with its edits and
@@ -84,6 +86,15 @@ branches. Use --since (for example 24h, 7d, or all) to bound ended sessions,
 --stale (default 30m) for stalled sessions, --dir to narrow to one folder,
 and --no-missions to skip mission workers and worktrees. Sweep excludes the
 calling session and reports unavailable Rex or Git checks as unknown.
+
+Run vapor shepherd sweep --github --json to include open PRs you authored
+on GitHub.com, even if you never tracked them in Vapor. This uses the gh
+login on this computer. Leave out --dir and --no-missions for this check.
+After 48 hours without an update, github.review lists PRs with an ended
+session or unknown owner. Check the commit, review, and any replacement.
+Shepherd skips holds, archived repositories, and work with an active owner
+or watch. An incomplete GitHub reading appears in unknowns. A sweep never
+registers a watch, sends a reminder, closes a PR, or requests a merge.
 
 For work requests and upgrades, --dir selects the folder’s project, including
 its linked worktrees. A stalled_upgrade lacks a receipt after --stale.

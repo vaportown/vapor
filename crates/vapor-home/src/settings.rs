@@ -198,6 +198,7 @@ pub struct List {
     /// screen. It has the rows of the longest one, so that nothing moves when somebody chooses.
     about: Vec<String>,
     switches: &'static str,
+    setup: bool,
 }
 
 /// How much of the list shows.
@@ -430,6 +431,7 @@ impl List {
             items,
             about: says,
             switches: SWITCHES,
+            setup: which == Setting::FIRST_RUN,
         }
     }
 
@@ -502,7 +504,20 @@ impl List {
             } else {
                 beside
             };
-            lines.extend(item.lines(column, width, look));
+            let mut rows = item.lines(column, width, look);
+            // Short rows have at least 48 cells. Put GitHub access beside
+            // the switch before setup confirmation or a tap can enable it.
+            // Keep the space above the list for the disk cleanup preview.
+            if look == Look::Short
+                && item.what == What::Switch(Setting::Shepherd)
+                && (self.setup || !item.on)
+                && !item.must
+                && let Some(row) = rows.first_mut()
+            {
+                row.left
+                    .push(Piece::new(Tone::Dim, "  GitHub PRs every 2h."));
+            }
+            lines.extend(rows);
         }
         Rows {
             lines,

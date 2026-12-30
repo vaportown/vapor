@@ -1354,6 +1354,20 @@ impl VaporStore {
         })
     }
 
+    /// [shepherd.disk] Look for active listeners before filling the remaining
+    /// space with recent history, including evidence for merged worktrees.
+    pub fn landings_for_sweep(&self, host: &str, limit: usize) -> Result<Vec<LandingRow>, String> {
+        self.read(|conn| {
+            conn.with_snapshot(|conn| {
+                landing_rows(
+                    conn,
+                    "WHERE host=?1 ORDER BY next_poll IS NOT NULL DESC, created DESC, id LIMIT ?2",
+                    &[host.into(), (limit as u64).into()],
+                )
+            })
+        })
+    }
+
     /// The landings of `host` that a session's conversation asked for, running or over, the
     /// newest first, at most `limit`.
     pub fn landings_of(
@@ -2525,6 +2539,20 @@ mod tests {
                 .landing_register(&new("l5", 0, "record-1"), 180)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn shepherd_pr_keeps_an_older_active_watch_ahead_of_recent_merges() {
+        let store = VaporStore::open_in_memory(HOST).unwrap();
+        for (id, pr) in [("old", 1), ("new", 2)] {
+            store
+                .landing_register(&new(id, pr, "record-1"), pr)
+                .unwrap();
+        }
+        store.landing_save(&save("new", "merged", None), 3).unwrap();
+        assert_eq!(store.landings(HOST, 1).unwrap()[0].id, "new");
+        assert_eq!(store.landings_for_sweep(HOST, 1).unwrap()[0].id, "old");
+        assert_eq!(store.landings_for_sweep(HOST, 2).unwrap().len(), 2);
     }
 
     #[test]

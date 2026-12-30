@@ -1260,6 +1260,7 @@ fn a_terminal_of_24_rows_shows_the_whole_list() {
         for words in [
             "vapor shepherd reclaim --dry-run",
             "Default effort",
+            "GitHub PRs every 2h.",
             "Money,",
             "cents a day.",
             "Keep these",

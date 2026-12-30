@@ -549,6 +549,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             "--dir",
             "--since",
             "--stale",
+            "--github",
             "--no-missions",
             "--enable",
             "--folder",

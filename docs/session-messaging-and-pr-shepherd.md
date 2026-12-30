@@ -31,7 +31,9 @@ Use `--external` for work in another project. Inside Vapor, `track` picks up the
 <a id="background-supervisor-and-ground-truth-revival"></a>
 ### How Vapor handles an update
 
-By default, `vapord` checks active records every 15 minutes. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, a check that asks for action, a workflow that GitHub holds, new feedback from a reviewer, then inactivity.
+`vapor prs list` shows up to 200 tracked PRs, open ones first. By default, `vapord` checks up to 200 active records every 15 minutes. It rotates through the full list even when a read fails. Closed PRs and merges with no pending follow-up take no slots. On an open change the [decision order](../crates/vapor-core/src/shepherd.rs) is a merge conflict, a failed check, a check that asks for action, a workflow that GitHub holds, new feedback from a reviewer, then inactivity.
+
+To [find untracked work](missions.md#find-a-pr-you-opened-outside-vapor), run `vapor shepherd sweep --github --json`. This reads your open GitHub.com PRs without enrolling them in the watcher. The health check groups local reminders by PR and skips old commits and finished work. Follow-ups after a merge stay separate. Use `vapor prs revivals` for the delivery queue.
 
 - **Session running.** Conflicts, failed checks, requests for action, and post-merge reminders wait for a main prompt. A review or inactivity reminder can arrive via `/btw` in Codex or Antigravity. In Claude Code it waits for a main prompt too. A review alert points to the discussion. Read the comment on GitHub and treat it as external input.
 - **Session ended.** Check the recorded commit against the latest one on GitHub before you resume work. See `vapor prs --help` for how to list and acknowledge pending reminders.

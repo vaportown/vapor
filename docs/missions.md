@@ -168,15 +168,27 @@ Look for `closed_in_rex_with_work`. The report names the session, folder, and si
 
 Shepherd disables Git file monitors and clean filters during inspection. It reports when it reaches the worktree limit.
 
-A sweep uses local records and Git. It starts no agent, reopens no pane, and changes no branch. Run `vapor shepherd sweep --json` for the whole computer. Check `unknowns` and `summary.truncated` before relying on an empty list. For example, while Rex is disconnected, Shepherd can’t tell which panes are missing. Check changes inside Git submodules separately.
+By default, a sweep uses local records and Git. It starts no agent, reopens no pane, and changes no branch. Run `vapor shepherd sweep --json` for the whole computer. Check `unknowns` and `summary.truncated` before relying on an empty list. For example, while Rex is disconnected, Shepherd can’t tell which panes are missing. Check changes inside Git submodules separately.
 
 By default, Shepherd looks back seven days for ended sessions and uses 30 minutes for a stalled wait. Use `--since all` to include older records, `--stale 1h` to allow a longer wait, or `--no-missions` to skip mission work. The report also covers tracked pull requests and [landings](landing.md). Check the current branch and review before acting.
+
+### Find a PR you opened outside Vapor
+
+You opened a draft in the browser and the session that worked on it ended. Include open PRs authored by the GitHub.com account signed in through `gh` on this computer.
+
+```sh
+vapor shepherd sweep --github --json
+```
+
+Read `github.review`. After 48 hours without an update on GitHub, a PR can appear here even if you never registered it. `session_ended` means a local session tied to that commit ended. `unknown` means Vapor could not confirm who has it. Verify any `last_signal` on GitHub. It comes from a local check or reminder for that commit. Check for another owner, a newer commit, or a replacement before acting. A draft can be intentional. The sweep leaves PRs, watches, and reminders unchanged.
+
+The counts separate archived repositories, PRs labeled `hold`, work linked to a session, mission, open request, or watch, and recent updates. Check stalled landings separately. Use a whole-computer sweep for this account check. Combining `--github` with `--dir` or `--no-missions` fails. If GitHub is unavailable, a page is incomplete, or the account has over 2,000 open PRs, look for `github` in `unknowns`. The local results remain available.
 
 ### Choose scheduled health checks
 
 Setup selects **Run Vapor Shepherd**. Turn it off before choosing **Keep these** if you only want manual sweeps. If you run `vapor settings shepherd off` before setup, Vapor saves that choice.
 
-The default mission queues a low-effort worker when you confirm and every two hours after that. It checks Vapor, login health, disk space, and unfinished work, then writes to the mission log. The worker and manager use your login allowance.
+The default mission queues a low-effort worker when you confirm and every two hours after that. It checks Vapor, login health, disk space, and unfinished work, then writes to the mission log. Its brief asks the worker to check up to five PRs per run and record the next one. You can preview the brief with `vapor shepherd mission`. An update preserves your saved brief. The worker and manager use your login allowance.
 
 Outside an agent session, inspect the setting and list your missions.
 

@@ -33,6 +33,9 @@ pub struct SessionSweepRequest {
     pub exclude_session: Option<String>,
     /// Whether to include mission workers and Vapor-managed mission worktrees.
     pub include_missions: bool,
+    /// Also read the signed-in GitHub.com user's open pull requests.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub github: bool,
 }
 
 impl Default for SessionSweepRequest {
@@ -43,6 +46,7 @@ impl Default for SessionSweepRequest {
             folder: None,
             exclude_session: None,
             include_missions: true,
+            github: false,
         }
     }
 }
@@ -641,6 +645,39 @@ pub struct SweepSummary {
     pub truncated: bool,
 }
 
+/// Why an open pull request needs a person to check who will finish it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrOwner {
+    SessionEnded,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrReview {
+    pub repo: String,
+    pub pr: u64,
+    pub head_sha: String,
+    pub draft: bool,
+    pub auto_merge: bool,
+    pub age_secs: u64,
+    pub owner: PrOwner,
+    /// A local observation or pending reminder for this commit. Verify it on the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_signal: Option<TrackedPrAction>,
+}
+
+/// A complete GitHub reading. An unavailable reading belongs in `unknowns`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubSweep {
+    pub open: usize,
+    pub archived: usize,
+    pub held: usize,
+    pub linked: usize,
+    pub recent: usize,
+    pub review: Vec<PrReview>,
+}
+
 /// Complete structured report returned by `vapor shepherd sweep --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSweepReport {
@@ -654,6 +691,8 @@ pub struct SessionSweepReport {
     /// Live Codex sessions reporting a network wait, even if the host is back online.
     #[serde(default)]
     pub network_waits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubSweep>,
     pub summary: SweepSummary,
     pub findings: Vec<SweepFinding>,
     pub unknowns: Vec<SweepUnknown>,
@@ -670,6 +709,18 @@ mod tests {
         assert_eq!(req.since_secs, DEFAULT_SWEEP_SINCE_SECS);
         assert_eq!(req.stale_after_secs, DEFAULT_SWEEP_STALE_SECS);
         assert!(req.include_missions);
+        assert!(
+            !serde_json::to_value(&req)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("github")
+        );
+        assert!(
+            serde_json::from_str::<SessionSweepRequest>(r#"{"github":true}"#)
+                .unwrap()
+                .github
+        );
         assert!(serde_json::from_str::<SessionSweepRequest>(r#"{"unknown":1}"#).is_err());
     }
 
@@ -687,6 +738,20 @@ mod tests {
                 last_online_secs: None,
             },
             network_waits: vec!["task-2".into()],
+            github: Some(GithubSweep {
+                open: 1,
+                review: vec![PrReview {
+                    repo: "org/project".into(),
+                    pr: 7,
+                    head_sha: "a".repeat(40),
+                    draft: false,
+                    age_secs: 172_800,
+                    auto_merge: false,
+                    owner: PrOwner::SessionEnded,
+                    last_signal: Some(TrackedPrAction::Conflict),
+                }],
+                ..Default::default()
+            }),
             summary: SweepSummary {
                 sessions_scanned: 4,
                 active_healthy: 2,

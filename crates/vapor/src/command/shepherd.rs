@@ -80,6 +80,7 @@ fn parse_sweep(mut args: impl Iterator<Item = String>) -> Result<Action, String>
         match flag.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
             "--json" if !json => json = true,
+            "--github" if !request.github => request.github = true,
             "--no-missions" if !seen_no_missions => {
                 seen_no_missions = true;
                 request.include_missions = false;
@@ -110,6 +111,9 @@ fn parse_sweep(mut args: impl Iterator<Item = String>) -> Result<Action, String>
                 return Err("Unexpected or repeated argument for `vapor shepherd sweep`.".into());
             }
         }
+    }
+    if request.github && (seen_dir || seen_no_missions) {
+        return Err("Run the account-wide --github check without --dir or --no-missions.".into());
     }
     Ok(Action::Sweep { request, json })
 }
@@ -443,6 +447,11 @@ fn format_reason(reason: &SweepReason) -> String {
                 format!("open PR {repo}#{pr} ({})", flags.join(", "))
             }
         }
+        SweepReason::UnackedRevival {
+            repo,
+            pr,
+            action: vapor_proto::TrackedPrAction::MergedFollowup,
+        } => format!("pending follow-up after {repo}#{pr} merged"),
         SweepReason::UnackedRevival { repo, pr, .. } => {
             format!("unacknowledged revival for {repo}#{pr}")
         }
@@ -524,6 +533,38 @@ fn describe_sweep(report: &SessionSweepReport) -> String {
     if s.truncated {
         out.push("Partial sweep. Use --dir to check one project.".into());
     }
+    if let Some(github) = &report.github {
+        out.push(format!(
+            "Your GitHub account has {}. {} held, {} archived, {} linked, {} recently updated, {} to review.",
+            plural(github.open, "open PR", "open PRs"),
+            github.held, github.archived, github.linked, github.recent, github.review.len()
+        ));
+        for item in &github.review {
+            let owner = match item.owner {
+                vapor_proto::shepherd_sweep::PrOwner::SessionEnded => "linked session ended",
+                vapor_proto::shepherd_sweep::PrOwner::Unknown => "owner unknown",
+            };
+            let draft = if item.draft { " draft" } else { "" };
+            let auto_merge = if item.auto_merge {
+                " (auto-merge on)"
+            } else {
+                ""
+            };
+            let signal = item.last_signal.map_or_else(String::new, |action| {
+                format!(", last signal was {}", action.as_str().replace('_', " "))
+            });
+            out.push(format!(
+                "  {}#{}{draft}{auto_merge} at {}. Updated {}d ago, {owner}{signal}.",
+                label(&item.repo),
+                item.pr,
+                label(&item.head_sha).chars().take(12).collect::<String>(),
+                item.age_secs / 86_400
+            ));
+        }
+        if !github.review.is_empty() {
+            out.push("Check the latest commit, owner, and review before acting.".into());
+        }
+    }
     for f in &report.findings {
         out.push(describe_finding(f));
     }
@@ -551,7 +592,7 @@ async fn sweep(mut request: SessionSweepRequest, json: bool) -> Result<i32, Stri
         "POST",
         SWEEP_ROUTE,
         Some(&body),
-        Duration::from_secs(25),
+        Duration::from_secs(if request.github { 60 } else { 25 }),
     )
     .await?;
     if matches!(status, 404 | 422 | 426) {
@@ -656,6 +697,7 @@ mod tests {
             rex_status: SweepRexStatus::Connected { panes: 0 },
             network: Default::default(),
             network_waits: vec![],
+            github: None,
             summary: Default::default(),
             findings: vec![],
             unknowns: vec![],
@@ -684,6 +726,7 @@ mod tests {
                 last_online_secs: Some(90),
             },
             network_waits: vec!["session-1".into()],
+            github: None,
             summary: Default::default(),
             findings: vec![],
             unknowns: vec![],
@@ -708,6 +751,7 @@ mod tests {
                     folder: None,
                     exclude_session: None,
                     include_missions: false,
+                    github: false,
                 },
                 json: true,
             })
@@ -722,7 +766,20 @@ mod tests {
                 json: false,
             })
         );
+        assert_eq!(
+            parse("sweep --github --json"),
+            Ok(Action::Sweep {
+                request: SessionSweepRequest {
+                    github: true,
+                    ..Default::default()
+                },
+                json: true,
+            })
+        );
         for invalid in [
+            "sweep --github --github",
+            "sweep --github --dir .",
+            "sweep --no-missions --github",
             "sweep --since 0m",
             "sweep --stale 0",
             "sweep --stale all",
