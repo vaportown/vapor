@@ -270,9 +270,10 @@ impl Dock {
                 let lines = old.0 + 1 - first;
                 self.end_link(out);
                 if self.client.alternate {
-                    // They have moved up at most as far as the last row did.
+                    // They have moved up at most as far as the last row did, and can have been
+                    // drawn at their old place again since then.
                     let first = first.saturating_sub(old.0.saturating_sub(size.0)).max(1);
-                    self.client.erase(first, old.0.min(size.0), out);
+                    self.client.erase(first, old.0, out);
                     self.drawn[screen] = None;
                 } else if old.1 == size.1 && below.saturating_add(lines) < size.0 {
                     // Whatever moves, they are still below the client's picture. Only another
@@ -1145,6 +1146,31 @@ mod tests {
                     .concat()
                     .contains(['a', 'b', 'c'])
             );
+        }
+    }
+
+    /// The lines can be drawn again before anybody follows the terminal's size.
+    #[test]
+    fn no_line_stays_behind_when_the_terminal_had_another_size_for_a_while() {
+        for start in ["", "\x1b[?1049h\x1b[H"] {
+            for rows in [6u16, 7, 9, 12] {
+                let mut seen = Seen::new();
+                seen.client(start);
+                seen.keep(SIZE, &["a", "b", "c"]);
+                for (rows, lines) in [(rows, ["d", "e", "f"]), (ALL, ["g", "h", "i"])] {
+                    seen.screen.resize(rows.into(), COLS);
+                    let mut out = Vec::new();
+                    seen.dock.draw(&lines.map(String::from), false, &mut out);
+                    seen.screen.feed(&out);
+                }
+                let mut out = Vec::new();
+                seen.dock.keep((rows, 12), 0, &[], false, &mut out);
+                seen.dock.keep(SIZE, 0, &["j".into()], false, &mut out);
+                seen.screen.feed(&out);
+                let shown = seen.screen.visible_lines().concat();
+                let old = shown.trim_start_matches(|digit: char| digit.is_ascii_digit());
+                assert_eq!(old, "j", "{start:?} {rows}");
+            }
         }
     }
 

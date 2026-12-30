@@ -1237,12 +1237,87 @@ fn a_question_that_comes_back_has_its_begun_words() {
     pane.types(" of them");
     assert!(pane.text().contains("neither of them"), "{}", pane.text());
 
-    // One that somebody has answered meanwhile stays away.
+    // One that somebody has answered stands there again. The daemon may not have the answer.
     let mut pane = Pane::new(104, 39, vec![store()]);
     assert!(pane.click("Redis").is_some());
     pane.set(Vec::new());
     pane.set(vec![store()]);
     assert!(pane.text().contains("Which store"), "{}", pane.text());
+}
+
+// [queue.person-answers]
+#[test]
+fn ticks_stay_with_the_words_beside_them() {
+    let begun = || {
+        let mut pane = Pane::new(104, 39, vec![folders()]);
+        pane.types(CTRL_Q);
+        pane.types(" ");
+        pane.types("and the logs");
+        pane
+    };
+    // The daemon was away for so long that nobody knew what is asked. Whoever stays at their
+    // words finds everything as it was, and so does whoever comes back later.
+    for stays in [true, false] {
+        let [as_it_was, after_the_gap] = [false, true].map(|gap| {
+            let mut pane = begun();
+            if !stays {
+                pane.types(CTRL_Q);
+            }
+            if gap {
+                pane.set(Vec::new());
+                pane.wait();
+                assert!(pane.text().contains("and the logs"), "{}", pane.text());
+                pane.set(vec![folders()]);
+                pane.wait();
+            }
+            if !stays {
+                pane.types(CTRL_Q);
+                for _ in 0..9 {
+                    if pane.below.queue.on != Some(Choice::Send) {
+                        pane.types(RIGHT);
+                    }
+                }
+            }
+            (pane.text(), pane.types("\r"))
+        });
+        assert_eq!(as_it_was.1.len(), 1, "{}", as_it_was.0);
+        assert_eq!(as_it_was, after_the_gap);
+    }
+
+    // An answer that the daemon never got goes out once more as it was.
+    let mut pane = begun();
+    let sent = pane.types("\r");
+    pane.set(Vec::new());
+    pane.hears(&sent[0], refused(Refusal::Failed, "Vapor didn't reply."));
+    pane.set(vec![folders()]);
+    pane.wait();
+    pane.types(CTRL_Q);
+    for _ in 0..9 {
+        if pane.below.queue.on != Some(Choice::Send) {
+            pane.types(RIGHT);
+        }
+    }
+    assert_eq!(pane.types("\r"), sent, "{}", pane.text());
+
+    // Whoever closes the words has given the ticks up, too.
+    let mut pane = begun();
+    pane.set(Vec::new());
+    pane.wait();
+    pane.types(ESC);
+    assert_eq!(pane.stands(), (false, 0), "{}", pane.text());
+    assert!(!pane.below.busy());
+    pane.set(vec![folders()]);
+    pane.wait();
+    pane.types(CTRL_Q);
+    let words = Given::Text("only the logs".into());
+    assert_eq!(pane.types("only the logs\r"), [answer("folders", words)]);
+
+    // Without any words beside it, a tick goes with its question.
+    let mut pane = Pane::new(104, 39, vec![folders()]);
+    pane.types(CTRL_Q);
+    pane.types(" ");
+    pane.set(Vec::new());
+    assert!(!pane.below.busy());
 }
 
 // [queue.first]
@@ -1376,6 +1451,92 @@ fn what_somebody_writes_on_is_for_nobody_else() {
         pane.below.input(paste(), pane.ms);
         assert_eq!(pane.text().contains("neither"), !then.is_empty());
     }
+}
+
+// [screen.guard] [queue.person-answers]
+#[test]
+fn whoever_closes_words_and_types_on_answers_no_other_question() {
+    let hits = |pane: &mut Pane, code: Code, later: u64| {
+        pane.ms += later;
+        let asked = pane.below.input(Input::Key(Key::plain(code)), pane.ms);
+        pane.below.shown(pane.ms);
+        asked
+    };
+    // Behind the words of a question that is gone, the session asks something else.
+    let closes = |next: &Need, clicks: bool| {
+        let mut pane = wrote(104, "my words");
+        pane.set(Vec::new());
+        pane.wait();
+        pane.set(vec![next.clone()]);
+        pane.wait();
+        if clicks {
+            pane.tap("Esc close", 0);
+        } else {
+            assert_eq!(hits(&mut pane, Code::Esc, 0), None);
+        }
+        assert!(!pane.text().contains("my words"), "{}", pane.text());
+        assert!(pane.below.here());
+        pane
+    };
+    let chosen = Need {
+        id: "next".into(),
+        ..store()
+    };
+    for next in [chosen, need("next", "Which name?", Reply::Text)] {
+        for clicks in [false, true] {
+            for (words, pace) in [
+                ("ls\r", 30),
+                ("ls -la\r", 100),
+                ("now fix the tests\r", HOLD - 1),
+            ] {
+                let mut pane = closes(&next, clicks);
+                let shows = pane.text();
+                for letter in words.chars() {
+                    let code = match letter {
+                        '\r' => Code::Enter,
+                        letter => Code::Char(letter),
+                    };
+                    assert_eq!(hits(&mut pane, code, pace), None, "{words:?} {pace}");
+                }
+                assert_eq!(pane.text(), shows);
+                // After a pause, the keys are for the question.
+                pane.wait();
+                let moss = answer("next", Given::Text("moss".into()));
+                assert_eq!(pane.types("moss\r"), [moss]);
+            }
+            // Whoever leaves that question, too, is with the client at once.
+            let mut pane = closes(&next, clicks);
+            assert_eq!(hits(&mut pane, Code::Esc, 60), None);
+            assert!(!pane.below.here());
+            for code in [Code::Char('l'), Code::Enter] {
+                assert!(!pane.below.drops(Key::plain(code), pane.ms + 60));
+            }
+            assert!(!pane.below.drops_paste(pane.ms + 60));
+            // If it goes by itself, they had no part in that.
+            let mut pane = closes(&next, clicks);
+            pane.ms += 60;
+            pane.set(Vec::new());
+            assert_eq!(pane.stands(), (false, 0));
+            for code in [Code::Char('l'), Code::Enter] {
+                assert!(pane.below.drops(Key::plain(code), pane.ms + 60));
+            }
+        }
+    }
+
+    // Behind the last words, there is only the client.
+    let mut pane = kept("my words");
+    pane.types(CTRL_Q);
+    assert_eq!(hits(&mut pane, Code::Esc, 0), None);
+    assert_eq!(pane.stands(), (false, 0));
+    assert!(!pane.below.drops(Key::plain(Code::Char('l')), pane.ms + 60));
+
+    // When a question goes by itself, an Enter on its way was for that one, also after an Escape.
+    let mut pane = Pane::new(104, 39, vec![long()]);
+    pane.types(CTRL_Q);
+    pane.set(vec![store()]);
+    assert_eq!(hits(&mut pane, Code::Esc, 100), None);
+    assert!(!pane.below.here());
+    assert!(pane.below.drops(Key::plain(Code::Enter), pane.ms + 100));
 }
 
 /// Somebody has answered the first question of a form with two.

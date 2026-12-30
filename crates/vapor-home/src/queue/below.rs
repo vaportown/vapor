@@ -83,6 +83,8 @@ pub struct Below {
     /// The question went away under somebody's hands. Until then, what they write on isn't for
     /// the client, and not for another question.
     gone: u64,
+    /// They closed it by hand, so this ends when they turn to the client.
+    by_hand: bool,
     selection: Selection,
 }
 
@@ -125,6 +127,7 @@ impl Below {
             said: None,
             next: None,
             gone: 0,
+            by_hand: false,
             selection: Selection::default(),
         }
     }
@@ -132,17 +135,23 @@ impl Below {
     /// The size of the whole terminal.
     pub fn resize(&mut self, cols: u16, rows: u16, ms: u64) {
         if (cols, rows) != (self.cols, self.rows) {
-            self.end_press();
             (self.cols, self.rows) = (cols, rows);
             self.height = 0;
             let here = self.here;
             // Other answers can come into view, and nobody has read them yet.
-            self.place(true);
+            self.again();
             if here && !self.here {
                 // There is no room for the question, and somebody may write on.
                 self.gone = ms + HOLD;
             }
         }
+    }
+
+    /// The rows have moved on the terminal, so each of them counts as new.
+    pub fn again(&mut self) {
+        self.end_press();
+        self.targets = Targets::default();
+        self.place(true);
     }
 
     /// The time of day, for the seconds that are left to answer.
@@ -199,7 +208,7 @@ impl Below {
     /// Nothing stands here any more of what somebody turned to.
     fn goes_away(&mut self, ms: u64) {
         if self.here {
-            self.gone = ms + HOLD;
+            (self.gone, self.by_hand) = (ms + HOLD, false);
             if self.next.is_none() && self.is_done() {
                 self.leave();
             }
@@ -263,6 +272,9 @@ impl Below {
 
     fn turn_away(&mut self) {
         if std::mem::take(&mut self.here) {
+            if std::mem::take(&mut self.by_hand) {
+                self.gone = 0;
+            }
             // Nobody sees any more what is selected here.
             self.selection.moves_on();
             if let Some(field) = self.queue.field() {
@@ -536,6 +548,7 @@ impl Below {
     /// Lays the rows out after any change, so that the guard always knows what stands there.
     fn place(&mut self, by_daemon: bool) {
         self.sort();
+        self.queue.forget_ticks(&self.home);
         self.queue.let_go_unseen();
         let folded = self.is_folded();
         if std::mem::replace(&mut self.folded, folded) != folded {
@@ -721,7 +734,7 @@ impl Below {
         let kept = self.queue.finished.len();
         let did = self.queue.key(key, &self.home, &cx);
         if self.queue.finished.len() < kept {
-            self.closed();
+            self.closed(ms);
             return None;
         }
         if did == Did::Pass && key.code == Code::Esc {
@@ -731,8 +744,9 @@ impl Below {
         self.done(did)
     }
 
-    /// Somebody closed words without a question. Whatever stands there next is new to them.
-    fn closed(&mut self) {
+    /// Somebody closed words without a question. Whatever stands there next is new to them, and
+    /// what they write on isn't for that.
+    fn closed(&mut self, ms: u64) {
         (self.targets, self.scroll) = (Targets::default(), Scroll::default());
         self.height = 0;
         self.queue.behind = self.is_asked();
@@ -743,6 +757,7 @@ impl Below {
         if self.is_done() {
             self.leave();
         } else {
+            (self.gone, self.by_hand) = (ms + HOLD, true);
             self.place(false);
         }
     }
@@ -911,7 +926,7 @@ impl Below {
         let kept = self.queue.finished.len();
         let did = self.queue.tap_at(&tap, hit.cell, &self.home, &cx);
         if self.queue.finished.len() < kept {
-            self.closed();
+            self.closed(ms);
             return None;
         }
         if !was && self.queue.at.is_none() {
@@ -986,6 +1001,16 @@ impl Queue {
                 field.let_go();
             }
         }
+    }
+
+    /// Ticks stay with the words that somebody wrote beside them, also without their question.
+    fn forget_ticks(&mut self, home: &Home) {
+        let (finished, sent) = (&self.finished, &self.sent);
+        self.ticked.retain(|v, _| {
+            home.needs.iter().any(|need| is(need, v))
+                || finished.iter().any(|left| left.of.as_ref() == Some(v))
+                || sent.iter().any(|to| to.version == *v && to.field.is_some())
+        });
     }
 
     /// The daemon was away for a while, and its question is back. So are the words that somebody

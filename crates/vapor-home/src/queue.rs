@@ -2390,7 +2390,10 @@ impl Part for Queue {
         let last: Vec<_> = needs.iter().rev().take_while(here).map(version).collect();
         self.later
             .retain(|v| !last.contains(v) && needs.iter().any(|n| is(n, v)));
-        self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        // Below a session, they can outlive their question.
+        if !self.below {
+            self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        }
         let is_of = |need: &Need, rows: &str| {
             let width = rows.strip_prefix(&key(need));
             width.is_some_and(|width| width.starts_with(' '))
@@ -2544,8 +2547,9 @@ impl Part for Queue {
                 sent.taken = true;
                 if let Some(field) = sent.field.take() {
                     let sent = self.sent.remove(index);
-                    // Below a session, somebody can have written on after the answer went out.
-                    if self.below && !field.is_empty() && field.text() != sent.words {
+                    // Somebody can have written on after the answer went out.
+                    let more = !field.is_empty() && field.text() != sent.words;
+                    if keeps(self.below, &sent.version) && more {
                         let left = Left::new(sent.from, field, sent.version);
                         self.finished.push_back(left);
                     }

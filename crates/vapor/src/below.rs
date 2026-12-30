@@ -164,6 +164,13 @@ impl Rows {
         }
     }
 
+    /// The terminal has had another size, and its rows have moved meanwhile.
+    pub(crate) fn again(&self) {
+        let mut state = self.state();
+        state.card.again();
+        state.version += 1;
+    }
+
     /// The time of day, for what is left to answer. A selection beyond the text in view goes on
     /// more often than that.
     pub(crate) fn tick(&self, now: u64) {
@@ -436,12 +443,12 @@ impl State {
             }
             Side::Client => rest.extend_from_slice(part),
             Side::Card => {
-                // A drag can go on above the card. A button that goes up there clicks on nothing,
-                // so the card only hears that it is no longer down.
-                let off = at.up && here == Side::Client;
                 // The card counts from its own first row, also before the terminal shows that it
                 // has more of them.
                 let top = self.size.1.saturating_sub(self.card.height());
+                // A drag can go on above the card. A button that goes up there clicks on nothing,
+                // so the card only hears that it is no longer down.
+                let off = at.up && (here == Side::Client || row <= top);
                 if row <= top && !at.up && !wheel && !moves {
                     // It has fewer rows than the terminal still keeps for it.
                     return;

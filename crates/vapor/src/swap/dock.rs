@@ -30,6 +30,9 @@ pub(super) struct Docked<W: Write> {
     copied: Option<String>,
     /// The whole terminal, and how many rows the card had when it was laid out there.
     laid: Option<(TermSize, usize)>,
+    /// The terminal has had other sizes since then. These are the fewest rows, and the width of
+    /// another one if any was different.
+    other: Option<TermSize>,
     /// Since when that has been out of date.
     late: Option<Instant>,
     /// Since when the client has been silent, once [`Self::fit`] has seen that it is.
@@ -63,6 +66,7 @@ impl<W: Write> Docked<W> {
             drawn: 0,
             copied: None,
             laid: None,
+            other: None,
             late: None,
             silent: None,
             taken: None,
@@ -92,18 +96,23 @@ impl<W: Write> Docked<W> {
         now: Instant,
     ) -> io::Result<Fit> {
         self.rows.resize(whole.cols, whole.rows);
+        self.has_size(whole);
+        if self.other.is_some() {
+            self.rows.again();
+        }
         self.look();
         let mut moved = false;
-        if self.laid == Some((whole, self.card.lines.len())) {
+        if self.other.is_none() && self.laid == Some((whole, self.card.lines.len())) {
             self.late = None;
         } else {
-            let resized = self.laid.is_some_and(|(size, _)| size != whole);
+            let resized = self.other.is_some();
             let late = self.is_late(now);
             let rests = self.dock.free() && screen.frame_complete();
             // A terminal of another size has forgotten where the client's part ends.
             if self.dock.between() && (resized || rests || late) {
                 let had_rows = self.has_rows();
                 let below = if looks { 0 } else { rows_below_cursor(screen) };
+                self.clear(whole, below);
                 self.lay_out(whole, below);
                 moved = resized && (had_rows || self.has_rows());
             }
@@ -116,6 +125,30 @@ impl<W: Write> Docked<W> {
         let rows = whole.rows.saturating_sub(self.dock.rows()).max(1);
         let size = TermSize { rows, ..whole };
         Ok(Fit { size, moved })
+    }
+
+    /// The terminal has this size, whether or not anybody can follow it yet.
+    fn has_size(&mut self, size: TermSize) {
+        let Some((whole, _)) = self.laid else {
+            return;
+        };
+        if size == whole && self.other.is_none() {
+            return;
+        }
+        let other = self.other.get_or_insert(size);
+        other.rows = other.rows.min(size.rows);
+        if size.cols != whole.cols {
+            other.cols = size.cols;
+        }
+    }
+
+    /// The old lines have moved with each size that the terminal has had. In the lowest one, they
+    /// came the closest to the client's cursor.
+    fn clear(&mut self, whole: TermSize, below: u16) {
+        if let Some(other) = self.other.take_if(|other| *other != whole) {
+            let size = (other.rows, other.cols);
+            self.dock.keep(size, below, &[], false, &mut self.bytes);
+        }
     }
 
     /// Whether the client has had its time to finish a frame.
@@ -138,14 +171,15 @@ impl<W: Write> Docked<W> {
         self.dock.keep(size, below, lines, *keys, &mut self.bytes);
         self.laid = Some((whole, lines.len()));
         self.drawn = self.card.version;
-        self.late = None;
+        (self.other, self.late) = (None, None);
     }
 
     /// The client gets the whole terminal, until the next [`Self::fit`].
     pub(super) fn give_back(&mut self) -> io::Result<()> {
         if let Some((whole, _)) = self.laid.take() {
-            let size = (whole.rows, whole.cols);
-            self.dock.keep(size, 0, &[], false, &mut self.bytes);
+            let size = self.other.take().unwrap_or(whole);
+            self.dock
+                .keep((size.rows, size.cols), 0, &[], false, &mut self.bytes);
         }
         self.rows.shown(self.drawn, None, self.dock.pixels());
         self.flush()
@@ -188,9 +222,12 @@ impl<W: Write> Docked<W> {
         let Some((whole, rows)) = self.laid else {
             return Ok(());
         };
-        let size = self.size.as_ref().and_then(|size| size());
-        if size.is_some_and(|size| size != whole) {
-            // The terminal has moved the rows, and nobody can tell how far.
+        if let Some(size) = self.size.as_ref().and_then(|size| size()) {
+            self.has_size(size);
+        }
+        if self.other.is_some() {
+            // The terminal has moved the rows, and nobody can tell how far. They don't come back
+            // with its old size.
             self.rows.lost();
         } else if lines <= rows && !self.dock.waits() {
             // Nobody can answer what they see only a part of.
@@ -237,13 +274,17 @@ impl<W: Write> Write for Docked<W> {
 mod tests {
     use super::*;
     use crate::below::tests::{PAUSE, answered, question};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::{Arc, Mutex};
     use vapor_proto::below::{Asks, part_of_form};
     use vapor_proto::home::{Given, Need};
 
     const WHOLE: TermSize = TermSize { rows: 24, cols: 80 };
     const FOLDERS: [&str; 2] = ["The old builds", "The archive"];
+    /// Each of these has a row of its own.
+    const APART: [&str; 2] = [
+        "Remove the old builds of last year and keep the rest of the folder",
+        "Remove the archive with all of its photos and keep the rest of it",
+    ];
 
     /// A client, and the person's terminal.
     struct Pane {
@@ -251,7 +292,7 @@ mod tests {
         rows: Rows,
         client: VtScreen,
         terminal: VtScreen,
-        whole: TermSize,
+        whole: Arc<Mutex<TermSize>>,
         now: Instant,
     }
 
@@ -259,14 +300,24 @@ mod tests {
         fn new() -> Self {
             let rows = Rows::default();
             let screen = || VtScreen::new(WHOLE.rows.into(), WHOLE.cols.into(), 100);
+            let whole = Arc::new(Mutex::new(WHOLE));
+            let mut docked = Docked::new(Vec::new(), rows.clone());
+            let size = Arc::clone(&whole);
+            docked.size = Some(Arc::new(move || Some(*size.lock().unwrap())));
             Self {
-                docked: Docked::new(Vec::new(), rows.clone()),
+                docked,
                 rows,
                 client: screen(),
                 terminal: screen(),
-                whole: WHOLE,
+                whole,
                 now: Instant::now(),
             }
+        }
+
+        /// The person's window gets another size.
+        fn resize(&mut self, rows: u16, cols: u16) {
+            *self.whole.lock().unwrap() = TermSize { rows, cols };
+            self.terminal.resize(rows.into(), cols.into());
         }
 
         /// The session has a question with these answers.
@@ -300,9 +351,10 @@ mod tests {
         /// The session's loop comes around after this many milliseconds.
         fn turn(&mut self, later: u64) -> Fit {
             self.now += Duration::from_millis(later);
+            let whole = *self.whole.lock().unwrap();
             let fit = self
                 .docked
-                .fit(self.whole, &self.client, false, self.now)
+                .fit(whole, &self.client, false, self.now)
                 .unwrap();
             let size = (usize::from(fit.size.rows), usize::from(fit.size.cols));
             if size != (self.client.rows(), self.client.cols()) {
@@ -314,6 +366,16 @@ mod tests {
         fn key(&mut self, read: &[u8]) {
             self.rows.wait(PAUSE);
             assert_eq!(self.rows.sort(read, false), b"");
+        }
+
+        /// A click on the row where the terminal has these words. Says whether the client got it.
+        fn click(&mut self, words: &str) -> bool {
+            let rows = self.terminal.visible_lines();
+            let at = rows.iter().position(|row| row.contains(words)).unwrap() + 1;
+            let click = format!("\x1b[<0;10;{at}M\x1b[<0;10;{at}m");
+            let rest = self.rows.sort(click.as_bytes(), false);
+            assert!(rest.is_empty() || rest == click.as_bytes());
+            !rest.is_empty()
         }
 
         fn shows(&self) -> Vec<String> {
@@ -341,9 +403,16 @@ mod tests {
                 assert_eq!(pane.arrives(), "");
             }
         }
-        pane.whole.rows = 30;
-        let fit = pane.turn(100);
-        assert_eq!((fit.size, fit.moved), (pane.whole, false));
+        // The window has another size for a moment, and then one that stays.
+        for rows in [20, WHOLE.rows, 30] {
+            pane.resize(rows, WHOLE.cols);
+            assert_eq!(pane.switch(100), "");
+            if rows != 20 {
+                let fit = pane.turn(100);
+                assert_eq!((fit.size, fit.moved), (TermSize { rows, ..WHOLE }, false));
+                assert_eq!(pane.arrives(), "");
+            }
+        }
         pane.docked.end().unwrap();
         assert_eq!(pane.arrives(), "");
     }
@@ -476,8 +545,7 @@ mod tests {
         let taken = WHOLE.rows - pane.turn(0).size.rows;
         pane.arrives();
         for (rows, cols) in [(30, 80), (30, 70), (24, 80)] {
-            pane.whole = TermSize { rows, cols };
-            pane.terminal.resize(rows.into(), cols.into());
+            pane.resize(rows, cols);
             let fit = pane.turn(0);
             pane.arrives();
             let size = TermSize {
@@ -611,8 +679,7 @@ mod tests {
             for wait in [30, 90, 270, 330, 900, 3000] {
                 let mut pane = Pane::new();
                 let mut requests = pane.rows.requests().unwrap();
-                pane.whole = TermSize { rows: 9, cols: 60 };
-                pane.terminal.resize(9, 60);
+                pane.resize(9, 60);
                 pane.rows.set(Asks {
                     needs: vec![need.clone()],
                     ..Asks::default()
@@ -678,36 +745,36 @@ mod tests {
             let row = above + 1;
             pane.key(format!("\x1b[<0;10;{row}M\x1b[<0;10;{row}m").as_bytes());
             pane.switch(0);
-            assert_eq!((pane.rows.here(), pane.text()), (here, was));
+            assert_eq!((pane.rows.here(), pane.text()), (here, was.clone()));
+            // Nor does a button that went down on the card.
+            let (col, line) = pane
+                .rows
+                .find(["Ctrl+Q answer", "Esc close"][usize::from(here)]);
+            assert!(line > usize::from(row));
+            for up in usize::from(row)..line {
+                pane.key(format!("\x1b[<0;{col};{line}M").as_bytes());
+                pane.rows.wait(100);
+                pane.rows
+                    .sort(format!("\x1b[<0;{col};{up}m").as_bytes(), false);
+                pane.switch(0);
+                assert_eq!((pane.rows.here(), pane.text()), (here, was.clone()), "{up}");
+            }
         }
     }
 
     // [screen.guard] [queue.person-answers]
     #[test]
     fn a_click_gives_no_answer_while_the_terminal_has_another_size() {
-        let answers = [
-            "Remove the old builds of last year and keep the rest of the folder",
-            "Remove the archive with all of its photos and keep the rest of it",
-        ];
-        for (n, answer) in answers.iter().enumerate() {
+        for (n, answer) in APART.iter().enumerate() {
             for less in 1..=3 {
                 let mut pane = Pane::new();
                 let mut requests = pane.rows.requests().unwrap();
-                let high = Arc::new(AtomicU16::new(WHOLE.rows));
-                let rows = Arc::clone(&high);
-                pane.docked.size = Some(Arc::new(move || {
-                    let rows = rows.load(Ordering::Relaxed);
-                    Some(TermSize { rows, ..WHOLE })
-                }));
                 pane.draw(&"line\r\n".repeat(30));
-                pane.asks("q", answers);
+                pane.asks("q", APART);
                 pane.turn(0);
                 pane.arrives();
                 // The window gets a bar of tabs while the login changes.
-                pane.whole.rows -= less;
-                high.store(pane.whole.rows, Ordering::Relaxed);
-                pane.terminal
-                    .resize(pane.whole.rows.into(), WHOLE.cols.into());
+                pane.resize(WHOLE.rows - less, WHOLE.cols);
                 pane.switch(500);
                 assert!(pane.shows().is_empty());
                 for follows in [false, true] {
@@ -715,16 +782,148 @@ mod tests {
                         pane.turn(500);
                         pane.arrives();
                     }
-                    let rows = pane.terminal.visible_lines();
-                    let at = rows.iter().position(|row| row.contains(answer)).unwrap() + 1;
                     pane.rows.wait(PAUSE);
-                    let click = format!("\x1b[<0;10;{at}M\x1b[<0;10;{at}m");
-                    let rest = pane.rows.sort(click.as_bytes(), false);
                     // Until the rows have followed, the terminal is all the client's.
-                    assert_eq!(rest.is_empty(), follows);
+                    assert_eq!(pane.click(answer), !follows);
                     let given = answered(requests.try_recv().ok());
                     assert_eq!(given, follows.then(|| Given::One(n.to_string())));
                 }
+            }
+        }
+    }
+
+    // [screen.guard] [queue.person-answers]
+    #[test]
+    fn a_terminal_that_has_its_old_size_again_gets_the_rows_anew() {
+        let meanwhile: [&[(u16, u16)]; 13] = [
+            &[(5, 80)],
+            &[(16, 80)],
+            &[(21, 80)],
+            &[(23, 80)],
+            &[(25, 80)],
+            &[(40, 80)],
+            &[(24, 60)],
+            &[(24, 99)],
+            &[(20, 80), (10, 80)],
+            &[(10, 80), (40, 80)],
+            &[(40, 80), (16, 80)],
+            &[(24, 60), (20, 80)],
+            &[(5, 80), (24, 80)],
+        ];
+        let whole = "\x1b[?1049h";
+        for (start, last) in [("", 24), (whole, 24), ("", 30), (whole, 30)] {
+            for (n, (sizes, moves)) in (0..2).flat_map(|n| {
+                let each = meanwhile
+                    .iter()
+                    .flat_map(|sizes| [(sizes, false), (sizes, true)]);
+                each.map(move |each| (n, each))
+            }) {
+                let on = format!("{start:?} {sizes:?}, then {last}, {moves}");
+                let mut pane = Pane::new();
+                let mut requests = pane.rows.requests().unwrap();
+                pane.draw(&format!("{start}{}", "line\r\n".repeat(30)));
+                pane.asks("q", APART);
+                pane.turn(0);
+                pane.arrives();
+                pane.key(b"\x11");
+                // The bar of tabs comes and goes while the login changes.
+                for (rows, cols) in sizes.iter().copied().chain([(last, WHOLE.cols)]) {
+                    pane.resize(rows, cols);
+                    pane.switch(500);
+                    if moves {
+                        // The card is drawn again, where it stood before.
+                        pane.key(b"\x1b[B");
+                        pane.switch(500);
+                    }
+                    assert!(pane.shows().is_empty(), "{on}");
+                }
+                pane.rows.wait(PAUSE);
+                if pane.text().contains(APART[n]) {
+                    assert!(pane.click(APART[n]), "{on}");
+                }
+                assert!(requests.try_recv().is_err(), "{on}");
+
+                let fit = pane.turn(500);
+                assert!(fit.moved && !pane.turn(20).moved, "{on}");
+                pane.arrives();
+                assert!(pane.rows.here() && pane.shows() == ["q"], "{on}");
+                let text = pane.text();
+                for once in ["Question", APART[0], APART[1]] {
+                    assert_eq!(text.matches(once).count(), 1, "{on} {text}");
+                }
+                let above = usize::from(fit.size.rows) - 1;
+                pane.draw(&"more\r\n".repeat(above));
+                let shown = pane.terminal.visible_lines();
+                assert!(
+                    shown[..above].iter().all(|row| row == "more"),
+                    "{on} {shown:#?}"
+                );
+                assert!(shown.last().unwrap().contains("Later"), "{on} {shown:#?}");
+                // They have moved under whoever is about to click or to press Enter.
+                pane.click(APART[n]);
+                pane.rows.sort(b"\r", false);
+                assert!(requests.try_recv().is_err(), "{on}");
+                pane.rows.wait(PAUSE);
+                pane.click(APART[n]);
+                let given = answered(requests.try_recv().ok());
+                assert_eq!(given, Some(Given::One(n.to_string())), "{on}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_fewest_rows_and_any_other_width_of_the_terminal_count() {
+        for (sizes, counts) in [
+            (&[(24, 80)][..], None),
+            (&[(30, 80)], Some((30, 80))),
+            (&[(30, 80), (24, 80)], Some((24, 80))),
+            (&[(10, 80), (40, 80), (24, 80)], Some((10, 80))),
+            (&[(40, 80), (24, 60), (24, 80)], Some((24, 60))),
+            (&[(20, 60), (10, 80), (30, 80)], Some((10, 60))),
+        ] {
+            let mut pane = Pane::new();
+            pane.asks("q", FOLDERS);
+            pane.turn(0);
+            for (rows, cols) in sizes.iter().copied() {
+                pane.resize(rows, cols);
+                pane.switch(500);
+            }
+            let other = pane.docked.other.map(|size| (size.rows, size.cols));
+            assert_eq!(other, counts, "{sizes:?}");
+            // The next turn follows the last one, and nothing is left of the others.
+            pane.turn(500);
+            assert_eq!(pane.docked.other, None, "{sizes:?}");
+        }
+    }
+
+    /// A change of login can also be the end of the session.
+    #[test]
+    fn no_line_stays_behind_when_the_session_ends_in_a_terminal_of_another_size() {
+        for start in ["", "\x1b[?1049h"] {
+            for sizes in [&[5][..], &[16], &[23], &[40], &[23, 24], &[16, 30]] {
+                let on = format!("{start:?} {sizes:?}");
+                let mut pane = Pane::new();
+                pane.draw(&format!("{start}{}", "line\r\n".repeat(30)));
+                pane.asks("q", APART);
+                pane.turn(0);
+                pane.arrives();
+                for rows in sizes {
+                    pane.resize(*rows, WHOLE.cols);
+                    pane.switch(500);
+                }
+                pane.docked.end().unwrap();
+                pane.arrives();
+                let shown = pane.terminal.visible_lines();
+                let picture = pane.terminal.cursor().0;
+                assert!(
+                    shown[..picture].iter().all(|row| row == "line"),
+                    "{on} {shown:#?}"
+                );
+                assert!(
+                    shown[picture..].iter().all(String::is_empty),
+                    "{on} {shown:#?}"
+                );
+                assert!(picture > 0 || sizes == [5], "{on} {shown:#?}");
             }
         }
     }

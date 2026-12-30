@@ -2651,6 +2651,46 @@ fn words_that_went_out_twice_wait_for_both_replies() {
     }
 }
 
+// [queue.answer-once] [queue.person-answers]
+#[test]
+fn words_that_somebody_wrote_on_stay_when_the_daemon_has_only_the_first_ones() {
+    for refused_first in [false, true] {
+        let mut now = home([name()]);
+        let mut queue = entered(&now);
+        let mut later = cx(WIDE);
+        let mut sent = Vec::new();
+        for words in ["Pages", " and tabs"] {
+            if !sent.is_empty() {
+                // The daemon has said nothing for so long that the question is back.
+                later.now += HIDE;
+                queue.enter(From::Above, &now, &later);
+            }
+            queue.paste(words, &now, &later);
+            let did = press_in(&mut queue, &now, &[Code::Enter], &later);
+            let Did::And(Then::Ask(to)) = did else {
+                panic!("no answer went out");
+            };
+            sent.push(to);
+        }
+        now.needs.clear();
+        queue.changed(&now, &later);
+        // It takes one answer to a question, and its two replies come in any order.
+        let refused = HomeReply::Refused {
+            why: Refusal::Gone,
+            say: "Already answered.".into(),
+        };
+        let mut replies = vec![(&sent[0], HomeReply::Done), (&sent[1], refused)];
+        if refused_first {
+            replies.reverse();
+        }
+        for (to, reply) in replies {
+            queue.reply_to(to, reply, &now, &later);
+        }
+        let shown = drawn(queue.lines(&now, &later));
+        assert_eq!(shown.matches("Pages and tabs").count(), 1, "{shown}");
+    }
+}
+
 // [queue.person-answers] [queue.changed]
 #[test]
 fn a_late_refusal_waits_until_the_person_leaves_the_next_field() {
