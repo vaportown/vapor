@@ -1,0 +1,20 @@
+Follow an open change across sessions and remember work to do after it merges.
+
+  vapor prs list [--json]
+  vapor prs forges [--json]
+  vapor prs track <url | owner/repo#number>
+                  [--forge <forge>] [--host <hostname>]
+                  [--external] [--session <id>]
+                  [--followup-repo <repo>] [--followup-goal <text>] [--followup-ref <ref>] [--json]
+  vapor prs untrack <id | owner/repo#number> [--json]
+  vapor prs sweep [--forge <forge>] [--host <hostname>]
+                  [--discover-owner <org>] [--discover-author <user>] [--stale-hours <hours>] [--json]
+  vapor prs revivals [--json]
+  vapor prs ack <event-key> [--json]
+
+Use track with a full HTTPS URL. Add --external for an upstream change.
+To request a reminder after a merge, supply both --followup-repo and
+--followup-goal. If the session ends, check revivals and use ack after
+you handle a reminder. Tracking a change leaves merging to you.
+
+Vapor watches pull requests on GitHub and GitHub Enterprise through `gh`.

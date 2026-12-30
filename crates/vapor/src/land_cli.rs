@@ -19,40 +19,6 @@ use vapor_core::landing::{
 };
 use vapor_proto::MergeMethod;
 
-const HELP: &str = "Watch a pushed change from a Vapor session or wait for its outcome.
-
-  vapor land [<number> | <url>] [--repo <owner/name>] [--no-merge] [--wait]
-  vapor land --merge [<number> | <url>] [--repo <owner/name>] [--wait]
-      [--head <commit>] [--base <branch>] [--method <squash|merge|rebase>]
-  vapor land preference <pull-request-url>
-  vapor land preference <repository-url> <base> [local|draft|review|checks|merge|clear]
-  vapor land --list
-  vapor land --cancel [<number> | <url>] [--repo <owner/name>]
-
-A new watch follows checks. Add --wait to wait for the outcome in a subagent
-or outside a session. After review and permission to merge, run
-vapor land --merge <url> --head <commit> --base <branch>. Use the full commit
-ID and pull request URL. A new head or base requires another merge request.
-
-Use preference with a pull request URL to see its head, base, and your saved
-stopping point. Set one from your own shell outside a session, for example
-vapor land preference https://github.com/example/api main review
-Use clear to remove it. A preference never queues a merge.
-Without a target, gh pr view finds the pull request for this branch.
-Vapor lands GitHub and GitHub Enterprise pull requests.
-
-vapord reports failures and follows new commits on the same branch. A watch
-without a merge request reports passing checks once per commit and destination.
-A hold or blocking review defers that notice. A draft or hold label prevents
-Vapor from requesting a merge.
-The default method is squash.
-
-On GitHub, Vapor can merge the passing head directly when auto-merge is
-disabled or the pull request is ready for a direct merge. --list shows this
-host's landings. --cancel stops the watch and asks GitHub to withdraw
-Vapor's queued auto-merge. Check GitHub for the outcome and any separate merge
-queue entry.";
-
 const USE: &str = "Run `vapor land --help` for the forms.";
 const FALLBACK: &str = "Check the change on GitHub with `gh pr checks <url> --watch`.";
 const OUTSIDE: &str = "Run `vapor land` inside a Vapor session (`vapor claude`, `vapor codex`, or `vapor agy`) so vapord can send updates. Outside a session, check GitHub with `gh pr checks <url> --watch`.";
@@ -980,7 +946,7 @@ async fn wait_until_done_with(
 /// Runs `vapor land ...` and returns the exit code.
 pub async fn run(args: &[String]) -> Result<i32, String> {
     match parse(args)? {
-        Plan::Help => println!("{HELP}"),
+        Plan::Help => print!("{}", crate::embedded_text::land_help()?),
         Plan::Forges { json } => {
             if json {
                 println!(

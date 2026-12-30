@@ -49,21 +49,23 @@ fn main() {
             "shepherd_help",
             include_str!("src/shepherd_help.txt").into(),
         ),
+        ("land_help", include_str!("src/land_help.txt").into()),
+        ("msg_help", include_str!("src/msg_help.txt").into()),
+        ("prs_help", include_str!("src/prs_help.txt").into()),
+        ("monitor_help", include_str!("src/monitor_help.txt").into()),
         ("help", help::help_text()),
         ("bash", generate(Shell::Bash)),
         ("zsh", generate(Shell::Zsh)),
         ("fish", generate(Shell::Fish)),
     ] {
+        if name.ends_with("_help") {
+            println!("cargo:rerun-if-changed=src/{name}.txt");
+        }
         let start = reference.len();
         reference.push_str(&text);
         let range = format!("{start}..{}", reference.len());
         fs::write(out.join(format!("{name}.range")), range).unwrap();
     }
-    println!("cargo:rerun-if-changed=src/connections_help.txt");
-    println!("cargo:rerun-if-changed=src/opencode_help.txt");
-    println!("cargo:rerun-if-changed=src/work_help.txt");
-    println!("cargo:rerun-if-changed=src/mission_help.txt");
-    println!("cargo:rerun-if-changed=src/shepherd_help.txt");
     println!("cargo:rerun-if-changed=src/guide.md");
     pack("reference", &reference);
 }

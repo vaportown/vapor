@@ -57,6 +57,22 @@ pub(crate) fn shepherd_help() -> Result<String, String> {
     generated_text!("shepherd_help")
 }
 
+pub(crate) fn land_help() -> Result<String, String> {
+    generated_text!("land_help")
+}
+
+pub(crate) fn msg_help() -> Result<String, String> {
+    generated_text!("msg_help")
+}
+
+pub(crate) fn prs_help() -> Result<String, String> {
+    generated_text!("prs_help")
+}
+
+pub(crate) fn monitor_help() -> Result<String, String> {
+    generated_text!("monitor_help")
+}
+
 pub(crate) fn desktop() -> Result<String, String> {
     decode(
         include_bytes!(concat!(env!("OUT_DIR"), "/desktop.z")),
@@ -115,6 +131,10 @@ mod tests {
         assert_eq!(work_help().unwrap(), include_str!("work_help.txt"));
         assert_eq!(mission_help().unwrap(), include_str!("mission_help.txt"));
         assert_eq!(shepherd_help().unwrap(), include_str!("shepherd_help.txt"));
+        assert_eq!(land_help().unwrap(), include_str!("land_help.txt"));
+        assert_eq!(msg_help().unwrap(), include_str!("msg_help.txt"));
+        assert_eq!(prs_help().unwrap(), include_str!("prs_help.txt"));
+        assert_eq!(monitor_help().unwrap(), include_str!("monitor_help.txt"));
     }
 
     #[test]
@@ -126,6 +146,10 @@ mod tests {
             mission_help().unwrap(),
             work_help().unwrap(),
             shepherd_help().unwrap(),
+            land_help().unwrap(),
+            msg_help().unwrap(),
+            prs_help().unwrap(),
+            monitor_help().unwrap(),
             help().unwrap(),
             completion(Shell::Bash).unwrap(),
             completion(Shell::Zsh).unwrap(),

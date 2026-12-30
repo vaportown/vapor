@@ -19,29 +19,6 @@ use vapor_proto::monitors::{
 use crate::VaporClient;
 use crate::shared::label;
 
-const HELP: &str = "Wake an open session on a timer or when a GitHub Actions run finishes.
-
-Closing or resetting the conversation ends its monitors. For work that must
-continue, such as checking a beta until approval, use vapor mission create.
-
-  vapor monitor add --in <duration> [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] <prompt...>
-  vapor monitor add --every <duration> [--max-checks <n>] [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] <prompt...>
-  vapor monitor add --github-run <url | owner/repo#id[@attempt]> [--every <duration>] [--until <duration>] [--label <text>] [--key <key>] [--session <id>] [--json] [--] [prompt...]
-  vapor monitor ls [--all] [--session <id>] [--json]
-  vapor monitor show <id> [--json]
-  vapor monitor done <id> [--note <text>] [--json]
-  vapor monitor rm <id> [--json]
-
-Use owner/repo#42@2 or a run URL ending in /attempts/2 to follow only the
-second attempt. Without an attempt number, Vapor follows the latest attempt.
-
-The local service keeps watching across login switches and delivers the
-`Vapor:` prompt to the same session. A timer wakes the agent to do the check.
-
-Durations use positive numbers with s, m, h, or d (such as 30s, 10m, or 2h).
-Retry with --key to get the same active monitor. If the settings differ,
-Vapor warns on stderr and keeps the active monitor unchanged. Run `vapor monitor done <id>` once the watched work finishes.";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Plan {
     Help,
@@ -470,7 +447,7 @@ fn print_detail(rec: &MonitorRecord) {
 pub async fn run(args: &[String]) -> Result<i32, String> {
     match parse(args)? {
         Plan::Help => {
-            println!("{HELP}");
+            print!("{}", crate::embedded_text::monitor_help()?);
             Ok(0)
         }
         Plan::List {
