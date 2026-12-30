@@ -794,6 +794,8 @@ struct LivePty {
     /// the number of the person's Enters when it came on the screen, and of Vapor's. Until
     /// then a refusal in the conversation is an old one.
     opening_history: Option<(u64, u64)>,
+    /// What the client showed, as a screen epoch, when Vapor's Enter ended that.
+    asked_on: Cell<Option<u64>>,
     /// A failed handoff remains actionable across idle reports and partial redraws.
     blocked_handoff: Option<BlockedHandoff>,
     keeper: Option<Box<keeper::Keeper>>,
@@ -1157,6 +1159,21 @@ impl LivePty {
         since == Some(self.enters_written.get())
     }
 
+    /// Whether what stands on the screen is from before anybody asked this client for anything.
+    /// A busy one can take a while to draw after Vapor's Enter.
+    fn shows_history(&self) -> bool {
+        let unanswered = self.asked_on.get() == Some(self.screen.screen_epoch());
+        self.only_opened() || self.opening_history.is_some() && unanswered
+    }
+
+    /// Counts an Enter from Vapor.
+    fn wrote_enter(&self) {
+        if self.only_opened() {
+            self.asked_on.set(Some(self.screen.screen_epoch()));
+        }
+        self.enters_written.set(self.enters_written.get() + 1);
+    }
+
     fn assemble(
         spec: &SpawnSpec,
         account: AccountRecord,
@@ -1329,6 +1346,7 @@ impl LivePty {
             answered: Cell::new(None),
             screen_reset: false,
             opening_history: None,
+            asked_on: Cell::new(None),
             blocked_handoff: None,
             keeper: None,
             paste_screen: None,
@@ -2119,7 +2137,7 @@ impl LivePty {
         // Leave can arrive after a paste, before the writer accepts Enter.
         let sent = self.send_keys_if(bytes, || !self.reserved() && allowed())?;
         if sent && submits(bytes) {
-            self.enters_written.set(self.enters_written.get() + 1);
+            self.wrote_enter();
         }
         Ok(sent)
     }
@@ -2327,7 +2345,7 @@ impl LivePty {
 
     fn editor_state(&self) -> ScreenClassification {
         let state = classify(to_vt_provider(self.provider), &self.screen);
-        if !self.only_opened() {
+        if !self.shows_history() {
             return self.paid.at_limit(state, &self.screen);
         }
         match state {
@@ -16532,6 +16550,7 @@ mod tests {
             answered: Cell::new(None),
             screen_reset: false,
             opening_history: None,
+            asked_on: Cell::new(None),
             blocked_handoff: None,
             keeper: None,
             paste_screen: None,

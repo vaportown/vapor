@@ -15779,6 +15779,8 @@ case $start in
 2)
     cat '{limit}'
     IFS= read -r request || exit 3
+    # A busy machine. The refusal of the login before stands there meanwhile.
+    [ {kept} = false ] || sleep 1
     turn 2 "$request"
     fails 2 unread
     if [ {kept} = true ]; then

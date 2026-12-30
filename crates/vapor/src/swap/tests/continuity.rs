@@ -2109,6 +2109,37 @@ fn an_old_refusal_in_a_codex_conversation_is_history() {
     assert_eq!(state(&pty), (true, false));
 }
 
+/// A client can take its time after Enter. Until it draws something, its screen still ends in
+/// what another login refused, and this one isn't full.
+#[test]
+fn an_old_refusal_stays_history_until_the_client_draws_after_an_enter() {
+    use vapor_vt::samples::{CLAUDE_LIMIT_HISTORY, CODEX_USAGE_LIMIT};
+    for (provider, conversation) in [
+        (ProviderKind::Claude, CLAUDE_LIMIT_HISTORY),
+        (ProviderKind::Codex, CODEX_USAGE_LIMIT),
+    ] {
+        let (mut pty, _reader, written, pace) = idle_handoff_client();
+        pty.provider = provider;
+        pty.account.provider = provider;
+        pty.opening_history = Some((0, 0));
+        pty.draw(conversation.as_bytes());
+        let limited =
+            |pty: &LivePty| is_limit_state(ScreenView::read(pty).classification).is_some();
+        let line = "Resume the guide check";
+        let delivery = pty
+            .deliver_prompt(line, &mut Vec::new(), &pace, false, || false)
+            .unwrap();
+        assert_eq!(written.text(), format!("{line}\r"), "{provider:?}");
+        assert_eq!(delivery, PromptDelivery::Unconfirmed, "{provider:?}");
+        assert!(!limited(&pty), "{provider:?}");
+        // The next release of Vapor couldn't tell what the client drew since.
+        assert!(!pty.client_carry().only_opened, "{provider:?}");
+        // This login refuses the turn, too.
+        pty.draw(conversation.as_bytes());
+        assert!(limited(&pty), "{provider:?}");
+    }
+}
+
 #[test]
 fn a_client_with_the_same_conversation_hears_only_what_it_cannot_know() {
     let dir = tempfile::tempdir().unwrap();
