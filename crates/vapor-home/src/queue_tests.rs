@@ -1788,7 +1788,8 @@ fn the_preview_answers_the_item_that_it_shows() {
 fn a_long_command_breaks_before_what_runs_next() {
     let request = |need: &Need, width| -> Vec<String> {
         let rows = super::request(need, width).into_iter();
-        rows.map(|row| Line::new("", vec![row]).text()).collect()
+        rows.map(|(row, _)| Line::new("", vec![row]).text())
+            .collect()
     };
     let check = "./scripts/check.sh --env staging";
     let mut need = keys();
@@ -2049,7 +2050,7 @@ fn the_lines_of_an_edit_have_their_own_colors() {
     need.text = "Edit file: README.md\n 9  fn a() {\n10 -    old\n10 +    new\n 1 -old\n+x".into();
     let tones: Vec<_> = super::request(&need, 60)
         .iter()
-        .map(|row| match row {
+        .map(|(row, _)| match row {
             Piece::Text { tone, .. } => *tone,
             _ => Tone::Dim,
         })
@@ -3858,7 +3859,7 @@ fn on_screen(frame: &Frame) -> HashSet<String> {
     all
 }
 
-/// The keys of a voice in the last row, as one word.
+/// The keys of a voice in the last row and where they stand, as one word.
 fn voice_keys(frame: &Frame) -> Option<String> {
     let mut rows = frame.rows.iter();
     let row = rows.find(|row| row.which == Which::Queue && row.key == "foot")?;
@@ -3869,7 +3870,11 @@ fn voice_keys(frame: &Frame) -> Option<String> {
     };
     row.spots.iter().any(voice).then(|| {
         let taps = row.spots.iter().filter(|spot| spot.tap.is_some());
-        taps.map(|spot| says(&spot.what)).collect()
+        let place = |spot: &Spot| {
+            let (x, y) = (row.margins.from, row.y);
+            format!("{}@{x},{y}", says(&spot.what))
+        };
+        taps.map(place).collect()
     })
 }
 
@@ -3925,6 +3930,7 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
     // When the person sent spoken words, and what was there then. They go out later.
     let mut spoken: Vec<(u64, HashMap<String, u64>)> = Vec::new();
     let (mut on, mut does) = (None, None::<String>);
+    let mut tapped = None::<(u64, String)>;
     // Every word that was on screen for a moment, and since when those have been there that are
     // there right now.
     let (mut read, mut there) = (HashSet::new(), HashMap::<String, u64>::new());
@@ -3967,10 +3973,14 @@ fn follow((cols, rows): (u16, u16), acts: &[Act]) -> Result<Vec<String>, String>
                     let input = match act {
                         Act::Tap(_) => {
                             sends = ["↵ send", "↵", "Send"].contains(&says.as_str());
-                            // Nobody taps on keys that have only just come.
+                            // Nobody aims at keys that have only just come to this place.
                             let since = voiced.as_ref().and_then(|keys| there.get(keys));
                             let stood = since.is_some_and(|since| ms >= since + 400);
-                            cancels = says.starts_with("Esc") && stood;
+                            // The second of two quick taps is part of the first one.
+                            let again = tapped.replace((ms, says.clone()));
+                            let again =
+                                again.is_some_and(|(at, last)| ms < at + 400 && last == *says);
+                            cancels = says.starts_with("Esc") && stood && !again;
                             means = Some(says.clone());
                             Input::Tap { col, row }
                         }
@@ -4252,6 +4262,38 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
         key(Code::Down),
     ];
     assert_eq!(follow((160, 50), &lower), Ok(Vec::new()));
+    // The last words are on their way. "Esc cancel" gets under a tap in the same moment, so the
+    // tap was about what stood there before, and the answer goes out.
+    let moved = [
+        Act::Feed(vec![(2, 1)]),
+        key(Code::Down),
+        key(Code::F2),
+        Act::Hear(LISTENS),
+        Act::Hear(DRAFT),
+        Act::Wait(400),
+        key(Code::Enter),
+        Act::Wait(400),
+        Act::Resize(80, 13),
+        Act::Tap(3),
+        Act::Hear(WORDS),
+        Act::Hear(OVER),
+    ];
+    let sent = Ok(vec!["n2".to_owned()]);
+    assert_eq!(follow((80, 24), &moved), sent);
+    // Once the row has stood there for a moment, the same tap takes the answer back.
+    let stood = moved.iter().flat_map(|act| {
+        let wait = matches!(act, Act::Resize(..)).then_some(Act::Wait(400));
+        std::iter::once(act.clone()).chain(wait)
+    });
+    let stood: Vec<_> = stood.collect();
+    assert_eq!(follow((80, 24), &stood), Ok(Vec::new()));
+    // The first of two quick taps came too early, and the second is a part of it.
+    let twice = moved.iter().flat_map(|act| match act {
+        Act::Tap(n) => vec![Act::Wait(200), Act::Tap(*n), Act::Wait(200), Act::Tap(*n)],
+        act => vec![act.clone()],
+    });
+    let twice: Vec<_> = twice.collect();
+    assert_eq!(follow((80, 24), &twice), sent);
 }
 
 fn walk(cases: u32) {

@@ -244,9 +244,11 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
     // Buffered inside C callbacks while `lock` is held, flushed immediately after `lock.unlock()`.
     private var pendingPTYWrites: [Data] = []
     private var pendingTitle: String?
+    private var pendingClipboard: String?
 
     private var _onWritePTY: ((Data) -> Void)?
     private var _onTitleChanged: ((String) -> Void)?
+    private var _onClipboardWrite: ((String) -> Void)?
 
     public var onWritePTY: ((Data) -> Void)? {
         get {
@@ -270,6 +272,21 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         set {
             lock.lock()
             _onTitleChanged = isClosed ? nil : newValue
+            lock.unlock()
+        }
+    }
+
+    /// Receives text that the program copies. The program can never read the clipboard, because
+    /// `GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ` stays unset.
+    public var onClipboardWrite: ((String) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _onClipboardWrite
+        }
+        set {
+            lock.lock()
+            _onClipboardWrite = isClosed ? nil : newValue
             lock.unlock()
         }
     }
@@ -393,6 +410,7 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
             _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_SIZE, nil)
             _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, nil)
             _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, nil)
+            _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, nil)
             _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_USERDATA, nil)
         }
 
@@ -417,8 +435,10 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         terminal = nil
         pendingPTYWrites.removeAll(keepingCapacity: false)
         pendingTitle = nil
+        pendingClipboard = nil
         _onWritePTY = nil
         _onTitleChanged = nil
+        _onClipboardWrite = nil
         lock.unlock()
     }
 
@@ -441,9 +461,11 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         guard !data.isEmpty else { return false }
         var replies: [Data] = []
         var titleUpdate: String?
+        var copiedText: String?
         let shouldRedraw: Bool
         let writeHandler: ((Data) -> Void)?
         let titleHandler: ((String) -> Void)?
+        let clipboardHandler: ((String) -> Void)?
 
         lock.lock()
         if !isClosed, let term = terminal {
@@ -457,12 +479,15 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
             pendingPTYWrites.removeAll(keepingCapacity: true)
             titleUpdate = pendingTitle
             pendingTitle = nil
+            copiedText = pendingClipboard
+            pendingClipboard = nil
             shouldRedraw = !renderHeld
         } else {
             shouldRedraw = false
         }
         writeHandler = _onWritePTY
         titleHandler = _onTitleChanged
+        clipboardHandler = _onClipboardWrite
         lock.unlock()
 
         for reply in replies {
@@ -470,6 +495,9 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         }
         if let titleUpdate {
             titleHandler?(titleUpdate)
+        }
+        if let copiedText {
+            clipboardHandler?(copiedText)
         }
         return shouldRedraw
     }
@@ -617,12 +645,11 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         mods: GhosttyMods,
         positionPx: CGPoint,
         paddingPx: CGPoint = .zero,
-        anyButtonPressed: Bool,
-        matchingFrame: UInt64? = nil
+        anyButtonPressed: Bool
     ) -> Data {
         lock.lock()
         defer { lock.unlock() }
-        guard !isClosed, matchingFrame == nil || matchingFrame == revision,
+        guard !isClosed,
               let term = terminal,
               let encoder = mouseEncoder,
               let event = mouseEvent
@@ -858,6 +885,33 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
         return nil
     }
 
+    /// Read one row as the program has it by now. The last rendered snapshot stays as it is.
+    func currentRow(_ row: Int) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed, let term = terminal, let y = UInt32(exactly: row) else { return nil }
+        var point = GhosttyPoint()
+        point.tag = GHOSTTY_POINT_TAG_VIEWPORT
+        var scalars = [UInt32](repeating: 0, count: 8)
+        var result: [String] = []
+        for x in 0..<geometry.cols {
+            point.value.coordinate = GhosttyPointCoordinate(x: x, y: y)
+            var cell = GhosttyGridRef()
+            guard ghostty_terminal_grid_ref(term, point, &cell) == GHOSTTY_SUCCESS else { return nil }
+            var count = 0
+            var read = ghostty_grid_ref_graphemes(&cell, &scalars, scalars.count, &count)
+            if read == GHOSTTY_OUT_OF_SPACE {
+                scalars = [UInt32](repeating: 0, count: count)
+                read = ghostty_grid_ref_graphemes(&cell, &scalars, scalars.count, &count)
+            }
+            guard read == GHOSTTY_SUCCESS else { return nil }
+            var text = ""
+            text.unicodeScalars.append(contentsOf: scalars[..<count].compactMap(Unicode.Scalar.init))
+            result.append(text)
+        }
+        return result
+    }
+
     // MARK: - Diagnostics & Testing Helpers
 
     public func plainTextLines() -> [String] {
@@ -964,12 +1018,33 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
                 engine.pendingTitle = ""
             }
         }
+        // A request to clear it, broken text, and anything besides text leave the clipboard as it is.
+        let clipboardWriteFn: GhosttyTerminalClipboardWriteFn = { _, ud, write in
+            guard let ud, let write else { return }
+            let engine = Unmanaged<GhosttyTerminalEngine>.fromOpaque(ud).takeUnretainedValue()
+            let request = write.pointee
+            var reply = GhosttyClipboardWriteReply()
+            ghostty_sized_init(&reply, MemoryLayout<GhosttyClipboardWriteReply>.size)
+            reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_UNSUPPORTED
+            if request.location == GHOSTTY_CLIPBOARD_LOCATION_STANDARD, request.contents_len == 1,
+               let content = request.contents?.pointee, ownedText(content.mime) == "text/plain"
+            {
+                if let text = ownedText(content.data), !text.isEmpty {
+                    engine.pendingClipboard = text
+                    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS
+                } else {
+                    reply.result = GHOSTTY_CLIPBOARD_WRITE_RESULT_INVALID_DATA
+                }
+            }
+            request.reply(write, &reply)
+        }
 
         _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_WRITE_PTY, unsafeBitCast(writePtyFn, to: UnsafeRawPointer.self))
         _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, unsafeBitCast(colorSchemeFn, to: UnsafeRawPointer.self))
         _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_SIZE, unsafeBitCast(sizeFn, to: UnsafeRawPointer.self))
         _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_RENDER_HOLD, unsafeBitCast(renderHoldFn, to: UnsafeRawPointer.self))
         _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, unsafeBitCast(titleChangedFn, to: UnsafeRawPointer.self))
+        _ = ghostty_terminal_set(term, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, unsafeBitCast(clipboardWriteFn, to: UnsafeRawPointer.self))
     }
 
     private func collectPlacementsAndSyncImagesLocked(
@@ -1191,6 +1266,11 @@ public final class GhosttyTerminalEngine: @unchecked Sendable {
             intent: .defaultIntent
         )
     }
+}
+
+/// Copies a string that `libghostty-vt` only lends to a callback. Returns nil unless it is UTF-8.
+private func ownedText(_ borrowed: GhosttyString) -> String? {
+    String(bytes: UnsafeBufferPointer(start: borrowed.ptr, count: borrowed.len), encoding: .utf8)
 }
 
 /// Reads the current cell's UTF-8 grapheme cluster into a caller-owned reusable scratch buffer.

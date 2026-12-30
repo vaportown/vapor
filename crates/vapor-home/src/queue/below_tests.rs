@@ -80,10 +80,19 @@ impl Pane {
         (u16::try_from(col).unwrap(), row)
     }
 
-    /// A click on this text.
-    fn click(&self, on: &str) -> Input {
+    /// A click on this text, and what it asks the daemon for.
+    fn click(&mut self, on: &str) -> Option<HomeRequest> {
         let (col, row) = self.find(on);
-        Input::Press { col: col + 2, row }
+        self.down((col + 2, row), 0);
+        self.lifts((col + 2, row), 80)
+    }
+
+    /// The button goes up here.
+    fn lifts(&mut self, (col, row): (u16, u16), later: u64) -> Option<HomeRequest> {
+        self.ms += later;
+        let request = self.below.input(Input::Release { col, row }, self.ms);
+        self.below.shown(self.ms);
+        request
     }
 
     /// The pointer does this so many milliseconds after the last time. It answers nothing.
@@ -755,8 +764,7 @@ fn a_click_in_a_form_leaves_the_keys_with_the_client() {
     let mut pane = Pane::new(104, 39, vec![part(1)]);
     let (_, height) = pane.stands();
     let first = answer_to(&part(1), Given::One("1".into()));
-    let click = pane.click("Coffee");
-    assert_eq!(pane.below.input(click, pane.ms), Some(first));
+    assert_eq!(pane.click("Coffee"), Some(first));
     let letter = Key::plain(Code::Char('x'));
     for needs in [Vec::new(), vec![part(2)]] {
         pane.set(needs);
@@ -766,8 +774,7 @@ fn a_click_in_a_form_leaves_the_keys_with_the_client() {
     }
     pane.wait();
     let second = answer_to(&part(2), Given::One("0".into()));
-    let click = pane.click("Tea");
-    assert_eq!(pane.below.input(click, pane.ms), Some(second));
+    assert_eq!(pane.click("Tea"), Some(second));
 }
 
 #[test]
@@ -807,9 +814,8 @@ fn a_begun_answer_is_work_that_another_program_would_lose() {
 #[test]
 fn a_click_is_a_whole_answer() {
     let mut pane = Pane::new(104, 39, vec![store()]);
-    let click = pane.click("Postgres");
     let sent = answer("store", Given::One("1".into()));
-    assert_eq!(pane.below.input(click.clone(), pane.ms), Some(sent));
+    assert_eq!(pane.click("Postgres"), Some(sent));
     assert!(!pane.below.here());
 
     // The rows came under a finger on its way down.
@@ -818,14 +824,128 @@ fn a_click_is_a_whole_answer() {
         id: "next".into(),
         ..store()
     }]);
-    assert_eq!(pane.below.input(click, pane.ms), None);
+    pane.ms += HOLD - 1;
+    assert_eq!(pane.click("Postgres"), None);
     // The line itself brings somebody to the question.
     pane.wait();
-    assert_eq!(
-        pane.below.input(Input::Press { col: 4, row: 0 }, pane.ms),
-        None
-    );
+    assert_eq!(pane.click("Question"), None);
     assert!(pane.below.here());
+}
+
+// [screen.tap]
+#[test]
+fn a_click_counts_when_the_button_goes_up() {
+    let sent = || Some(answer("store", Given::One("1".into())));
+    let pane = || Pane::new(104, 39, vec![store()]);
+    let on = pane().find("Postgres");
+    let other = pane().find("Redis");
+    let words = pane().find("Which store");
+    // However long somebody holds the button, and wherever the pointer was meanwhile.
+    for later in [0, 80, 10 * HOLD] {
+        let mut pane = pane();
+        pane.down(on, 0);
+        pane.drag(other, 20);
+        pane.drag((on.0 + 4, on.1), 20);
+        assert_eq!(pane.lifts((on.0 + 7, on.1), later), sent());
+    }
+    // Whoever slides off an answer has changed their mind. The client still has the keys.
+    for off in [other, words, (4, 0), (on.0 + 40, on.1), (100, 30)] {
+        let mut pane = pane();
+        pane.down(on, 0);
+        pane.drag(off, 100);
+        assert_eq!(pane.lifts(off, 50), None, "{off:?}");
+        assert!(!pane.below.here(), "{off:?}");
+        pane.wait();
+        assert_eq!(pane.click("Postgres"), sent());
+    }
+    // Nobody saw it go up here, or somebody went on with something else.
+    let goes_on = [
+        Input::Point {
+            col: on.0,
+            row: on.1,
+        },
+        Input::Key(CHORD),
+        Input::Wheel {
+            by: 1,
+            col: on.0,
+            row: on.1,
+        },
+    ];
+    for input in goes_on {
+        let mut pane = pane();
+        pane.down(on, 0);
+        pane.points(input.clone(), 50);
+        assert_eq!(pane.lifts(on, 50), None, "{input:?}");
+    }
+    let mut pane = pane();
+    pane.down(on, 0);
+    pane.below.resize(104, 40);
+    pane.below.shown(pane.ms);
+    assert_eq!(pane.lifts(on, 2 * HOLD), None);
+}
+
+// [screen.tap] [queue.changed]
+#[test]
+fn a_question_that_comes_under_the_button_gets_no_click() {
+    let next = Need {
+        id: "next".into(),
+        ..store()
+    };
+    // Its other answer is another one, so the one under the pointer can mean something else.
+    let changed = Need {
+        seen: "2".into(),
+        reply: Reply::One {
+            answers: answers(&["Neither", "Postgres", "Other…"]),
+        },
+        ..store()
+    };
+    for then in [next, changed] {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        let (col, row) = pane.find("Postgres");
+        pane.down((col + 2, row), 0);
+        pane.set(vec![then.clone()]);
+        // Somebody holds the button for so long that they could have read the new one.
+        let (at, _) = pane.find("Postgres");
+        assert_eq!(pane.lifts((at + 2, row), 3 * HOLD), None, "{then:?}");
+        assert!(!pane.below.here());
+        assert_eq!(
+            pane.click("Postgres"),
+            Some(answer_to(&then, Given::One("1".into())))
+        );
+    }
+}
+
+// [screen.tap]
+#[test]
+fn a_drag_over_the_question_leaves_the_keys_with_the_client() {
+    // A hand slips a little during a click.
+    for to in [(0, 0), (3, 0), (0, 1), (4, 0), (0, 2), (30, 1)] {
+        let mut pane = Pane::new(104, 39, vec![store()]);
+        let (col, row) = pane.find("Which store");
+        pane.down((col, row), 0);
+        let at = (col + to.0, row + to.1);
+        pane.drag(at, 100);
+        assert_eq!(pane.lifts(at, 50), None);
+        assert_eq!(pane.below.here(), to.0 <= 3 && to.1 <= 1, "{to:?}");
+    }
+}
+
+// [screen.tap]
+#[test]
+fn a_second_click_right_after_a_slow_one_does_nothing() {
+    let mut pane = Pane::new(104, 39, vec![folders()]);
+    let on = pane.find("Delete the");
+    let ticks = |pane: &Pane| pane.text().matches('✓').count();
+    pane.down(on, 0);
+    assert_eq!(ticks(&pane), 0);
+    pane.up(on, 2 * HOLD);
+    assert_eq!(ticks(&pane), 1, "{}", pane.text());
+    pane.down(on, 80);
+    pane.up(on, 80);
+    assert_eq!(ticks(&pane), 1);
+    pane.down(on, HOLD);
+    pane.up(on, 80);
+    assert_eq!(ticks(&pane), 0);
 }
 
 #[test]
@@ -1088,6 +1208,7 @@ fn a_pointer_beyond_own_words_brings_the_rows_that_come_next() {
 enum Step {
     Types(&'static str),
     Tap(u16, u16),
+    Press(u16, u16),
     Drag(u16, u16),
     Lift(u16, u16),
     Wheel(i16),
@@ -1151,6 +1272,7 @@ fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         8 => prop::sample::select(keys.to_vec()).prop_map(Step::Types),
         2 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Tap(col, row)),
+        1 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Press(col, row)),
         2 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Drag(col, row)),
         1 => (0..160u16, 0..30u16).prop_map(|(col, row)| Step::Lift(col, row)),
         1 => (-4..5i16).prop_map(Step::Wheel),
@@ -1179,7 +1301,13 @@ proptest! {
                     pane.keys.settle(&mut inputs);
                     inputs.pop()
                 }
-                Step::Tap(col, row) => Some(Input::Press { col, row }),
+                Step::Tap(col, row) => {
+                    // Nothing goes out before the button does.
+                    let press = pane.below.input(Input::Press { col, row }, pane.ms);
+                    prop_assert_eq!(press, None);
+                    Some(Input::Release { col, row })
+                }
+                Step::Press(col, row) => Some(Input::Press { col, row }),
                 Step::Drag(col, row) => Some(Input::Drag { col, row }),
                 Step::Lift(col, row) => Some(Input::Release { col, row }),
                 Step::Wheel(by) => Some(Input::Wheel { by, col: 3, row: 1 }),

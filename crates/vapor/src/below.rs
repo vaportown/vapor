@@ -427,11 +427,16 @@ impl State {
             }
             Side::Client => rest.extend_from_slice(part),
             Side::Card => {
-                // A drag can go on above the card, and the button can go up there.
-                let row = row.saturating_sub(above).max(1);
-                let col = at.col.saturating_sub(1) / width + 1;
-                let at = Pointer { row, col, ..at }.write();
-                Parser::default().feed(at.as_bytes(), inputs);
+                // A drag can go on above the card. A button that goes up there clicks on nothing,
+                // so the card only hears that it is no longer down.
+                let off = at.up && here == Side::Client;
+                let at = Pointer {
+                    row: row.saturating_sub(above).max(1),
+                    col: at.col.saturating_sub(1) / width + 1,
+                    button: if off { 35 } else { at.button },
+                    up: at.up && !off,
+                };
+                Parser::default().feed(at.write().as_bytes(), inputs);
             }
         }
     }

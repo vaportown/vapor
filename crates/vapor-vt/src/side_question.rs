@@ -178,6 +178,7 @@ mod tests {
         let tops = [
             &[RULE][..],
             &["▔▔▔▔▔▔▔▔▔▔ ctrl+y to paste deleted text ▔"],
+            &["▔ ctrl+y to paste deleted text ▔"],
             &[WAITS, RULE],
             &["❯ /btw Which input failed?", ""],
             &[
@@ -255,6 +256,13 @@ mod tests {
             rows(&[RULE, "  Usage: 40 percent of /btw", "", "  esc to close"]),
             rows(&[RULE, "  /btw What failed?", "", "  Press esc to close"]),
             rows(&["▔▔▔▔", "  /btw What failed?", "", "  esc to close"]),
+            // A reply quotes one, so its rule isn't at the left edge.
+            rows(&[
+                "  ▔▔▔▔▔▔▔▔▔▔▔▔",
+                "  /btw What failed?",
+                "",
+                "  esc to close",
+            ]),
             rows(&[RULE, "  (+1 earlier /btw)", "", "  esc to close"]),
             rows(&[RULE, "  (+1 earlier /btw)", "  esc to close"]),
             rows(&[

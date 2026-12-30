@@ -5,7 +5,7 @@
 //! The reader takes over the frame without changing the prompt, lists, or focus.
 
 use super::*;
-use crate::view::{Tap, age};
+use crate::view::{Tap, age, flow};
 use crate::views::{compact, measurement};
 use vapor_proto::views::{Card, Edit, Layout, MAX_VALUE, Order, Preferences, Subject, View};
 
@@ -49,8 +49,8 @@ fn button(key: &str, text: impl Into<String>) -> Line {
 }
 
 fn paragraph(lines: &mut Vec<Line>, name: &str, tone: Tone, text: &str, width: usize) {
-    for (i, words) in wrap(text, width.max(2), 0).into_iter().enumerate() {
-        lines.push(line(&format!("{name}/{i}"), tone, words));
+    for (i, (words, join)) in flow(text, width.max(2), 0).into_iter().enumerate() {
+        lines.push(line(&format!("{name}/{i}"), tone, words).joined(join));
     }
 }
 
@@ -598,13 +598,24 @@ impl Screen {
         }
         let top = if p.pending.is_some() { 0 } else { p.top };
         let rev = p.item.as_ref().map_or(0, |item| item.revision);
+        let shown = top..total.min(top + room);
+        let ends = layout::beyond(&shown, total, |nth| Line {
+            nth: Some(nth),
+            ..lines[nth].clone()
+        });
+        layout::complete(lines.get_mut(shown).into_iter().flatten(), ends);
         for (i, l) in lines.iter_mut().enumerate().skip(top).take(room) {
             l.marked = i == cursor;
+            l.nth = Some(i);
             l.key = format!("panel/{rev}/{}", l.key);
             place((i - top + 1) as u16 * step, std::mem::take(l));
         }
         let count = self.home.needs.len();
-        let note = if self.away.is_some() || self.missed {
+        let copied = self.selection.note();
+        let tone = copied.as_ref().map_or(Tone::Dim, |_| Tone::Text);
+        let note = if let Some(copied) = copied {
+            copied
+        } else if self.away.is_some() || self.missed {
             "Offline".into()
         } else if count > 0 {
             format!("{count} need you")
@@ -621,7 +632,7 @@ impl Screen {
                     if m.width < 28 { "↑ Up" } else { "↑ Prev" },
                     "prev",
                 ),
-                Piece::new(Tone::Dim, format!("  {note}")),
+                Piece::new(tone, format!("  {note}")),
             ],
         );
         foot.right.push(Piece::tap(Tone::Title, "Next ↓", "next"));
@@ -898,4 +909,4 @@ impl Screen {
     }
 }
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

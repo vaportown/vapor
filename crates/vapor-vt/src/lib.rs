@@ -8,6 +8,7 @@ mod added_folder;
 mod antigravity_screen;
 pub mod approval;
 pub mod classify;
+mod claude_question;
 mod claude_screen;
 mod codex_screen;
 mod dialog;

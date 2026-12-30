@@ -177,7 +177,7 @@ impl Reader {
 }
 
 impl Replies {
-    fn read_only(&self) -> bool {
+    pub(super) fn read_only(&self) -> bool {
         self.reader.as_ref().is_some_and(Reader::read_only)
     }
 
@@ -242,7 +242,7 @@ impl Replies {
         }
     }
 
-    pub(super) fn paste(&mut self, text: &str) -> bool {
+    pub(super) fn paste(&mut self, text: &str, whole: bool) -> bool {
         let Some(reader) = &self.reader else {
             return false;
         };
@@ -254,7 +254,7 @@ impl Replies {
             return true;
         }
         draft.note.clear();
-        if !self.voice.paste(text) {
+        if !self.voice.paste(text, whole) {
             self.voice.stop(&mut draft.field);
             if !draft.field.paste(text) {
                 draft.note = "Paste too long. Shorten it and try again.".into();
@@ -790,12 +790,8 @@ impl Screen {
                 self.replies.reader.as_mut().unwrap().scroll(by.into());
             }
             Input::Tap { col, row } => {
-                if self.shown_at.is_none_or(|ms| ms > arrived) {
-                    return true;
-                }
-                let on_buttons = |at: usize| self.frame.rows[at].key == "buttons";
-                if self.frame.at(col, row).is_some_and(on_buttons)
-                    && self.selection.taps_again(arrived)
+                if self.shown_at.is_none_or(|ms| ms > arrived)
+                    && !self.is_as_seen((col, row), arrived)
                 {
                     return true;
                 }

@@ -13311,6 +13311,7 @@ mod tests {
 
     mod answered;
     mod approval_input;
+    mod claude_question;
     mod continuity;
     mod free_resets;
     mod inbox;

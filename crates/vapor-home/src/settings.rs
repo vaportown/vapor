@@ -13,7 +13,7 @@
 //! a client for Home, and a separate model or connection for each client.
 
 use crate::fit::Token;
-use crate::view::{CellWidth, Cx, Foot, Head, Line, Piece, Tap, Tone, Which, wrap};
+use crate::view::{CellWidth, Cx, Foot, Head, Join, Line, Piece, Tap, Tone, Which, wrap};
 use std::cmp::Ordering::{Equal, Greater, Less};
 use std::collections::BTreeMap;
 use vapor_proto::home::{Home, HomeRequest};
@@ -491,8 +491,7 @@ impl List {
                 lines.push(Line::blank());
             }
             if n == values {
-                let rows = wrap(self.switches, width, 0).into_iter();
-                lines.extend(rows.map(|row| Line::new("list", vec![Piece::new(Tone::Text, row)])));
+                lines.extend(Line::flow("list", Tone::Text, self.switches, width));
                 if airy {
                     lines.push(Line::blank());
                 }
@@ -684,7 +683,7 @@ fn cells(pieces: &[Piece]) -> usize {
 }
 
 /// A name with its indent, and its sentence: from the cell `beside` of the same row on, or from
-/// the cell `under` of the next one.
+/// the cell `under` of the next one. Each of the two is one line of text.
 fn rows_of(
     key: &str,
     (indent, mut name): (usize, Vec<Vec<Piece>>),
@@ -692,22 +691,29 @@ fn rows_of(
     beside: Option<usize>,
     under: usize,
 ) -> Vec<Line> {
-    let mut says = says.into_iter();
+    let mut says = says.into_iter().enumerate();
+    let mut label = 0;
     if let (Some(at), Some(row)) = (beside, name.first_mut())
-        && let Some(first) = says.next()
+        && let Some((_, first)) = says.next()
     {
         let space = at.saturating_sub(indent + cells(row));
         row.push(Piece::new(Tone::Dim, " ".repeat(space)));
+        label = row.len();
         row.extend(first);
     }
-    let name = name.into_iter().map(|row| (indent, row));
-    let says = says.map(|row| (beside.unwrap_or(under), row));
-    name.chain(says)
-        .map(|(indent, left)| Line {
-            indent: u16::try_from(indent).unwrap_or(u16::MAX),
-            ..Line::new(key, left)
-        })
-        .collect()
+    let name = name.into_iter().enumerate();
+    let name = name.map(|(n, row)| (n, indent, row));
+    let says = says.map(|(n, row)| (n, beside.unwrap_or(under), row));
+    let rows = name.chain(says).map(|(n, indent, left)| Line {
+        indent: u16::try_from(indent).unwrap_or(u16::MAX),
+        join: Join::nth(n),
+        ..Line::new(key, left)
+    });
+    let mut rows: Vec<_> = rows.collect();
+    if let Some(first) = rows.first_mut() {
+        first.label = label;
+    }
+    rows
 }
 
 /// The text in as few rows as it needs. A single word in the last row looks left over, so the

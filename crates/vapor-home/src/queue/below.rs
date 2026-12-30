@@ -10,8 +10,12 @@
 //!
 //! What somebody types goes to the client until they turn to these rows, with [`CHORD`], with a
 //! click, or with "Open" in the queue. A question that arrives takes no key.
+//!
+//! A click can be a whole answer, so it counts when the button goes up, as everywhere in Vapor.
+//! Whoever slides off an answer has changed their mind.
 
 use super::{CLOSE_FINISHED, Choice, Queue, called, is, pills, sign, ticks, under, version, wait};
+use crate::cursor::Field;
 use crate::fit::Token;
 use crate::keys::Input;
 use crate::layout::{self, Frame, Margins, Scroll};
@@ -68,6 +72,7 @@ pub struct Below {
     /// When Enter came last, or a click.
     pressed: Option<u64>,
     tapped: Option<(u64, Hit)>,
+    waiting: Option<Waiting>,
     /// Why nothing happened, and until when that stands here. Without a time, it stays until
     /// somebody turns to the question.
     said: Option<(String, Option<Secs>)>,
@@ -77,6 +82,15 @@ pub struct Below {
     /// the client, and not for another question.
     gone: u64,
     selection: Selection,
+}
+
+/// The button went down here, and not on text that somebody writes. The click counts when the
+/// button goes up.
+#[derive(Debug)]
+struct Waiting {
+    at: u64,
+    cell: (u16, u16),
+    hit: Option<Hit>,
 }
 
 impl Below {
@@ -105,6 +119,7 @@ impl Below {
             height: 0,
             pressed: None,
             tapped: None,
+            waiting: None,
             said: None,
             next: None,
             gone: 0,
@@ -115,7 +130,7 @@ impl Below {
     /// The size of the whole terminal.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         if (cols, rows) != (self.cols, self.rows) {
-            self.selection.end(self.queue.field());
+            self.end_press();
             (self.cols, self.rows) = (cols, rows);
             self.height = 0;
             self.place(false);
@@ -222,8 +237,7 @@ impl Below {
     fn turn_away(&mut self) {
         if std::mem::take(&mut self.here) {
             // Nobody sees any more what is selected here.
-            let field = self.queue.field();
-            self.selection.end(field);
+            self.end_press();
             self.selection.moves_on();
             if let Some(field) = self.queue.field() {
                 field.let_go();
@@ -244,30 +258,32 @@ impl Below {
         if self.height == 0 {
             return None;
         }
-        let goes_on = match input {
-            Input::Drag { .. } | Input::Release { .. } | Input::Point { .. } => false,
-            // Whoever taps twice hasn't read yet what stands there since the first tap.
-            Input::Press { .. } => !self.is_again(ms),
-            _ => true,
-        };
-        let said = goes_on && self.selection.moves_on();
         let request = match input {
             Input::Press { col, row } => self.press((col, row), ms),
             Input::Drag { col, row } => {
-                if self.selection.drags((col, row), ms) {
-                    self.reach((col, row), ms);
-                }
+                self.drag((col, row), ms);
                 None
             }
-            Input::Release { .. } => self.lift(true),
+            Input::Release { col, row } => {
+                // The steps before it can be missing.
+                self.drag((col, row), ms);
+                let press = self.lift(true);
+                press.and_then(|press| self.click(&press, (col, row), ms))
+            }
             // Without its button, the pointer only looks around. Nobody saw it go up.
-            Input::Point { .. } => self.lift(false),
+            Input::Point { .. } => {
+                self.lift(false);
+                None
+            }
             input => {
-                self.selection.end(self.queue.field());
+                self.end_press();
+                if self.selection.moves_on() {
+                    self.place(false);
+                }
                 self.go_on(input, ms)
             }
         };
-        if self.selection.note_cut(self.queue.field()) || said {
+        if self.selection.note_cut(self.queue.field()) {
             self.place(false);
         }
         request
@@ -312,11 +328,24 @@ impl Below {
         more
     }
 
-    fn lift(&mut self, saw: bool) -> Option<HomeRequest> {
+    fn drag(&mut self, cell: (u16, u16), ms: u64) {
+        if self.selection.drags(cell, ms) {
+            self.reach(cell, ms);
+        }
+    }
+
+    /// The button went up, which somebody `saw` or not. Returns the click that waited for that.
+    fn lift(&mut self, saw: bool) -> Option<Waiting> {
         if self.selection.lift(saw, self.queue.field()) {
             self.place(false);
         }
-        None
+        self.waiting.take()
+    }
+
+    /// Every row can stand elsewhere now, so nothing goes on from the last press.
+    fn end_press(&mut self) {
+        self.selection.end(self.queue.field());
+        self.waiting = None;
     }
 
     /// Whether these rows have a say in the next key, also when they have just gone.
@@ -478,7 +507,7 @@ impl Below {
             return Vec::new();
         }
         let field = self.queue.field();
-        let selected = field.and_then(|field| self.selection.foot(field));
+        let selected = field.and_then(|field| self.selection.foot(Some(field)));
         let rule = self.rule(&cx, selected.unwrap_or_default());
         if clear || waits || self.is_folded() {
             return vec![rule];
@@ -677,37 +706,69 @@ impl Below {
         self.place(false);
     }
 
-    /// A press does at once what a click does there. When that puts the cursor into the text, a
-    /// drag goes on from there, and the next press takes the word.
+    /// Only the text that somebody writes takes a press at once. A drag goes on from there, and
+    /// the next press takes the word.
     fn press(&mut self, cell: (u16, u16), ms: u64) -> Option<HomeRequest> {
         self.lift(false);
-        let again = self.selection.presses_again(cell, ms);
-        if again && self.selection.grab(ms, self.queue.field()) {
+        let last = self.selection.last_press(cell, ms);
+        let hit = targets::hit(&self.frame, cell.0, cell.1);
+        if !matches!(&hit, Some(hit) if Field::row_of(&hit.tap).is_some()) {
+            self.waiting = Some(Waiting { at: ms, cell, hit });
+            return None;
+        }
+        self.selection.moves_on();
+        if last.is_some_and(|last| self.selection.grab(last, ms, self.queue.field())) {
             self.place(false);
             return None;
         }
-        self.selection.begin();
-        let request = self.tap(cell, ms);
+        let request = self.tap(hit, ms, ms);
+        self.place(false);
         if self.queue.field().is_some_and(|field| field.is_held()) {
             self.selection.hold(cell, ms, &self.frame);
         }
         request
     }
 
-    fn tap(&mut self, (col, row): (u16, u16), ms: u64) -> Option<HomeRequest> {
+    /// The button went up in this cell. That is a click where it went down, unless the pointer
+    /// has left what stood there.
+    fn click(&mut self, press: &Waiting, cell: (u16, u16), ms: u64) -> Option<HomeRequest> {
+        let button = |hit: &Option<Hit>| hit.as_ref().is_some_and(|hit| hit.button);
+        // A hand slips on a row of words. Whoever goes further drags over them.
+        let slips = press.cell.0.abs_diff(cell.0) <= 3 && press.cell.1.abs_diff(cell.1) <= 1;
+        let (col, row) = if button(&press.hit) || !slips {
+            cell
+        } else {
+            press.cell
+        };
         let hit = targets::hit(&self.frame, col, row);
-        self.note_read(ms);
+        let same = hit.as_ref().map(|hit| &hit.tap) == press.hit.as_ref().map(|hit| &hit.tap);
+        if !same || !button(&hit) && !slips {
+            return None;
+        }
+        // Whoever taps twice hasn't read yet what stands there since the first tap.
+        let said = !self.is_again(press.at) && self.selection.moves_on();
+        let request = self.tap(hit, press.at, ms);
+        if said {
+            self.place(false);
+        }
+        request
+    }
+
+    /// The button went down on this `at` that time. What came or changed since then is not what
+    /// somebody aimed at.
+    fn tap(&mut self, hit: Option<Hit>, at: u64, ms: u64) -> Option<HomeRequest> {
+        self.note_read(at);
         self.pressed = Some(ms);
         let Some(hit) = hit else {
             self.take(None, ms);
             return None;
         };
         let last = self.tapped.replace((ms, hit.clone()));
-        let again = last.is_some_and(|(at, last)| {
-            ms < at + HOLD && (last.row, &last.tap) == (hit.row, &hit.tap)
+        let again = last.is_some_and(|(then, last)| {
+            at < then + HOLD && (last.row, &last.tap) == (hit.row, &hit.tap)
         });
         // The rows can come under a finger that is already on its way down.
-        if again || !self.targets.settled(hit.row, ms) {
+        if again || !self.targets.settled(hit.row, at) {
             return None;
         }
         if let Some(key) = self.selection.key_of(&hit.tap.0, ms) {
@@ -717,7 +778,7 @@ impl Below {
             return None;
         }
         let row = &self.frame.rows[hit.row];
-        let tap = if self.targets.has_read(hit.row, ms) {
+        let tap = if self.targets.has_read(hit.row, at) {
             Some(hit.tap)
         } else {
             row.tap.clone()

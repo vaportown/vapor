@@ -480,13 +480,13 @@ class Screen:
         self.act(f"taps {words}")
         self.home.app.click(*self.place(words, row, cols))
 
-    def select(self, words):
-        """Drags the pointer from the first to the last letter of these words."""
-        self.place(words)
-        self.act(f"drags over {words}")
-        x, y = self.place(words)
-        first = x - len(words) // 2
-        self.home.app.drag((first, y), (first + len(words) - 1, y))
+    def select(self, words, to=None):
+        """Drags the pointer from the first letter of these words to their last one, or to the last one of `to`."""
+        to = to or words
+        self.place(words), self.place(to)
+        self.act(f"drags over {words}" if to == words else f"drags from {words} to {to}")
+        (x, y), (end, below) = self.place(words), self.place(to)
+        self.home.app.drag((x - len(words) // 2, y), (end - len(to) // 2 + len(to) - 1, below))
 
     def copied(self, words):
         """Waits until these words are what the clipboard got last."""

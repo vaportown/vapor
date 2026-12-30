@@ -1052,6 +1052,62 @@ fn a_recording_that_ends_in_nothing_keeps_the_limits_of_a_closed_session() {
     }
 }
 
+/// The guess names a project, and Enter waits for the last words. Nobody has said one, so the
+/// closed request comes back and starts.
+// [prompt.choice] [prompt.voice] [screen.select]
+#[test]
+fn a_silent_recording_starts_a_closed_request_with_its_limits() {
+    let (mut t, voice) = heard("");
+    projects::enable(&mut t);
+    t.give_back("Fix", "old");
+    t.press("ctrl+a ctrl+a ctrl+x Look enter");
+    t.reply(HomeReply::Started { id: "new".into() });
+    t.sent.clear();
+    t.press("ctrl+y ctrl+a ctrl+a f2");
+    voice.say(LISTENS);
+    t.draft(&voice, "fix orchard.test");
+    t.press("right enter");
+    t.words(&voice, "");
+    t.hear(&voice, OVER);
+    assert!(
+        matches!(t.sent.as_slice(), [HomeRequest::Start { prompt, from, .. }]
+            if prompt == "Fix" && from.as_deref() == Some("old")),
+        "{:?}",
+        t.sent
+    );
+}
+
+/// Each paste after an Enter that waits is one of its own, so a closed request among them is
+/// still known. Only the pieces of a paste that stopped belong together.
+// [prompt.voice] [screen.select] [sessions.options]
+#[test]
+fn a_closed_request_among_the_pastes_after_enter_keeps_its_limits() {
+    for (pastes, whole) in [
+        (["Look: ", "Fix"], true),
+        (["Fix", " now"], true),
+        (["F", "ix"], false),
+    ] {
+        let (mut t, voice) = heard("");
+        t.give_back("Fix", "old");
+        t.press("ctrl+a ctrl+a ctrl+x f2");
+        voice.say(LISTENS);
+        t.draft(&voice, "mend it");
+        t.press("enter");
+        for text in pastes {
+            if whole {
+                t.paste(text);
+            } else {
+                t.prompt.paste_fragment(text, &t.home, &t.cx);
+            }
+        }
+        t.words(&voice, "mend it");
+        t.hear(&voice, OVER);
+        t.reply(HomeReply::Started { id: "new".into() });
+        t.sent.clear();
+        t.owns(&pastes.concat(), Some("old"), &format!("{pastes:?}"));
+    }
+}
+
 /// The selection takes letters from the closed request and from the words beside it.
 // [prompt.voice] [screen.select] [sessions.options]
 #[test]

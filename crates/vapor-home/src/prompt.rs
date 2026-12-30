@@ -20,7 +20,8 @@ use crate::openrouter::launch::Check;
 use crate::openrouter::{Reader, Search};
 use crate::picker::{self, Folders, Hit, Pick, Route, around};
 use crate::view::{
-    Code, Cx, Did, Foot, Head, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut, wrap,
+    Code, Cx, Did, Foot, Head, Join, Key, LIST, Line, Part, Piece, Tap, Then, Tone, Which, cut,
+    flow,
 };
 use crate::voice::Voice;
 use serde::de::DeserializeOwned;
@@ -576,6 +577,8 @@ impl Prompt {
         let mut pick = self.pick.clone();
         if let Some(name) = self.lit(home) {
             pick.take(&name, home);
+            // The Enter that takes the name also leaves a picked folder, see `leave_picked`.
+            while self.field.session().is_some() && pick.undo_project(home) {}
         }
         pick
     }
@@ -892,7 +895,7 @@ impl Prompt {
             return Did::Done;
         }
         self.hear(home, cx);
-        if self.voice.paste(text) {
+        if self.voice.paste(text, whole) {
             return Did::Done;
         }
         self.let_voice(Dictation::stop);
@@ -1027,6 +1030,9 @@ impl Prompt {
         if self.review.is_some() {
             return Did::Done;
         }
+        // The same Enter can take a name first, and a recording without words gives back the
+        // request that it stood on.
+        self.leave_picked(home);
         let choice = self.pick.choice(home);
         if !(self.blank() && self.started.is_some())
             && (self.pick.unselected(home) || picker::needs_connection(&choice, home))
@@ -1227,11 +1233,15 @@ impl Prompt {
 
     // ---- Keys ----
 
+    /// A start in a folder that Vapor picked can't carry the limits of a closed session.
+    fn leave_picked(&mut self, home: &Home) {
+        while self.field.session().is_some() && self.pick.undo_project(home) {}
+    }
+
     fn keep_choice(&mut self, home: &Home, check: Check) {
         self.pick
             .drafting(home, !self.field.is_empty() || self.voice.is_open());
-        // A start in a folder that Vapor picked can't carry the limits of a closed session.
-        while self.field.session().is_some() && self.pick.undo_project(home) {}
+        self.leave_picked(home);
         // [prompt.choice] Once Enter is waiting for the last spoken words, the
         // folder that was visible must survive both those words and a refresh.
         if self.voice.sends() {
@@ -1626,22 +1636,22 @@ impl News {
     }
 
     /// The words, broken where the pane ends.
-    fn rows(&self, cx: &Cx) -> Vec<String> {
+    fn rows(&self, cx: &Cx) -> Vec<(String, Join)> {
         let keys = picker::width(&self.keys());
         let sign = usize::from(self.sign.is_some()) * 2;
         let gap = if keys > 0 { 2 } else { 0 };
         let room = usize::from(cx.width).saturating_sub(sign + gap + keys);
-        let mut rows = wrap(&self.words, room, 0);
+        let mut rows = flow(&self.words, room, 0);
         if rows.len() > ROWS {
             rows.truncate(ROWS);
-            let last = &mut rows[ROWS - 1];
+            let (last, _) = &mut rows[ROWS - 1];
             *last = cut(&format!("{last}…"), room);
         }
         rows
     }
 
     fn lines(&self, cx: &Cx) -> Vec<Line> {
-        let line = |(i, row): (usize, String)| {
+        let line = |(i, (row, join)): (usize, (String, Join))| {
             let sign = self.sign.iter().flat_map(|sign| match i {
                 0 => [sign.clone(), Piece::new(Tone::Dim, " ")],
                 _ => [Piece::new(Tone::Dim, " "), Piece::new(Tone::Dim, " ")],
@@ -1650,14 +1660,14 @@ impl News {
             Line {
                 tap: self.opens.then(|| Tap(Hit::Open.tap())),
                 right: if i == 0 { self.keys() } else { Vec::new() },
+                join,
                 ..Line::new("said", left)
             }
         };
         let mut lines: Vec<Line> = self.rows(cx).into_iter().enumerate().map(line).collect();
         if self.microphone {
-            for row in wrap(crate::voice::MICROPHONE_WHY, usize::from(cx.width), 0) {
-                lines.push(Line::new("said", vec![Piece::new(Tone::Dim, row)]));
-            }
+            let why = crate::voice::MICROPHONE_WHY;
+            lines.extend(Line::flow("said", Tone::Dim, why, cx.width.into()));
             let cue = if cx.width >= 30 {
                 vec![
                     Piece::new(Tone::Dim, "Microphone  "),
@@ -1909,11 +1919,9 @@ impl Part for Prompt {
             && news.is_none()
             && let Some(reason) = defaults::notice(&pick, home)
         {
-            for row in wrap(&reason, cx.width.into(), 0) {
-                lines.push(Line::new(
-                    "default",
-                    vec![Piece::tap(Tone::Caution, row, Hit::Models.tap())],
-                ));
+            for (row, join) in flow(&reason, cx.width.into(), 0) {
+                let row = Piece::tap(Tone::Caution, row, Hit::Models.tap());
+                lines.push(Line::new("default", vec![row]).joined(join));
             }
         }
         if !in_foot && let Some(news) = news {

@@ -9,6 +9,7 @@ use vapor_vt::{
     ScreenClassification, VtScreen, classify, classify_antigravity_lines,
     classify_claude_code_lines, classify_codex_lines, claude_limited_model_lines, claude_panel,
     claude_reported_panel, claude_side_question_open, has_empty_working_composer, menu_waits,
+    question::{Control, read_live_question, read_question},
     read_account_copy_question, read_account_copy_question_lines, read_approval_request,
     read_approval_request_lines, read_folder_question, read_folder_question_lines,
 };
@@ -157,6 +158,17 @@ const FRAGMENTS: &[&str] = &[
     "    Go Back",
     "  ❯ Go Back",
     "  Enter to confirm · Esc to cancel",
+    "  Ask · Parser",
+    "  Which parser should stay?",
+    "  │ Which parser should stay?",
+    "  │",
+    "  ❯ 1. Old",
+    "    1. Old",
+    "       Use the old one",
+    "    2. Type something else",
+    "  ❯ 2. Type something else",
+    "  ↑/↓ to navigate · enter to select · esc to cancel",
+    "  enter to select · esc to cancel",
 ];
 
 /// The rule Claude Code draws over its question about another account's conversation.
@@ -251,6 +263,18 @@ const BLOCKS: &[&[&str]] = &[
         "",
         "",
         "  Enter to confirm · Esc to cancel",
+    ],
+    // Claude Code's own question.
+    &[
+        RULE,
+        "  Ask · Parser",
+        "",
+        "  Which parser should stay?",
+        "  ❯ 1. Old",
+        "       Use the old one",
+        "    2. Type something else",
+        "",
+        "  ↑/↓ to navigate · enter to select · esc to cancel",
     ],
     // Codex: the folder question, the refusal above an editor, and both limit pickers.
     &[
@@ -452,6 +476,7 @@ fn every_block_alone_is_a_dialog_or_a_limit() {
     for block in BLOCKS {
         let lines: Vec<String> = block.iter().map(|row| (*row).to_owned()).collect();
         let read_by_some = read_account_copy_question_lines(&lines, 200).is_some()
+            || read_question(ProviderKind::ClaudeCode, &lines).is_some()
             || PROVIDERS.iter().any(|provider| {
                 read(*provider, &lines).0
                     || read_folder_question_lines(*provider, &lines, 200).is_some()
@@ -530,6 +555,16 @@ proptest! {
             prop_assert_eq!(wide.as_ref(), Some(&question));
             prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
         }
+        // Vapor moves the pointer to the choice with the number that the person picks.
+        if let Some(question) = read_question(ProviderKind::ClaudeCode, &lines) {
+            match question.control {
+                Control::Choices { labels, selected } => {
+                    prop_assert!((1..=labels.len()).contains(&selected));
+                }
+                _ => prop_assert!(false, "{:#?}", lines),
+            }
+            prop_assert_eq!(classify_claude_code_lines(&lines), ClaudeCodeState::Unknown);
+        }
         // A side question has the keyboard, so there is no editor and no menu to answer.
         let panel = claude_panel(&lines, cols);
         if claude_side_question_open(&lines) {
@@ -582,6 +617,7 @@ proptest! {
             let _ = claude_side_question_open(&screen.visible_lines());
             let _ = claude_panel(&screen.visible_lines(), cols);
             let _ = claude_reported_panel(&screen.visible_lines(), cols);
+            let _ = read_live_question(provider, &screen, &screen.visible_lines());
             if let Some(request) = read_approval_request(provider, &screen) {
                 prop_assert!(request.selected < request.choice_count);
             }
@@ -671,6 +707,7 @@ proptest! {
             }
             if provider == ProviderKind::ClaudeCode {
                 prop_assert_eq!(claude_panel(&lines, 200), None, "{:?}: {:#?}", live, lines);
+                prop_assert!(read_question(provider, &lines).is_none(), "{:?}: {:#?}", live, lines);
             }
 
             // The same rows drawn on a terminal, where long ones wrap.
@@ -686,6 +723,8 @@ proptest! {
             prop_assert_eq!(read_account_copy_question(&screen), None);
             if provider == ProviderKind::ClaudeCode {
                 prop_assert_eq!(claude_panel(&shown, 100), None, "{:?} drawn: {:#?}", live, lines);
+                let question = read_live_question(provider, &screen, &shown);
+                prop_assert!(question.is_none(), "{:?} drawn: {:#?}", live, lines);
                 prop_assert_eq!(vapor_vt::read_resume_question(&screen), None);
                 prop_assert_eq!(vapor_vt::read_imports_question(&screen), None);
                 prop_assert_eq!(vapor_vt::read_added_folder(&screen), None);

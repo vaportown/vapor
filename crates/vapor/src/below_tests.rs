@@ -442,10 +442,17 @@ fn the_pointer_belongs_to_the_side_where_its_button_went_down() {
     // The other way around, the client hears nothing.
     let (col, row) = rows.find("Question");
     assert_eq!(read(format!("\x1b[<0;{col};{row}M")), "");
-    assert_eq!(read("\x1b[<32;3;4M".into()), "");
-    assert_eq!(read("\x1b[<0;3;4m".into()), "");
+    assert_eq!(read(format!("\x1b[<32;{col};4M")), "");
+    assert_eq!(read(format!("\x1b[<0;{col};4m")), "");
+    // Up there is nothing of the question, so that was no click on its first row.
+    assert!(!rows.here());
     assert_eq!(read(format!("\x1b[<35;{col};{row}M")), "");
     assert_eq!(read(format!("\x1b[<65;{col};{row}M")), "");
+    assert!(!rows.here());
+    for up in ['M', 'm'] {
+        assert_eq!(read(format!("\x1b[<0;{col};{row}{up}")), "");
+    }
+    assert!(rows.here());
 }
 
 // [screen.select]
@@ -508,6 +515,8 @@ fn a_button_that_went_down_on_an_answer_never_goes_up_for_the_client() {
     let rows = folders();
     let (col, row) = rows.find("The archive");
     assert_eq!(rows.read(format!("\x1b[<0;{col};{row}M").as_bytes()), "");
+    // Somebody answers it elsewhere meanwhile.
+    rows.ask(Vec::new());
     assert_eq!(
         rows.latest(),
         Card {
@@ -515,7 +524,7 @@ fn a_button_that_went_down_on_an_answer_never_goes_up_for_the_client() {
             ..Card::default()
         }
     );
-    // Somebody holds it for longer than a second press has to wait.
+    // Somebody holds the button for longer than a second press has to wait.
     rows.wait(PAUSE);
     for part in ["\x1b[<32;3;4M", "\x1b[<0;3;4m"] {
         assert!(rows.listens());
@@ -531,7 +540,8 @@ fn a_terminal_that_counts_in_pixels_points_at_the_same_answer() {
     let above = ROWS - rows.latest().lines.len() as u16;
     rows.shown(rows.latest().version, Some(above), true);
     let (col, row) = rows.find("The archive");
-    let click = format!("\x1b[<0;{};{}M", col * 16 - 3, row * 34 - 9);
+    let (x, y) = (col * 16 - 3, row * 34 - 9);
+    let click = format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m");
     // Nobody has said yet how large a cell is.
     assert_eq!(rows.read(click.as_bytes()), click);
     rows.passes(b"\x1b[6;0;0t\x1b[6;34;16t\x1b[4;816;1280t");

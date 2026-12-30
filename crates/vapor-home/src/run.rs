@@ -2578,7 +2578,7 @@ mod tests {
                 Some((row + 1, before.chars().count() + 1))
             })
             .unwrap();
-        let tap = format!("\x1b[<0;{col};{row}M");
+        let tap = format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m");
         for input in ["\r", &tap] {
             // The replacement finishes at 2,500. A second write holds the loop until 3,100.
             for (times, accepts) in [
@@ -2697,7 +2697,10 @@ mod tests {
                 (5_000, Event::bytes("\x1b[B")),
                 (10_600, Event::bytes("\r")),
             ];
-            let tap = |(at, (row, col))| (at, Event::bytes(format!("\x1b[<0;{col};{row}M")));
+            let tap = |(at, (row, col))| {
+                let click = format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m");
+                (at, Event::bytes(click))
+            };
             events.extend(tap_at.map(tap));
             // "All clear" goes away at 12,000, and the write of that frame ends at 12,500.
             play_blocked(&Options::default(), events, end, &[12_000])

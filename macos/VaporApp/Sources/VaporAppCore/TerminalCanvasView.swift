@@ -92,6 +92,8 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     var onRequestMove: (() -> Void)?
     var onCompositionChange: ((Bool) -> Void)?
     var movingBetweenHosts = false
+    /// Tests replace it, because the general pasteboard belongs to the person at this Mac.
+    var pasteboard = NSPasteboard.general
     public var onRequestClosePopover: (() -> Void)?
     public var onRequestSizePreset: ((Int) -> Void)?
     public var onRequestQuit: (() -> Void)?
@@ -110,7 +112,8 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     private var scrollAccumulatorY: CGFloat = 0
     private var pressedMouseButtons: Set<Int> = []
     private var drawnFrame: UInt64?
-    private var pendingClick: (cell: CGPoint, row: [String], modifiers: NSEvent.ModifierFlags)?
+    /// The latest event of a left press, set until the program has the release.
+    private var drag: NSEvent?
     private var lastGridCols: UInt16 = 0
     private var lastGridRows: UInt16 = 0
     private var lastCursorCell: (x: UInt16, y: UInt16) = (0, 0)
@@ -151,6 +154,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     public func attach(engine: GhosttyTerminalEngine) {
         resetPointer()
+        drag = nil
         self.engine = engine
         imageCache.removeAll(keepingCapacity: false)
         let metricsChanged = refreshMetricsIfNeeded()
@@ -188,6 +192,12 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     // MARK: - View Lifecycle & Appearance
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        // The rest of the drag would arrive in the coordinates of the old window.
+        endDrag()
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -241,7 +251,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public override func resignFirstResponder() -> Bool {
-        pendingClick = nil
         let resigned = super.resignFirstResponder()
         if resigned, !movingBetweenHosts, let bytes = engine?.encodeFocus(gained: false), !bytes.isEmpty {
             onWriteInput?(bytes)
@@ -339,11 +348,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                                 defaultFg: defaultFg,
                                 colors: colors
                             )
-                            // Background animation can repaint other rows during a click.
-                            if let click = pendingClick, Int(click.cell.y) == rowIndex,
-                               !rowCellsArray.elementsEqual(click.row, by: { $0.text == $1 }) {
-                                pendingClick = nil
-                            }
                             rowDataList.append((rowY: rowIndex, cells: rowCellsArray))
                         }
                     }
@@ -731,8 +735,11 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard window?.firstResponder === self else { return super.performKeyEquivalent(with: event) }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if sendEditingKey(event, mods: mods) { return true }
         if mods == [.command] {
-            switch event.charactersIgnoringModifiers?.lowercased() {
+            // The letter that Command gives. A Russian layout has the Latin one only here, and on
+            // "Dvorak - QWERTY ⌘", Command+X is Q in `charactersIgnoringModifiers`.
+            switch event.characters?.lowercased() {
             case "v":
                 pasteFromClipboard()
                 return true
@@ -761,8 +768,35 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         return super.performKeyEquivalent(with: event)
     }
 
+    /// The program holds the text, so it gets the Command keys that select, copy, and edit it.
+    private func sendEditingKey(_ event: NSEvent, mods: NSEvent.ModifierFlags) -> Bool {
+        guard let engine, !hasMarkedText(), mods == .command || mods == [.command, .shift] else { return false }
+        let key = macOSKeyCodeToGhosttyKey(event.keyCode)
+        var letter: UInt32 = 0
+        switch key {
+        case GHOSTTY_KEY_ARROW_UP, GHOSTTY_KEY_ARROW_DOWN, GHOSTTY_KEY_ARROW_LEFT, GHOSTTY_KEY_ARROW_RIGHT:
+            break
+        case GHOSTTY_KEY_BACKSPACE where mods == .command:
+            break
+        default:
+            let typed = event.characters?.lowercased() ?? ""
+            guard typed == "z" || (mods == .command && ["a", "c", "x"].contains(typed)) else { return false }
+            letter = typed.unicodeScalars.first?.value ?? 0
+        }
+        // `mods` has no Caps Lock, which would make each of these another key to the program.
+        let bytes = engine.encodeKey(
+            action: event.isARepeat ? GHOSTTY_KEY_ACTION_REPEAT : GHOSTTY_KEY_ACTION_PRESS,
+            key: key,
+            mods: ghosttyModsFrom(mods),
+            unshiftedCodepoint: letter
+        )
+        guard !bytes.isEmpty else { return false }
+        onWriteInput?(bytes)
+        return true
+    }
+
     public func pasteFromClipboard() {
-        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty,
+        guard let text = pasteboard.string(forType: .string), !text.isEmpty,
               let encoded = engine?.encodePaste(text), !encoded.isEmpty
         else {
             return
@@ -770,9 +804,13 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         onWriteInput?(encoded)
     }
 
+    func copyToClipboard(_ text: String) {
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
     func previewLayout() {
         guard engine != nil, !hasMarkedText() else { return }
-        pendingClick = nil
         onWriteInput?(Data([0x0f]))
     }
 
@@ -930,6 +968,21 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         markedTextStorage.length > 0
     }
 
+    /// As in other Mac apps, a click keeps the text of an open composition.
+    private func endComposition(with click: NSEvent) {
+        guard hasMarkedText() else { return }
+        // An input method that knows clicks inserts its own text: Pinyin shows `ni hao`, and gives `nihao`.
+        _ = inputContext?.handleEvent(click)
+        guard hasMarkedText() else { return }
+        let text = markedTextStorage.string
+        // The text goes in once, even if the input method inserts it, too.
+        let write = onWriteInput
+        onWriteInput = nil
+        inputContext?.discardMarkedText()
+        onWriteInput = write
+        insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
+
     public func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? {
         guard hasMarkedText(), range.location >= 0, range.location <= markedTextStorage.length,
               range.length >= 0, range.length <= markedTextStorage.length - range.location,
@@ -962,7 +1015,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     // MARK: - Mouse & Scroll Input
 
     private func resetPointer() {
-        pendingClick = nil
         drawnFrame = nil
         pressedMouseButtons.removeAll()
         scrollAccumulatorY = 0
@@ -977,33 +1029,67 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         return CGPoint(x: x, y: y)
     }
 
+    /// Whether the last paint shows the current words at this cell. A press means the text that the
+    /// person sees. Other rows don't count, and neither do the words beyond a gap of three cells,
+    /// because those can belong to another column. The sign of a running session turns all the time.
+    private func isPainted(_ cell: CGPoint) -> Bool {
+        let (row, col) = (Int(cell.y), Int(cell.x))
+        guard let engine, let drawnFrame, let painted = engine.displayedRow(row, frame: drawnFrame),
+              let current = engine.currentRow(row), painted.count == current.count, col < painted.count
+        else { return false }
+        func isBlank(_ cell: String) -> Bool { cell.allSatisfy { $0 == " " } }
+        func isSign(_ cell: String) -> Bool {
+            cell.unicodeScalars.allSatisfy { $0 == " " || (0x2800...0x28ff).contains($0.value) }
+        }
+        func isSame(_ cells: some Sequence<Int>) -> Bool {
+            var (words, gap) = (false, 0)
+            for cell in cells {
+                let (was, now) = (painted[cell], current[cell])
+                guard was == now || (isSign(was) && isSign(now)) else { return false }
+                if !isBlank(was) || !isBlank(now) {
+                    (words, gap) = (true, 0)
+                } else {
+                    gap += 1
+                    if words, gap > 2 { break }
+                }
+            }
+            return true
+        }
+        return isSame((0...col).reversed()) && isSame(col..<painted.count)
+    }
+
     public override func mouseDown(with event: NSEvent) {
-        pendingClick = nil
+        endDrag()
         window?.makeFirstResponder(self)
-        guard let frame = drawnFrame, let cell = clickedCell(event),
-              let row = engine?.displayedRow(Int(cell.y), frame: frame) else { return }
-        // vapor-home treats a press as a tap. Hold it until the click completes.
-        pendingClick = (cell, row, event.modifierFlags)
+        let cell = clickedCell(event)
+        // The letters after a composition move when it ends, so a click on them only ends it.
+        let moves = hasMarkedText() && cell.map {
+            $0.y == CGFloat(lastCursorCell.y) && $0.x >= CGFloat(lastCursorCell.x)
+        } ?? false
+        endComposition(with: event)
+        guard !moves, let cell, isPainted(cell) else { return }
+        drag = event
+        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT)
+    }
+
+    // AppKit sends a drag here until its release, also when the pointer is outside of the view. The
+    // encoder then reports the nearest cell of the grid, and it skips motion within a cell.
+    public override func mouseDragged(with event: NSEvent) {
+        guard drag != nil else { return }
+        drag = event
+        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_MOTION, button: GHOSTTY_MOUSE_BUTTON_LEFT)
     }
 
     public override func mouseUp(with event: NSEvent) {
-        guard let click = pendingClick else { return }
-        pendingClick = nil
-        guard let engine, click.cell == clickedCell(event), let frame = drawnFrame,
-              engine.displayedRow(Int(click.cell.y), frame: frame) == click.row else { return }
-        let press = engine.encodeMouse(
-            action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_LEFT,
-            mods: ghosttyModsFrom(click.modifiers), positionPx: pixelPosition(for: event),
-            paddingPx: CGPoint(x: contentPadding.x * metrics.scaleFactor, y: contentPadding.y * metrics.scaleFactor),
-            anyButtonPressed: true, matchingFrame: frame
-        )
-        guard !press.isEmpty else { return }
-        onWriteInput?(press)
-        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_LEFT)
+        guard drag != nil else { return }
+        drag = event
+        endDrag()
     }
 
-    public override func mouseDragged(with event: NSEvent) {
-        if pendingClick?.cell != clickedCell(event) { pendingClick = nil }
+    private func endDrag() {
+        guard let last = drag else { return }
+        drag = nil
+        sendMouseEvent(last, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_LEFT)
     }
 
     public override func mouseMoved(with event: NSEvent) {
@@ -1022,7 +1108,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     }
 
     public override func scrollWheel(with event: NSEvent) {
-        pendingClick = nil
         guard let engine else { return }
         let steps: Int
         if event.hasPreciseScrollingDeltas {
@@ -1072,7 +1157,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             mods: ghosttyModsFrom(event.modifierFlags),
             positionPx: posPx,
             paddingPx: padPx,
-            anyButtonPressed: !pressedMouseButtons.isEmpty
+            anyButtonPressed: drag != nil || !pressedMouseButtons.isEmpty
         )
         if !bytes.isEmpty {
             onWriteInput?(bytes)
