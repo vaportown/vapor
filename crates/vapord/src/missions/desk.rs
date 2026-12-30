@@ -1212,6 +1212,19 @@ impl Desk {
         let outcome = call.map(|call| {
             let call = call?;
             super::unbound(&self.state, &known.managed.mission.folder).ok()?;
+            // [missions.stop] Waiting for the writer can take the rest of
+            // the mission's time. This check applies only before launch.
+            let now = self.hands.now();
+            if stopped()
+                || known.manager.expired(now)
+                || known
+                    .managed
+                    .mission
+                    .auto_stop
+                    .is_some_and(|p| p.expired(now))
+            {
+                return None;
+            }
             let client = call.provider;
             let ran = call.run(Duration::from_secs(vapor_core::missions::TURN), &stopped);
             let when = (mission, turn.id, clock.now);
@@ -1331,16 +1344,15 @@ impl Desk {
             .filter(|place| *place != folder && git::can_read(folder, place));
         let folders: Vec<_> = std::iter::once(folder).chain(copies).collect();
         let wish = self.wish(mission, &shown.choices);
-        // Other turns can use up the login while this one waits or reads Git.
-        // Save the charge against the same mission revision as the prompt.
         let repairs = if turn.repair { manager.repairs } else { 0 };
-        known.seen.room = self.hands.room(manager, repairs, clock.now);
-
-        let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
-        let Some(login) = login.filter(|l| {
-            crate::trail::local_ready(l, self.state.host_id(), clock.now)
-                && model_cache::room(l, turn.model, clock.now) == vapor_proto::home::Room::Ready
-        }) else {
+        let available = |now| {
+            let login = self.hands.logins().into_iter().find(|l| l.id == turn.login);
+            login.filter(|l| {
+                crate::trail::local_ready(l, self.state.host_id(), now)
+                    && model_cache::room(l, turn.model, now) == vapor_proto::home::Room::Ready
+            })
+        };
+        let Some(login) = available(self.hands.now()) else {
             return Ok(None);
         };
         let offer = model_cache::offer(&home, &turn.login, turn.model);
@@ -1353,31 +1365,53 @@ impl Desk {
         } else {
             manager_start(&wish, shown.choices.quality, &offer, repairs)
         };
-        let clock = Clock {
+        // Preparation can probe the client. Check permission before those probes,
+        // without charging the turn or holding a writer while they run.
+        let current = || Clock {
             now: self.hands.now(),
             ..clock
         };
-        let Some(step) = known.view(clock).begin(turn.id) else {
-            return Ok(None);
-        };
-        if stop.load(Ordering::Relaxed)
-            || super::unbound(&self.state, &mission.folder).is_err()
-            || !self.store(known, step, clock)?
-            || manager.expired(self.hands.now())
+        if super::unbound(&self.state, &mission.folder).is_err()
+            || db
+                .mission_record(&mission.id)?
+                .is_none_or(|m| m.revision != mission.revision)
+            || known.view(current()).begin(turn.id).is_none()
+            || stop.load(Ordering::Relaxed)
         {
             return Ok(None);
         }
-        self.hands
-            .client(&Job {
-                login: &login,
-                model: &offer.args(&start),
-                dir,
-                folders: &folders,
-                prompt: &prompt,
-                shape: &shape,
-                home: &home,
-            })
-            .map(Some)
+        let call = self.hands.client(&Job {
+            login: &login,
+            model: &offer.args(&start),
+            dir,
+            folders: &folders,
+            prompt: &prompt,
+            shape: &shape,
+            home: &home,
+        });
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        // [missions.turn] Another turn can use the login during preparation.
+        // Charge even a preparation error only if the same turn may start.
+        // The store compares the prompt's revision, including a pause followed
+        // by a resume between two looks.
+        known.seen.room = self.hands.room(manager, repairs, self.hands.now());
+        known.seen.turn = turn_of(&lock(&self.turns), &mission.id);
+        if !available(self.hands.now()).is_some_and(|current| {
+            current.provider == login.provider && current.config_dir == login.config_dir
+        }) || super::unbound(&self.state, &mission.folder).is_err()
+        {
+            return Ok(None);
+        }
+        let clock = current();
+        let Some(step) = known.view(clock).begin(turn.id) else {
+            return Ok(None);
+        };
+        if stop.load(Ordering::Relaxed) || !self.store(known, step, clock)? {
+            return Ok(None);
+        }
+        call.map(Some)
     }
 
     // ---- What came of it ----

@@ -36,7 +36,36 @@ pub struct Reviewed {
     pub canonical: &'static str,
     pub tier: Tier,
     pub note: &'static str,
+    /// Whether this release may inherit automatic tool approval without an explicit --auto.
+    pub inherit_approvals: bool,
 }
+
+pub(crate) const KIMI_PRO: Reviewed = Reviewed {
+    id: "moonshotai/kimi-k3.1-pro",
+    name: "Kimi K3.1 Pro",
+    canonical: "moonshotai/kimi-k3.1-pro-20261023",
+    tier: Tier::Frontier,
+    note: "planning and terminal work",
+    inherit_approvals: true,
+};
+
+pub(crate) const GLM_5_4: Reviewed = Reviewed {
+    id: "z-ai/glm-5.4",
+    name: "GLM 5.4",
+    canonical: "z-ai/glm-5.4-20261202",
+    tier: Tier::Frontier,
+    note: "changes across files",
+    inherit_approvals: true,
+};
+
+pub(crate) const MISTRAL_FLASH: Reviewed = Reviewed {
+    id: "mistralai/mistral-5-flash",
+    name: "Mistral 5 Flash",
+    canonical: "mistralai/mistral-5-flash-20261217",
+    tier: Tier::Daily,
+    note: "everyday edits",
+    inherit_approvals: true,
+};
 
 pub const GLIMMER: Reviewed = Reviewed {
     id: "meta/muse-glimmer-1.5",
@@ -44,73 +73,39 @@ pub const GLIMMER: Reviewed = Reviewed {
     canonical: "meta/muse-glimmer-1.5-20261218",
     tier: Tier::Daily,
     note: "30B coding model",
+    inherit_approvals: false,
 };
 
-pub const REVIEWED: [Reviewed; 10] = [
-    Reviewed {
-        id: "z-ai/glm-5.3-flash",
-        name: "GLM 5.3 Flash",
-        canonical: "z-ai/glm-5.3-flash-20260826",
-        tier: Tier::Daily,
-        note: "fast daily driver",
-    },
-    Reviewed {
-        id: "mistralai/mistral-5-flash",
-        name: "Mistral 5 Flash",
-        canonical: "mistralai/mistral-5-flash-20261217",
-        tier: Tier::Daily,
-        note: "European option",
-    },
+// [prompt.models] Start with the three Home shortcuts. An unavailable release drops out.
+pub const REVIEWED: [Reviewed; 7] = [
+    KIMI_PRO,
+    GLM_5_4,
+    MISTRAL_FLASH,
     Reviewed {
         id: "qwen/qwen4-35b-a3b",
         name: "Qwen4 35B A3B",
         canonical: "qwen/qwen4-35b-a3b-20261203",
         tier: Tier::Daily,
-        note: "lowest cost",
-    },
-    GLIMMER,
-    Reviewed {
-        id: "moonshotai/kimi-k3",
-        name: "Kimi K3",
-        canonical: "moonshotai/kimi-k3-20260715",
-        tier: Tier::Frontier,
-        note: "default frontier",
+        note: "small, focused tasks",
+        inherit_approvals: true,
     },
     Reviewed {
-        id: "z-ai/glm-5.4",
-        name: "GLM 5.4",
-        canonical: "z-ai/glm-5.4-20261202",
-        tier: Tier::Frontier,
-        note: "open frontier",
+        id: "z-ai/glm-5.3-flash",
+        name: "GLM 5.3 Flash",
+        canonical: "z-ai/glm-5.3-flash-20260826",
+        tier: Tier::Daily,
+        note: "short fixes",
+        inherit_approvals: true,
     },
     Reviewed {
         id: "xiaomi/mimo-v2.6-pro",
         name: "MiMo V2.6 Pro",
         canonical: "xiaomi/mimo-v2.6-pro-20260921",
         tier: Tier::Frontier,
-        note: "high-value coding frontier",
+        note: "coding and review",
+        inherit_approvals: true,
     },
-    Reviewed {
-        id: "thinkingmachines/inkling",
-        name: "Inkling",
-        canonical: "thinkingmachines/inkling-20260715",
-        tier: Tier::Frontier,
-        note: "US open frontier",
-    },
-    Reviewed {
-        id: "minimax/minimax-m3",
-        name: "MiniMax M3",
-        canonical: "minimax/minimax-m3-20260531",
-        tier: Tier::Frontier,
-        note: "frontier alternative",
-    },
-    Reviewed {
-        id: "moonshotai/kimi-k3.1-pro",
-        name: "Kimi K3.1 Pro",
-        canonical: "moonshotai/kimi-k3.1-pro-20261023",
-        tier: Tier::Frontier,
-        note: "high-cost frontier",
-    },
+    GLIMMER,
 ];
 
 pub fn reviewed_by_id(id: &str) -> Option<&'static Reviewed> {
@@ -637,7 +632,7 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    const KIMI: &str = "moonshotai/kimi-k3";
+    const KIMI: &str = KIMI_PRO.id;
     const GLM: &str = "z-ai/glm-5.3-flash";
     const MISTRAL: &str = "mistralai/mistral-5-flash";
 

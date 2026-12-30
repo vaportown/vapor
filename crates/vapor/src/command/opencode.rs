@@ -36,7 +36,7 @@ use vapor_proto::settings::Saved as SavedSettings;
 use vapor_providers::opencode::{
     allowance::Usd,
     request::{Automation, Review},
-    routing::{CONTEXT, GLIMMER, OUTPUT, valid_model},
+    routing::{CONTEXT, OUTPUT, valid_model},
     search::SearchFilter,
 };
 use wallet::Wallet;
@@ -740,14 +740,17 @@ async fn start_local(
         .map(Some)
 }
 
-/// Suggesting Glimmer in search keeps its prior requirement for interactive
-/// review unless the person explicitly passes `--auto`.
+/// A suggestion alone cannot grant automatic approval. The release must match too.
 fn effective_cloud_policy(
     policy: SessionPolicy,
     offer: &vapor_providers::opencode::routing::Offer,
     explicit_auto: bool,
 ) -> SessionPolicy {
-    if !explicit_auto && (offer.reviewed().is_none() || offer.id == GLIMMER.id) {
+    if !explicit_auto
+        && !offer
+            .reviewed()
+            .is_some_and(|model| model.inherit_approvals)
+    {
         manual_tools(policy)
     } else {
         policy

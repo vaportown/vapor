@@ -909,7 +909,7 @@ pub(crate) fn version_number(mut version: Vec<u32>) -> Option<String> {
 }
 
 /// `Opus`, or `Opus 5.5` while no login with a newer one has room. A model that is paid by
-/// use or runs on this computer always has its whole name, such as `Kimi K3`.
+/// use or runs on this computer always has its whole name, such as `Kimi K3.1 Pro`.
 pub(crate) fn name(family: Family, home: &Home) -> String {
     if family.client() == Client::OpenCode {
         return full(family, home);

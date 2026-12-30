@@ -48,8 +48,11 @@ struct World {
     logins: Vec<(&'static str, Option<Secs>)>,
     /// A change since the last choice of login.
     readiness: Option<AccountReadiness>,
-    /// The login of every turn that ran.
+    /// The login of every turn whose command Vapor tried to prepare.
     turns: Vec<String>,
+    /// Simulate a deadline crossing while the manager client is prepared.
+    prepare_seconds: Secs,
+    during_prepare: Option<Box<dyn FnOnce() -> Result<(), String> + Send>>,
     manager_args: Vec<String>,
     models: Vec<ModelRow>,
     refused: Vec<(AccountId, Family)>,
@@ -287,8 +290,12 @@ impl Hands for Stand {
 
     fn client(&self, job: &Job<'_>) -> Result<Call, String> {
         assert!(job.dir.join("brief.md").is_file(), "it has nothing to read");
+        let change = self.world().during_prepare.take();
+        let prepared = change.map_or(Ok(()), |change| change());
         let mut world = self.world();
         world.turns.push(job.login.id.0.clone());
+        *lock(&self.now) += world.prepare_seconds;
+        prepared?;
         world.manager_args = job.model.to_vec();
         world.open = job.folders.iter().map(|at| at.to_path_buf()).collect();
         if world.real.is_some() {
@@ -703,6 +710,9 @@ fn a_codex_workspace_timeout_preserves_the_unread_assignment_and_explains_the_re
             bed.wait(30);
             assert_eq!(bed.stand.world().said.last().unwrap().1, assignment);
             assert_eq!(before_retry, 2, "wait before retrying");
+            let retry = bed.worker(&id);
+            assert_eq!((retry.failed, retry.retry_at), (1, bed.now()));
+            assert!(bed.stand.world().running.contains(&worker));
         }
     }
     assert_eq!(bed.panes().len(), 3);
@@ -1095,6 +1105,123 @@ fn a_mission_goes_on_with_codex_once_every_login_of_claude_code_is_full() {
     assert_eq!((manager.trouble.failed, manager.turn), (0, None));
 }
 
+// [missions.stop]
+#[test]
+fn a_queued_manager_rechecks_until_before_running_the_client() {
+    use vapor_proto::missions::{AutoStop, Edit, StopPolicy};
+    for delay in [0, 1] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        let edit = Edit {
+            auto_stop: Some(AutoStop::when_done(StopPolicy {
+                until: Some(bed.now() + 121),
+                max_checks: None,
+            })),
+            ..Edit::default()
+        };
+        bed.db()
+            .edit_mission(&id, &edit, Author::Person, None, bed.now())
+            .unwrap();
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        bed.stand.world().prepare_seconds = delay;
+        let news = bed.desk.carry_out(think, bed.clock());
+        assert_eq!(bed.turns().len(), 1);
+        assert_eq!(bed.now(), T0 + 120 + delay);
+        assert_eq!(bed.mission(&id).1.began.len(), usize::from(delay == 0));
+        assert_eq!(
+            matches!(news, News::Thought { outcome: None, .. }),
+            delay == 1
+        );
+    }
+}
+
+// [missions.stop] The person can change the mission while Vapor prepares the command.
+#[test]
+fn a_queued_manager_rechecks_permission_after_preparing_the_client() {
+    use vapor_proto::missions::{AutoStop, Edit, StopPolicy};
+    let until = |at| Edit {
+        auto_stop: Some(AutoStop::when_done(StopPolicy {
+            until: Some(at),
+            max_checks: None,
+        })),
+        ..Edit::default()
+    };
+    let mut launched = Vec::new();
+    for change in [
+        Some(MissionAct::Pause),
+        Some(MissionAct::Archive),
+        Some(MissionAct::Resume),
+        None,
+    ] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        let db = bed.db();
+        db.edit_mission(&id, &until(T0 + DAY), Author::Person, None, bed.now())
+            .unwrap();
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        let now = bed.now();
+        let host = bed.desk.state.host_id().0.clone();
+        bed.stand.world().during_prepare = Some(Box::new(move || {
+            if let Some(act) = change {
+                if act == MissionAct::Resume {
+                    db.set_mission(&host, &id, MissionAct::Pause, now).unwrap();
+                }
+                db.set_mission(&host, &id, act, now).unwrap();
+            } else {
+                db.edit_mission(&id, &until(now + 1), Author::Person, None, now)
+                    .unwrap();
+            }
+            Ok(())
+        }));
+        bed.stand.world().prepare_seconds = 1;
+        let news = bed.desk.carry_out(think, bed.clock());
+        assert_eq!(bed.turns().len(), 1);
+        if !matches!(news, News::Thought { outcome: None, .. }) {
+            launched.push(change);
+        }
+    }
+    assert!(launched.is_empty(), "ran after {launched:?}");
+}
+
+// [missions.turn] An authorized preparation failure counts. A revoked login does not.
+#[test]
+fn a_queued_manager_charges_a_preparation_error_only_with_permission() {
+    for revoked in [false, true] {
+        let bed = Bed::new();
+        let id = bed.start("Uploads");
+        *lock(&bed.stand.now) += 120;
+        let tasks = bed.desk.look(bed.clock()).unwrap();
+        let think = tasks
+            .iter()
+            .find(|t| matches!(t, Task::Think { .. }))
+            .unwrap();
+        let world = bed.stand.world.clone();
+        bed.stand.world().during_prepare = Some(Box::new(move || {
+            if revoked {
+                lock(&world).readiness = Some(AccountReadiness::SignedOut);
+            }
+            Err("The client is unavailable.".into())
+        }));
+        let news = bed.desk.carry_out(think, bed.clock());
+        assert_eq!(bed.turns().len(), 1);
+        assert_eq!(matches!(news, News::Thought { outcome: None, .. }), revoked);
+        bed.desk.hear(news, bed.clock());
+        let manager = bed.mission(&id).1;
+        assert_eq!(manager.began.len(), usize::from(!revoked));
+        assert_eq!(manager.trouble.failed, u32::from(!revoked));
+    }
+}
+
 #[test]
 fn a_queued_manager_chooses_again_without_spending_a_turn() {
     for removed in [false, true] {
@@ -1390,6 +1517,61 @@ fn only_the_workers_own_delivery_survives_a_restart_as_proof() {
         bed.log(&id, EntryKind::Result).last().unwrap(),
         "The download works."
     );
+}
+
+// [missions.recover] The client can accept Enter and answer after a stale frame.
+#[test]
+fn an_uncertain_enter_survives_restart_and_the_next_instruction() {
+    let mut bed = Bed::new();
+    let id = bed.works("Uploads");
+    let worker = bed.worker(&id).session.unwrap();
+    bed.finish(&worker, "First page.");
+    bed.wait(30);
+    let tell = |text: &str| Act::Tell {
+        session: "w1".into(),
+        text: text.into(),
+    };
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell("Publish once.")).unwrap();
+    bed.desk.look(bed.clock()).unwrap();
+    let pending = bed.worker(&id).tell.unwrap();
+    let put = vapor_store::landings::InboxPut {
+        id: &pending.key,
+        session: &worker,
+        wrapper_session: "wrapper",
+        text: &pending.text,
+        source: "mission",
+    };
+    let db = bed.db();
+    assert!(db.inbox_put(&put, bed.now()).unwrap());
+    assert_eq!(
+        db.inbox_claim("wrapper", bed.now()).unwrap().unwrap().0,
+        pending.key
+    );
+    assert!(
+        db.inbox_settle("wrapper", &pending.key, "unconfirmed", bed.now())
+            .unwrap()
+    );
+    drop(db);
+    bed.writes(&worker, &[], "Published once.");
+    bed.lose(&worker);
+    bed.restart();
+    bed.clients([says("Check the receipt.", bed.now() + DAY, json!([]))]);
+    bed.wait(180);
+    assert_eq!(bed.panes(), [worker]);
+    assert!(bed.worker(&id).tell.is_none());
+    assert_eq!(
+        bed.log(&id, EntryKind::Result).last().unwrap(),
+        "Published once."
+    );
+    assert_eq!(
+        bed.log(&id, EntryKind::Problem)
+            .iter()
+            .filter(|s| s.contains("confirm"))
+            .count(),
+        1
+    );
+    crate::missions::act(&bed.desk.state, &id, &Author::Chat, &tell("Read the log.")).unwrap();
+    assert_eq!(bed.worker(&id).say.as_deref(), Some("Read the log."));
 }
 
 // [missions.stop]

@@ -415,7 +415,7 @@ fn a_tap_that_leaves_the_search_asks_for_the_price_in_the_new_folder() {
     let answer = std::sync::Arc::default();
     t.prompt.openrouter.pending = std::sync::Arc::downgrade(&answer);
     t.press("tab");
-    t.tap("Kimi K3");
+    t.tap("Kimi K3.1 Pro");
     wake(&events);
     t.prompt.changed(&t.home, &t.cx);
     assert!(t.foot().contains("start paid"), "{}", t.drawn(80));

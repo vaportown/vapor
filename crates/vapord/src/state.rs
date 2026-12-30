@@ -6297,6 +6297,7 @@ mod tests {
                         DaemonState::load_for_host(policy, Some(path), None, host).unwrap()
                     }
                 }
+                .with_home_dir(home.path().to_owned())
             };
             let state = open();
             assert_eq!(

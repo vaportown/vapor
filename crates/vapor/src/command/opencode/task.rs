@@ -530,7 +530,8 @@ fn action(home: &Path, task: &TaskRecord) -> Result<Action, String> {
     if saved.is_some() || (resume && family == Family::DeepSeek) {
         return cloud(saved);
     }
-    if family == Family::OpenRouter {
+    // [sessions.reopen] Only resolve a family shortcut when no release was recorded.
+    if family == Family::OpenRouter || release.is_some() {
         return cloud(started.and_then(|choice| choice.release));
     }
     let offer = model_cache::offer(home, &login(), family);
@@ -1078,6 +1079,32 @@ mod tests {
         assert!(action(home.path(), &task).is_err());
     }
 
+    // [sessions.reopen] A saved release takes precedence over a newer shortcut.
+    #[test]
+    fn a_named_opencode_release_survives_a_change_of_default() {
+        let home = tempfile::tempdir().unwrap();
+        let mut task: TaskRecord = serde_json::from_value(json!({
+            "id":"one", "prompt":"Continue", "title":"", "provider":"claude",
+            "cwd":"/", "project":"/", "rex_session":"", "state":"launching",
+            "headline":"", "created_at_secs":1, "updated_at_secs":1,
+            "account_id":"opencode", "facets":{
+                Started::FACET:{"family":"kimi","release":"moonshotai/kimi-k3"},
+                vapor_proto::RESUME_FACET:{"id":"ses_12345678901234567890123456"}
+            }
+        }))
+        .unwrap();
+        let picked = |task: &TaskRecord| match action(home.path(), task).unwrap() {
+            Action::Start { model, .. } => model.unwrap(),
+            _ => panic!("expected a paid start"),
+        };
+        assert_eq!(picked(&task), "moonshotai/kimi-k3");
+        task.facets.get_mut(Started::FACET).unwrap()["release"] = json!("invalid");
+        assert!(action(home.path(), &task).is_err());
+        task.facets.get_mut(vapor_proto::RESUME_FACET).unwrap()["options"] =
+            json!({"model":"lab/newer"});
+        assert_eq!(picked(&task), "lab/newer");
+    }
+
     #[test]
     fn the_record_names_the_model() {
         let home = tempfile::tempdir().unwrap();
@@ -1103,7 +1130,7 @@ mod tests {
         else {
             panic!("Kimi has no release")
         };
-        assert_eq!(kimi, "moonshotai/kimi-k3");
+        assert_eq!(kimi, "moonshotai/kimi-k3.1-pro");
         assert!(super::super::valid_model(&kimi), "{kimi}");
         assert_eq!(
             of("openrouter"),

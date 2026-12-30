@@ -301,6 +301,9 @@ pub struct Worker {
     /// The log says that it is silent, or that it can't start yet.
     #[serde(default)]
     pub silent: bool,
+    /// [missions.recover] The latest reason it couldn't start, even after the notice scrolls away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_wait: Option<String>,
     /// It can't start because no login has room for it.
     #[serde(default)]
     pub no_usage: bool,
@@ -366,6 +369,9 @@ pub struct Tell {
     /// The wrapper confirmed receipt of this key in this session.
     #[serde(default)]
     pub delivered: bool,
+    /// The wrapper may have sent Enter. Ask the manager to check before trying again.
+    #[serde(default)]
+    pub uncertain: bool,
     /// Instructions that arrived before the wrapper's last receipt.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub later: String,
@@ -1224,7 +1230,7 @@ impl<'a> View<'a> {
     pub fn plan(self) -> Option<Step> {
         let mut work = Work::new(self);
         if work.active() && self.manager.expired(self.now) {
-            work.pause_and_report("The report time arrived.");
+            work.report_deadline();
             return work.finish();
         }
         work.tidy();
@@ -1251,6 +1257,10 @@ impl<'a> View<'a> {
     pub fn begin(self, id: u64) -> Option<Step> {
         let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
         if self.manager.blocks_assignments(self.now)
+            || self
+                .mission
+                .auto_stop
+                .is_some_and(|policy| policy.expired(self.now))
             || !self.manager.queued
             || self.seen.turn != Some(id)
             || self.mission.status != Status::Active
@@ -1362,7 +1372,7 @@ impl<'a> View<'a> {
         let turn = self.manager.turn.as_ref().filter(|t| t.id == id)?;
         let mut work = Work::new(self);
         if work.active() && self.manager.expired(self.now) {
-            work.pause_and_report("The report time arrived.");
+            work.report_deadline();
             return work.finish();
         }
         // A signal or timer can become due while the manager is thinking,
@@ -1536,6 +1546,7 @@ impl<'a> View<'a> {
                         && self.folder_free(&manager.workers, i)
                         && !tell.claimed
                         && !tell.delivered
+                        && !tell.uncertain
                         && tell.at.is_some_and(|at| !passed(now, at, TYPED))
                         && let Some(seen) = self.seen.sessions.get(session)
                         && matches!(seen.doing, Doing::Idle { .. })
@@ -1645,6 +1656,30 @@ impl<'a> Work<'a> {
         let mut step = unchanged(view);
         // A command can arrive between the receipt and the next look.
         for worker in &mut step.manager.workers {
+            // [missions.recover] A stale composer is not proof of non-delivery.
+            // Retire the attempted words and report the uncertainty in the
+            // same save. Leave a timeout's close in flight. Rex can show the
+            // pane before it closes, and later words belong to its successor.
+            if let Some(tell) = worker.tell.take_if(|tell| tell.uncertain) {
+                let name = &worker.name;
+                step.lines.push(Line {
+                    author: Author::Vapor,
+                    kind: EntryKind::Problem,
+                    text: format!(
+                        "Vapor couldn't confirm that {name} received its instruction. \
+                         Check its work before sending the instruction again."
+                    ),
+                    session: worker.session.clone(),
+                    key: None,
+                });
+                worker.owes = false;
+                if !tell.later.is_empty() {
+                    worker.tell = Some(Tell {
+                        text: tell.later,
+                        ..Tell::default()
+                    });
+                }
+            }
             if let Some(tell) = &mut worker.tell
                 && !tell.later.is_empty()
                 && !tell.pending(&worker.stage, view.now)
@@ -1912,7 +1947,16 @@ impl<'a> Work<'a> {
                         if worker.tell.is_some() {
                             worker.keep_words();
                         }
-                        worker.stage = Stage::Queued;
+                        // An uncertain receipt can retire the last instruction
+                        // after Vapor asked Rex to close this pane.
+                        worker.stage = if worker.ran && worker.say.is_none() {
+                            Stage::Ended {
+                                why: Why::Failed,
+                                closing: false,
+                            }
+                        } else {
+                            Stage::Queued
+                        };
                         // Record the old pane's answer before a failed reopen
                         // can mistake it for completion of the next prompt.
                         if let Some(session) = session {
@@ -2144,6 +2188,9 @@ impl<'a> Work<'a> {
     /// The manager hears of it once, and may choose another model or another way.
     fn cant_start(&mut self, i: usize, why: &str) {
         let worker = &mut self.step.manager.workers[i];
+        // A later check can find a different obstacle without needing another manager turn.
+        let why = failure_reason(why);
+        worker.start_wait = Some(why.clone());
         if std::mem::replace(&mut worker.silent, true) {
             return;
         }
@@ -2161,6 +2208,7 @@ impl<'a> Work<'a> {
         };
         let worker = &mut self.step.manager.workers[i];
         worker.failed = worker.failed.saturating_add(1);
+        worker.start_wait = None;
         let why = failure_reason(why);
         worker.failure = Some(why.clone());
         worker.retry_at = retry_at(self.view.now, worker.failed);
@@ -2286,6 +2334,7 @@ impl<'a> Work<'a> {
             result_after: 0,
             wrote_result: false,
             silent: false,
+            start_wait: None,
             no_usage: false,
             landing: None,
         });
@@ -2385,6 +2434,9 @@ impl<'a> Work<'a> {
             EntryKind::Answer | EntryKind::Message | EntryKind::Problem => {
                 e.author != Author::Manager
             }
+            // [missions.stop] A progress report stays in the log across a
+            // resume. It must not wake a quiet wait as if a worker finished.
+            EntryKind::Result if e.author == Author::Vapor && e.session.is_none() => false,
             // [missions.stop] A scheduled result can meet the brief. Wait for the
             // worker to finish before asking the manager to decide.
             EntryKind::Result => {
@@ -2953,7 +3005,11 @@ impl<'a> Work<'a> {
         let quiet = &mut manager.scheduled_results;
         quiet.retain(|seq| *seq > self.step.read_to);
         let mut spare = manager.workers.iter().filter(|w| w.ended()).count();
-        manager.workers.retain(|w| {
+        manager.workers.retain_mut(|w| {
+            // A pane can open by request, by hand, or before a saved reply arrives.
+            if !matches!(w.stage, Stage::Queued | Stage::Opening { asked: false, .. }) {
+                w.start_wait = None;
+            }
             if spare <= REMEMBERED || !w.ended() || w.holds_place() {
                 return true;
             }

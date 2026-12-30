@@ -47,7 +47,7 @@ An agent can run `vapor opencode setup local` to request a separate terminal. Ch
 
 OpenRouter bills per request, and linked providers can bill you directly. Zero Data Retention is on by default (`zdr: true`, `data_collection: "deny"`, pinned to vetted endpoint tags), so upstream providers are asked not to retain prompts. OpenRouter safety checks apply. Pass `--no-zdr` to allow other hosts, or use `--local` to keep prompts on your computer.
 
-When you choose OpenRouter in `vapor opencode`, follow the prompts to set a weekly allowance and sign in if needed. Choose `m` to list suggested models with prices, ZDR status, traffic ranks, and coding benchmark scores. Enter a number to pick a model, type text to search OpenRouter, enter `*` to toggle default filters, or press Enter to cancel.
+When you choose OpenRouter in `vapor opencode`, follow the prompts to set a weekly allowance and sign in if needed. The list shows available suggestions, prices, ZDR status, and any traffic ranks and coding scores. Enter a number to pick a model, type text to search OpenRouter, enter `*` to toggle default filters, or press Enter to cancel.
 
 To sign in separately, run `vapor opencode login`. Once connected, list suggested models or search OpenRouter:
 
@@ -61,9 +61,15 @@ vapor opencode models --all
 
 In Search OpenRouter or at the command line, type `effort:high` to find eligible models that list high effort. Search for `persistent` to find models that advertise it separately. The labels describe [OpenRouter capabilities](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens). Searching leaves [OpenCode variants](https://opencode.ai/docs/models/#variants) and requests unchanged. Even with `--all`, Vapor omits models when it can’t bound the cost of a request.
 
-Without arguments, `vapor opencode models` lists suggested daily drivers (GLM 5.3 Flash, Mistral 5 Flash, Qwen4 35B A3B, and Muse Glimmer 1.5) and frontier options (Kimi K3, GLM 5.4, MiMo V2.6 Pro, Inkling, MiniMax M3, and Kimi K3.1 Pro). Searching with a query or flags filters by ZDR, active OpenRouter programming traffic or ZDR host count, `aicharts.io` coding benchmarks, and a $5/$15 per million input/output cap. Override defaults with `--max-price USD|off` (output cap per million tokens), `--min-bench N`, `--open-weight`, `--no-zdr`, or `--all`.
+For terminal work, start with Kimi K3.1 Pro. Try GLM 5.4 for changes across files or Mistral 5 Flash for everyday edits. These are the three paid shortcuts in Home. Your OpenCode preferences can change their order. Vapor asks before starting paid work.
 
-Use `vapor opencode --model ID` (add `--no-zdr` for models without a ZDR host) with an ID from the list. Muse Glimmer 1.5 and models outside the suggested list ask for approval in OpenCode unless you pass `--auto`. Other suggested models default to `--auto`. Review the model, price, ZDR policy, and folder before confirming. A hold reserves room for one request, and the final charge can exceed the hold.
+`vapor opencode models` also suggests Qwen4 35B A3B, GLM 5.3 Flash, MiMo V2.6 Pro, and Muse Glimmer 1.5 when available. Search lists matching suggestions first. It uses OpenRouter programming activity, host counts, and coding scores from `aicharts.io`. The default price limits are $5 per million input tokens and $15 per million output tokens.
+
+Enter a full model ID to see an eligible release even when the default search filters hide it. For example, `vapor opencode models moonshotai/kimi-k3` puts K3 before K3.1 Pro. Zero Data Retention and filters you set with `--max-price`, `--min-bench`, or `--open-weight` apply to exact matches too. Use `--all` for a broader search.
+
+Start with `vapor opencode --model ID`. Review the model, price, ZDR policy, and folder before confirming. A hold reserves room for one request, and the final charge can exceed the hold.
+
+Muse Glimmer 1.5 and models outside the suggestions ask for tool approval in OpenCode unless you pass `--auto`. The other suggested releases follow your approval settings. Reopening a conversation keeps its saved model ID even when a shortcut changes.
 
 Home approves one model per new paid session. To choose additional models, run `vapor opencode` or reopen a personal OpenRouter conversation. At **Start in this folder?**, type `y` to use one model. When other suggested models fit the available balance, allowance, and session settings, type `m` to review their rates and holds. Confirm the list to switch between those models with `/models` in OpenCode. Press Enter without confirming to cancel the start.
 

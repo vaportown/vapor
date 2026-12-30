@@ -2869,8 +2869,8 @@ mod tests {
  Claude       Opus 5.6   Sonnet  Fable                       cla 62% to reset
  Codex       [Astra 6.3] Sol     Terra                       coa 18% ~25h
  Antigravity  Neon  Carbon  Helium  Claude Opus  Claude Sonnet    back at 6pm
- OpenCode     Kimi K3 $  GLM 5.4 $  Mistral 5 Flash $  Search OpenRouter $
-              Qwen4 35B local
+ OpenCode     Kimi K3.1 Pro $  GLM 5.4 $  Mistral 5 Flash $
+              Search OpenRouter $  Qwen4 35B local
  Mission      a manager picks the models
  Effort                                                     Shift+Tab cycle
  low  medium  high  xhigh  max  persistent                       U  Ultra off
@@ -2888,11 +2888,15 @@ mod tests {
         for (key, word) in [
             ("down", "[Neon]"),
             ("down", "[Claude Opus]"),
-            ("down", "[Kimi K3]"),
+            ("down", "[Kimi K3.1 Pro]"),
             ("right", "[GLM 5.4]"),
-            ("left", "[Kimi K3]"),
-            ("down", "[Search OpenRouter]"),
-            ("up", "[Kimi K3]"),
+            ("left", "[Kimi K3.1 Pro]"),
+            ("down", "[Mistral 5 Flash]"),
+            ("right", "[Search OpenRouter]"),
+            ("left", "[Mistral 5 Flash]"),
+            ("down", "[Qwen4 35B]"),
+            ("up", "[Mistral 5 Flash]"),
+            ("up", "[Kimi K3.1 Pro]"),
         ] {
             t.press(key);
             let rows = t.drawn(54);
@@ -2962,8 +2966,9 @@ mod tests {
  Codex  [Astra 6.3] Sol  Terra     coa 18% ~25h
  Antgrv  Neon  Carbon  Helium           back at 6pm
          Claude Opus  Claude Sonnet
- OpnCde  Kimi K3 $  GLM 5.4 $  Mistral 5 Flash $
-         Search OpenRouter $  Qwen4 35B local
+ OpnCde  Kimi K3.1 Pro $  GLM 5.4 $
+         Mistral 5 Flash $  Search OpenRouter $
+         Qwen4 35B local
  Mission  a manager picks the models
  Effort                                  ⇧⇥ cycle
  low  med  high  xhigh  max
@@ -2991,7 +2996,9 @@ mod tests {
 
          Claude Sonnet
 
- OpnCde  Kimi K3 $  GLM 5.4 $
+ OpnCde  Kimi K3.1 Pro $
+
+         GLM 5.4 $
 
          Mistral 5 Flash $
 

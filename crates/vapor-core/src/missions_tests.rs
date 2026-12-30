@@ -1222,6 +1222,24 @@ fn setting_the_clock_back_cannot_buy_a_seventh_turn() {
     assert_eq!(bed.turn().id, 7);
 }
 
+// [missions.stop]
+#[test]
+fn a_queued_manager_rechecks_until_before_spending_a_turn() {
+    let mut bed = Bed::new();
+    bed.now += 120;
+    bed.mission.auto_stop = Some(vapor_proto::missions::StopPolicy {
+        until: Some(bed.now + 1),
+        max_checks: None,
+    });
+    bed.store(bed.view().plan().unwrap());
+    let id = bed.turn().id;
+    bed.seen.turn = Some(id);
+    assert!(bed.view().begin(id).is_some());
+    bed.now += 1;
+    assert!(bed.view().begin(id).is_none());
+    assert!(bed.manager.began.is_empty());
+}
+
 #[test]
 fn a_turn_queued_on_fable_before_an_update_cannot_start() {
     let mut bed = Bed::new();
@@ -1386,6 +1404,62 @@ fn a_worker_without_a_login_waits_and_the_manager_hears_of_it_once() {
         (bed.worker("w1").failed, bed.worker("w1").silent),
         (0, false)
     );
+}
+
+// [missions.recover]
+#[test]
+fn the_first_start_wait_is_safe_in_the_log_too() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    bed.opened(W1, Pane::Stuck("No room.\nTOKEN=synthetic".into()));
+    let problem = bed
+        .log
+        .iter()
+        .find(|e| e.kind == EntryKind::Problem)
+        .unwrap();
+    assert!(problem.text.contains("No room. TOKEN=[redacted]"));
+    assert!(!problem.text.contains("synthetic"));
+    assert_eq!(problem.text.lines().count(), 1);
+}
+
+/// [missions.recover] The reason stays with the worker after its one notice leaves the log window.
+#[test]
+fn a_start_wait_keeps_the_latest_reason_until_the_worker_opens() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    let disk = "The worktree needs 20 MiB plus a 300 MiB reserve.";
+    bed.opened(W1, Pane::Stuck(disk.into()));
+    let saved = |bed: &Bed| serde_json::to_value(bed.worker("w1")).unwrap();
+    assert_eq!(saved(&bed)["start_wait"], disk);
+    bed.wait(30);
+    bed.answer(bed.now + DAY, false, Vec::new());
+    bed.manager = serde_json::from_value(serde_json::to_value(&bed.manager).unwrap()).unwrap();
+    bed.wait(30);
+    assert_eq!(saved(&bed)["start_wait"], disk);
+    bed.opened(W1, Pane::Later("No login.\nTOKEN=hunter2".into()));
+    assert_eq!(saved(&bed)["start_wait"], "No login. TOKEN=[redacted]");
+    bed.opened(W1, Pane::Later("界".repeat(HEADLINE + 1)));
+    let kept = saved(&bed);
+    let reason = kept["start_wait"].as_str().unwrap();
+    assert_eq!(reason.chars().count(), HEADLINE);
+    assert!(reason.ends_with('…'));
+    assert_eq!(bed.count(EntryKind::Problem), 1);
+    assert_eq!(bed.worker("w1").failed, 0);
+    bed.open("w1");
+    assert!(saved(&bed).get("start_wait").is_none());
+}
+
+#[test]
+fn a_failed_launch_does_not_repeat_an_old_start_wait() {
+    let mut bed = Bed::checked();
+    bed.act(Author::Chat, start("Fix it.")).unwrap();
+    bed.opened(W1, Pane::Later("No login has room.".into()));
+    bed.opened(W1, Pane::Never("The client quit.".into()));
+    assert_eq!(
+        bed.worker("w1").failure.as_deref(),
+        Some("The client quit.")
+    );
+    assert!(bed.worker("w1").start_wait.is_none());
 }
 
 #[test]
@@ -1905,6 +1979,80 @@ fn with_claimed_instruction() -> Bed {
     assert!(matches!(bed.todo()[..], [Do::Type { .. }]));
     bed.manager.workers[0].tell.as_mut().unwrap().claimed = true;
     bed
+}
+
+// [missions.recover] A slow client can finish after its last frame showed the draft.
+#[test]
+fn an_uncertain_enter_never_repeats_the_instruction() {
+    for after in [false, true] {
+        let mut bed = with_claimed_instruction();
+        if !after {
+            let (step, _) = bed
+                .view()
+                .act(&Author::Chat, &tell("w1", "Check links."))
+                .unwrap();
+            save_during_claim(&mut bed, step);
+        }
+        // The receipt survives a daemon restart. It does not prove delivery.
+        let mut saved: serde_json::Value = serde_json::from_str(&bed.manager.json()).unwrap();
+        saved["workers"][0]["tell"]["uncertain"] = true.into();
+        bed.manager = Manager::decode(&saved.to_string()).unwrap();
+        bed.does(W1, Doing::Working);
+        bed.look();
+        assert!(bed.todo().is_empty());
+        bed.finishes(W1, "next", "I read the page.");
+        bed.wait(REST);
+        if after {
+            bed.wait(TYPED + 1);
+            assert!(bed.todo().is_empty());
+            assert!(bed.worker("w1").tell.is_none());
+            bed.act(Author::Chat, tell("w1", "Check links.")).unwrap();
+        }
+        assert_eq!(bed.count(EntryKind::Problem), 1);
+        assert!(bed.log.iter().any(|e| e.text == "I read the page."));
+        assert_eq!(
+            bed.todo(),
+            [Do::Type {
+                session: W1.into(),
+                key: "mission/m-1/2".into(),
+                text: "Check links.".into(),
+            }]
+        );
+        bed.delivered();
+        bed.wait(TYPED + 1);
+        assert!(bed.todo().is_empty());
+        assert_eq!(bed.count(EntryKind::Problem), 1);
+    }
+}
+
+// [missions.recover] A late receipt can arrive as the old pane closes.
+#[test]
+fn an_uncertain_enter_while_closing_keeps_only_later_words() {
+    for later in [false, true] {
+        let mut bed = with_claimed_instruction();
+        bed.manager.workers[0].tell.as_mut().unwrap().claimed = false;
+        bed.wait(TYPED);
+        assert_eq!(bed.todo(), [close(W1)]);
+        if later {
+            bed.act(Author::Chat, tell("w1", "Check links.")).unwrap();
+        }
+        bed.manager.workers[0].tell.as_mut().unwrap().uncertain = true;
+        // Rex has the close request. The previous pane is visible for another look.
+        bed.look();
+        assert_eq!(bed.todo(), [close(W1)]);
+        bed.finishes(W1, "next", "I read the page.");
+        bed.does(W1, Doing::Closed(How::Person));
+        bed.look();
+        assert!(bed.log.iter().any(|e| e.text == "I read the page."));
+        assert_eq!(bed.count(EntryKind::Problem), 1);
+        if later {
+            assert_eq!(bed.todo(), [open("m-1-w1-2", "w1", Some(W1))]);
+            assert_eq!(bed.worker("w1").say.as_deref(), Some("Check links."));
+        } else {
+            assert!(bed.todo().is_empty());
+            assert!(bed.worker("w1").say.is_none());
+        }
+    }
 }
 
 // Claims come from the wrapper on each read, not from the stored manager.

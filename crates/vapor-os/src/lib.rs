@@ -69,6 +69,7 @@ pub mod private_file;
 pub mod process;
 #[cfg(feature = "pty-handover")]
 pub mod pty_handover;
+pub mod reclaim;
 #[cfg(any(test, feature = "secrets"))]
 pub mod secrets;
 pub mod service;

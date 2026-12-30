@@ -33,6 +33,7 @@ For a reminder in this open conversation, use vapor monitor.
                      [--replace-plan] [--workers N] [--models opus,sol | --models all]
                      [--limit 500 | --limit off] [--json]
   vapor mission pause|resume|archive|reopen [MISSION]
+  vapor mission resume ID --after-report REVISION
 
 You or an agent in a regular Vapor session can start a mission. A mission's own chat and
 workers cannot start another one.
@@ -45,6 +46,8 @@ to fetch fresh status. Add --judge if the manager can decide from the evidence o
 whether to start a worker. The default judgment uses Sonnet or Sol at low effort.
 Use --github-run instead of a schedule to wait for a workflow on github.com. Add --notify-only
 to report the outcome without a model turn. Use --for 5d to pause new work and report in five days.
+After this pause, run vapor mission show ID. From your own terminal, use the resume command
+it prints to remove only the report deadline. If the mission changed, read the latest report.
 
 Repeat --watch for recurring changes or --wait for one result. Combine with --every.
   vapor mission create "Review the second attempt." --wait 'ci=github_run:owner/repo#42@2' --preview
