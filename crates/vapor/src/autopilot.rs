@@ -37,7 +37,7 @@ use vapor_providers::interrupted::{
 };
 use vapor_vt::{
     AccountCopyQuestion, AccountCopyStage, AddedFolder, BlockedKind, FolderQuestion, FolderStep,
-    ImportsQuestion, ProgramStatus, ResumeQuestion, StatusReport,
+    ImportsQuestion, ProgramStatus, ResumeQuestion, StatusReport, VtScreen,
 };
 
 // ---------------------------------------------------------------------------
@@ -1282,11 +1282,15 @@ fn working_label(provider: vapor_proto::ProviderKind, grid: &[Vec<char>]) -> Liv
                 return LiveActivity::Working;
             }
         }
+        // Claude Code's spinner changes its mark with each frame, and passes through `·`. Without
+        // that row, an older tool call above it would name the turn for one frame.
+        let spinner = provider == ProviderKind::Claude && vapor_vt::claude_progress_row(&label);
         let mut label = label.trim();
         let Some(marker) = label.chars().next() else {
             continue;
         };
         if !open_circle
+            && !spinner
             && !matches!(
                 marker,
                 '⏺' | '•' | '●' | '✽' | '✻' | '✶' | '✳' | '✢' | '✷' | '✦' | '⠁'..='⣿'
@@ -1445,6 +1449,26 @@ impl StatusTracker {
 
     pub fn set_base(&mut self, status: Status) {
         self.base = Some(status);
+    }
+
+    /// Names what the turn does. Half a frame keeps the name from the last whole one: Codex
+    /// redraws many times a second, and the daemon records each change.
+    pub(crate) fn name_work(
+        &self,
+        mut status: Status,
+        provider: vapor_proto::ProviderKind,
+        screen: &VtScreen,
+    ) -> Status {
+        if screen.frame_complete() && screen.drawn_since_resize() {
+            return status.with_working_frame(provider, screen.grid());
+        }
+        if status.activity == SessionActivity::Working
+            && let Some(last) = &self.base
+            && last.activity == SessionActivity::Working
+        {
+            status.detail = last.detail;
+        }
+        status
     }
 
     pub fn set_switching(&mut self, active: bool) {
@@ -3782,6 +3806,68 @@ mod tests {
             assert_eq!(
                 Status::idle().with_working_frame(provider, &grid),
                 Status::idle()
+            );
+        }
+    }
+
+    // [sessions.live] A redraw is no news.
+    #[test]
+    fn half_a_frame_keeps_the_label_of_the_last_whole_one() {
+        use vapor_proto::ProviderKind::Codex;
+        let start = Instant::now();
+        let mut tracker = StatusTracker::new(SessionId("s1".into()), start, Pace::default());
+        let mut screen = VtScreen::new(24, 80, 0);
+        let mut told = Vec::new();
+        let mut read = |cols: usize, bytes: &str, status: Status| {
+            screen.resize(24, cols);
+            screen.feed(bytes.as_bytes());
+            let status = tracker.name_work(status, Codex, &screen);
+            tracker.set_base(status);
+            if let Some(PoolEvent::SessionStatus { detail, .. }) = tracker.poll(start, 100, false) {
+                told.push(detail.unwrap_or_default());
+            }
+        };
+        // Each redraw arrives in two reads.
+        let begin = "\x1b[?2026h\x1b[1;1H\x1b[2K";
+        for second in 1..=30 {
+            read(80, begin, Status::working());
+            let row = format!("• Running the checks ({second}s • esc to interrupt)");
+            let rest = format!("{row}\r\n\r\n› \x1b[?2026l");
+            read(80, &rest, Status::working());
+        }
+        // A narrower window cuts the row until Codex draws it again.
+        read(40, "", Status::working());
+        // The next turn begins without the name of this one.
+        read(40, begin, Status::idle());
+        read(40, begin, Status::working());
+        assert_eq!(told, ["Working", "Running commands", "", "Working"]);
+    }
+
+    // [sessions.live]
+    #[test]
+    fn each_frame_of_claude_codes_spinner_has_the_same_label() {
+        use vapor_proto::ProviderKind::Claude;
+        let label = |above: &str, row: &str| {
+            let rows = format!("{above}\n\n{row}\n\n────\n❯\n────");
+            let grid: Vec<Vec<_>> = rows.lines().map(|line| line.chars().collect()).collect();
+            working_label(Claude, &grid)
+        };
+        for (says, expected) in [
+            ("Whirlpooling… (7s · ↓ 1.2k tokens)", LiveActivity::Working),
+            ("Thinking… (7s)", LiveActivity::Thinking),
+            ("Compacting conversation… (7s)", LiveActivity::Compacting),
+        ] {
+            for mark in ['·', '✢', '✳', '✶', '✻', '✽'] {
+                let row = format!("{mark} {says}");
+                assert_eq!(label("⏺ Searching the notes", &row), expected, "{row}");
+            }
+        }
+        // Other rows can begin with such a mark, or end like the spinner.
+        for row in ["     · Thinking…", "· Thinking", "❯ Thinking…"] {
+            assert_eq!(
+                label("⏺ Read(a.md)", row),
+                LiveActivity::ReadingFiles,
+                "{row}"
             );
         }
     }
