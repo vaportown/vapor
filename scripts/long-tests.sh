@@ -32,7 +32,8 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_record
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
-  command::shutdown::tests::a_sigterm_right_after_registration_reaches_the_shutdown_path
+  command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path
+  command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon
   home::reclaim::tests::schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement
   missions::desk::tests::a_failed_git_probe_never_starts_a_worker_in_the_original_folder
   missions::desk::tests::a_mission_requires_the_latest_field_pass_across_a_restart
@@ -62,6 +63,7 @@ VAPORD_LONG_RUN=(
   rex_client::tests::focus_that_gets_no_answer_fails_and_starts_nothing_more
   state::slot_owner::only_the_named_login_gets_a_lease_across_a_restart
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
+  update::tests::the_next_release_starts_in_the_place_of_the_service
 )
 
 # Cargo's options for the packages of this run. What is tested together decides the features of what it shares, so

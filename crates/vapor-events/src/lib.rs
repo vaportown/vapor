@@ -15,7 +15,8 @@ pub use envelope::{Class, Event, EventType, MAX_DATA_BYTES, Refs, Subject, Times
 pub use query::PageQuery;
 pub use registry::{
     EVENTS_FEATURE, FAMILIES, Family, Feature, Guarantee, OPEN_FAMILIES, OpenFamily,
-    REPORTS_FEATURE, RESERVED_PREFIXES, TypeSpec, class_of, lookup, open_family,
+    REPORTS_FEATURE, RESERVED_PREFIXES, RESTART_IN_PLACE_FEATURE, TypeSpec, class_of, lookup,
+    open_family,
 };
 
 use serde::{Deserialize, Serialize};

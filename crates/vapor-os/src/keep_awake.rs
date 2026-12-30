@@ -371,7 +371,9 @@ mod platform {
 
     pub fn end_requests_of(pid: u32) {
         for (helper, _) in requests_of(pid) {
-            // SAFETY: both calls take plain numbers. A child that nobody waited for keeps its own.
+            // SAFETY: both calls take plain numbers. A child that ended a moment ago can be cleared
+            // away already ([`crate::process::clear_inherited`]), but its number isn't given out
+            // again that soon.
             unsafe {
                 libc::kill(helper, libc::SIGKILL);
                 libc::waitpid(helper, std::ptr::null_mut(), 0);

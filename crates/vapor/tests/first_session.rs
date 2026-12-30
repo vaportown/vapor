@@ -474,10 +474,11 @@ const OLD_META: &str = r#"{"host":"mac","features":[{"name":"events","levels":[]
 "log":{"id":"0a","head":1,"lost":0},"event_types":[],"open_families":[],"reserved_prefixes":[],
 "v1_aliases":{},"version":"0.7.85","daemonProtocol":{"min":1,"max":1},"updatePending":null,
 "liveSessions":3,"runningJobs":JOBS}"#;
+const IN_PLACE: &str = r#"[{"name":"restart-in-place"},{"name":"events""#;
 
 impl Daemon {
     /// An update came, and the daemon from before it runs on. While the file `busy` is there, it
-    /// works on something itself.
+    /// works on something itself. With the file `in-place`, it can start the new one itself.
     fn is_old(&self) {
         let home = &self.home.0;
         let program = home.join("bin/vapord");
@@ -504,10 +505,14 @@ impl Daemon {
     /// It knows no screen.
     fn answer_as_old(&self, asked: Asked) {
         let jobs = u8::from(self.home.0.join("busy").exists());
+        let mut meta = OLD_META.replace("JOBS", &jobs.to_string());
+        if self.home.0.join("in-place").exists() {
+            meta = meta.replace(r#"[{"name":"events""#, IN_PLACE);
+        }
         let body = match asked.what.as_str() {
             "GET /v1/health" if fs::remove_file(self.home.0.join("slow")).is_ok() => return,
             "GET /v1/health" => r#"{"status":"ok","version":"0.7.85"}"#.to_owned(),
-            "GET /v2/meta" => OLD_META.replace("JOBS", &jobs.to_string()),
+            "GET /v2/meta" => meta,
             what if what.starts_with(&format!("GET {}", wire::FEED)) => {
                 let next = self.old_feed.lock().unwrap().pop_front();
                 if let Some(status) = next.unwrap_or(Some(404)) {
@@ -538,6 +543,24 @@ fn after_an_update_vapor_replaces_the_old_daemon_and_opens_in_its_group() {
     let mut screen = daemon.pane.lock().unwrap().take().unwrap();
     screen.until(|text| text.contains(FIRST_RUN));
     assert_eq!(daemon.restarts(), 1);
+}
+
+// [screen.restart]
+/// launchd refuses the first start of a new release. The old daemon doesn't need it for that.
+#[test]
+fn after_an_update_an_old_daemon_that_can_starts_the_new_one_itself() {
+    let (_folder, daemon) = Daemon::start(true);
+    daemon.is_old();
+    fs::write(daemon.home.0.join("in-place"), "").unwrap();
+    let mut shell = daemon.vapor();
+    assert!(shell.child.wait().unwrap().success(), "{}", shell.text());
+    let asked = daemon.home.calls("service: kill SIGUSR2 ");
+    let expected = if cfg!(target_os = "macos") {
+        (1, 0)
+    } else {
+        (0, 1)
+    };
+    assert_eq!((asked, daemon.restarts()), expected);
 }
 
 #[test]

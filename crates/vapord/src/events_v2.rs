@@ -1059,7 +1059,12 @@ async fn meta(
         }
     }
     // Clients gate local sign-in discovery, self-update, and archive on these features.
-    for name in ["account-discovery", "update", "confirmed-session-archive"] {
+    let in_place =
+        crate::update::restarts_in_place().then_some(vapor_events::RESTART_IN_PLACE_FEATURE);
+    for name in ["account-discovery", "update", "confirmed-session-archive"]
+        .into_iter()
+        .chain(in_place)
+    {
         meta.features.push(vapor_events::Feature {
             name: name.to_owned(),
             levels: Vec::new(),

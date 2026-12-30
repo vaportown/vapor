@@ -424,6 +424,8 @@ impl Updater<'_> {
         let download = layout
             .data_dir
             .join(format!(".download-{}.tar.gz", std::process::id()));
+        // After a restart in place, the curl of the release before can still be writing here.
+        let _ = std::fs::remove_file(&download);
         let result = (|| {
             self.fetch
                 .download(&artifact.url, &download, artifact.size.min(ARCHIVE_LIMIT))?;
@@ -725,7 +727,11 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    // The process id stays the same when a daemon starts the next release in its own place, so a
+    // file left half written there would block every later write.
+    let mut tag = [0u8; 8];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut tag);
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", manifest::hex(&tag)));
     let mut file = private_file::open(&tmp, Create::New)?;
     file.write_all(bytes)
         .and_then(|()| std::fs::rename(&tmp, path))
@@ -1317,6 +1323,40 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(ctx.refresh_settings().unwrap());
         assert_eq!(ctx.settings, before);
+    }
+
+    #[test]
+    fn a_file_left_half_written_by_a_restart_blocks_no_write() {
+        let root = temp("half-written");
+        let left = root.join(format!(".update.json.{}.tmp", std::process::id()));
+        std::fs::write(left, "{").unwrap();
+        let path = root.join("update.json");
+        for text in ["{}", "[]"] {
+            write_atomic(&path, text.as_bytes()).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_download_from_before_a_restart_leaves_the_next_one_alone() {
+        use std::io::Write as _;
+        let root = temp("old-download");
+        let ctx = context(&root, "0.7.0");
+        let (pair, public) = key(8);
+        let mut fake = Fake::default();
+        let manifest = release(&root, &mut fake, &pair, "0.8.0");
+        // systemd lets the old curl go on, and the next release has the same process id.
+        std::fs::create_dir_all(&ctx.layout.data_dir).unwrap();
+        let name = format!(".download-{}.tar.gz", std::process::id());
+        let old = std::fs::File::create(ctx.layout.data_dir.join(name)).unwrap();
+        fake.after_download = Some(Box::new(move || (&old).write_all(b"late").unwrap()));
+        let updater = Updater {
+            ctx: &ctx,
+            fetch: &fake,
+            keys: &[public.as_str()],
+        };
+        updater.install(&manifest, &[]).unwrap();
+        assert_eq!(ctx.installed(), v("0.8.0"));
     }
 
     #[test]
