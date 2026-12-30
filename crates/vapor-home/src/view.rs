@@ -838,6 +838,14 @@ pub trait Part {
         false
     }
 
+    /// Something waits to come back into an empty field, such as a prompt that didn't start.
+    fn waits(&self) -> bool {
+        false
+    }
+
+    /// Nobody has pressed a key for a moment, so what [`Part::waits`] can come back.
+    fn put_back(&mut self, _home: &Home, _cx: &Cx) {}
+
     /// An open list takes the column under the prompt only when the other parts no longer
     /// fit with it. The board belongs to the prompt and adds rows of its own.
     fn open(&self) -> bool {

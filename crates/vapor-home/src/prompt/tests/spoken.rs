@@ -132,6 +132,23 @@ fn the_words_appear_where_the_cursor_is() {
     assert_eq!(t.text(), "Fix the upload and add a test, and then in shop");
 }
 
+// [prompt.voice] [screen.tap]
+#[test]
+fn tapping_a_row_that_disappeared_keeps_the_shorter_dictation() {
+    let (mut t, voice) = listening("");
+    t.draft(&voice, &"sentence ".repeat(30));
+    let rows = t.prompt.lines(&t.home, &t.cx);
+    let tap = rows
+        .into_iter()
+        .filter_map(|row| row.tap)
+        .find(|tap| Field::row_of(tap).is_some_and(|at| at > 2))
+        .expect("a second row of dictated words");
+    voice.say(r#"{"is":"draft","text":"ok"}"#);
+    assert_eq!(t.prompt.tap_at(&tap, 0, &t.home, &t.cx), Did::Done);
+    assert_eq!(t.text(), "ok");
+    assert!(t.starts().is_empty());
+}
+
 #[test]
 fn enter_starts_after_the_last_words() {
     let (mut t, voice) = listening("");
@@ -929,7 +946,7 @@ fn a_prompt_that_did_not_start_waits_until_nobody_speaks() {
     t.refuse("Rex isn't running.");
     assert_eq!(t.text(), "");
     t.press("esc");
-    t.prompt.changed(&t.home, &t.cx);
+    t.still();
     assert_eq!(t.text(), "Fix it.");
 }
 

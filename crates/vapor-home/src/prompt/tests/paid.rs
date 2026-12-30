@@ -278,6 +278,7 @@ fn paid_start_preserves_the_key_but_never_saves_permission() {
         ),
         3_000,
     );
+    screen.settle(3_000);
     learned(&mut screen, &events, 3_500);
     assert!(draw(&mut screen).contains(WORK));
     screen.input(enter(), 4_100);
@@ -303,6 +304,7 @@ fn paid_start_preserves_the_key_but_never_saves_permission() {
         ),
         4_600,
     );
+    screen.settle(4_600);
     assert!(!draw(&mut screen).contains("start paid"));
     learned(&mut screen, &events, 5_100);
     assert!(draw(&mut screen).contains(WORK));

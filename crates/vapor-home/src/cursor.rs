@@ -894,7 +894,12 @@ impl Field {
 
     /// The place at a cell of a row in view, or of the next row outside of it.
     fn under(&self, to: Reach, cell: u16) -> usize {
-        let near = self.near(self.view.width, self.view.rows);
+        // A list can show a row several blank lines away from the editing cursor.
+        let at = match to {
+            Reach::Row(start) => self.settle_back(start),
+            _ => self.at,
+        };
+        let near = self.near_at(at, self.view.width, self.view.rows);
         let first = self.first(&near, self.view.rows);
         let row = match to {
             Reach::Row(n) => {
@@ -977,8 +982,23 @@ impl Field {
     /// `hint`. `name` is the key of the rows.
     pub fn lines(&self, name: &str, hint: &str, cx: &Cx) -> Vec<Line> {
         let width = room(cx);
-        let near = self.near(width, cx.rows.into());
-        let top = self.first(&near, cx.rows.into());
+        let count = usize::from(cx.rows.max(1));
+        let mut near = self.near(width, count);
+        let mut top = self.first(&near, count);
+        // When the list takes the cursor, a blank last line can make a draft look empty.
+        // Show a row with text without moving the cursor that Esc returns to.
+        let mut visible = near.rows[top..].iter().take(count).flatten();
+        let letter = |c: char| !c.is_whitespace();
+        if !cx.focused
+            && !self.is_empty()
+            && !visible.any(|u| matches!(u.kind, Kind::Letter | Kind::Fold))
+            && let Some(at) = self.text()[..self.at]
+                .rfind(letter)
+                .or_else(|| self.text().find(letter))
+        {
+            near = self.near_at(self.settle_back(at), width, count);
+            top = self.first(&near, count);
+        }
         let Near { rows, row, col, .. } = near;
         let show = usize::from(cx.rows).clamp(1, rows.len());
         let held = self.selection().filter(|_| cx.focused);
@@ -1386,7 +1406,8 @@ impl Field {
     fn settle_back(&self, at: usize) -> usize {
         match self.settle(at) {
             next if next > at => self.step_from(next, false),
-            _ => at,
+            // A tap can refer to a longer draft that dictation has since replaced.
+            next => next,
         }
     }
 
@@ -1559,10 +1580,14 @@ impl Field {
     /// The rows around the cursor, with this many or more before its own and after it, as far
     /// as the text goes.
     fn near(&self, width: usize, more: usize) -> Near<'_> {
-        let (own, mut ends) = self.piece(self.at);
+        self.near_at(self.at, width, more)
+    }
+
+    fn near_at(&self, at: usize, width: usize, more: usize) -> Near<'_> {
+        let (own, mut ends) = self.piece(at);
         let (mut start, mut end) = (own.start, own.end);
         let mut rows = self.wrap(own, ends, width);
-        let (mut row, col) = self.place(&rows);
+        let (mut row, col) = Self::place(&rows, at);
         while row < more && start > 0 {
             let before = self.all.text[..start].char_indices().next_back();
             let (piece, _) = self.piece(before.map_or(0, |(at, _)| at));
@@ -1627,12 +1652,12 @@ impl Field {
     }
 
     /// The row and the column of the cursor.
-    fn place(&self, rows: &[Vec<Unit<'_>>]) -> (usize, usize) {
+    fn place(rows: &[Vec<Unit<'_>>], at: usize) -> (usize, usize) {
         let mut cells = 0;
         for (r, row) in rows.iter().enumerate() {
             cells = 0;
             for unit in row {
-                if unit.at == self.at {
+                if unit.at == at {
                     return (r, cells);
                 }
                 cells += unit.cells;

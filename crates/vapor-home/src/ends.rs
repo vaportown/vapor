@@ -302,7 +302,7 @@ pub(crate) fn keys(words: &[(&str, Hit)]) -> Vec<Piece> {
     pieces
 }
 
-/// A reason without its last sentence while the list of models is open. Tab closes the list then.
+/// A reason without its last sentence while a list is open. Tab doesn't open the models then.
 pub(crate) fn in_the_list(why: String, open: bool) -> String {
     match why.split_once("Press Tab") {
         Some((first, _)) if open => first.trim_end().into(),

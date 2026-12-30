@@ -264,6 +264,10 @@ pub struct Screen {
     focus: Which,
     /// When the prompt got the highlight back without the person asking for it.
     prompt_returned: Option<Since>,
+    /// Since when somebody could read a prompt that came back because it didn't start.
+    came_back: Option<Since>,
+    /// The loop holds the first part of a key or a paste.
+    more_comes: bool,
     /// Since when words are on screen that nobody may send unread. See [`Part::misheard`].
     unread: Option<Since>,
     /// The open list, where it began, and whether it needed the whole column.
@@ -366,7 +370,11 @@ impl Screen {
         let mut home = None;
         let mut resume = None;
         let mut focus = Which::Prompt;
+        let mut came_back = None;
         if let Some(saved) = saved {
+            if saved.parts.get("unread_prompt").and_then(|v| v.as_bool()) == Some(true) {
+                came_back = Some(Since::Pending);
+            }
             if let Some(name) = saved.parts.get("focus").and_then(|v| v.as_str())
                 && let Some(i) = NAMES.iter().position(|n| *n == name)
             {
@@ -389,6 +397,8 @@ impl Screen {
             home: home.unwrap_or_else(Home::empty),
             focus,
             prompt_returned: None,
+            came_back,
+            more_comes: false,
             unread: None,
             open: None,
             list_at: None,
@@ -546,6 +556,7 @@ impl Screen {
             self.look.due,
             self.letters.wake_at(),
             self.selection.wake_at(),
+            self.prompt_due(),
         ]
         .into_iter();
         all.flatten().min()
@@ -569,6 +580,10 @@ impl Screen {
             .collect();
         if self.focus != Which::Prompt {
             parts.insert("focus".into(), NAMES[self.focus as usize].into());
+        }
+        // A restart can fall between putting the draft back and drawing its first frame.
+        if self.prompt_unread(self.ms) {
+            parts.insert("unread_prompt".into(), true.into());
         }
         parts
     }
@@ -680,7 +695,7 @@ impl Screen {
     }
 
     /// The rows of a part in the column of the prompt.
-    fn lines(&self, which: Which) -> Vec<Line> {
+    pub(crate) fn lines(&self, which: Which) -> Vec<Line> {
         self.lines_in(which, &self.cx(which))
     }
 
@@ -864,6 +879,17 @@ impl Screen {
     pub(crate) fn shown(&mut self, ms: u64) {
         self.targets.shown(ms);
         self.selection.shown(ms);
+        // A resize or another page can interrupt the first 400 ms of reading.
+        if let Some(mut since) = self.came_back
+            && !since.held(ms)
+        {
+            if self.prompt_in_view() {
+                since.show(ms);
+            } else {
+                since = Since::Pending;
+            }
+            self.came_back = Some(since);
+        }
         if self.panel.is_some() {
             self.shown_at.get_or_insert(ms);
             return;
@@ -904,6 +930,29 @@ impl Screen {
         }
         let since = [&mut self.prompt_returned, &mut self.unread];
         since.into_iter().flatten().for_each(|since| since.show(ms));
+    }
+
+    /// Whether the text of the prompt has a row in this frame, or the hint while it is empty. A
+    /// page can cover it and leave other rows of the prompt, and the comparison of layouts shows
+    /// only a copy of it.
+    fn prompt_in_view(&self) -> bool {
+        let mut rows = self.frame.rows.iter();
+        !self.reviewing() && rows.any(|r| r.which == Which::Prompt && r.key == "prompt")
+    }
+
+    pub(crate) fn more_comes(&mut self, more: bool) {
+        self.more_comes = more;
+    }
+
+    /// [prompt.start] When a prompt that didn't start can come back into the empty box. Out of
+    /// view, right after a key, or in the middle of a paste, it would run into what comes next.
+    fn prompt_due(&self) -> Option<u64> {
+        let waits = self.parts[Which::Prompt as usize].waits()
+            && self.prompt_in_view()
+            && self.letters.wake_at().is_none()
+            && !self.more_comes
+            && !self.paste_stopped();
+        waits.then(|| self.still_until.max(self.last_key + HOLD))
     }
 
     /// Lays out the next frame. More keys may come before the terminal sees it.
@@ -2428,13 +2477,20 @@ impl Screen {
         })
     }
 
-    fn connection_steady(&self, arrived: u64) -> bool {
-        self.frame.target().is_none_or(|at| {
-            let row = &self.frame.rows[at];
-            row.which != Which::Prompt
-                || !row.key.starts_with("connection/")
-                || self.targets.steady(arrived)
-        })
+    fn prompt_unread(&self, at: u64) -> bool {
+        self.came_back.is_some_and(|since| !since.held(at))
+    }
+
+    /// A prompt that came back and the connection with the highlight have been in view for a
+    /// moment.
+    fn prompt_steady(&self, arrived: u64) -> bool {
+        !self.prompt_unread(arrived)
+            && self.frame.target().is_none_or(|at| {
+                let row = &self.frame.rows[at];
+                row.which != Which::Prompt
+                    || !row.key.starts_with("connection/")
+                    || self.targets.steady(arrived)
+            })
     }
 
     /// The item with the highlight is in view and hasn't come or changed by itself a moment
@@ -2445,7 +2501,7 @@ impl Screen {
             return false;
         }
         if self.focus == Which::Prompt {
-            return self.connection_steady(arrived)
+            return self.prompt_steady(arrived)
                 && self.prompt_returned.is_none_or(|since| since.held(arrived));
         }
         let Some(at) = self.frame.target() else {
@@ -2640,7 +2696,7 @@ impl Screen {
         // on "choose" must not send the draft when "start" takes its place.
         if hit.which == Which::Prompt
             && prompt::acts_on_choice(&hit.tap)
-            && (repeated || !self.connection_steady(arrived))
+            && (repeated || !self.prompt_steady(arrived))
         {
             return;
         }
@@ -2651,10 +2707,15 @@ impl Screen {
                 arrived < at + HOLD
                     && (last.which, last.row, last.tap) == (hit.which, hit.row, hit.tap.clone())
             });
-        // Typing and the board never wait. Elsewhere a double tap is one tap, except in a text
-        // input. A row that has just moved under the finger is not what the person aimed at.
+        // Typing and the board never wait, except for a board that a prompt has moved by coming
+        // back. Elsewhere a double tap is one tap, except in a text input. A row that has just
+        // moved under the finger is not what the person aimed at.
         let types = crate::cursor::Field::row_of(&hit.tap).is_some();
-        if hit.which != Which::Prompt && (again && !types || !settled) {
+        let waits = match hit.which {
+            Which::Prompt => self.prompt_unread(arrived) && !types && !settled,
+            _ => again && !types || !settled,
+        };
+        if waits {
             return;
         }
         let Some(at) = now else {
@@ -3055,6 +3116,16 @@ impl Screen {
         }
         self.poll_detail();
         self.try_show_need();
+        if self.prompt_due().is_some_and(|due| ms >= due) {
+            // Something may be about to cover it.
+            self.catch_up();
+            if self.prompt_in_view() {
+                let cx = self.cx(Which::Prompt);
+                self.parts[Which::Prompt as usize].put_back(&self.home, &cx);
+                self.came_back = Some(Since::Pending);
+                (self.by_daemon, self.stale) = (true, true);
+            }
+        }
         if ms >= self.still_until && self.words_due.is_some_and(|due| ms >= due) {
             (self.by_daemon, self.stale) = (true, true);
         }

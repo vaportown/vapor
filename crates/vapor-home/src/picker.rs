@@ -559,6 +559,20 @@ impl Pick {
         self.route = Some(route);
     }
 
+    /// Compare the chosen login even if it has disappeared. Enter must then keep the draft.
+    /// Opening the list forgets the OpenRouter model, which by itself counts as no change.
+    pub(crate) fn same_model(&self, before: &Self, home: &Home) -> bool {
+        let shown = |pick: &Self| {
+            let choice = pick.choice(home);
+            let model = (choice.target, choice.effort, choice.ultra);
+            (model, pick.unselected(home))
+        };
+        let forgotten = self.openrouter_model.is_none();
+        self.login == before.login
+            && (forgotten || self.openrouter_model == before.openrouter_model)
+            && shown(self) == shown(before)
+    }
+
     pub(crate) fn keep_folder(&mut self, mut pick: Self) {
         pick.folder = self.folder.take();
         pick.route = self.route.take();

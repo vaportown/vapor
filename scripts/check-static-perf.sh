@@ -16,7 +16,7 @@ echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CP
 
 # A failure doesn't stop the rest, so one run shows them all.
 failed=0
-# The two tests that draw thousands of days at random are for CI, where a new find is a bug to fix. In a
+# The tests that draw thousands of days at random are for CI, where a new find is a bug to fix. In a
 # tag's build it would only stop a release whose commit passed them before.
 walks=()
 if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then walks=(--skip thousands_of); fi

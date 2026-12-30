@@ -605,6 +605,7 @@ fn drive_loop<'a>(
                     parser_due = parser
                         .waiting()
                         .then_some(ms + if waiting_for_paste { PASTE } else { ESC });
+                    screen.more_comes(parser.waiting());
                 }
                 Event::ReduceMotion(reduced) => {
                     motion = options.motion && !reduced;
@@ -680,6 +681,7 @@ fn drive_loop<'a>(
         if parser_due.is_some_and(|due| ms >= due) {
             parser_due = None;
             parser.settle_after_pause(&mut inputs, screen.paste_stopped());
+            screen.more_comes(parser.waiting());
             let before = keeper.as_ref().map(|_| screen.saved_parts());
             for input in inputs {
                 keep_due = keep_due.or(Some(ms + KEEP));
@@ -1722,6 +1724,9 @@ mod tests {
         assert!(link.requests.into_inner().unwrap().is_empty());
         screen.daemon(answered.try_recv().unwrap(), 700);
         let saved = screen.save(None);
+        assert_eq!(saved.parts["prompt"]["unsent"][0][0]["prompt"], "try again");
+        screen.settle(1_000);
+        let saved = screen.save(None);
         assert_eq!(saved.parts["prompt"]["field"]["text"], "try again");
         assert!(prompt::resume(&saved.parts["prompt"]).is_none());
     }
@@ -2119,6 +2124,63 @@ mod tests {
             let text = kept.map(|prompt| prompt["field"]["text"].clone());
             assert_eq!(text, Some("one\ntwo".into()), "what the next screen has");
         }
+    }
+
+    // The loop holds the first part of a paste, which can take ten seconds. A prompt that came
+    // back meanwhile would swallow the rest.
+    // [prompt.start] [screen.letters]
+    #[test]
+    fn a_prompt_that_did_not_start_waits_for_the_end_of_a_paste() {
+        // The marker in front of the text can come in two parts, too.
+        for (part, rest) in [(9, 2_400), (9, 5_000), (9, 11_900), (4, 5_000)] {
+            let (first, second) = "\x1b[200~one\rtwo\x1b[201~".split_at(part);
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let say = "There is no folder ~/gone.".to_owned();
+            let why = Refusal::Failed;
+            let refused = FromDaemon::Reply(1, HomeReply::Refused { why, say });
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (500, Event::bytes(b"first")),
+                (1_000, Event::bytes(b"\r")),
+                (2_000, Event::bytes(first)),
+                (2_100, Event::Daemon(0, refused)),
+                (rest, Event::bytes(second)),
+                (rest + 1_000, Event::bytes(b"\r")),
+            ];
+            let played = play(events, rest + 2_000);
+            let sent: Vec<&str> = played
+                .requests
+                .iter()
+                .filter_map(|request| match request {
+                    HomeRequest::Start { prompt, .. } => Some(prompt.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sent, ["first", "one\ntwo"], "{first:?}, rest at {rest}");
+            assert!(played.shown.contains("❯ first"), "{}", played.shown);
+        }
+    }
+
+    // Esc can be the beginning of a longer key, so the loop holds it for a moment.
+    // [prompt.start]
+    #[test]
+    fn a_prompt_that_waits_behind_the_key_list_is_back_after_esc() {
+        let back = |end| {
+            let home = HomeEvent::All(Box::new(sample::quiet()));
+            let say = "There is no folder ~/gone.".to_owned();
+            let why = Refusal::Failed;
+            let refused = FromDaemon::Reply(1, HomeReply::Refused { why, say });
+            let events = vec![
+                (100, Event::Daemon(1, FromDaemon::Event(home))),
+                (500, Event::bytes(b"first")),
+                (1_000, Event::bytes(b"\r")),
+                (2_000, Event::bytes(b"?")),
+                (2_100, Event::Daemon(0, refused)),
+                (5_000, Event::bytes(b"\x1b")),
+            ];
+            play(events, end).shown.contains("❯ first")
+        };
+        assert_eq!([4_900, 5_350, 5_500].map(back), [false, false, true]);
     }
 
     // [screen.restart] [screen.letters]
