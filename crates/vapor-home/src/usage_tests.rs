@@ -933,6 +933,37 @@ fn a_new_setup_says_when_the_chart_and_the_rates_start() {
     }
 }
 
+// [usage.line] [usage.forecast]
+#[test]
+fn a_missing_pace_leaves_the_combined_balance_visible() {
+    let mut home = metered();
+    home.usage.curve = None;
+    home.usage.outlook = Outlook::TooSoon { left: 43 };
+    let missing = &mut home.usage.clients[0];
+    missing.outlook = Outlook::TooSoon {
+        left: missing.left.unwrap(),
+    };
+    assert_eq!(missing.client, Client::Codex);
+    for width in [40, 60, 80, 104] {
+        let shown = text(&Usage::default().lines(&home, &tall(width, 24)));
+        for label in [
+            "43% left overall",
+            "Codex needs",
+            "3h",
+            "readings",
+            "tok/day",
+        ] {
+            assert!(
+                shown.contains(label),
+                "{width} cells, missing {label} in {shown}"
+            );
+        }
+    }
+    home.usage.clients[1].outlook = Outlook::TooSoon { left: 38 };
+    let shown = text(&Usage::default().lines(&home, &tall(104, 24)));
+    assert!(shown.contains("Chart needs 3h of readings"), "{shown}");
+}
+
 // [usage.line] [usage.login]
 #[test]
 fn the_weekly_total_and_each_logins_own_pace_have_distinct_labels() {
@@ -1004,6 +1035,36 @@ fn the_weekly_total_and_each_logins_own_pace_have_distinct_labels() {
         assert!(narrow.contains(label), "{width} cells\n{narrow}");
         assert!(narrow.contains("tok/day"), "{width} cells\n{narrow}");
     }
+}
+
+// [usage.line]
+#[test]
+fn switching_in_the_chart_respects_clients_kept_separate() {
+    let mut home = metered();
+    let split = |home: &mut Home, client| {
+        for login in home.usage.logins.iter_mut().filter(|l| l.client == client) {
+            login.uses = Some(Uses {
+                files: Files::Separate,
+                first: None,
+                waits: false,
+            });
+        }
+    };
+    split(&mut home, Client::Codex);
+    assert_eq!(
+        caption(&home, 56),
+        "Weekly quota left · 3 clients · 2 can switch"
+    );
+    home.usage.clients[2].left = None;
+    assert_eq!(
+        caption(&home, 56),
+        "Weekly quota left · 2 clients · kept separate"
+    );
+    the(&mut home, "codex-a").uses = None;
+    assert_eq!(
+        caption(&home, 56),
+        "Weekly quota left · 2 clients · switching on"
+    );
 }
 
 #[test]
@@ -1552,6 +1613,17 @@ fn a_five_hour_pause_does_not_say_that_the_week_is_empty() {
         heading(&part, &home, 40),
         "◔ Usage  Sessions paused until 5pm"
     );
+    for (n, offer) in [(1, "1 reset to claim"), (2, "2 resets to claim")] {
+        home.usage.outlook = Outlook::Empty {
+            resets: home.usage.logins[0].windows[1].resets,
+            to_claim: n,
+        };
+        home.usage.clients[0].outlook = home.usage.outlook;
+        assert_eq!(
+            heading(&part, &home, 76),
+            format!("◔ Usage  43% left · Sessions paused, {offer}")
+        );
+    }
 }
 
 // [usage.login]

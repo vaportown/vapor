@@ -281,10 +281,7 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
         return Some(times(dates, now, utc_offset));
     }
     // A five-hour limit can stop work with most of the week left. [usage.line]
-    if let Outlook::Empty {
-        resets,
-        to_claim: 0,
-    } = usage.outlook
+    if let Outlook::Empty { resets, to_claim } = usage.outlook
         && usage
             .clients
             .iter()
@@ -294,9 +291,10 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
             .iter()
             .any(|l| crate::usage::short_limit(l).is_some())
     {
-        return Some(match resets {
-            Some(at) => format!("Sessions paused {}", until(at, now, utc_offset)),
-            None => "Sessions paused".into(),
+        return Some(match (to_claim, resets) {
+            (0, Some(at)) => format!("Sessions paused {}", until(at, now, utc_offset)),
+            (0, None) => "Sessions paused".into(),
+            (n, _) => format!("Sessions paused, {}", offer(n)),
         });
     }
     let reserve_ends = |back, empty: bool| {
@@ -338,14 +336,18 @@ pub(crate) fn for_logins(usage: &Usage, now: Secs, utc_offset: i32) -> Option<St
     line(usage.outlook, now, utc_offset)
 }
 
+fn offer(n: u32) -> String {
+    let noun = if n == 1 { "reset" } else { "resets" };
+    format!("{n} {noun} to claim")
+}
+
 /// The line above the logins. Before the first login there is none: first run takes its place.
 pub fn line(outlook: Outlook, now: Secs, utc_offset: i32) -> Option<String> {
     let when = |at| when(at, now, utc_offset);
     let then = |resets: Option<Secs>, to_claim: u32| match (to_claim, resets) {
         (0, None) => String::new(),
         (0, Some(at)) => format!(", back {}", when(at)),
-        (1, _) => ", 1 reset to claim".into(),
-        (n, _) => format!(", {n} resets to claim"),
+        (n, _) => format!(", {}", offer(n)),
     };
     Some(match outlook {
         Outlook::NotSetUp => return None,

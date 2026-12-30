@@ -825,6 +825,57 @@ fn an_idle_reading_between_reports_of_the_same_week_cannot_spend_it_twice() {
 
 // [usage.forecast]
 #[test]
+fn an_undated_reading_cannot_extend_the_previous_window_past_its_reset() {
+    let due = NOW - 90 * MINUTE;
+    let mut readings = Vec::new();
+    for (n, used) in [4.0, 4.0, 0.0, 3.0].into_iter().enumerate() {
+        let at = NOW - RECENT + n as u64 * HOUR;
+        let mut r = reading(at, used, if at < due { due } else { NOW + WEEK });
+        let mut short = window(
+            used,
+            if at < due { due } else { due + FIVE_HOURS },
+            FIVE_HOURS,
+        );
+        if n == 1 {
+            r.weekly.resets_at_secs = None;
+            short.resets_at_secs = None;
+        }
+        r.five_hour = Some(short);
+        readings.push(r);
+    }
+    let login = meter("a", readings);
+    assert_eq!(
+        used_and_open(from_ref(&login), NOW, RECENT),
+        (3.0, 2 * HOUR)
+    );
+    let mut limit = Consumption::default();
+    let short = points(&login, NOW, |r| r.five_hour.as_ref());
+    let rises: Vec<_> = short
+        .windows(2)
+        .filter_map(|w| limit.step(w[0], w[1]))
+        .collect();
+    assert_eq!(rises, [0.0, 3.0]);
+
+    // If the gap spans the reset, the first observation after it cannot
+    // establish the new pace on either limit.
+    let mut missed = login;
+    missed.readings.remove(2);
+    for r in &mut missed.readings[..2] {
+        r.from_secs -= 2 * HOUR;
+        r.to_secs -= 2 * HOUR;
+    }
+    assert_eq!(speed(&missed, NOW, RECENT), None);
+    assert_eq!(curves::week(&missed, NOW), None);
+    assert_eq!(curves::day(&missed, NOW), None);
+    for r in &mut missed.readings {
+        r.weekly.resets_at_secs = Some(NOW + WEEK);
+    }
+    assert!(curves::week(&missed, NOW).is_some());
+    assert_eq!(curves::day(&missed, NOW), None);
+}
+
+// [usage.forecast]
+#[test]
 fn only_the_logins_that_supply_the_balance_set_its_pace() {
     let active = a();
     let duplicate = Meter {
@@ -876,6 +927,54 @@ fn clients_that_cannot_exchange_work_keep_their_own_pace() {
     };
     check(&a, &b, false);
     check(&a, &Meter { stays: true, ..b }, true);
+}
+
+// [usage.forecast]
+#[test]
+fn the_combined_forecast_waits_for_each_independent_pace() {
+    let login = |client, left, speed, hours| Meter {
+        client,
+        ..History {
+            hours,
+            age: 0,
+            ..History::new(left, NOW + DAY, speed)
+        }
+        .of(client.name())
+    };
+    let a = login(Client::Claude, 10.0, 10.0, 3);
+    let mut b = login(Client::Codex, 30.0, 20.0, 2);
+    let alone = forecast(from_ref(&a), NOW, false, false);
+    for (crosses, separate) in [
+        (false, None),
+        (true, Some(a.client)),
+        (true, Some(b.client)),
+    ] {
+        let mut pair = [a.clone(), b.clone()];
+        for m in &mut pair {
+            m.stays = Some(m.client) == separate;
+        }
+        let said = forecast(&pair, NOW, false, crosses);
+        assert_eq!(said.clients[&a.client], alone.all);
+        assert_eq!(said.clients[&b.client], Outlook::TooSoon { left: 30 });
+        assert_eq!(said.all, Outlook::TooSoon { left: 20 });
+        assert_eq!(said.curve, None);
+    }
+    b.readings.insert(0, reading(NOW - RECENT, 10.0, NOW + DAY));
+    let ready = forecast(&[a.clone(), b.clone()], NOW, false, false);
+    assert_eq!(ready.all, depleted(NOW + 90 * MINUTE, NOW + DAY));
+    assert!(!ready.curve.unwrap().ahead.is_empty());
+    // A client already empty at its first reading has no measured pace
+    // for the work it could take after the reset.
+    let empty = login(Client::Codex, 0.0, 0.0, 48);
+    let partial = forecast(&[a.clone(), empty], NOW, false, false);
+    assert_eq!(partial.all, Outlook::TooSoon { left: 5 });
+    assert_eq!(partial.clients[&a.client], alone.all);
+    assert!(matches!(partial.clients[&b.client], Outlook::Empty { .. }));
+    assert_eq!(partial.curve, None);
+    b.readings.clear();
+    let unread = forecast(&[a, b], NOW, false, false);
+    assert_eq!(unread.all, alone.all);
+    assert_eq!(unread.curve, alone.curve);
 }
 
 // [usage.forecast]
@@ -1269,7 +1368,26 @@ proptest! {
             meter.stays = meter.client == Client::ALL[0];
         }
         let some = forecast(&some, NOW, false, true);
-        for said in [&moves, &stays, &some] {
+        // These histories only rise. Each independent group needs at
+        // least one login that had room at the start to measure its pace.
+        // An empty pool already knows the time of its next reset.
+        let left = super::left(&meters, NOW).unwrap();
+        let known = |group: fn(Client) -> Option<Client>| {
+            left == 0 || meters.iter().all(|m| {
+                meters.iter().any(|peer| {
+                    group(peer.client) == group(m.client)
+                        && peer.readings[0].weekly.used != BasisPoints::FULL
+                })
+            })
+        };
+        let apart = known(Some);
+        let mixed = known(|c| (c == Client::ALL[0]).then_some(c));
+        for (said, measured) in [(&moves, true), (&stays, apart), (&some, mixed)] {
+            if !measured {
+                prop_assert_eq!(said.all, Outlook::TooSoon { left });
+                prop_assert!(said.curve.is_none());
+                continue;
+            }
             let all = end(&said.all);
             for (client, own) in &said.clients {
                 let known = meters.iter().filter(|m| m.client == *client);
@@ -1279,7 +1397,9 @@ proptest! {
                 prop_assert!(said.clients.len() > 1 || *own == said.all);
             }
         }
-        prop_assert!(end(&moves.all) <= end(&stays.all));
+        if apart {
+            prop_assert!(end(&moves.all) <= end(&stays.all));
+        }
         for (client, own) in &moves.clients {
             prop_assert!(end(own) <= end(&stays.clients[client]), "{client:?}");
         }

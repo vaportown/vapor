@@ -857,22 +857,36 @@ fn chart_labels(home: &Home) -> [String; 3] {
     } else {
         "Weekly quota left"
     };
-    let mut counted = home.usage.clients.iter().filter(|c| c.left.is_some());
-    let Some(first) = counted.next() else {
+    let counted = home.usage.clients.iter().filter(|c| c.left.is_some());
+    let Some(first) = counted.clone().next() else {
         return [quota.into(), String::new(), String::new()];
     };
-    let count = 1 + counted.count();
+    let count = counted.clone().count();
     if count == 1 {
         return [quota.into(), first.client.name().into(), String::new()];
     }
     // An earlier daemon can omit the switching settings.
     let on = |key| home.settings.row(key).map(|row| row.on);
     let switches = match (on(Setting::SwitchLogins), on(Setting::OtherClients)) {
-        (Some(true), Some(true)) => "switching on",
-        (Some(false), _) | (_, Some(false)) => "switching off",
-        _ => "",
+        (Some(true), Some(true)) => {
+            // A separate login stands in only if its client has no other
+            // logins. It cannot take another client's work. [usage.forecast]
+            let shares = |client| {
+                home.usage
+                    .logins
+                    .iter()
+                    .any(|l| l.client == client && files(l) != Some(Files::Separate))
+            };
+            match counted.filter(|c| shares(c.client)).count() {
+                0 | 1 => "kept separate".into(),
+                n if n == count => "switching on".into(),
+                n => format!("{n} can switch"),
+            }
+        }
+        (Some(false), _) | (_, Some(false)) => "switching off".into(),
+        _ => String::new(),
     };
-    [quota.into(), format!("{count} clients"), switches.into()]
+    [quota.into(), format!("{count} clients"), switches]
 }
 
 /// Even a 19-cell caption has room for the number of clients.
@@ -988,21 +1002,48 @@ fn drawn(home: &Home, (cells, high): (u16, usize), cx: &Cx) -> Vec<Line> {
             .into_iter()
             .map(|piece| Line::new("", vec![piece]))
             .collect(),
-        None => too_soon(cells),
+        None => too_soon(home, cells),
     };
     rows.resize_with(high + 1, Line::blank);
     rows
 }
 
 /// What stands in the place of the curve until there is one.
-fn too_soon(cells: u16) -> Vec<Line> {
-    let says = format!("Chart and rates need {}h of readings", ENOUGH / HOUR);
+fn too_soon(home: &Home, cells: u16) -> Vec<Line> {
+    let hours = ENOUGH / HOUR;
+    let clients = || home.usage.clients.iter();
+    let mut rows = Vec::new();
+    // The total is known even when one independent client is new.
+    // Other clients already have rates and dates. [usage.line]
+    let says = if let Outlook::TooSoon { left } = home.usage.outlook
+        && clients().any(|c| {
+            matches!(
+                c.outlook,
+                Outlook::Depleted { .. } | Outlook::OnPace { .. } | Outlook::Spare { .. }
+            )
+        }) {
+        let balance = if cells >= 17 {
+            format!("{left}% left overall")
+        } else {
+            format!("{left}% overall")
+        };
+        rows = words(Tone::Quiet, &balance, cells.into());
+        let mut waiting = clients().filter(|c| matches!(c.outlook, Outlook::TooSoon { .. }));
+        let who = match (waiting.next(), waiting.next()) {
+            (Some(c), None) if c.client.name().width() + 6 <= cells.into() => c.client.name(),
+            _ => "Chart",
+        };
+        format!("{who} needs {hours}h of readings")
+    } else {
+        format!("Chart and rates need {hours}h of readings")
+    };
     // In several rows they are about equally long, as those of the forecast are.
     let cells = match says.width() <= cells.into() {
         true => cells,
         false => cells.min(WORDS),
     };
-    words(Tone::Dim, &says, cells.into())
+    rows.extend(words(Tone::Dim, &says, cells.into()));
+    rows
 }
 
 /// These pieces from the left edge of this many cells.
@@ -1055,7 +1096,7 @@ impl Above {
             high.chain([rows(least, false), Self::Row]).collect()
         } else {
             // The words need fewer rows without the token rates beside them.
-            let own = too_soon(cx.width).len() - 1;
+            let own = too_soon(home, cx.width).len() - 1;
             let rates = home.usage.rates.is_some() && split(home, cx) > 0;
             let high = rates.then_some(Self::LOW).into_iter();
             high.chain([rows(own, true), rows(own, false)]).collect()
@@ -1116,7 +1157,7 @@ fn beside(lines: &mut Vec<Line>, most: usize, home: &Home, cx: &Cx) {
     let cells = cx.width - TABLE - GAP;
     if home.usage.curve.is_none() {
         // Nothing keeps a place for the curve, so the rates stand under the words.
-        let mut rows = too_soon(cells);
+        let mut rows = too_soon(home, cells);
         rows.push(Line::blank());
         rows.extend(token_rates(home, (cells, INTERVALS.len())));
         rows.truncate(most.max(lines.len()));
@@ -2079,7 +2120,10 @@ impl Part for Usage {
                 let shows = vec![Piece::new(Tone::Changed, "Show usage")];
                 // The button stays, and the sentence joins it where both have room.
                 let mut both: Vec<_> = match has_curve(home) {
-                    true => too_soon(cells).into_iter().map(|line| line.left).collect(),
+                    true => too_soon(home, cells)
+                        .into_iter()
+                        .map(|line| line.left)
+                        .collect(),
                     false => Vec::new(),
                 };
                 match both.last_mut() {

@@ -94,13 +94,27 @@ pub fn forecast(meters: &[Meter], now: u64, reserve: bool, crosses: bool) -> For
     let meters: Vec<_> = meters.iter().map(|m| gone_on(m, now)).collect();
     let work = demands(&meters, now, crosses);
     let walk = work.map(|work| Walk::new(pool(&meters, now), now, &work, reserve));
-    let say = |of| say(of, &read, &meters, walk.as_ref(), now, reserve);
+    // An independent client with too little history has an unknown pace.
+    // Keep estimates for measured clients, but wait to draw the total
+    // until the walk covers every client with a balance. [usage.forecast]
+    let measured = |of| {
+        walk.as_ref().filter(|w| {
+            read.iter()
+                .filter(|t| is(of, t.client))
+                .all(|t| w.end.contains_key(&Some(t.client)))
+        })
+    };
+    let say = |of| say(of, &read, &meters, measured(of), now, reserve);
     let clients: BTreeSet<_> = meters.iter().map(|m| m.client).collect();
     let clients = clients.into_iter();
+    let all = say(None);
     Forecast {
-        all: say(None),
+        all,
         clients: clients.map(|of| (of, say(Some(of)))).collect(),
-        curve: curves::all(&meters, now, walk.as_ref()),
+        curve: match (all, measured(None)) {
+            (Outlook::TooSoon { .. }, None) => None,
+            (_, walk) => curves::all(&meters, now, walk),
+        },
     }
 }
 
@@ -282,9 +296,6 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
         .map(|m| m.client)
         .collect();
     let shared = || usable().filter(|m| !separate.contains(&m.client));
-    let pace = speeds(shared(), now);
-    let mut measured = pace.is_some();
-    let (recent, usual) = pace.unwrap_or_default();
     let clients: BTreeSet<_> = shared().map(|m| m.client).collect();
     let shares = |look| {
         let own = clients.iter().map(|client| {
@@ -296,21 +307,22 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
         let all: f64 = own.iter().sum();
         (all > 0.0).then(|| own.into_iter().map(|own| own / all).collect::<Vec<_>>())
     };
-    let none = || vec![0.0; clients.len()];
-    let of_days = shares(USUAL).unwrap_or_else(none);
-    let of_hours = shares(RECENT).unwrap_or_else(|| of_days.clone());
-    let each = clients.iter().zip(of_hours.into_iter().zip(of_days));
-    let each = each.map(|(client, (of_hours, of_days))| Demand {
-        client: *client,
-        stays: false,
-        recent: recent * of_hours,
-        usual: usual * of_days,
-    });
-    let mut work: Vec<_> = each.collect();
+    let mut work = Vec::new();
+    if let Some((recent, usual)) = speeds(shared(), now) {
+        let of_days = shares(USUAL).unwrap_or_else(|| vec![0.0; clients.len()]);
+        let of_hours = shares(RECENT).unwrap_or_else(|| of_days.clone());
+        let each = clients.iter().zip(of_hours.into_iter().zip(of_days));
+        work.extend(each.map(|(client, (of_hours, of_days))| Demand {
+            client: *client,
+            stays: false,
+            recent: recent * of_hours,
+            usual: usual * of_days,
+        }));
+    }
     for client in separate {
-        let pace = speeds(usable().filter(|m| m.client == client), now);
-        measured |= pace.is_some();
-        let (recent, usual) = pace.unwrap_or_default();
+        let Some((recent, usual)) = speeds(usable().filter(|m| m.client == client), now) else {
+            continue;
+        };
         work.push(Demand {
             client,
             stays: true,
@@ -318,7 +330,7 @@ fn demands(meters: &[Meter], now: u64, crosses: bool) -> Option<Vec<Demand>> {
             usual,
         });
     }
-    measured.then_some(work)
+    (!work.is_empty()).then_some(work)
 }
 
 /// Percent of this login's week that went in an hour, while it had room, over the last
@@ -436,17 +448,21 @@ fn same_window(before: Point, after: Point) -> bool {
 #[derive(Default)]
 struct Consumption {
     high: f64,
+    /// A poll can omit the reset while the previous limit is still in force.
+    reset: Option<u64>,
     /// The reset and high before a provisional zero with a different reset.
     interrupted: Option<(u64, f64)>,
 }
 
 impl Consumption {
-    fn step(&mut self, before: Point, after: Point) -> Option<f64> {
+    fn step(&mut self, mut before: Point, after: Point) -> Option<f64> {
         if before.at >= after.at {
             return None;
         }
+        before.resets = before.resets.or(self.reset);
         self.high = self.high.max(before.used);
         if !same_window(before, after) {
+            self.reset = after.resets;
             self.interrupted = before
                 .resets
                 .zip(after.resets)
@@ -457,6 +473,7 @@ impl Consumption {
             self.high = after.used;
             return None;
         }
+        self.reset = after.resets.or(before.resets);
         // An unused week can briefly report a moving reset. If the previous
         // week comes back, the use already measured in it counts only once.
         if after.used > 0.0
