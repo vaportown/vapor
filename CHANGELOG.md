@@ -14,7 +14,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **See why a passing pull request is waiting.** `vapor land` can name the draft, hold, or review that still blocks the merge.
 - **Keep pending input when work resumes.** Vapor checks follow-ups against the request you sent and waits while you are typing.
 - **Sign in to the right Claude profile.** Choose Open Claude in the reset warning to open the matching Vapor Browser profile. After signing in, open the login in Usage and choose Read again.
-- **Preview merged worktrees you can reclaim.** From your main checkout, run `vapor shepherd reclaim --worktrees --dry-run` in your own terminal. The preview lists eligible copies and their estimated sizes. It leaves the files in place.
+- **Check automatic worktree cleanup.** With Shepherd on, Vapor can remove one merged worktree per hour from ended sessions after seven idle days. It keeps branches, session history, and copies with changes or extra files. Run `vapor shepherd reclaim --status` in your own terminal to check, or `vapor shepherd reclaim --worktrees --pause` to pause automatic removal.
 
 ## 0.8.25 (prerelease)
 

@@ -205,7 +205,8 @@ USAGE:
   vapor shepherd watch --reserve <size> --recover <size> [--dir <folder>] [--json]
       Watch one folder for low disk space. Choose a recovery threshold above the reserve.
   vapor shepherd reclaim [--worktrees] [--dry-run] [--dir <checkout>] [--idle 7d] [--json]
-      Preview build caches or merged session worktrees. Run `vapor shepherd reclaim --help` to apply or schedule cleanup.
+      Preview build caches or merged worktrees. Shepherd removes merged session worktrees after seven idle days.
+  vapor shepherd reclaim --status [--json]  See automatic cleanup, custom schedules, and recent attempts
   vapor shepherd status [--json]          See your watch and its last reading
   vapor shepherd pause [--json]           Stop and forget the watch
   vapor shepherd mission [--enable]       Preview a health check or start it every two hours
