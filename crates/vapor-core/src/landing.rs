@@ -75,7 +75,7 @@ pub const RERUN_CONFLICT: &str =
     "checks passed after a failure, but the branch has merge conflicts";
 pub const FAILED_WATCH: &str = "This watch cannot request a merge for that commit and base. Review any new commit or base before requesting a merge.";
 /// [land.commit] Use the same conditions before and after checks complete.
-pub const WATCH_NEXT: &str = "Resume the original request. CI notices leave its goal unchanged. Check project rules and `vapor land preference <url>`. For a requested merge, verify permission and review of this commit and base before marking a draft ready. Then run `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID.";
+pub const WATCH_NEXT: &str = "Resume the original request. Check project rules and `vapor land preference <url>`. For a requested merge, verify permission and review of this commit and base, mark eligible drafts ready, then run `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID.";
 /// Some results needed to confirm a recovery are missing.
 pub const RERUN_INCOMPLETE: &str = "earlier failure · results incomplete";
 

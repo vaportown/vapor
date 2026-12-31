@@ -2071,7 +2071,7 @@ fn timeout_message(row: &LandingRow, waiting: bool) -> String {
             let label = &pr_labels(&row.repo, row.pr)[0];
             let sha = short(&previous.head_sha);
             return format!(
-                "Vapor stopped watching {label} after 24 hours. At the previous poll, required checks passed on {sha}. {next} Verify the destination, permission, and review before requesting a merge."
+                "Vapor stopped watching {label} after 24 hours. At the last successful poll, required checks passed on {sha}. {next} Verify the destination, permission, and review before requesting a merge."
             );
         }
     }

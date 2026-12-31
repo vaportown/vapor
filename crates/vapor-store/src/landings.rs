@@ -2156,6 +2156,59 @@ mod tests {
         .unwrap();
     }
 
+    // [sessions.open] Automatic close and a merge recap share this check.
+    #[test]
+    fn an_unclaimed_question_keeps_the_sender_open_until_the_warning_is_settled() {
+        let now = crate::now_ms() / 1000;
+        for event in ["reset", "claim", "notice", "expiry"] {
+            let db = VaporStore::open_in_memory(HOST).unwrap();
+            let free = || {
+                db.session_can_finish(HOST, "author-task", "author")
+                    .unwrap()
+            };
+            assert!(free());
+            db.inbox_put_peer(
+                &InboxPut {
+                    source: "msg",
+                    ..put("msg/start/1", "Please confirm")
+                },
+                &InboxMessageMeta {
+                    from_session: Some("author".into()),
+                    correlation_id: Some("start".into()),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+                None,
+                if event == "expiry" {
+                    now - INBOX_KEEP_SECS - 1
+                } else {
+                    now
+                },
+            )
+            .unwrap();
+            assert!(db.session_can_finish(HOST, "other-task", "other").unwrap());
+            if event != "expiry" {
+                assert!(!free(), "{event}");
+            }
+            match event {
+                "reset" => {
+                    db.inbox_reset("author", None, now).unwrap();
+                }
+                "claim" => {
+                    db.inbox_claim("wrapper-1", now).unwrap().unwrap();
+                }
+                "notice" => {
+                    let due = now + 30 * 60;
+                    let notice = warn_sender(&db, due).unwrap();
+                    assert!(!free());
+                    assert!(db.inbox_settle("author", &notice.id, "sent", due).unwrap());
+                }
+                _ => {}
+            }
+            assert!(free(), "{event}");
+        }
+    }
+
     // [sessions.open] An older host could reset the sender without
     // closing its address. Upgrading must never revive such a question.
     #[test]
