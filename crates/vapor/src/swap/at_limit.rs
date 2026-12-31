@@ -102,7 +102,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let runs_on = pool.accounts.iter().find(|login| login.id == *own);
         let may_use = |login: &&AccountRecord| {
             login.id == *own
-                || ranking::admits(login, &self.config.host_id, &[], images)
+                || ranking::admits(login, pool.host(&self.config), &[], images)
                     && login.takes_session_from(runs_on)
         };
         let own_door = self.own_door(&pool.accounts, now);
@@ -236,8 +236,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let shut = other.readiness == AccountReadiness::SignedOut
                 || ranking::operator_hold(&other.readiness)
                 || vapor_providers::interrupted::account_held(other)
-                || !ranking::admits(other, &self.config.host_id, &[], false);
+                || !ranking::admits(other, pool.host(&self.config), &[], false);
             other.provider == login.provider
+                && (login.provider != ProviderKind::Antigravity
+                    || agy_can_resume(Some(login), other))
                 && !shut
                 && other.takes_session_from(from)
                 && self.lists_it(&other.id, &wanted, lists)

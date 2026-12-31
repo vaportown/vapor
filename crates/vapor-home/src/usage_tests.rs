@@ -1605,7 +1605,7 @@ fn a_login_with_two_empty_limits_is_back_after_the_later_reset() {
             (window.left, window.resets) = (0, Some(NOW + hours * HOUR));
         }
     }
-    let says = [1, 2].map(|n| summary(&home.usage.logins[n], &cx(76)));
+    let says = [1, 2].map(|n| summary(&home.usage.logins[n], &home.usage.logins, &cx(76)));
     assert_eq!(says, ["Empty until 7:20pm", "Empty until 6:20pm"]);
     let (mut part, pane) = (Usage::default(), cx(76));
     part.enter(From::Above, &home, &pane);
@@ -1672,7 +1672,10 @@ fn the_five_hours_alone_are_never_taken_for_the_week() {
         (login.windows[0].left, login.state) = (0, LoginState::Empty);
     });
     let login = &home.usage.logins[0];
-    assert_eq!(summary(login, &cx(76)), "At its 5-hour limit until 5pm");
+    assert_eq!(
+        summary(login, &[], &cx(76)),
+        "At its 5-hour limit until 5pm"
+    );
     let mut part = Usage::default();
     part.enter(From::Above, &home, &cx(120));
     let footer = foot(&part, &home, 120);
@@ -1692,7 +1695,7 @@ fn the_five_hours_alone_are_never_taken_for_the_week() {
         login.day = None;
     });
     let login = &home.usage.logins[0];
-    assert_eq!(summary(login, &cx(76)), "5% left, resets 5pm");
+    assert_eq!(summary(login, &[], &cx(76)), "5% left, resets 5pm");
     let shown = text(&Usage::default().lines(&home, &cx(76)));
     assert_eq!(shown.matches("[5%]").count(), 1, "{shown}");
 }
@@ -1956,7 +1959,10 @@ fn a_login_that_stopped_says_why_and_until_when() {
             .unwrap()
             .text();
         assert!(row.contains(word) && row.ends_with(" 5"), "{row}");
-        assert_eq!(summary(&home.usage.logins[0], &cx(76)), sentence);
+        assert_eq!(
+            summary(&home.usage.logins[0], &home.usage.logins, &cx(76)),
+            sentence
+        );
     };
     check("3%/h", "43% left, resets Mon 1pm", |_| {});
     check(
@@ -2020,8 +2026,7 @@ fn a_login_that_stopped_says_why_and_until_when() {
     );
     check(
         "standby",
-        "43% left, resets Mon 1pm. Claude allows one sign-in at a time, and another one is \
-         active.",
+        "43% left, resets Mon 1pm. Waiting for the shared sign-in.",
         |login| login.state = LoginState::Parked,
     );
     check("not read", "Vapor hasn't read it yet", |login| {
@@ -2090,7 +2095,7 @@ fn a_speed_says_only_what_has_been_measured() {
     let mut says = |speed, usual_speed| {
         let login = &mut home.usage.logins[0];
         (login.speed, login.usual_speed) = (speed, usual_speed);
-        let lines = details(&home.usage.logins[0], &cx(60), 60);
+        let lines = details(&home.usage.logins[0], &home, &cx(60), 60);
         lines[0]
             .text()
             .split_once(" · ")
@@ -2110,7 +2115,7 @@ fn a_speed_says_only_what_has_been_measured() {
 #[test]
 fn what_a_login_says_breaks_at_a_comma_where_that_takes_no_more_rows() {
     let home = one(|_| {});
-    let rows = details(&home.usage.logins[0], &cx(33), 33);
+    let rows = details(&home.usage.logins[0], &home, &cx(33), 33);
     assert_eq!(rows[0].text(), "5 sessions · 3%/h over 3h");
     assert_eq!(rows[1].text(), "2%/h over 2 days");
     let says = "one two three four, five six seven, eight nine ten";
@@ -2137,7 +2142,7 @@ fn an_old_reading_shows_its_age_in_place_of_a_speed_and_a_forecast() {
         login.trouble = Some("Claude Code took over 20 seconds".into());
     });
     // A reading that failed changes nothing as long as the last one is new.
-    let says = |home: &Home| summary(&home.usage.logins[0], &cx(76));
+    let says = |home: &Home| summary(&home.usage.logins[0], &home.usage.logins, &cx(76));
     // At 23 percentage points per hour, the last 20 take about 52 minutes.
     let fresh = "43% left, resets Mon 1pm. Empty in ~1h 50m.";
     assert_eq!(says(&home), fresh);
@@ -2272,6 +2277,127 @@ fn a_login_opens_with_what_gets_it_going_again_first() {
             (login.to_claim, login.sign_in_expires) = (0, None);
         }),
         ">Read again, Remove…"
+    );
+}
+
+// [usage.actions]
+#[test]
+fn antigravity_profiles_start_a_private_sign_in_then_offer_a_default() {
+    for width in [30, 40, 60, 80, 120] {
+        let mut home = crate::sample::eleven();
+        let id = "antigravity-noa";
+        let pane = cx(width);
+        let mut part = Usage::default();
+        part.enter(From::Above, &home, &pane);
+        part.tap(&Tap(format!("login {id}")), &home, &pane);
+        let shown = |part: &Usage, home: &Home| {
+            part.lines(home, &pane)
+                .iter()
+                .map(Line::text)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let before = shown(&part, &home);
+        assert!(
+            before.contains("mia@example.com uses the shared sign-in"),
+            "{before}"
+        );
+        let actions = pills(&part, &home, &pane);
+        assert_eq!(actions[..2], [">Sign in privately…", "Make active…"]);
+        let tap = |part: &Usage, home: &Home, label: &str| {
+            part.lines(home, &pane)
+                .iter()
+                .flat_map(|line| &line.left)
+                .find_map(|piece| match piece {
+                    Piece::Text { text, tap, .. } if text.trim() == label => tap.clone(),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let stale = tap(&part, &home, "Make active…");
+        let again = press(&mut part, &home, &pane, &[Code::Enter]);
+        assert_eq!(
+            asks(again),
+            HomeRequest::Login {
+                id: id.into(),
+                act: LoginAct::SignInPrivately
+            }
+        );
+        assert_eq!(press(&mut part, &home, &pane, &[Code::Enter]), Did::Done);
+        let login = the(&mut home, id);
+        login.state = LoginState::Ready;
+        login.antigravity.as_mut().unwrap().slot = None;
+        part.changed(&home, &pane);
+        assert_eq!(part.tap(&stale, &home, &pane), Did::Done);
+        assert!(!shown(&part, &home).contains("Make active"));
+        assert!(shown(&part, &home).contains("Private sign-in"));
+        let choose = tap(&part, &home, "Set default…");
+        let request = asks(part.tap(&choose, &home, &pane));
+        assert_eq!(
+            request,
+            HomeRequest::Login {
+                id: id.into(),
+                act: LoginAct::SetDefault
+            }
+        );
+        the(&mut home, id).antigravity.as_mut().unwrap().default = true;
+        part.changed(&home, &pane);
+        assert_eq!(part.tap(&choose, &home, &pane), Did::Done);
+        assert!(shown(&part, &home).contains("Antigravity default"));
+        assert!(!shown(&part, &home).contains("Set default"));
+    }
+}
+
+// [usage.actions]
+#[test]
+fn antigravity_profiles_recheck_the_highlight_when_the_shared_sign_in_changes() {
+    use ExclusiveSlotState::{Parked, Switching};
+    let mut home = crate::sample::nine();
+    let id = "antigravity-mia";
+    home.usage.logins.retain(|login| login.id == id);
+    let mut part = Usage::default();
+    let pane = tall(48, 40);
+    part.enter(From::Above, &home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter, Code::Right]);
+    assert!(text(&part.preview(id, &home, &pane)).contains("Shared sign-in"));
+    assert_eq!(pills(&part, &home, &pane)[1], ">Set default…");
+    let login = the(&mut home, id);
+    login.state = LoginState::Parked;
+    login.antigravity.as_mut().unwrap().slot = Some(Parked);
+    part.changed(&home, &pane);
+    let reading = HomeRequest::Login {
+        id: id.into(),
+        act: LoginAct::ReadAgain,
+    };
+    assert_eq!(
+        asks(press(&mut part, &home, &pane, &[Code::Enter])),
+        reading
+    );
+    part.reply_to(&reading, HomeReply::Done, &home, &pane);
+    let again = press(&mut part, &home, &pane, &[Code::Left, Code::Enter]);
+    let change = HomeRequest::Login {
+        id: id.into(),
+        act: LoginAct::MakeActive,
+    };
+    assert_eq!(asks(again), change);
+    the(&mut home, id).antigravity.as_mut().unwrap().slot = Some(Switching);
+    part.changed(&home, &pane);
+    assert_eq!(pills(&part, &home, &pane), [">Read again", "Remove…"]);
+    let preview = part
+        .preview(id, &home, &pane)
+        .iter()
+        .map(Line::text)
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(preview.contains("Changing the shared sign-in"), "{preview}");
+    // A screen connected to an earlier daemon has only its original actions.
+    part.reply_to(&change, HomeReply::Done, &home, &pane);
+    the(&mut home, id).antigravity = None;
+    part.changed(&home, &pane);
+    press(&mut part, &home, &pane, &[Code::Enter]);
+    assert_eq!(
+        pills(&part, &home, &pane),
+        [">Make active…", "Read again", "Remove…"]
     );
 }
 

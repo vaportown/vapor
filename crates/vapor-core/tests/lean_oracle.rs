@@ -119,6 +119,13 @@ fn encode_tier(t: ModelTier) -> &'static str {
 }
 
 fn encode_slot(account: &AccountRecord) -> &'static str {
+    if account.has_agy_profile() {
+        return if account.agy_profile().is_some() {
+            "profile"
+        } else {
+            "invalid"
+        };
+    }
     match ExclusiveSlotMeta::from_record(account).map(|slot| slot.state) {
         None => "-",
         Some(ExclusiveSlotState::Active) => "active",
@@ -136,6 +143,15 @@ fn put_on_slot(account: &mut AccountRecord, state: ExclusiveSlotState) {
         last_switch_error: None,
     };
     slot.apply_to_record(account);
+}
+
+fn put_in_profile(account: &mut AccountRecord, host: Option<HostId>, valid: bool) {
+    account.host_id = host;
+    account.config_dir = valid.then(|| "/profiles/z".into());
+    account.facets.insert(
+        vapor_proto::AGY_PROFILE.into(),
+        serde_json::json!({"email":"z@example.com","version":"1.6.7"}),
+    );
 }
 
 fn encode_window(w: Option<&QuotaWindow>) -> String {
@@ -179,12 +195,14 @@ fn format_upsert_cmd(acc: &AccountRecord) -> String {
     let five = acc.usage.as_ref().and_then(|u| u.five_hour.as_ref());
     let week = acc.usage.as_ref().and_then(|u| u.weekly.as_ref());
     let mut cmd = format!(
-        "UPSERT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "UPSERT\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         acc.id.0,
         encode_provider(acc.provider),
         encode_bool(ready),
         encode_slot(acc),
         pinned,
+        acc.host_id.as_ref().map_or("-", |h| h.0.as_str()),
+        encode_bool(acc.agy_default()),
         encode_bool(acc.supports_images),
         observed,
         encode_window(five),
@@ -497,6 +515,8 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
         any::<bool>(),
         slot_strategy(),
         prop::option::of(host_id_strategy()),
+        prop::option::of((prop::option::of(host_id_strategy()), any::<bool>())),
+        any::<bool>(),
         any::<bool>(),
         prop::option::of((
             0u64..=1_500_000u64,
@@ -512,7 +532,17 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
         )),
     )
         .prop_map(
-            |(id, provider, ready, slot, pinned, supports_images, usage_opt)| {
+            |(
+                id,
+                provider,
+                ready,
+                slot,
+                pinned,
+                profile,
+                preferred,
+                supports_images,
+                usage_opt,
+            )| {
                 let readiness = if ready {
                     AccountReadiness::Ready
                 } else {
@@ -549,6 +579,16 @@ fn account_record_strategy() -> impl Strategy<Value = AccountRecord> {
                 };
                 if let Some(state) = slot {
                     put_on_slot(&mut account, state);
+                }
+                if provider == ProviderKind::Antigravity {
+                    if let Some((host, valid)) = profile {
+                        put_in_profile(&mut account, host.map(HostId), valid);
+                    }
+                    if preferred {
+                        account
+                            .facets
+                            .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+                    }
                 }
                 account
             },
@@ -872,7 +912,10 @@ fn wire_formatting_covers_rank_keys_and_commands() {
 
     acc.usage = None;
     let upsert = format_upsert_cmd(&acc);
-    assert_eq!(upsert, "UPSERT\tacc-a\tclaude\t1\t-\thost-1\t1\t0\t-\t-");
+    assert_eq!(
+        upsert,
+        "UPSERT\tacc-a\tclaude\t1\t-\thost-1\t-\t0\t1\t0\t-\t-"
+    );
     for (state, word) in [
         (ExclusiveSlotState::Active, "active"),
         (ExclusiveSlotState::Parked, "parked"),
@@ -881,9 +924,68 @@ fn wire_formatting_covers_rank_keys_and_commands() {
         put_on_slot(&mut acc, state);
         assert_eq!(
             format_upsert_cmd(&acc),
-            format!("UPSERT\tacc-a\tclaude\t1\t{word}\thost-1\t1\t0\t-\t-")
+            format!("UPSERT\tacc-a\tclaude\t1\t{word}\thost-1\t-\t0\t1\t0\t-\t-")
         );
     }
+    acc.provider = ProviderKind::Antigravity;
+    acc.facets
+        .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+    put_in_profile(&mut acc, Some(HostId("host-1".into())), true);
+    assert_eq!(
+        format_upsert_cmd(&acc),
+        "UPSERT\tacc-a\tagy\t1\tprofile\thost-1\thost-1\t1\t1\t0\t-\t-"
+    );
+    acc.config_dir = None;
+    assert_eq!(encode_slot(&acc), "invalid");
+}
+
+// [usage.actions]
+#[test]
+fn private_profiles_and_the_default_match_lean_at_lease_expiry() {
+    let Some(oracle_mutex) = shared_oracle() else {
+        return;
+    };
+    let mut oracle = oracle_mutex.lock().expect("oracle mutex");
+    let mut pair = LedgerComparison::new(&mut oracle).unwrap();
+    let policy = RoutingPolicy::default();
+    let req = request_for(ProviderKind::Antigravity, ModelTier::Frontier, 60);
+    pair.upsert(ready_account("a", req.provider)).unwrap();
+    let mut private = ready_account("z", req.provider);
+    put_on_slot(&mut private, ExclusiveSlotState::Parked);
+    put_in_profile(&mut private, Some(req.host_id.clone()), true);
+    private.pinned_host = private.host_id.clone();
+    private
+        .facets
+        .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+    pair.upsert(private.clone()).unwrap();
+    for (now, expected) in [(1_000, "z"), (1_001, "a"), (1_061, "z")] {
+        let lease = pair.acquire(&req, now, &policy).unwrap().unwrap();
+        assert_eq!(lease.account_id.0, expected);
+    }
+    let fallback = AcquireLeaseRequest {
+        session_id: SessionId("cross".into()),
+        provider: ProviderKind::Claude,
+        allow_cross_provider: true,
+        ..req.clone()
+    };
+    let lease = pair.acquire(&fallback, 1_062, &policy).unwrap().unwrap();
+    assert_eq!(lease.account_id.0, "a");
+    for (origin, pin, valid) in [
+        (None, Some("host-1"), true),
+        (Some("host-2"), Some("host-1"), true),
+        (Some("host-1"), None, true),
+        (Some("host-1"), Some("host-2"), true),
+        (Some("host-1"), Some("host-1"), false),
+    ] {
+        let host = |s: &str| HostId(s.into());
+        put_in_profile(&mut private, origin.map(host), valid);
+        private.pinned_host = pin.map(host);
+        pair.upsert(private.clone()).unwrap();
+        let lease = pair.acquire(&req, 1_121, &policy).unwrap().unwrap();
+        assert_eq!(lease.account_id.0, "a");
+        assert!(pair.release(lease.token).unwrap());
+    }
+    println!("Antigravity profile lease choices matched Lean");
 }
 
 #[test]

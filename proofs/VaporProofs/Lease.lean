@@ -31,12 +31,13 @@ inductive ModelTier where
   | Hydrogen
 deriving DecidableEq, Repr
 
-/-- Where a login stands that shares its host's one login slot, matching
-`vapor_proto::ExclusiveSlotState`. -/
+/-- Shared login state or a private profile, after decoding the record's facets. -/
 inductive SlotState where
   | Active
   | Parked
   | Switching
+  | Profile
+  | InvalidProfile
 deriving DecidableEq, Repr
 
 /-- The five-hour and weekly windows of one quota pool. -/
@@ -49,6 +50,8 @@ structure AccountEntry where
   ready          : Bool := true
   slot           : Option SlotState := none
   pinnedHost     : Option String := none
+  origin         : Option String := none
+  agyDefault     : Bool := false
   supportsImages : Bool := true
   observedAtSecs : Nat := 0
   fiveHour       : Option QuotaWindow := none
@@ -206,7 +209,11 @@ def isAccountEligible (acc : AccountEntry) (hostId : String)
     (exclude : List String) (hasQueuedImages : Bool) (nowSecs : Nat) : Bool :=
   acc.ready &&
   !accountLimited acc nowSecs &&
-  acc.slot.all (· == .Active) &&
+  (match acc.slot with
+   | some .Profile =>
+     acc.provider == .Antigravity && acc.origin == some hostId && acc.pinnedHost == some hostId
+   | some .Active | none => true
+   | _ => false) &&
   !(exclude.contains acc.id) &&
   (match acc.pinnedHost with | none => true | some p => p == hostId) &&
   !(hasQueuedImages && !acc.supportsImages)
@@ -298,6 +305,23 @@ def firstInOrder (nowSecs : Nat) : List AccountEntry → Option AccountEntry
     | some b =>
       if rankLeBool (accountRankKey a nowSecs) (accountRankKey b nowSecs) then some a else some b
 
+/-- Only new Antigravity sessions prefer a default over a login with an earlier reset. -/
+def preferred (s : PoolState) (req : AcquireRequest) (now : Nat) (acc : AccountEntry) : Bool :=
+  req.provider == .Antigravity && acc.provider == .Antigravity && acc.agyDefault &&
+    !s.leases.any (fun l => l.sessionId == req.sessionId && decide (now < l.expiresAtSecs))
+
+/-- Within either group the ordinary ranking order applies, including all other clients. -/
+def leaseLe (s : PoolState) (req : AcquireRequest) (now : Nat) (a b : AccountEntry) : Prop :=
+  (preferred s req now b = true → preferred s req now a = true) ∧
+  (preferred s req now a = preferred s req now b →
+    rankLe (accountRankKey a now) (accountRankKey b now))
+
+def firstForSession (s : PoolState) (req : AcquireRequest) (now : Nat)
+    (accounts : List AccountEntry) : Option AccountEntry :=
+  match firstInOrder now (accounts.filter (preferred s req now)) with
+  | some acc => some acc
+  | none => firstInOrder now accounts
+
 /-- The accounts that can take the session: with `own`, those of the provider it asked for,
 and otherwise those of the others. -/
 def candidates (s : PoolState) (req : AcquireRequest) (reserve : Bool) (nowSecs : Nat)
@@ -309,11 +333,11 @@ def candidates (s : PoolState) (req : AcquireRequest) (reserve : Bool) (nowSecs 
 the order of its own provider, or, where allowed, the first of another provider. -/
 def selectCandidate (s : PoolState) (req : AcquireRequest) (policy : RoutingPolicy)
     (reserve : Bool) (nowSecs : Nat) : Option AccountEntry :=
-  match firstInOrder nowSecs (candidates s req reserve nowSecs true) with
+  match firstForSession s req nowSecs (candidates s req reserve nowSecs true) with
   | some acc => some acc
   | none =>
     if policy.allowCrossProvider && req.allowCrossProvider then
-      firstInOrder nowSecs (candidates s req reserve nowSecs false)
+      firstForSession s req nowSecs (candidates s req reserve nowSecs false)
     else
       none
 
@@ -599,6 +623,39 @@ private theorem firstInOrder_least {nowSecs : Nat} {ls : List AccountEntry} {acc
           · exact hBa
         · exact ih hRest other hIn
 
+private theorem firstForSession_none {s : PoolState} {req : AcquireRequest} {now : Nat}
+    {ls : List AccountEntry} (h : firstForSession s req now ls = none) : ls = [] := by
+  unfold firstForSession at h
+  cases hp : firstInOrder now (ls.filter (preferred s req now)) with
+  | none =>
+    simp only [hp] at h
+    exact firstInOrder_none h
+  | some _ => simp [hp] at h
+
+private theorem firstForSession_spec {s : PoolState} {req : AcquireRequest} {now : Nat}
+    {ls : List AccountEntry} {acc : AccountEntry} (h : firstForSession s req now ls = some acc) :
+    acc ∈ ls ∧ ∀ other ∈ ls, leaseLe s req now acc other := by
+  unfold firstForSession at h
+  cases hp : firstInOrder now (ls.filter (preferred s req now)) with
+  | some winner =>
+    simp only [hp, Option.some.injEq] at h
+    rw [h] at hp
+    have hm := List.mem_filter.mp (firstInOrder_mem hp)
+    refine ⟨hm.1, ?_⟩
+    intro other hIn
+    refine ⟨fun _ => hm.2, ?_⟩
+    intro hEqual
+    exact firstInOrder_least hp other (List.mem_filter.mpr ⟨hIn, hEqual.symm.trans hm.2⟩)
+  | none =>
+    simp only [hp] at h
+    refine ⟨firstInOrder_mem h, ?_⟩
+    intro other hIn
+    refine ⟨?_, fun _ => firstInOrder_least h other hIn⟩
+    intro hPref
+    have hBad : other ∈ ls.filter (preferred s req now) := List.mem_filter.mpr ⟨hIn, hPref⟩
+    rw [firstInOrder_none hp] at hBad
+    cases hBad
+
 private theorem mem_candidates {s : PoolState} {req : AcquireRequest} {reserve own : Bool}
     {nowSecs : Nat} {acc : AccountEntry} :
     acc ∈ candidates s req reserve nowSecs own ↔
@@ -607,7 +664,7 @@ private theorem mem_candidates {s : PoolState} {req : AcquireRequest} {reserve o
   simp only [candidates, List.mem_filter, Bool.and_eq_true, beq_iff_eq]
 
 private theorem no_own_candidate {s : PoolState} {req : AcquireRequest} {reserve : Bool}
-    {nowSecs : Nat} (h : firstInOrder nowSecs (candidates s req reserve nowSecs true) = none) :
+    {nowSecs : Nat} (h : firstForSession s req nowSecs (candidates s req reserve nowSecs true) = none) :
     ∀ own ∈ s.accounts, own.provider = req.provider →
       mayServe s req reserve nowSecs own = false := by
   intro own hMem hProvider
@@ -616,7 +673,7 @@ private theorem no_own_candidate {s : PoolState} {req : AcquireRequest} {reserve
   | true =>
     have hIn : own ∈ candidates s req reserve nowSecs true :=
       mem_candidates.mpr ⟨hMem, beq_iff_eq.mpr hProvider, hServes⟩
-    rw [firstInOrder_none h] at hIn
+    rw [firstForSession_none h] at hIn
     cases hIn
 
 private theorem selectCandidate_spec {s : PoolState} {req : AcquireRequest}
@@ -629,29 +686,29 @@ private theorem selectCandidate_spec {s : PoolState} {req : AcquireRequest}
           mayServe s req reserve nowSecs own = false)) ∧
     ∀ other ∈ s.accounts, mayServe s req reserve nowSecs other = true →
       (other.provider = req.provider ↔ acc.provider = req.provider) →
-      rankLe (accountRankKey acc nowSecs) (accountRankKey other nowSecs) := by
+      leaseLe s req nowSecs acc other := by
   unfold selectCandidate at h
-  cases hOwn : firstInOrder nowSecs (candidates s req reserve nowSecs true) with
+  cases hOwn : firstForSession s req nowSecs (candidates s req reserve nowSecs true) with
   | some first =>
     simp only [hOwn, Option.some.injEq] at h
     rw [h] at hOwn
-    have hAcc := mem_candidates.mp (firstInOrder_mem hOwn)
+    have hAcc := mem_candidates.mp (firstForSession_spec hOwn).1
     have hSame : acc.provider = req.provider := beq_iff_eq.mp hAcc.2.1
     refine ⟨hAcc.1, hAcc.2.2, Or.inl hSame, ?_⟩
     intro other hMem hServes hKind
-    exact firstInOrder_least hOwn other
+    exact (firstForSession_spec hOwn).2 other
       (mem_candidates.mpr ⟨hMem, beq_iff_eq.mpr (hKind.mpr hSame), hServes⟩)
   | none =>
     simp only [hOwn] at h
     by_cases hCross : (policy.allowCrossProvider && req.allowCrossProvider) = true
     · simp only [hCross, ↓reduceIte] at h
-      have hAcc := mem_candidates.mp (firstInOrder_mem h)
+      have hAcc := mem_candidates.mp (firstForSession_spec h).1
       have hOther : acc.provider ≠ req.provider := by simpa using hAcc.2.1
       rw [Bool.and_eq_true] at hCross
       refine ⟨hAcc.1, hAcc.2.2, Or.inr ⟨hCross.1, hCross.2, no_own_candidate hOwn⟩, ?_⟩
       intro other hMem hServes hKind
       have hNe : other.provider ≠ req.provider := fun hSame => hOther (hKind.mp hSame)
-      exact firstInOrder_least h other
+      exact (firstForSession_spec h).2 other
         (mem_candidates.mpr ⟨hMem, by simpa using hNe, hServes⟩)
     · simp only [hCross, Bool.false_eq_true, ↓reduceIte] at h
       cases h
@@ -708,7 +765,7 @@ theorem acquirePool_spec
             mayServe s req reserve nowSecs own = false)) ∧
       ∀ other ∈ s.accounts, mayServe s req reserve nowSecs other = true →
         (other.provider = req.provider ↔ acc.provider = req.provider) →
-        rankLe (accountRankKey acc nowSecs) (accountRankKey other nowSecs) := by
+        leaseLe s req nowSecs acc other := by
   cases hSel : selectCandidate s req policy reserve nowSecs with
   | none =>
     rw [acquirePool_none hSel] at h
@@ -737,7 +794,7 @@ theorem acquirePool_waits
     refine ⟨rfl, ?_⟩
     intro acc hMem hServes
     unfold selectCandidate at hSel
-    cases hOwn : firstInOrder nowSecs (candidates s req reserve nowSecs true) with
+    cases hOwn : firstForSession s req nowSecs (candidates s req reserve nowSecs true) with
     | some first =>
       simp only [hOwn] at hSel
       cases hSel
@@ -753,7 +810,7 @@ theorem acquirePool_waits
         simp only [hOwn, hCross, ↓reduceIte] at hSel
         have hIn : acc ∈ candidates s req reserve nowSecs false :=
           mem_candidates.mpr ⟨hMem, by simpa using hNe, hServes⟩
-        rw [firstInOrder_none hSel] at hIn
+        rw [firstForSession_none hSel] at hIn
         cases hIn
 
 /-- `renew` preserves `allTokensBelowNext` (tokens themselves never change on renewal). -/
