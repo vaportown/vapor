@@ -91,11 +91,11 @@ fn preview_cancel_and_commit_use_the_same_fitted_labels() {
             "{page}"
         );
         if width == 60 {
-            assert!(page.contains("Opus → 2/7"), "{page}");
+            assert!(page.contains("space → 2/7"), "{page}");
         }
         if width == 92 {
-            assert_eq!(report.hidden, 1);
-            assert!(page.contains("1 won’t fit"));
+            assert_eq!((report.visible, report.hidden), (1, 0));
+            assert!(page.contains("1 shown · 0 won’t fit"));
         }
         assert!(step(&mut s, key(Code::Tab), 1500).contains("Before"));
         assert!(step(&mut s, key(Code::Tab), 2000).contains("After"));
@@ -270,6 +270,7 @@ fn tab_preserves_search_and_clicking_a_choice_is_equivalent_to_the_keyboard() {
 #[test]
 fn keep_model_allows_a_count_only_in_free_space_and_can_be_changed_alone() {
     let mut screen = busy(60, 30);
+    step(&mut screen, ctrl('f'), 500);
     step(&mut screen, ctrl('o'), 1000);
     assert!(draw(&mut screen).contains("Opus → 2/7"));
     let hit = tap(&screen, "model");
@@ -323,21 +324,31 @@ fn a_trial_tap_in_both_views_names_the_same_session_without_opening_it() {
     assert!(s.take_layout().is_none());
 }
 
-// [screen.widths] The default layout can omit the model before the count is fitted.
+// [screen.widths] Ordinary cards keep the client badge. Only an expanded
+// search row can trade its visible model for the check count.
 #[test]
-fn samples_distinguish_a_model_hidden_by_the_layout_from_one_hidden_by_the_width() {
-    for (cols, rows, original_model, with_count, kept_count) in [
+fn a_model_can_only_be_replaced_in_search() {
+    for (cols, rows, search, with_count, kept_count) in [
         (60, 30, true, true, false),
         (74, 30, true, true, true),
-        (80, 30, false, false, false),
-        (92, 30, false, false, false),
-        (144, 40, false, false, false),
+        (60, 30, false, true, true),
+        (92, 30, false, true, true),
+        (144, 40, false, true, true),
         (218, 60, false, true, true),
     ] {
         let mut s = busy(cols, rows);
+        if search {
+            step(&mut s, ctrl('f'), 500);
+        }
+        let original_model = search;
         let title = |s: &mut Screen| {
-            let y = s.frame().rows.iter().find(|r| r.key == "s2").unwrap().y;
-            draw(s).lines().nth(usize::from(y)).unwrap().to_owned()
+            let card = s.frame().rows.iter().filter(|r| r.key == "s2");
+            let rows: Vec<_> = card.map(|r| usize::from(r.y)).collect();
+            let drawn = draw(s);
+            rows.iter()
+                .map(|&y| drawn.lines().nth(y).unwrap())
+                .collect::<Vec<_>>()
+                .join(" ")
         };
         let original = title(&mut s);
         assert_eq!(
@@ -390,7 +401,7 @@ fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
             };
             // The first delivery starts the word pacing timer without changing the review.
             s.daemon(update(2, 2), 2000);
-            assert!(draw(&mut s).contains("Opus → 2/7"));
+            assert!(draw(&mut s).contains("space → 2/7"));
             s.daemon(update(3, if changed { 4 } else { 2 }), 2050);
             assert!(s.words_due.is_some());
             let apply = if click {
@@ -402,7 +413,7 @@ fn a_count_waiting_for_the_next_refresh_must_be_seen_before_acceptance() {
             if changed {
                 assert!(s.reviewing(), "accepted an unseen value on click={click}");
                 assert!(s.take_layout().is_none());
-                assert!(drawn.contains("Opus → 4/7"), "{drawn}");
+                assert!(drawn.contains("space → 4/7"), "{drawn}");
                 step(&mut s, apply.clone(), 2459);
                 assert!(s.reviewing());
                 step(&mut s, apply, 2460);

@@ -235,9 +235,9 @@ struct Form {
 pub enum Height {
     /// As high as there is room for.
     Tall,
-    /// A title and a summary.
+    /// Up to two lines each for the title and summary.
     Low,
-    /// A title and one metadata row, even for a single tile.
+    /// A title and one row of the latest activity.
     Two,
     /// Three rows, whether they all fit or not.
     Three,
@@ -248,21 +248,36 @@ const SHORT: Form = Form { rows: 2, gap: 1 };
 const THREE_ROWS: Form = Form { rows: 3, gap: 1 };
 
 impl Form {
-    /// The highest tiles that are all in view, or else the lowest ones.
-    fn of(shelves: &[Shelf], room: usize, height: Height) -> Self {
+    /// Prefer wrapping over clipping before a gap. On a long scrolling
+    /// list the few visible shelves still have a row for the latest update.
+    fn of(shelves: &[Shelf], room: usize, height: Height, across: usize) -> Self {
         let names = shelves.iter().filter(|shelf| is_named(shelf)).count();
-        // The last shelf needs no empty row under it.
-        let each = (room + 1).saturating_sub(names) / shelves.len().max(1);
-        match (height, each) {
-            (Height::Tall, _) if each > TALL.0 => Self {
+        let available = room.saturating_sub(names);
+        let count = shelves.len().max(1);
+        let each = (available + 1) / count;
+        match height {
+            Height::Tall if each > TALL.0 => Self {
                 rows: (each - 1).min(TALL.1),
                 gap: 1,
             },
-            (Height::Two, 3..) => SHORT,
-            (Height::Two, _) => Self { rows: 2, gap: 0 },
-            (Height::Three, _) | (_, 4..) => THREE_ROWS,
-            (_, 3) => SHORT,
-            _ => Self { rows: 2, gap: 0 },
+            Height::Two => Self {
+                rows: 2,
+                gap: usize::from(each >= 3),
+            },
+            Height::Three => THREE_ROWS,
+            _ => {
+                // In one column, use the full four rows when two complete
+                // cards still fit. A very long list keeps its denser layout.
+                let single = across == 1 && available >= 8 && count.div_ceil(2) <= available;
+                let rows = if single || available >= 4 && available >= 2 * count {
+                    4
+                } else if available >= 3 {
+                    3
+                } else {
+                    2
+                };
+                Self { rows, gap: 0 }
+            }
         }
     }
 }
@@ -270,6 +285,18 @@ impl Form {
 impl Wall {
     /// Places the items of these groups in `room` rows, or in more when they need them.
     pub fn new(groups: Vec<Group>, across: u16, room: usize, height: Height) -> Self {
+        Self::measured(groups, across, room, height, |_, rows| rows)
+    }
+
+    /// Align the cards on each shelf without reserving unused lines.
+    /// Never measure a long scrolling list just to draw its visible cards.
+    pub(crate) fn measured(
+        groups: Vec<Group>,
+        across: u16,
+        room: usize,
+        height: Height,
+        mut used: impl FnMut(&str, usize) -> usize,
+    ) -> Self {
         let across = usize::from(across.max(1));
         let groups = groups.into_iter().filter(|group| !group.items.is_empty());
         let (last, groups): (Vec<_>, Vec<_>) = groups.partition(|group| group.last);
@@ -279,10 +306,28 @@ impl Wall {
             n => 1 + n.div_ceil(across),
         };
         let shelves = pack(groups, across);
-        let form = Form::of(&shelves, room.saturating_sub(names), height);
+        let available = room.saturating_sub(names);
+        let mut form = Form::of(&shelves, available, height, across);
+        let compact = height != Height::Three && matches!(form.rows, 3 | 4);
+        let mut sizes = Vec::new();
+        if compact && (form.rows == 4 || shelves.len() <= available) {
+            let mut total = shelves.len().saturating_sub(1);
+            for shelf in &shelves {
+                let rows = shelf
+                    .iter()
+                    .map(|(_, key)| used(key, form.rows))
+                    .max()
+                    .unwrap_or(form.rows)
+                    .clamp(2, form.rows);
+                total += rows + usize::from(is_named(shelf));
+                sizes.push(rows);
+            }
+            form.gap = usize::from(total <= available);
+        }
         let mut wall = Self::default();
-        for shelf in shelves {
-            wall.add(shelf, form);
+        for (i, shelf) in shelves.into_iter().enumerate() {
+            let rows = sizes.get(i).copied().unwrap_or(form.rows);
+            wall.add(shelf, Form { rows, ..form });
         }
         let (count, mut waits) = (last.len(), Vec::new());
         for (n, group) in last.into_iter().enumerate() {
@@ -292,7 +337,7 @@ impl Wall {
                 waits.extend(wall.squeeze(group, form, across, room));
             }
         }
-        wall.fold(waits, across, room);
+        wall.fold(waits, across);
         wall
     }
 
@@ -386,10 +431,8 @@ impl Wall {
     }
 
     /// Puts the names of the groups that had no room at the bottom.
-    fn fold(&mut self, groups: Vec<Group>, across: usize, room: usize) {
-        let rows = groups.len().div_ceil(across);
-        let under = self.rows + 1;
-        let top = under.max(room.saturating_sub(rows));
+    fn fold(&mut self, groups: Vec<Group>, across: usize) {
+        let top = self.rows + 1;
         let shelf = self.next(false, Form { rows: 1, gap: 0 }).1;
         for (n, group) in groups.into_iter().enumerate() {
             let name = group.name.unwrap_or_default();
@@ -567,6 +610,59 @@ mod tests {
         assert_eq!(words(219, false), 3..53, "nothing stands beside the lists");
     }
 
+    // [screen.widths] [screen.tap]
+    #[test]
+    fn compact_shelves_use_spare_rows_for_wrapping_before_clipping() {
+        for (available, rows) in [(2, 2), (6, 3), (8, 4), (20, 4)] {
+            let group = Group {
+                items: (0..8).map(|i| format!("card-{i}")).collect(),
+                ..Group::default()
+            };
+            let wall = Wall::new(vec![group], 2, available, Height::Low);
+            assert_eq!(wall.rows, rows * 4 + if available >= 19 { 3 } else { 0 });
+            assert!(wall.places.iter().all(|place| place.rows == rows));
+            let next = wall.step(Some("card-1"), Code::Down, available).unwrap();
+            assert_eq!(next.key, "card-3");
+        }
+    }
+
+    // [screen.widths] [screen.tap]
+    #[test]
+    fn short_cards_share_a_shelf_without_reserving_unused_continuations() {
+        let group = Group {
+            items: ["a", "b", "c", "d", "e", "f"].map(String::from).into(),
+            ..Group::default()
+        };
+        let wall = Wall::measured(
+            vec![group.clone()],
+            2,
+            18,
+            Height::Low,
+            |key, _| match key {
+                "c" => 4,
+                "f" => 3,
+                _ => 2,
+            },
+        );
+        assert_eq!(
+            places(&wall),
+            [
+                ("a", 0, 0, 2),
+                ("b", 1, 0, 2),
+                ("c", 0, 3, 4),
+                ("d", 1, 3, 4),
+                ("e", 0, 8, 3),
+                ("f", 1, 8, 3),
+            ]
+        );
+        assert_eq!(wall.rows, 11);
+        let next = wall.step(Some("d"), Code::Down, 18).unwrap();
+        assert_eq!(next.key, "f");
+        Wall::measured(vec![group], 2, 2, Height::Low, |_, _| {
+            panic!("a scrolling list should measure only visible cards")
+        });
+    }
+
     #[test]
     fn tiles_are_as_high_as_the_pane_allows() {
         // The large window has four columns. What can wait stands beside the last tile.
@@ -601,26 +697,26 @@ mod tests {
         );
         assert_eq!(
             places(&Wall::new(busy(), 4, 35, Height::Tall))[0],
-            ("a1", 0, 1, 3)
+            ("a1", 0, 1, 4)
         );
         assert_eq!(
             places(&Wall::new(busy(), 4, 56, Height::Low))[0],
-            ("a1", 0, 1, 3)
+            ("a1", 0, 1, 4)
         );
 
-        // One column: three rows for each session, and the closed ones in what is left.
+        // One column: four rows for each session, and the closed ones in what is left.
         let wall = Wall::new(busy(), 1, 78, Height::Low);
         let all = places(&wall);
-        assert_eq!(all[..2], [("a1", 0, 1, 3), ("a2", 0, 5, 3)]);
-        assert_eq!(all[12..14], [("outside1", 0, 52, 3), ("closed1", 0, 57, 1)]);
-        assert_eq!((all.len(), wall.rows), (13 + 14, 71));
+        assert_eq!(all[..2], [("a1", 0, 1, 4), ("a2", 0, 6, 4)]);
+        assert_eq!(all[12..14], [("outside1", 0, 64, 4), ("closed1", 0, 70, 1)]);
+        assert_eq!((all.len(), wall.rows), (13 + 8, 78));
 
-        // A low pane: two rows each, and the names of the others at the bottom.
+        // A low pane lets titles wrap, and the remaining groups follow the last card.
         let wall = Wall::new(busy(), 1, 34, Height::Low);
         let all = places(&wall);
-        assert_eq!(all[..2], [("a1", 0, 1, 2), ("a2", 0, 3, 2)]);
-        assert_eq!(all[12..], [("outside", 0, 32, 1), ("closed", 0, 33, 1)]);
-        assert_eq!(wall.rows, 34);
+        assert_eq!(all[..2], [("a1", 0, 1, 4), ("a2", 0, 5, 4)]);
+        assert_eq!(all[12..], [("outside", 0, 54, 1), ("closed", 0, 55, 1)]);
+        assert_eq!(wall.rows, 56);
     }
 
     #[test]

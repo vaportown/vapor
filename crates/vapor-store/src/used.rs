@@ -16,6 +16,21 @@ use vapor_proto::home::Secs;
 /// an hour, and output. No token is in two of them.
 pub type Tokens = [u64; 5];
 
+/// A committed handoff names its wrapper. A request names the task or mission
+/// shown in Home. Never put the content of a notification on a chart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FuelMark {
+    Switch {
+        wrapper: String,
+        at: Secs,
+    },
+    Request {
+        task: Option<String>,
+        mission: Option<String>,
+        at: Secs,
+    },
+}
+
 /// A file in which a client writes down what a mission's session used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsedFile {
@@ -72,6 +87,40 @@ fn tokens(row: &SqlRow, from: usize) -> Tokens {
 }
 
 impl VaporStore {
+    /// [sessions.live] [missions.fuel] Include resolved requests at the time
+    /// they opened. Bound each read independently of the size of the archive.
+    pub fn fuel_events(&self, since: Secs, now: Secs) -> Result<Vec<FuelMark>, String> {
+        self.read(|conn| {
+            let switches = conn.query_cached(
+                "SELECT session_id,moved_at_secs FROM session_limit_history
+                 WHERE action IN ('moved','changed_client') AND moved_at_secs BETWEEN ?1 AND ?2
+                 ORDER BY moved_at_secs DESC, session_id LIMIT 4096",
+                &[since.into(), now.into()],
+            )?;
+            let requests = conn.query_cached(
+                "SELECT session,mission,opened FROM notifications
+                 WHERE kind='needs_you' AND urgency<>'passive'
+                   AND (session IS NOT NULL OR mission IS NOT NULL)
+                   AND opened BETWEEN ?1 AND ?2
+                 ORDER BY opened DESC, id LIMIT 4096",
+                &[
+                    since.saturating_mul(1000).into(),
+                    now.saturating_mul(1000).saturating_add(999).into(),
+                ],
+            )?;
+            let moved = switches.iter().map(|r| FuelMark::Switch {
+                wrapper: r.get_string(0),
+                at: r.get_u64(1),
+            });
+            let needs = requests.iter().map(|r| FuelMark::Request {
+                task: r.get_opt_string(0),
+                mission: r.get_opt_string(1),
+                at: r.get_u64(2) / 1000,
+            });
+            Ok(moved.chain(needs).collect())
+        })
+    }
+
     /// Every mission, the oldest first, and since when this computer counts what they use.
     pub fn counted_missions(&self, now: Secs) -> Result<(Vec<Counted>, Secs), String> {
         const SINCE_SQL: &str =

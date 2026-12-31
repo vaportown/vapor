@@ -11,15 +11,18 @@ cargo build --locked --bin vapor --bin vapord
 
 ```text
 Sample sessions   Default → PR checks
-60x30      1 shown · 0 won’t fit · 1 model hidden
-           s2   Opus → 2/7
-92x30      0 shown · 1 won’t fit · 0 models hidden
+60x30      1 shown · 0 won’t fit · 0 models hidden
+           s2   space → 2/7
+92x30      1 shown · 0 won’t fit · 0 models hidden
+           s2   space → 2/7
 218x60     1 shown · 0 won’t fit · 0 models hidden
            s2   space → 2/7
 Keys, taps, and answers unchanged. Press Ctrl+O in Vapor to review your rows.
 ```
 
-At 92 columns, the session grid moves to the right of the prompt. Each title has less room than it had at 60. At 218×60, the card has room for the count beside the title. Try `--size 74x30` to see the count and model together. At 80 columns, two cards share each row and the count has less room. Run the comparison again with `--keep-model` to protect any model names the rows display. With `--search`, the session search has its own layout.
+In all three views, the check count fits beside the title. Try `--size 80x30`. Two cards share a row there, so the count won’t fit. At 92 columns, the grid moves to the right of the prompt and the count fits again.
+
+Add `--search` to compare the expanded session search. At 60 columns, the count replaces Opus. Repeat with `--search --keep-model` to keep Opus and leave out the count. At 74 columns, both fit.
 
 These instructions cover a [source build](../README.md#build-from-source). Run `vapor layout --help` to see whether your installed version has the command. Use `./target/debug/vapor` in place of `vapor` for the local build. A desktop window also needs the matching host and CLI.
 

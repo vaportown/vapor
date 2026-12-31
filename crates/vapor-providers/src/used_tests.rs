@@ -514,7 +514,22 @@ proptest! {
     fn any_bytes_are_read_without_a_panic(line in prop::collection::vec(any::<u8>(), 0..200)) {
         for writer in WRITERS {
             writer.read(&line, OWN, &mut Memory::default());
+            agents::Tracker::default().observe(writer, OWN, std::str::from_utf8(&line).unwrap_or_default());
         }
+    }
+
+    #[test]
+    fn an_unfamiliar_agent_record_never_breaks_the_cursor(
+        at in any::<prop::sample::Index>(), value in any_value(),
+    ) {
+        let mut row = json!({"timestamp":NOON,"type":"event_msg","payload":{"type":"item_completed",
+            "item":{"type":"CollabAgentToolCall","agents_states":{"child":{"status":"running"}}}}});
+        let mut paths = Vec::new();
+        fields(&row, String::new(), &mut paths);
+        *row.pointer_mut(at.get(&paths)).unwrap() = value;
+        let mut tracker = agents::Tracker::default();
+        tracker.observe(Writer::Codex, OWN, &row.to_string());
+        prop_assert!(tracker.latest.len() <= CALLS);
     }
 
     /// Wherever a client writes something else than today, the rest of the file still counts.
@@ -778,6 +793,113 @@ fn a_run_without_a_conversation_says_what_each_model_used() {
     }
 }
 
+// [usage.login] Agent counts use the same cursor as token totals. A command,
+// side message, and malformed or partly written record start no agent.
+#[test]
+fn working_agents_follow_starts_finishes_and_the_saved_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log.jsonl");
+    let mut file = File::create(&path).unwrap();
+    let mut reader = Reader::new(Writer::Codex, OWN);
+    let seen = |r: &mut Reader| {
+        r.read(&path, u64::MAX).unwrap();
+        r.agents().filter(|a| a.running).count()
+    };
+    let item = |item| json!({"timestamp":NOON,"type":"event_msg","payload":{"type":"item_completed","item":item}});
+    let status = |kind| {
+        item(json!({"type":"SubAgentActivity","kind":kind,"agent_thread_id":"a","id":"call"}))
+    };
+    let began = status("started");
+    write!(file, "{began}").unwrap();
+    assert_eq!(seen(&mut reader), 0);
+    writeln!(file, "\n{began}\nmalformed SubAgentActivity").unwrap();
+    assert_eq!(seen(&mut reader), 1);
+    let saved = serde_json::to_string(&reader).unwrap();
+    let mut reader: Reader = serde_json::from_str(&saved).unwrap();
+    let change = item(
+        json!({"type":"CollabAgentToolCall","agents_states":{"a":{"status":"running"},"b":{"status":"running"}}}),
+    );
+    writeln!(file, "{change}").unwrap();
+    assert_eq!(seen(&mut reader), 2);
+    writeln!(file, "{}\n{}", status("completed"), status("interacted")).unwrap();
+    assert_eq!(seen(&mut reader), 1);
+    let wake = json!({"timestamp":NOON,"type":"response_item","payload":{"type":"function_call","name":"followup_task","call_id":"call"}});
+    writeln!(file, "{wake}\n{}", status("interacted")).unwrap();
+    assert_eq!(seen(&mut reader), 2);
+    file.set_len(0).unwrap();
+    assert_eq!(seen(&mut reader), 0);
+}
+
+#[test]
+fn working_agents_exclude_background_commands_and_track_completions() {
+    let claude = json!({"timestamp":NOON,"type":"user","toolUseResult":{"status":"async_launched","agentId":"helper"}});
+    let shell =
+        json!({"timestamp":NOON,"type":"user","toolUseResult":{"backgroundTaskId":"shell"}});
+    let done = json!({"timestamp":NOON,"type":"attachment","attachment":{"taskId":"helper","status":"completed"}});
+    let step = |kind, status, content| json!({"created_at":NOON,"type":kind,"status":status,"content":content});
+    let agy = step(
+        "GENERIC",
+        "DONE",
+        "Created the following subagent:\n{\"conversationId\": \"helper\"\n}",
+    );
+    let background = step(
+        "GENERIC",
+        "RUNNING",
+        "Tool is running as a background task with task id: shell",
+    );
+    let news = step(
+        "SYSTEM_MESSAGE",
+        "DONE",
+        "[Message] timestamp=now sender=helper priority=high content=done",
+    );
+    for (writer, start, other, finish) in [
+        (Writer::Claude, claude, shell, done),
+        (Writer::Antigravity, agy, background, news),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut reader = Reader::new(writer, OWN);
+        writeln!(file, "{start}\n{other}").unwrap();
+        reader.read(&path, u64::MAX).unwrap();
+        assert_eq!(reader.agents().filter(|a| a.running).count(), 1);
+        writeln!(file, "{finish}").unwrap();
+        reader.read(&path, u64::MAX).unwrap();
+        assert_eq!(reader.agents().filter(|a| a.running).count(), 0);
+    }
+}
+
+// [usage.login] A child has a copy of its parent's earlier turns. Only its
+// own activity can refresh the start that its parent reported.
+#[test]
+fn working_agents_follow_the_child_without_inheriting_its_parent() {
+    let mut child = agents::Tracker::default();
+    let name = "child";
+    let observe = |tracker: &mut agents::Tracker, row: &Value| {
+        tracker.observe(Writer::Codex, name, &row.to_string());
+    };
+    let mut meta = codex_meta(name, Some(OWN));
+    observe(&mut child, &meta);
+    observe(&mut child, &codex_record(OWN, "parent", 100, 20, 10));
+    assert!(child.latest.is_empty());
+    let start = json!({"type":"event_msg","timestamp":NOON,"payload":{"type":"task_started"}});
+    observe(&mut child, &start);
+    let usage = codex_record(name, "child", 100, 20, 10);
+    observe(&mut child, &usage);
+    assert_eq!(child.latest.len(), 1);
+    assert!(child.latest[0].running);
+    assert_eq!(child.latest[0].id, id("codex", name));
+    let stop = json!({"type":"event_msg","timestamp":NOON,"payload":{"type":"task_complete"}});
+    observe(&mut child, &stop);
+    assert!(!child.latest[0].running);
+    let mut side = agents::Tracker::default();
+    meta["payload"]["thread_source"] = json!("tui_side_chat");
+    observe(&mut side, &meta);
+    observe(&mut side, &start);
+    observe(&mut side, &usage);
+    assert!(side.latest.is_empty());
+}
+
 #[test]
 fn a_rollout_says_in_its_first_line_whom_it_helps() {
     let dir = tempfile::tempdir().unwrap();
@@ -818,4 +940,34 @@ fn a_rollout_says_in_its_first_line_whom_it_helps() {
     // Codex was still at its first line.
     write("e.jsonl", &[codex_meta("late", Some(OWN))]);
     assert_eq!(look(), ["late".to_owned()].into());
+}
+
+// [usage.login] After a switch, both logins can have the same conversation.
+#[test]
+fn a_codex_helper_belongs_to_the_login_where_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first/sessions");
+    let next = dir.path().join("next/sessions");
+    let day = "2026/12/20";
+    let root = |sessions: &std::path::Path| sessions.join(day).join("own.jsonl");
+    for sessions in [&first, &next] {
+        std::fs::create_dir_all(sessions.join(day)).unwrap();
+        std::fs::write(root(sessions), codex_meta(OWN, None).to_string()).unwrap();
+    }
+    let helper = next.join(day).join("helper.jsonl");
+    std::fs::write(&helper, codex_meta("helper", Some(OWN)).to_string()).unwrap();
+    let mut helpers = Helpers::default();
+    let reader = Reader::new(Writer::Codex, OWN);
+    for sessions in [&first, &next] {
+        helpers.rollouts(sessions, 1_797_768_000, 1_797_768_000);
+    }
+    assert_eq!(
+        helpers.of(&root(&first), &reader),
+        [(root(&first), reader.clone())]
+    );
+    let found = helpers.of(&root(&next), &reader);
+    assert_eq!(found.len(), 2);
+    assert!(found.contains(&(root(&next), reader.clone())));
+    assert!(found.contains(&(helper, Reader::new(Writer::Codex, "helper"))));
+    assert!(helpers.of(&root(&next), &reader).is_empty());
 }

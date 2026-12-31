@@ -479,6 +479,22 @@ mod tests {
         facts
     }
 
+    // [sessions.live] A limit alone isn't a switch. Use the commit time.
+    #[test]
+    fn fuel_markers_follow_committed_switches() {
+        let db = VaporStore::open_in_memory("test").unwrap();
+        refused(&db, &SessionId("waiting".into()), false);
+        moved(&db, &SessionId("worker".into()));
+        assert!(db.fuel_events(NOW, NOW + 9).unwrap().is_empty());
+        assert_eq!(
+            db.fuel_events(NOW + 10, NOW + 10).unwrap(),
+            [crate::used::FuelMark::Switch {
+                wrapper: "worker".into(),
+                at: NOW + 10
+            }]
+        );
+    }
+
     // [shepherd.disk] A missing answer belongs to one move, even if the
     // wrapper later reports the same error about a different message.
     #[test]

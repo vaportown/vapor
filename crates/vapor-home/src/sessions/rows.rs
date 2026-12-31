@@ -22,7 +22,7 @@ use vapor_proto::home::{Chapter, Home, Live, Place, Session, SessionState, TurnE
 /// With less room than this, the summary of a chapter stands under its title.
 const WIDE: u16 = 64;
 
-/// From this width on, a row has room for the model with its level beside a title of 35 cells.
+/// From this width on, a row can give the title 35 cells.
 const ROOMY: u16 = 63;
 
 /// Moving the highlight needs only the stops. Scrolling needs their
@@ -276,11 +276,6 @@ impl Sessions {
             .collect();
         let rows = fit::table(words, cx.width);
         let fit = |(session, mut row): (&&Session, Line)| {
-            if !self.has_models(cx)
-                && let Some(ultra) = tiles::ultra(session)
-            {
-                end_title(&mut row, ultra, cx.width);
-            }
             let Some(at) = row.left.iter().position(is_title) else {
                 return (row, None);
             };
@@ -307,12 +302,6 @@ impl Sessions {
             )
         };
         sessions.iter().zip(rows).map(fit).collect()
-    }
-
-    /// The preview beside the list has the model in full, so a tight row leaves it out and has
-    /// a longer title.
-    fn has_models(&self, cx: &Cx) -> bool {
-        cx.beside.is_none() || self.is_roomy(cx)
     }
 
     fn title(&self, draw: &Draw, session: &Session, can_wrap: bool) -> (Vec<Token>, Vec<Token>) {
@@ -344,7 +333,7 @@ impl Sessions {
             .name(session, home)
             .map(|name| tiles::project(name, limit));
         // A custom group with the project's name needs one label. In the
-        // compact list let it give way before wrapping a title or hiding Ultra.
+        // compact list let it give way before wrapping a title.
         let same = badge
             .as_ref()
             .is_some_and(|(_, name)| name.eq_ignore_ascii_case(&group));
@@ -369,19 +358,20 @@ impl Sessions {
             _ => tiles::updated(session, live, cx),
         };
         let when = Token::new(tone, when).cells(4).ends();
-        let model = if self.has_models(cx) {
-            tiles::model_word(session, home)
+        // Only the expanded search without a preview has a model column.
+        // A custom layout may use that column or the gap on ordinary rows.
+        let model = if self.open && cx.beside.is_none() {
+            let word = tiles::model_word(session, home);
+            if tiles::ultra(session).is_some() {
+                word
+            } else {
+                word.optional()
+            }
         } else {
-            Token::none()
+            Token::none().optional()
         };
-        // Ultra discloses the cost of the session and always keeps its place.
-        let model = if crate::ends::apart(session.effort, session.ultra).1 {
-            model
-        } else {
-            model.optional()
-        };
-        let [client, login] = tiles::login(session, home, cx);
-        let right = vec![place, badge, client, login, model, when];
+        let client = tiles::client_badge(session.client, cx).or(6, "");
+        let right = vec![place, badge, client, model, when];
         (left, right)
     }
 
@@ -595,22 +585,6 @@ fn label<'a>(home: &'a Home, session: &Session) -> Option<&'a str> {
 
 fn is_title(piece: &Piece) -> bool {
     matches!(piece, Piece::Text { tone, .. } if *tone == Tone::Title)
-}
-
-/// Puts a word that few rows have at the end of this row's title, which gives up the cells for
-/// it. In a column of its own, the word would take them from the titles of all rows.
-fn end_title(row: &mut Line, word: &str, width: u16) {
-    let cells = |pieces: &[Piece]| pieces.iter().map(Piece::width).sum::<usize>();
-    let room = usize::from(width).saturating_sub(cells(&row.right) + 2);
-    let Some(at) = row.left.iter().position(is_title) else {
-        return;
-    };
-    let room = room.saturating_sub(cells(&row.left[..at]) + word.width());
-    if let Piece::Text { text, .. } = &mut row.left[at] {
-        *text = cut(text, room.saturating_sub(2));
-        let gap = " ".repeat(room.saturating_sub(text.width()));
-        row.left.push(Piece::new(Tone::Dim, gap + word));
-    }
 }
 
 /// The key of a chapter's rows, from which [`Sessions::session_of`] finds the session again.

@@ -41,6 +41,20 @@ impl Reader {
         self.place.at
     }
 
+    /// The latest evidence of each helper here. Its own file may have newer evidence.
+    pub fn agents(&self) -> impl Iterator<Item = super::Agent> + '_ {
+        self.place.agents.latest.iter().copied()
+    }
+
+    /// Codex writes a rollout in `sessions/<year>/<month>/<day>` for each login.
+    pub fn codex_sessions<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        if self.writer == Writer::Codex {
+            path.ancestors().nth(4)
+        } else {
+            None
+        }
+    }
+
     /// Reads on, for about `limit` bytes. Says what models answered, and whether more is left.
     pub fn read(&mut self, path: &Path, limit: u64) -> io::Result<(Vec<Answer>, bool)> {
         let mut file = File::open(path)?;
@@ -71,14 +85,17 @@ struct Folder {
     folders: Vec<PathBuf>,
 }
 
+/// The new files for each conversation in one Codex login.
+type Rollouts = HashMap<String, Vec<(PathBuf, String)>>;
+
 /// Finds the files of the agents that conversations started. It remembers every folder, so one
 /// in which nothing changed costs one look.
 #[derive(Debug, Default)]
 pub struct Helpers {
     folders: HashMap<PathBuf, Folder>,
     known: HashSet<PathBuf>,
-    /// What Codex wrote, by the conversation that it is for, until somebody asks for that one.
-    rollouts: HashMap<String, Vec<(PathBuf, String)>>,
+    /// A login switch can leave the same conversation ID in two sessions folders.
+    rollouts: HashMap<PathBuf, Rollouts>,
 }
 
 impl Helpers {
@@ -120,7 +137,8 @@ impl Helpers {
                     continue;
                 }
                 if let Some((of, own)) = head(&path) {
-                    let its = self.rollouts.entry(of).or_default();
+                    let login = self.rollouts.entry(sessions.to_owned()).or_default();
+                    let its = login.entry(of).or_default();
                     its.push((path.clone(), own));
                     self.known.insert(path);
                 } else {
@@ -147,7 +165,11 @@ impl Helpers {
                 its.collect()
             }
             Writer::Codex => {
-                let its = self.rollouts.remove(&reader.own).unwrap_or_default();
+                let its = reader
+                    .codex_sessions(path)
+                    .and_then(|sessions| self.rollouts.get_mut(sessions))
+                    .and_then(|login| login.remove(&reader.own))
+                    .unwrap_or_default();
                 let its = its.into_iter();
                 its.map(|(path, own)| (path, Reader::new(Writer::Codex, &own)))
                     .collect()

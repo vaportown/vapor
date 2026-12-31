@@ -358,6 +358,28 @@ fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that() {
     walk(16, ways());
 }
 
+// [screen.guard] [screen.rows] Dropping an unseen update on the first
+// request used to leave the scrollbar at the old height.
+#[test]
+fn dropping_an_offscreen_update_keeps_the_scrollbar_in_step() {
+    let here = Here {
+        rex: Rex::Connected,
+        startup: Startup::Manual,
+        login: false,
+        clients: vec![
+            (Client::Claude, Found::NotInstalled),
+            (Client::Codex, Found::NotInstalled),
+            (Client::Antigravity, Found::NotInstalled),
+        ],
+    };
+    let day = Day {
+        home: 0,
+        words: vec![(1, 1), (1, 1), (5, 1), (0, 1), (0, 1)],
+        counts: [7, 4, 6, 0],
+    };
+    walk(1, Just((here, day, vec![Act::Wait(0)], false)));
+}
+
 /// Now and then the few days above miss something, and somebody else finds it.
 #[test]
 #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
@@ -395,7 +417,7 @@ fn a_terminal_shows_the_frame_when_a_day_without_sessions_follows() {
 
 // [screen.rows] [screen.widths] [sessions.live]
 #[test]
-fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
+fn a_landing_shows_a_gray_light_behind_its_summary_and_nowhere_else() {
     use vapor_proto::home::{Live, Now, TurnEnd};
     let theme = Theme {
         motion: true,
@@ -476,13 +498,14 @@ fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
             }
         }
         // Sessions can stand next to each other.
-        let mut words = Vec::<String>::new();
+        let mut words = std::collections::BTreeMap::<_, String>::new();
         let mut next = None;
+        let mut start = (0, 0);
         for ((y, x), c) in lit {
             if next != Some((y, x)) {
-                words.push(String::new());
+                start = (y, x);
             }
-            words.last_mut().unwrap().push(c);
+            words.entry(start).or_default().push(c);
             next = Some((y, x + 1));
         }
         // Updates can show the same sessions again.
@@ -490,9 +513,17 @@ fn a_landing_shows_a_gray_light_behind_its_second_row_and_nowhere_else() {
         assert!(places >= 4, "{cols} columns: {places}");
         // The highlight stands out already.
         let lit = places - usize::from(chosen);
-        assert_eq!(words.len(), lit, "{cols} columns: {words:?}");
-        let landing = |words: &String| words.starts_with("Landing · demo/");
-        assert!(words.iter().all(landing), "{cols} columns: {words:?}");
+        for _ in 0..lit {
+            let ((y, x), mut line) = words.pop_first().expect("missing landing");
+            assert!(line.starts_with("Landing · demo/"), "{cols}: {line}");
+            // A wrapped summary lights both rows in the same column.
+            if let Some(rest) = words.remove(&(y + 1, x)) {
+                line.push(' ');
+                line.push_str(&rest);
+                assert_eq!(line, "Landing · demo/site#8 checks passed", "{cols}");
+            }
+        }
+        assert!(words.is_empty(), "{cols} columns: {words:?}");
     }
 }
 

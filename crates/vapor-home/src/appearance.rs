@@ -126,10 +126,12 @@ struct Place {
 }
 
 fn place(row: &Row, cells: u16) -> Option<Place> {
-    // The fitter leaves two cells after the title. Leave one before the next word too.
+    // Compact cards use a single space on either side of a badge. Keep
+    // the two-cell gap after titles in the wider search table.
+    let gap = if row.region == Region::Tiles { 2 } else { 3 };
     for (i, pair) in row.spots.windows(2).enumerate() {
         let end = pair[0].x.checked_add(pair[0].width)?;
-        if pair[1].x.saturating_sub(end) >= cells + 3 && pair[1].tap.is_none() {
+        if pair[1].x.saturating_sub(end) >= cells + gap && pair[1].tap.is_none() {
             return Some(Place {
                 at: i + 1,
                 col: pair[1].x - cells - 1,

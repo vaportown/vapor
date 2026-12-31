@@ -13,6 +13,7 @@ pub(super) struct Finished {
     request: Option<u64>,
     note: String,
     stamp: Option<(u64, u16)>,
+    fuel: Option<vapor_proto::home::FuelHistory>,
     rows: Vec<Line>,
 }
 
@@ -124,6 +125,7 @@ impl Screen {
     }
 
     pub(super) fn draw_finished(&mut self) {
+        let cx = self.reply_cx();
         let margin = self.columns.conversation();
         let region = if self.columns.side.is_some() {
             Region::Side
@@ -136,8 +138,10 @@ impl Screen {
         let session = self.home.session(&reader.id).filter(|s| done.current(s));
         let recent = session.and_then(|s| self.home.recent(&s.id));
         let stamp = recent.map(|r| (r.seq, width));
-        if stamp != done.stamp {
+        let fuel = session.and_then(|s| crate::fuel::session(&self.home, &s.id));
+        if stamp != done.stamp || fuel != done.fuel.as_ref() {
             done.stamp = stamp;
+            done.fuel = fuel.cloned();
             done.rows.clear();
             if let Some(recent) = recent
                 && !recent.more
@@ -148,6 +152,14 @@ impl Screen {
             {
                 done.rows =
                     crate::markdown::lines(&answer.text, usize::from(width.saturating_sub(1)));
+                if let Some(h) = fuel {
+                    done.rows.push(Line::blank());
+                    done.rows.extend(crate::fuel::lines(
+                        h,
+                        usize::from(width.saturating_sub(1)),
+                        &cx,
+                    ));
+                }
             }
         }
         let mut head = vec![Piece::tap(Tone::Changed, " ‹ Back ", "back")];

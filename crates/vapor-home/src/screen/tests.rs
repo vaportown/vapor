@@ -315,6 +315,7 @@ fn home() -> Home {
         speed: None,
         usual_speed: None,
         sessions: 0,
+        agents: None,
         read: None,
         trouble: None,
         to_claim: 0,
@@ -522,8 +523,12 @@ fn the_parts_stand_in_their_order_and_an_empty_one_takes_no_row() {
         "Group",
         "count row 0",
         "count row 1",
+        "count row 2",
+        "count row 3",
         "missions row 0",
         "missions row 1",
+        "missions row 2",
+        "missions row 3",
         "one",
     ];
     assert_eq!(words(&mut stage), rows);
@@ -1105,7 +1110,7 @@ fn the_grids_share_the_rows_between_the_requests_and_usage() {
         let mission = stage.row("missions row 0");
         let usage = stage.row("login");
         assert_eq!(session, stage.row("request") + 3);
-        assert_eq!(mission + 3, usage);
+        assert!(mission > session + 3 && mission + 3 < usage);
         assert_eq!(usage, 21);
 
         // Two more requests take two rows from the top of the session grid.
@@ -1120,12 +1125,13 @@ fn the_grids_share_the_rows_between_the_requests_and_usage() {
         );
         assert_eq!(stage.row("last") + 3, session + 2);
         assert_eq!(stage.row("count row 0"), session + 2);
-        assert_eq!(
-            stage.text()[usize::from(mission)..],
-            before[usize::from(mission)..]
-        );
+        let after = stage.text();
+        let shifted = stage.row("missions row 0");
+        assert!(shifted >= mission && shifted + 3 < usage);
+        assert_eq!(after[usize::from(shifted)], before[usize::from(mission)]);
+        assert_eq!(stage.row("login"), usage);
 
-        // A new shelf grows up from Usage. The prompt and requests stay put.
+        // A new shelf may scroll. The prompt, requests and Usage stay put.
         let before = stage.text();
         stage.parts[MISSIONS].show(&["missions", "second", "third"]);
         stage.screen.stale = true;
@@ -1134,8 +1140,9 @@ fn the_grids_share_the_rows_between_the_requests_and_usage() {
             after[..usize::from(session + 2)],
             before[..usize::from(session + 2)]
         );
-        assert!(stage.row("missions row 0") < mission);
-        assert_eq!(stage.row("third row 1"), usage - 2);
+        let first = stage.row("missions row 0");
+        assert!(first > stage.row("count row 0") && first < usage);
+        assert!(stage.row("missions row 1") < usage);
         assert_eq!(stage.row("login"), usage);
 
         stage.screen.resize(cols, 12);
@@ -1323,12 +1330,12 @@ fn a_light_shade_follows_the_pointer_in_every_pane() {
         let mut stage = Stage::sized(cols, 40, &["s1", "s2"]);
         assert_eq!(shaded(&mut stage), [""; 0]);
         stage.point(Which::Sessions, "s2", 1_000);
-        assert_eq!(shaded(&mut stage), ["s2"; 2]);
+        assert_eq!(shaded(&mut stage), ["s2"; 4]);
         assert_eq!(stage.screen.focus, Which::Prompt, "the highlight stays");
         // The rows move, and the pointer doesn't.
         stage.parts[SESSIONS].show(&["s0", "s1", "s2"]);
         stage.screen.stale = true;
-        assert_eq!(shaded(&mut stage), ["s1"; 2]);
+        assert_eq!(shaded(&mut stage), ["s1"; 4]);
         // A key means the highlight, wherever the pointer rests.
         stage.press(Code::Down, 2_000);
         assert_eq!(shaded(&mut stage), [""; 0]);
@@ -1337,7 +1344,7 @@ fn a_light_shade_follows_the_pointer_in_every_pane() {
             stage.screen.input(Input::Tap { col: 20, row: 39 }, 2_500);
         }
         stage.point(Which::Missions, "missions", 3_000);
-        assert_eq!(shaded(&mut stage), ["missions"; 2]);
+        assert_eq!(shaded(&mut stage), ["missions"; 4]);
         stage.screen.input(Input::Focus(false), 4_000);
         assert_eq!(shaded(&mut stage), [""; 0]);
     }
@@ -1584,7 +1591,23 @@ fn a_request_moves_only_the_sessions_under_it() {
         stage.needs(2, vec![need("a", "ls"), need("b", "rm")], 1_000);
         assert_eq!(stays(&mut stage), before, "{cols}x{rows}");
         let text = stage.text().concat();
-        assert!(text.contains("Allow b") && text.contains("s3"), "{text}");
+        assert!(text.contains("Allow b") && text.contains("s1"), "{text}");
+        if !text.contains("s3") {
+            // A wrapped card can push the last session below the viewport.
+            // Scrolling to it leaves the requests and Usage where they were.
+            let row = stage.row("s1");
+            stage.screen.input(
+                Input::Wheel {
+                    by: 12,
+                    col: 4,
+                    row,
+                },
+                2_000,
+            );
+            let text = stage.text().concat();
+            assert!(text.contains("Allow b") && text.contains("s3"), "{text}");
+            assert_eq!(stays(&mut stage), before, "{cols}x{rows}");
+        }
     }
 }
 
@@ -1685,8 +1708,8 @@ fn the_grids_move_together_to_the_right_at_92_columns() {
                 .collect::<Vec<_>>()
         };
         let [s1, s2, m1, m2] = ["s1", "s2", "m1", "m2"].map(item);
-        assert_eq!(s1.len(), if cols < 92 { 2 } else { 3 }, "width {cols}");
-        assert_eq!(m1.len(), 2);
+        assert_eq!(s1.len(), 4, "width {cols}");
+        assert_eq!(m1.len(), 4, "width {cols}");
         assert_eq!(s1[0].0, Region::Tiles);
         assert_eq!(m1[0].0, Region::Tiles);
         assert_eq!(s1[0].1 > 0, cols >= 92, "width {cols}");

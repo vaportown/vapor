@@ -346,7 +346,7 @@ impl Frame {
         (above, wall): (Vec<(Margins, Line)>, &Wall),
         at: Option<&str>,
         scroll: &mut Scroll,
-        tile: impl Fn(&str, u16) -> Vec<Line>,
+        mut tile: impl FnMut(&str, u16) -> Vec<Line>,
     ) {
         let mut put = |margins, y, line, wide, cut| {
             let row = fit(which, line, margins);
@@ -461,7 +461,7 @@ impl Frame {
 }
 
 /// A tile with at most this many rows has no room for a ground of its own under the title.
-const LOW: usize = 3;
+const LOW: usize = 4;
 
 /// Words to press, or chosen ones, with one space on each side are the inside of a pill. The
 /// space hangs into the margin, so that the words line up with the rows around them.

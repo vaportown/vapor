@@ -1691,6 +1691,35 @@ mod tests {
     }
 
     #[test]
+    // [sessions.live] [missions.fuel] Remember a request even after it was
+    // answered. A passive follow-up never appears as a stop.
+    fn fuel_markers_use_only_the_time_and_owner_of_active_requests() {
+        let db = store();
+        let now = t(0).millis() / 1_000;
+        let mut question = asked("s1");
+        question.refs.mission = Some("job".into());
+        db.open_notification(w(t(600), None), "n1", "k/1", question)
+            .unwrap()
+            .unwrap();
+        db.sync_session_needs(w(t(900), None), "s1", None, true)
+            .unwrap();
+        let mut update = asked("s1");
+        update.urgency = Urgency::Passive;
+        db.open_notification(w(t(950), None), "n2", "k/2", update)
+            .unwrap()
+            .unwrap();
+        assert!(db.fuel_events(now + 1, now + 10).unwrap().is_empty());
+        assert_eq!(
+            db.fuel_events(now, now).unwrap(),
+            [crate::used::FuelMark::Request {
+                task: Some("s1".into()),
+                mission: Some("job".into()),
+                at: now
+            }]
+        );
+    }
+
+    #[test]
     fn the_count_holds_open_needs_that_are_not_passive() {
         let db = store();
         db.open_notification(w(t(0), None), "ntf_1", "k/1", asked("s1"))

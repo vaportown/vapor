@@ -19,8 +19,10 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use vapor_proto::ProviderKind;
 
+mod agents;
 mod files;
 
+pub use agents::Agent;
 pub use files::{Helpers, Reader};
 
 /// The tokens of one answer. None of them is in two of these.
@@ -87,6 +89,8 @@ pub struct Place {
     mark: u64,
     #[serde(default)]
     memory: Memory,
+    #[serde(default, skip_serializing_if = "agents::Tracker::empty")]
+    agents: agents::Tracker,
 }
 
 /// A longer line holds a picture or a whole file, never what an answer used.
@@ -124,8 +128,9 @@ impl Place {
             }
             self.at += read;
             // The end of a line that is too long isn't one, so nobody can read it.
-            if whole {
-                answers.extend(writer.read(&line, own, &mut self.memory));
+            if whole && let Ok(text) = std::str::from_utf8(&line) {
+                self.agents.observe(writer, own, text);
+                answers.extend(writer.read_text(text, own, &mut self.memory));
             }
         }
         let more = self.at < len && self.at - from >= limit;
@@ -154,8 +159,12 @@ impl Writer {
 
     /// The answers that a line tells of. `own` is the ID of the conversation in this file.
     pub fn read(self, line: &[u8], own: &str, memory: &mut Memory) -> Vec<Answer> {
-        // Most of a file is what people, tools, and models said. That needs no parsing.
         let text = std::str::from_utf8(line).unwrap_or_default();
+        self.read_text(text, own, memory)
+    }
+
+    fn read_text(self, text: &str, own: &str, memory: &mut Memory) -> Vec<Answer> {
+        // Most of a file is what people, tools, and models said. That needs no parsing.
         let may = |words: &[&str]| words.iter().any(|word| text.contains(word));
         let answers = match self {
             Self::Claude if may(&["\"assistant\"", "compact_boundary"]) => claude(text),

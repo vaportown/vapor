@@ -269,7 +269,7 @@ impl Review {
                     "layout.model",
                     vec![Piece::tap(
                         Tone::Title,
-                        format!(" M Keep model   {mode} "),
+                        format!(" M Keep model in search   {mode} "),
                         "model",
                     )],
                 ),
@@ -298,8 +298,7 @@ impl Review {
         let diff = changes(home, current, proposed, width);
         if diff.is_empty() {
             let hint = match self.choice {
-                Style::Checks if self.keep_model => "Example   space → 2/7",
-                Style::Checks => "Example   Opus → 2/7",
+                Style::Checks => "Example   space → 2/7",
                 Style::Pull => "Example   space → #418",
                 Style::Default => "No visible changes.",
             };

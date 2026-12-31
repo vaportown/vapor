@@ -15,7 +15,9 @@ use vapor_core::ranking::{
     HELD_UNTIL, LIMIT_SEEN, account_limit_until, for_new_work, leaves_reserve, lifts_at,
     only_by_name, operator_hold, rank_key, reserve_holders,
 };
-use vapor_core::usage_outlook::{Meter, RECENT, USUAL, curves, forecast, left, speed};
+use vapor_core::usage_outlook::{
+    AgentMinutes, LATE, Meter, RECENT, USUAL, curves, forecast, left, speed,
+};
 use vapor_proto::home::{
     Change, ClientUse, Curve, FIVE_HOURS, Family, Login, LoginState, Secs, Usage, Uses, Window,
 };
@@ -37,6 +39,7 @@ pub(super) type History = BTreeMap<AccountId, Vec<UsageReading>>;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Facts {
     pub plans: BTreeMap<AccountId, super::plans::Series>,
+    pub agents: BTreeMap<AccountId, AgentMinutes>,
     /// This machine's logins.
     pub rows: Vec<AccountRecord>,
     /// Why a login's last reading failed.
@@ -65,6 +68,7 @@ impl Facts {
     /// What the curves depend on, apart from the readings and the time.
     pub(super) fn without_use(&self) -> Self {
         let mut facts = self.clone();
+        facts.agents.clear();
         for row in &mut facts.rows {
             row.usage = None;
             (row.active_sessions, row.active_frontier_sessions) = (0, 0);
@@ -115,11 +119,26 @@ impl Facts {
             };
             let known = history.get(&row.id).map(Vec::as_slice);
             let since = self.plans.get(&row.id).map_or(0, |s| s.since);
+            let readings = readings(row, known.unwrap_or_default(), now, since);
+            // A fresh five-hour reading can leave the week unchanged. One
+            // agent count also cannot say which independent meter a model used.
+            let agents = self.agents.get(&row.id).copied().filter(|_| {
+                now.saturating_sub(since) >= RECENT
+                    && readings
+                        .last()
+                        .is_some_and(|r| now.saturating_sub(r.to_secs) <= LATE)
+                    && row.usage.as_ref().is_some_and(|u| {
+                        !u.groups
+                            .iter()
+                            .any(vapor_providers::antigravity::is_third_party_group)
+                    })
+            });
             let meter = Meter {
                 id: row.id.0.clone(),
                 client: client(row.provider),
                 usable,
-                readings: readings(row, known.unwrap_or_default(), now, since),
+                readings,
+                agents,
                 size: 1.0,
                 slides: codex,
                 parked: state == LoginState::Parked,
@@ -156,6 +175,7 @@ impl Facts {
                 speed: tenths(&meter, RECENT),
                 usual_speed: tenths(&meter, USUAL).filter(|_| two_days),
                 sessions: row.active_sessions,
+                agents: None,
                 read: row.usage.as_ref().map(|usage| usage.observed_at_secs),
                 trouble: self.trouble(row, &state),
                 to_claim: count(&resets),
@@ -435,6 +455,7 @@ fn third_party_stats(
     }
     let tp_meter = Meter {
         readings: tp_readings,
+        agents: None,
         ..base.clone()
     };
     let tenths = |look| speed(&tp_meter, now, look).map(|s| (s * 10.0).round() as u32);
@@ -599,6 +620,46 @@ mod tests {
     fn states(rows: &[AccountRecord], reserve: bool) -> Vec<(String, LoginState)> {
         let logins = read(rows, reserve).logins.into_iter();
         logins.map(|l| (l.id, l.state)).collect()
+    }
+
+    // [usage.forecast] A fresh five-hour reading need not refresh the week.
+    #[test]
+    fn working_agents_shift_only_a_recent_weekly_reading() {
+        let mut login = row("codex:a", ProviderKind::Codex, 2_000, DAY);
+        let usage = login.usage.as_mut().unwrap();
+        usage.weekly = None;
+        usage.five_hour = Some(QuotaWindow {
+            window_secs: 5 * HOUR,
+            ..window(8_000, HOUR)
+        });
+        let id = login.id.clone();
+        let minutes = AgentMinutes {
+            last_hour: 240,
+            previous_two: 120,
+        };
+        let facts = Facts {
+            rows: vec![login],
+            agents: BTreeMap::from([(id.clone(), minutes)]),
+            ..Facts::default()
+        };
+        let ahead = |age: Secs| {
+            let history = [2_600, 2_500, 2_400, 2_000]
+                .into_iter()
+                .enumerate()
+                .map(|(i, left)| {
+                    let at = NOW - age - (3 - i as u64) * HOUR;
+                    UsageReading {
+                        from_secs: at,
+                        to_secs: at,
+                        weekly: window(left, DAY),
+                        five_hour: None,
+                    }
+                });
+            let usage = facts.read(&History::from([(id.clone(), history.collect())]), NOW);
+            usage.logins[0].week.as_ref().unwrap().ahead[0]
+        };
+        assert_eq!(ahead(0), 170);
+        assert_eq!(ahead(LATE + 1), 180);
     }
 
     // [usage.order]

@@ -33,7 +33,7 @@ use vapor_proto::home::{
 
 pub(crate) mod activity;
 
-/// Rows reserved around the transcript for the title, activity, summary, and model.
+/// Rows above the transcript for the title, activity, and summary.
 const HEAD: usize = 4;
 /// A ground of its own needs a row of words and a blank one on each side. A lower tile has only
 /// its head, and the ground lies behind that.
@@ -76,80 +76,56 @@ pub(crate) fn in_group(
         SessionState::Closed if height < 2 => Tone::Dim,
         _ => Tone::Title,
     };
-    // [sessions.live] Give the second row to the answer as soon as it arrives.
+    // [sessions.live] Reserve the actual lines of a request. A short question
+    // can leave a second line for the title even on a three-row card.
+    let room = height.min(HEAD);
     let needs = current_subtitle(session) || (height == 2 && local_reply(session, home).is_some());
-    // Give a command or question both rows when it needs them.
-    let metadata = session.state != SessionState::Closed
-        && (height >= 3
-            || height == 2
-                && !needs
-                && (cx.tiles || session.launch.as_ref().is_some_and(|l| l.changed)));
-    let reserve = metadata && !needs;
-    let room = height.saturating_sub(1 + usize::from(reserve)).min(2);
-    let name = Marked::default().plain(&session.title);
-    let wrap = room > usize::from(needs);
-    // A group named after the project uses the same badge as the project.
-    let separate_group = labels.group.is_some_and(|group| {
-        !labels
-            .project
-            .is_some_and(|project| group.eq_ignore_ascii_case(project))
-    });
-    let mut rows = if height == 2 && needs && cx.width >= 50 && !separate_group {
-        // The request takes the second row. Keep the login and model in the
-        // title when they fit, including the optional slot for a PR count.
-        let sign = Token::of(sign(session, home)).cells(1);
-        let title = Token::title(tone, &*session.title, session.title.width().min(30)).gap(" ");
-        let project = labels.project.map_or_else(Token::none, |name| {
-            let (tone, name) = project(name, 12);
-            Token::new(tone, labels.group.unwrap_or(&name)).or(7, "")
-        });
-        let [client, login] = login(session, home, cx);
-        let mut model = model_word(session, home);
-        if ultra(session).is_none() {
-            model = model.optional();
-        }
-        let (tone, age) = updated(session, home.live(&session.id), cx);
-        let right = vec![
-            project,
-            client.gap("  "),
-            login.gap(" "),
-            model.gap("  "),
-            Token::new(tone, age).gap("  "),
-        ];
-        vec![fit::line(vec![sign, title], right, cx.width)]
-    } else {
-        label(session, name, home, cx, labels, tone, wrap)
-    };
-    let room = room.saturating_sub(rows.len() - 1);
-    let now = (room > usize::from(needs))
+    let request =
+        needs.then(|| subtitle(session, home, cx, room.saturating_sub(1).min(2), Tone::Dim));
+    let needed = request.as_ref().map_or(0, Vec::len);
+    let now = (room > 1 + needed)
         .then(|| doing::above(session, home, cx.width.saturating_sub(2)))
         .flatten();
-    let room = room - usize::from(now.is_some());
-    rows.extend(now.map(|line| Line { indent: 2, ..line }));
-    rows.extend(subtitle(session, home, cx, room, Tone::Dim));
-    if height >= LOWEST {
-        rows.resize(HEAD - usize::from(metadata), Line::blank());
-        rows.extend(body(session, past(session, recent), cx, height - HEAD));
+    let summary = !session.summary.is_empty();
+    let reserve = needed.max(usize::from(summary || now.is_some()));
+    let name = Marked::default().plain(&session.title);
+    let mut rows = label(session, name, home, cx, labels, tone, room > 1 + reserve);
+    // A token count on its own should not displace the only line of the summary.
+    if let Some(line) = now
+        && room > rows.len() + needed.max(usize::from(summary && line.left.is_empty()))
+    {
+        rows.push(Line { indent: 2, ..line });
     }
-    if metadata && rows.len() < height {
-        rows.resize(height - 1, Line::blank());
-        rows.push(Line {
-            indent: 2,
-            ..fit::line(
-                identity(session, home, cx),
-                branch(session),
-                cx.width.saturating_sub(2),
-            )
-        });
+    if let Some(request) = request {
+        rows.extend(request);
+    } else if room > rows.len() {
+        rows.extend(subtitle(
+            session,
+            home,
+            cx,
+            (room - rows.len()).min(2),
+            Tone::Dim,
+        ));
     }
     if height < LOWEST {
         return low(session, rows, cx);
     }
+    let head = rows.len().max(3);
+    rows.resize(head, Line::blank());
+    rows.extend(body(session, past(session, recent), cx, height - head));
     whole(session, rows, height)
 }
 
-/// The age always fits. Keep space for a custom group,
-/// and for the project if it leaves at least 16 cells for the title.
+/// Keep the client visible even on terminals without pictures.
+pub(crate) fn client_badge(client: Client, cx: &Cx) -> Token {
+    if cx.pictures {
+        client_mark(client)
+    } else {
+        Token::new(Tone::Dim, brief(client))
+    }
+}
+
+/// A project can share the name of a custom group. Show it once.
 pub(crate) fn label(
     session: &Session,
     name: Marked,
@@ -159,38 +135,58 @@ pub(crate) fn label(
     tone: Tone,
     wrap: bool,
 ) -> Vec<Line> {
-    let mut top = title(session, Vec::new(), home, cx);
-    let mut width = under(cx).saturating_sub(top.right[0].width() + 2);
     let mut badge = labels.project.map(|name| project(name, 12));
+    let mut right = Vec::new();
     if let Some(group) = labels.group.filter(|name| !name.is_empty()) {
         let tone = badge
             .take_if(|(_, name)| name.eq_ignore_ascii_case(group))
             .map_or(Tone::Dim, |(tone, _)| tone);
-        // The group can be longer than a whole tile after a resize.
-        let name = cut(group, width.saturating_sub(4));
-        if !name.is_empty() {
-            width -= name.width() + 3;
-            top.right
-                .splice(0..0, [Piece::new(tone, name), Piece::new(Tone::Dim, "   ")]);
-        }
+        right.push(Token::new(tone, group).or(7, ""));
     }
-    if let Some((color, badge)) = badge
-        && width >= badge.width() + 18
-    {
-        width -= badge.width() + 2;
-        top.right.splice(
-            0..0,
-            [Piece::new(color, badge), Piece::new(Tone::Dim, "  ")],
-        );
+    if let Some((color, badge)) = badge {
+        right.push(Token::new(color, badge).gap("  ").or(6, ""));
     }
-    let next = if wrap { under(cx) } else { 0 };
-    let (first, rest) = name.title(tone, width, next);
-    top.left.extend(first);
-    if !ends::apart(session.effort, session.ultra).1 {
-        top.metadata = view::Metadata::Gap;
+    right.push(client_badge(session.client, cx).gap(" ").or(8, ""));
+    let (age_tone, when) = updated(session, home.live(&session.id), cx);
+    right.push(Token::new(age_tone, when).gap(" "));
+    let mut rows = card_title(sign(session, home), &name, tone, right, cx, wrap);
+    // A custom layout may put a check count or PR number in unused space.
+    if let Some(row) = rows.iter_mut().find(|row| !row.right.is_empty()) {
+        row.metadata = view::Metadata::Gap;
     }
-    let mut rows = vec![top];
+    rows
+}
+
+/// A long title has the whole first row. Its project and status share the
+/// continuation. Both rows keep the original search hits and copy boundaries.
+pub(crate) fn card_title(
+    sign: Piece,
+    name: &Marked,
+    tone: Tone,
+    right: Vec<Token>,
+    cx: &Cx,
+    wrap: bool,
+) -> Vec<Line> {
+    let width = under(cx);
+    let length = name.width();
+    let keep = length.min(if wrap { 12 } else { 16 });
+    let room = cx.width.saturating_sub(4 + keep as u16);
+    let right = fit::line(Vec::new(), right, room).right;
+    let used = right.iter().map(Piece::width).sum::<usize>();
+    let short = width.saturating_sub(used + 2 * usize::from(used > 0));
+    let (first, rest) = if wrap && short > 0 && length > width {
+        name.title(tone, width, short)
+    } else {
+        name.title(tone, short, if wrap { width } else { 0 })
+    };
+    let mut head = vec![sign, Piece::new(Tone::Text, " ")];
+    head.extend(first);
+    let mut rows = vec![Line::new("", head)];
+    let below = rest
+        .as_ref()
+        .is_some_and(|(text, _)| text.iter().map(Piece::width).sum::<usize>() <= short);
     rows.extend(rest.map(|(rest, join)| row(rest).joined(join)));
+    rows[usize::from(below)].right = right;
     rows
 }
 
@@ -198,8 +194,9 @@ pub(crate) fn label(
 pub(crate) fn low(session: &Session, mut rows: Vec<Line>, cx: &Cx) -> Vec<Line> {
     let height = usize::from(cx.rows);
     if height > 2 {
-        rows.resize(height, Line::blank());
-        rows = on(ground(session), 0, under(cx), rows);
+        for row in &mut rows {
+            row.ground = ground(session);
+        }
     }
     whole(session, rows, height)
 }

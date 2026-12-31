@@ -1336,6 +1336,29 @@ impl MissionFuel {
     }
 }
 
+/// [missions.fuel] [sessions.live] Fuel used in consecutive intervals, oldest
+/// first. The chart carries no request text, account names, or file paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FuelHistory {
+    pub subject: crate::work::Subject,
+    pub start: Secs,
+    /// Seconds per bar. A mission has seven local days.
+    pub step: Secs,
+    /// Millionths of a fuel. Round only after adding the intervals.
+    pub microfuel: Vec<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub partial: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<(Secs, FuelEvent)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FuelEvent {
+    Switched,
+    NeedsYou,
+}
+
 // ---- Usage ----
 
 /// The one line above the logins. The screen turns it into words, because they depend on
@@ -1459,8 +1482,11 @@ pub struct Login {
     /// The same, over the last two days.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usual_speed: Option<u32>,
-    /// Sessions running on it now.
+    /// Open sessions, including ones at an idle prompt.
     pub sessions: u32,
+    /// Agents at work on this login, including the subagents Vapor can see.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<Secs>,
     /// Why the last reading failed, in words.
@@ -1492,6 +1518,13 @@ pub struct Login {
     pub week: Option<Curve>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub day: Option<Curve>,
+}
+
+impl Login {
+    /// Older daemons reported only the number of open sessions.
+    pub fn agents(&self) -> u32 {
+        self.agents.unwrap_or(self.sessions)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1731,6 +1764,8 @@ pub struct Home {
     #[serde(default, skip_serializing_if = "WorkStatus::current")]
     pub work_status: WorkStatus,
     pub missions: Vec<Mission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fuel: Vec<FuelHistory>,
     pub usage: Usage,
     pub models: Vec<ModelRow>,
     pub choices: Choices,
@@ -1777,6 +1812,8 @@ pub struct HomeChange {
     pub needs: Option<Vec<Need>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub missions: Option<Vec<Mission>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fuel: Option<Vec<FuelHistory>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub views: Option<Vec<crate::views::Card>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1825,6 +1862,7 @@ impl Home {
             update: Update::Quiet,
             needs: Vec::new(),
             missions: Vec::new(),
+            fuel: Vec::new(),
             views: Vec::new(),
             work: Vec::new(),
             work_status: WorkStatus::Current,
@@ -1917,6 +1955,7 @@ impl Home {
         put(&mut self.update, change.update);
         put(&mut self.needs, change.needs);
         put(&mut self.missions, change.missions);
+        put(&mut self.fuel, change.fuel);
         put(&mut self.views, change.views);
         put(&mut self.work, change.work);
         put(&mut self.work_status, change.work_status);
@@ -1970,6 +2009,7 @@ impl Home {
             update: new(&self.update, &next.update),
             needs: new(&self.needs, &next.needs),
             missions: new(&self.missions, &next.missions),
+            fuel: new(&self.fuel, &next.fuel),
             views: new(&self.views, &next.views),
             work: new(&self.work, &next.work),
             work_status: new(&self.work_status, &next.work_status),
@@ -2335,6 +2375,29 @@ pub enum HomeReply {
 mod tests {
     use super::*;
 
+    // [usage.login] An idle login can have open sessions and no agents at work.
+    #[test]
+    fn working_agents_are_independent_of_open_sessions() {
+        let old = serde_json::json!({
+            "id":"a","client":"codex","name":"Work","state":{"is":"ready"},
+            "windows":[],"sessions":2
+        });
+        let mut login: Login = serde_json::from_value(old).unwrap();
+        assert_eq!(login.agents(), 2);
+        assert!(
+            serde_json::to_value(&login)
+                .unwrap()
+                .get("agents")
+                .is_none()
+        );
+        for n in [0, 1, 4] {
+            login.agents = Some(n);
+            let wire = serde_json::to_value(&login).unwrap();
+            let read: Login = serde_json::from_value(wire).unwrap();
+            assert_eq!((read.agents(), read.sessions), (n, 2));
+        }
+    }
+
     // [usage.line] The screen can reconnect to a daemon that sends only samples.
     #[test]
     fn a_curve_without_refill_times_round_trips() {
@@ -2349,6 +2412,34 @@ mod tests {
         });
         let value = serde_json::to_value(&curve).unwrap();
         assert_eq!(serde_json::from_value::<Curve>(value).unwrap(), curve);
+    }
+
+    // [sessions.live] [missions.fuel] A chart can change between answers,
+    // then go away. Earlier services send no charts.
+    #[test]
+    fn fuel_history_changes_and_clears_independently_of_the_text() {
+        let mut screen = Home::empty();
+        let old = serde_json::to_value(&screen).unwrap();
+        assert!(old.get("fuel").is_none());
+        let mut next: Home = serde_json::from_value(old).unwrap();
+        next.fuel.push(FuelHistory {
+            subject: crate::work::Subject::Session("s".into()),
+            start: 17,
+            step: 60,
+            microfuel: vec![231_000, 0, 322_000],
+            partial: true,
+            events: vec![(47, FuelEvent::Switched), (67, FuelEvent::NeedsYou)],
+        });
+        let change = screen.change_to(&next).unwrap();
+        let bytes = serde_json::to_vec(&change).unwrap();
+        screen
+            .apply(serde_json::from_slice(&bytes).unwrap())
+            .unwrap();
+        assert_eq!(screen.fuel, next.fuel);
+        assert!(screen.change_to(&next).is_none());
+        next.fuel.clear();
+        screen.apply(screen.change_to(&next).unwrap()).unwrap();
+        assert!(screen.fuel.is_empty());
     }
 
     // The daemon and the screen can be of two releases for a while.

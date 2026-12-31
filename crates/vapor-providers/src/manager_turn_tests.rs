@@ -257,6 +257,7 @@ impl Bench {
             speed: None,
             usual_speed: None,
             sessions: 0,
+            agents: None,
             read: None,
             trouble: None,
             to_claim: 0,

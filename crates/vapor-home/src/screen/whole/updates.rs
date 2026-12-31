@@ -108,7 +108,11 @@ fn idle_preview_shows_recent_sessions_and_batches_moves_without_hiding_words() {
 #[test]
 fn tapping_the_grid_without_hover_returns_to_the_grid_even_beside_updates() {
     for cols in [92, 120, 218, 219, 282] {
-        let mut screen = opened(day(), true, cols, 43);
+        let mut home = day();
+        // The grid orders working sessions by project. Keep the second
+        // update on screen even when the preceding cards wrap.
+        home.sessions[1].repository = Some("accounts".into());
+        let mut screen = opened(home, true, cols, 43);
         assert_eq!(!cards(&mut screen).is_empty(), cols >= 219);
         let (col, row) = position(&mut screen, Region::Tiles, "s1");
         screen.input(Input::Tap { col, row }, 1_000);

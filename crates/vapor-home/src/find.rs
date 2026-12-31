@@ -49,6 +49,10 @@ pub struct Marked {
 }
 
 impl Marked {
+    pub(crate) fn width(&self) -> usize {
+        self.text.width()
+    }
+
     /// Adds words that aren't part of the search.
     #[must_use]
     pub fn plain(mut self, words: &str) -> Self {
@@ -134,9 +138,8 @@ impl Marked {
         (from..to).map(row).collect()
     }
 
-    /// The first line shares its cells with the age and project. Under it the
-    /// entire width is free. Keep offsets in the original title for search. The second line
-    /// says whether it begins inside a word.
+    /// One line shares its cells with the age and project. The other has
+    /// the whole width. Keep search offsets and whether a word continues.
     pub(crate) fn title(
         &self,
         tone: Tone,

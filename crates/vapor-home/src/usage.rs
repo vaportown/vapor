@@ -3,7 +3,7 @@
 
 //! What is left of every login, in the order in which Vapor uses them.
 //!
-//! The heading says for each client when it runs out, when it's back, or how much is left
+//! The heading gives each client’s remaining quota and the forecast when it fits
 //! (`usage/head.rs`). A login has one row (`usage/rows.rs`). Empty logins of a client that
 //! stand next to each other share one, and Enter shows each of them. On a login, Enter shows
 //! what can be done with it. What gets the login going again comes first.
@@ -24,7 +24,6 @@ use crate::defaults;
 use crate::fit::{self, Token};
 use crate::forecast::{self, Lasts, until, when};
 use crate::layout::is_blank;
-use crate::missions;
 use crate::picker::{self, Hit};
 use crate::run::Event;
 use crate::settings::{self, Chosen, Item, List};
@@ -396,31 +395,37 @@ fn summary(login: &Login, cx: &Cx) -> String {
     }
 }
 
-/// Keep the open session count beside the measurement that explains the rate.
-/// The second line can wrap before the longer-term comparison.
+/// Show the number of open sessions when it differs from the number of working agents.
 fn details(login: &Login, cx: &Cx, width: usize) -> Vec<Line> {
-    let count = rows::session_label(login);
+    let count = rows::count_label(login);
     let mut used = count.width();
     let mut lines = vec![Line::new("", vec![count])];
-    if let Some(recent) = login.speed.filter(|_| late(login, cx.now).is_none()) {
-        let (recent, usual) = match (recent, login.usual_speed) {
-            (0, None) => ("No usage in 3h".into(), None),
-            (0, Some(0)) => ("No usage in 2 days".into(), None),
-            (_, usual) => (
-                format!("{} over 3h", rate(recent)),
-                usual.map(|n| format!("{} over 2 days", rate(n))),
-            ),
-        };
-        for value in [Some(recent), usual].into_iter().flatten() {
-            if used + 3 + value.width() <= width {
-                let row = lines.last_mut().unwrap();
-                used += 3 + value.width();
-                row.left.push(Piece::new(Tone::Dim, " · "));
-                row.left.push(Piece::new(Tone::Quiet, value));
-            } else {
-                used = value.width();
-                lines.extend(words(Tone::Quiet, &value, width));
-            }
+    let sessions = login
+        .agents
+        .filter(|n| *n != login.sessions)
+        .map(|_| match login.sessions {
+            1 => "1 open session".to_owned(),
+            n => format!("{n} open sessions"),
+        });
+    let speed = login.speed.filter(|_| late(login, cx.now).is_none());
+    let (recent, usual) = match (speed, login.usual_speed) {
+        (None, _) => (None, None),
+        (Some(0), None) => (Some("No usage in 3h".into()), None),
+        (Some(0), Some(0)) => (Some("No usage in 2 days".into()), None),
+        (Some(recent), usual) => (
+            Some(format!("{} over 3h", rate(recent))),
+            usual.map(|n| format!("{} over 2 days", rate(n))),
+        ),
+    };
+    for value in [sessions, recent, usual].into_iter().flatten() {
+        if used + 3 + value.width() <= width {
+            let row = lines.last_mut().unwrap();
+            used += 3 + value.width();
+            row.left.push(Piece::new(Tone::Dim, " · "));
+            row.left.push(Piece::new(Tone::Quiet, value));
+        } else {
+            used = value.width();
+            lines.extend(words(Tone::Quiet, &value, width));
         }
     }
     lines.extend(words(Tone::Text, &summary(login, cx), width));
@@ -786,17 +791,11 @@ fn words(tone: Tone, text: &str, width: usize) -> Vec<Line> {
 /// there is no curve that these words explain.
 fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     let usage = &home.usage;
-    if cells == 0 || usage.curve.is_none() {
+    if cells == 0 || usage.curve.is_none() || usage.clients.is_empty() {
         return Vec::new();
     }
-    let (_, says) = head::heading_and_caption(usage, cx);
-    if says.is_empty() {
+    let Some(says) = forecast::for_logins(usage, cx.now, cx.utc_offset) else {
         return Vec::new();
-    }
-    // The heading says the same of each client.
-    let says = match says.strip_prefix("Empty") {
-        Some(rest) if all_empty(home, cx.now) => format!("All empty{rest}"),
-        _ => says,
     };
     let first = match usage.outlook {
         Outlook::NoneUsable => Tone::Low,
@@ -824,104 +823,64 @@ fn dates(home: &Home, (cells, most): (u16, usize), cx: &Cx) -> Vec<Line> {
     rows
 }
 
-/// Clients with a measured balance contribute to the total, including at
-/// zero. A longer allowance can share the chart with weekly limits. [usage.line]
-fn chart_labels(home: &Home) -> [String; 3] {
-    let monthly = home
+/// Name what the curve measures. Only call it weekly if no monthly
+/// allowance contributes. Flag restrictions on switching. [usage.line]
+fn chart_labels(home: &Home, width: usize) -> [String; 2] {
+    let counted = home.usage.clients.iter().filter(|c| c.left.is_some());
+    let count = counted.clone().count();
+    let weekly = !home
         .usage
         .logins
         .iter()
         .filter_map(week)
         .any(|w| w.name == "Month");
-    let quota = if monthly {
-        "Quota left"
-    } else {
-        "Weekly quota left"
+    let quota = match (count > 1, weekly, width) {
+        (true, true, 26..) => "Combined weekly quota left",
+        (true, _, 19..) => "Combined quota left",
+        (true, _, 10..) => "Total left",
+        (_, true, 17..) => "Weekly quota left",
+        (_, _, 10..) => "Quota left",
+        _ => "Left",
     };
-    let counted = home.usage.clients.iter().filter(|c| c.left.is_some());
-    let Some(first) = counted.clone().next() else {
-        return [quota.into(), String::new(), String::new()];
-    };
-    let count = counted.clone().count();
-    if count == 1 {
-        return [quota.into(), first.client.name().into(), String::new()];
-    }
-    // An earlier daemon can omit the switching settings.
     let on = |key| home.settings.row(key).map(|row| row.on);
     let switches = match (on(Setting::SwitchLogins), on(Setting::OtherClients)) {
+        _ if count <= 1 => String::new(),
         (Some(true), Some(true)) => {
-            // A separate login stands in only if its client has no other
-            // logins. It cannot take another client's work. [usage.forecast]
             let shares = |client| {
                 home.usage
                     .logins
                     .iter()
                     .any(|l| l.client == client && files(l) != Some(Files::Separate))
             };
-            match counted.filter(|c| shares(c.client)).count() {
-                0 | 1 => "kept separate".into(),
-                n if n == count => "switching on".into(),
-                n => format!("{n} can switch"),
+            let mut separate = counted.filter(|c| !shares(c.client));
+            match (separate.clone().count(), separate.next()) {
+                (0, _) => String::new(),
+                (n, _) if count - n <= 1 => "Clients separate".into(),
+                (1, Some(c)) => {
+                    let name = rows::client(c.client, width.saturating_sub(" separate".len()));
+                    format!("{name} separate")
+                }
+                _ => "Some stay separate".into(),
             }
         }
-        (Some(false), _) | (_, Some(false)) => "switching off".into(),
+        (Some(false), _) | (_, Some(false)) => "No client switches".into(),
         _ => String::new(),
     };
-    [quota.into(), format!("{count} clients"), switches]
+    [quota.into(), switches]
 }
 
-/// Keep the word “quota” even when the caption is too short for “weekly”.
-fn quota_label(full: &str, room: usize) -> &str {
-    [full, "Quota left"]
-        .into_iter()
-        .find(|title| title.width() <= room)
-        .unwrap_or("Quota")
-}
-
-/// Even a 19-cell caption has room for the number of clients.
 fn caption(home: &Home, cells: u16) -> String {
     let width = usize::from(cells);
-    let [quota, clients, switches] = chart_labels(home);
-    let room = width.saturating_sub(3 + clients.width());
-    let title = quota_label(&quota, room);
-    if clients.is_empty() || title.width() > room {
-        return quota;
+    let [quota, switches] = chart_labels(home, width);
+    if !switches.is_empty() && quota.width() + 3 + switches.width() <= width {
+        format!("{quota} · {switches}")
+    } else {
+        quota
     }
-    let mut label = format!("{title} · {clients}");
-    if !switches.is_empty() && label.width() + 3 + switches.width() <= width {
-        label.push_str(" · ");
-        label.push_str(&switches);
-    }
-    label
 }
 
 fn combined(home: &Home, cells: u16) -> Line {
     Line::new("", vec![Piece::new(Tone::Quiet, caption(home, cells))])
-}
-
-/// Every login is empty at the time that the forecast names, and none is back before the return
-/// that it names.
-fn all_empty(home: &Home, now: Secs) -> bool {
-    let (at, first) = match home.usage.outlook {
-        Outlook::Empty { resets, .. } => (now, resets),
-        // While a mission is active, the last login with room keeps a tenth for managers.
-        Outlook::Depleted { at, resets, .. } if !missions::any_active(home) => (at, resets),
-        _ => return false,
-    };
-    // A login that the forecast leaves out can have some left, unless one of its limits is full.
-    let counted = |login: &Login| {
-        let works = is_usable(login) || login.state == LoginState::Empty;
-        let separate = files(login) == Some(Files::Separate);
-        works && week(login).is_some() && !login.by_name && !separate
-    };
-    let full = |limit: &Window| {
-        let back = limit.resets.filter(|back| limit.left == 0 && *back > at);
-        back.is_some_and(|back| first.is_none_or(|first| back >= first))
-    };
-    home.usage.logins.iter().all(|login| {
-        let mut limits = week(login).into_iter().chain(five_hours(login));
-        counted(login) || limits.any(full)
-    })
 }
 
 /// The tokens of the last hour, day, and week, in rows of this many cells. Rate changes have no
@@ -980,7 +939,7 @@ fn has_curve(home: &Home) -> bool {
 /// The curve of all logins in this many rows, and the days under it. Until there is one, a few
 /// words say what is missing.
 fn drawn(home: &Home, (cells, high): (u16, usize), cx: &Cx) -> Vec<Line> {
-    let refill = forecast::separate_refill(&home.usage, cx.now).map(|(_, _, at)| at);
+    let refill = forecast::refill(&home.usage, cx.now);
     let mut rows: Vec<_> = match &home.usage.curve {
         Some(curve) => curve::all(curve, (cells, high as u16), cx.utc_offset, refill)
             .into_iter()
@@ -1049,11 +1008,18 @@ fn padded(mut pieces: Vec<Piece>, cells: u16) -> Vec<Piece> {
     pieces
 }
 
+fn has_wait(home: &Home) -> bool {
+    matches!(
+        home.usage.outlook,
+        Outlook::Depleted { .. } | Outlook::Empty { .. }
+    )
+}
+
 /// The cells for words at the right of the curve above the logins, or none in a narrow column.
 fn split(home: &Home, cx: &Cx) -> u16 {
     let least = match home.usage.rates {
         Some(_) => 36,
-        None if forecast::separate_refill(&home.usage, cx.now).is_some() => 36,
+        None if has_wait(home) => 36,
         None => SPLIT,
     };
     if cx.width >= least { WORDS } else { 0 }
@@ -1119,9 +1085,9 @@ fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
         None if high < CURVE.0 => 0,
         _ => split(home, cx),
     };
-    // When the two returns won't fit beside the chart, keep the caption
+    // When a wait won't fit beside the chart, keep its start and end
     // together under it if the curve can spare the rows. [usage.line]
-    if words == 0 && cx.width >= WORDS && forecast::separate_refill(&home.usage, cx.now).is_some() {
+    if words == 0 && cx.width >= WORDS && has_wait(home) {
         let caption = dates(home, (cx.width, usize::MAX), cx);
         if high >= CURVE.0 + caption.len() {
             let mut rows = drawn(home, (cx.width, high - caption.len()), cx);
@@ -1134,14 +1100,9 @@ fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
     let rates = token_rates(home, (words, most - says.len()));
     let spare = most - says.len() - rates.len();
     if words > 0 && home.usage.curve.is_some() && spare > 0 {
-        if spare == 1 {
-            says.push(combined(home, words));
-        } else {
-            // Use the same labels as the compact chart before shortening “Weekly quota left”.
-            let labels = chart_labels(home).into_iter().take(spare);
-            for label in labels.filter(|s| !s.is_empty()) {
-                says.push(Line::new("", vec![Piece::new(Tone::Quiet, label)]));
-            }
+        let labels = chart_labels(home, words.into()).into_iter().take(spare);
+        for label in labels.filter(|s| !s.is_empty()) {
+            says.push(Line::new("", vec![Piece::new(Tone::Quiet, label)]));
         }
     }
     says.extend(rates);
@@ -2067,13 +2028,16 @@ impl Part for Usage {
         };
         let left: Vec<Vec<Piece>> = match &usage.curve {
             Some(curve) if high > 1 && cells >= CHART => {
-                let refill = forecast::separate_refill(usage, cx.now).map(|(_, _, at)| at);
-                let mut labels = chart_labels(home);
+                let refill = forecast::refill(usage, cx.now);
                 // The curve keeps at least half of the available width.
                 let room = usize::from((cells / 2).min(cells - CHART));
-                if labels[0].width() + 2 > room {
-                    labels[0] = quota_label(&labels[0], room.saturating_sub(2)).to_owned();
-                }
+                let [title, switches] = chart_labels(home, room.saturating_sub(2));
+                let switches = if switches.width() + 2 <= room {
+                    switches
+                } else {
+                    String::new()
+                };
+                let labels = [title, switches, String::new()];
                 let span = labels
                     .iter()
                     .take(high)
@@ -2720,7 +2684,7 @@ fn the_row_shows_what_missions_keep_and_the_line_says_when_sessions_resume() {
     };
     assert_eq!(
         forecast::for_logins(&home.usage, noon, 0).unwrap(),
-        "Sessions pause 1pm, back 3pm"
+        "Sessions may pause 1pm–3pm"
     );
 }
 

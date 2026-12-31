@@ -38,6 +38,7 @@ fn meter(id: &str, readings: Vec<UsageReading>) -> Meter {
         client: Client::Claude,
         usable: true,
         readings,
+        agents: None,
         size: 1.0,
         slides: id.starts_with("Codex"),
         parked: false,
@@ -1266,6 +1267,55 @@ fn a_known_time_keeps_its_minutes_when_about_an_hour_is_left() {
         assert_eq!(says(left), "4:47pm", "{left} seconds are left");
     }
     assert_eq!(until(now + HOUR - 30, now, 0), "until 4:47pm");
+}
+
+// [usage.forecast] The last hour used 4% after two hours at 1%.
+// When the number of agents doubles relative to the three-hour average,
+// use the midpoint of the measured rates. Nothing changes the meter.
+#[test]
+fn working_agents_can_shift_the_estimate_only_toward_measured_use() {
+    let mut login = meter(
+        "active",
+        [74.0, 75.0, 76.0, 80.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, used)| reading(NOW - (3 - i as u64) * HOUR, used, NOW + DAY))
+            .collect(),
+    );
+    let pace = |m: &Meter| {
+        let single = from_ref(m);
+        let week = curves::week(m, NOW).unwrap();
+        let combined = curve(single, NOW, false).unwrap();
+        assert_eq!(week.ahead[0], combined.ahead[0]);
+        week.ahead[0]
+    };
+    assert_eq!(pace(&login), 180, "no observation of who worked");
+    login.agents = Some(AgentMinutes {
+        last_hour: 240,
+        previous_two: 120,
+    });
+    assert_eq!(speed(&login, NOW, RECENT), Some(2.0));
+    assert_eq!(pace(&login), 170);
+    let mut copy = login.clone();
+    copy.usable = false;
+    copy.agents = None;
+    assert_eq!(
+        curve(&[login.clone(), copy], NOW, false).unwrap().ahead[0],
+        170
+    );
+    login.agents = Some(AgentMinutes {
+        last_hour: 240,
+        previous_two: 480,
+    });
+    assert_eq!(pace(&login), 180, "same workload");
+    login.agents = Some(AgentMinutes {
+        last_hour: 60,
+        previous_two: 480,
+    });
+    assert_eq!(pace(&login), 180, "use grew while the team shrank");
+    login.readings[1].weekly.used = BasisPoints(7800);
+    login.readings[2].weekly.used = BasisPoints(8000);
+    assert!(pace(&login) > 180, "use and agent count fell together");
 }
 
 #[test]

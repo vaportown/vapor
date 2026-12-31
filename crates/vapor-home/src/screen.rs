@@ -624,8 +624,10 @@ impl Screen {
         // What people and agents said to each other stays out of Vapor's files.
         let recent = std::mem::take(&mut self.home.recent);
         let live = std::mem::take(&mut self.home.live);
+        // The open reader's history and request times belong to the live feed.
+        let fuel = std::mem::take(&mut self.home.fuel);
         let mut home = self.known.then(|| self.home.clone());
-        (self.home.recent, self.home.live) = (recent, live);
+        (self.home.recent, self.home.live, self.home.fuel) = (recent, live, fuel);
         if let Some(home) = &mut home {
             // Only a live feed can say which requests the service holds.
             home.wake = Default::default();
@@ -2027,10 +2029,12 @@ impl Screen {
         // What goes on is soon out of date. A row that comes back into view asks again.
         let seen = |id: &String| sessions.contains(id) || rows.contains(id);
         let shown = &self.frame.rows;
+        let grid = !self.tiles.wall.places.is_empty();
         self.home.live.retain(|now| {
             let stays = seen(&now.id);
-            // Nobody asks about a closed session, and its row may be in view.
-            self.stale |= !stays && shown.iter().any(|row| row.key == now.id);
+            // Losing an update offscreen can shorten a wrapped card and
+            // move the scrollbar. A closed session can still be in view.
+            self.stale |= !stays && (grid || shown.iter().any(|row| row.key == now.id));
             stays
         });
         // The words come with the feed, so nobody waits for this reply.
@@ -3639,6 +3643,7 @@ fn only_words(from: &FromDaemon) -> bool {
         update: None,
         needs: None,
         missions: None,
+        fuel: None,
         views: None,
         work: None,
         work_status: None,

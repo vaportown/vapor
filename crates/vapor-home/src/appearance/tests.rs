@@ -85,12 +85,10 @@ fn both_preferences_keep_the_targets_in_lists_and_tiles() {
         match width {
             60 | 68 => {
                 let c = at(&checks).unwrap();
-                let model = if width == 60 { "Opus" } else { "Opus high" };
-                assert_eq!((&*c.before, &*c.after), (model, "2/7"));
+                assert_eq!((&*c.before, &*c.after), ("", "2/7"));
                 assert_eq!(at(&pulls).unwrap().after, "#418");
             }
-            52 | 80 | 92 | 144 => assert!(at(&checks).is_none()),
-            218 => assert!(at(&checks).unwrap().before.is_empty()),
+            92 | 144 | 218 => assert!(at(&checks).is_some_and(|c| c.before.is_empty()), "{width}"),
             _ => {}
         }
     }
@@ -126,8 +124,11 @@ fn use_the_largest_count_to_decide_whether_to_hide_the_model() {
     let mut positions = [None; 3];
     for passed in [9, 10, 11] {
         *home.live.iter_mut().find(|n| n.id == "s2").unwrap() = checks(passed, 11);
-        for (i, (w, h)) in [(60, 30), (68, 30), (315, 60)].into_iter().enumerate() {
+        for (i, (w, h)) in [(60, 30), (68, 30), (74, 30)].into_iter().enumerate() {
             let mut s = screen(&home, Style::Default, w, h);
+            if w <= 68 {
+                input(&mut s, find(), 1_000);
+            }
             let (after, report) = compare(s.frame(), &home, Style::Checks);
             let change = at(&report);
             if i == 0 {
@@ -211,7 +212,7 @@ fn only_unambiguous_valid_values_get_a_label() {
 }
 
 #[test]
-fn ultra_cost_stays_visible_and_a_login_that_looks_like_a_model_keeps_its_place() {
+fn cards_omit_logins_and_a_search_never_replaces_an_ultra_label() {
     let mut home = sample::busy();
     let s2_login = home.session("s2").unwrap().login.clone();
     let login = home
@@ -226,7 +227,7 @@ fn ultra_cost_stays_visible_and_a_login_that_looks_like_a_model_keeps_its_place(
     let change = at(&report).unwrap();
     let row = &after.rows[after.at(change.col, change.row).unwrap()];
     assert!(
-        row.spots
+        !row.spots
             .iter()
             .any(|s| matches!(&s.what,What::Words(t,_) if t.as_str().contains("Opus")))
     );
@@ -238,8 +239,9 @@ fn ultra_cost_stays_visible_and_a_login_that_looks_like_a_model_keeps_its_place(
         if !switch {
             session.effort = Some(vapor_proto::home::Effort::Ultra);
         }
-        for w in [60, 144, 218, 219] {
+        for w in [60, 68, 80] {
             let mut screen = screen(&home, Style::Default, w, 40);
+            input(&mut screen, find(), 1_000);
             let frame = screen.frame();
             assert_eq!(compare(frame, &home, Style::Checks).0, *frame);
             assert_eq!(compare(frame, &home, Style::Pull).0, *frame);
@@ -324,6 +326,19 @@ fn reject_edits_outside_the_one_available_word() {
             badge.what = What::Words(Safe::new(text), Tone::Text);
         });
     }
+    // Only the full-width search can replace a model. A stale model
+    // marker must still cancel the entire proposed change.
+    input(&mut s, find(), 1_000);
+    let frame = s.frame();
+    let (_, report) = compare(frame, &home, Style::Checks);
+    let change = at(&report).unwrap();
+    assert_eq!(change.before, "Opus");
+    let row = frame.at(change.col, change.row).unwrap();
+    let index = frame.rows[row]
+        .spots
+        .iter()
+        .position(|s| s.x == change.col)
+        .unwrap();
     let mut stale = frame.clone();
     stale.rows[row].spots[index].what = What::Words(Safe::new("private"), Tone::Dim);
     let before = stale.clone();
@@ -485,8 +500,11 @@ fn resizing_and_reopening_after_a_gap_preserve_the_request_and_draft() {
 fn keeping_the_model_shows_either_detail_only_in_a_gap() {
     let mut home = sample::busy();
     home.live.retain(|now| now.id == "s2");
-    for (w, h) in [(60, 30), (218, 60)] {
+    for (w, h, search) in [(60, 30, true), (60, 30, false), (74, 30, false)] {
         let mut s = screen(&home, Style::Default, w, h);
+        if search {
+            input(&mut s, find(), 1_000);
+        }
         let original = s.frame();
         for style in [Style::Checks, Style::Pull] {
             let mut after = original.clone();
@@ -494,7 +512,7 @@ fn keeping_the_model_shows_either_detail_only_in_a_gap() {
             assert!(result.safe && same_behavior(original, &after));
             assert_eq!((result.eligible, result.replaced), (1, 0));
             let (alternative, report) = compare(original, &home, style);
-            if w == 60 {
+            if search {
                 assert_eq!((result.visible, result.hidden), (0, 1));
                 assert!(result.changes.is_empty());
                 assert_eq!(&after, original);

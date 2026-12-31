@@ -10,6 +10,7 @@
 //!
 //! All of it happens in the background. The screen gets what the last look found.
 
+mod history;
 mod letters;
 
 use crate::state::DaemonState;
@@ -59,6 +60,7 @@ pub(crate) struct Shown {
 #[derive(Debug, Default)]
 pub(crate) struct Board {
     shown: Mutex<HashMap<String, Shown>>,
+    charts: Mutex<history::Charts>,
     rates: Mutex<Option<[TokenRate; 3]>>,
     /// The looks in a row that came to nothing.
     failed: AtomicU32,
@@ -249,9 +251,17 @@ struct At<'a> {
     offset: &'a dyn Fn(Secs) -> i32,
 }
 
+/// Helpers belong to the session that started them, even after it changes logins.
+#[derive(Clone)]
+struct Owner {
+    login: AccountId,
+    root: String,
+}
+
 /// A conversation file and the cursor of its last committed answer.
 struct Followed {
     path: PathBuf,
+    owner: Option<Owner>,
     since: Secs,
     reader: Reader,
     /// How it was when it was read to the end.
@@ -264,6 +274,7 @@ struct Books {
     files: HashMap<String, Vec<Followed>>,
     missions: Sources,
     personal: Sources,
+    readers: HashMap<String, history::Session>,
     sessions: Vec<Followed>,
     pruned: Option<Secs>,
     catching_up: bool,
@@ -350,13 +361,23 @@ impl Books {
         };
         let rates = match self.count_sessions(&db, &at, &sessions) {
             Ok(true) => return Ok(true),
-            Ok(false) => db.token_rates(at.now).unwrap_or_default(),
+            Ok(false) => {
+                let files = self.sessions.iter().chain(self.files.values().flatten());
+                let records = files.flat_map(|file| {
+                    file.reader.agents().filter_map(|agent| {
+                        let owner = file.owner.as_ref()?;
+                        Some((&owner.login, owner.root.as_str(), agent))
+                    })
+                });
+                super::usage::agents::observe(state, at.now, at.logins, records);
+                db.token_rates(at.now).unwrap_or_default()
+            }
             Err(_) => None,
         };
         if state.used().put_rates(rates) {
             super::touch(state);
         }
-        Ok(false)
+        Ok(self.charts(state, &db, &at, &mut ask))
     }
 
     /// [usage.line] Restore each cursor only after rediscovering its session
@@ -481,6 +502,7 @@ impl Books {
             let files = db.used_files(&mission.id)?.into_iter().filter_map(|file| {
                 Some(Followed {
                     path: file.path.into(),
+                    owner: None,
                     since: file.since,
                     reader: serde_json::from_str(&file.reader).ok()?,
                     done: None,
@@ -575,16 +597,38 @@ impl Sources {
             ProviderKind::Antigravity => Writer::Antigravity,
         };
         self.missing.remove(&key);
+        let owner = Owner {
+            login: key.1.clone(),
+            root: id.to_owned(),
+        };
         self.found.insert(key);
-        Self::follow(files, path, Reader::new(writer, id), task.created_at_secs);
+        Self::follow(
+            files,
+            path,
+            Reader::new(writer, id),
+            task.created_at_secs,
+            Some(owner),
+        );
         true
     }
 
-    fn follow(files: &mut Vec<Followed>, path: PathBuf, reader: Reader, since: Secs) {
+    fn follow(
+        files: &mut Vec<Followed>,
+        path: PathBuf,
+        reader: Reader,
+        since: Secs,
+        owner: Option<Owner>,
+    ) {
         match files.iter_mut().find(|file| file.path == path) {
-            Some(file) => file.since = file.since.min(since),
+            Some(file) => {
+                file.since = file.since.min(since);
+                if file.owner.is_none() {
+                    file.owner = owner;
+                }
+            }
             None => files.push(Followed {
                 path,
+                owner,
                 since,
                 reader,
                 done: None,
@@ -596,9 +640,7 @@ impl Sources {
     fn rollouts<'a>(&mut self, files: impl Iterator<Item = &'a Followed>, now: Secs, oldest: Secs) {
         let mut folders = HashMap::<PathBuf, Secs>::new();
         for file in files {
-            if file.reader.writer == Writer::Codex
-                && let Some(sessions) = file.path.ancestors().nth(4)
-            {
+            if let Some(sessions) = file.reader.codex_sessions(&file.path) {
                 let since = folders.entry(sessions.to_owned()).or_insert(now);
                 *since = file.since.max(oldest).min(*since);
             }
@@ -623,8 +665,12 @@ impl Sources {
         let mut partial = false;
         while let Some(file) = files.get(next) {
             let since = file.since;
-            for (path, reader) in self.helpers.of(&file.path, &file.reader) {
-                Self::follow(files, path, reader, since);
+            let helpers = self.helpers.of(&file.path, &file.reader);
+            if !helpers.is_empty() {
+                let owner = file.owner.clone();
+                for (path, reader) in helpers {
+                    Self::follow(files, path, reader, since, owner.clone());
+                }
             }
             let file = &mut files[next];
             if mission.is_none()
@@ -870,6 +916,19 @@ fn incomplete(fuel: MissionFuel) -> MissionFuel {
     }
 }
 
+/// A long context or an unknown rate makes the priced part a lower bound.
+fn amount(day: &UsedDay, price: &Price) -> (u128, bool) {
+    let mut gap = day.unknown > 0 || day.largest > price.usual;
+    let mut cost = 0_u128;
+    for (tokens, rate) in day.tokens.iter().zip(price.rates) {
+        match rate {
+            Some(rate) => cost = cost.saturating_add(u128::from(*tokens) * u128::from(rate)),
+            None => gap |= *tokens > 0,
+        }
+    }
+    (cost, gap)
+}
+
 /// Adds up what a mission used, at today's prices.
 fn fuel(
     days: &[UsedDay],
@@ -894,14 +953,7 @@ fn fuel(
     for day in days {
         let known = day.tokens == [0; 5];
         let price = if known { Price::default() } else { price(day) };
-        let mut gap = day.unknown > 0 || day.largest > price.usual;
-        let mut cost = 0;
-        for (tokens, rate) in day.tokens.iter().zip(price.rates) {
-            match rate {
-                Some(rate) => cost += u128::from(*tokens) * u128::from(rate),
-                None => gap |= *tokens > 0,
-            }
-        }
+        let (cost, gap) = amount(day, &price);
         all += cost;
         all_at_least |= gap;
         // A clock that was set back has written days that are yet to come.

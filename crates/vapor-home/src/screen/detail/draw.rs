@@ -17,6 +17,7 @@ pub(super) struct Cache {
     work: Vec<Card>,
     work_status: vapor_proto::home::WorkStatus,
     outcomes: Vec<Live>,
+    fuel: Option<vapor_proto::home::FuelHistory>,
     rows: Vec<Line>,
 }
 
@@ -108,6 +109,7 @@ impl Cache {
             _ => home.version,
         };
         let stamp = (version, recent.map_or(0, |r| r.seq), page, cx.width);
+        let fuel = crate::fuel::session(home, &session.id).filter(|_| page != Page::History);
         // A review or handoff can arrive without a new line in the conversation.
         let work = home.work.iter().filter(|card| {
             page != Page::History
@@ -128,12 +130,14 @@ impl Cache {
                 )
         });
         if self.stamp == Some(stamp)
+            && self.fuel.as_ref() == fuel
             && self.work_status == home.work_status
             && self.work.iter().eq(work.clone())
             && self.outcomes.iter().eq(outcomes.clone())
         {
             return;
         }
+        self.fuel = fuel.cloned();
         self.outcomes.clear();
         self.outcomes.extend(outcomes.cloned());
         self.work_status.clone_from(&home.work_status);
@@ -142,6 +146,15 @@ impl Cache {
         self.stamp = Some(stamp);
         self.rows.clear();
         let width = usize::from(cx.width).saturating_sub(1);
+        let show_fuel = |this: &mut Self| {
+            if let Some(h) = fuel {
+                let chart = crate::fuel::lines(h, width, cx);
+                if !chart.is_empty() && !this.rows.is_empty() {
+                    this.rows.push(Line::blank());
+                }
+                this.rows.extend(chart);
+            }
+        };
         let unavailable =
             || crate::work::unavailable(&home.work_status, &Subject::Session(session.id.clone()));
         let work_line = |(tone, text, join)| words(tone, text).joined(join);
@@ -253,6 +266,7 @@ impl Cache {
                     };
                     self.words("", message, width);
                 }
+                show_fuel(self);
             }
             Page::History => {
                 self.words("Session", &session.title, width);
@@ -291,6 +305,7 @@ impl Cache {
                         .into_iter()
                         .map(work_line),
                 );
+                show_fuel(self);
                 for m in moments.iter().rev() {
                     let label = match m.kind {
                         MomentKind::Said | MomentKind::Asked => continue,

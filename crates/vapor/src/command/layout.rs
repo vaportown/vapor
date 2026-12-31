@@ -362,7 +362,7 @@ mod tests {
         assert!(pr.behavior_unchanged);
         assert!(pr.changes.iter().any(|r| r.after == "#418"));
         // The smaller grid has room for #421. At 218×60, #402 fits too.
-        for (size, number, id) in [((144, 40), "#421", "s10"), ((218, 60), "#402", "s5")] {
+        for (size, number, id) in [((156, 40), "#421", "s10"), ((218, 60), "#402", "s5")] {
             let search = compare(&home, Style::Pull, size, true, false);
             assert!(search.behavior_unchanged);
             assert!(
@@ -377,7 +377,10 @@ mod tests {
     fn optional_model_can_be_kept_at_both_sizes() {
         let home = crate::embedded_text::session_sample().unwrap();
         let narrow = compare(&home, Style::Checks, (60, 30), false, true);
-        assert_eq!((narrow.hidden, narrow.models_replaced), (1, 0));
+        assert_eq!((narrow.shown, narrow.models_replaced), (1, 0));
+        let search = compare(&home, Style::Checks, (60, 30), true, true);
+        assert_eq!((search.hidden, search.models_replaced), (1, 0));
+        assert!(search.behavior_unchanged);
         let wide = compare(&home, Style::Checks, (218, 60), false, true);
         assert_eq!((wide.shown, wide.models_replaced), (1, 0));
         assert!(narrow.behavior_unchanged && wide.behavior_unchanged);

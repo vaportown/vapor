@@ -125,7 +125,7 @@ Run `vapor` to return to the screen in Rex. Use `vapor --here` for the current t
 - **Find a session.** Search titles and [chapter summaries](docs/prompt-history.md), including those of closed sessions. After a Rex restart, Vapor offers to reopen sessions that ended with it.
 - **Pick up a request.** Open the session or mission to see what’s blocking it and what to try next. [Keep the review when you hand off the work](docs/work.md).
 - **Find unfinished work.** [Vapor Shepherd](docs/missions.md#find-unfinished-work-with-vapor-shepherd) can flag a closed Rex pane with uncommitted changes. In a trusted project, run `vapor shepherd sweep --dir .` once without starting a mission.
-- **Check usage.** A forecast such as `Codex ~Sat 11am` estimates when you’ll run out. [At a limit](#at-a-usage-limit), Vapor can switch logins or wait in the same pane.
+- **Check usage.** Each client’s percentage tells you how much quota is left. A time labeled `empty` estimates when it may run out. [At a limit](#at-a-usage-limit), Vapor can switch logins or wait in the same pane.
 - **Keep a job running.** A [mission](docs/missions.md) continues after you close the session. For a reminder in the open conversation, use a [monitor](docs/monitors.md).
 
 ### Choose a model and folder
@@ -200,7 +200,7 @@ On a Mac with [Vapor Browser](https://vapor.town/browser#example), choose **Open
 
 ### Read the screen
 
-Scroll **Sessions** and **Missions** separately. Each card shows a title and a second line with session details, a request, or a mission update. Tap a card or press Enter on it to read more. Esc brings you back to that card.
+Scroll **Sessions** and **Missions** separately. Each card gives the title and latest update up to two lines each. Tap a card or press Enter to read more. Esc brings you back to that card.
 
 - **Below 92 columns**, both grids share the space under the prompt. Open a card to fill the pane. Tap the usage chart or the daily token count to see the logins. Press Esc to close the list.
 - **From 92 columns**, both grids move to the right. Press → from an empty prompt to reach them. Opening a card replaces the grids with its details.
@@ -210,7 +210,13 @@ Tap the arrow beside a heading or press Ctrl+L to fold or expand that list. On a
 
 Drag over an answer, a mission, or a row of a list to copy its text. A command that wraps over several rows is copied as one line.
 
-The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset times, and how much of a weekly allowance may expire unused. [Vapor Trail](https://vapor.town/trail) shows what past sessions used at reference API prices.
+Under **Usage**, **Agents** counts who’s working on each login. It includes active mission workers, managers, and the subagents Vapor can see. An idle session can stay open with no agents working. Select a login to see its open sessions. After three hours of continuous readings, the forecast gives more weight to the last hour when the number of working agents and the rate of use rise or fall together.
+
+The percentage beside each client is its quota left. **Empty** estimates when it may run out. **Ready** tells you when a login can take work again. **Resets** gives the next scheduled reset for a login expected to last.
+
+The curve shows how much quota the logins have left together. **Sessions may pause** marks the time when sessions may run out of logins they can use. The range ends when the first login can take work again. A later rise on the curve means more quota becomes available then. The [usage guide](https://vapor.town/docs#usage) explains the forecast, reset times, and how much of a weekly allowance may expire unused.
+
+Open a session to see its fuel use below the latest exchange or in **Activity**. Each bar shows how much the session and its helpers used in that interval, up to the last seven days. One fuel is one US cent at API prices. Vapor marks switches and requests that needed you. It says “at least” when it can price only part of the record. [Missions](docs/missions.md#see-what-a-mission-used) show daily totals. [Vapor Trail](https://vapor.town/trail) shows what past sessions used at reference API prices.
 
 ### At a usage limit
 
@@ -363,7 +369,7 @@ Press Ctrl+O to [preview session rows](docs/session-layout.md). You can also com
 ./target/debug/vapor layout preview checks --size 60x30 --size 80x30 --json
 ```
 
-At 60 columns, the count replaces the model name. At 80, both fit. Press M in the preview to keep the model name, even if the count has to disappear.
+In this sample, the count fits beside the title at 60 columns. At 80, two cards share a row and the count won’t fit. Try `--search` to compare search results. Press M in the preview to keep any model names even when that leaves no room for a count.
 
 Read [the product spec](SPEC.md) for the behavior under test and [the contributor guide](AGENTS.md) for crate ownership, verification, and landing.
 
