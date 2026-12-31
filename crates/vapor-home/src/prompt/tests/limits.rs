@@ -33,8 +33,8 @@ fn prompt_medians<const N: usize>(mut pairs: [impl FnMut() -> [Duration; 2]; N])
     let mut samples = [[Duration::ZERO; 30]; N];
     for start in [0, 10, 20] {
         for (pair, times) in pairs.iter_mut().zip(&mut samples) {
-            for keys in times[start..start + 10].chunks_exact_mut(2) {
-                keys.copy_from_slice(&pair());
+            for keys in times[start..start + 10].as_chunks_mut::<2>().0 {
+                *keys = pair();
             }
         }
     }
