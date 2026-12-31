@@ -6,6 +6,7 @@
 
 mod activity;
 mod rules;
+mod worktrees;
 
 use super::{No, Reply};
 use crate::state::DaemonState;
@@ -24,7 +25,7 @@ const MAX_PROJECTS: usize = 16;
 const LIMIT: Duration = Duration::from_secs(120);
 const UNAVAILABLE: &str = "Vapor couldn't read or save cleanup settings. Check vapor.db.";
 const STOPPED: &str = "The check stopped. Run `vapor shepherd reclaim --status` before retrying.";
-const CHANGED: &str = "The preview changed. Run `vapor shepherd reclaim --dry-run` again.";
+const CHANGED: &str = "The preview changed. Run the preview again with the same options.";
 const ENOUGH: &str = "Free space meets the threshold.";
 const PAUSED: &str = "The cleanup schedule changed.";
 const INCOMPLETE: &str = "Vapor couldn't restore all sessions. Restart the daemon before cleanup.";
@@ -65,6 +66,7 @@ fn status(settings: Settings) -> Report {
     Report::Status {
         schedules: settings.jobs.into_iter().map(|job| job.schedule).collect(),
         last_apply: settings.last_apply,
+        worktree_history: settings.worktree_history,
     }
 }
 
@@ -78,17 +80,35 @@ fn pause(state: &DaemonState, directory: Option<&str>) -> Check<Report> {
     Ok(status(next))
 }
 
+enum Target {
+    Cache(&'static Rule),
+    Worktree(Box<worktrees::Evidence>),
+}
+
+fn result(run: &mut Run, i: usize, outcome: Outcome, reason: Option<&str>) {
+    let reason = reason.map(String::from);
+    if run.project.worktrees {
+        run.worktrees[i].outcome = outcome;
+        run.worktrees[i].reason = reason;
+    } else {
+        run.caches[i].outcome = outcome;
+        run.caches[i].reason = reason;
+    }
+}
+
 struct Plan {
     run: Run,
     checkout: Checkout,
-    ready: Vec<(&'static Rule, usize, Candidate)>,
+    ready: Vec<(Target, usize, Candidate)>,
 }
 
 impl Plan {
     /// Bind the decision to this host, policy, checkout, and each eligible
     /// file. Free space and the clock may change between preview and apply.
     fn id(&self, host: &str) -> Check<Option<String>> {
-        if !self.run.caches.iter().any(|c| c.can_schedule) {
+        if !self.run.caches.iter().any(|c| c.can_schedule)
+            && !self.run.worktrees.iter().any(|w| w.can_schedule)
+        {
             return Ok(None);
         }
         let mut digest = Sha256::new();
@@ -103,6 +123,9 @@ impl Plan {
             ))
             .map_err(|_| CHANGED)?,
         );
+        if self.run.project.worktrees {
+            digest.update(serde_json::to_vec(&self.run.worktrees).map_err(|_| CHANGED)?);
+        }
         for (_, _, candidate) in &self.ready {
             digest.update(candidate.fingerprint());
         }
@@ -118,8 +141,9 @@ impl Plan {
             return Err("Pause a checkout first. Shepherd can watch up to 16 checkouts.");
         }
         if next.jobs.iter().any(|j| {
-            j.schedule.project.directory == self.run.project.directory
-                || j.checkout == self.checkout.identity
+            j.schedule.project.worktrees == self.run.project.worktrees
+                && (j.schedule.project.directory == self.run.project.directory
+                    || j.checkout == self.checkout.identity)
         }) {
             return Err(
                 "Run `vapor shepherd reclaim --pause --dir .` in that checkout before changing its schedule.",
@@ -130,6 +154,13 @@ impl Plan {
             repository: self.checkout.shared,
             schedule: Schedule {
                 project: self.run.project,
+                worktrees: self
+                    .run
+                    .worktrees
+                    .into_iter()
+                    .filter(|w| w.can_schedule)
+                    .map(|w| w.worktree)
+                    .collect(),
                 caches: self
                     .run
                     .caches
@@ -154,6 +185,7 @@ fn empty(project: Project, now: u64) -> Run {
         available_bytes: None,
         after_bytes: None,
         caches: vec![],
+        worktrees: vec![],
         reason: None,
     }
 }
@@ -169,10 +201,11 @@ fn scan(
         return Err(INCOMPLETE);
     }
     let (checkout, space) = Checkout::open(&project)?;
-    let age = Duration::from_secs(u64::from(project.idle_days) * 24 * HOUR);
+    let cutoff_secs = now
+        .checked_sub(u64::from(project.idle_days) * 24 * HOUR)
+        .ok_or("Shepherd couldn't check the idle period. Check the system clock.")?;
     let cutoff = UNIX_EPOCH
-        .checked_add(Duration::from_secs(now))
-        .and_then(|t| t.checked_sub(age))
+        .checked_add(Duration::from_secs(cutoff_secs))
         .ok_or("Shepherd couldn't check the idle period. Check the system clock.")?;
     let mut run = empty(project, now);
     run.available_bytes = Some(space.available_bytes);
@@ -188,6 +221,9 @@ fn scan(
                 ready: vec![],
             });
         }
+    }
+    if run.project.worktrees {
+        return worktrees::scan(state, checkout, run, cutoff_secs, job, alive);
     }
     let root = &checkout.root;
     let idle = activity::idle(state, root, &checkout.repository);
@@ -218,7 +254,7 @@ fn scan(
             Ok(candidate) => {
                 row.estimated_bytes = Some(candidate.bytes());
                 row.outcome = Outcome::Eligible;
-                ready.push((rule, run.caches.len(), candidate));
+                ready.push((Target::Cache(rule), run.caches.len(), candidate));
             }
         }
         run.caches.push(row);
@@ -244,16 +280,48 @@ fn record(
         let schedule = &mut next.jobs[i].schedule;
         schedule.next_check_secs = run.checked_at_secs.saturating_add(HOUR);
         schedule.last = Some(run.clone());
+        if run.project.worktrees {
+            schedule.worktrees.retain(|w| {
+                !run.worktrees
+                    .iter()
+                    .any(|r| r.outcome == Outcome::Removed && r.worktree == *w)
+            });
+            if schedule.worktrees.is_empty() {
+                next.jobs.remove(i);
+            }
+        }
     }
     // A pause can remove a schedule while the directory is staged. Leave
     // the most recent intent visible even if we lose the final write.
-    if run.caches.iter().any(|c| {
+    if run.outcomes().any(|outcome| {
         matches!(
-            c.outcome,
+            outcome,
             Outcome::Removing | Outcome::Removed | Outcome::Stopped
         )
     }) {
         next.last_apply = Some(run.clone());
+        if run.project.worktrees {
+            // Keep only the attempts, without duplicating every skipped path.
+            let mut entry = run.clone();
+            entry.worktrees.retain(|w| {
+                matches!(
+                    w.outcome,
+                    Outcome::Removing | Outcome::Removed | Outcome::Stopped
+                )
+            });
+            if next.worktree_history.first().is_some_and(|old| {
+                old.project == entry.project
+                    && old.checked_at_secs == entry.checked_at_secs
+                    && old
+                        .worktrees
+                        .iter()
+                        .all(|w| entry.worktrees.iter().any(|r| r.worktree == w.worktree))
+            }) {
+                next.worktree_history.remove(0);
+            }
+            next.worktree_history.insert(0, entry);
+            next.worktree_history.truncate(16);
+        }
     }
     save(state, current, &next)?;
     *current = next;
@@ -274,47 +342,57 @@ fn apply(
     } = plan;
     let below = index.map(|i| current.jobs[i].schedule.below_bytes);
     if below.is_some() {
-        // Avoid a burst of I/O. Take at most one cache per hour per checkout.
+        // Avoid a burst of I/O. Take at most one item per schedule each hour.
         ready.sort_by_key(|(_, _, c)| std::cmp::Reverse(c.bytes()));
         for (_, i, _) in ready.drain(ready.len().min(1)..) {
-            run.caches[i].outcome = Outcome::Skipped;
-            run.caches[i].reason = Some("The hourly run takes one cache per checkout.".into());
+            result(
+                &mut run,
+                i,
+                Outcome::Skipped,
+                Some("The schedule removes one item per hour."),
+            );
         }
     }
-    for (rule, i, candidate) in ready {
+    for (target, i, candidate) in ready {
         alive()?;
-        run.caches[i].outcome = Outcome::Removing;
+        result(&mut run, i, Outcome::Removing, None);
         record(state, &mut current, index, &run)?;
-        let result = candidate.apply(|| {
+        let check = |threshold: Option<u64>| {
             alive()?;
             let free = checkout.verify(&run.project)?;
-            if below.is_some_and(|limit| free >= limit) {
+            if threshold.is_some_and(|limit| free >= limit) {
                 return Err(ENOUGH);
             }
-            rule.confirm(&checkout.root)?;
-            activity::idle(state, &checkout.root, &checkout.repository)?;
             if settings(state)? != current {
                 return Err(PAUSED);
             }
             alive()
-        });
-        match result {
-            Ok(()) => run.caches[i].outcome = Outcome::Removed,
-            Err(why) => {
-                run.caches[i].outcome = Outcome::Stopped;
-                run.caches[i].reason = Some(why.into());
+        };
+        let removed = match target {
+            Target::Cache(rule) => candidate.apply(|| {
+                rule.confirm(&checkout.root)?;
+                activity::idle(state, &checkout.root, &checkout.repository)?;
+                check(below)
+            }),
+            Target::Worktree(evidence) => {
+                evidence.remove(state, &checkout, candidate, &|| check(below), &|| {
+                    check(None)
+                })
             }
+        };
+        match removed {
+            Ok(()) => result(&mut run, i, Outcome::Removed, None),
+            Err(why) => result(&mut run, i, Outcome::Stopped, Some(why)),
         }
         run.after_bytes = checkout.verify(&run.project).ok();
         record(state, &mut current, index, &run)?;
-        if result.is_err() {
+        if removed.is_err() {
             break;
         }
     }
     if run
-        .caches
-        .iter()
-        .all(|c| c.outcome != Outcome::Removed && c.outcome != Outcome::Stopped)
+        .outcomes()
+        .all(|o| !matches!(o, Outcome::Removed | Outcome::Stopped))
     {
         record(state, &mut current, index, &run)?;
     }
@@ -345,7 +423,7 @@ fn manual(state: &DaemonState, action: Action, alive: &dyn Fn() -> Check<()>) ->
         } if id.as_ref() == Some(&seen) => plan.enroll(state, &before, below_bytes),
         Action::Apply { plan: seen, .. } if id.as_ref() == Some(&seen) => {
             if plan.ready.is_empty() {
-                return Err("The preview has no eligible caches.");
+                return Err("The preview has no eligible items.");
             }
             let run = apply(state, before, None, plan, alive)?;
             Ok(Report::Apply { run })

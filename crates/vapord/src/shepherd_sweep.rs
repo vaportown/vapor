@@ -994,6 +994,15 @@ impl Inspections {
 }
 
 pub(crate) fn run_git(folder: &Path, args: &[&str], deadline: Instant) -> Result<String, String> {
+    git_command(folder, args, deadline, false)
+}
+
+pub(crate) fn git_command(
+    folder: &Path,
+    args: &[&str],
+    deadline: Instant,
+    strict: bool,
+) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args([
         "--no-optional-locks",
@@ -1020,28 +1029,25 @@ pub(crate) fn run_git(folder: &Path, args: &[&str], deadline: Instant) -> Result
     let end = deadline.min(start + GIT_CMD_TIMEOUT);
     let out = capture(&mut cmd, GIT_MAX_OUTPUT, || Instant::now() >= end)
         .map_err(|e| format!("Git inspection failed: {e}"))?;
-    if !out.status.success() {
+    if !out.status.success() || (strict && !out.stderr.is_empty()) {
         // Git errors can quote private paths, remote URLs, and config values.
         return Err(format!("Git inspection failed with {}.", out.status));
     }
     String::from_utf8(out.stdout).map_err(|_| "Git output is not UTF-8.".into())
 }
 
-fn inspect_worktree(
+pub(crate) fn filter_overrides(
     root: &Path,
-    check_ignored: bool,
     deadline: Instant,
-) -> Result<WorktreeFact, String> {
-    let top = run_git(root, &["rev-parse", "--show-toplevel"], deadline)?;
-    if top.strip_suffix('\n') != root.to_str() {
-        return Err("Git reported a different worktree.".into());
-    }
+    strict: bool,
+) -> Result<(Vec<String>, bool), String> {
     // Read names only. Status can otherwise start a configured filter when
     // checking modified files. Never recurse into independently configured submodules.
-    let config = run_git(
+    let config = git_command(
         root,
         &["config", "--null", "--name-only", "--list"],
         deadline,
+        strict,
     )?;
     let mut overrides = Vec::new();
     let mut has_remote = false;
@@ -1057,6 +1063,19 @@ fn inspect_worktree(
             }
         }
     }
+    Ok((overrides, has_remote))
+}
+
+fn inspect_worktree(
+    root: &Path,
+    check_ignored: bool,
+    deadline: Instant,
+) -> Result<WorktreeFact, String> {
+    let top = run_git(root, &["rev-parse", "--show-toplevel"], deadline)?;
+    if top.strip_suffix('\n') != root.to_str() {
+        return Err("Git reported a different worktree.".into());
+    }
+    let (overrides, has_remote) = filter_overrides(root, deadline, false)?;
     let mut args = Vec::new();
     for key in &overrides {
         args.extend(["-c", key.as_str()]);
@@ -1188,7 +1207,7 @@ fn is_finder_junk(root: &Path, path: &str) -> bool {
             .is_ok_and(|m| m.is_file())
 }
 
-fn detect_base_ref(root: &Path, deadline: Instant) -> Result<Option<String>, String> {
+pub(crate) fn detect_base_ref(root: &Path, deadline: Instant) -> Result<Option<String>, String> {
     const BASES: [&str; 4] = [
         "refs/remotes/origin/main",
         "refs/remotes/origin/master",

@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Inspect one cache chosen by Shepherd. The daemon checks the project, Git,
+//! Inspect a cache or a linked checkout chosen by Shepherd. The daemon checks the project, Git,
 //! and active work. This module confines changes to the entries it inspected.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -9,7 +9,7 @@ mod handles;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod native;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use native::{Candidate, inspect};
+pub use native::{Candidate, inspect, inspect_registration, inspect_worktree};
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod unsupported {
@@ -27,7 +27,27 @@ mod unsupported {
         Err("Shepherd can reclaim caches on macOS and Linux only.")
     }
 
+    pub fn inspect_registration(_: &Path) -> Result<Candidate, &'static str> {
+        Err("Shepherd can reclaim worktrees on macOS and Linux only.")
+    }
+
+    pub fn inspect_worktree(
+        _: &Path,
+        _: (u64, u64),
+        _: &[&str],
+    ) -> Result<Candidate, &'static str> {
+        Err("Shepherd can reclaim worktrees on macOS and Linux only.")
+    }
+
     impl Candidate {
+        pub fn verify(&self) -> Result<(), &'static str> {
+            match *self {}
+        }
+
+        pub fn latest_secs(&self) -> u64 {
+            match *self {}
+        }
+
         pub fn bytes(&self) -> u64 {
             match *self {}
         }
@@ -46,4 +66,4 @@ mod unsupported {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub use unsupported::{Candidate, inspect};
+pub use unsupported::{Candidate, inspect, inspect_registration, inspect_worktree};
