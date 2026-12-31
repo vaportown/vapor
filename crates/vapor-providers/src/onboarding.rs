@@ -67,31 +67,101 @@ pub fn keep_login_status(ledger: &PoolLedger, edit: &mut AccountRecord) -> std::
     Ok(())
 }
 
+/// The login's ID is also its Vapor Browser profile. Prefer a recorded folder.
+/// Only Claude Code's own settings can tie a legacy login to its default folder.
+fn folder_owner<'a>(
+    rows: impl Iterator<Item = &'a AccountRecord>,
+    provider: ProviderKind,
+    folder: &Path,
+    home: Option<&Path>,
+    name: &str,
+) -> Option<&'a AccountRecord> {
+    use crate::claude_auth::{address_in_name, same_folder, unsaved_folder};
+    let mut legacy = None;
+    for row in rows.filter(|row| row.provider == provider) {
+        if let Some(dir) = row.config_dir.as_deref().filter(|d| !d.is_empty()) {
+            if same_folder(folder, Path::new(dir)) {
+                return Some(row);
+            }
+        } else if provider == ProviderKind::Claude
+            && let Some(address) = address_in_name(&row.label)
+            && address_in_name(name).is_some_and(|other| address.eq_ignore_ascii_case(other))
+        {
+            legacy.get_or_insert(row);
+        }
+    }
+    let (row, home) = (legacy?, home?);
+    if !same_folder(folder, &home.join(".claude")) {
+        return None;
+    }
+    unsaved_folder(row, home).map(|_| row)
+}
+
 /// Match a local folder or pick the first available ID under the same ledger write lock.
 /// A new exclusive slot must not displace a live peer on its host.
 pub fn prepare_add(
     ledger: &mut PoolLedger,
     record: &mut AccountRecord,
     installation: Option<&HostId>,
-) -> Addition {
+    home: Option<&Path>,
+    claude: Option<&vapor_proto::ClaudeAdd>,
+) -> std::io::Result<Addition> {
+    use crate::claude_auth::{address_in_name, folder_address};
+    use std::io::{Error, ErrorKind::WouldBlock};
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState, ProviderConcurrency};
     let hostname = crate::host_identity::local_hostname();
     let local =
         |row: &AccountRecord| crate::host_identity::local_enrollment(row, installation, &hostname);
+    let claude = claude.filter(|_| record.provider == ProviderKind::Claude && local(record));
+    let name = claude.map_or(record.label.as_str(), |add| &add.address);
+    let inferred = claude
+        .filter(|_| record.config_dir.is_none())
+        .and_then(|add| add.inferred_folder.as_deref());
+    if let Some(folder) = inferred {
+        if !home
+            .and_then(|home| folder_address(Path::new(folder), home))
+            .is_some_and(|address| address.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::new(
+                WouldBlock,
+                "The Claude sign-in changed. Check the login and try again.",
+            ));
+        }
+        record.config_dir = Some(folder.to_owned());
+    }
     // Two screens may both have discovered the login before either one saved it.
-    // A missing folder says nothing about whether the two logins share files.
     if local(record)
         && let Some(folder) = record.config_dir.as_deref().filter(|dir| !dir.is_empty())
-        && let Some(saved) = ledger.accounts().find(|row| {
-            row.provider == record.provider
-                && local(row)
-                && row.config_dir.as_deref().is_some_and(|other| {
-                    !other.is_empty()
-                        && crate::claude_auth::same_folder(Path::new(folder), Path::new(other))
-                })
-        })
+        && let Some(saved) = folder_owner(
+            ledger.accounts().filter(|row| local(row)),
+            record.provider,
+            Path::new(folder),
+            home,
+            name,
+        )
     {
-        return Addition::Existing(saved.clone());
+        if let Some(folder) = inferred {
+            // Claude Code can use two macOS logins for the default folder.
+            // If both are enrolled, a name like “Work” cannot tell them apart.
+            let conflict = match saved.last_email().or_else(|| address_in_name(&saved.label)) {
+                Some(address) => !address.eq_ignore_ascii_case(name),
+                None => home.is_some_and(|home| {
+                    crate::claude_auth::same_folder(Path::new(folder), &home.join(".claude"))
+                        && ledger.accounts().any(|row| {
+                            row.provider == ProviderKind::Claude
+                                && row.config_dir.as_deref().is_none_or(str::is_empty)
+                                && local(row)
+                        })
+                }),
+            };
+            if conflict {
+                return Err(Error::new(
+                    WouldBlock,
+                    "Another Claude login uses this folder. Check `vapor harness ls` and choose a login with --id.",
+                ));
+            }
+        }
+        return Ok(Addition::Existing(saved.clone()));
     }
     let used = ledger.accounts().map(|a| a.id.clone()).collect();
     record.id = crate::import::next_unique_account_id(record.id.clone(), &used);
@@ -136,12 +206,12 @@ pub fn prepare_add(
             }
             .apply_to_record(&mut owner);
             ledger.upsert_account(owner.clone());
-            return Addition::New {
+            return Ok(Addition::New {
                 promoted: Some(owner),
-            };
+            });
         }
     }
-    Addition::New { promoted: None }
+    Ok(Addition::New { promoted: None })
 }
 
 #[derive(Default)]
@@ -495,9 +565,25 @@ fn discover_local_inventory_for_host(
                 .then(|| crate::claude_auth::status(&claude, path, timeout))
                 .flatten();
             record.readiness = crate::claude_auth::readiness(status.as_ref());
-            if let crate::claude_auth::StatusLogin::SignedIn(email) =
-                crate::claude_auth::status_login(status.as_ref())
-            {
+            let login = crate::claude_auth::status_login(status.as_ref());
+            let name = match &login {
+                crate::claude_auth::StatusLogin::SignedIn(email) => email,
+                _ => &record.label,
+            };
+            if let Some(saved) = folder_owner(
+                existing
+                    .iter()
+                    .filter(|row| crate::host_identity::local_enrollment(row, host_id, &hostname)),
+                record.provider,
+                path,
+                Some(home),
+                name,
+            ) {
+                // Keep the old shape so the revision and removal checks at commit
+                // apply to the original enrollment, even for a symlink or a missing path.
+                record.id.clone_from(&saved.id);
+                record.config_dir.clone_from(&saved.config_dir);
+            } else if let crate::claude_auth::StatusLogin::SignedIn(email) = login {
                 use_address(&mut record, &email);
             }
         }
@@ -678,9 +764,19 @@ impl LocalAccountInventory {
     }
 
     pub fn apply(self, ledger: &mut PoolLedger, now_secs: u64) -> AppliedImport {
+        self.apply_for(ledger, Reconcile::Import, now_secs)
+    }
+
+    /// Use the same host for discovery and matching, from both the CLI and the daemon.
+    pub fn apply_for(
+        self,
+        ledger: &mut PoolLedger,
+        scope: Reconcile,
+        now_secs: u64,
+    ) -> AppliedImport {
         let host = self.home_host.clone();
         let hostname = crate::host_identity::local_hostname();
-        self.reconcile(ledger, Reconcile::Import, now_secs, move |row| {
+        self.reconcile(ledger, scope, now_secs, move |row| {
             crate::host_identity::local_enrollment(row, host.as_ref(), &hostname)
         })
     }

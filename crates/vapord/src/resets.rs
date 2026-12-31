@@ -10,6 +10,7 @@
 //! address. A temporary block gets another look in 15 minutes or at the last call.
 
 pub(crate) mod codex;
+pub(crate) mod sign_in;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -288,12 +289,21 @@ pub(crate) fn item(
     body: String,
     yes: Option<&str>,
 ) -> Content {
+    with_action(login, title, body, yes.map(|label| (YES, label)))
+}
+
+fn with_action(
+    login: Option<&AccountId>,
+    title: String,
+    body: String,
+    button: Option<(&str, &str)>,
+) -> Content {
     let action = |id: &str, label: &str| RequestAction {
         id: id.into(),
         label: label.into(),
         surfaces: Vec::new(),
     };
-    let yes = yes.map(|label| action(YES, label));
+    let yes = button.map(|(id, label)| action(id, label));
     Content {
         need: Need::Limit,
         origin: Origin {
@@ -333,6 +343,7 @@ fn ask(row: &AccountRecord, ends: Option<u64>, why: Stop, now: u64) -> Content {
             format!("{why}."),
             Some("Claim it"),
         ),
+        Stop::Page(Problem::SignedOut) => sign_in::warning(&row.id, title),
         Stop::Page(Problem::Blocked(_)) => item(
             Some(&row.id),
             title,
@@ -349,6 +360,9 @@ fn ask(row: &AccountRecord, ends: Option<u64>, why: Stop, now: u64) -> Content {
 /// The item for a login that is about to run out while Vapor can't read the page.
 fn unsure(row: &AccountRecord, problem: Problem) -> Content {
     let title = format!("{} may have a free reset", name(row));
+    if problem == Problem::SignedOut {
+        return sign_in::warning(&row.id, title);
+    }
     let body = format!("{problem}. Look at {USAGE_PAGE}.");
     item(Some(&row.id), title, body, None)
 }
@@ -651,6 +665,10 @@ impl DaemonState {
                 .await
         });
         let stop = claimed.await.unwrap_or(Err(Stop::NoAnswer)).err();
+        let reason = stop.map(|why| match why {
+            Stop::Page(Problem::SignedOut) => sign_in::instructions(&account_id),
+            _ => format!("{why}."),
+        });
         ClaimResetResponse {
             account_id,
             provider: ProviderKind::Claude,
@@ -664,7 +682,7 @@ impl DaemonState {
                 ) => ClaimResetStatus::Unavailable,
                 Some(_) => ClaimResetStatus::NotClaimed,
             },
-            reason: stop.map(|why| format!("{why}.")),
+            reason,
             reason_code: None,
             claim_url: stop.map(|_| USAGE_PAGE.into()),
             source: "native:claude-browser".into(),

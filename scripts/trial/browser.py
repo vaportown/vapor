@@ -26,6 +26,8 @@ def when(at):
 def page(tab, press=None):
     """What the script reads in this tab, or whether it found the row to press."""
     login = json.loads(FILE.read_text())
+    if not login.get("web_signed_in", True):
+        return False if press else json.dumps({"url": "https://claude.ai/login", "title": "Sign in", "text": "Sign in"})
     rows = [f"Weekly reset Expires {when(login['free'])} Reset for free"] if login.get("free") else []
     if press:
         if [press] != rows:
@@ -42,16 +44,21 @@ def page(tab, press=None):
 
 class Browser(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        here = [{"profile": LOGIN, "persisted": True, "openTabs": 0}]
+        profile = LOGIN if json.loads(FILE.read_text()).get("web_signed_in", True) else "default"
+        here = [{"profile": profile, "persisted": True, "openTabs": 0}]
         self.answer({"profiles": here} if self.path == "/profiles" else None)
 
     def do_POST(self):
         (what, more), = json.loads(self.rfile.read(int(self.headers["Content-Length"]))).items()
         if what == "openTab":
             tab = f"tab-{len(tabs)}"
-            tabs[tab] = {"url": more["url"], "dialogs": []}
+            tabs[tab] = {"url": more["url"], "profile": more["profile"], "dialogs": []}
             note("page opened", url=more["url"], profile=more["profile"])
             return self.answer({"tabId": tab})
+        if what == "showWindow" and more["visible"]:
+            tab = tabs[more["tabId"]]
+            note("window shown", url=tab["url"], profile=tab["profile"])
+            return self.answer({})
         if what == "eval":
             words = more["expression"].rsplit(")(", 1)[1][:-1]
             return self.answer({"value": page(tabs[more["tabId"]], json.loads(words) if words else None)})

@@ -632,7 +632,7 @@ impl DaemonState {
 
     /// Finds the folder of a login that was saved without one. Its renewal, its reset offer,
     /// and its summaries need the folder.
-    pub(crate) async fn find_claude_folder(&self) {
+    pub(crate) async fn find_claude_folder(&self) -> bool {
         let home = self.effective_home_dir();
         let mut ledger = self.ledger().write().await;
         let (saved, unsaved): (Vec<_>, Vec<_>) = ledger
@@ -653,15 +653,20 @@ impl DaemonState {
                 .filter_map(|other| other.config_dir.as_deref())
                 .any(|dir| claude_auth::same_folder(Path::new(dir), &folder))
             {
-                return;
+                return false;
             }
-            let folder = folder.to_string_lossy().into_owned();
-            let proof = (folder.clone(), row.label.clone());
-            lock(&self.claude_logins().found).insert(row.id.clone(), proof);
-            row.config_dir = Some(folder);
+            self.remember_claude_folder(&mut row, folder.to_string_lossy().into_owned());
             ledger.upsert_account(row);
-            return;
+            return true;
         }
+        false
+    }
+
+    /// Keep the proven folder in memory until a rename makes the original label unusable.
+    pub(crate) fn remember_claude_folder(&self, row: &mut AccountRecord, folder: String) {
+        let proof = (folder.clone(), row.label.clone());
+        lock(&self.claude_logins().found).insert(row.id.clone(), proof);
+        row.config_dir = Some(folder);
     }
 
     /// Leaves out the folder that [`Self::find_claude_folder`] found, so that the file stays
