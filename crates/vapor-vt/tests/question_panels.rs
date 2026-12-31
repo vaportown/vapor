@@ -182,6 +182,7 @@ fn a_finished_persistent_footer_keeps_the_live_queue() {
         read(&text)
     };
     for hint in [
+        "← for agents   ∞  Persistent (0s)",
         "← for agents    Persistent (0s) | ⚠ 1",
         "← for agents   Persistent (1m 02s) | ⚠ 1 warning · f2 to view",
         "← for agents | ? for shortcuts     Persistent (0s) | ⚠ 2 warnings · f2 to view",

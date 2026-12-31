@@ -14,7 +14,8 @@ use vapor_notify::{
 use vapor_vt::{
     FolderStep,
     question::{
-        Control, Kind, Question, Recovery, Submit, echo_fits, read_live_question, read_question,
+        Control, Kind, Question, Recovery, Submit, echo_fits, queue_label, read_live_question,
+        read_question,
     },
 };
 
@@ -160,8 +161,11 @@ impl Questions {
         if panel.kind == Kind::Queue {
             // The verified count can still open the editor when the
             // announcement itself must stay in the pane.
-            if !form.valid() || hides(&form.original) {
-                form.original.clone_from(&panel.body);
+            if !form.valid()
+                || hides(&form.original)
+                || (panel.body != form.original && hides(&panel.body))
+            {
+                form.original = queue_label(panel.pending?);
             }
         } else if hides(&form.original) {
             form.original = "Hidden because this question may contain a secret.".into();
@@ -299,9 +303,9 @@ impl Questions {
             && panel.kind == Kind::Queue
             && live.panel.kind == Kind::Queue
             && panel.pending == live.panel.pending
-            && panel.original == panel.body
+            && panel.body.is_empty()
         {
-            panel.original.clone_from(&live.panel.original);
+            panel.clone_from(&live.panel);
         }
         let epoch = pty.screen.screen_epoch();
         let quiet = pty.last_change.elapsed() >= APPROVAL_REDRAW_SETTLE;

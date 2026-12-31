@@ -267,7 +267,10 @@ fn hint_footer(text: &str, after_model: bool) -> bool {
     if after_model && text.starts_with("Persistent") {
         return badge_and_warnings(text);
     }
-    let keys = if after_model && let Some((keys, _)) = text.split_once("  Persistent") {
+    let keys = if after_model
+        && !text.contains('∞')
+        && let Some((keys, _)) = text.split_once("  Persistent")
+    {
         if !badge_and_warnings(text[keys.len()..].trim_start()) {
             return false;
         }

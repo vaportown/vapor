@@ -2659,13 +2659,30 @@ fn a_queued_title_survives_progress_but_not_a_replacement() {
     });
     assert!(draw("• Ran the tests", "1 question") == second);
     assert!(written.text().is_empty());
+    let conflict = draw("? Which project?\n\n? Which file?", "1 question");
+    assert_eq!(conflict.original, "1 question waiting in Codex");
+    assert_ne!(conflict.id, second.id);
+    assert!(conflict.input == Input::Reveal);
+    assert!(draw("• Ran the tests", "1 question") == conflict);
     assert_eq!(
         draw("• More work", "2 questions").original,
         "2 questions waiting in Codex"
     );
-    let hidden = draw("? password=example", "1 question");
-    assert_eq!(hidden.original, "1 question waiting in Codex");
-    assert!(hidden.input == Input::Reveal);
+    // [queue.unsure] A wrap can divide a word as well as two words.
+    for text in [
+        "? password=example",
+        "? passwor\n  d=example",
+        "? Which ghp_Samp\n  le1Sample?",
+        "? Use --password\n  example",
+    ] {
+        let hidden = draw(text, "1 question");
+        assert_eq!(hidden.original, "1 question waiting in Codex");
+        assert!(hidden.input == Input::Reveal);
+        assert!(draw("• More work", "1 question") == hidden);
+    }
+    let group = draw("? Which build?\n\n? passwor\n  d=example", "2 questions");
+    assert_eq!(group.original, "2 questions waiting in Codex");
+    assert!(group.input == Input::Reveal);
 }
 
 #[test]
