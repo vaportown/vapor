@@ -25,107 +25,10 @@ pub const DEFAULT_KEEP_ALIVE: &str = "30m";
 /// Official Ollama download page offered when Homebrew is unavailable or declined.
 pub const OLLAMA_DOWNLOAD_URL: &str = "https://ollama.com/download";
 
-/// Free disk reserve required on top of a model's download size before pulling.
-pub const DISK_RESERVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
-const GIB: u64 = 1024 * 1024 * 1024;
-
-/// A curated open model offered during local setup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CuratedModel {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub note: &'static str,
-    pub ram_label: &'static str,
-    pub download_bytes: u64,
-    /// Minimum host physical memory with slight headroom for OS/firmware reservation on Linux.
-    pub min_ram_bytes: u64,
-    pub min_disk_bytes: u64,
-}
-
-/// Curated open models ordered from largest to smallest.
-/// Download sizes come from `registry.ollama.ai/v2/library/<model>/manifests/<tag>`.
-pub const CURATED: [CuratedModel; 3] = [
-    CuratedModel {
-        id: "muse-glimmer-1.5:30b",
-        title: "Muse Glimmer 1.5 (30B)",
-        note: "Strongest local model for coding, hints, and summaries.",
-        ram_label: "32 GB RAM",
-        download_bytes: 19_234_564_765,
-        min_ram_bytes: 30 * GIB,
-        min_disk_bytes: 24 * GIB,
-    },
-    CuratedModel {
-        id: "qwen3.5:9b",
-        title: "Qwen 3.5 (9B)",
-        note: "Compact local model for 16 GB machines.",
-        ram_label: "16 GB RAM",
-        download_bytes: 6_550_825_550,
-        min_ram_bytes: 14 * GIB,
-        min_disk_bytes: 11 * GIB,
-    },
-    CuratedModel {
-        id: "qwen3.5:4b",
-        title: "Qwen 3.5 (4B)",
-        note: "Small local model for 8 GB machines.",
-        ram_label: "8 GB RAM",
-        download_bytes: 3_324_173_934,
-        min_ram_bytes: 7 * GIB,
-        min_disk_bytes: 8 * GIB,
-    },
-];
-
-pub fn curated(id: &str) -> Option<&'static CuratedModel> {
-    CURATED.iter().find(|model| model.id == id)
-}
-
-pub fn fits_ram(model: &CuratedModel, ram_bytes: Option<u64>) -> Option<bool> {
-    ram_bytes.map(|ram| ram >= model.min_ram_bytes)
-}
-
-pub fn fits_disk(model: &CuratedModel, free_disk_bytes: Option<u64>) -> Option<bool> {
-    free_disk_bytes.map(|free| free >= model.min_disk_bytes)
-}
-
-/// Pick the strongest curated model that fits this machine's reported memory and free disk.
-/// When memory is unknown, start with the 16 GB tier unless free disk only fits the 8 GB tier.
-pub fn recommended(
-    ram_bytes: Option<u64>,
-    free_disk_bytes: Option<u64>,
-) -> Option<&'static CuratedModel> {
-    let disk_ok =
-        |model: &CuratedModel| free_disk_bytes.is_none_or(|free| free >= model.min_disk_bytes);
-    match ram_bytes {
-        Some(ram) => CURATED
-            .iter()
-            .find(|model| ram >= model.min_ram_bytes && disk_ok(model)),
-        None => CURATED[1..].iter().find(|model| disk_ok(model)),
-    }
-}
-
-/// Minimum free disk space required before pulling `tag`.
-pub fn required_disk_bytes(tag: &str) -> u64 {
-    curated(tag).map_or(DISK_RESERVE_BYTES, |model| {
-        model
-            .min_disk_bytes
-            .max(model.download_bytes.saturating_add(DISK_RESERVE_BYTES))
-    })
-}
-
-/// Format byte counts using decimal gigabytes or megabytes to match Ollama's pull progress.
-pub fn format_gb(bytes: u64) -> String {
-    const GB: f64 = 1_000_000_000.0;
-    const MB: f64 = 1_000_000.0;
-    if bytes >= 100_000_000 {
-        format!("{:.1} GB", bytes as f64 / GB)
-    } else if bytes >= 1_000_000 {
-        format!("{:.0} MB", bytes as f64 / MB)
-    } else if bytes > 0 {
-        "<1 MB".into()
-    } else {
-        "0 GB".into()
-    }
-}
+pub use vapor_core::local_models::{
+    CURATED, CuratedModel, DISK_RESERVE_BYTES, curated, fits_disk, fits_ram, format_gb,
+    recommended, required_disk_bytes,
+};
 
 /// Validate a model tag before requesting `POST /api/pull` from local Ollama.
 pub fn validate_pull_tag(tag: &str) -> Result<&str, &'static str> {
@@ -378,6 +281,19 @@ pub struct Installed {
     size: u64,
 }
 
+/// Ollama lists the selected runner's manifest digest. The registry's
+/// 30b and latest tags point to these MLX and llama.cpp builds.
+/// https://registry.ollama.ai/v2/library/muse-glimmer-1.5/manifests/30b
+pub(super) fn glimmer_digests(tag: &str) -> &'static [&'static str] {
+    match tag {
+        "muse-glimmer-1.5:30b" | "muse-glimmer-1.5:latest" => &[
+            "48d59e0e5f2db7772de3d77408f35ee67da3ee92d29a181ff4fed31e64c1e156",
+            "3f2693b5ab12fd2daa553a1ea6f1866cde3c0e3687283c31a637ffdff82e2edf",
+        ],
+        _ => &[],
+    }
+}
+
 impl Installed {
     pub fn digest(&self) -> &str {
         &self.digest
@@ -406,22 +322,12 @@ impl Installed {
     }
 
     pub fn is_glimmer_tag(&self) -> bool {
-        matches!(
-            self.id.as_str(),
-            "muse-glimmer-1.5:30b" | "muse-glimmer-1.5:latest"
-        )
+        !glimmer_digests(&self.id).is_empty()
     }
 
-    /// Ollama lists the selected runner's manifest digest. The registry's
-    /// 30b and latest tags point to these MLX and llama.cpp builds.
-    /// https://registry.ollama.ai/v2/library/muse-glimmer-1.5/manifests/30b
     pub fn is_glimmer_1_5(&self) -> bool {
-        self.is_glimmer_tag()
-            && matches!(
-                self.digest.strip_prefix("sha256:").unwrap_or(&self.digest),
-                "48d59e0e5f2db7772de3d77408f35ee67da3ee92d29a181ff4fed31e64c1e156"
-                    | "3f2693b5ab12fd2daa553a1ea6f1866cde3c0e3687283c31a637ffdff82e2edf"
-            )
+        let digest = self.digest.strip_prefix("sha256:").unwrap_or(&self.digest);
+        glimmer_digests(&self.id).contains(&digest)
     }
 
     pub fn checked(&self, details: &Value) -> Result<Device, &'static str> {
@@ -626,62 +532,6 @@ mod tests {
         ] {
             assert!(!valid(name));
         }
-    }
-
-    #[test]
-    fn curated_recommendations_match_memory_and_disk_tiers() {
-        for model in CURATED {
-            assert!(model.min_disk_bytes >= model.download_bytes + DISK_RESERVE_BYTES);
-            assert_eq!(required_disk_bytes(model.id), model.min_disk_bytes);
-        }
-        assert_eq!(
-            recommended(Some(32 * GIB), Some(40 * GIB)).unwrap().id,
-            "muse-glimmer-1.5:30b"
-        );
-        assert_eq!(
-            recommended(Some(31 * GIB), Some(40 * GIB)).unwrap().id,
-            "muse-glimmer-1.5:30b"
-        );
-        assert_eq!(
-            recommended(Some(24 * GIB), Some(40 * GIB)).unwrap().id,
-            "qwen3.5:9b"
-        );
-        assert_eq!(
-            recommended(Some(16 * GIB), Some(40 * GIB)).unwrap().id,
-            "qwen3.5:9b"
-        );
-        assert_eq!(
-            recommended(Some(8 * GIB), Some(40 * GIB)).unwrap().id,
-            "qwen3.5:4b"
-        );
-        assert_eq!(recommended(Some(4 * GIB), Some(40 * GIB)), None);
-        // Tight disk downgrades from 30B to 9B or 4B on a 32 GB host.
-        assert_eq!(
-            recommended(Some(32 * GIB), Some(15 * GIB)).unwrap().id,
-            "qwen3.5:9b"
-        );
-        assert_eq!(
-            recommended(Some(32 * GIB), Some(10 * GIB)).unwrap().id,
-            "qwen3.5:4b"
-        );
-        assert_eq!(
-            recommended(Some(32 * GIB), Some(8 * GIB)).unwrap().id,
-            "qwen3.5:4b"
-        );
-        assert_eq!(recommended(Some(32 * GIB), Some(7 * GIB)), None);
-        assert_eq!(recommended(Some(32 * GIB), Some(3 * GIB)), None);
-        // Unknown RAM falls back to 9B when disk allows.
-        assert_eq!(recommended(None, Some(20 * GIB)).unwrap().id, "qwen3.5:9b");
-        assert_eq!(recommended(None, Some(8 * GIB)).unwrap().id, "qwen3.5:4b");
-        assert_eq!(required_disk_bytes("muse-glimmer-1.5:30b"), 24 * GIB);
-        assert_eq!(required_disk_bytes("qwen3.5:9b"), 11 * GIB);
-        assert_eq!(required_disk_bytes("qwen3.5:4b"), 8 * GIB);
-        assert_eq!(required_disk_bytes("custom:7b"), DISK_RESERVE_BYTES);
-        assert_eq!(format_gb(19_234_564_765), "19.2 GB");
-        assert_eq!(format_gb(6_550_825_550), "6.6 GB");
-        assert_eq!(format_gb(3_324_173_934), "3.3 GB");
-        assert_eq!(format_gb(50_000_000), "50 MB");
-        assert_eq!(format_gb(0), "0 GB");
     }
 
     #[test]
