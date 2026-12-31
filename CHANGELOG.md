@@ -2,6 +2,18 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.25 (prerelease)
+
+- **Tell whether a mission can keep working.** Run `vapor mission show ID` while a question is open. The status tells you whether the mission is active or paused. An active mission can check again while it waits for your answer.
+- **Keep a mission moving when reports arrive together.** After two interruptions from another mission, the manager can finish reading the entries it started with. It checks later messages on the next turn. An unread message from another mission blocks a final answer and its actions.
+- **Check a result after an interruption.** Vapor reads the saved position and any later reports before another mission can use the result. You can answer unrelated questions while that check runs.
+- **Check whether a message arrived.** Run `vapor msg status MESSAGE_ID` with the ID from `vapor msg send` or `vapor msg reply`. A queued message is waiting for delivery.
+- **Keep your draft if a session cannot start.** Open the model list while Vapor starts a session. If the start fails, the draft stays visible. If you mistype a name after `/model` or `/effort`, Vapor keeps the prompt so you can edit it.
+- **Return to the main chat after a side question.** When Codex opens a tab for an answer, Vapor returns the keyboard to the main chat. It leaves the keyboard alone if you typed in the meantime or changed the relevant shortcuts.
+- **Choose which subscription to try first.** Open Settings (F4), then New sessions (N). Paid fallback through OpenCode starts off. Only you can turn it on.
+- **Open more screens with less work.** Home reads sessions once for all open screens. If a reading takes longer, Home waits longer before the next one.
+- **See what keeps a pull request from merging.** `vapor land` keeps a conflict visible until GitHub confirms the branch can merge. If a check fails on the merged commit, Vapor names the check.
+
 ## 0.8.24 (prerelease)
 
 - **Resume a mission after a scheduled report.** Run `vapor mission show ID` to see why it paused. For an automatic pause, use the resume command it prints to keep the brief, schedule, and separate stop limits. A manual pause stays in effect until you resume the mission.
