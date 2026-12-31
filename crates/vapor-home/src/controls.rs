@@ -242,11 +242,12 @@ fn toggle(label: &str, on: bool, target: &str) -> [Piece; 2] {
 }
 
 pub(crate) const SETTINGS: &str = "open-settings";
+pub(crate) const SETTINGS_BUTTON: &str = " F4 Settings ";
 
 // [screen.foot] Preserve both wake controls when the pane is narrow.
 pub(crate) fn home(state: Wake, room: u16, settings: bool) -> Option<Line> {
     if settings {
-        for label in [" F4 Settings ", " Settings "] {
+        for label in [SETTINGS_BUTTON, " Settings "] {
             let Some(width) = room.checked_sub(label.len() as u16) else {
                 continue;
             };

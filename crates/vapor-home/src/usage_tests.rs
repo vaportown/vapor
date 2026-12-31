@@ -333,7 +333,7 @@ fn every_login_says_what_is_left_and_its_speed_or_why_nothing_can_use_it() {
      cla [71%] to Mon reset     <1%/h        1
      clc [0%] back Tue 11pm                 0
  Agy ant [87%] standby                       0
-  Add a login…    Settings"
+  Add a login…    F4 Settings"
     );
     // On a phone, the count and the reason a login can't work outlast the rate and the hour.
     let phone = text(&part.lines(&home, &tall(37, 10)));
@@ -348,7 +348,7 @@ fn every_login_says_what_is_left_and_its_speed_or_why_nothing_can_use_it() {
      cla [71%] to reset         1
      clc [0%] back Tue         0
  Agy ant [87%] standby          0
-  Add a login…    Settings"
+  Add a login…    F4 Settings"
     );
 }
 
@@ -410,7 +410,7 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
         (9, "alex, kim, sam, ana, 5h, ben, joe, mia, noa"),
         (
             10,
-            "alex, kim, sam, ana, 5h, ben, joe, mia, noa, Add a login…    Settings",
+            "alex, kim, sam, ana, 5h, ben, joe, mia, noa, Add a login…    F4 Settings",
         ),
     ] {
         assert_eq!(shown(&idle(), room), logins, "{room}");
@@ -426,7 +426,7 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
 
     // The last row has the highlight like the others, and Enter there shows the rest.
     let low = pane(4);
-    let all = "alex, >kim, sam, ana, 5h, ben, joe, mia, noa, , Add a login…    Settings";
+    let all = "alex, >kim, sam, ana, 5h, ben, joe, mia, noa, , Add a login…    F4 Settings";
     part.enter(From::Above, &home, &low);
     press(&mut part, &home, &low, &[Code::Down; 3]);
     assert_eq!(shown(&part, 4), "alex, ana, mia, >↓ 6 more");
@@ -477,7 +477,7 @@ fn a_low_pane_shows_the_logins_that_matter_most_and_how_many_more_there_are() {
     // Where only the row that adds a login has no room, it comes with the highlight.
     part.close();
     part.enter(From::Below, &home, &pane(9));
-    let last = "alex, kim, sam, ana, ben, joe, mia, noa, >Add a login…    Settings";
+    let last = "alex, kim, sam, ana, ben, joe, mia, noa, >Add a login…    F4 Settings";
     assert_eq!(shown(&part, 9), last);
     press(&mut part, &home, &pane(9), &[Code::Enter]);
     assert!(part.open());
@@ -984,6 +984,27 @@ fn a_missing_pace_leaves_the_combined_balance_visible() {
     assert!(!shown.contains("Codex needs"), "{shown}");
 }
 
+// [usage.line]
+#[test]
+fn home_footer_chart_names_the_combined_quota_above_the_login_rows() {
+    let home = metered();
+    let part = Usage::default();
+    assert_eq!(caption(&home, WORDS), "Quota · 3 clients");
+    assert_eq!(caption(&home, 22), "Quota left · 3 clients");
+    for width in [40, 52, 60] {
+        let shown = text(&part.lines(&home, &tall(width, 22)));
+        for label in [
+            "Weekly quota left",
+            "3 clients",
+            "tok/hr",
+            "tok/day",
+            "tok/wk",
+        ] {
+            assert!(shown.contains(label), "missing {label} at {width}\n{shown}");
+        }
+    }
+}
+
 // [usage.line] [usage.login]
 #[test]
 fn the_weekly_total_and_each_logins_own_pace_have_distinct_labels() {
@@ -1016,7 +1037,7 @@ fn the_weekly_total_and_each_logins_own_pace_have_distinct_labels() {
     assert!(heading(&part, &home, 130).contains(&own));
     let mut single = home.clone();
     single.usage.clients.drain(..2);
-    assert_eq!(caption(&single, WORDS), "Weekly quota left");
+    assert_eq!(caption(&single, WORDS), "Quota · Antigravity");
     for switch in [Setting::SwitchLogins, Setting::OtherClients] {
         set(&mut home, switch, false);
         part.changed(&home, &pane);
@@ -1046,14 +1067,11 @@ fn the_weekly_total_and_each_logins_own_pace_have_distinct_labels() {
     let panel = text(&part.lines(&mixed, &pane));
     assert!(panel.contains("Quota left · 2 clients"), "{panel}");
     assert!(!panel.contains("Weekly quota left"));
-    for (width, label) in [
-        (40, "Weekly · 2 clients"),
-        (60, "Weekly · 2 clients"),
-        (80, "Weekly quota left · 2 clients"),
-    ] {
+    for width in [40, 60, 80] {
         let narrow = text(&part.lines(&home, &tall(width, 22)));
-        assert!(narrow.contains(label), "{width} cells\n{narrow}");
-        assert!(narrow.contains("tok/day"), "{width} cells\n{narrow}");
+        for label in ["Weekly quota left", "2 clients", "tok/day"] {
+            assert!(narrow.contains(label), "{width} cells\n{narrow}");
+        }
     }
 }
 
@@ -1195,7 +1213,7 @@ fn the_words_beside_the_curve_never_end_in_the_middle() {
         );
         assert_eq!(
             shown(&home, cx(78)),
-            (format!("{narrow} / Weekly quota · 3 clients"), 4)
+            (format!("{narrow} / Quota left · 3 clients"), 4)
         );
         // With four rows in all, the curve keeps its own, and only a whole part stands above it.
         let four = Cx {
@@ -2288,7 +2306,7 @@ fn an_open_login_says_everything_about_it() {
      ● Fix the flaky upload test  Opus high   2m
      ? Add rate limits to the public API  Opus high   3m
 
-  Add a login…    Settings"
+  Add a login…    F4 Settings"
     );
     // Beside a preview, that says the rest, and the pane has room for what can be done.
     let beside = tall(48, 40);
@@ -2658,7 +2676,7 @@ fn the_last_row_adds_a_login_and_opens_the_settings() {
         let lines = text(&part.lines(home, &pane));
         lines.lines().last().unwrap().to_owned()
     };
-    assert_eq!(last(&part, &home), "> Add a login…    Settings");
+    assert_eq!(last(&part, &home), "> Add a login…    F4 Settings");
     press(&mut part, &home, &pane, &[Code::Enter]);
     let adding = text(&part.lines(&home, &pane));
     assert!(
@@ -2674,7 +2692,7 @@ fn the_last_row_adds_a_login_and_opens_the_settings() {
         part.reply_to(&add, HomeReply::Done, &home, &pane),
         Did::Done
     );
-    assert_eq!(last(&part, &home), "> Add a login…    Settings");
+    assert_eq!(last(&part, &home), "> Add a login…    F4 Settings");
 
     // An earlier daemon has no settings to show.
     home.settings = Settings::default();
@@ -2785,7 +2803,7 @@ fn the_settings_take_the_place_of_the_logins() {
             Piece::Text { text, tone, .. } if *tone == Tone::On => Some(text.clone()),
             _ => None,
         });
-        assert_eq!(on.as_deref(), Some(" Settings "));
+        assert_eq!(on.as_deref(), Some(" F4 Settings "));
     };
     assert_eq!(press(&mut part, &home, &pane, &[Code::Esc]), Did::Done);
     back(&part);
