@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use proptest::prelude::*;
 use vapor_core::landing::{
-    Bucket, CHECK_NAME_MAX, Check, Effect, LandingNow, LandingState, Line, LineFate,
+    Bucket, CHECK_NAME_MAX, Check, DRAFT, Effect, HELD, LandingNow, LandingState, Line, LineFate,
     MERGE_ATTEMPTS, NotifyKind, Observation, PrState, PrView, ReviewBlock, job_ref, judge_lines,
     landing_repository_url, next_poll_secs, required_set, sanitize_check_name, step,
     valid_base_ref, verify_step,
@@ -141,12 +141,28 @@ fn watched(state: &LandingState) -> bool {
     matches!(state.phase, LandingPhase::Checking | LandingPhase::Merging)
 }
 
+// [land.commit] A checks-only draft can report a pass. A hold blocks either watch.
+fn prerequisite(state: &LandingState, sha: &str) -> bool {
+    state.head_sha == sha
+        && state.phase == LandingPhase::Checking
+        && (state.detail == HELD || (state.detail == DRAFT && state.merge))
+}
+
 fn can_wait(state: &LandingState, known: &Answers, key: &str) -> bool {
     !state.phase.is_final()
         && (!state.notified(key)
             || match Line::parse(key) {
                 Some(Line::ChecksPassed { sha }) => {
                     sha == state.head_sha && state.phase == LandingPhase::Checking && !state.merge
+                }
+                Some(Line::Prerequisite { sha }) => {
+                    (prerequisite(state, sha) && (known.read_failed || !state.required_ready))
+                        || (state.head_sha == sha
+                            && state.phase == LandingPhase::Checking
+                            && (state.asks_for_action()
+                                || state.detail == vapor_core::landing::WORKFLOW_ACTION
+                                || state.detail == ReviewBlock::Required.detail()
+                                || state.detail == ReviewBlock::ChangesRequested.detail()))
                 }
                 // A lost queue entry can wait through another run of
                 // checks, a hold, or a failed read on the same commit.
@@ -184,6 +200,8 @@ fn can_wait(state: &LandingState, known: &Answers, key: &str) -> bool {
 #[derive(Clone, Default)]
 struct Answers {
     head: String,
+    /// The latest read failed to confirm the previous poll.
+    read_failed: bool,
     /// It held a workflow of the commit.
     held: bool,
     /// The branch had merge conflicts.
@@ -194,9 +212,15 @@ struct Answers {
 
 impl Answers {
     fn see(&mut self, seen: &Observation) {
+        if matches!(seen, Observation::ForgeError)
+            || matches!(seen, Observation::MergeConfirmed { head_sha } if head_sha.is_empty())
+        {
+            self.read_failed = true;
+        }
         let Observation::Poll { pr, .. } = seen else {
             return;
         };
+        self.read_failed = pr.head_sha.is_empty();
         if pr.head_sha.is_empty() {
             return;
         }
@@ -282,6 +306,16 @@ proptest! {
                     }
                     Effect::Notify { key, kind } => {
                         prop_assert!(keys.insert(key.clone()), "{} was sent twice", key);
+                        if *kind == NotifyKind::Prerequisite {
+                            let Observation::Poll { pr, .. } = &seen else {
+                                return Err(TestCaseError::fail("a prerequisite without a poll"));
+                            };
+                            prop_assert_eq!(queued, 0);
+                            prop_assert_eq!(Line::parse(key), Some(Line::Prerequisite { sha: &pr.head_sha }));
+                            prop_assert!(state.required_ready && prerequisite(&state, &pr.head_sha));
+                            prop_assert!(pr.review.is_none() && !pr.auto_merge && !pr.in_merge_queue);
+                            prop_assert!(pr.labels.iter().any(|l| l == "hold") || (pr.draft && before.merge));
+                        }
                         merged_messages += usize::from(*kind == NotifyKind::Merged);
                     }
                     Effect::Stop => stops += 1,
@@ -383,10 +417,10 @@ proptest! {
         }
     }
 
-    /// A merge is only ever queued on a poll where every member of that poll's
-    /// required set passed or was skipped.
+    /// [land.commit] A merge and a prerequisite notice both require every member
+    /// of that poll's required set to have passed or been skipped.
     #[test]
-    fn a_queued_merge_has_every_required_check_passed(run in arb_run()) {
+    fn a_merge_or_prerequisite_has_every_required_check_passed(run in arb_run()) {
         let mut now = 10_000u64;
         let mut state = LandingState::new("o/r", 84, "u", true, now);
         // The names the forge called required since the head last changed.
@@ -404,7 +438,9 @@ proptest! {
                 names.clear();
             }
             names.extend(required);
-            if effects.iter().any(|e| matches!(e, Effect::QueueMerge { .. })) {
+            if effects.iter().any(|e| matches!(e,
+                Effect::QueueMerge { .. } | Effect::Notify { kind: NotifyKind::Prerequisite, .. }
+            )) {
                 let list: Vec<String> = names.iter().cloned().collect();
                 let set = required_set(&checks, &list);
                 prop_assert!(!set.names.is_empty());
@@ -481,6 +517,10 @@ proptest! {
                                 prop_assert!(state.required_ready && !state.merge && !known.held);
                                 prop_assert!(!known.conflict);
                                 prop_assert!(matches!(state.detail.as_str(), "checks passed" | "draft"));
+                            }
+                            Some(Line::Prerequisite { sha }) => {
+                                prop_assert!(prerequisite(state, sha) && state.required_ready);
+                                prop_assert!(!known.read_failed && !known.held && !known.conflict);
                             }
                             Some(Line::Failed { sha }) => {
                                 prop_assert!(

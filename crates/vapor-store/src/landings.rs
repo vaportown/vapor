@@ -1640,6 +1640,20 @@ impl VaporStore {
                 {
                     return Ok((Queued::AlreadyQueued, Some(done)));
                 }
+                if put.source == "msg" && meta.expects_reply
+                    && meta.delivery_mode == MessageDeliveryMode::MainTurn
+                    && meta.reply_to_id.is_none()
+                    && let Some(sender) = meta.from_session.as_deref()
+                    && sender != put.wrapper_session
+                    && message_id.starts_with("msg/")
+                    && vapor_proto::valid_peer_message_id(&message_id)
+                    && message_id.split('/').nth(1) == meta.correlation_id.as_deref()
+                {
+                    conn.execute_cached(
+                        "INSERT INTO peer_waits(message,sender,created) VALUES(?1,?2,?3)",
+                        &[message_id.as_str().into(), sender.into(), now.into()],
+                    )?;
+                }
             }
             let result = if added > 0 { Queued::Queued } else { Queued::AlreadyQueued };
             Ok((result, None))
@@ -1710,6 +1724,24 @@ impl VaporStore {
             &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>,
         ) -> Result<InboxPlan, String>,
     {
+        self.inbox_claim_or_warn(wrapper_session, now, None, plan)
+    }
+
+    /// Offer a warning only when this poll could accept a main turn and
+    /// nothing else needs it. Use the same transaction and claim limit.
+    pub fn inbox_claim_or_warn<F>(
+        &self,
+        wrapper_session: &str,
+        now: u64,
+        sender: Option<crate::peers::Sender<'_>>,
+        plan: F,
+    ) -> Result<Option<InboxMessage>, String>
+    where
+        F: FnOnce(
+            &[InboxRow],
+            &mut dyn FnMut(&str) -> Result<Option<LandingRow>, String>,
+        ) -> Result<InboxPlan, String>,
+    {
         self.write_tx(|conn| {
             conn.execute(
                 "UPDATE session_inbox SET state = 'queued', carrier = NULL \
@@ -1741,9 +1773,6 @@ impl VaporStore {
                 .iter()
                 .map(inbox_row)
                 .collect();
-            if waiting.is_empty() {
-                return Ok(None);
-            }
             // What a mission that waits has for its workers stays queued under its key. Other
             // senders can still reach the wrapper.
             let mut withheld = std::collections::BTreeSet::new();
@@ -1802,7 +1831,10 @@ impl VaporStore {
                 )?;
             }
             let Some(claim) = decided.claim else {
-                return Ok(None);
+                return match sender {
+                    Some(sender) => sender.unclaimed(conn, wrapper_session, now),
+                    None => Ok(None),
+                };
             };
             if withheld.contains(&claim.id) || claim.carries.iter().any(|id| withheld.contains(id))
             {
@@ -2099,6 +2131,155 @@ mod tests {
             wrapper_session: "wrapper-1",
             text,
             source: "landing",
+        }
+    }
+
+    fn warn_sender(db: &VaporStore, now: u64) -> Option<InboxMessage> {
+        let sender = crate::peers::Sender {
+            record: "author-task",
+            line: str::to_owned,
+        };
+        db.inbox_claim_or_warn("author", now, Some(sender), |_, _| Ok(InboxPlan::default()))
+            .unwrap()
+    }
+
+    fn question(db: &VaporStore, id: &str, meta: InboxMessageMeta) {
+        db.inbox_put_peer(
+            &InboxPut {
+                source: "msg",
+                ..put(id, "Private question")
+            },
+            &meta,
+            None,
+            100,
+        )
+        .unwrap();
+    }
+
+    // [sessions.open] An older host could reset the sender without
+    // closing its address. Upgrading must never revive such a question.
+    #[test]
+    fn unclaimed_warning_does_not_backfill_old_questions() {
+        let db = VaporStore::open_in_memory(HOST).unwrap();
+        let id = "msg/previous/7";
+        let put = InboxPut {
+            source: "msg",
+            ..put(id, "Previous conversation")
+        };
+        assert!(db.inbox_put(&put, 100).unwrap());
+        db.write_tx(|conn| {
+            crate::shepherd::put_inbox_meta(
+                conn,
+                id,
+                &InboxMessageMeta {
+                    from_session: Some("author".into()),
+                    correlation_id: Some("previous".into()),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+                100,
+            )
+        })
+        .unwrap();
+        assert!(warn_sender(&db, 1900).is_none());
+    }
+
+    // [sessions.open]
+    #[test]
+    fn unclaimed_warning_survives_restart_and_a_lost_response_spends_it_once() {
+        let dir = crate::TestDir::new("peer-delay");
+        let path = dir.join("vapor.db");
+        let open = || VaporStore::open(&path, HOST).unwrap();
+        let db = open();
+        let id = "msg/question/1";
+        let ask = |name: &str| InboxMessageMeta {
+            from_session: Some("author".into()),
+            correlation_id: Some(name.into()),
+            expects_reply: true,
+            ..Default::default()
+        };
+        question(&db, "msg/bad;id/1", ask("bad;id"));
+        question(
+            &db,
+            "msg/info/2",
+            InboxMessageMeta {
+                expects_reply: false,
+                ..ask("info")
+            },
+        );
+        question(
+            &db,
+            "msg/btw/3",
+            InboxMessageMeta {
+                delivery_mode: MessageDeliveryMode::BtwSideChat,
+                ..ask("btw")
+            },
+        );
+        question(&db, id, ask("question"));
+        const DUE: u64 = 100 + 30 * 60;
+        assert!(warn_sender(&db, DUE - 1).is_none());
+        drop(db);
+        let db = open();
+        let notice = warn_sender(&db, DUE).unwrap();
+        assert_eq!(notice.text, id);
+        assert!(warn_sender(&db, DUE).is_none());
+        drop(db);
+        let db = open();
+        assert!(warn_sender(&db, DUE + INBOX_CLAIM_SECS).is_none());
+        assert!(
+            db.inbox_claim("author", DUE + INBOX_CLAIM_SECS + 1)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.inbox("author-task").unwrap().len(), 1);
+    }
+
+    // [sessions.open]
+    #[test]
+    fn unclaimed_warning_stops_on_reset_reply_or_first_claim() {
+        for action in ["author", "wrapper-1", "reply", "claim"] {
+            let db = VaporStore::open_in_memory(HOST).unwrap();
+            let id = "msg/q/1";
+            question(
+                &db,
+                id,
+                InboxMessageMeta {
+                    from_session: Some("author".into()),
+                    correlation_id: Some("q".into()),
+                    expects_reply: true,
+                    ..Default::default()
+                },
+            );
+            match action {
+                "claim" => {
+                    assert!(db.inbox_claim("wrapper-1", 101).unwrap().is_some());
+                    db.inbox_claim_message("wrapper-1", 101 + INBOX_CLAIM_SECS, |_, _| {
+                        Ok(InboxPlan::default())
+                    })
+                    .unwrap();
+                }
+                "reply" => {
+                    db.inbox_put_with_meta(
+                        &InboxPut {
+                            source: "reply",
+                            session: "author-task",
+                            wrapper_session: "author",
+                            id: "reply/q/2",
+                            text: "Answered",
+                        },
+                        Some(&InboxMessageMeta {
+                            reply_to_id: Some(id.into()),
+                            ..Default::default()
+                        }),
+                        101,
+                    )
+                    .unwrap();
+                }
+                wrapper => {
+                    db.inbox_reset(wrapper, None, 101).unwrap();
+                }
+            }
+            assert!(warn_sender(&db, 1900).is_none(), "{action}");
         }
     }
 

@@ -855,6 +855,52 @@ fn a_paused_mission_waits_and_an_archived_one_takes_its_questions_back() {
     assert_eq!(reopened.check_at, Some(NOW + 60 + FIRST_CHECK_SECS));
 }
 
+// [missions.stop] A question sent before a pause cannot start another turn.
+#[test]
+fn a_paused_worker_waits_for_resume_before_an_unclaimed_notice() {
+    let db = store();
+    let mission = start(&db, "worker");
+    db.upsert_task(&session(&mission.id, Role::Worker, "author"))
+        .unwrap();
+    let mut active = step(&mission);
+    active.manager = r#"{"workers":[{"session":"author","stage":"open"}]}"#.into();
+    assert!(db.step_mission(HOST, &active, NOW).unwrap());
+    db.inbox_put_peer(
+        &crate::landings::InboxPut {
+            id: "msg/check/7",
+            session: "reviewer",
+            wrapper_session: "other",
+            text: "Review the commit?",
+            source: "msg",
+        },
+        &crate::shepherd::InboxMessageMeta {
+            from_session: Some("writer".into()),
+            correlation_id: Some("check".into()),
+            expects_reply: true,
+            ..Default::default()
+        },
+        None,
+        NOW,
+    )
+    .unwrap();
+    let claim = || {
+        let sender = crate::peers::Sender {
+            record: "author",
+            line: str::to_owned,
+        };
+        db.inbox_claim_or_warn("writer", NOW + 1800, Some(sender), |_, _| {
+            Ok(Default::default())
+        })
+        .unwrap()
+    };
+    db.set_mission(HOST, &mission.id, MissionAct::Pause, NOW + 1)
+        .unwrap();
+    assert!(claim().is_none());
+    db.set_mission(HOST, &mission.id, MissionAct::Resume, NOW + 1800)
+        .unwrap();
+    assert_eq!(claim().unwrap().text, "msg/check/7");
+}
+
 // [missions.stop]
 #[test]
 fn a_pause_holds_only_the_missions_message_until_resume() {

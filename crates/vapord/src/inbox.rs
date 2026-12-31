@@ -86,6 +86,13 @@ fn sender(key: &str) -> &str {
     sender
 }
 
+pub(crate) fn unclaimed_line(id: &str) -> String {
+    format!(
+        "The recipient has not claimed your message after 30 minutes. Check `vapor msg status {id}`. \
+         Verify who is handling the work before waiting again. Do not resend."
+    )
+}
+
 /// Refuse the whole line if it cannot be typed with its prefix.
 pub(crate) fn validate_exact_inline_line(
     raw: &str,
@@ -628,22 +635,28 @@ impl DaemonState {
         let db = self.vapor_store()?;
         // Decide by the client that the session has now. A wrapper from an earlier version says
         // that Claude Code takes side questions. Limits follow the prefix that will be typed.
-        let client = self
-            .live_wrapper_task(wrapper_session)
-            .map(|task| task.provider);
+        let task = self.live_wrapper_task(wrapper_session);
+        let client = task.as_ref().map(|task| task.provider);
         let effective_mode = |id: &str, mode| mode_in_session(id, mode, client, supports_btw);
         let uncounted = crate::missions::uncounted(self, &db, wrapper_session);
-        let assignments = if !uncounted
-            && can_deliver(MessageDeliveryMode::MainTurn, readiness, supports_btw)
-                != DeliveryDecision::Defer
-            && db.work_waiting().unwrap_or(false)
-        {
+        let main = can_deliver(MessageDeliveryMode::MainTurn, readiness, supports_btw)
+            != DeliveryDecision::Defer;
+        let assignments = if !uncounted && main && db.work_waiting().unwrap_or(false) {
             crate::work::delivery::offers(self, &db, wrapper_session)
         } else {
             Vec::new()
         };
+        let sender = task.as_ref().filter(|_| main && !uncounted);
+        let delivery = sender.and_then(|task| self.admit_delivery(&task.id, Some(wrapper_session)));
+        let warn = sender
+            .filter(|_| delivery.is_some())
+            .map(|task| vapor_store::peers::Sender {
+                record: &task.id,
+                line: unclaimed_line,
+            });
+        let now = Self::now_secs();
         let claimed = db
-            .inbox_claim_message(wrapper_session, Self::now_secs(), |waiting, landing| {
+            .inbox_claim_or_warn(wrapper_session, now, warn, |waiting, landing| {
                 // A queue and its wrappers can both outlive an upgrade. Older
                 // wrappers type a prefix of an oversized line. Refuse it here
                 // and let the next deliverable message through in this poll.
