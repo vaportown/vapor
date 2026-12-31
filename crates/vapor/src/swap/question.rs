@@ -14,7 +14,8 @@ use vapor_notify::{
 use vapor_vt::{
     FolderStep,
     question::{
-        Control, Kind, Question, Recovery, Submit, echo_fits, read_live_question, read_question,
+        Control, Kind, Question, Recovery, Submit, echo_fits, queue_label, read_live_question,
+        read_question,
     },
 };
 
@@ -157,7 +158,16 @@ impl Questions {
             let secret = hides(&form.original) || hides(&rows.concat()) || hides(&rows.join(" "));
             return (form.valid() && !secret).then_some(form);
         }
-        if hides(&form.original) {
+        if panel.kind == Kind::Queue {
+            // The verified count can still open the editor when the
+            // announcement itself must stay in the pane.
+            if !form.valid()
+                || hides(&form.original)
+                || (panel.body != form.original && hides(&panel.body))
+            {
+                form.original = queue_label(panel.pending?);
+            }
+        } else if hides(&form.original) {
             form.original = "Hidden because this question may contain a secret.".into();
             form.input = Input::Preview;
         }
@@ -279,13 +289,24 @@ impl Questions {
                 None
             }
         });
-        let current = current.filter(|q| self.permits(pty.started, q));
+        let mut current = current.filter(|q| self.permits(pty.started, q));
         let Some(live) = self.live.as_mut() else {
             if let Some(panel) = current {
                 self.show(link, owner, panel);
             }
             return;
         };
+        // Codex prints the announcement once. Progress scrolls it away
+        // while the same queue remains pinned. The owner check above
+        // retires it on input, a resize, or a replacement client.
+        if let Some(panel) = &mut current
+            && panel.kind == Kind::Queue
+            && live.panel.kind == Kind::Queue
+            && panel.pending == live.panel.pending
+            && panel.body.is_empty()
+        {
+            panel.clone_from(&live.panel);
+        }
         let epoch = pty.screen.screen_epoch();
         let quiet = pty.last_change.elapsed() >= APPROVAL_REDRAW_SETTLE;
         if let Phase::Recovering(before) = live.phase {

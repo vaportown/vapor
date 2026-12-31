@@ -885,6 +885,99 @@ pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Questio
     read_inner(provider, lines, None)
 }
 
+/// The queue can still open the editor when a preview is unavailable.
+#[must_use]
+pub fn queue_label(count: u32) -> String {
+    if count == 1 {
+        "1 question waiting in Codex".to_owned()
+    } else {
+        format!("{count} questions waiting in Codex")
+    }
+}
+
+// [queue.first] Only a complete group immediately before the working
+// row or queue can supply titles. Keep an empty body for a missing
+// announcement. A conflicting one must replace even a same-size queue.
+fn queued_panel(lines: &[String], count: u32) -> Question {
+    let mut panel = Question {
+        original: queue_label(count),
+        body: String::new(),
+        private: Vec::new(),
+        control: Control::Reveal,
+        kind: Kind::Queue,
+        pending: Some(count),
+        drawn_choice: false,
+        submit: Submit::Enter,
+    };
+    let rows = &lines[lines.len().saturating_sub(MAX_ROWS)..];
+    let start = rows
+        .iter()
+        .rposition(|s| !s.trim().is_empty() && !s.starts_with("  ") && !s.starts_with("? "))
+        .map_or(0, |i| i + 1);
+    let Some(offset) = rows[start..].iter().position(|s| s.starts_with("? ")) else {
+        return panel;
+    };
+    let first = start + offset;
+    if let Some(titles) = queued_titles(rows, first, count) {
+        // A wrap can split a word or fall between words. Check both
+        // readings for secrets before showing the spaced one in Home.
+        panel.original = titles.replace("\n  ", " ");
+        panel.body = titles.replace("\n  ", "");
+    } else {
+        panel.body.clone_from(&panel.original);
+    }
+    panel
+}
+
+// Codex prints each question at the margin, followed by optional
+// indented bullets. The bullets are not controls.
+fn queued_titles(rows: &[String], first: usize, count: u32) -> Option<String> {
+    let mut titles: Vec<String> = Vec::new();
+    let mut blank = first == 0 || rows[first - 1].trim().is_empty();
+    let mut options = false;
+    let mut bytes = 0;
+    for row in &rows[first..] {
+        bytes += row.len();
+        if bytes > MAX_BYTES || !safe(row) {
+            return None;
+        }
+        let row = row.trim_end();
+        if row.is_empty() {
+            blank = true;
+            continue;
+        }
+        if let Some(title) = row.strip_prefix("? ") {
+            if !blank || title.starts_with(' ') {
+                return None;
+            }
+            titles.push(title.to_owned());
+            options = false;
+        } else if row.starts_with("  • ") {
+            if !blank && !options {
+                return None;
+            }
+            options = true;
+        } else if blank {
+            return None;
+        } else if options {
+            row.strip_prefix("    ")?;
+        } else {
+            row.strip_prefix("  ").filter(|s| !s.starts_with(' '))?;
+            let title = titles.last_mut()?;
+            title.push('\n');
+            title.push_str(row);
+        }
+        blank = false;
+    }
+    if titles.len() != count as usize {
+        return None;
+    }
+    match count {
+        1 => titles.pop(),
+        _ => Some(format!("{count} questions\n• {}", titles.join("\n• "))),
+    }
+}
+
 fn read_inner(
     provider: ProviderKind,
     lines: &[String],
@@ -909,22 +1002,8 @@ fn read_inner(
             }
             return Some(q);
         }
-        if let Some(count) = codex_screen::queued_count(lines) {
-            let label = if count == 1 {
-                "1 question".to_owned()
-            } else {
-                format!("{count} questions")
-            };
-            return Some(Question {
-                original: format!("Queued follow-up inputs\n{label}"),
-                body: label,
-                private: Vec::new(),
-                control: Control::Reveal,
-                kind: Kind::Queue,
-                pending: Some(count),
-                drawn_choice: false,
-                submit: Submit::Enter,
-            });
+        if let Some((count, above)) = codex_screen::queued_input(lines) {
+            return Some(queued_panel(above, count));
         }
     }
     read_panel(provider, lines, screen)

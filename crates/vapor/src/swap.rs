@@ -3971,7 +3971,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         restore: Option<Box<vapor_providers::rex_recovery::Checkpoint>>,
         continuation: Option<mpsc::Receiver<SessionPolicy>>,
     ) -> Self {
-        self.rex_recovery = enabled;
+        // [missions.recover] The manager reopens chats and workers. Rex
+        // cannot claim their checkpoints, even after a wrapper handover.
+        self.rex_recovery = enabled && !self.config.mission;
         self.restore = restore;
         self.continuation = continuation;
         self
@@ -4384,6 +4386,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             active.codex_start = codex_start::Startup::watch();
         }
         active.show_launch_notice(&mut host_out);
+        if self.config.mission && handover.is_some() {
+            crate::rex::recovery::Recorder::withdraw_mission(
+                &self.config.session_id,
+                &mut host_out,
+            );
+        }
         let mut recovery = self
             .rex_recovery
             .then(|| crate::rex::recovery::Recorder::start(&self.config, self.restore.as_deref()))

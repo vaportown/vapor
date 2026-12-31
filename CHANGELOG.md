@@ -7,10 +7,12 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Open Settings with F4.** Home shows a single Settings button beside Add a login. When that row is out of view, look in the footer.
 - **See what the Usage chart measures.** The curve forecasts how much quota your eligible logins have left together. The model, effort, and login for your next prompt stay above the draft. Press Tab to see the full model name.
 - **Answer an agent in the same pane.** Press Ctrl+Q or click the question at the bottom of the pane. You can also answer in Needs you. Answering in either place closes the question in both.
-- **Check a handoff that has gone quiet.** If a message that expects a reply waits 30 minutes for another session to claim it, Vapor can alert the sender. Run `vapor msg status MESSAGE_ID` to check delivery.
+- **Read queued Codex questions in Needs you.** While Codex works, Vapor shows the questions together when it can read the whole group. Otherwise, it shows the count. Choose Show question to answer.
+- **Let the manager recover a mission after Rex restarts.** The manager reopens the sessions it needs. Vapor closes a failed worker's pane when it can confirm that it opened the pane in that group and the program has ended.
+- **Check an unclaimed handoff.** Send the message with `--mode main --expect-reply`. If nobody claims it within 30 minutes, Vapor can alert the sender. Run `vapor msg status MESSAGE_ID` to check delivery.
 - **See why a passing pull request is waiting.** `vapor land` can name the draft, hold, or review that still blocks the merge.
 - **Keep pending input when work resumes.** Vapor checks follow-ups against the request you sent and waits while you are typing.
-- **Keep your Claude login when you sign in again.** Vapor recognizes older login folders and opens the matching browser profile when a reset needs you.
+- **Sign in to the right Claude profile.** Choose Open Claude in the reset warning to open the matching Vapor Browser profile. After signing in, open the login in Usage and choose Read again.
 - **Preview merged worktrees you can reclaim.** From your main checkout, run `vapor shepherd reclaim --worktrees --dry-run` in your own terminal. The preview lists eligible copies and their estimated sizes. It leaves the files in place.
 
 ## 0.8.25 (prerelease)

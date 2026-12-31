@@ -90,16 +90,148 @@ fn real_claude_ask_has_labels_and_descriptions_but_exit_plan_has_no_keys() {
     assert!(read_question(ProviderKind::ClaudeCode, &screen.visible_lines()).is_none());
 }
 
+// [queue.first] The client shows a count above its editor. The queue
+// heading and any nearby draft are not part of the question.
 #[test]
 fn collapsed_queue_preserves_count_but_has_no_answers() {
     let text = "• Working (4s · esc to interrupt)\n• Queued follow-up inputs\n  ? 12 questions\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6.3-Astra persistent · ~";
     let panel = read(text).unwrap();
-    assert!(panel.original.contains("12 questions"));
+    assert_eq!(panel.original, "12 questions waiting in Codex");
     assert!(panel.control == Control::Reveal);
+    let single = text.replace("12 questions", "1 question");
+    assert_eq!(
+        read(&single).unwrap().original,
+        "1 question waiting in Codex"
+    );
     assert!(read(&text.replace("12 questions", "2 question")).is_none());
 }
 
+fn collapsed(announcement: &str, count: &str) -> String {
+    format!(
+        "› Check the build\n\n{announcement}\n\n• Working (11s • esc to interrupt)\n\n\
+         • Queued follow-up inputs\n  ? {count}\n    ⇧← to answer\n\n› unsent draft\n\n  GPT-6.3 Astra persistent · ~/demo"
+    )
+}
+
+// [queue.first] Codex 0.180 prints the questions once above the working
+// row. A changing countdown beside the count leaves the same offer.
+#[test]
+fn a_live_queue_shows_the_questions_without_opening_the_editor() {
+    let one = "? Which build should we test?\n\n  • Desktop\n  • Phone";
+    let panel = read(&collapsed(one, "1 question")).unwrap();
+    assert_eq!(panel.original, "Which build should we test?");
+    assert!(panel.control == Control::Reveal);
+    for seconds in 1..=20 {
+        let count = format!("1 question · {seconds}s");
+        assert!(
+            read(&collapsed(one, &count)).as_ref() == Some(&panel),
+            "{count}"
+        );
+    }
+    let group = "? Which build should we try\n  first?\n\n  • Desktop with\n    shadows\n\n  • Phone\n\n? Which branch?";
+    let panel = read(&collapsed(group, "2 questions · 19s")).unwrap();
+    assert_eq!(
+        panel.original,
+        "2 questions\n• Which build should we try first?\n• Which branch?"
+    );
+    assert!(panel.control == Control::Reveal);
+    assert_eq!(panel.pending, Some(2));
+}
+
+// [queue.unsure] Never fish a question out of a draft, ordinary history,
+// an option, or the tail of a group with an inconsistent count.
+#[test]
+fn an_uncertain_queue_keeps_only_the_count() {
+    for text in [
+        "? Old question?\n\n• Later output",
+        "› ? draft",
+        "  ? indented",
+        "? One?\n\n? Two?",
+        "? One?\n\n  private text",
+        "? One?\n\n  • Desktop\n  unrelated note",
+        "? Which \u{202e}build?",
+        "? Which\n  build\u{0007}?",
+        "? ",
+    ] {
+        let panel = read(&collapsed(text, "1 question")).unwrap();
+        assert_eq!(panel.original, "1 question waiting in Codex", "{text}");
+        assert!(panel.control == Control::Reveal);
+    }
+    for suffix in [
+        " · 1m",
+        " · 01s",
+        " · -1s",
+        " · 3s more",
+        " · 2s · 1s",
+        " · s",
+    ] {
+        assert!(read(&collapsed("? Which?", &format!("1 question{suffix}"))).is_none());
+    }
+}
+
+// [queue.first] Codex 0.180 can omit the infinity sign in the status
+// row. At 40 columns only the number of warnings fits on the right.
+#[test]
+fn a_finished_persistent_footer_keeps_the_live_queue() {
+    let panel = |hint: &str| {
+        let text = format!(
+            "• Working (4s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\
+             ────────────────────────────────────────\n› Ask Codex to do anything\n\
+             ────────────────────────────────────────\n  GPT-6.3 Astra persistent · ~/demo\n  {hint}"
+        );
+        read(&text)
+    };
+    for hint in [
+        "← for agents   ∞  Persistent (0s)",
+        "← for agents    Persistent (0s) | ⚠ 1",
+        "← for agents   Persistent (1m 02s) | ⚠ 1 warning · f2 to view",
+        "← for agents | ? for shortcuts     Persistent (0s) | ⚠ 2 warnings · f2 to view",
+        "← for agents | ? for shortcuts     Persistent (2s)",
+    ] {
+        let queue = panel(hint).unwrap_or_else(|| panic!("missed {hint}"));
+        assert_eq!(queue.pending, Some(1));
+        assert!(queue.control == Control::Reveal);
+        assert!(panel(&format!("{hint} | enter to confirm")).is_none());
+    }
+    for hint in [
+        "← for agents    Persistent (confirm) | ⚠ 1",
+        "← for agents    Persistent (1s) | ⚠ words",
+        "← for agents    Persistent (1s) | ⚠ 1 approval",
+        "Other words    Persistent (1s)",
+    ] {
+        assert!(panel(hint).is_none(), "{hint}");
+    }
+}
+
 proptest::proptest! {
+    // [queue.first] Split the live title, options, timer, and draft at
+    // arbitrary byte boundaries, including in the middle of the shortcut.
+    #[test]
+    fn queue_text_is_independent_of_drafts_and_packet_boundaries(
+        word in "[a-zA-Z]{1,16}",
+        draft in "[a-zA-Z0-9 ?]{1,24}",
+        choices in 0..5usize,
+        seconds in 1..=20u8,
+        chunk in 1usize..80,
+    ) {
+        let mut text = format!("? Which version of\n  {word}?");
+        for n in 0..choices {
+            text.push_str(&format!("\n\n  • Version {n}\n    continued"));
+        }
+        let bytes = collapsed(&text, &format!("1 question · {seconds}s"))
+            .replace("unsent draft", &format!("draft {draft}"))
+            .replace('\n', "\r\n");
+        let mut screen = VtScreen::new(40, 80, 0);
+        for part in bytes.as_bytes().chunks(chunk) {
+            screen.feed(part);
+        }
+        let panel = vapor_vt::question::read_live_question(
+            ProviderKind::Codex, &screen, &screen.visible_lines()
+        ).unwrap();
+        proptest::prop_assert_eq!(panel.original, format!("Which version of {word}?"));
+        proptest::prop_assert!(panel.control == Control::Reveal);
+    }
+
     #[test]
     fn a_free_text_draft_cannot_supply_choices(n in 1..=99u8, value in "[a-zA-Z 0-9]{1,80}") {
         let editor = format!("Question 1/1 (1 unanswered)\nWhich one?\n› {n}. {value}\nenter to submit answer | esc to interrupt");

@@ -262,7 +262,20 @@ fn persistent_badge(text: &str) -> bool {
 /// Require the model above a lone side control or badge, since a continuation
 /// of the draft can contain the same words while the footer is being drawn.
 fn hint_footer(text: &str, after_model: bool) -> bool {
-    let keys = if let Some(at) = text.find(['∞', '⚠']) {
+    // Codex 0.180 also draws the clock without ∞, padded to the
+    // right of the shortcuts. Still check both parts of the row.
+    if after_model && text.starts_with("Persistent") {
+        return badge_and_warnings(text);
+    }
+    let keys = if after_model
+        && !text.contains('∞')
+        && let Some((keys, _)) = text.split_once("  Persistent")
+    {
+        if !badge_and_warnings(text[keys.len()..].trim_start()) {
+            return false;
+        }
+        keys.trim_end()
+    } else if let Some(at) = text.find(['∞', '⚠']) {
         let (left, status) = text.split_at(at);
         let badge = status.strip_prefix("∞ ");
         if !badge.map_or_else(|| warning_footer(status), badge_and_warnings) {
@@ -307,11 +320,15 @@ fn badge_and_warnings(text: &str) -> bool {
     let Some((badge, _)) = text.split_once('⚠') else {
         return persistent_badge(text);
     };
+    let warning = &text[badge.len()..];
     badge
         .trim_end()
         .strip_suffix(is_hint_separator)
         .is_some_and(persistent_badge)
-        && warning_footer(&text[badge.len()..])
+        && (warning_footer(warning)
+            || warning.strip_prefix("⚠ ").is_some_and(|n| {
+                !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+            }))
 }
 
 /// A row the client draws under its editor that takes no answer.
@@ -1231,14 +1248,18 @@ pub fn codex_holds_messages(lines: &[String]) -> bool {
     editor(lines).is_some_and(|editor| holds_above(lines, editor.row, ""))
 }
 
+struct Queue {
+    editor: usize,
+    heading: usize,
+    count: u32,
+}
+
 /// Require all three adjacent rows in their live position. A status update or
 /// later turn below the shortcut puts the old queue back in history.
-fn question_above(lines: &[String], editor: usize) -> bool {
-    let Some(end) = history_bottom(lines, editor) else {
-        return false;
-    };
+fn question_above(lines: &[String], editor: usize) -> Option<Queue> {
+    let end = history_bottom(lines, editor)?;
     if end < 2 || lines[end - 2].trim_end() != "• Queued follow-up inputs" {
-        return false;
+        return None;
     }
     // The bullet gutter can be two or three cells wide. The shortcut
     // belongs to the count immediately above it, one level deeper.
@@ -1250,23 +1271,36 @@ fn question_above(lines: &[String], editor: usize) -> bool {
         || shortcut.get(indent..) != Some("  ⇧← to answer")
         || !shortcut.starts_with(&count_row[..indent])
     {
-        return false;
+        return None;
     }
-    let Some((count, noun)) = count_text
-        .strip_prefix("? ")
-        .and_then(|text| text.split_once(' '))
-    else {
-        return false;
-    };
-    match noun {
-        "question" => count == "1",
-        "questions" => {
-            !count.starts_with('0')
-                && count.bytes().all(|b| b.is_ascii_digit())
-                && count.parse::<u32>().is_ok_and(|n| n > 1)
+    let (count, noun) = count_text.strip_prefix("? ")?.split_once(' ')?;
+    if count.starts_with('0') || !count.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let count = count.parse::<u32>().ok()?;
+    // Codex counts down the last seconds, then leaves the questions
+    // open. A tick changes neither the count nor the offered action.
+    let noun = if let Some((noun, timer)) = noun.split_once(" · ") {
+        let seconds = timer.strip_suffix('s')?;
+        if !matches!(
+            seconds.as_bytes(),
+            [b'1'..=b'9'] | [b'1'..=b'9', b'0'..=b'9']
+        ) {
+            return None;
         }
-        _ => false,
+        noun
+    } else {
+        noun
+    };
+    let expected = if count == 1 { "question" } else { "questions" };
+    if noun != expected {
+        return None;
     }
+    Some(Queue {
+        editor,
+        heading: end - 2,
+        count,
+    })
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1275,18 +1309,27 @@ pub(crate) enum QueuedQuestion {
     Working,
 }
 
-pub(crate) fn queued_count(lines: &[String]) -> Option<u32> {
-    queued_question(lines)?;
-    let end = history_bottom(lines, editor(lines)?.row)?;
-    lines
-        .get(end.checked_sub(1)?)?
-        .split_whitespace()
-        .nth(1)?
-        .parse()
-        .ok()
+/// The count and the rows just before the queue, outside the editor.
+pub(crate) fn queued_input(lines: &[String]) -> Option<(u32, &[String])> {
+    let Queue { count, heading, .. } = queue(lines)?;
+    let above = &lines[..heading];
+    let rows = match above.iter().rposition(|row| !is_blank(row)) {
+        Some(i) if working_marker(&above[i]) => &above[..i],
+        _ => above,
+    };
+    Some((count, rows))
 }
 
 pub(crate) fn queued_question(lines: &[String]) -> Option<QueuedQuestion> {
+    let queue = queue(lines)?;
+    Some(if working_above(lines, queue.editor) {
+        QueuedQuestion::Working
+    } else {
+        QueuedQuestion::Idle
+    })
+}
+
+fn queue(lines: &[String]) -> Option<Queue> {
     if !lines
         .iter()
         .rev()
@@ -1295,14 +1338,7 @@ pub(crate) fn queued_question(lines: &[String]) -> Option<QueuedQuestion> {
     {
         return None;
     }
-    let row = editor(lines)?.row;
-    question_above(lines, row).then(|| {
-        if working_above(lines, row) {
-            QueuedQuestion::Working
-        } else {
-            QueuedQuestion::Idle
-        }
-    })
+    question_above(lines, editor(lines)?.row)
 }
 
 /// `    ▸ Ran …` or `    ▸ N tool calls · Ran …`: Codex appends a collapsed command summary
@@ -1505,7 +1541,10 @@ const DIALOG_LABELS: [&str; 8] = [
 /// not ready for a prompt: the keyboard may belong to the dialog.
 fn dialog_above(lines: &[String], editor: usize) -> bool {
     // A question alongside a running turn does not own the keyboard.
-    if editor < lines.len() && question_above(lines, editor) && !working_above(lines, editor) {
+    if editor < lines.len()
+        && question_above(lines, editor).is_some()
+        && !working_above(lines, editor)
+    {
         return true;
     }
     // The rows within reach of the editor, nearest first, rules not counted.
