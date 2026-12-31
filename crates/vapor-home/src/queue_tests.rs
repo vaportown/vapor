@@ -312,7 +312,7 @@ fn wrapped_choices_wait_for_the_reader_and_leave_its_review_guard_intact() {
     let mut queue = entered(&home);
     press_in(&mut queue, &home, &[Code::Enter], &pane);
     press_in(&mut queue, &home, &[Code::Down], &pane);
-    assert!(queue.page.unwrap().0 < 45);
+    assert!(matches!(queue.page, Some(PageFocus::Row(0..45, _))));
     assert_eq!(queue.on, None);
     press_in(&mut queue, &home, &[Code::PageDown; 3], &pane);
     assert_eq!(press_in(&mut queue, &home, &[Code::Down], &pane), Did::Done);
@@ -321,7 +321,7 @@ fn wrapped_choices_wait_for_the_reader_and_leave_its_review_guard_intact() {
         press_in(&mut queue, &home, &[Code::Enter], &pane),
         say("Read these rows first.")
     );
-    assert_eq!(queue.page.unwrap().0, 0);
+    assert!(matches!(queue.page, Some(PageFocus::Row(0, _))));
 }
 
 /// A long question from a mission manager, and a short request after it. Beside a preview, its
@@ -982,7 +982,7 @@ fn a_long_request_is_read_to_its_end_before_enter_can_answer() {
             foot.contains("61 lines") && foot.contains("Esc back"),
             "{foot}"
         );
-        assert_eq!(queue.page.unwrap().0, at);
+        assert!(matches!(queue.page, Some(PageFocus::Row(row, _)) if row == at));
         press(&mut queue, &home, &[Code::Down]);
         read(&mut queue, &home, &cx(WIDE));
     }
@@ -5044,6 +5044,206 @@ fn mission_lifecycle_notices_render_and_answer_at_narrow_and_wide_sizes() {
             given: Given::One("0".into()),
         }))
     );
+}
+
+// [queue.show-all] [screen.tap]
+#[test]
+fn down_from_the_choices_above_a_page_returns_to_its_text() {
+    for lines in [8, 80] {
+        let request = Need {
+            text: (0..lines).map(|i| format!("step-{i}\n")).collect(),
+            reply: Reply::Several {
+                answers: answers(&[("0", "Docs"), ("1", "Tests")]),
+            },
+            ..store()
+        };
+        let home = home([request]);
+        let mut queue = entered(&home);
+        press(&mut queue, &home, &[Code::Enter]);
+        if lines == 8 {
+            // The whole request fits. The choices already have the highlight.
+            assert!(here(&queue, &home, &cx(WIDE)).contains("[· Docs]"));
+        } else {
+            assert_eq!(tap(&mut queue, &home, "· Tests"), Did::Done);
+        }
+        press(&mut queue, &home, &[Code::Down]);
+        assert!(here(&queue, &home, &cx(WIDE)).contains("step-0"));
+        if lines == 80 {
+            press(&mut queue, &home, &[Code::Down]);
+            let page = here(&queue, &home, &cx(WIDE));
+            assert_eq!(tap(&mut queue, &home, "· Docs"), Did::Done);
+            press(&mut queue, &home, &[Code::Down]);
+            assert_eq!(here(&queue, &home, &cx(WIDE)), page);
+            assert_eq!(queue.ticks(&home.needs[0]), &[0, 1]);
+        }
+    }
+}
+
+// [queue.show-all] [queue.unsure] [screen.guard]
+#[test]
+fn reaching_the_choices_does_not_preselect_a_sensitive_answer() {
+    for (care, unchecked) in [(true, false), (false, true)] {
+        let request = Need {
+            care,
+            unchecked,
+            text: "Read this line.\n".repeat(80),
+            ..keys()
+        };
+        let home = home([request]);
+        let mut queue = entered(&home);
+        press(&mut queue, &home, &[Code::Enter]);
+        for key in [
+            Key {
+                ctrl: true,
+                ..Key::plain(Code::Up)
+            },
+            Key {
+                alt: true,
+                ..Key::plain(Code::Up)
+            },
+            Key {
+                shift: true,
+                ..Key::plain(Code::Up)
+            },
+        ] {
+            assert_eq!(queue.key(key, &home, &cx(WIDE)), Did::Pass);
+            assert!(here(&queue, &home, &cx(WIDE)).contains("Read this line."));
+        }
+        press(&mut queue, &home, &[Code::Up; 3]);
+        assert!(here(&queue, &home, &cx(WIDE)).contains("Allow once"));
+        assert_eq!(press(&mut queue, &home, &[Code::Enter]), say(CHOOSE));
+        assert_eq!(
+            press(&mut queue, &home, &[Code::Right, Code::Enter]),
+            say("Read these rows first.")
+        );
+    }
+}
+
+// [queue.show-all] [queue.changed] [screen.widths]
+#[test]
+fn returning_from_the_choices_keeps_the_end_and_the_answer() {
+    let home = home([Need {
+        text: "Read this line.\n".repeat(80),
+        ..keys()
+    }]);
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Enter]);
+    // Screens saved before the choices could be reached from the top.
+    let saved = queue.save();
+    assert_eq!(
+        saved["place"]["page"],
+        serde_json::json!([0, WIDE - INDENT])
+    );
+    queue.restore(saved);
+    press(&mut queue, &home, &[Code::Up, Code::Right]);
+    let mut restored = Queue::default();
+    restored.restore(queue.save());
+    restored.changed(&home, &cx(WIDE));
+    assert!(here(&restored, &home, &cx(WIDE)).contains("[Reject]"));
+    press(&mut restored, &home, &[Code::Down]);
+    assert!(here(&restored, &home, &cx(WIDE)).contains("Read this line."));
+    press(&mut restored, &home, &[Code::Up]);
+    assert!(here(&restored, &home, &cx(WIDE)).contains("[Reject]"));
+    assert!(here(&restored, &home, &cx(PHONE)).contains("Read this line."));
+    press_in(&mut restored, &home, &[Code::Up], &cx(PHONE));
+    assert!(here(&restored, &home, &cx(PHONE)).contains("[Reject]"));
+}
+
+// [queue.show-all] [queue.person-answers]
+#[test]
+fn moving_between_an_expanded_question_and_its_field_keeps_the_draft() {
+    let home = home([Need {
+        text: "Read this line.\n".repeat(80),
+        ..name()
+    }]);
+    let mut queue = entered(&home);
+    press(&mut queue, &home, &[Code::Enter, Code::Up]);
+    assert_eq!(queue.paste("My draft", &home, &cx(WIDE)), Did::Done);
+    press(&mut queue, &home, &[Code::Down]);
+    assert!(here(&queue, &home, &cx(WIDE)).contains("Read this line."));
+    press(&mut queue, &home, &[Code::Up]);
+    assert_eq!(queue.field().unwrap().text(), "My draft");
+    assert_eq!(
+        press(&mut queue, &home, &[Code::Enter]),
+        say("Read these rows first.")
+    );
+}
+
+// [queue.show-all] [screen.widths] [screen.guard]
+#[test]
+fn up_from_the_first_page_reaches_the_choices_above_it() {
+    for size in [(27, 14), (40, 20), (60, 22), (80, 24), (120, 32), (240, 48)] {
+        let long = Need {
+            text: (0..100).map(|i| format!("step-{i}\n")).collect(),
+            ..keys()
+        };
+        let mut screen = at_the_queue(size, feed([long]));
+        let press = |screen: &mut Screen, code, ms| {
+            assert_eq!(
+                answered(screen, pressed(code), ms),
+                NONE,
+                "{size:?} {code:?}"
+            );
+        };
+        press(&mut screen, Code::Enter, 3_000);
+        let first = |screen: &mut Screen| in_queue(screen.frame(), "step-0");
+        let start = first(&mut screen).unwrap();
+        assert_eq!(lit(screen.frame()), None);
+        press(&mut screen, Code::Up, 3_500);
+        let on = lit(screen.frame()).expect("Up reaches the choices");
+        let (_, choice) = in_queue(screen.frame(), &on).unwrap();
+        assert_eq!(choice + 1, start.1, "{size:?}");
+        press(&mut screen, Code::Down, 4_000);
+        assert_eq!(lit(screen.frame()), None, "{size:?}");
+        assert_eq!(first(&mut screen), Some(start));
+        press(&mut screen, Code::Down, 4_500);
+        assert_eq!(first(&mut screen), None, "{size:?}");
+        press(&mut screen, Code::Up, 5_000);
+        assert_eq!(first(&mut screen), Some(start));
+        assert_eq!(lit(screen.frame()), None);
+        press(&mut screen, Code::Up, 5_500);
+        assert_eq!(lit(screen.frame()), Some(on));
+        // Return to the first answer, even when the actions wrap.
+        for n in 0..3 {
+            press(&mut screen, Code::Left, 6_000 + n * 500);
+        }
+        assert_eq!(lit(screen.frame()).as_deref(), Some("Allow once"));
+        press(&mut screen, Code::Enter, 8_000);
+        assert_eq!(lit(screen.frame()), None);
+        assert!(
+            place(screen.frame(), "Read these rows first.").is_some(),
+            "{size:?}"
+        );
+    }
+}
+
+// [queue.show-all] [screen.tap] [screen.guard]
+#[test]
+fn up_from_the_first_page_after_scrolling_reaches_the_same_choices() {
+    for size in [(27, 14), (40, 20), (60, 22), (80, 24)] {
+        let long = Need {
+            text: (0..100).map(|i| format!("step-{i}\n")).collect(),
+            ..keys()
+        };
+        for wheel in [false, true] {
+            let mut screen = at_the_queue(size, feed([long.clone()]));
+            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+            assert_eq!(answered(&mut screen, pressed(Code::Down), 3_500), NONE);
+            assert_eq!(answered(&mut screen, pressed(Code::Down), 4_000), NONE);
+            let (col, row) = place(screen.frame(), "Top").unwrap();
+            let top = if wheel {
+                Input::Wheel { by: -100, col, row }
+            } else {
+                Input::Tap { col, row }
+            };
+            assert_eq!(answered(&mut screen, top, 4_500), NONE);
+            let (_, start) = in_queue(screen.frame(), "step-0").unwrap();
+            assert_eq!(screen.frame().target(), None);
+            assert_eq!(answered(&mut screen, pressed(Code::Up), 5_000), NONE);
+            let label = lit(screen.frame()).unwrap();
+            assert_eq!(in_queue(screen.frame(), &label).unwrap().1 + 1, start);
+        }
+    }
 }
 
 // [queue.show-all] [screen.tap] [screen.guard]

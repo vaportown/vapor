@@ -266,6 +266,7 @@ fn all(folder: &Path) -> Result<(), Box<dyn Error>> {
         ("needs-twenty", "twenty", "", "", ""),
         ("needs-long", "long-request", "", "", ""),
         ("needs-long-read", "long-request", "", "enter", ""),
+        ("needs-long-choices", "long-request", "", "enter up", ""),
         ("needs-spoken", "spoken", "", SPEAK, ""),
         ("needs-download", "download", "", SPEAK, ""),
     ];

@@ -9,7 +9,7 @@
 
 use crate::layout::{Frame, Region, Row, What};
 use crate::markdown::WebLink;
-use crate::view::{Tap, Tone, Which};
+use crate::view::{Code, Cx, Part, Tap, Tone, Which};
 use std::collections::HashMap;
 
 /// How long, in milliseconds, a row must have stood still.
@@ -233,12 +233,29 @@ impl Targets {
             .filter(|row| row.asks && row.region == Region::Main)
     }
 
-    /// A tap or wheel can leave a keyboard page only partly visible. Give the
-    /// part the exact row numbers without counting those rows toward a review.
-    pub(crate) fn visible(&self, which: Which) -> impl DoubleEndedIterator<Item = (&str, usize)> {
-        self.request_rows()
-            .filter(move |row| row.which == which)
-            .map(|row| (row.key.as_str(), row.nth))
+    /// A tap or wheel left the highlight out of view. Resume from the visible
+    /// edge, skipping titles and notes without crediting any rows as read.
+    pub(crate) fn resume_page(
+        &self,
+        frame: &Frame,
+        which: Which,
+        code: Code,
+        part: &mut dyn Part,
+        cx: &Cx,
+    ) -> bool {
+        let down = match code {
+            Code::Down | Code::PageDown => true,
+            Code::Up | Code::PageUp => false,
+            _ => return false,
+        };
+        if frame.pages.is_none() || frame.target().is_some() {
+            return false;
+        }
+        let mut rows = self
+            .request_rows()
+            .filter(|row| row.which == which && crate::controls::page_key(&row.key).is_some());
+        let edge = if down { rows.next_back() } else { rows.next() };
+        edge.is_some_and(|row| part.resume_page(&row.key, row.nth, down, cx))
     }
 
     /// The rows of the list that an answer is about and that have been in view for a moment,

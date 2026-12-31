@@ -88,6 +88,12 @@ impl<'a> ChoiceRows<'a> {
         self.buttons[index].tap
     }
 
+    /// A reader starts at the left margin, just below the last row of buttons.
+    pub fn bottom_left(&self) -> Option<&'a Tap> {
+        let row = self.buttons.last()?.row;
+        self.buttons.iter().find(|b| b.row == row).map(|b| b.tap)
+    }
+
     /// Start a detail at its title. Follow the first button back up only if
     /// it would stay below the fold. Otherwise a redraw would change the mark.
     pub fn row_to_show(
@@ -157,6 +163,65 @@ impl<'a> ChoiceRows<'a> {
             .filter(|(_, b)| b.row == row)
             .min_by_key(|(_, b)| x.abs_diff(x.clamp(2 * b.left, 2 * b.right)))
             .map(|(i, _)| i)
+    }
+}
+
+/// Only numbered text rows can anchor a page after a tap or wheel scroll.
+pub(crate) fn page_key(key: &str) -> Option<(&str, usize)> {
+    let (rows, first) = key.rsplit_once('/')?;
+    Some((rows, first.parse().ok()?))
+}
+
+/// [screen.widths] A reader with choices above its text. Leave the text at
+/// either end. Reversing direction there returns to the same end, so holding
+/// an arrow never takes the reader all the way around again.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub(crate) enum PageFocus {
+    /// Preserve saved (row, width) pairs. The row past the end reaches the choices.
+    Row(usize, u16),
+    /// The buttons above the page. Down returns to the row the reader left.
+    Above { row: usize, width: u16 },
+}
+
+impl PageFocus {
+    /// A different width changes the line breaks. Start at the first line.
+    pub fn row(self, width: u16, len: usize) -> usize {
+        match self {
+            Self::Row(row, w) if w == width => row.min(len),
+            Self::Above { width: w, .. } if w == width => len,
+            _ => 0,
+        }
+    }
+
+    /// A tap on a button or field can come from any page.
+    pub fn above(self, width: u16) -> Self {
+        let row = match self {
+            Self::Row(row, w) | Self::Above { row, width: w } if w == width => row,
+            _ => 0,
+        };
+        Self::Above { row, width }
+    }
+
+    /// Let the buttons handle their own rows before crossing into the text.
+    pub fn step(self, down: bool, width: u16, len: usize, page: usize) -> Self {
+        if let Self::Above { row, width: w } = self
+            && w == width
+        {
+            return if down {
+                Self::Row(row.min(len.saturating_sub(1)), width)
+            } else {
+                self
+            };
+        }
+        let row = self.row(width, len);
+        if down {
+            Self::Row(((row / page + 1) * page).min(len), width)
+        } else if row == 0 {
+            Self::Above { row: 0, width }
+        } else {
+            Self::Row((row - 1) / page * page, width)
+        }
     }
 }
 

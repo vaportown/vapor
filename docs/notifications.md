@@ -16,6 +16,8 @@ The question stands in the last rows of the pane, below Claude Code, Codex, or A
 2. Choose an answer with the arrow keys, or type your own words where **Other…** is offered. A draft in the client stays as it is.
 3. Press Enter to send the answer, or Esc to return to the client without answering.
 
+If the question has a **Show all** button, open it to read the full request. Press Up on the first page to reach the choices above the text. You can also press Down on the last page. Vapor waits until every line has been on screen before it sends an answer.
+
 You can click an answer instead if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
 
 In Vapor, **Open** on a question brings its session forward with the question ready for your answer. If that conversation went on in another session, **Open** shows that one, and you answer the question in Vapor.
