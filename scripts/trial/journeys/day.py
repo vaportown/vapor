@@ -71,7 +71,7 @@ def one_session(home):
     until(lambda: any(r["step"] == "say" for r in home.calls("step")), "step 1 isn't done")
     home.tell("Fix the upload", "steps", steps=[["limit", "five", 7200]])
     goes_on(2, "claude", "ben@example.com", "Copied to ben@example.com", 7200)
-    goes_on(3, "codex", "ana@example.com", "Continued in Codex, ana@example.com")
+    goes_on(3, "codex", "ana@example.com", "Opened Codex, ana@example.com")
     until(lambda: here["pid"] in [c["pid"] for c in home.clients() if c["state"] == "limit"], "Codex reaches no limit", 30)
     home.front("No login has room", picture="waits")
     me.sees("Fix the upload", "limit")
@@ -201,7 +201,7 @@ def claude_full(home):
     home.check(all(i in tasks for i in ids), f"the conversation that it names doesn't have these tasks: {cut}")
     home.check("part_60.rs" in Path(bundle["staged_transcript_path"]).read_text(), "the file's conversation lacks the last step")
     me.tap("Fix the upload")
-    home.front("Continued in Codex, " + now[upload]["login"], picture="in-codex")
+    home.front("Opened Codex, " + now[upload]["login"], picture="in-codex")
 
     me.tap("Write the letter")
     home.front("The letter is written.")

@@ -616,7 +616,7 @@ fn a_weaker_login_in_another_client_changes_nothing_for_the_next_one() {
         kept.take_in(&ran);
     };
     assert_eq!(start(Codex, "less"), "gpt-6.2-sol high");
-    let line = runner.continued_on(Claude, &login(dir.path(), Codex, "less"));
+    let line = runner.switched_to(Claude, &login(dir.path(), Codex, "less"));
     assert!(line.contains("gpt-6.2-sol at high"), "{line}");
     says("gpt-6.2-sol", "high");
     assert_eq!(start(Codex, "all"), "gpt-6.3-astra ultra");
@@ -1762,6 +1762,31 @@ fn a_session_that_opens_away_from_home_still_has_its_home() {
 // [sessions.options]
 /// The person closes a session anywhere and opens it again, perhaps a week later. It runs what
 /// they chose last, whatever the last login made of that.
+// [limit.other-client] [sessions.reopen]
+#[test]
+fn reopening_claude_after_a_failed_codex_handoff_keeps_the_last_choice() {
+    use vapor_proto::home::{Effort, Family};
+    let chosen = start(Family::Opus, Effort::Max, false);
+    let task = serde_json::from_value(serde_json::json!({
+        "id": "one", "prompt": "", "title": "", "provider": "claude", "cwd": "/tmp",
+        "project": "", "rex_session": "", "state": "launching", "headline": "",
+        "created_at_secs": 1, "updated_at_secs": 1,
+        "facets": {Started::FACET: chosen.kept_up()},
+    }))
+    .unwrap();
+    let mut saved = vapor_providers::rex_recovery::Options {
+        model: Some("gpt-6.3-astra".into()),
+        effort: Some("ultra".into()),
+        permissions: "off".into(),
+        ..Default::default()
+    };
+    let mut config = RunnerConfig::new(ProviderKind::Claude, "/tmp");
+    config.take_choice(PathBuf::from("/tmp"), &task, Some(&mut saved));
+    assert_eq!(config.started.unwrap().1, chosen);
+    assert!(saved.model.is_none() && saved.effort.is_none());
+    assert_eq!(saved.permissions, "off");
+}
+
 #[test]
 fn a_session_that_opens_again_runs_what_the_person_chose_last() {
     use vapor_proto::home::{Effort, Family};

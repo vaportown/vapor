@@ -464,6 +464,7 @@ fn format_reason(reason: &SweepReason) -> String {
         SweepReason::UnresolvedLimit { age_secs } => {
             format!("idle after a usage limit {age_secs}s ago with no recorded switch or reply")
         }
+        SweepReason::HandoffUnconfirmed => "handoff delivery unconfirmed".into(),
         SweepReason::Work { work, age_secs } | SweepReason::Upgrade { work, age_secs } => {
             format!("work {work} · {age_secs}s")
         }
@@ -590,7 +591,10 @@ async fn sweep(mut request: SessionSweepRequest, json: bool) -> Result<i32, Stri
     let (status, reply) = crate::shared::send(
         &daemon,
         "POST",
-        SWEEP_ROUTE,
+        &format!(
+            "{SWEEP_ROUTE}?{}",
+            vapor_proto::shepherd_sweep::HANDOFF_QUERY
+        ),
         Some(&body),
         Duration::from_secs(if request.github { 60 } else { 25 }),
     )

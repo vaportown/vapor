@@ -273,7 +273,7 @@ def five_to_codex(home):
     me.sees("5 working")
     me.picture("in-codex")
     me.tap(names[0])
-    home.front("Continued in Codex", picture="continued")
+    home.front("Opened Codex", picture="continued")
     home.check(not comes(lambda: len(home.calls("prompt")) != 10, 6), f"{len(home.calls('prompt')) - 5} texts for five sessions")
 
     full = spread.most_common(1)[0][0]

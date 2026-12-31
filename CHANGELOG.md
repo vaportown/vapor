@@ -11,6 +11,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Let the manager recover a mission after Rex restarts.** The manager reopens the sessions it needs. Vapor closes a failed worker's pane when it can confirm that it opened the pane in that group and the program has ended.
 - **Keep the mission database locked during a write.** A worker can now check its mission as it starts without releasing the service's lock on the database.
 - **Check an unclaimed handoff.** Send the message with `--mode main --expect-reply`. If nobody claims it within 30 minutes, Vapor can alert the sender. Run `vapor msg status MESSAGE_ID` to check delivery.
+- **Keep your session if Codex misses a handoff.** When switching to a Codex editor that supports bracketed paste, Vapor waits for the draft or a matching paste count before releasing the original session.
 - **See why a passing pull request is waiting.** `vapor land` can name the draft, hold, or review that still blocks the merge.
 - **Keep pending input when work resumes.** Vapor checks follow-ups against the request you sent and waits while you are typing.
 - **Sign in to the right Claude profile.** Choose Open Claude in the reset warning to open the matching Vapor Browser profile. After signing in, open the login in Usage and choose Read again.

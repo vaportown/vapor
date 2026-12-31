@@ -27,7 +27,33 @@ pub(super) enum PromptWait {
     Changed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    Active,
+    PrivateDraft,
+}
+
 impl LivePty {
+    /// The original client still owns input. Only a bracketed, single-line
+    /// draft can go into the private Codex editor. No Enter goes there.
+    pub(super) fn prepare_handoff(
+        &mut self,
+        line: &str,
+        pace: &Pace,
+        person_typed: impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        let step = pace.enter_delay.max(Duration::from_millis(1));
+        let draft = self.write_prompt(
+            line,
+            &mut std::io::sink(),
+            (step, step * PROMPT_DRAWN_STEPS),
+            true,
+            person_typed,
+            Destination::PrivateDraft,
+        )?;
+        Ok(draft == PromptDelivery::Drafted)
+    }
+
     /// Types `line` into the client and sends it.
     ///
     /// The text goes in first, as the client expects typed-in text (one bracketed paste when
@@ -70,6 +96,25 @@ impl LivePty {
         echo_wait: Duration,
         answer_query: bool,
         person_typed: impl Fn() -> bool,
+    ) -> Result<PromptDelivery, String> {
+        self.write_prompt(
+            line,
+            host_out,
+            (step, echo_wait),
+            answer_query,
+            person_typed,
+            Destination::Active,
+        )
+    }
+
+    fn write_prompt<W: Write>(
+        &mut self,
+        line: &str,
+        host_out: &mut W,
+        (step, echo_wait): (Duration, Duration),
+        answer_query: bool,
+        person_typed: impl Fn() -> bool,
+        destination: Destination,
     ) -> Result<PromptDelivery, String> {
         let collapsed = match typed_input::typed_line(line, self.modes.bracketed_paste) {
             Ok(checked) => checked,
@@ -157,6 +202,9 @@ impl LivePty {
             return Ok(PromptDelivery::EditorChanged { typed: false });
         }
         // A welcome redraw can change bracketed paste after admission.
+        if destination == Destination::PrivateDraft && !self.modes.bracketed_paste {
+            return Ok(PromptDelivery::Withheld { typed: false });
+        }
         let typed = match self.modes.typed_text(&collapsed) {
             Ok(bytes) => bytes,
             Err(refused) => return Ok(PromptDelivery::Refused(refused)),
@@ -189,19 +237,31 @@ impl LivePty {
             let Some(draft) =
                 vapor_vt::classify::prompt_progress(provider, &pty.screen, &collapsed)
             else {
-                return !require_echo
-                    && matched.get() == 0
-                    && !saw_our_draft.get()
-                    && !shows_draft(provider, &pty.screen);
+                if require_echo || matched.get() != 0 || saw_our_draft.get() {
+                    return false;
+                }
+                // The welcome screen can split a placeholder or footer across
+                // reads. In a private editor that only permits waiting. A later
+                // matching draft is still required to hand over the session.
+                return !shows_draft(provider, &pty.screen)
+                    || (destination == Destination::PrivateDraft
+                        && vapor_vt::codex_editor_at_width(
+                            &pty.screen.visible_lines(),
+                            Some(pty.screen.cols()),
+                        ) == Some(vapor_vt::CodexEditor::Drawing));
             };
             if draft.visible < matched.get() {
                 return false;
             }
             matched.set(draft.visible);
-            if draft.echo.is_some() {
+            let confirmed = match destination {
+                Destination::PrivateDraft => draft.echo == Some(vapor_vt::PromptEcho::Complete),
+                Destination::Active => draft.echo.is_some(),
+            };
+            if confirmed {
                 saw_our_draft.set(true);
             }
-            !require_echo || draft.echo.is_some()
+            !require_echo || confirmed
         };
         let drawing = |pty: &Self| {
             before_key(pty, true)
@@ -236,7 +296,8 @@ impl LivePty {
                 return false;
             }
             if unchanged(pty) {
-                return now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
+                return destination == Destination::Active
+                    && now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
             }
             // Both clients can redraw their welcome banner after taking
             // the paste. Wait for the draft within the same deadline,
@@ -274,6 +335,13 @@ impl LivePty {
             || !self.screen.drawn_since_resize()
         {
             return Ok(PromptDelivery::Withheld { typed: true });
+        }
+        if destination == Destination::PrivateDraft {
+            return Ok(if self.shows_complete_prompt(&collapsed) {
+                PromptDelivery::Drafted
+            } else {
+                PromptDelivery::Withheld { typed: true }
+            });
         }
         // A client can defer echoing until its first read. Only its original,
         // unchanged empty editor can take that first Enter without showing the draft.

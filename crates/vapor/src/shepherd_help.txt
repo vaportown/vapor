@@ -148,6 +148,10 @@ With switching on, stalled_limit flags a session idle past --stale after a
 usage limit with no recorded switch, reset, wait, reply, or user input.
 Check the session in Rex and review the limit with vapor harness resets.
 
+stalled_handoff flags an unconfirmed draft or timed-out handoff immediately,
+even when Needs you shows it. Check the last turn and draft in Rex. The sweep
+sends no input.
+
 Check exit codes
   0   Fits
   1   Short of space

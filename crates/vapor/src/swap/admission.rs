@@ -469,7 +469,12 @@ impl StartupRetry {
                     SwitchMiss::StartupFailed | SwitchMiss::NoAnswer | SwitchMiss::Changed
                 )
             })
-            && !any(|miss| matches!(miss, SwitchMiss::DidNotStart | SwitchMiss::Asks(..)))
+            && !any(|miss| {
+                matches!(
+                    miss,
+                    SwitchMiss::DidNotStart | SwitchMiss::DraftNotShown | SwitchMiss::Asks(..)
+                )
+            })
         {
             return Some(Self::QUICK);
         }

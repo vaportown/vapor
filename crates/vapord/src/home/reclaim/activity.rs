@@ -176,7 +176,10 @@ fn built_in_health_check(brief: &str) -> bool {
     use sha2::{Digest, Sha256};
     // crates/vapor-proto/src/shepherd.txt before the GitHub inventory.
     const LOCAL_ONLY: &str = "1e3be5abaa36a545b9f62f2f8d5a5b244636d01395278ccdc1f063cd9ce9fde8";
-    brief == missions::SHEPHERD_BRIEF || format!("{:x}", Sha256::digest(brief)) == LOCAL_ONLY
+    // The default with the GitHub inventory, before stalled_handoff.
+    const BEFORE_HANDOFF: &str = "127dfa34ba2bb2c4ad4727e5082ccb5feb2f534b616af4a86d6da74b06aa4f5e";
+    brief == missions::SHEPHERD_BRIEF
+        || [LOCAL_ONLY, BEFORE_HANDOFF].contains(&format!("{:x}", Sha256::digest(brief)).as_str())
 }
 
 fn session_folders(
@@ -353,6 +356,17 @@ mod tests {
         assert_eq!(f.idle(), Err(UNASSIGNED));
         db.landing_remove("ci").unwrap();
         assert_eq!(f.idle(), Ok(()));
+    }
+
+    #[test]
+    fn a_saved_shepherd_brief_from_before_the_handoff_check_is_still_built_in() {
+        let previous = missions::SHEPHERD_BRIEF
+            .split_inclusive("\n\n")
+            .filter(|p| !p.starts_with("For `stalled_handoff`"))
+            .collect::<String>();
+        assert_ne!(previous, missions::SHEPHERD_BRIEF);
+        assert!(built_in_health_check(&previous));
+        assert!(!built_in_health_check(&format!("{previous} ")));
     }
 
     #[test]
