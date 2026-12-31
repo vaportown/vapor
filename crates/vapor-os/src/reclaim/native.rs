@@ -14,11 +14,11 @@ type Id = (u64, u64);
 type Check<T> = Result<T, &'static str>;
 type Handles = fn(&Path, &OwnedFd, &HashSet<Id>) -> Check<()>;
 
-const CHANGED: &str = "The cache or its folder changed. Preview it again.";
-const UNKNOWN: &str = "Couldn’t verify the cache. Check the mount and permissions.";
+const CHANGED: &str = "The folder or its contents changed. Preview it again.";
+const UNKNOWN: &str = "Couldn’t verify the folder. Check the mount and permissions.";
 const LEFT: &str = "Inspect the .vapor-reclaim- sibling before trying again.";
 const RECENT: &str = "The cache contains recent changes.";
-const UNSAFE: &str = "The cache has a link, mount, special file, or shared permissions.";
+const UNSAFE: &str = "The folder has a link, mount, special file, or shared permissions.";
 const PRIVATE: &str = "The cache includes project files, credentials, or a saved app.";
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -220,6 +220,8 @@ struct Entry {
 
 #[derive(Default)]
 struct Scan {
+    worktree: bool,
+    latest: u64,
     ids: HashSet<Id>,
     bytes: u64,
 }
@@ -234,11 +236,16 @@ impl Scan {
         depth: usize,
     ) -> Check<Entry> {
         if self.ids.len() >= 100_000 || depth > 48 {
-            return Err("The cache exceeds 100,000 entries or 48 levels.");
+            return Err("The folder exceeds 100,000 entries or 48 levels.");
         }
         let stamp = Stamp::read(stat_at(parent, name)?, device)?;
         if stamp.modified > cutoff {
             return Err(RECENT);
+        }
+        if self.worktree {
+            let (secs, nanos) = stamp.modified.max(stamp.changed);
+            let secs = u64::try_from(secs).map_err(|_| UNKNOWN)?;
+            self.latest = self.latest.max(secs + u64::from(nanos != 0));
         }
         if !self.ids.insert(stamp.id) {
             return Err(UNSAFE);
@@ -255,7 +262,7 @@ impl Scan {
                 if matches!(child_name.to_bytes(), b"." | b"..") {
                     continue;
                 }
-                if protected(child_name) {
+                if !self.worktree && protected(child_name) {
                     return Err(PRIVATE);
                 }
                 let entry = self.read(&dir, child_name, device, cutoff, depth + 1)?;
@@ -277,6 +284,48 @@ impl Scan {
 }
 
 impl Entry {
+    // A worktree must contain exactly the regular files in the index and
+    // its Git pointer. Match every directory too, including empty ones.
+    fn tracked(&self, prefix: &Path, files: &mut HashSet<PathBuf>) -> Check<()> {
+        const EXTRA: &str = "The worktree contains files or folders outside the Git index.";
+        if !self.stamp.directory() {
+            return files.remove(prefix).then_some(()).ok_or(EXTRA);
+        }
+        if self.children.is_empty() {
+            return Err(EXTRA);
+        }
+        for (name, child) in &self.children {
+            child.tracked(&prefix.join(name.to_str().map_err(|_| EXTRA)?), files)?;
+        }
+        Ok(())
+    }
+
+    // A worktree registration is private to one linked checkout. A lock,
+    // pending Git operation, private ref, or unknown layout keeps it intact.
+    fn registration(&self) -> Check<()> {
+        const KEEP: &str = "The worktree is locked, busy, or has extra Git metadata.";
+        for name in [c"HEAD", c"index", c"commondir", c"gitdir"] {
+            if !self.children.contains_key(name) {
+                return Err(KEEP);
+            }
+        }
+        for (name, child) in &self.children {
+            match name.to_bytes() {
+                b"HEAD" | b"index" | b"gitdir" | b"commondir" | b"ORIG_HEAD"
+                | b"COMMIT_EDITMSG" | b"FETCH_HEAD"
+                    if !child.stamp.directory() => {}
+                b"logs"
+                    if child.stamp.directory()
+                        && child.children.iter().all(|(n, file)| {
+                            n.as_bytes() == b"HEAD" && !file.stamp.directory()
+                        }) => {}
+                b"refs" if child.stamp.directory() && child.children.is_empty() => {}
+                _ => return Err(KEEP),
+            }
+        }
+        Ok(())
+    }
+
     fn hash(&self, hash: &mut Sha256) {
         let s = &self.stamp;
         hash.update(s.id.0.to_le_bytes());
@@ -323,7 +372,13 @@ impl Entry {
     }
 }
 
-/// One preview of the cache and its parent. No file contents are copied.
+enum Contents<'a> {
+    Cache,
+    Tracked(&'a [&'a str]),
+    Registration,
+}
+
+/// One preview of the folder and its parent. No file contents are copied.
 pub struct Candidate {
     root: PathBuf,
     relative: PathBuf,
@@ -345,7 +400,50 @@ pub fn inspect(
     expected_root: Id,
     cutoff: SystemTime,
 ) -> Check<Candidate> {
-    inspect_with(root, relative, expected_root, cutoff, super::handles::check)
+    inspect_with(
+        root,
+        relative,
+        expected_root,
+        cutoff,
+        super::handles::check,
+        Contents::Cache,
+    )
+}
+
+/// The caller verifies the branch, commit, index, and clean status. Refuse
+/// every extra entry, even when Git would silently discard an ignored file.
+pub fn inspect_worktree(at: &Path, expected: Id, tracked: &[&str]) -> Check<Candidate> {
+    let candidate = linked(at, Contents::Tracked(tracked))?;
+    if candidate.tree.stamp.id != expected {
+        return Err(CHANGED);
+    }
+    Ok(candidate)
+}
+
+/// Inspect only the linked copy's administrative directory. Its parent
+/// and all shared objects, branches, and other registrations stay in place.
+pub fn inspect_registration(at: &Path) -> Check<Candidate> {
+    let parent = at.parent().ok_or(UNSAFE)?;
+    if !parent.ends_with(".git/worktrees") {
+        return Err(UNSAFE);
+    }
+    linked(at, Contents::Registration)
+}
+
+fn linked(at: &Path, contents: Contents<'_>) -> Check<Candidate> {
+    let root = at.parent().ok_or(UNSAFE)?;
+    let parent =
+        crate::private_file::directory_identity(&root.symlink_metadata().map_err(|_| UNKNOWN)?)
+            .ok_or(UNKNOWN)?;
+    let leaf = Path::new(at.file_name().ok_or(UNSAFE)?);
+    inspect_with(
+        root,
+        leaf,
+        parent,
+        SystemTime::now(),
+        super::handles::check,
+        contents,
+    )
 }
 
 fn inspect_with(
@@ -354,6 +452,7 @@ fn inspect_with(
     project: Id,
     cutoff: SystemTime,
     handles: Handles,
+    contents: Contents<'_>,
 ) -> Check<Candidate> {
     let seconds = cutoff.duration_since(UNIX_EPOCH).map_err(|_| UNKNOWN)?;
     let cutoff = (
@@ -370,10 +469,33 @@ fn inspect_with(
     if !missing(&parent, &stage) {
         return Err(LEFT);
     }
-    let mut scan = Scan::default();
+    let mut scan = Scan {
+        worktree: !matches!(contents, Contents::Cache),
+        ..Scan::default()
+    };
     let tree = scan.read(&parent, &leaf, project.0, cutoff, 0)?;
     if !tree.stamp.directory() {
         return Err(UNSAFE);
+    }
+    if matches!(contents, Contents::Registration) {
+        tree.registration()?;
+    }
+    if let Contents::Tracked(tracked) = contents {
+        let mut names = HashSet::from([PathBuf::from(".git")]);
+        for name in tracked {
+            let path = Path::new(name);
+            if path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+                || !names.insert(path.to_owned())
+            {
+                return Err(UNSAFE);
+            }
+        }
+        tree.tracked(Path::new(""), &mut names)?;
+        if !names.is_empty() {
+            return Err(CHANGED);
+        }
     }
     handles(root, &parent, &scan.ids)?;
     Ok(Candidate {
@@ -391,6 +513,19 @@ fn inspect_with(
 }
 
 impl Candidate {
+    /// Latest worktree modification or metadata change, rounded up.
+    pub fn latest_secs(&self) -> u64 {
+        self.scan.latest
+    }
+
+    fn rescan(&self, parent: &OwnedFd, name: &CStr) -> Check<Entry> {
+        Scan {
+            worktree: self.scan.worktree,
+            ..Scan::default()
+        }
+        .read(parent, name, self.project.0, self.cutoff, 0)
+    }
+
     /// Allocated bytes of regular files. Snapshots and clones can share blocks.
     pub fn bytes(&self) -> u64 {
         self.scan.bytes
@@ -417,14 +552,20 @@ impl Candidate {
         Ok(dir)
     }
 
+    /// Recheck a related registration before removing any working files.
+    pub fn verify(&self) -> Check<()> {
+        let parent = self.parent()?;
+        (self.handles)(&self.root, &parent, &self.scan.ids)?;
+        if self.rescan(&parent, &self.leaf)? != self.tree {
+            return Err(CHANGED);
+        }
+        Ok(())
+    }
+
     /// The callback checks the project before staging and again before
     /// deletion. Neither the move nor its rollback may replace another name.
     pub fn apply(mut self, mut recheck: impl FnMut() -> Check<()>) -> Check<()> {
-        let parent = self.parent()?;
-        (self.handles)(&self.root, &parent, &self.scan.ids)?;
-        if Scan::default().read(&parent, &self.leaf, self.project.0, self.cutoff, 0)? != self.tree {
-            return Err(CHANGED);
-        }
+        self.verify()?;
         recheck()?;
         let parent = self.parent()?;
         if Stamp::read(stat_at(&parent, &self.leaf)?, self.project.0)? != self.tree.stamp {
@@ -437,8 +578,7 @@ impl Candidate {
         let mut started = false;
         let mut remove = || {
             (self.handles)(&self.root, &parent, &self.scan.ids)?;
-            let current =
-                Scan::default().read(&parent, &self.stage, self.project.0, self.cutoff, 0)?;
+            let current = self.rescan(&parent, &self.stage)?;
             // Only the staged directory's change time moves with the rename.
             self.tree.stamp.changed = current.stamp.changed;
             if current != self.tree {

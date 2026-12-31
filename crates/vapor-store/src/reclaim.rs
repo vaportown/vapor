@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Scheduled cache removal is independent of the disk watch and health missions.
+//! Scheduled cleanup is independent of the disk watch and health missions.
 
 use crate::{VaporStore, sqlite_ffi::SqliteConn};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,8 @@ pub struct Settings {
     pub pause_revision: u64,
     pub jobs: Vec<Job>,
     pub last_apply: Option<Run>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_history: Vec<Run>,
 }
 
 fn read(db: &SqliteConn, host: &str) -> Result<Settings, String> {
@@ -80,7 +82,9 @@ mod tests {
                     project: Project {
                         directory: "/project".into(),
                         idle_days: 7,
+                        worktrees: false,
                     },
+                    worktrees: vec![],
                     caches: vec![".next/cache".into()],
                     below_bytes: 100,
                     next_check_secs: 3600,
@@ -88,6 +92,7 @@ mod tests {
                 },
             }],
             last_apply: None,
+            worktree_history: vec![],
         };
         assert_eq!(db.reclaim("here").unwrap(), off);
         assert!(db.save_reclaim("here", &off, &on).unwrap());

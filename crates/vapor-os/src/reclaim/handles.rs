@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 type Identity = (u64, u64);
 const UNKNOWN: &str = "Vapor couldn't verify open files. Check that the system lsof works.";
-const BUSY: &str = "A process has a file or folder open in this cache.";
+const BUSY: &str = "A process has a file or folder open in this folder.";
 
 pub(super) fn check(
     root: &Path,
