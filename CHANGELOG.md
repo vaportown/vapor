@@ -2,6 +2,17 @@
 
 The [release page](https://github.com/vaportown/vapor/releases) describes the versions before 0.8.0.
 
+## 0.8.26 (prerelease)
+
+- **Open Settings with F4.** Home shows a single Settings button beside Add a login. When that row is out of view, look in the footer.
+- **See what the Usage chart measures.** The curve forecasts how much quota your eligible logins have left together. The model, effort, and login for your next prompt stay above the draft. Press Tab to see the full model name.
+- **Answer an agent in the same pane.** Press Ctrl+Q or click the question at the bottom of the pane. You can also answer in Needs you. Answering in either place closes the question in both.
+- **Check a handoff that has gone quiet.** If a message that expects a reply waits 30 minutes for another session to claim it, Vapor can alert the sender. Run `vapor msg status MESSAGE_ID` to check delivery.
+- **See why a passing pull request is waiting.** `vapor land` can name the draft, hold, or review that still blocks the merge.
+- **Keep pending input when work resumes.** Vapor checks follow-ups against the request you sent and waits while you are typing.
+- **Keep your Claude login when you sign in again.** Vapor recognizes older login folders and opens the matching browser profile when a reset needs you.
+- **Preview merged worktrees you can reclaim.** From your main checkout, run `vapor shepherd reclaim --worktrees --dry-run` in your own terminal. The preview lists eligible copies and their estimated sizes. It leaves the files in place.
+
 ## 0.8.25 (prerelease)
 
 - **Tell whether a mission can keep working.** Run `vapor mission show ID` while a question is open. The status tells you whether the mission is active or paused. An active mission can check again while it waits for your answer.
