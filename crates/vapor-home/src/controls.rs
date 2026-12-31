@@ -241,6 +241,10 @@ impl Pages {
         self.first == 0
     }
 
+    pub fn at_end(self) -> bool {
+        self.first == self.last
+    }
+
     pub fn new(total: usize, visible: usize, first: usize) -> Option<Self> {
         (visible > 0 && total > visible).then(|| Self {
             first,
@@ -259,7 +263,7 @@ impl Pages {
             Piece::tap(tone, format!(" {words} "), label)
         };
         let above = !self.at_top();
-        let below = self.first < self.last;
+        let below = !self.at_end();
         let mut buttons = vec![button("Prev", "↑", above), button("Next", "↓", below)];
         if width >= 22 {
             buttons.insert(0, button("Top", "Top", above));

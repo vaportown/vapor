@@ -980,7 +980,7 @@ impl Below {
             return None;
         }
         if plain
-            && free
+            && (free || targets::leaves_last_page(&self.frame, Which::Queue, key.code))
             && self
                 .targets
                 .resume_page(&self.frame, Which::Queue, key.code, &mut self.queue, &cx)

@@ -926,6 +926,33 @@ fn page_down_reaches_the_end_even_in_the_smallest_split() {
     }
 }
 
+// [queue.show-all] [queue.person-answers] [screen.widths]
+#[test]
+fn one_down_from_the_last_visible_page_reaches_the_choices() {
+    for (cols, rows) in [(22, 17), (40, 15), (80, 21), (100, 25)] {
+        let mut ask = permission();
+        ask.text = "Review the proposal?".into();
+        ask.detail = Some((1..=48).map(|n| format!("Step {n:02} done\n")).collect());
+        let mut pane = Pane::new(cols, rows, vec![ask]);
+        assert!(pane.types(CTRL_Q).is_empty());
+        assert!(pane.types(F6).is_empty());
+        for _ in 0..48 {
+            if pane.text().contains("Step 48 done") {
+                break;
+            }
+            assert!(pane.types("\x1b[6~").is_empty());
+        }
+        assert!(pane.text().contains("Step 48 done"), "{}", pane.text());
+        assert!(pane.types(DOWN).is_empty());
+        assert_eq!(
+            pane.types(&format!("{RIGHT}\r")),
+            [answer("edit", Given::One("1".into()))],
+            "{cols}x{rows}\n{}",
+            pane.text()
+        );
+    }
+}
+
 #[test]
 fn the_last_line_fits_without_making_room_for_a_pager() {
     let mut ask = permission();
