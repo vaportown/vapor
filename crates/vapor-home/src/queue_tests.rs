@@ -5225,11 +5225,13 @@ fn up_from_the_first_page_after_scrolling_reaches_the_same_choices() {
             text: (0..100).map(|i| format!("step-{i}\n")).collect(),
             ..keys()
         };
-        for wheel in [false, true] {
+        for (wheel, pages) in [(false, 1), (true, 1), (false, 2), (true, 2)] {
             let mut screen = at_the_queue(size, feed([long.clone()]));
             assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
             assert_eq!(answered(&mut screen, pressed(Code::Down), 3_500), NONE);
-            assert_eq!(answered(&mut screen, pressed(Code::Down), 4_000), NONE);
+            if pages == 2 {
+                assert_eq!(answered(&mut screen, pressed(Code::Down), 4_000), NONE);
+            }
             let (col, row) = place(screen.frame(), "Top").unwrap();
             let top = if wheel {
                 Input::Wheel { by: -100, col, row }
@@ -5238,12 +5240,75 @@ fn up_from_the_first_page_after_scrolling_reaches_the_same_choices() {
             };
             assert_eq!(answered(&mut screen, top, 4_500), NONE);
             let (_, start) = in_queue(screen.frame(), "step-0").unwrap();
-            assert_eq!(screen.frame().target(), None);
+            // Adjacent pages can overlap. The old mark may still be visible.
+            if size == (80, 24) {
+                assert_eq!(screen.frame().target().is_some(), pages == 1);
+            }
             assert_eq!(answered(&mut screen, pressed(Code::Up), 5_000), NONE);
             let label = lit(screen.frame()).unwrap();
             assert_eq!(in_queue(screen.frame(), &label).unwrap().1 + 1, start);
         }
     }
+}
+
+// [queue.show-all] [screen.tap]
+#[test]
+fn down_after_scrolling_and_ticking_a_choice_returns_to_the_visible_page() {
+    let request = Need {
+        text: (0..100).map(|i| format!("step-{i}\n")).collect(),
+        reply: Reply::Several {
+            answers: answers(&[("0", "Docs"), ("1", "Tests")]),
+        },
+        ..store()
+    };
+    for button in ["Next", "End"] {
+        let mut screen = at_the_queue((80, 24), feed([request.clone()]));
+        assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+        for (ms, label) in [(3_500, button), (4_000, "· Tests")] {
+            let (col, row) = place(screen.frame(), label).unwrap();
+            assert_eq!(answered(&mut screen, Input::Tap { col, row }, ms), NONE);
+        }
+        assert_eq!(lit(screen.frame()).as_deref(), Some("✓ Tests"));
+        let first = (1..100)
+            .find(|i| place(screen.frame(), &format!("step-{i}")).is_some())
+            .unwrap();
+        assert_eq!(answered(&mut screen, pressed(Code::Down), 4_500), NONE);
+        let frame = screen.frame();
+        let at = frame.rows[frame.target().unwrap()].y;
+        assert_eq!(
+            place(frame, &format!("step-{first}")).map(|(_, y)| y),
+            Some(at),
+            "{button}"
+        );
+    }
+}
+
+// [queue.show-all] [screen.widths]
+#[test]
+fn up_after_scrolling_to_a_full_screen_of_choices_stays_with_them() {
+    let request = Need {
+        text: "Read this line.\n".repeat(60),
+        reply: Reply::One {
+            answers: (0..20)
+                .map(|n| Answer {
+                    id: n.to_string(),
+                    label: format!("Choose folder number {n}"),
+                    opens: false,
+                    covers: None,
+                })
+                .collect(),
+        },
+        ..store()
+    };
+    let mut screen = at_the_queue((40, 16), feed([request]));
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+    assert_eq!(answered(&mut screen, pressed(Code::Down), 3_500), NONE);
+    let (col, row) = place(screen.frame(), "Top").unwrap();
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 4_000), NONE);
+    assert!(place(screen.frame(), "Choose folder number 0").is_some());
+    assert!(place(screen.frame(), "Read this line.").is_none());
+    assert_eq!(answered(&mut screen, pressed(Code::Up), 4_500), NONE);
+    assert!(lit(screen.frame()).is_some());
 }
 
 // [queue.show-all] [screen.tap] [screen.guard]

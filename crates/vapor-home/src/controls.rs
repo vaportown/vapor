@@ -237,6 +237,10 @@ pub(crate) struct Pages {
 }
 
 impl Pages {
+    pub fn at_top(self) -> bool {
+        self.first == 0
+    }
+
     pub fn new(total: usize, visible: usize, first: usize) -> Option<Self> {
         (visible > 0 && total > visible).then(|| Self {
             first,
@@ -254,7 +258,7 @@ impl Pages {
             let words = if width < 12 { small } else { label };
             Piece::tap(tone, format!(" {words} "), label)
         };
-        let above = self.first != 0;
+        let above = !self.at_top();
         let below = self.first < self.last;
         let mut buttons = vec![button("Prev", "↑", above), button("Next", "↓", below)];
         if width >= 22 {

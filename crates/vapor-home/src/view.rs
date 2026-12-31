@@ -867,7 +867,12 @@ pub trait Part {
         false
     }
 
-    /// A wheel or tap moved the highlight out of view. Return true if the arrow
+    /// Keep the controls above a manually scrolled page anchored to its visible text.
+    fn anchor_choices(&mut self, _visible: Range<usize>, _cx: &Cx) -> bool {
+        false
+    }
+
+    /// A wheel or tap moved the page. Return true if the arrow
     /// resumed reading on the line immediately beyond the visible edge.
     /// At the top, leave the highlight on the first row and let the part handle Up.
     fn resume_page(&mut self, _key: &str, _nth: usize, _down: bool, _cx: &Cx) -> bool {

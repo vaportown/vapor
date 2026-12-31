@@ -2348,6 +2348,19 @@ impl Part for Queue {
         self.open || self.page.is_some() || self.finished().is_some()
     }
 
+    fn anchor_choices(&mut self, visible: Range<usize>, cx: &Cx) -> bool {
+        let Some(page) = &mut self.page else {
+            return false;
+        };
+        let width = under(cx).width;
+        let row = match *page {
+            PageFocus::Above { row, width: w } if w == width && visible.contains(&row) => row,
+            _ => visible.start,
+        };
+        *page = PageFocus::Above { row, width };
+        true
+    }
+
     fn resume_page(&mut self, key: &str, nth: usize, down: bool, cx: &Cx) -> bool {
         let (Some(page), Some((_, first))) = (&mut self.page, page_key(key)) else {
             return false;
