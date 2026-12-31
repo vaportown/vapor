@@ -76,7 +76,8 @@ pub struct Pace {
     /// read for a failed turn.
     pub idle_settle: Duration,
     /// While idle the conversation is read again this often, in case the client did not
-    /// report the turn that failed.
+    /// report the turn that failed. The checks of the Codex service before a retry are this
+    /// far apart, too.
     pub idle_recheck: Duration,
     /// Pause between typing the continue sentence and pressing Enter.
     pub enter_delay: Duration,

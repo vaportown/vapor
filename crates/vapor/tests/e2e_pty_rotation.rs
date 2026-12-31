@@ -7280,13 +7280,18 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         }
     }
 
-    // [settings.now] Codex may keep drawing its timer indefinitely without
+    // [sessions.by-hand] Codex may keep drawing its timer indefinitely without
     // ending the turn or writing a terminal API failure to its conversation.
     fn real_pty_recovers_a_codex_network_wait_once() {
         check_codex_network_retry(NetworkCase::Waiting);
     }
 
-    // [sessions.by-hand] This turn has already ended. Esc would interrupt the editor.
+    // [sessions.by-hand] Codex can draw "Working" once more before it shows the interruption.
+    fn real_pty_continues_a_codex_turn_that_seems_to_work_after_escape() {
+        check_codex_network_retry(NetworkCase::WorkingAgain);
+    }
+
+    // [settings.now] This turn has already ended. Esc would interrupt the editor.
     fn real_pty_retries_a_failed_codex_workspace_lookup_without_escape() {
         check_codex_network_retry(NetworkCase::Failed);
     }
@@ -7297,12 +7302,13 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
 
     enum NetworkCase {
         Waiting,
+        WorkingAgain,
         Failed,
         NewRequest,
     }
 
     fn check_codex_network_retry(case: NetworkCase) {
-        let ended = !matches!(case, NetworkCase::Waiting);
+        let ended = matches!(case, NetworkCase::Failed | NetworkCase::NewRequest);
         let dir = unique_temp_dir("codex-network");
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
@@ -7313,13 +7319,13 @@ dd bs=1 count={size} of=$name-words 2>/dev/null
         };
         let empty = "Ask Codex to do anything";
         let wait = screen(
-            "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request",
+            "• Reconnecting... waiting for network (1h 09m 19s • esc to interrupt)\r\n  └ Connection failed: error sending request\r\n  └ Tip: Press f3 to search this conversation.",
             empty,
         );
         let stopped = if ended {
             "■ workspace routing discovery failed"
         } else {
-            "■ Conversation interrupted - tell the model what to do differently."
+            "■ Conversation interrupted - use /feedback if something went wrong"
         };
         let working = frame_file(&dir, "working", samples::CODEX_WORKING);
         let before_idle = if ended {
@@ -7329,16 +7335,24 @@ sleep 0.1
 printf '{{"timestamp":"%s","type":"event_msg","payload":{{"type":"task_complete","turn_id":"t1","last_agent_message":null,"error":{{"message":"workspace routing discovery failed","codex_error_info":"other"}}}}}}\n' "$({STAMP})" >&3"#
             )
         } else {
+            let again = match case {
+                NetworkCase::WorkingAgain => format!("cat '{working}'\nsleep 0.1"),
+                _ => String::new(),
+            };
             format!(
                 r#"cat '{}'
 {}
 [ "$esc" = 1b ] || exit 2
-printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3"#,
+{again}
+printf '%s\n' '{{"type":"event_msg","payload":{{"type":"turn_aborted","turn_id":"t1"}}}}' >&3
+# Codex reports its status before it draws the screen.
+printf '\033]7501;state=idle:app=codex\007'
+sleep 0.1"#,
                 frame_file(&dir, "wait", &wait),
                 read_key("esc"),
             )
         };
-        let ready = dir.join("online-twice");
+        let ready = dir.join("answered");
         let draft = frame_file(&dir, "draft", &screen(stopped, CONTINUE_PROMPT));
         let after_paste = if matches!(case, NetworkCase::NewRequest) {
             format!(
@@ -7383,25 +7397,32 @@ test -z "$text"
         let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy());
         config.cols = 160;
         config.pace = fast_pace();
-        config.pace.idle_settle = Duration::from_millis(60);
-        config.pace.idle_recheck = Duration::from_millis(80);
+        config.pace.idle_settle = Duration::from_millis(10);
+        let apart = Duration::from_millis(80);
+        config.pace.idle_recheck = apart;
         config.continue_policy.first_wait_ms = 0;
         let (events, sink) = event_log();
         let host = SharedBuf::default();
-        let probes = AtomicU64::new(0);
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let checks = Arc::clone(&times);
+        // The third check fails. After it, a turn that has ended needs two answers in a
+        // row, and one that waits needs five.
+        let enough = if ended { 5 } else { 8 };
         let outcome = PtySessionRunner::new(config, store)
             .with_network_check(move || {
                 use vapor_proto::network::State;
                 let (tx, rx) = mpsc::channel();
-                let sample = match probes.fetch_add(1, Ordering::Relaxed) {
-                    0 => State::Offline,
-                    1 => State::Online,
-                    2 => State::Unknown,
-                    4 => {
-                        fs::write(&ready, []).unwrap();
+                let mut checks = checks.lock().unwrap();
+                checks.push(std::time::Instant::now());
+                let sample = match checks.len() {
+                    1 => State::Offline,
+                    3 => State::Unknown,
+                    check => {
+                        if check == enough {
+                            fs::write(&ready, []).unwrap();
+                        }
                         State::Online
                     }
-                    _ => State::Online,
                 };
                 tx.send(sample).unwrap();
                 rx
@@ -7418,6 +7439,13 @@ test -z "$text"
             PoolEvent::SessionStatus { detail: Some(label), .. }
                 if label == vapor_proto::LiveActivity::WaitingForNetwork.label()
         )));
+        // Codex gets its time only if the checks are this far apart. A slow computer can
+        // only make them rarer.
+        let times = times.lock().unwrap();
+        assert!(
+            ended || times.windows(2).all(|two| two[1] - two[0] >= apart),
+            "{times:?}"
+        );
     }
 
     fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
@@ -19353,6 +19381,7 @@ exec perl -e '
     /// like any other.
     pub(crate) const LONG_RUN: &[crate::harness::Trial] = trials![
         real_pty_recovers_a_codex_network_wait_once,
+        real_pty_continues_a_codex_turn_that_seems_to_work_after_escape,
         real_pty_retries_a_failed_codex_workspace_lookup_without_escape,
         real_pty_new_codex_request_after_reconnect_cancels_enter,
         real_pty_claude_idle_session_on_a_full_login_goes_on_with_the_next_message,
