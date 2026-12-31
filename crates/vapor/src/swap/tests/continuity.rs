@@ -5,6 +5,64 @@
 
 use super::*;
 
+// [sessions.reopen] An ID can arrive before a turn. Codex can also
+// close its verified writer before the background sampler reports the ID.
+#[test]
+fn a_fresh_client_has_to_save_its_own_turn_before_reopening() {
+    use ProviderKind::{Antigravity, Claude, Codex};
+    let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+    let cwd = "/work";
+    for (provider, path, request) in [
+        (
+            Claude,
+            format!("projects/-work/{id}.jsonl"),
+            r#"{"type":"user","message":{"role":"user","content":"Finish the export."}}"#,
+        ),
+        (
+            Codex,
+            format!("sessions/2026/12/22/rollout-2026-12-22T00-00-00-{id}.jsonl"),
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Finish the export."}}"#,
+        ),
+        (
+            Antigravity,
+            format!("brain/{id}/.system_generated/logs/transcript_full.jsonl"),
+            r#"{"type":"USER_INPUT","status":"DONE","source":"USER","created_at":"2026-01-02T10:00:00Z","content":"Finish the export."}"#,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().canonicalize().unwrap();
+        let file = profile.join(&path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let header = serde_json::json!({"type":"session_meta","payload":{"id":id,"source":"cli"}});
+        std::fs::write(&file, format!("{header}\n")).unwrap();
+        let (mut active, _tx, _, _) = idle_handoff_client();
+        active.provider = provider;
+        active.account.provider = provider;
+        active.native_id = (provider != Codex).then(|| id.to_owned());
+        active.waiting_for_record = true;
+        let mut reader = FailureReader::new(&active, cwd);
+        reader.config_dir = Some(profile.clone());
+        reader.agy_brain = Some(profile.join("brain"));
+        if provider == Codex {
+            reader.last_verified_codex = Some(file.clone());
+        }
+        let (tx, rx) = mpsc::channel();
+        let runner = PtySessionRunner::new(
+            RunnerConfig::new(provider, cwd),
+            LocalPoolStore::in_memory(),
+        )
+        .with_spawn_callback(move |_, _, _, native| tx.send(native.unwrap().to_owned()).unwrap());
+        runner.register_saved_turn(&mut active, &reader);
+        assert!(active.saved_id().is_none());
+        assert!(rx.try_recv().is_err());
+        std::fs::write(&file, format!("{header}\n{request}\n")).unwrap();
+        runner.register_saved_turn(&mut active, &reader);
+        runner.register_saved_turn(&mut active, &reader);
+        assert_eq!(active.saved_id(), Some(id), "{provider:?}");
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [id]);
+    }
+}
+
 #[test]
 #[ignore = "waits for the editor to settle before each of 12 pastes (scripts/long-tests.sh)"]
 fn a_changed_codex_prefix_cannot_authorize_a_later_matching_draft() {

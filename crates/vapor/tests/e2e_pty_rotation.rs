@@ -4384,13 +4384,13 @@ perl -0777 -e '
             &stuck,
             &format!("#!/bin/sh\n{WATCHDOG}\nstty raw -echo\n{wait}\nexit 0\n"),
         );
-        // Echo at most the 38 columns after the prompt mark. A separate Enter
-        // submits each draft. After the receipt, catch any unexpected fourth one.
+        // Wrap the whole draft before accepting its Enter. After the
+        // receipt, catch any unexpected fourth one.
         let ready = dir.join("mock_claude_c.pl");
         let hold = signal_fifo(&dir.join("hold.fifo"));
         // Bring up the terminal and handle all three drafts in one process.
         // Starting a shell, stty and a reader can outlast admission under load.
-        let draft = samples::CLAUDE_IDLE.replace("❯ ", "❯ %.38s");
+        let draft = samples::CLAUDE_IDLE.replace("❯ ", "❯ %s");
         fs::write(dir.join("idle.frame"), samples::CLAUDE_IDLE).unwrap();
         fs::write(dir.join("draft.frame"), draft).unwrap();
         fs::write(dir.join("working.frame"), samples::CLAUDE_WORKING).unwrap();
@@ -4421,7 +4421,9 @@ for (1..3) {
     sysread(STDIN, my $line, 65536) or exit 3;
     exit 3 if $line =~ /\r/;
     $handoff //= $line;
-    printf $draft, $line;
+    my $visible = $line;
+    $visible =~ s/(.{64})/$1\r\n  /g;
+    printf $draft, $visible;
     sysread(STDIN, my $key, 1) or exit 4;
     exit 4 unless $key eq "\r";
     print $out "$line\n" or exit 6;
@@ -5206,6 +5208,23 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
     /// waited on nobody. This mock does the same: a read that holds text and Enter together
     /// only adds to the draft; only an Enter of its own sends it.
     fn real_pty_rotation_sends_the_handoff_with_an_enter_of_its_own() {
+        for record in [
+            FirstRecord::Saved,
+            FirstRecord::ThenExit,
+            FirstRecord::HeaderOnly,
+        ] {
+            check_first_record(record);
+        }
+    }
+
+    #[derive(PartialEq, Clone, Copy)]
+    enum FirstRecord {
+        Saved,
+        ThenExit,
+        HeaderOnly,
+    }
+
+    fn check_first_record(record: FirstRecord) {
         let dir = unique_temp_dir("rotation-enter");
         let cfg_a = dir.join("cfg-a");
         let cfg_b = dir.join("cfg-b");
@@ -5266,12 +5285,18 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
                  ' '{idle}' '{draft}' '{working}' || exit $?\n\
                  test \"$1\" = --session-id || exit 5\n\
                  mkdir -p \"$CLAUDE_CONFIG_DIR/projects/{slug}\"\n\
-                 printf '%s\\n' '{ASKED}' > \"$CLAUDE_CONFIG_DIR/projects/{slug}/$2.jsonl\"\n\
+                 file=\"$CLAUDE_CONFIG_DIR/projects/{slug}/$2.jsonl\"\n\
+                 printf '%s\\n' '{{\"type\":\"session-owner\"}}' > \"$file\"\n\
+                 if [ {header_only} = true ]; then sleep 0.5; exit 0; fi\n\
+                 printf '%s\\n' '{ASKED}' >> \"$file\"\n\
+                 if [ {exit_now} = true ]; then exit 0; fi\n\
                  for step in $(seq 1 50); do\n\
                    test -s registered && exit 0\n\
                    sleep 0.1\n\
                  done\n\
-                 exit 6\n"
+                 exit 6\n",
+                header_only = record == FirstRecord::HeaderOnly,
+                exit_now = record == FirstRecord::ThenExit,
             ),
         );
 
@@ -5286,6 +5311,11 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-session-enter".to_string());
         config.pace = fast_pace();
+        if record == FirstRecord::ThenExit {
+            // The child writes the first request as it exits. The next
+            // scheduled probe cannot be the one that learns the ID.
+            config.pace.copy_watch_every = Duration::from_secs(60);
+        }
         config.handoff_dir = dir.join("handoffs");
         config.admission_timeout = Duration::from_secs(10);
 
@@ -5322,15 +5352,22 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         // the first saved record can replace the original conversation.
         let registrations: Vec<_> = rx.try_iter().collect();
         assert_eq!(registrations.first(), Some(&None), "{registrations:?}");
-        let saved = fs::read_to_string(dir.join("registered")).unwrap();
-        assert!(
-            cfg_b
-                .join("projects")
-                .join(slug)
-                .join(format!("{saved}.jsonl"))
-                .is_file()
-        );
-        assert_eq!(registrations.last(), Some(&Some(saved)));
+        if record == FirstRecord::HeaderOnly {
+            assert!(
+                registrations.iter().all(Option::is_none),
+                "{registrations:?}"
+            );
+        } else {
+            let saved = fs::read_to_string(dir.join("registered")).unwrap();
+            assert!(
+                cfg_b
+                    .join("projects")
+                    .join(slug)
+                    .join(format!("{saved}.jsonl"))
+                    .is_file()
+            );
+            assert_eq!(registrations.last(), Some(&Some(saved)));
+        }
         assert_eq!(
             outcome.active_account_id,
             AccountId("claude:b".to_string()),
@@ -14359,8 +14396,7 @@ perl -0777 -e '
                 held = frame_file(
                     &dir,
                     "held",
-                    &samples::CLAUDE_IDLE
-                        .replace("❯ ", "❯ You are continuing an active coding session")
+                    &samples::CLAUDE_IDLE.replace("❯ ", "❯ [Pasted text #1]")
                 ),
                 working = frame_file(&dir, "claude-working", samples::CLAUDE_WORKING),
                 draft = frame_file(&dir, "echo", &draft),

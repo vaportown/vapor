@@ -7,6 +7,57 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// [sessions.reopen] A header, a worker, or an incomplete last line
+// cannot take the place of the previous conversation.
+#[test]
+fn only_a_saved_main_turn_confirms_the_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile");
+    let id = "0f8e6c1a-aaaa-4bbb-8ccc-0123456789ab";
+    let path = profile.join("transcript.jsonl");
+    let saved = |provider| has_saved_turn(provider, fs::File::open(&path).unwrap(), id);
+    use vapor_proto::ProviderKind::{Antigravity, Claude, Codex};
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let request = r#"{"type":"user","message":{"role":"user","content":"Finish the export."}}"#;
+    let header = r#"{"type":"session-owner"}
+{"type":"progress"}
+{"type":"user","sessionId":"other","message":{"content":"Another turn."}}
+{"type":"user","isSidechain":true,"message":{"content":"Worker."}}
+"#;
+    for partial in ["", request, "{\"type\":\"user\""] {
+        fs::write(&path, format!("{header}{partial}")).unwrap();
+        assert!(!saved(Claude));
+    }
+    for size in [5, 300_000] {
+        let snapshot = serde_json::json!({"type":"file-history-snapshot","data":"x".repeat(size)});
+        fs::write(&path, format!("{header}{snapshot}\n{request}\n")).unwrap();
+        assert!(saved(Claude));
+    }
+    let codex = json!({"type":"session_meta","payload":{"id":id,"source":"cli"}}).to_string();
+    let asked =
+        r#"{"type":"event_msg","payload":{"type":"user_message","message":"Finish the export."}}"#;
+    for boot in [
+        json!({"type":"session_meta","payload":{"id":"other"}}),
+        json!({"type":"session_meta","payload":{"id":id,"source":"subagent"}}),
+    ] {
+        fs::write(&path, format!("{boot}\n{asked}\n")).unwrap();
+        assert!(!saved(Codex));
+    }
+    for (provider, boot, request) in [
+        (Codex, codex.as_str(), asked),
+        (
+            Antigravity,
+            r#"{"type":"CHECKPOINT"}"#,
+            r#"{"type":"USER_INPUT","status":"DONE","source":"USER","created_at":"2026-01-02T10:00:00Z","content":"Finish the export."}"#,
+        ),
+    ] {
+        fs::write(&path, format!("{boot}\n")).unwrap();
+        assert!(!saved(provider));
+        fs::write(&path, format!("{boot}\n{request}\n")).unwrap();
+        assert!(saved(provider), "{provider:?}");
+    }
+}
+
 /// 2027-01-15T00:00:00Z.
 const DAY_MS: u64 = 1_799_971_200_000;
 /// Noon that day. Every fixture row is stamped within the day.

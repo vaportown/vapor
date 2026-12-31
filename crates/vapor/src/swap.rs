@@ -6174,6 +6174,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             if let Some(carry) = &self.report_carry
                 && handover_at <= now
                 && !awaiting_codex_launch
+                // A new wrapper would treat the generated ID as a saved conversation.
+                && !active.waiting_for_record
                 && !active.reserved()
                 && rotation.phase() == RotationPhase::Running
                 && pending_pty.is_none()
@@ -6651,9 +6653,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let mut copied = self.record_native_copy(&mut active, now);
             // Claude Code says which conversation it has open. The person's options can keep
             // Vapor from naming the first one, and `/clear` and `/resume` open others.
-            if active.provider == ProviderKind::Claude && now >= look_at {
+            if now >= look_at
+                && (active.provider == ProviderKind::Claude || active.waiting_for_record)
+            {
                 look_at = now + self.config.pace.copy_watch_every;
-                if let Some(session) = failures.claude_session()
+                if active.provider == ProviderKind::Claude
+                    && let Some(session) = failures.claude_session()
                     && active.native_id.as_ref() != Some(&session.id)
                 {
                     self.copied.replace(Some(ResumeConversation {
@@ -6670,13 +6675,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         view = ScreenView::read(&active);
                     }
                     copied = true;
-                } else if active.waiting_for_record
-                    && let Some(path) = failures.named_claude_path()
-                    && conversation_in(&path) == active.native_id.as_deref()
-                    && path.metadata().is_ok_and(|file| file.len() > 0)
-                {
-                    active.waiting_for_record = false;
-                    self.registers(&active.account, active.saved_id());
+                } else {
+                    if active.provider == ProviderKind::Codex {
+                        failures.codex_path(active.last_change);
+                    }
+                    self.register_saved_turn(&mut active, &failures);
                 }
             }
             if copied
@@ -6688,16 +6691,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             {
                 heartbeat.sync_conversation(lease.token, pid, id);
             }
-            let observed_conv = rotation
-                .active_lease()
-                .zip(
-                    active
-                        .conversation_source
-                        .as_ref()
-                        .or(active.trail_source.as_ref())
-                        .map(|source| source.pid),
-                )
-                .and_then(|(lease, pid)| heartbeat.take_conversation_change(lease.token, pid));
+            let observed_conv = heartbeat.observed_id(rotation.active_lease(), &active);
             let discovered = if let Some(id) = observed_conv
                 && active.native_id.as_deref() != Some(id.as_str())
             {
@@ -6725,7 +6719,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 false
             };
             if copied || discovered {
-                active.waiting_for_record = false;
                 if copied && let Some(recorder) = &mut recovery {
                     recorder.follow(
                         &self.config,
@@ -6743,8 +6736,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 failures.set_native_id(active.native_id.as_deref());
                 less = listed && self.lost_in_the_list(&active);
-                self.registers(&active.account, active.native_id.as_deref());
+                if active.waiting_for_record {
+                    self.register_saved_turn(&mut active, &failures);
+                } else {
+                    self.registers(&active.account, active.native_id.as_deref());
+                }
             } else if less
+                && !active.waiting_for_record
                 && view.at_empty_prompt
                 && !router.has_draft()
                 && active.output_current()
@@ -7922,6 +7920,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // on. The request on its last screen is settled by what that screen shows, when all
         // of the client's output arrived and the screen is whole.
         host_tty::wait_if_ending();
+        // A client can write its first turn and exit between two probes.
+        // Register it before SessionEnded, never from the newest file in a folder.
+        if active.waiting_for_record && active.native_id.is_none() {
+            active.native_id = heartbeat.observed_id(rotation.active_lease(), &active);
+        }
+        self.register_saved_turn(&mut active, &failures);
         active.look_over(&mut host_out);
         let _ = host_out.end();
         if let Some(recorder) = recovery {
@@ -8017,6 +8021,39 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             active_provider: active.provider,
             handoff_receipts,
         })
+    }
+
+    fn register_saved_turn(&self, active: &mut LivePty, reader: &FailureReader) {
+        if !active.waiting_for_record {
+            return;
+        }
+        let path = match active.provider {
+            ProviderKind::Claude => reader.named_claude_path(),
+            ProviderKind::Codex => reader.active_path().or_else(|| reader.closed_codex_path()),
+            ProviderKind::Antigravity => None,
+        };
+        let root = match active.provider {
+            ProviderKind::Antigravity => reader.agy_brain.as_deref().and_then(Path::parent),
+            _ => reader.config_dir.as_deref(),
+        };
+        let Some(root) = root.and_then(|p| p.canonicalize().ok()) else {
+            return;
+        };
+        let relative = path.as_deref().and_then(|p| p.strip_prefix(&root).ok());
+        // A Codex writer seen by the terminal can close before the sampler
+        // learns the ID. The rollout header must confirm that same ID.
+        let candidate = active.native_id.as_deref().or_else(|| {
+            (active.provider == ProviderKind::Codex)
+                .then(|| codex::conversation_of(relative?))
+                .flatten()
+        });
+        if let Some(id) = candidate
+            && saved_turn(active.provider, &root, relative, id)
+        {
+            active.native_id = Some(id.to_owned());
+            active.waiting_for_record = false;
+            self.registers(&active.account, active.saved_id());
+        }
     }
 
     /// A walk can try a login twice. The second try counts.
@@ -9472,11 +9509,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             if had_finished {
                                 self.nothing_was_cut_off();
                             }
-                            // A generated --session-id can name a file that doesn't
-                            // exist yet. Register the login now and the ID once saved.
+                            // A launch ID or an empty log does not prove the
+                            // replacement saved a turn. Keep the old recovery record.
                             active.waiting_for_record = !goes_on
-                                && active.launch.explicit_id.is_some()
-                                && active.launch.explicit_id == active.native_id;
+                                && (active.native_id.is_none()
+                                    || active.launch.explicit_id == active.native_id);
                             // Starting over on the same login needs no new
                             // registration yet. None there means a deliberate clear.
                             if receipt.from_account != receipt.to_account
@@ -11853,6 +11890,29 @@ fn agy_brain_dir(account: &AccountRecord) -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".gemini/antigravity-cli/brain"))
 }
 
+/// A newly opened client must save a turn before it can replace the
+/// conversation that Home and Rex would reopen. Check only its own files.
+pub(crate) fn saved_turn(
+    provider: ProviderKind,
+    root: &Path,
+    relative: Option<&Path>,
+    id: &str,
+) -> bool {
+    if !vapor_providers::trail::uuid(id) {
+        return false;
+    }
+    let recorded = |path: &Path| {
+        vapor_os::private_file::open_regular_below(root, path)
+            .is_ok_and(|file| vapor_providers::interrupted::has_saved_turn(provider, file, id))
+    };
+    if provider == ProviderKind::Antigravity {
+        let logs = Path::new("brain").join(id).join(".system_generated/logs");
+        return recorded(&logs.join("transcript.jsonl"))
+            || recorded(&logs.join("transcript_full.jsonl"));
+    }
+    relative.is_some_and(|path| conversation_in(path) == Some(id) && recorded(path))
+}
+
 fn safe_no_symlink_file(root: &Path, components: &[&str]) -> Option<PathBuf> {
     let mut path = root.canonicalize().ok()?;
     for component in components {
@@ -12684,6 +12744,14 @@ impl LeaseHeartbeat {
             .lock()
             .ok()?
             .take_conversation_change(active, pid)
+    }
+
+    fn observed_id(&self, lease: Option<&vapor_proto::Lease>, client: &LivePty) -> Option<String> {
+        let source = client
+            .conversation_source
+            .as_ref()
+            .or(client.trail_source.as_ref())?;
+        self.take_conversation_change(lease?.token, source.pid)
     }
 
     fn sync_conversation(&self, active: LeaseToken, pid: u32, id: &str) {

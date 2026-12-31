@@ -202,7 +202,9 @@ impl Recorder {
         self.child = child;
         self.activity = Activity::default();
         while self.ready.try_recv().is_ok() {}
-        if self.sent.take().is_some() {
+        // A replacement uses the same Rex reference. Keep it published
+        // while the recorder checks the new conversation.
+        if client.is_none() && self.sent.take().is_some() {
             publish(out, None);
         }
         let _ = self.tx.send(Change::Client(self.generation, client));
@@ -287,8 +289,21 @@ fn record(
         }
         match change {
             Ok(Change::Client(client_gen, client)) => {
-                if last.take().is_some() {
-                    clear(&store, &owner.session);
+                if let Some(prior) = &mut last {
+                    // Keep the last usable conversation until its successor
+                    // has a record. Never resume work or reuse approvals from
+                    // the old client. Both current processes must exit first.
+                    let kept = client.as_ref().and_then(|client| {
+                        prior.child = client.child;
+                        prior.child_birth = vapor_os::peer::process_birth(client.child)?;
+                        prior.working = false;
+                        prior.options.turn_off_approvals();
+                        store.save(prior).ok()
+                    });
+                    if kept.is_none() {
+                        last = None;
+                        clear(&store, &owner.session);
+                    }
                 }
                 generation = client_gen;
                 active = client;
@@ -314,6 +329,19 @@ fn record(
         let Some(mut next) = checkpoint(&owner, client, state) else {
             continue;
         };
+        if generation > 1
+            && last.as_ref().is_none_or(|old| {
+                old.account != next.account || old.conversation != next.conversation
+            })
+            && !crate::swap::saved_turn(
+                next.provider,
+                &client.profile,
+                Some(&next.relative_file),
+                &next.conversation,
+            )
+        {
+            continue;
+        }
         if let Some(prev) = &last
             && next.saved.saturating_sub(prev.saved) < 60
         {
@@ -434,6 +462,7 @@ mod tests {
     fn a_record_stays_until_the_session_ends_in_order() {
         for (case, kept) in [
             ("the client is gone, and the wrapper fails", true),
+            ("the new client saved only a session header", true),
             ("nobody can read the client's conversation", true),
             ("a signal ends the client and the wrapper", true),
             ("the disk is full, and the wrapper fails", true),
@@ -445,7 +474,11 @@ mod tests {
             let (profile, cwd) = (home.path().join("login"), "/work".to_owned());
             let file = vapor_providers::claude::conversation_path(&profile, &cwd, ID);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, "{}\n").unwrap();
+            std::fs::write(
+                &file,
+                "{\"type\":\"user\",\"message\":{\"content\":\"Check the export.\"}}\n",
+            )
+            .unwrap();
             let store = Recovery::new(home.path());
             store.configure(Some(true)).unwrap();
             let session = SessionId("fixture".into());
@@ -491,7 +524,29 @@ mod tests {
                 };
                 tx.send(Change::Registered(subject)).unwrap();
             };
-            if case.starts_with("nobody") {
+            if case.starts_with("the new client") {
+                let working = Activity {
+                    working: true,
+                    approved: true,
+                };
+                tx.send(Change::Activity(working)).unwrap();
+                assert!(ready.recv_timeout(Duration::from_secs(5)).is_ok());
+                let profile = home.path().join("other");
+                let id = "22345678-aaaa-4bbb-8ccc-0123456789ab";
+                let path = vapor_providers::claude::conversation_path(&profile, "/work", id);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "{\"type\":\"session-owner\"}\n").unwrap();
+                let replacement = Client {
+                    child: child.id(),
+                    account: AccountId("claude:b".into()),
+                    provider: ProviderKind::Claude,
+                    profile,
+                    options: Options::default(),
+                    claude: Some(id.into()),
+                };
+                tx.send(Change::Client(2, Some(Box::new(replacement))))
+                    .unwrap();
+            } else if case.starts_with("nobody") {
                 std::fs::remove_file(&file).unwrap();
             } else if case.starts_with("recovery is off") {
                 store.configure(None).unwrap();
