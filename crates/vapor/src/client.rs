@@ -1170,7 +1170,11 @@ impl VaporClient {
         if matches!(status, 404 | 405) {
             return Err(Failed("Vapor's service is older than this command. When sessions and jobs are idle, run `vapor daemon restart` and try again.".into()));
         }
-        let error = if (200..300).contains(&status) {
+        // A server error may follow a successful write. Only a direct refusal
+        // can let the sign-in command discard a newly created private home.
+        let error = if (200..300).contains(&status)
+            || path == vapor_proto::AgySignIn::ROUTE && !matches!(status, 400 | 403 | 409 | 422)
+        {
             Unconfirmed
         } else {
             Failed
@@ -1238,7 +1242,7 @@ impl VaporClient {
     pub(crate) async fn save_agy_sign_in(
         &self,
         login: &vapor_proto::AgySignIn,
-    ) -> Result<AccountRecord, String> {
+    ) -> Result<AccountRecord, RegistrationError> {
         self.register_login(
             "POST",
             vapor_proto::AgySignIn::ROUTE,
@@ -1247,7 +1251,6 @@ impl VaporClient {
         )
         .await
         .map(|(row, _)| row)
-        .map_err(RegistrationError::message)
     }
 
     /// Only an explicit label in `harness add` renames a matching login.

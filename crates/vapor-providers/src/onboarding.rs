@@ -127,7 +127,7 @@ pub fn keep_login_status(ledger: &PoolLedger, edit: &mut AccountRecord) -> std::
         })?;
     // Keep the current login, including details the screen never receives.
     // A renewal can change its display name or supply a missing folder.
-    // Antigravity also records which login owns the client's single slot.
+    // Antigravity also records which login owns the shared sign-in.
     let slot = vapor_proto::ExclusiveSlotMeta::from_record(edit);
     *edit = AccountRecord {
         label: std::mem::take(&mut edit.label),

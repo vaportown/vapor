@@ -10765,6 +10765,50 @@ fn whole_paths(args: &mut [String], from: &str, to: &str) {
     }
 }
 
+/// [usage.actions] Antigravity takes one or two dashes for every option.
+/// Return the conversation it names and keep only arguments for a replacement.
+/// A value can itself look like a flag, even the end of options.
+fn agy_arguments(args: &[String], mut keep: impl FnMut(&String)) -> Option<&str> {
+    let mut words = args.iter();
+    let mut conversation = None;
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            break;
+        }
+        let flag = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix('-'))
+            .unwrap_or_default();
+        let (name, inline) = flag
+            .split_once('=')
+            .map_or((flag, None), |(name, value)| (name, Some(value)));
+        match name {
+            "conversation" | "resume" | "r" => {
+                conversation = inline.or_else(|| words.next().map(String::as_str));
+            }
+            "c" | "continue" => {}
+            "i" | "prompt-interactive" | "p" | "print" | "prompt" => {
+                if inline.is_none() {
+                    words.next();
+                }
+            }
+            "add-dir" | "agent" | "effort" | "hub-port" | "input-format" | "json-schema"
+            | "log-file" | "mode" | "model" | "output-format" | "print-timeout" | "project"
+            | "settings" => {
+                keep(arg);
+                if inline.is_none()
+                    && let Some(value) = words.next()
+                {
+                    keep(value);
+                }
+            }
+            _ if arg.starts_with("-i") => {}
+            _ => keep(arg),
+        }
+    }
+    conversation
+}
+
 /// Drops one-shot CLI initial prompts, Codex `resume`/`fork` subcommand targets, and what
 /// makes Claude Code look for a conversation from `extra_args` on replacement launches so a
 /// rotated client opens at an empty prompt and takes Vapor's staged handoff instead of
@@ -10777,6 +10821,11 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
         Fork,
     }
 
+    if provider == ProviderKind::Antigravity {
+        let mut kept = Vec::new();
+        agy_arguments(args, |arg| kept.push(arg.clone()));
+        return Some(kept);
+    }
     let end = args.iter().position(|a| a == "--").unwrap_or(args.len());
     let delimited_prompt = end + 1 < args.len();
     let args = &args[..end];
@@ -10838,28 +10887,6 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
             out.extend_from_slice(&args[i..i + taken]);
             i += taken;
             continue;
-        }
-        if provider == ProviderKind::Antigravity {
-            // The switch chooses the conversation after choosing the login.
-            // A new home has a different history, including its last conversation.
-            let name = arg.split('=').next().unwrap_or_default();
-            if matches!(name, "-c" | "--continue") {
-                i += 1;
-                continue;
-            }
-            if matches!(name, "-r" | "--resume" | "--conversation") {
-                i += if arg.contains('=') { 1 } else { 2 };
-                continue;
-            }
-            if arg == "--prompt-interactive" || arg == "-i" {
-                i += 2;
-                continue;
-            }
-            if arg.starts_with("--prompt-interactive=") || (arg.starts_with("-i") && arg.len() > 2)
-            {
-                i += 1;
-                continue;
-            }
         }
         if provider == ProviderKind::Codex {
             if codex::takes_value(arg) {
@@ -13054,8 +13081,8 @@ enum SwitchMiss {
     DidNotStart,
     /// The private Codex editor did not retain the handoff.
     DraftNotShown,
-    /// It waits for an answer that only the person gives. The command opens this login.
-    Asks(StartQuestion, String),
+    /// The person can answer by command or by choosing the login in Vapor.
+    Asks(StartQuestion, Option<String>),
     /// The pool did not say which login has room, so this names none.
     NoAnswer,
     /// The conversation was edited while the client started. It names no login either.
@@ -13120,8 +13147,12 @@ fn rotation_wait_notice(
         let at_once = retry == Some(StartupRetry::QUICK) && !changed;
         let failed = misses.iter().any(|(_, m)| *m == SwitchMiss::StartupFailed);
         let asks = misses.iter().find_map(|(login, miss)| match miss {
-            SwitchMiss::Asks(question, _) => {
-                Some(format!("{} {}.", label(login), question.words()))
+            SwitchMiss::Asks(question, command) => {
+                let mut text = format!("{} {}.", label(login), question.words());
+                if command.is_none() {
+                    text.push_str(&answer_in_vapor(login));
+                }
+                Some(text)
             }
             _ => None,
         });
@@ -13162,8 +13193,15 @@ fn rotation_wait_notice(
     format!("\r\n[vapor] {}\r\n", sentences.join(" "))
 }
 
-/// The command that opens a login by itself, for the questions that it asks at its start.
-fn command_to_open(account: &AccountRecord) -> String {
+fn answer_in_vapor(login: &str) -> String {
+    format!(
+        " In Vapor, choose {} for a new session in this folder and answer there.",
+        label(login)
+    )
+}
+
+/// A private Antigravity login starts through Vapor. Bare agy opens the shared one.
+fn command_to_open(account: &AccountRecord) -> Option<String> {
     let own = account.config_dir.as_deref().filter(|dir| !dir.is_empty());
     let (variable, program, folder) = match account.provider {
         ProviderKind::Claude => {
@@ -13171,15 +13209,15 @@ fn command_to_open(account: &AccountRecord) -> String {
             ("CLAUDE_CONFIG_DIR", "claude", folder)
         }
         ProviderKind::Codex => ("CODEX_HOME", "codex", own.map(PathBuf::from)),
-        ProviderKind::Antigravity => return "agy".into(),
+        ProviderKind::Antigravity => return (!account.has_agy_profile()).then(|| "agy".into()),
     };
-    folder.map_or_else(
+    Some(folder.map_or_else(
         || program.into(),
         |dir| {
             let dir = vapor_providers::approval_hook::shell_quote(&dir.to_string_lossy());
             label(&format!("{variable}={dir} {program}"))
         },
-    )
+    ))
 }
 
 /// What a session that stays at its limit tells the person: the limit, what became of each
@@ -13213,10 +13251,15 @@ fn rotation_failed_headline(
         outcomes.push("the conversation changed during the switch".into());
     }
     let mut commands = Vec::new();
+    let mut in_vapor = String::new();
     for (login, miss) in misses {
         if let SwitchMiss::Asks(question, command) = miss {
             outcomes.push(format!("{login} {}", question.words()));
-            commands.push(format!("`{command}`"));
+            if let Some(command) = command {
+                commands.push(format!("`{command}`"));
+            } else {
+                in_vapor.push_str(&answer_in_vapor(login));
+            }
         }
     }
     if !outcomes.is_empty() {
@@ -13245,6 +13288,7 @@ fn rotation_failed_headline(
             series(&commands)
         ));
     }
+    text.push_str(&in_vapor);
     if let Some(reason) = refusal {
         text.push(' ');
         text.push_str(reason);
@@ -20824,9 +20868,11 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
                 private
                     .facets
                     .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
-                let named = |args: Vec<String>| {
+                let with_login = |args: Vec<String>, pin: Option<&AccountId>| {
                     let mut config = RunnerConfig::new(provider, cwd);
                     config.extra_args = args;
+                    config.pin_initial_provider = true;
+                    config.first_login = pin.cloned();
                     let mut run = PtySessionRunner::new(config, LocalPoolStore::in_memory());
                     run.launch_accounts
                         .replace(Some(vec![account.clone(), private.clone()]));
@@ -20834,10 +20880,57 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
                     run.remember_what_it_resumes();
                     Ok::<_, String>(run.starts_from().map(|from| from.account))
                 };
-                assert_eq!(
-                    named(vec![format!("--conversation={id}")]),
-                    Ok(Some(account.id.clone()))
-                );
+                let named = |args| with_login(args, None);
+                assert!(with_login(vec![format!("--resume={id}")], Some(&private.id)).is_err());
+                for name in ["conversation", "resume", "r"] {
+                    for dash in ["-", "--"] {
+                        for args in [
+                            vec![format!("{dash}{name}"), id.to_string()],
+                            vec![format!("{dash}{name}={id}")],
+                        ] {
+                            assert_eq!(
+                                named(args.clone()),
+                                Ok(Some(account.id.clone())),
+                                "{args:?}"
+                            );
+                        }
+                    }
+                }
+                for flag in [
+                    "-i",
+                    "--i",
+                    "-prompt-interactive",
+                    "-p",
+                    "--print",
+                    "--prompt",
+                    "--project",
+                ] {
+                    assert_eq!(
+                        named(vec![flag.into(), format!("--resume={id}")]),
+                        Ok(None),
+                        "{flag}"
+                    );
+                }
+                assert_eq!(named(vec!["--".into(), format!("--resume={id}")]), Ok(None));
+                // [sessions.reopen] The saved login kept its ID when it moved
+                // to a private home. Its earlier conversations stayed shared.
+                let reopen = |id: &str| {
+                    let mut config = RunnerConfig::new(provider, cwd);
+                    config.primer = false;
+                    config.resume = Some(ResumeConversation {
+                        id: id.into(),
+                        account: private.id.clone(),
+                    });
+                    let mut run = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+                    run.launch_accounts
+                        .replace(Some(vec![account.clone(), private.clone()]));
+                    run.name_what_continues()?;
+                    Ok::<_, String>(run)
+                };
+                let reopened = reopen(id).unwrap();
+                assert_eq!(reopened.opens().unwrap().account, account.id);
+                let argv = reopened.build_spawn_spec(&account, true).unwrap().argv;
+                assert!(argv.windows(2).any(|w| w == [command, id]), "{argv:?}");
                 fs::create_dir_all(path.join("conversations")).unwrap();
                 let private_id = "0198f0aa-1111-7222-8333-444455556667";
                 fs::write(
@@ -20849,8 +20942,18 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
                     named(vec!["-r".into(), private_id.into()]),
                     Ok(Some(private.id.clone()))
                 );
+                assert_eq!(
+                    reopen(private_id).unwrap().opens().unwrap().account,
+                    private.id
+                );
                 fs::write(path.join(&file), "another").unwrap();
                 assert!(named(vec!["--resume".into(), id.into()]).is_err());
+                assert_eq!(
+                    with_login(vec![format!("--resume={id}")], Some(&private.id)),
+                    Ok(Some(private.id.clone()))
+                );
+                assert!(reopen(id).is_err());
+                assert!(reopen("0198f0aa-1111-7222-8333-444455556668").is_err());
             }
 
             let first = runner.build_spawn_spec(&account, true).unwrap().argv;
@@ -23518,23 +23621,50 @@ esac
         let mut moved = private.clone();
         moved.config_dir = Some("/another".into());
         assert!(!agy_can_resume(Some(&private), &moved));
-        for resume in [
-            "--conversation previous",
-            "--resume=previous",
-            "-r previous",
-            "--continue",
-            "-c",
+        for name in [
+            "conversation",
+            "resume",
+            "r",
+            "continue",
+            "c",
+            "prompt-interactive",
+            "i",
+            "p",
+            "print",
+            "prompt",
         ] {
-            let args = format!("--model gemini {resume} --mode plan")
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            assert_eq!(
-                replacement_cli_args(ProviderKind::Antigravity, &args).unwrap(),
-                ["--model", "gemini", "--mode", "plan"],
-                "{resume}"
-            );
+            let values = if matches!(name, "continue" | "c") {
+                ["", "=true", "=false"]
+            } else {
+                [" previous", "=previous", " --another-option"]
+            };
+            for dash in ["-", "--"] {
+                for value in values {
+                    let args = format!("--model gemini {dash}{name}{value} --mode plan")
+                        .split_whitespace()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        replacement_cli_args(ProviderKind::Antigravity, &args).unwrap(),
+                        ["--model", "gemini", "--mode", "plan"],
+                        "{args:?}"
+                    );
+                }
+            }
         }
+        let args = [
+            "-project",
+            "--continue",
+            "--settings",
+            "--resume=literal",
+            "-input-format",
+            "stream-json",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            replacement_cli_args(ProviderKind::Antigravity, &args).unwrap(),
+            args
+        );
     }
 
     #[test]
@@ -24227,6 +24357,43 @@ esac
         );
     }
 
+    // [approvals.judge] Bare agy opens the shared login and cannot answer a
+    // private login's question about this folder.
+    #[test]
+    fn a_private_agy_folder_question_needs_the_same_login_in_vapor() {
+        let mut agy = codex_account("agy:work", "Work", Path::new("/private"), false);
+        agy.provider = ProviderKind::Antigravity;
+        let asks = |login: &AccountRecord| {
+            [(
+                "Work".to_owned(),
+                SwitchMiss::Asks(StartQuestion::Folder, command_to_open(login)),
+            )]
+        };
+        let wait = waits(None);
+        let headline = |login: &AccountRecord| {
+            rotation_failed_headline("Antigravity limit", None, &asks(login), &wait)
+        };
+        assert!(headline(&agy).contains("run `agy`"));
+        agy.facets.insert(
+            vapor_proto::AGY_PROFILE.into(),
+            serde_json::json!({"email":"work@example.org","version":vapor_providers::agy_profile::VERSION}),
+        );
+        for text in [
+            headline(&agy),
+            rotation_wait_notice(&wait, &asks(&agy), false, None),
+        ] {
+            assert!(text.contains("asks whether to trust this folder"), "{text}");
+            assert!(
+                text.contains("In Vapor, choose Work for a new session in this folder"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("`agy`") && !text.contains("/private"),
+                "{text}"
+            );
+        }
+    }
+
     /// What a session that could not move off a limit says to the person: the limit, what
     /// became of each harness tried, and the way out a model limit leaves open.
     #[test]
@@ -24302,7 +24469,7 @@ esac
              `CODEX_HOME='/logins/my home' codex` in this session's folder."
         );
         home.config_dir = None;
-        assert_eq!(command_to_open(&home), "codex");
+        assert_eq!(command_to_open(&home).as_deref(), Some("codex"));
         assert_eq!(
             rotation_failed_headline("Claude usage limit reached", None, &[], wait),
             "Claude usage limit reached. No login has room."

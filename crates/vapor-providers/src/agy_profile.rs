@@ -17,6 +17,7 @@ use vapor_proto::{AccountRecord, AgyProfile};
 pub const VERSION: &str = AgyProfile::VERSION;
 const TREE: &str = ".config/vapor/profiles/agy";
 const DATA: &str = ".gemini/antigravity-cli";
+const CREDENTIAL: &str = "antigravity-oauth-token-unified";
 const UNSAFE: &str = "Check the owner and permissions of the private Antigravity folder.";
 const CHANGED: &str = "The private Antigravity login changed. Sign in to that login again.";
 
@@ -107,7 +108,7 @@ pub fn resolve(home: &Path, name: &str) -> io::Result<PathBuf> {
     folder_is_safe(&dir.join(".gemini"), false)?;
     folder_is_safe(&config, false)?;
     // Refuse a substitution without opening the credential.
-    match std::fs::symlink_metadata(config.join("antigravity-oauth-token-unified")) {
+    match std::fs::symlink_metadata(config.join(CREDENTIAL)) {
         Ok(meta) if !meta.is_file() || !private_file::trusted_config(&meta, false) => {
             return Err(invalid());
         }
@@ -193,6 +194,50 @@ pub fn prepare(
     let mut command = command(bin, &validate(home, config)?);
     command.args(["--no-server", "login", "--no-browser"]);
     Ok(SignIn::Prompt(command))
+}
+
+/// Repair a misdirected sign-in only after a person names the account to sign
+/// out. Check it again in the original, private home after the prompt. The
+/// client alone can access the sign-in and must report the home signed out.
+pub fn retry_after_confirmation(
+    home: &Path,
+    row: &AccountRecord,
+    confirmed: &str,
+    bin: &str,
+    timeout: Duration,
+) -> io::Result<SignIn> {
+    let config = local_config(home, row)?;
+    let expected = row.agy_profile().ok_or_else(invalid)?;
+    if expected.email.eq_ignore_ascii_case(confirmed) {
+        return Err(invalid());
+    }
+    let stamp = || -> io::Result<_> {
+        let meta = std::fs::symlink_metadata(config.join(CREDENTIAL))?;
+        if !private_file::trusted_config(&meta, false) {
+            return Err(invalid());
+        }
+        Ok((
+            private_file::file_identity(&meta).ok_or_else(invalid)?,
+            meta.modified()?,
+            meta.len(),
+        ))
+    };
+    let before = stamp()?;
+    let signed_in = identity(home, &config, bin, timeout)?;
+    let mut logout = command(bin, &validate(home, &config)?);
+    if !signed_in.email.eq_ignore_ascii_case(confirmed) || stamp()? != before {
+        return Err(Error::other(CHANGED));
+    }
+    logout.args(["--no-server", "logout"]);
+    if !crate::native_output::read(logout, timeout, 4096)?
+        .0
+        .success()
+    {
+        return Err(Error::other(
+            "Antigravity couldn't sign out of the private folder.",
+        ));
+    }
+    prepare(home, &config, bin, false, timeout)
 }
 
 /// Ask the client again at enrollment, even if the calling terminal already saw an address.

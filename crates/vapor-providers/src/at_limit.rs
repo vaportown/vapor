@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(describe(&row, Some("sol"), NOW).door, Door::Open);
         row.usage.as_mut().unwrap().observed_at_secs = NOW - 10;
         assert_eq!(describe(&row, Some("astra"), NOW).door, Door::Open);
-        // Antigravity has one login at a time on this Mac.
+        // Only the owner of the shared Antigravity sign-in can use it.
         let mut agy = login("agy:b", None, limit(60, Some(90 * HOUR)));
         for (state, door) in [
             (ExclusiveSlotState::Active, Door::Open),

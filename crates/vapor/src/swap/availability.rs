@@ -1762,7 +1762,7 @@ mod tests {
         use SwitchMiss::{
             Asks, Changed, CodexRefused, DidNotStart, Limited, NoAnswer, StartupFailed,
         };
-        let asks = Asks(StartQuestion::Hooks, "codex".into());
+        let asks = Asks(StartQuestion::Hooks, Some("codex".into()));
         let pace = Pace::default();
         let misses = |kinds: &[SwitchMiss]| -> Vec<_> {
             let named = kinds.iter().map(|kind| ("b".into(), kind.clone()));

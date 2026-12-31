@@ -164,14 +164,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// can be from before Claude Code copied the conversation for another login. It leads to the
     /// copy, and the person is told.
     pub(super) fn name_what_continues(&mut self) -> Result<Option<&'static str>, String> {
-        if self.opens().is_some() {
+        if self.restore.is_some() {
             return Ok(None);
         }
         if self.config.provider == ProviderKind::Antigravity {
             self.name_agy_conversation()?;
             return Ok(None);
         }
-        if self.config.provider != ProviderKind::Claude {
+        if self.config.resume.is_some() || self.config.provider != ProviderKind::Claude {
             return Ok(None);
         }
         let only = self.only_login();
@@ -200,26 +200,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }))
     }
 
-    // [usage.actions] An explicit conversation belongs to the home with its database.
-    // Leave --continue to the client in the chosen login, where it means the latest there.
-    fn name_agy_conversation(&self) -> Result<(), String> {
-        let args = &self.config.extra_args;
-        let id = args
-            .iter()
-            .take_while(|a| *a != "--")
-            .enumerate()
-            .filter_map(|(i, arg)| {
-                let (name, value) = arg
-                    .split_once('=')
-                    .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
-                if !matches!(name, "-r" | "--conversation" | "--resume") {
-                    return None;
-                }
-                value.or_else(|| args.get(i + 1).map(String::as_str))
-            })
-            .last();
-        let Some(id) = id.filter(|id| vapor_providers::trail::uuid(id)) else {
-            return Ok(());
+    // [sessions.reopen] A login can move to a private home while a closed
+    // conversation stays in the shared one. Locate its database before leasing.
+    // Leave --continue to the client in the chosen login.
+    fn name_agy_conversation(&mut self) -> Result<(), String> {
+        let id = match &self.config.resume {
+            Some(resume) => resume.id.as_str(),
+            None => {
+                let typed = super::agy_arguments(&self.config.extra_args, |_| {});
+                let Some(id) = typed.filter(|id| vapor_providers::trail::uuid(id)) else {
+                    return Ok(());
+                };
+                id
+            }
         };
         let logins = self.accounts_for_launch()?;
         if !logins.iter().any(AccountRecord::has_agy_profile) {
@@ -242,9 +235,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     account: login.id.clone(),
                 };
                 super::verified_conversation(&self.config, login, &conversation)?;
-                Some(conversation)
+                Some((conversation, login.has_agy_profile()))
             });
-        let Some(conversation) = found.next() else {
+        let Some((conversation, private)) = found.next() else {
             return Err(
                 "Vapor couldn't find this conversation in the selected Antigravity logins.".into(),
             );
@@ -252,7 +245,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         if found.next().is_some() {
             return Err("More than one Antigravity login has this conversation. Choose a login for this session.".into());
         }
-        self.named.replace(Some(conversation));
+        if let Some(saved) = &mut self.config.resume {
+            if private && saved.account != conversation.account {
+                return Err("Open the conversation on its original Antigravity login.".into());
+            }
+            *saved = conversation;
+        } else {
+            self.named.replace(Some(conversation));
+        }
         Ok(())
     }
 

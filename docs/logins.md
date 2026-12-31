@@ -45,6 +45,8 @@ Antigravity asks you to sign in once. It stores this sign-in in a file under `~/
 
 When several logins have room for the same model release and effort, new Antigravity sessions try your default first. To choose a different ready login, run `vapor harness login <id> --default`. A login you pick for one session takes precedence. Without a private folder, logins take turns using the shared sign-in.
 
+If you renew a private login with the wrong account, run the sign-in command again. Vapor asks you to type the address to sign out of that private folder. Press Enter without typing it to cancel.
+
 A conversation stays in the folder where it began. `--continue` opens the latest conversation for the login you start. Removing a private login from Vapor leaves its sign-in and conversation files on disk.
 
 **Ask your agent** “Run `vapor harness ls` and tell me which Antigravity logins are ready and which one is the default.”
