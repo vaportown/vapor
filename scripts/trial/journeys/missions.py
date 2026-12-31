@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 
 """Missions: from a brief to the archive, with a manager of one client and a worker of another."""
-import re, sqlite3
+import json, re, sqlite3, time
 
 from home import choice, comes, until
 from journeys import journey
+from rex import TERMINAL
 
 
 @journey("missions.list", "missions.wait", "missions.any-client", "missions.stop", limit=330)
@@ -57,6 +58,43 @@ def from_brief_to_archive(home):
     me.misses("Keep the suite green", cols=52)
     home.check(not comes(lambda: len(home.calls("manager turn")) > turns, 5), "a manager works for an archived mission")
     home.check(len([r for r in home.calls("prompt") if "Fix the screen test" in r["prompt"]]) == 1, "the worker's brief was sent more than once")
+
+
+@journey("missions.recover", "sessions.rex-untouched", limit=90, new=True)
+def superseded_opening(home):
+    """A worker's first opening failed. After a restart the daemon has its receipt but the task points elsewhere."""
+    home.start_rex()
+
+    def open_pane(name, command):
+        group, tab = home.app.open("Worker", command, home.root / "work", group=name)
+        return group, tab, home.app.pane()["block_id"]
+
+    def panes():
+        return {(g, t, b) for g, _, tabs in home.app.tree() for t, _, blocks in tabs for b, _ in blocks}
+
+    def process(group, block):
+        return home.app.call(TERMINAL + "process", session_id=group, block_id=block)
+
+    error = ["sh", "-c", "echo 'This session was closed or is already running.'; exit 1"]
+    group, tab, failed = open_pane("Renamed", error)
+    open_pane("Renamed", error)  # Same title and output, but the person opened it.
+    _, _, live = open_pane("Renamed", ["sleep", "120"])
+    other, _, personal = open_pane("❖ Missions", error)
+    _, _, moved = open_pane("❖ Missions", error)
+    until(lambda: (process(group, failed).get("last_exit") or {}).get("exit_code") == 1, "the opening didn't fail")
+    pid = until(lambda: (process(group, live).get("child") or {}).get("pid"), "the other program didn't start")
+    keep = panes() - {(group, tab, failed)}
+    front = home.app.front_tab()
+    # What the previous daemon saved before it lost the reply from Rex.
+    at = int(time.time())
+    file = home.root / ".local/state/vapor/rex-groups.json"
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps({"missions": {"id": group}, "session_panes": {
+        failed: [group, at], live: [group, at], personal: [other, at], moved: [group, at]}}))
+    home.start_daemon()
+    until(lambda: all(w["window_id"] != tab for w in home.app.views[group]["windows"]), "the failed opening stayed", 50)
+    home.check(panes() == keep and home.app.front_tab() == front, "another pane changed or took focus")
+    home.check(process(group, live)["child"]["pid"] == pid, "the running worker changed")
 
 
 @journey("missions.limit", limit=400)

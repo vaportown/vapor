@@ -23,6 +23,19 @@ fn clear(store: &Recovery, session: &SessionId) {
     let _ = store.clear_own(session, std::process::id());
 }
 
+fn retire_inherited(store: &Recovery, session: &SessionId, block: &str) {
+    let pid = std::process::id();
+    if let Some(item) = store.get(&reference(session))
+        && item.session == *session
+        && item.block == block
+        && item.wrapper == pid
+        && vapor_os::peer::process_birth(pid).as_ref() == Some(&item.wrapper_birth)
+    {
+        // Consume compares the entire checkpoint again under its file lock.
+        let _ = store.consume(&item);
+    }
+}
+
 /// Rex Program Resume Protocol. Only the wrapper owns the record, even
 /// when its child uses the same terminal protocol.
 fn report(id: Option<&str>, pid: u32, time: u64, key: &str) -> String {
@@ -99,7 +112,7 @@ pub(crate) struct Recorder {
 }
 
 impl Recorder {
-    pub(crate) fn start(config: &RunnerConfig, restored: Option<&Checkpoint>) -> Option<Self> {
+    fn block() -> Option<String> {
         if !std::io::stdout().is_terminal()
             || !std::io::stdin().is_terminal()
             || std::env::var_os("OSC7577_TOKEN").is_none_or(|v| v.is_empty())
@@ -107,7 +120,26 @@ impl Recorder {
         {
             return None;
         }
-        let block = super::super::RexEnv::detect().block?;
+        super::super::RexEnv::detect().block
+    }
+
+    /// [missions.recover] A release handover replaces the wrapper in place.
+    /// Rex still has the command published by the previous release under our PID.
+    pub(crate) fn withdraw_mission(session: &SessionId, out: &mut impl Write) {
+        let Some(block) = Self::block() else { return };
+        publish(out, None);
+        if let Some(home) = home() {
+            let session = session.clone();
+            let _ = std::thread::Builder::new()
+                .name("vapor-rex".into())
+                .spawn(move || {
+                    retire_inherited(&Recovery::new(&home), &session, &block);
+                });
+        }
+    }
+
+    pub(crate) fn start(config: &RunnerConfig, restored: Option<&Checkpoint>) -> Option<Self> {
+        let block = Self::block()?;
         let home = home()?;
         let store = Recovery::new(&home);
         let settings = store.settings()?;
@@ -364,6 +396,37 @@ fn checkpoint(owner: &Owner, client: &Client, state: Activity) -> Option<Checkpo
 mod tests {
     use super::*;
     const ID: &str = "12345678-aaaa-4bbb-8ccc-0123456789ab";
+
+    // [missions.recover] A new wrapper inherits the PID and terminal of the
+    // old release. A different pane or a reused PID belongs to someone else.
+    #[cfg(unix)]
+    #[test]
+    fn a_mission_handover_retires_only_its_own_checkpoint() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Recovery::new(home.path());
+        store.configure(Some(true)).unwrap();
+        let pid = std::process::id();
+        let birth = vapor_os::peer::process_birth(pid).unwrap();
+        let session = SessionId("mission-chat".into());
+        let key = reference(&session);
+        for (block, wrapper, born, keep) in [
+            ("other", pid, &birth[..], true),
+            ("pane", pid + 1, &birth, true),
+            ("pane", pid, "earlier", true),
+            ("pane", pid, &birth, false),
+        ] {
+            let item: Checkpoint = serde_json::from_value(serde_json::json!({
+                "generation": store.settings().unwrap().generation, "host": "here", "session": session,
+                "block": block, "wrapper": wrapper, "wrapper_birth": born, "child": 1, "child_birth": "one",
+                "saved": 1, "cwd": "/work", "cwd_key": "folder", "account": "claude:a", "provider": "claude",
+                "conversation": ID, "relative_file": "log", "profile_key": "a", "working": false,
+                "options": Options::default(),
+            })).unwrap();
+            store.save(&item).unwrap();
+            retire_inherited(&store, &session, "pane");
+            assert_eq!(store.get(&key), keep.then_some(item));
+        }
+    }
 
     /// When Rex ends, the wrapper lives on for a moment, and its client can be gone before it.
     #[cfg(unix)]
