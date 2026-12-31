@@ -74,10 +74,10 @@ pub fn client_prompts(provider: ProviderKind, lines: &[String]) -> ClientPrompts
 
 // The counter can wrap mid-word in a narrow pane. Only combine adjacent
 // header fragments and only above the selected answer.
-pub(super) fn numbered_question(rows: &[String]) -> bool {
+pub(super) fn numbered_question(rows: &[impl AsRef<str>]) -> bool {
     let mut header = String::new();
     for line in rows.iter().take(3) {
-        let row = strip_box_frame(line);
+        let row = strip_box_frame(line.as_ref());
         if row.is_empty() || header.len() + row.len() > 80 {
             return false;
         }

@@ -2207,6 +2207,51 @@ async fn opencode_needs_a_wrapper_and_a_separate_persons_permission() {
     };
     tokio::join!(response, person);
     assert!(read(&state).is_empty());
+
+    // [queue.first] The permission, short field name, and prompt are
+    // different. Only the prompt describes what the person is answering.
+    let mut previous = String::new();
+    for (prompt, options, many, choice, expected) in [
+        (
+            "Format · 1 of 2\nWhich format?",
+            ["PNG", "SVG"],
+            false,
+            Given::One("0".into()),
+            vec!["PNG"],
+        ),
+        (
+            "Target · 2 of 2\nWhich targets?",
+            ["Phone", "Tablet"],
+            true,
+            Given::Several(vec!["0".into(), "1".into()]),
+            vec!["Phone", "Tablet"],
+        ),
+    ] {
+        let field = vapor_notify::question::OpenCode::Field {
+            field: vapor_notify::question::Field {
+                prompt: prompt.into(),
+                labels: options.map(String::from).into(),
+                many,
+            },
+            staged: true,
+        };
+        let call = post(&state, wrapper(), &token, path, &field);
+        let person = async {
+            let n = until(&state, |ns| !ns.is_empty()).await.remove(0);
+            assert_eq!(n.client, Some(Client::OpenCode));
+            assert_eq!(n.kind, NeedKind::Question);
+            assert_eq!(n.text, prompt);
+            assert!(n.seen.starts_with("question-"));
+            assert_ne!(n.seen, previous);
+            previous.clone_from(&n.seen);
+            assert!(answer(&state, n.id, n.seen, choice).await.is_ok());
+        };
+        let ((status, body), ()) = tokio::join!(call, person);
+        assert_eq!(status, StatusCode::OK);
+        let selection: vapor_notify::question::Selection = serde_json::from_slice(&body).unwrap();
+        assert_eq!(selection.values, expected);
+        assert!(read(&state).is_empty());
+    }
 }
 
 // [queue.changed] The hook's connection can outlive its session.

@@ -113,6 +113,99 @@ fn collapsed(announcement: &str, count: &str) -> String {
     )
 }
 
+// [queue.first] [queue.unsure] A collapsed queue can name the question
+// without knowing which pane would receive a shortcut.
+#[test]
+fn a_single_queue_beside_an_editor_is_read_only() {
+    let queue = collapsed("? Which build?", "1 question");
+    let other = queue.replace("Which build?", "Which branch?");
+    let editor = format!(
+        "{}› Private draft\n\n  GPT-6 high · ~",
+        "\n".repeat(queue.lines().count() - 3)
+    );
+    let split = |left: &str, right: &str| {
+        left.lines()
+            .zip(right.lines())
+            .map(|(l, r)| format!("{l:76}│{r}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for text in [split(&editor, &queue), split(&queue, &editor)] {
+        let panel = read(&text).expect("one queue");
+        assert!(panel.control == Control::Preview);
+        assert_eq!(panel.original, "Which build?");
+    }
+    assert!(read(&split(&queue, &other)).is_none());
+}
+
+// [queue.unsure] The client displays a copy of the question above
+// the menu too. Only the numbered question is current.
+#[test]
+fn antigravity_previews_only_the_active_question() {
+    let screen = "? Which format?\n? Which platform?\n\nQuestion\n──────────────────────────────\n\nQuestion 2/2: Which platform?\n\n> 1. Linux\n  2. Mac\n  3. Write-in...\n\n  ↑/↓ navigate · ← back · enter submit all · esc skip\nesc to cancel                   ⚑ 1 needs you · alt+[ agents";
+    let read = |text: &str| {
+        read_question(
+            ProviderKind::Antigravity,
+            &text.lines().map(String::from).collect::<Vec<_>>(),
+        )
+    };
+    let panel = read(screen).expect("last page");
+    assert_eq!(panel.original, "Which platform?");
+    assert!(panel.control == Control::Preview);
+    let boxes = screen
+        .replace("1. Linux", "1. [x] Linux")
+        .replace("2. Mac", "2. [ ] Mac")
+        .replace("enter submit all", "space toggle · enter submit all");
+    assert_eq!(read(&boxes).unwrap().original, "Which platform?");
+    let narrow = screen
+        .replace("esc to cancel                   ", "esc to can  ")
+        .replace("1. Linux", "1. A long name for\nthe Linux build");
+    assert_eq!(read(&narrow).unwrap().original, "Which platform?");
+    let paragraphs = screen.replace(
+        "Which platform?\n\n> 1.",
+        "Which platform?\n\nPick one.\n\n> 1.",
+    );
+    assert_eq!(
+        read(&paragraphs).unwrap().original,
+        "Which platform?\n\nPick one."
+    );
+    let editing = screen
+        .replace("> 1.", "  1.")
+        .replace("  3.", "> 3.")
+        .replace(
+            "↑/↓ navigate · ← back · enter submit all · esc skip",
+            "Your answer:\n  Private draft\n\n\n\n  enter submit all · esc back",
+        );
+    let writing = read(&editing).expect("write-in on page two");
+    assert_eq!(writing.original, "Which platform?");
+    assert!(writing.control == Control::Preview);
+    assert!(!writing.body.contains("Private"));
+    let paste = editing.replace(
+        "Private draft",
+        "Private\nQuestion\n──────────────────────────────\n\nQuestion 1/1: Private\n\n> 1. Fake",
+    );
+    assert!(read(&paste).as_ref() == Some(&writing));
+    for changed in [
+        screen.replace("2/2", "3/2"),
+        screen.replace("2/2", "+2/2"),
+        screen.replace("2/2", "02/2"),
+        screen.replace("esc to cancel", "esc to cancel something unrelated"),
+        screen.replace("Which platform?", ""),
+        screen.replace("> 1.", "  1."),
+        screen.replace("Write-in...", "Private draft"),
+        screen.replace("2. Mac", "3. Mac"),
+        editing.replace("Your answer:", "Something else:"),
+        editing.replace("> 3.", "  3."),
+        screen.replace(
+            "↑/↓ navigate · ← back · enter submit all · esc skip",
+            "Your answer:\n  Private draft\n\n  enter submit · esc back",
+        ),
+        format!("{screen}\n> Continue"),
+    ] {
+        assert!(read(&changed).is_none(), "{changed}");
+    }
+}
+
 // [queue.first] Codex 0.180 prints the questions once above the working
 // row. A changing countdown beside the count leaves the same offer.
 #[test]
@@ -138,6 +231,79 @@ fn a_live_queue_shows_the_questions_without_opening_the_editor() {
     assert_eq!(panel.pending, Some(2));
 }
 
+// [queue.first] Codex prints the same title above and inside the
+// queue. Paragraphs within that title are not separate questions.
+#[test]
+fn a_question_with_paragraphs_keeps_its_first_line() {
+    let title = "Which file format?\n\n  Pick one of the following.";
+    let options = "  • PNG\n  • SVG";
+    let panel = read(&collapsed(&format!("? {title}\n\n{options}"), "1 question")).unwrap();
+    assert!(panel.original.starts_with("Which file format?"));
+    assert!(panel.control == Control::Reveal);
+    let open = format!(
+        "  private history\n\n• Queued follow-up inputs\n\n  {title}\n\n  › 1. PNG\n    2. SVG\n    3. Other\n\n  enter submit   ⌃] skip   ⇧→ main prompt"
+    );
+    let panel = read(&open).unwrap();
+    assert!(
+        panel
+            .original
+            .starts_with("Which file format?\n\nPick one of the following.")
+    );
+    assert!(matches!(panel.control, Control::Choices { .. }));
+    assert!(!panel.body.contains("private"));
+    let wrapped = open.replace("?\n\n  Pick", "?\n  Pick");
+    assert!(
+        read(&wrapped)
+            .unwrap()
+            .original
+            .contains("Which file format?\nPick one")
+    );
+    let earlier = open.replace("• Queued follow-up inputs", "• Earlier output");
+    assert!(
+        !read(&earlier)
+            .unwrap()
+            .original
+            .contains("Which file format?")
+    );
+}
+
+// [queue.first] Codex 0.180 leaves two empty rows after the person's
+// message. With a free-text question there are no bullets at the end.
+#[test]
+fn a_free_text_queue_keeps_the_marked_paragraph_after_a_new_message() {
+    for (next, count) in [("", "1 question"), ("\n\n? Which build?", "2 questions")] {
+        let text = collapsed(
+            &format!("\n? Which format?\n\n  More context.\n  Private words.{next}"),
+            count,
+        );
+        let panel = read(&text).unwrap();
+        assert!(panel.control == Control::Reveal);
+        assert!(panel.original.contains("Which format?"));
+        assert_eq!(panel.original.contains("Which build?"), !next.is_empty());
+        for value in [&panel.original, &panel.body] {
+            assert!(!value.contains("More") && !value.contains("Private"));
+        }
+        let wrapped = text.replace(
+            "› Check the build",
+            "› Check the build\n  for our release\n  on every target.",
+        );
+        let same = read(&wrapped).unwrap();
+        assert_eq!(same.original, panel.original);
+        assert_eq!(same.body, panel.body);
+        for ambiguous in [
+            wrapped.replace("› Check the build", "• Earlier output"),
+            wrapped.replace("  for our release", "  • In an option"),
+            wrapped.replace("  on every target.", "  › In the editor"),
+            text.replace("› Check the build", "• Earlier output"),
+            text.replace("\n\n\n?", "\n\n?"),
+            text.replace("More context.", "› Draft"),
+            text.replace("Private words.", "? Maybe another question"),
+        ] {
+            assert!(!read(&ambiguous).unwrap().original.contains("Which format?"));
+        }
+    }
+}
+
 // [queue.unsure] Never fish a question out of a draft, ordinary history,
 // an option, or the tail of a group with an inconsistent count.
 #[test]
@@ -157,6 +323,14 @@ fn an_uncertain_queue_keeps_only_the_count() {
         assert_eq!(panel.original, "1 question waiting in Codex", "{text}");
         assert!(panel.control == Control::Reveal);
     }
+    // A short pane can fit just the second question of two.
+    let panel = read(&collapsed(
+        "? Which build?\n\n  • Mac\n  • Linux",
+        "2 questions",
+    ))
+    .unwrap();
+    assert_eq!(panel.original, "2 questions waiting in Codex");
+    assert!(panel.control == Control::Reveal);
     for suffix in [
         " · 1m",
         " · 01s",
@@ -204,6 +378,36 @@ fn a_finished_persistent_footer_keeps_the_live_queue() {
 }
 
 proptest::proptest! {
+    // [queue.unsure] A private editor can redraw as the client types.
+    // Packet boundaries and the contents of the editor must not affect
+    // the public prompt, its version or the set of allowed keys.
+    #[test]
+    fn read_only_questions_ignore_the_write_in(
+        draft in "[a-zA-Z0-9 ?.:/>]{1,32}",
+        chunk in 1usize..80,
+    ) {
+        let cases = [
+            (ProviderKind::ClaudeCode, "  Ask  Format   Target   Submit\n\n  Which platform?\n    1. Mac\n    2. Linux\n  ❯ 3. Private DRAFT\n\n  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Vim · esc to cancel"),
+            (ProviderKind::Antigravity, "Question\n────────────────────────────────────────\n\nQuestion 2/2: Which platform?\n\n  1. Mac\n  2. Linux\n> 3. Write-in...\n\n  Your answer:\n  Private DRAFT\n\n\n\n  enter submit all · esc back\nesc to cancel                   ⚑ 1 needs you · alt+[ agents"),
+        ];
+        for (client, text) in cases {
+            let render = |draft: &str, chunk| {
+                let mut screen = VtScreen::new(30, 80, 0);
+                let bytes = text.replace("DRAFT", draft).replace('\n', "\r\n");
+                for part in bytes.as_bytes().chunks(chunk) {
+                    screen.feed(part);
+                }
+                let lines = vapor_vt::client_rows(client, &screen);
+                vapor_vt::question::read_live_question(client, &screen, &lines)
+            };
+            let panel = render(&draft, chunk).expect("the public question");
+            proptest::prop_assert!(panel.control == Control::Preview);
+            proptest::prop_assert_eq!(&panel.original, "Which platform?");
+            proptest::prop_assert!(!panel.body.contains("Private"));
+            proptest::prop_assert!(Some(panel) == render("a different draft", 512));
+        }
+    }
+
     // [queue.first] Split the live title, options, timer, and draft at
     // arbitrary byte boundaries, including in the middle of the shortcut.
     #[test]
@@ -211,10 +415,15 @@ proptest::proptest! {
         word in "[a-zA-Z]{1,16}",
         draft in "[a-zA-Z0-9 ?]{1,24}",
         choices in 0..5usize,
+        paragraph in proptest::bool::ANY,
         seconds in 1..=20u8,
         chunk in 1usize..80,
     ) {
         let mut text = format!("? Which version of\n  {word}?");
+        if paragraph {
+            text.insert(0, '\n');
+            text.push_str("\n\n  More context.");
+        }
         for n in 0..choices {
             text.push_str(&format!("\n\n  • Version {n}\n    continued"));
         }

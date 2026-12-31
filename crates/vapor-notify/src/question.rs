@@ -33,6 +33,9 @@ pub enum Input {
     WithOther(Vec<String>),
     Text,
     Reveal,
+    /// The prompt is known. Only the client's own editor can receive an answer.
+    InPane,
+    /// The panel is incomplete. It may still need a question hint.
     Preview,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

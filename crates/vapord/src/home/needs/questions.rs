@@ -126,6 +126,7 @@ impl Questions {
                 answers: vec![say("reveal", "Show question")],
             },
             Input::Text => wire::Reply::Text,
+            Input::InPane => wire::Reply::Pane,
             Input::Preview => {
                 need.detail = Some(
                     match live
@@ -142,7 +143,7 @@ impl Questions {
                 wire::Reply::Pane
             }
         };
-        if need.reply != wire::Reply::Pane {
+        if live.form.input != Input::Preview {
             need.kind = NeedKind::Question;
         }
     }
@@ -464,4 +465,45 @@ fn a_question_waits_for_its_call_to_take_ownership() {
     next.open();
     assert!(send().is_ok());
     drop((first, second));
+}
+
+// [queue.first] [queue.changed] The prompt is known even when only the
+// client can accept an answer. Do not guess at it or leave old buttons.
+#[test]
+fn a_read_only_question_shows_the_current_prompt_without_accepting_input() {
+    let questions = Questions::default();
+    let mut row: Need = serde_json::from_value(json!({
+        "id":"one", "kind":"check_session", "from":"Build", "text":"First page",
+        "since":1, "reply":{"with":"pane"}, "seen":"1"
+    }))
+    .unwrap();
+    for (id, prompt) in [(1, "Which build?"), (2, "Which platform?")] {
+        let report: Report = serde_json::from_value(json!({
+            "session_id":"s1", "instance":"0123456789abcdef0123456789abcdef",
+            "form":{"id":id, "original":prompt, "input":"in_pane"}
+        }))
+        .unwrap();
+        let ready = PollReady::default();
+        let (_, _poll) = questions.offer("s1", 7, report, ready.clone()).unwrap();
+        let last = row.seen.clone();
+        ready.open();
+        questions.show("s1", Some(7), &mut row);
+        assert_eq!(row.kind, NeedKind::Question);
+        assert_eq!(row.reply, wire::Reply::Pane);
+        assert_eq!(row.text, prompt);
+        assert_ne!(row.seen, last);
+        assert!(row.detail.is_none());
+        for input in [
+            Given::One("pick-1".into()),
+            Given::Text("draft".into()),
+            Given::One("reveal".into()),
+        ] {
+            assert_eq!(
+                questions
+                    .send("s1", Some(7), &row.id, &row.seen, input)
+                    .unwrap_err(),
+                changed()
+            );
+        }
+    }
 }

@@ -11,8 +11,8 @@ newest one lacks:
 - an option or a Codex setting that Vapor passes.
 - a question at the first start with Vapor's own options.
 A client puts many sentences together from pieces, so its program doesn't hold them. That's why this also opens some
-dialogs of the newest Claude Code, with a service on this machine in place of Anthropic's. It reports each one that
-Vapor's readers don't find, or find only in part.
+dialogs of each new client, with local services in place of their models. It reports each one that Vapor's readers
+don't find, or find only in part, including a menu whose prompt has gone missing.
 
 Look at each. Then write the new version into clients.json, also after teaching a reader the words of a new version.
 
@@ -25,7 +25,7 @@ Usage: check-clients.py look FOLDER   installs into FOLDER, compares, and writes
                                       missing any more.
 """
 import codecs, concurrent.futures, contextlib, fcntl, hashlib, http.server, json, multiprocessing, os, pathlib, platform, pty, re, select
-import shutil, signal, struct, subprocess, sys, termios, time, traceback
+import runpy, shutil, signal, struct, subprocess, sys, termios, time, traceback
 from dataclasses import dataclass, field
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -40,7 +40,7 @@ READERS = ["vapor-vt/src", "vapor-providers/src", "vapor/src/autopilot.rs", "vap
 COLUMNS, ROWS = 120, 40
 QUIET = 0.5  # A client that has written nothing for so long waits for somebody.
 PAUSE = 1  # Claude Code can take an Enter that comes along with the text for a line break.
-# Prints what Vapor's readers find in what Claude Code wrote to its terminal.
+# Prints what Vapor's readers find in what the client wrote to its terminal.
 READ = ["cargo", "run", "--locked", "-q", "-p", "vapor-vt", "--example", "read_screen", "--", str(COLUMNS), str(ROWS)]
 MADE_UP = "vapor-has-no-such-option"
 VERSION = r"\d+\.\d+\.\d+"
@@ -79,12 +79,17 @@ class Dialog:
     use: tuple      # The tool that the service asks for then, and what for. FOLDER is where the session works.
     found: str      # What our reader prints about it.
     reader: str     # Where our reader is.
+    after: tuple = ()  # A key and what the reader must find on the next screen.
 
 
 AGY = "https://storage.googleapis.com/antigravity-public/antigravity-cli/{version}-{build}/" + {
     ("Darwin", "arm64"): "darwin-arm/cli_mac_arm64", ("Linux", "aarch64"): "linux-arm/cli_linux_arm64",
 }.get((platform.system(), platform.machine()), "linux-x64/cli_linux_x64") + ".tar.gz"
 AGY_NEWEST = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
+PARSER = {"question": "Which parser should stay?", "header": "Parser", "multiSelect": False,
+          "options": [{"label": "Old", "description": "Use the old one"}, {"label": "New", "description": "Use the new one"}]}
+CLAUDE_ASK = "vapor-vt/src/claude_question.rs"
+AGY_QUESTIONS = runpy.run_path(str(HERE / "test-agy-questions.py"))
 CLIENTS = {
     "claude": Client(
         "Claude Code", "claude", "curl -fsSL https://claude.ai/install.sh | bash",
@@ -94,10 +99,13 @@ CLIENTS = {
          "--settings", "{}", "--session-id", "0b0f4d3e-6b1f-4d7c-9a55-0d6f0f1c2a3b"],
         [("Choose the text style", "\r"), ("Select login method", "")],
         {"the question about a folder": Dialog("", (), "folder FOLDER", "vapor-vt/src/folder_question.rs"),
-         "a question of its own": Dialog("Ask me", ("AskUserQuestion", {"questions": [{
-             "question": "Which parser should stay?", "header": "Parser", "multiSelect": False,
-             "options": [{"label": "Old", "description": "Use the old one"}, {"label": "New", "description": "Use the new one"}]}]}),
-             "question Old | New", "vapor-vt/src/claude_question.rs"),
+         "a question of its own": Dialog("Ask me", ("AskUserQuestion", {"questions": [PARSER]}),
+                                         "question Which parser should stay? | Old | New", CLAUDE_ASK),
+         "a question with checkboxes": Dialog("Ask with boxes", ("AskUserQuestion", {"questions": [
+             dict(PARSER, multiSelect=True)]}), "preview Which parser should stay?", CLAUDE_ASK),
+         "a page of questions": Dialog("Ask twice", ("AskUserQuestion", {"questions": [
+             PARSER, dict(PARSER, header="Lexer", question="Which lexer should stay?")]}),
+             "preview Which parser should stay?", CLAUDE_ASK, ("\x1b[C", "preview Which lexer should stay?")),
          "a request to run a command": Dialog("Count", ("Bash", {"command": "wc -l lines > count", "description": "Count the lines"}),
                                               "request Command wc -l lines > count", "vapor-vt/src/approval.rs"),
          "a request to write a file": Dialog("Write", ("Write", {"file_path": "FOLDER/notes", "content": "One line"}),
@@ -111,13 +119,27 @@ CLIENTS = {
         ["-c", "check_for_update_on_startup=false", "-c", "notice.hide_rate_limit_model_nudge=true", "-c",
          'developer_instructions="Words"', "-c", 'model_reasoning_effort="xhigh"', "-c", 'sandbox_mode="workspace-write"',
          "--ask-for-approval", "on-request", "-c", 'approvals_reviewer="auto_review"'],
-        [("Sign in with ChatGPT", "")]),
+        [("Sign in with ChatGPT", "")],
+        {"a queued question": Dialog("Ask me", ("request_user_input_async", {"questions": [
+            {"title": PARSER["question"], "options": ["Old", "New"]}]}), "queued Which parser should stay?",
+            "vapor-vt/src/question.rs", ("\x1b[1;2D", "question Which parser should stay? | Old | New | Other")),
+         # The question can follow a message that wrapped to the next line.
+         "a queued write-in": Dialog(
+             "Before you start on the next release, ask me to name the parser we should keep. "
+             "Wait for my answer before making any changes to the code.",
+             ("request_user_input_async", {"questions": [
+                 {"title": PARSER["question"] + "\n\nGive its name."}]}), "queued Which parser should stay?",
+             "vapor-vt/src/question.rs", ("\x1b[1;2D", "text Which parser should stay?"))}),
     "agy": Client(
         "Antigravity", "antigravity|agy|gemini", "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         f"mkdir -p ~/.local/bin && curl -fsSL {AGY} | tar -xzO antigravity >~/.local/bin/agy && chmod +x ~/.local/bin/agy",
         ["", "models", "login"], r"flags provided but not defined:.* -{}(?![\w-])",
         ["--effort", "high", "--mode", "auto", "--add-dir", "."],
-        [("Select login method", "")]),
+        [("Select login method", "")],
+        {"the active page of a question": Dialog("Ask me", ("ask_question", {"questions": [
+            {"question": PARSER["question"], "options": ["Old", "New"]},
+            {"question": "Which lexer should stay?", "options": ["Old", "New"]}]}), "preview Which parser should stay?",
+            "vapor-vt/src/antigravity_screen.rs", ("\x1b[C", "preview Which lexer should stay?"))}),
 }
 
 # --- Our own words
@@ -344,7 +366,7 @@ def asks(home, key, limit=25):
     return seen
 
 
-# --- What Claude Code shows in a session
+# --- What the clients show in a session
 
 class Service(http.server.BaseHTTPRequestHandler):
     """Takes the place of Anthropic's service, which would want a sign-in. The first part of a path names the dialog to open."""
@@ -376,9 +398,36 @@ class Service(http.server.BaseHTTPRequestHandler):
             self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
 
 
-def reads(output, log=subprocess.DEVNULL):
+class Responses(Service):
+    """Keep Codex working while it shows the queue above its editor."""
+    def do_POST(self):
+        if not self.path.endswith("/responses"):
+            return self.send_error(404)
+        self.rfile.read(int(self.headers["content-length"]))
+        if self.server.sent:
+            # A completed turn would close the queue. The test ends this process after the dialog.
+            time.sleep(30)
+            return
+        self.server.sent = True
+        tool, given = self.server.use
+        item = dict(type="function_call", name=tool, arguments=json.dumps(given), id="fc_1", call_id="call_1", status="completed")
+        response = dict(id="resp_1", object="response", output=[], status="in_progress")
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        for event in (
+                dict(type="response.created", response=response),
+                dict(type="response.output_item.done", item=item, output_index=0),
+                dict(type="response.completed", response=dict(response, status="completed", output=[item]))):
+            self.wfile.write(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode())
+
+
+def reads(output, log=subprocess.DEVNULL, key="claude"):
     """What our readers find in the output of a client, or nothing if they can't be run."""
-    p = subprocess.run(READ, input=output, stdout=subprocess.PIPE, stderr=log, cwd=HERE.parent)
+    # Only the first invocation builds the reader. Bound a stalled build
+    # separately from the short reads inside a live dialog.
+    p = subprocess.run([*READ, key], input=output, stdout=subprocess.PIPE, stderr=log, cwd=HERE.parent,
+                       timeout=20 if output else 300)
     return None if p.returncode else p.stdout.decode().splitlines()
 
 
@@ -389,7 +438,7 @@ def opens(home, name, port, limit=20):
     folder.mkdir(parents=True)
     config.mkdir()
     dialog, output, typed, until = dialogs[name], b"", False, time.monotonic() + limit
-    found = dialog.found.replace("FOLDER", str(folder))
+    found, after = dialog.found.replace("FOLDER", str(folder)), dialog.after
     (config / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True, "projects": {
         str(folder): {"hasTrustDialogAccepted": bool(dialog.typed)}}}))
     (config / "settings.json").write_text(json.dumps({"disableDeepLinkRegistration": "disable"}))
@@ -408,27 +457,98 @@ def opens(home, name, port, limit=20):
                     types("\r")
                     typed = True
             elif not new and found in (reads(output) or ()):
-                return True
-        return found in (reads(output) or ())  # A screen that never stands still can show it too.
+                if not after:
+                    return True
+                keys, found = after
+                types(keys)
+                after = ()
+        return not after and found in (reads(output) or ())  # A screen that never stands still can show it too.
     return False
 
 
-def unread(home):
-    """The dialogs of Claude Code that our readers don't find."""
+def pages(home, key, dialog, port, limit=20):
+    """Read the prompt before and after opening the queue or moving to the next question."""
+    folder = home / "session" / "work"
+    shutil.rmtree(folder.parent, ignore_errors=True)
+    folder.mkdir(parents=True)
+    url = f"http://127.0.0.1:{port}"
+    env = dict(HOME=str(folder.parent), HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+               NO_PROXY="localhost,127.0.0.1", DO_NOT_TRACK="1")
+    if key == "codex":
+        config = folder.parent / ".codex"
+        config.mkdir()
+        (config / "config.toml").write_text(f"""
+check_for_update_on_startup = false
+cli_auth_credentials_store = "file"
+model_provider = "fixture"
+model = "gpt-6.3-astra"
+model_reasoning_effort = "persistent"
+notice.hide_rate_limit_model_nudge = true
+analytics.enabled = false
+features.daemon_auto_start = false
+features.daemon_updates = false
+features.send_message_to_user_async = true
+[model_providers.fixture]
+name = "Fixture"
+base_url = "{url}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+[projects.{json.dumps(str(folder))}]
+trust_level = "trusted"
+""")
+        env.update(CODEX_HOME=str(config))
+        args, setup = ["--no-alt-screen", dialog.typed], ()
+    else:
+        env.update(GEMINI_API_KEY="fixture", GOOGLE_GEMINI_BASE_URL=url)
+        args = ["--no-server", "--settings", '{"modelProvider":"gemini"}', "-i", dialog.typed]
+        setup = AGY_QUESTIONS["onboarding"]()
+    until, output = time.monotonic() + limit, b""
+    with terminal(folder, program(home, key), *args, **env) as (read, types):
+        for _, ready, keys in setup:
+            while not ready(output):
+                if time.monotonic() >= until:
+                    return False
+                output += read()
+            types(keys.decode())
+            output = b""
+        move, next_page = dialog.after
+        for expected in (dialog.found, next_page):
+            # Codex updates a clock even when waiting for an answer.
+            check = 0
+            while time.monotonic() < until:
+                output += read()
+                if time.monotonic() >= check:
+                    if expected in (reads(output, key=key) or ()):
+                        break
+                    check = time.monotonic() + QUIET
+            else:
+                return False
+            if expected == dialog.found:
+                types(move)
+        return True
+    return False
+
+
+def unread(home, key="claude"):
+    """The dialogs of this client that our readers don't find."""
     try:
-        return lost_dialogs(home)
+        return lost_dialogs(home, key)
     except Exception:
         traceback.print_exc()
         return [("check", "our readers")]
 
 
-def lost_dialogs(home):
-    # What they say while they are built belongs in the log. Later it could quote the client.
-    if reads(b"", None) is None:
-        return [("check", "our readers")]
-    dialogs = CLIENTS["claude"].dialogs
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Service) as server:
-        server.uses = json.loads(json.dumps([dialog.use for dialog in dialogs.values()]).replace("FOLDER", str(home / "session" / "work")))
+def found_dialog(home, key, name):
+    dialogs = CLIENTS[key].dialogs
+    handler = {"claude": Service, "codex": Responses, "agy": AGY_QUESTIONS["Gemini"]}[key]
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        if key == "claude":
+            server.uses = json.loads(json.dumps([dialog.use for dialog in dialogs.values()]).replace("FOLDER", str(home / "session" / "work")))
+        else:
+            server.use = dialogs[name].use
+        server.sent = False
+        if key == "agy":
+            server.answers, server.fields = [], dialogs[name].use[1]["questions"]
         # The exception could quote the client.
         server.handle_error = lambda *_: print("The service couldn't answer a request.", flush=True)
         # In a process of its own, because one with threads can't start a program in a terminal safely. It ends with this one.
@@ -437,12 +557,26 @@ def lost_dialogs(home):
         service = multiprocessing.get_context("fork").Process(target=server.serve_forever, daemon=True)
         service.start()
         try:
-            # A busy machine can take too long once.
-            lost = [("dialog", name) for name in dialogs if not any(opens(home, name, server.server_port) for _ in range(2))]
+            if key == "claude":
+                return opens(home, name, server.server_port)
+            return pages(home, key, dialogs[name], server.server_port)
         finally:
             service.terminate()
-    print(f"Our readers find {len(dialogs) - len(lost)} of {len(dialogs)} dialogs of the newest Claude Code.", flush=True)
-    return [("check", "the dialogs")] if len(lost) == len(dialogs) else lost
+            service.join(timeout=3)
+            if service.is_alive():
+                service.kill()
+                service.join(timeout=3)
+
+
+def lost_dialogs(home, key):
+    # What they say while they are built belongs in the log. Later it could quote the client.
+    if reads(b"", None, key) is None:
+        return [("check", "our readers")]
+    dialogs = CLIENTS[key].dialogs
+    # A busy machine can take too long once.
+    lost = [("dialog", name) for name in dialogs if not any(found_dialog(home, key, name) for _ in range(2))]
+    print(f"Our readers find {len(dialogs) - len(lost)} of {len(dialogs)} dialogs of the newest {CLIENTS[key].name}.", flush=True)
+    return [("check", "the dialogs")] if key == "claude" and len(lost) == len(dialogs) else lost
 
 
 # --- What the newest version lacks
@@ -467,7 +601,7 @@ def compare(key, folder, last):
     found["gone"] += [("listed" if after[kind, what] else kind, what) for kind, what in after if after[kind, what] < before[kind, what]]
     first, asked = asks(old, key), asks(new, key)
     found["gone"] += [("start", words) for words in first if words not in asked]
-    found["gone"] += unread(new) if client.dialogs else []
+    found["gone"] += unread(new, key) if client.dialogs else []
     if not all(before["refusal", command] for command in client.commands):
         found["gone"].append(("check", "the refusal"))
     if len(first) < len(client.questions):

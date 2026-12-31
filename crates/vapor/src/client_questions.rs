@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 use vapor_notify::question::{ASK, Field, WAIT_SECS};
 use vapor_proto::{ProviderKind, below::part_of_form};
+use vapor_providers::question_is_public;
 
 struct Form<'a> {
     original: &'a Value,
@@ -31,13 +32,13 @@ fn parse(provider: ProviderKind, request: &Value) -> Option<Form<'_>> {
         }
         _ => return None,
     };
-    let available = |v: &Value| {
-        ["secret", "isSecret", "is_secret", "hidden", "sensitive"]
-            .iter()
-            .all(|key| v.get(*key).is_none_or(|f| f == false))
-    };
     let fields = input.get("questions")?.as_array()?;
-    if !available(input) || input.get("answers").is_some() || !(1..=8).contains(&fields.len()) {
+    if ![request, &request["toolCall"], input]
+        .into_iter()
+        .all(question_is_public)
+        || input.get("answers").is_some()
+        || !(1..=8).contains(&fields.len())
+    {
         return None;
     }
     let mut parsed = Form {
@@ -46,7 +47,7 @@ fn parse(provider: ProviderKind, request: &Value) -> Option<Form<'_>> {
     };
     for (i, q) in fields.iter().enumerate() {
         let key = q["question"].as_str()?;
-        if !available(q)
+        if !question_is_public(q)
             || key.trim().is_empty()
             || parsed.fields.iter().any(|(name, _)| *name == key)
         {
@@ -61,9 +62,6 @@ fn parse(provider: ProviderKind, request: &Value) -> Option<Form<'_>> {
         let mut labels = Vec::new();
         if let Some(options) = q.get("options") {
             for option in options.as_array()? {
-                if !available(option) {
-                    return None;
-                }
                 let label = option.as_str().or_else(|| option["label"].as_str())?;
                 if provider == ProviderKind::Claude && many && label.contains(',') {
                     return None;
@@ -219,6 +217,27 @@ mod tests {
         );
         // An agent can write the same in a question of its own.
         assert!(!is_part_of_form(&need("1", "Question 1 of 2\nTea?")));
+    }
+
+    // [queue.unsure]
+    #[test]
+    fn a_private_call_never_opens_even_its_first_question() {
+        let input =
+            json!({"questions":[{"question":"Which target?"},{"question":"Which format?"}]});
+        let claude = json!({"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":input});
+        let agy =
+            json!({"hookEventName":"PreToolUse","toolCall":{"name":"ask_question","args":input}});
+        for (client, mut call) in [
+            (ProviderKind::Claude, claude),
+            (ProviderKind::Antigravity, agy.clone()),
+        ] {
+            assert!(parse(client, &call).is_some());
+            call["sensitive"] = json!(true);
+            assert!(parse(client, &call).is_none());
+        }
+        let mut call = agy;
+        call["toolCall"]["is_secret"] = json!(true);
+        assert!(parse(ProviderKind::Antigravity, &call).is_none());
     }
 
     #[test]

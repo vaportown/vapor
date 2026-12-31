@@ -16,6 +16,9 @@ pub(crate) const MAX_BYTES: usize = 16_384;
 pub struct Question {
     /// Includes descriptions and navigation hints. No editor content.
     pub original: String,
+    // Claude Code's prompt can itself contain several paragraphs.
+    // Remember the boundary before appending labels and descriptions.
+    pub(crate) claude_choices_at: Option<usize>,
     pub control: Control,
     pub kind: Kind,
     /// Known number of pending Codex questions, independent of the cursor.
@@ -31,6 +34,27 @@ pub struct Question {
 }
 
 impl Question {
+    /// A complete prompt whose answer belongs in the client's own panel.
+    pub(crate) fn preview(kind: Kind, original: String, body: String) -> Self {
+        Self {
+            original,
+            claude_choices_at: None,
+            body,
+            kind,
+            control: Control::Preview,
+            pending: None,
+            drawn_choice: false,
+            submit: Submit::Enter,
+            private: Vec::new(),
+        }
+    }
+
+    /// The same words remain when Claude Code opens the write-in editor.
+    #[must_use]
+    pub fn claude_choice_prompt(&self) -> Option<&str> {
+        self.original.get(..self.claude_choices_at?)
+    }
+
     /// [queue.unsure] Keep the editor boundary through a resize, even
     /// if the available space will only fit a prompt and a hint.
     #[must_use]
@@ -65,6 +89,7 @@ pub enum Kind {
     Async,
     Confirm,
     Claude,
+    Antigravity,
     Queue,
 }
 
@@ -137,7 +162,7 @@ pub(crate) fn safe(s: &str) -> bool {
         .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
-fn position(number: &[u8]) -> Option<usize> {
+pub(super) fn position(number: &[u8]) -> Option<usize> {
     match number {
         [n @ b'1'..=b'9'] => Some(usize::from(n - b'0')),
         [t @ b'1'..=b'9', n @ b'0'..=b'9'] => Some(usize::from((t - b'0') * 10 + (n - b'0'))),
@@ -160,7 +185,7 @@ fn question_position_is_nonzero_and_bounded() {
     }
 }
 
-fn option(line: &str) -> Option<(usize, &str)> {
+pub(super) fn option(line: &str) -> Option<(usize, &str)> {
     let (number, label) = line.split_once(". ")?;
     if label.trim().is_empty() {
         return None;
@@ -306,6 +331,25 @@ fn window(kind: Kind, footer: &str) -> Option<(usize, usize)> {
 
 const QUEUE: &str = "• Queued follow-up inputs";
 
+fn request_header(row: &str) -> bool {
+    row.starts_with("Question ") && row.contains('/')
+}
+
+/// [queue.answer-once] Codex prints earlier answers above its active form.
+/// They cannot confirm a paste or make its echo ambiguous. If the heading
+/// has scrolled away, retain the entire bounded search. The caller still
+/// has to restore the placeholder and compare the complete panel.
+#[must_use]
+pub fn echo_rows(kind: Kind, lines: &[String]) -> std::ops::Range<usize> {
+    let first = lines.len().saturating_sub(MAX_ROWS);
+    let start = (first..lines.len()).rfind(|&i| match kind {
+        Kind::Async => lines[i].trim_end() == QUEUE,
+        Kind::Request => request_header(strip_box_frame(&lines[i])),
+        _ => false,
+    });
+    start.unwrap_or(first)..lines.len()
+}
+
 pub(super) fn panel(provider: ProviderKind, lines: &[String]) -> Option<Question> {
     read_panel(provider, lines, None)
 }
@@ -318,7 +362,7 @@ fn read_panel(
     match provider {
         ProviderKind::ClaudeCode => claude_question::read(lines, screen.map(crate::VtScreen::cols)),
         ProviderKind::Codex => complete(lines, screen).or_else(|| clipped(lines)),
-        ProviderKind::Antigravity => None,
+        ProviderKind::Antigravity => crate::antigravity_screen::question_panel(lines),
     }
 }
 
@@ -392,6 +436,7 @@ fn expansion(region: &[String], narrow: bool) -> Option<Question> {
 
 fn request_space(private: Vec<String>) -> Question {
     Question {
+        claude_choices_at: None,
         original: "Request a larger view to separate the Codex question from the editor.".into(),
         control: Control::Recover(Recovery::Expand),
         kind: Kind::Async,
@@ -459,12 +504,12 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let start = visible[..stop].iter().rposition(|line| {
         let row = strip_box_frame(line);
         match kind {
-            Kind::Request => row.starts_with("Question ") && row.contains('/'),
+            Kind::Request => request_header(row),
             // A single question has no counter. A status in an earlier
             // message must never widen the boundary into scrollback.
             Kind::Async => navigation && async_total(row).is_some(),
             Kind::Confirm => row == "Submit with unanswered questions?",
-            Kind::Claude | Kind::Queue => false,
+            Kind::Claude | Kind::Antigravity | Kind::Queue => false,
         }
     });
     // A single remaining question loses its counter. If navigation is
@@ -501,6 +546,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         })
     {
         return Some(Question {
+            claude_choices_at: None,
             original: "Codex has a draft answer. Clear the line before writing a new answer."
                 .into(),
             control: Control::Recover(Recovery::ClearLine),
@@ -515,7 +561,8 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let start = match (start, kind) {
         (Some(start), _) => start,
         (None, Kind::Async) => {
-            // A single question has no counter. Its title starts below a blank row.
+            // A single question has no counter. Without an enclosing queue
+            // we know only the last paragraph belongs to this title.
             let last = visible[..stop].iter().rposition(|s| !s.trim().is_empty())?;
             let marker = visible[..=last].iter().rposition(|line| {
                 let row = strip_box_frame(line);
@@ -533,10 +580,23 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
             let title_end = visible[..first]
                 .iter()
                 .rposition(|s| !s.trim().is_empty())?;
-            visible[..title_end]
+            let paragraph = visible[..title_end]
                 .iter()
                 .rposition(|s| s.trim().is_empty())
-                .map_or(0, |i| i + 1)
+                .map_or(0, |i| i + 1);
+            if !navigation
+                && let Some(head) = visible[..paragraph].iter().rposition(|s| s.trim() == QUEUE)
+                && head + 2 < paragraph
+                && visible[head + 1].trim().is_empty()
+                && !visible[head + 2].trim().is_empty()
+                && visible[head + 2..=title_end]
+                    .iter()
+                    .all(|line| line.trim().is_empty() || prompt_line(line))
+            {
+                head + 2
+            } else {
+                paragraph
+            }
         }
         _ => return None,
     };
@@ -567,7 +627,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let mut timer = None;
     if kind == Kind::Request {
         if let Some((counter, time)) = header.split_once(" · auto-resolves in ") {
-            if !dialog::numbered_question(&[counter.to_owned()]) {
+            if !dialog::numbered_question(&[counter]) {
                 return None;
             }
             timer = Some((counter, remaining(time)?));
@@ -833,6 +893,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let body = body.join("\n");
     original.extend_from_slice(&end[index..]);
     Some(Question {
+        claude_choices_at: None,
         original: original.join("\n"),
         private: private_rows,
         kind,
@@ -895,11 +956,58 @@ pub fn queue_label(count: u32) -> String {
     }
 }
 
+/// [queue.first] The part of an already public Codex form that fits a
+/// summary. Keep the position, timeout, and controls on the full form.
+#[must_use]
+pub fn codex_prompt(text: &str) -> &str {
+    let Some((first, rest)) = text.split_once('\n') else {
+        return text;
+    };
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return text;
+    }
+    if first
+        .strip_suffix(" questions")
+        .and_then(|s| s.parse::<u32>().ok())
+        .is_some_and(|n| n > 1)
+        && let Some(prompt) = rest.strip_prefix("• ")
+    {
+        return prompt;
+    }
+    if async_total(first).is_some() {
+        return rest;
+    }
+    if first.starts_with("Question ") {
+        // A narrow pane can split the counter in the middle of a word.
+        let mut header = [""; 3];
+        let mut rows = text;
+        for i in 0..header.len() {
+            let Some((line, tail)) = rows.split_once('\n') else {
+                break;
+            };
+            header[i] = line
+                .strip_suffix(" · auto-resolves")
+                .or_else(|| line.strip_suffix(" · auto-resolving"))
+                .unwrap_or(line);
+            if header[i].ends_with(')') {
+                if dialog::numbered_question(&header[..=i]) && !tail.trim_start().is_empty() {
+                    return tail.trim_start();
+                }
+                break;
+            }
+            rows = tail;
+        }
+    }
+    text
+}
+
 // [queue.first] Only a complete group immediately before the working
 // row or queue can supply titles. Keep an empty body for a missing
 // announcement. A conflicting one must replace even a same-size queue.
 fn queued_panel(lines: &[String], count: u32) -> Question {
     let mut panel = Question {
+        claude_choices_at: None,
         original: queue_label(count),
         body: String::new(),
         private: Vec::new(),
@@ -929,12 +1037,32 @@ fn queued_panel(lines: &[String], count: u32) -> Question {
     panel
 }
 
+// An indented paragraph must not start another message, field or editor.
+fn prompt_line(line: &str) -> bool {
+    let row = line.trim();
+    line.starts_with("  ")
+        && !row.starts_with(['›', '↳', '?', '•'])
+        && !row.contains("reverse-i-search:")
+        && row != "Type your answer"
+        && option(row).is_none()
+        && async_total(row).is_none()
+}
+
 // Codex prints each question at the margin, followed by optional
 // indented bullets. The bullets are not controls.
 fn queued_titles(rows: &[String], first: usize, count: u32) -> Option<String> {
+    // With no choices after a second paragraph, require the full gap
+    // Codex leaves between the person's message and the question group.
+    // Wrapped lines can stand between the message marker and the gap.
+    // Never take any of their words for the question.
+    let after_message = matches!(&rows[..first], [message @ .., a, b]
+        if a.trim().is_empty() && b.trim().is_empty() && message.iter().rev()
+            .find(|line| line.trim().is_empty() || !prompt_line(line))
+            .is_some_and(|line| line.starts_with("› ")));
     let mut titles: Vec<String> = Vec::new();
     let mut blank = first == 0 || rows[first - 1].trim().is_empty();
     let mut options = false;
+    let mut extra_paragraph = false;
     let mut bytes = 0;
     for row in &rows[first..] {
         bytes += row.len();
@@ -947,29 +1075,42 @@ fn queued_titles(rows: &[String], first: usize, count: u32) -> Option<String> {
             continue;
         }
         if let Some(title) = row.strip_prefix("? ") {
-            if !blank || title.starts_with(' ') {
+            if !blank || (extra_paragraph && !after_message) || title.starts_with(' ') {
                 return None;
             }
             titles.push(title.to_owned());
             options = false;
+            extra_paragraph = false;
         } else if row.starts_with("  • ") {
             if !blank && !options {
                 return None;
             }
             options = true;
-        } else if blank {
-            return None;
+            extra_paragraph = false;
         } else if options {
+            if blank {
+                return None;
+            }
             row.strip_prefix("    ")?;
         } else {
             row.strip_prefix("  ").filter(|s| !s.starts_with(' '))?;
-            let title = titles.last_mut()?;
-            title.push('\n');
-            title.push_str(row);
+            // Codex can print another paragraph before the choices.
+            // Only the opening paragraph has the question marker. Leave
+            // the rest for the editor with its own verified boundary.
+            extra_paragraph |= blank;
+            if extra_paragraph {
+                if !prompt_line(row) {
+                    return None;
+                }
+            } else {
+                let title = titles.last_mut()?;
+                title.push('\n');
+                title.push_str(row);
+            }
         }
         blank = false;
     }
-    if titles.len() != count as usize {
+    if (extra_paragraph && !(after_message && blank)) || titles.len() != count as usize {
         return None;
     }
     match count {
@@ -984,10 +1125,13 @@ fn read_inner(
     screen: Option<&crate::VtScreen>,
 ) -> Option<Question> {
     if provider == ProviderKind::Codex {
+        let queued = |rows: &[String]| {
+            let (count, above) = codex_screen::queued_input(rows)?;
+            Some(queued_panel(above, count))
+        };
         if let Some((left, right, _)) = codex_screen::split_side_panes(lines) {
-            let ((Some(mut q), None) | (None, Some(mut q))) =
-                (panel(provider, &left), panel(provider, &right))
-            else {
+            let read = |rows: &[String]| queued(rows).or_else(|| panel(provider, rows));
+            let ((Some(mut q), None) | (None, Some(mut q))) = (read(&left), read(&right)) else {
                 return None;
             };
             q.control = Control::Preview;
@@ -1002,8 +1146,8 @@ fn read_inner(
             }
             return Some(q);
         }
-        if let Some((count, above)) = codex_screen::queued_input(lines) {
-            return Some(queued_panel(above, count));
+        if let Some(queue) = queued(lines) {
+            return Some(queue);
         }
     }
     read_panel(provider, lines, screen)

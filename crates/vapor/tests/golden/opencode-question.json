@@ -1,0 +1,32 @@
+{
+  "version": "2.6.4",
+  "form": {
+    "id": "frm_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "sessionID": "ses_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "metadata": {"kind": "question", "tool": {"id": "call_example"}},
+    "fields": [
+      {
+        "key": "q0",
+        "title": "Format",
+        "description": "Which format?",
+        "type": "string",
+        "custom": true,
+        "options": [
+          {"label": "PNG", "value": "PNG", "description": "Use PNG"},
+          {"label": "SVG", "value": "SVG", "description": "Use SVG"}
+        ]
+      },
+      {
+        "key": "q1",
+        "title": "Target",
+        "description": "Which targets?",
+        "type": "multiselect",
+        "custom": true,
+        "options": [
+          {"label": "Phone", "value": "Phone", "description": "Use Phone"},
+          {"label": "Tablet", "value": "Tablet", "description": "Use Tablet"}
+        ]
+      }
+    ]
+  }
+}

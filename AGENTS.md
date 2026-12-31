@@ -65,6 +65,17 @@ The trial runs a private Rex server and stand-ins for Claude Code and Vapor Brow
 python3 -B scripts/trial/run.py --bins "$BINS" --out /tmp/vapor-reset-trial --require usage.reset-sign-in usage.free-reset
 ```
 
+### Replay client questions
+
+Run `python3 -IB scripts/test-daemon-restart.py target/debug` after building both programs.
+It opens a queued Codex question, handles a private draft and a repeated answer, and checks the keys the client received.
+It uses a private terminal and a stand-in for Codex.
+
+On a disposable test machine, run `python3 -IB scripts/test-agy-questions.py target/debug` with `agy` on the path.
+For OpenCode, run `python3 -IB scripts/opencode-protocol.py /path/to/opencode` with the pinned binary.
+Both use local services in place of models. Check the form in `crates/vapor/tests/golden/opencode-question.json` when the pin changes.
+The [Clients workflow](.github/workflows/clients.yml) checks the latest Claude Code, Codex, and Antigravity dialogs, including the prompt after a page change.
+
 ## Where changes belong
 
 | Crate | Responsibility |

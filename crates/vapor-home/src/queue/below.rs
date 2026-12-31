@@ -672,7 +672,7 @@ impl Below {
         }
         if !self.here {
             if self.folded {
-                let first = need.text.lines().next().unwrap_or_default();
+                let first = super::compact_text(need).lines().next().unwrap_or_default();
                 left.push(Token::title(Tone::Dim, first, 0).gap("  "));
             }
             return line(Head::about(sign, left).right(turn("answer")).tap(TURN));

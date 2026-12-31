@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use vapor_notify::{
     menu::Took,
-    question::{Answer, Form, PATH, Reply, Report},
+    question::{Answer, Form, Input, PATH, Reply, Report},
 };
 
 impl VaporClient {
@@ -137,6 +137,58 @@ fn withdrawing_an_unanswered_question_names_the_exact_form() {
     assert_eq!(exchange.form.as_ref().unwrap().id, 2);
 }
 
+// [queue.first] A running daemon can predate the read-only form.
+// It rejects the new input before offering it. Retry only this one
+// display, once, using the old preview with the same text and ID.
+fn older_preview(status: u16, report: &mut Report) -> bool {
+    if status == 400
+        && report.took.is_none()
+        && let Some(form) = &mut report.form
+        && form.input == Input::InPane
+    {
+        form.input = Input::Preview;
+        return true;
+    }
+    false
+}
+
+#[test]
+fn an_older_daemon_can_show_the_page_without_retrying_answers() {
+    let mut report = Report {
+        session_id: "s1".into(),
+        instance: "0123456789abcdef0123456789abcdef".into(),
+        form: Some(Form {
+            id: 2,
+            original: "Which platform?".into(),
+            input: Input::InPane,
+        }),
+        took: None,
+    };
+    for status in [200, 403, 404, 409, 500] {
+        assert!(!older_preview(status, &mut report));
+    }
+    report.took = Some(Took {
+        id: 1,
+        pressed: true,
+    });
+    assert!(!older_preview(400, &mut report));
+    report.took = None;
+    assert!(older_preview(400, &mut report));
+    assert!(!older_preview(400, &mut report));
+    let shown = report.form.as_ref().unwrap();
+    assert_eq!(shown.id, 2);
+    assert_eq!(shown.original, "Which platform?");
+    assert!(shown.input == Input::Preview);
+    for input in [
+        Input::Reveal,
+        Input::Text,
+        Input::Choices(vec!["Mac".into()]),
+    ] {
+        report.form.as_mut().unwrap().input = input;
+        assert!(!older_preview(400, &mut report));
+    }
+}
+
 pub(super) fn watch(
     client: VaporClient,
     endpoint: DaemonEndpoint,
@@ -167,7 +219,7 @@ pub(super) fn watch(
                 }
                 continue;
             }
-            let report = Report {
+            let mut report = Report {
                 session_id: session.clone(),
                 instance: instance.clone(),
                 form,
@@ -177,18 +229,23 @@ pub(super) fn watch(
             let generation = client.reports.wrapper_generation();
             let request = async {
                 let token = client.reports.session_approval_token(&session).await?;
-                let body = serde_json::to_vec(&report).ok()?;
-                let response = http_request_async_with_auth(
-                    &endpoint,
-                    "POST",
-                    PATH,
-                    Some(&body),
-                    Some(&token),
-                    Duration::from_secs(1),
-                    Duration::from_secs(25),
-                )
-                .await
-                .ok()?;
+                let response = loop {
+                    let body = serde_json::to_vec(&report).ok()?;
+                    let response = http_request_async_with_auth(
+                        &endpoint,
+                        "POST",
+                        PATH,
+                        Some(&body),
+                        Some(&token),
+                        Duration::from_secs(1),
+                        Duration::from_secs(25),
+                    )
+                    .await
+                    .ok()?;
+                    if !older_preview(response.status, &mut report) {
+                        break response;
+                    }
+                };
                 if response.status == 404 {
                     return Some(Err(Duration::from_secs(60)));
                 }

@@ -463,6 +463,32 @@ fn a_question_put_off_leaves_one_row() {
     assert_eq!(pane.below.height(), height);
 }
 
+// [queue.first]
+#[test]
+fn a_folded_form_still_names_its_question() {
+    for client in [Client::Claude, Client::Antigravity] {
+        let mut pane = Pane::new(
+            80,
+            30,
+            vec![Need {
+                client: Some(client),
+                ..part(1)
+            }],
+        );
+        pane.types(CTRL_Q);
+        pane.types(&format!("{RIGHT}{RIGHT}{RIGHT}\r"));
+        assert_eq!(pane.below.height(), 1);
+        let folded = pane.text();
+        assert!(folded.contains("Which one"), "{folded}");
+        pane.types(CTRL_Q);
+        let full = pane.text();
+        assert!(
+            full.contains("Which one") && full.contains("Question 1 of 2"),
+            "{full}"
+        );
+    }
+}
+
 // [queue.next]
 #[test]
 fn a_question_put_off_stays_in_its_row_when_the_other_one_is_answered() {

@@ -149,6 +149,68 @@ fn home(needs: impl IntoIterator<Item = Need>) -> Home {
     home
 }
 
+// [queue.first] A row for another question may be the only place someone sees it.
+#[test]
+fn compact_questions_show_the_prompt_for_every_client() {
+    let mut missing = Vec::new();
+    for client in Client::ALL {
+        let prompts: &[&str] = match client {
+            Client::Claude | Client::Antigravity => &["Question 1 of 2\nWhich build?"],
+            Client::OpenCode => &["Target · 1 of 2\nWhich build?", "Target\nWhich build?"],
+            Client::Codex => &[
+                "Question 1/2 (2 unanswered)\n\nWhich build?\n› 1. Desktop",
+                "Question 1/2 (2 unans\nwered)\nWhich build?\n› 1. Desktop",
+                "Question 1/1 (1 unanswered) · auto-resolves\nWhich build?",
+                "Question 1/1 (1 unanswered) · auto-resolving\nWhich build?",
+                "1 of 2\nWhich build?\n› 1. Desktop",
+                "2 questions\n• Which build?\n• Which branch?",
+            ],
+        };
+        for &prompt in prompts {
+            let item = Need {
+                client: Some(client),
+                seen: "question-1".into(),
+                ..need("build", "Try", prompt, Reply::Text)
+            };
+            for width in [PHONE, 56, WIDE] {
+                let row = drawn(vec![peek(&item, &Home::empty(), &cx(width))]);
+                if !row.contains("Which") {
+                    missing.push((client, width, row));
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+// [queue.first] Only skip metadata known to come from that question reader.
+#[test]
+fn a_question_summary_leaves_other_first_lines_alone() {
+    let mut item = need("task", "Try", "Question 1 of 2\nHelp me pick.", Reply::Text);
+    item.client = Some(Client::Claude);
+    assert_eq!(compact_text(&item), item.text);
+    item.seen = "question-2".into();
+    item.kind = NeedKind::Permission;
+    assert_eq!(compact_text(&item), item.text);
+    item.kind = NeedKind::CheckSession;
+    item.client = Some(Client::Codex);
+    for text in [
+        "Question 2/1 (1 unanswered)\nKeep the title",
+        "Question 1 of 2\nKeep the title",
+        "1 question waiting in Codex",
+        "1 of 2",
+        "2 of 1\nKeep the title",
+        "3 questions\nWhere?",
+        "Which build?\n\nRead the choices.",
+    ] {
+        item.text = text.into();
+        assert_eq!(compact_text(&item).lines().next(), text.lines().next());
+    }
+    item.client = Some(Client::OpenCode);
+    item.text = "\nWhich build?\n\nPhone\nTest on a phone".into();
+    assert_eq!(compact_text(&item).lines().next(), Some("Which build?"));
+}
+
 /// The highlight has just come down from the prompt.
 fn entered(home: &Home) -> Queue {
     let mut queue = Queue::default();
@@ -2389,6 +2451,83 @@ fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
 
 /// Nothing was answered.
 const NONE: [&str; 0] = [];
+
+// [queue.first] [queue.changed] Check the selected item as the wrapper
+// replaces a count or the first page, including on the narrow screen.
+#[test]
+fn the_current_question_and_only_its_controls_reach_the_screen() {
+    for client in Client::ALL {
+        let (text, reply, action) = match client {
+            Client::Claude | Client::Antigravity => ("Which format?", Reply::Pane, "Open"),
+            Client::Codex => (
+                "Which format?",
+                Reply::One {
+                    answers: answers(&[("reveal", "Show question")]),
+                },
+                "Show question",
+            ),
+            Client::OpenCode => (
+                "Format · 2 of 2\nWhich format?",
+                Reply::One {
+                    answers: answers(&[("0", "PNG"), ("1", "SVG")]),
+                },
+                "PNG",
+            ),
+        };
+        for cols in [40, 60, 80, 120] {
+            let mut item = need("form", "Images", "Which build?", Reply::Text);
+            item.client = Some(client);
+            item.seen = "question-1".into();
+            let mut screen = at_the_queue((cols, 24), feed([item.clone()]));
+            item.text = text.into();
+            item.reply = reply.clone();
+            item.seen = "question-2".into();
+            screen.daemon(feed([item]), 3_000);
+            let page = screen.frame();
+            let shows = |words| place(page, words).is_some();
+            assert!(
+                shows("Which format?") && shows(action),
+                "{client:?} {cols} {:?}",
+                on_screen(page)
+            );
+            assert!(!shows("Which build?") && !shows(HINT));
+            assert_eq!(shows("Show question"), client == Client::Codex);
+            let (col, row) = place(page, action).unwrap();
+            assert!(
+                !asked(&mut screen)
+                    .iter()
+                    .any(|r| matches!(r, HomeRequest::Answer { .. }))
+            );
+
+            let expected = match client {
+                Client::Claude | Client::Antigravity => HomeRequest::Open {
+                    session: "form-session".into(),
+                    from: None,
+                    need: Some("form".into()),
+                },
+                Client::Codex | Client::OpenCode => HomeRequest::Answer {
+                    need: "form".into(),
+                    seen: "question-2".into(),
+                    given: Given::One(
+                        if client == Client::Codex {
+                            "reveal"
+                        } else {
+                            "0"
+                        }
+                        .into(),
+                    ),
+                },
+            };
+            screen.input(Input::Tap { col, row }, 3_900);
+            screen.frame();
+            let sent: Vec<_> = asked(&mut screen)
+                .into_iter()
+                .filter(|r| matches!(r, HomeRequest::Answer { .. } | HomeRequest::Open { .. }))
+                .collect();
+            assert_eq!(sent, [expected], "{client:?} {cols}");
+        }
+    }
+}
 
 // [screen.rows] [screen.widths] [queue.person-answers]
 #[test]

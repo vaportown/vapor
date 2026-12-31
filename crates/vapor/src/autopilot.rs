@@ -1137,7 +1137,16 @@ impl Status {
                 // [queue.unsure] Claude Code can name the request in the title
                 // while the message only reports that a dialog opened.
                 let useful = |text: &&str| client_prompt_hint(text).is_none();
-                let title = report.title.as_deref().map(str::trim).filter(useful);
+                // Antigravity sends the session title in a second report
+                // for the same question. Only its message names the prompt.
+                let title = report
+                    .title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(useful)
+                    .filter(|_| {
+                        report.app != "antigravity" || report.kind != Some(BlockedKind::Question)
+                    });
                 let message = report.message.as_deref().map(str::trim).filter(useful);
                 let words = match (title, message) {
                     (Some(title), Some(body))
@@ -4633,6 +4642,26 @@ mod tests {
             let (_, text) = Status::from_report(&report).attention.unwrap();
             assert!(!text.contains("fixture-value"));
         }
+    }
+
+    // [queue.unsure]
+    #[test]
+    fn antigravity_naming_the_session_does_not_replace_the_question() {
+        let mut report = StatusReport::from_vapor(ProgramStatus::Blocked, "Which format?");
+        report.app = "antigravity".into();
+        report.kind = Some(BlockedKind::Question);
+        let ask = Status::from_report(&report);
+        assert_eq!(
+            ask,
+            Status::needs_you(AttentionKind::Question, "Which format?")
+        );
+        report.title = Some("Prepare the images".into());
+        assert_eq!(Status::from_report(&report), ask);
+        report.message = Some("input needed".into());
+        assert_eq!(
+            Status::from_report(&report),
+            Status::needs_you(AttentionKind::Question, vapor_proto::CLIENT_QUESTION)
+        );
     }
 
     // [queue.unsure]

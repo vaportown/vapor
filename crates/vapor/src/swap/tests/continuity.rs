@@ -2914,6 +2914,68 @@ fn the_session_goal_survives_title_changes() {
     assert_eq!(goal(&config), config.initial_prompt);
 }
 
+// [queue.first] [queue.changed] A preview has no key. Redrawing the
+// pane must not transfer an old shortcut to the other editor.
+#[test]
+fn a_question_preview_tracks_the_client_and_its_active_pane() {
+    use crate::client::question::Link;
+    use vapor_notify::question::{Input, Value};
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.resize(TermSize {
+        rows: 30,
+        cols: 160,
+    });
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let link = Link::default();
+    let mut questions = question::Questions::default();
+    let mut draw = |client, text: &str| {
+        pty.provider = client;
+        pty.draw(format!("\x1b[2J\x1b[H{}", text.replace('\n', "\r\n")).as_bytes());
+        pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+        let view = ScreenView::read(&pty);
+        questions.observe(&link, &mut pty, &view, router.selection());
+        link.shown().0
+    };
+    let queue = "? Which build?\n\n• Working (11s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo";
+    let split = |s: &str| {
+        let other = format!("{}› My draft\n\n  GPT-6 high · ~", "\n".repeat(8));
+        s.lines()
+            .zip(other.lines())
+            .map(|(l, r)| format!("{l:76}│{r}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let progress = queue.replace("? Which build?", "• Ran tests");
+    let single = draw(ProviderKind::Codex, queue).unwrap();
+    assert!(single.input == Input::Reveal);
+    let divided = draw(ProviderKind::Codex, &split(&progress)).expect("split queue");
+    assert_ne!(divided.id, single.id);
+    assert_eq!(divided.original, "1 question waiting in Codex");
+    assert!(divided.input == Input::InPane);
+    assert!(!divided.accepts(&Value::Reveal));
+    let named = draw(ProviderKind::Codex, &split(queue)).unwrap();
+    assert_eq!(named.original, "Which build?");
+    assert!(!named.accepts(&Value::Reveal));
+    let plain = draw(ProviderKind::Codex, &progress).unwrap();
+    assert!(plain.input == Input::Reveal);
+    assert_eq!(plain.original, "1 question waiting in Codex");
+    assert!(draw(ProviderKind::Codex, "").is_none());
+
+    let page = "? Which format?\n? Which platform?\n\nQuestion\n────────────────────────────────────────────────────────────\n\nQuestion 1/2: Which format?\n\n> 1. PNG\n  2. JPEG\n  3. Write-in...\n\n  ↑/↓ navigate · enter next · esc skip\nesc to cancel                   ⚑ 1 needs you · alt+[ agents";
+    let first = draw(ProviderKind::Antigravity, page).expect("first page");
+    let next = page
+        .replace("1/2: Which format?", "2/2: Which platform?")
+        .replace("enter next", "← back · enter submit all");
+    let second = draw(ProviderKind::Antigravity, &next).expect("next page");
+    assert_eq!(first.original, "Which format?");
+    assert_eq!(second.original, "Which platform?");
+    assert!(second.input == Input::InPane);
+    assert_ne!(first.id, second.id);
+    assert!(!second.accepts(&Value::Choice(1)));
+    assert!(draw(ProviderKind::Antigravity, "").is_none());
+    assert!(written.text().is_empty());
+}
+
 // [queue.first] [queue.changed] Work can scroll the announcement away
 // while the same count stays above the editor. A new announcement must
 // retire the previous action even if the count didn't move.

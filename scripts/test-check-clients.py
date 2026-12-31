@@ -88,7 +88,9 @@ echo ❯
 read -r typed
 answer=$(curl -s -d '{}' "$ANTHROPIC_BASE_URL/v1/messages?beta=true")
 case $typed in
-  "Ask me") [[ $answer = *AskUserQuestion*"Which parser should stay"* ]] && echo "question Old | New" ;;
+  "Ask me") [[ $answer = *AskUserQuestion*"Which parser should stay"* ]] && echo "question Which parser should stay? | Old | New" ;;
+  "Ask with boxes") [[ $answer = *AskUserQuestion*multiSelect*true* ]] && echo "preview Which parser should stay?" ;;
+  "Ask twice") [[ $answer = *AskUserQuestion*"Which lexer should stay"* ]] && echo "preview Ask" && exit ;;
   Write) [[ $answer = *Write*"$PWD/notes"* ]] && echo "request Edit Create file: notes" ;;
   /config)
     curl -s "${ANTHROPIC_BASE_URL%/*}/PRIVATE"
@@ -148,7 +150,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
     (home / ".local/bin/claude").write_text(SESSION)
     (home / ".local/bin/claude").chmod(0o755)
     check.PAUSE, check.QUIET, check.READ = 0.1, 0.1, ["sh", "-c", "cat; echo PRIVATE >&2"]
-    drawn = "the question about a folder", "a question of its own", "a request to write a file", "a panel"
+    drawn = ("the question about a folder", "a question of its own", "a question with checkboxes",
+             "a page of questions", "a request to write a file", "a panel")
     check.CLIENTS["claude"].dialogs.update({name: dialogs[name] for name in drawn})
     check.opens.__defaults__ = (10,)
     # The service runs in a process of its own, so its log is only seen in the file.
@@ -156,14 +159,37 @@ with tempfile.TemporaryDirectory(prefix="vapor-clients-") as folder:
         kept = os.dup(2)
         os.dup2(log.fileno(), 2)
         try:
-            assert check.unread(home) == [("dialog", "a panel")], "it draws the others, and its title is another one"
+            assert check.unread(home) == [("dialog", "a page of questions"), ("dialog", "a panel")], "a heading alone loses the prompt"
         finally:
             os.dup2(kept, 2)
             os.close(kept)
         log.seek(0)
         assert log.read().count("PRIVATE") == 1, "only what the reader says while it is built"
-    assert "find 3 of 4 dialogs" in said.getvalue(), said.getvalue()
-    check.READ = ["cat"]
+    assert "find 4 of 6 dialogs" in said.getvalue(), said.getvalue()
+    check.READ = ["sh", "-c", "cat"]
+    # A count instead of a prompt or an unchanged first page must be a failure,
+    # even if the other page is correct.
+    terminal, quiet = check.terminal, check.QUIET
+    check.QUIET = 0
+    for key, setup in (("codex", []), ("agy", ["[Next]", "[ ] [Done]", "buttons", ">  Done ", "Yes, I trust this folder"])):
+        for dialog in check.CLIENTS[key].dialogs.values():
+            move, second = dialog.after
+            for first, last, ok in ((dialog.found, second, True), ("queued 1 question", second, False),
+                                    (dialog.found, dialog.found, False)):
+                @contextlib.contextmanager
+                def page(*args, **kwargs):
+                    drawn = list(setup) + [first, last]
+                    pressed = []
+                    def read():
+                        if not drawn:
+                            raise OSError("ended")
+                        return (drawn.pop(0) + "\n").encode()
+                    with contextlib.suppress(OSError):
+                        yield read, pressed.append
+                    assert pressed[len(setup):] == ([move] if first == dialog.found else []), (key, first, last, pressed)
+                check.terminal = page
+                assert check.pages(home, key, dialog, 1) == ok
+    check.terminal, check.QUIET = terminal, quiet
     check.CLIENTS["claude"].dialogs.clear()
     check.CLIENTS["claude"].dialogs["a panel"] = dataclasses.replace(dialogs["a panel"], typed="/help", found="panel Help")
     (home / "moves").touch()

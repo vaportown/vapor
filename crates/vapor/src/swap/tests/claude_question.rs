@@ -136,14 +136,14 @@ fn whatever_follows_an_answer_to_claude_confirms_it() {
     let tabs = other
         .replace("Ask · Parser", "Ask  Tests   Inputs   Submit")
         .replace("navigate", "navigate · ←/→ to switch");
+    assert_eq!(answered(&frame(&tabs)), (Some(true), true));
     let boxes = other
         .replace(". Old", ". [ ] Old")
         .replace(". New", ". [ ] New")
         .replace("Type", "[ ] Type")
         .replace("enter to select", "space to toggle");
     for (name, next) in [
-        ("several questions", &*frame(&tabs)),
-        ("boxes", &frame(&boxes)),
+        ("boxes missing their submit row", &*frame(&boxes)),
         ("a dialog without a reader", &frame(UNNAMED)),
         ("a panel", &frame(PANEL)),
         ("a request for permission", samples::CLAUDE_COMMAND_APPROVAL),
@@ -161,14 +161,42 @@ fn whatever_follows_an_answer_to_claude_confirms_it() {
 #[test]
 fn the_same_question_confirms_no_answer() {
     let same = frame(&below(ASK));
+    let editing = ASK
+        .replace("❯ 1.", "  1.")
+        .replace("    3. Type something else", "  ❯ 3. Private draft")
+        .replace("enter to select", "enter to submit · ctrl+g to edit in Vim");
     for (name, next) in [
         ("as it was", same.clone()),
+        ("editing the same question", frame(&editing)),
         ("under a new row", same.replace("work", "do well")),
         ("from its start", frame(ASK)),
         ("nothing", "\x1b[2J\x1b[H".to_owned()),
     ] {
         assert_eq!(answered(&next), (None, false), "{name}");
     }
+}
+
+// [queue.answer-once] Claude uses blank rows both within the prompt
+// and before the choices. Only the reader knows where the prompt ends.
+#[test]
+fn a_paragraph_break_does_not_end_the_question() {
+    let ask = ASK.replace("Which parser", "│ Both work.\n  │\n  │ Which parser");
+    let editor = ask
+        .replace("❯ 1.", "  1.")
+        .replace("    3. Type something else", "  ❯ 3. Private draft")
+        .replace("enter to select", "enter to submit · ctrl+g to edit in Vim");
+    let after = |next: &str| {
+        answered_by(ProviderKind::Claude, &frame(&ask), true, |pty| {
+            pty.draw(frame(next).as_bytes())
+        })
+    };
+    assert_eq!(after(&editor), (None, false));
+    let shorter = editor.replace("\n  │\n  │ Which parser should stay?", "");
+    assert_eq!(after(&shorter), (Some(true), true));
+    assert_eq!(
+        after(&editor.replace("Which parser", "Which test")),
+        (Some(true), true)
+    );
 }
 
 // [queue.answer-once] The key may not have arrived when the pane gets another size or the client

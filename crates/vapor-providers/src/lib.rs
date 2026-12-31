@@ -59,6 +59,7 @@ pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
 pub use import::discover_local_accounts;
+pub use questions::available as question_is_public;
 
 use vapor_core::ProviderAdapter;
 use vapor_proto::ProviderKind;

@@ -4,7 +4,7 @@
 """Replay questions through installed agy, Vapor, and a loopback Gemini service.
 
 Run with Python 3.11+ and a folder containing vapor and vapord. Requires agy
-1.6.4 on PATH. The client has an empty home, an empty workspace, an embedded
+on PATH. The client has an empty home, an empty workspace, an embedded
 server, and a dummy provider. No login or model subscription is used.
 """
 import argparse
@@ -112,6 +112,16 @@ class Gemini(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def onboarding():
+    """Leave optional sharing unchecked and trust only the empty test folder."""
+    yield "Next", lambda b: b"[Next]" in b, b"\r"
+    yield "optional sharing", lambda b: b"[Done]" in b and b"[ ]" in b, b"\x1b[B"
+    yield "button row", bool, b"\x1b[C"
+    # 1.6.7 highlights Done where 1.6.4 showed Confirm.
+    yield "selected Done", lambda b: b"Confirm" in b or re.search(rb"> +Done ", re.sub(rb"\x1b\[[0-9;]*m", b"", b)), b"\r"
+    yield "test folder", lambda b: b"Yes, I trust this folder" in b, b"\r"
+
+
 def drive(home, bins, server, fields, columns, version):
     work = home / "work"
     work.mkdir()
@@ -162,7 +172,7 @@ def drive(home, bins, server, fields, columns, version):
             elif select.select([terminal], [], [], 0.04)[0]:
                 with contextlib.suppress(OSError):
                     chunk = os.read(terminal, 65536)
-                    assert chunk, what
+                    assert chunk or what == "print mode exit", what
                     shown.extend(chunk)
             if server.answers and what == "question":
                 raise AssertionError("Client finished without a Vapor answer")
@@ -196,11 +206,6 @@ def drive(home, bins, server, fields, columns, version):
             assert request("/v1/home/act", payload)["result"] == result, result
         return value
 
-    def step(text, key):
-        until("client setup " + text.decode(), lambda: text in shown)
-        shown.clear()
-        os.write(terminal, key)
-
     daemon = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     seen = set()
@@ -221,15 +226,10 @@ def drive(home, bins, server, fields, columns, version):
                                       "--no-server", "--settings", '{"modelProvider":"gemini"}',
                                       "-i" if columns else "-p", "Ask the example question."], env)
         if columns:
-            # Leave optional data sharing unchecked. Trust only the empty fixture directory.
-            step(b"[Next]", b"\r")
-            until("optional sharing", lambda: b"[Done]" in shown and b"[ ]" in shown)
-            step(b"[Done]", b"\x1b[B")
-            until("button row", lambda: shown)
-            shown.clear()
-            os.write(terminal, b"\x1b[C")
-            step(b"Confirm", b"\r")
-            step(b"Yes, I trust this folder", b"\r")
+            for name, ready, keys in onboarding():
+                until("client setup " + name, lambda: ready(shown))
+                shown.clear()
+                os.write(terminal, keys)
         expected = {q["question"]: answer(q["question"], q["options"], choice)
                     for q, choice in fields}
         if len(fields) > 1:
@@ -246,11 +246,20 @@ def drive(home, bins, server, fields, columns, version):
                     and got.get(title) == ", ".join(selected)):
                 got[title] = selected
         assert got == expected, "Wrong values"
+        # In print mode the client finishes the turn and writes its cache
+        # after the model receives the answers. Drain its terminal until exit
+        # before the temporary home goes away.
+        if not columns:
+            _, status = until("print mode exit", lambda: (done := os.waitpid(pid, os.WNOHANG))[0] and done)
+            pid = None
+            assert os.waitstatus_to_exitcode(status) == 0, status
     finally:
         if pid:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal.SIGTERM)
+        if terminal is not None:
             os.close(terminal)
+        if pid:
             os.waitpid(pid, 0)
         daemon.terminate()
         daemon.wait(timeout=10)

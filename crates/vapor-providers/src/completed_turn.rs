@@ -815,6 +815,9 @@ mod tests {
         assert!(!claude_completed_turn(&replay).unwrap().has_pending_question);
         let mut hidden = ask.clone();
         hidden["message"]["content"][0]["input"]["isSecret"] = json!(true);
+        let mut hidden_option = ask.clone();
+        hidden_option["message"]["content"][0]["input"]["questions"][1]["options"] =
+            json!([{"label":"Smoke","hidden":true}]);
         let mut cancelled = reply.clone();
         cancelled["canceled"] = json!(true);
         for (a, b) in [
@@ -822,6 +825,8 @@ mod tests {
             (&reply, &cancelled),
             (&ask, &hidden),
             (&hidden, &ask),
+            (&ask, &hidden_option),
+            (&hidden_option, &ask),
         ] {
             let log = lines(&[
                 start.clone(),
@@ -875,6 +880,17 @@ mod tests {
             assert!(waiting(answer("other", "two")));
             assert!(waiting(answer("c", " ")));
             assert!(!waiting(answer("c", "two")));
+            // [queue.unsure] An ID can match an answer but cannot tell
+            // the next client which question the person answered.
+            let log = lines(&[form, answer("c", "unlabeled answer"), done.clone()]);
+            let turn = codex_completed_turn(&log).unwrap();
+            assert!(!turn.has_pending_question);
+            for turns in [
+                turn.recent_turns,
+                crate::codex::extract_public_turns(&log, 20),
+            ] {
+                assert!(!turns.iter().any(|t| t.text.contains("unlabeled answer")));
+            }
         }
     }
 
@@ -908,7 +924,20 @@ mod tests {
         let ask = json!({"type":"response_item","payload":{"type":"function_call","name":"request_user_input_async","call_id":"ask","arguments":{"questions":[{"title":title}]}}});
         let item = json!({"question":title,"answer":"private marker","questionItemId":json!(["request_user_input_async","ask",0]).to_string()});
         let reply = |item: Value| json!({"type":"event_msg","payload":{"type":"user_message","message":format!("<send_user_message_question_reply>[{item}]</send_user_message_question_reply>")}});
-        for flag in ["is_secret", "isSecret", "cancelled", "canceled", "isError"] {
+        let mut hidden_option = ask.clone();
+        hidden_option["payload"]["arguments"]["questions"][0]["options"] =
+            json!([{"label":"private marker","sensitive":true}]);
+        check(vec![hidden_option, reply(item.clone())]);
+        for flag in [
+            "is_secret",
+            "isSecret",
+            "secret",
+            "hidden",
+            "sensitive",
+            "cancelled",
+            "canceled",
+            "isError",
+        ] {
             let mut form = ask.clone();
             form["payload"]["arguments"][flag] = json!(true);
             check(vec![form, reply(item.clone())]);

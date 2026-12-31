@@ -8,10 +8,21 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use vapor_proto::PublicTurn;
 
-/// A provider can flag any level of a form, including the enclosing
-/// message. Check each level before looking at its text.
-pub(crate) fn available(value: &Value) -> bool {
+/// A client can withhold the call, a question, or one of its options.
+/// Apply the same checks to the live form and to a later copy in history.
+#[must_use]
+pub fn available(value: &Value) -> bool {
+    unmarked(value)
+        && value["options"]
+            .as_array()
+            .is_none_or(|options| options.iter().all(unmarked))
+}
+
+fn unmarked(value: &Value) -> bool {
     [
+        "secret",
+        "hidden",
+        "sensitive",
         "is_secret",
         "isSecret",
         "is_error",
@@ -105,7 +116,8 @@ pub(crate) fn public_reply(items: Vec<Value>) -> Option<PublicTurn> {
 }
 
 struct Question {
-    title: String,
+    // An ID alone can track a pending answer. It cannot label a public turn.
+    title: Option<String>,
     answers: Option<Vec<String>>,
 }
 
@@ -124,17 +136,19 @@ impl Form {
             if id.trim().is_empty() || !available(q) {
                 return None;
             }
-            let title = q.get("question").map_or(Some(id), Value::as_str)?;
-            if title.trim().is_empty()
-                || questions
-                    .insert(
-                        id.to_owned(),
-                        Question {
-                            title: title.to_owned(),
-                            answers: None,
-                        },
-                    )
-                    .is_some()
+            let title = match q.get("question") {
+                Some(value) => Some(value.as_str().filter(|s| !s.trim().is_empty())?.to_owned()),
+                None => None,
+            };
+            if questions
+                .insert(
+                    id.to_owned(),
+                    Question {
+                        title,
+                        answers: None,
+                    },
+                )
+                .is_some()
             {
                 return None;
             }
@@ -188,7 +202,9 @@ impl Form {
                 self.conflict |= old != &choices;
                 continue;
             }
-            public.push(json!({"question":question.title,"answer":choices}));
+            if let Some(title) = &question.title {
+                public.push(json!({"question":title,"answer":choices}));
+            }
             question.answers = Some(choices);
         }
         public_reply(public)

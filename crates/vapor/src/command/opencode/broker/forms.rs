@@ -28,6 +28,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use vapor_notify::question::{DECLINE_TOOL, Field, OpenCode, PERMIT_TOOL};
+use vapor_providers::question_is_public;
 
 // Include the user, at most 24 model steps, the idle marker, and room for
 // another prompt to arrive while OpenCode commits the final message.
@@ -337,7 +338,13 @@ impl Endpoint {
 // Only the built-in question tool has this shape. A hidden field, validator,
 // arbitrary value mapping, saved action, or external form is outside this route.
 fn fields(item: &Value) -> Option<Vec<Field>> {
-    if item["metadata"]["kind"] != "question" || !item["metadata"]["tool"]["id"].is_string() {
+    let metadata = &item["metadata"];
+    if metadata["kind"] != "question"
+        || !metadata["tool"]["id"].is_string()
+        || ![item, metadata, &metadata["tool"]]
+            .into_iter()
+            .all(question_is_public)
+    {
         return None;
     }
     let rows = item["fields"].as_array()?;
@@ -346,7 +353,8 @@ fn fields(item: &Value) -> Option<Vec<Field>> {
     }
     let mut fields = Vec::new();
     for (i, row) in rows.iter().enumerate() {
-        if row["key"] != format!("q{i}")
+        if !question_is_public(row)
+            || row["key"] != format!("q{i}")
             || row["custom"] != true
             || row.as_object()?.keys().any(|k| {
                 !matches!(
@@ -706,6 +714,47 @@ mod tests {
             poll_delay(Activity::Working, 0),
             Some(Duration::from_millis(650))
         );
+    }
+
+    // [queue.first] [queue.unsure]
+    #[test]
+    fn every_open_code_question_keeps_its_words_and_respects_private_markers() {
+        // scripts/opencode-protocol.py compares both providers with this form.
+        let example: Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/golden/opencode-question.json"
+        )))
+        .unwrap();
+        assert_eq!(
+            example["version"],
+            crate::command::opencode::install::VERSION,
+            "Replay scripts/opencode-protocol.py with the new OpenCode version"
+        );
+        let item = &example["form"];
+        let session = item["sessionID"].as_str().unwrap();
+        assert!(pending(session, "form", item).is_some());
+        let prompts = fields(item).unwrap();
+        assert_eq!(
+            prompts[0].prompt,
+            "Format · 1 of 2\nWhich format?\n\nPNG\nUse PNG\n\nSVG\nUse SVG"
+        );
+        assert!(!prompts[0].many);
+        assert_eq!(
+            prompts[1].prompt,
+            "Target · 2 of 2\nWhich targets?\n\nPhone\nUse Phone\n\nTablet\nUse Tablet"
+        );
+        assert!(prompts[1].many);
+        for path in [
+            "",
+            "/metadata",
+            "/metadata/tool",
+            "/fields/1",
+            "/fields/1/options/0",
+        ] {
+            let mut hidden = item.clone();
+            hidden.pointer_mut(path).unwrap()["hidden"] = json!(true);
+            assert!(pending(session, "form", &hidden).is_none(), "{path}");
+        }
     }
 
     #[test]

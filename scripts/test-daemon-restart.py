@@ -42,7 +42,7 @@ while IFS= read -r line; do
       cat "$HOME/announced"
       dd bs=1 count=6 of="$HOME/show" 2>/dev/null
       stty -raw -echo
-      screen=last ;;
+      screen=opened ;;
     private|localedit|remaining) screen=$line ;;
     clipped)
       stty raw -echo
@@ -134,7 +134,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› Ask Codex to do anything\r\n\r\n"
         "  GPT-6.3-Astra persistent · ~")
     (home / "announced").write_text(
-        "\x1b[2J\x1b[H? Which name?\r\n\r\n• Working (11s • esc to interrupt)\r\n\r\n"
+        "\x1b[2J\x1b[H› Start a new build\r\n\r\n\r\n? Which name?\r\n\r\n  Give it a short name.\r\n\r\n"
+        "• Working (11s • esc to interrupt)\r\n\r\n"
         "• Queued follow-up inputs\r\n  ? 1 question · 19s\r\n    ⇧← to answer\r\n\r\n"
         "› Ask Codex to do anything\r\n\r\n  GPT-6.3 Astra persistent · ~/demo\r\n"
         "  ← for agents    Persistent (11s) | ⚠ 1 · f2")
@@ -144,12 +145,16 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     (home / "search").write_text(draft + "\r\n       reverse-i-search: p  enter accept · esc cancel\r\n\r\n" + submit)
     (home / "draft").write_text(draft + "\r\n\r\n" + submit)
     (home / "pointed").write_text(prompt + "  › 1. Phone\r\n    2. private\r\n\r\n" + submit)
-    (home / "pair").write_text(queued + "  1 of 2\r\n  Which target?\r\n\r\n  › 1. Desktop\r\n"
-                               "    2. Phone\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
+    (home / "pair").write_text(queued + "  1 of 2\r\n  Which team?\r\n\r\n  › 1. Alpha\r\n"
+                               "    2. Beta\r\n    3. Other\r\n\r\n" + submit + "   ⇧← next question")
     last = queued + "  Which name?\r\n\r\n  Type your answer\r\n\r\n" + submit
-    (home / "last").write_text(last.replace("Type your answer", "\x1b[2mType your answer\x1b[22m"))
-    (home / "private").write_text(last.replace("Type your answer", "private note\r\n\r\n  Type your answer\r\n")
-                                + "\x1b[8;3H")
+    opened = last.replace("Which name?", "Which name?\r\n\r\n  Give it a short name.")
+    # Codex prints the previous answer above the queue. The person can use the same words again.
+    last = last.replace("• Queued", "  ↳ > Which team?\r\n\r\n    Alpha\r\n\r\n• Queued")
+    for name, form in [("last", last), ("opened", opened)]:
+        (home / name).write_text(form.replace("Type your answer", "\x1b[2mType your answer\x1b[22m"))
+    (home / "private").write_text(opened.replace("Type your answer", "private note\r\n\r\n  Type your answer\r\n")
+                                  + "\x1b[10;3H")
     (home / "localedit").write_text(queued + "  1 of 2\r\n  Which name?\r\n\r\n"
                                   "  \x1b[2mType your answer\x1b[22m\r\n\r\n" + submit + "   ⇧← next question")
     (home / "remaining").write_text(queued + "  Which target?\r\n\r\n  \x1b[1m› 1. Desktop\x1b[22m\r\n"
@@ -331,7 +336,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             show = dict(do="answer", need=hidden["id"], seen=hidden["seen"], given=dict(one="reveal"))
             assert ask("POST", "/v1/home/act", show)["result"] == "done"
             offered = until("revealed editor", lambda: (n := question_item()) and n["reply"]["with"] == "text"
-                            and "Which name?" in n["text"] and n)
+                            and "Which name?\n\nGive it a short name." in n["text"] and n)
             assert offered["seen"] != hidden["seen"]
             assert (home / "show").read_bytes() == b"\x1b[1;2D"
             says("private")
@@ -387,6 +392,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert ask("POST", "/v1/home/act", pick)["result"] == "done"
             last_item = until("last pending question", lambda: (n := question_item()) and "Which name?" in n["text"] and n)
             assert last_item["seen"] != pair["seen"]
+            assert "Alpha" not in last_item["text"]
             assert ask("POST", "/v1/home/act", pick)["result"] == "refused"
             reply = dict(do="answer", need=last_item["id"], seen=last_item["seen"], given=dict(text="Alpha"))
             assert ask("POST", "/v1/home/act", reply)["result"] == "done"

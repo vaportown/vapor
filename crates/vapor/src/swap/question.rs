@@ -14,8 +14,8 @@ use vapor_notify::{
 use vapor_vt::{
     FolderStep,
     question::{
-        Control, Kind, Question, Recovery, Submit, echo_fits, queue_label, read_live_question,
-        read_question,
+        Control, Kind, Question, Recovery, Submit, echo_fits, echo_rows, queue_label,
+        read_live_question, read_question,
     },
 };
 
@@ -142,6 +142,11 @@ impl Questions {
                 ]),
                 Control::Text => Input::Text,
                 Control::Reveal => Input::Reveal,
+                Control::Preview
+                    if matches!(panel.kind, Kind::Claude | Kind::Antigravity | Kind::Queue) =>
+                {
+                    Input::InPane
+                }
                 Control::Preview => Input::Preview,
             },
         };
@@ -150,14 +155,6 @@ impl Questions {
                 .push_str("\nWrite an answer to add notes to the selected option.");
         }
         let hides = |text: &str| vapor_core::secrets::redact_secrets(text) != text;
-        if panel.kind == Kind::Claude {
-            // Claude Code reports its own question. Without a form, Home shows those words, and
-            // any secret in them is gone. Two rows can hold a secret that neither gives away.
-            let rows = panel.body.lines().map(|row| row.trim_matches([' ', '│']));
-            let rows: Vec<_> = rows.collect();
-            let secret = hides(&form.original) || hides(&rows.concat()) || hides(&rows.join(" "));
-            return (form.valid() && !secret).then_some(form);
-        }
         if panel.kind == Kind::Queue {
             // The verified count can still open the editor when the
             // announcement itself must stay in the pane.
@@ -167,9 +164,26 @@ impl Questions {
             {
                 form.original = queue_label(panel.pending?);
             }
-        } else if hides(&form.original) {
-            form.original = "Hidden because this question may contain a secret.".into();
-            form.input = Input::Preview;
+        } else {
+            // A wrap can break a word in two or leave a space between
+            // words. The choices can also join rows into a single label.
+            let rows: Vec<_> = panel
+                .body
+                .lines()
+                .map(|row| row.trim_matches([' ', '│']))
+                .collect();
+            let secret = hides(&form.original)
+                || hides(&rows.concat())
+                || hides(&rows.join(" "))
+                || matches!(&form.input, Input::Choices(labels) | Input::WithOther(labels) if labels.iter().any(|s| hides(s)));
+            if panel.kind == Kind::Claude {
+                // Without a form, Home shows the client's redacted report.
+                return (form.valid() && !secret).then_some(form);
+            }
+            if secret {
+                form.original = "Hidden because this question may contain a secret.".into();
+                form.input = Input::Preview;
+            }
         }
         if !form.valid() {
             form.input = Input::Preview;
@@ -302,6 +316,8 @@ impl Questions {
         if let Some(panel) = &mut current
             && panel.kind == Kind::Queue
             && live.panel.kind == Kind::Queue
+            && panel.control == Control::Reveal
+            && live.panel.control == Control::Reveal
             && panel.pending == live.panel.pending
             && panel.body.is_empty()
         {
@@ -470,11 +486,17 @@ enum Step<'a> {
 /// Undo only an exact, bounded echo. Codex indents a wrapped continuation
 /// and trims the separating space at the right edge of the grid. The entire
 /// original panel is parsed and compared again by the caller.
-fn restore_echo(rows: &mut Vec<String>, prefix: &str, text: &str, placeholder: &str) -> bool {
+fn restore_echo(
+    kind: Kind,
+    rows: &mut Vec<String>,
+    prefix: &str,
+    text: &str,
+    placeholder: &str,
+) -> bool {
     // A continuation may repeat the first words of the answer. Find a
     // unique full match in the same bounded region as the question reader.
     let mut found = None;
-    for start in (rows.len().saturating_sub(80)..rows.len()).rev() {
+    for start in echo_rows(kind, rows).rev() {
         let Some(end) = echo_end(rows, start, prefix, text) else {
             continue;
         };
@@ -595,12 +617,23 @@ impl Offered {
                     .pending
                     .is_some_and(|n| n > 1 && current.pending == Some(n - 1));
         }
-        if old.kind != current.kind || current.control == Control::Preview {
+        if old.kind != current.kind {
             return false;
         }
-        // Claude Code puts the next question of the same message in the answered one's place.
+        // Claude Code puts the next question in the answered one's place.
+        // It can be a complete page that only the client can answer.
         if old.kind == Kind::Claude {
+            // The write-in editor keeps the prompt and hides the choices.
+            // That change alone doesn't confirm a key.
+            if current.control == Control::Preview {
+                return old
+                    .claude_choice_prompt()
+                    .is_some_and(|prompt| prompt != current.original);
+            }
             return old.body != current.body;
+        }
+        if current.control == Control::Preview {
+            return false;
         }
         // Codex opens a second editor when the person chooses its write-in
         // row. Acknowledge only that transition. The note needs its own send.
@@ -674,7 +707,13 @@ impl Offered {
                     return Step::Stop;
                 };
                 let prefix = format!("› {}. ", labels.len());
-                if !restore_echo(&mut rows, &prefix, text, &format!("{prefix}{placeholder}")) {
+                if !restore_echo(
+                    self.panel.kind,
+                    &mut rows,
+                    &prefix,
+                    text,
+                    &format!("{prefix}{placeholder}"),
+                ) {
                     return Step::Stop;
                 }
                 let Some(mut restored) = read_question(provider, &rows) else {
@@ -709,7 +748,7 @@ impl Offered {
                 Kind::Async => ("", "Type your answer"),
                 _ => return Step::Stop,
             };
-            if !restore_echo(&mut rows, prefix, text, placeholder) {
+            if !restore_echo(self.panel.kind, &mut rows, prefix, text, placeholder) {
                 return Step::Stop;
             }
             return if read_question(provider, &rows).as_ref() == Some(&self.panel) {
@@ -820,6 +859,31 @@ mod tests {
         live.phase = Phase::Typing;
         let after = lines.join("\n").replace("Type your answer", "Alpha");
         assert!(matches!(live.step(None, Codex, &rows(&after)), Step::Enter));
+    }
+
+    // [queue.answer-once] The first answer can stand above the second
+    // editor. Only the new echo, on the same form, can authorize Enter.
+    #[test]
+    fn two_questions_can_have_the_same_written_answer() {
+        let history = "  ↳ > Which team?\n\n    Alpha\n\n";
+        let empty = "• Queued follow-up inputs\n\n  Which name?\n\n  Type your answer\n\n  enter submit   ⌃] skip   ⇧→ main prompt";
+        let pasted = empty.replace("Type your answer", "Alpha");
+        let mut live = offer(empty, Value::Text("Alpha".into()));
+        live.phase = Phase::Typing;
+        let enters = |s: &str| {
+            let lines = rows(&format!("{history}{s}"));
+            let shown = read_question(Codex, &lines);
+            matches!(live.step(shown.as_ref(), Codex, &lines), Step::Enter)
+        };
+        assert!(enters(&pasted));
+        assert!(!enters(empty));
+        assert!(!enters(&pasted.replace("Alpha", "Alph")));
+        assert!(!enters(
+            &pasted.replace("• Queued follow-up inputs\n\n", "")
+        ));
+        assert!(!enters(&pasted.replace("Which name?", "Which file?")));
+        assert!(!enters(&pasted.replace("  Alpha", "  Alpha\n  Alpha")));
+        assert!(!enters(&pasted.replace("enter submit", "enter edit")));
     }
 
     // [queue.unsure] A paste can draw an entire menu inside the editor.
@@ -955,6 +1019,20 @@ mod tests {
         for value in [Value::Choice(2), Value::Text("test".into()), Value::Reveal] {
             let bad = offer(draft, value);
             assert!(matches!(bad.step(Some(&bad.panel), Codex, &[]), Step::Stop));
+        }
+    }
+
+    // [queue.unsure] Opening a queue must not expose what its summary withheld.
+    #[test]
+    fn an_open_question_checks_both_readings_of_a_wrap() {
+        for text in [
+            "Question 1/1 (1 unanswered)\nUse ghp_Samp\nle1Sample now?\n› 1. Yes\n  2. No\ntab to add notes | enter to submit answer | esc to interrupt",
+            "Use ghp_Samp\nle1Sample now?\n\n› 1. Yes\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt",
+        ] {
+            let panel = read_question(Codex, &rows(text)).unwrap();
+            let form = Questions::form(1, (40, 100), &panel).unwrap();
+            assert!(!form.original.contains("ghp_Samp"));
+            assert!(form.input == Input::Preview);
         }
     }
 
@@ -1133,6 +1211,7 @@ mod tests {
         let mut lines =
             rows("  Which?\n  Use staging before rollout and\n  Use staging\n  enter submit");
         assert!(restore_echo(
+            Kind::Async,
             &mut lines,
             "",
             "Use staging before rollout and Use staging",
@@ -1140,7 +1219,13 @@ mod tests {
         ));
         assert_eq!(lines, rows("  Which?\nType your answer\n  enter submit"));
         let mut ambiguous = rows("  one\n  one\n  enter submit");
-        assert!(!restore_echo(&mut ambiguous, "", "one", "Type your answer"));
+        assert!(!restore_echo(
+            Kind::Async,
+            &mut ambiguous,
+            "",
+            "one",
+            "Type your answer"
+        ));
     }
 
     #[test]
@@ -1156,6 +1241,11 @@ mod tests {
         ));
         live.phase = Phase::Typing;
         let after = q.replace("Add notes", "Test both");
+        let repeated = format!("› Test both\n\n{after}");
+        assert!(matches!(
+            live.step(None, Codex, &rows(&repeated)),
+            Step::Enter
+        ));
         assert!(matches!(live.step(None, Codex, &rows(&after)), Step::Enter));
         assert!(matches!(
             live.step(None, Codex, &rows(&after.replace("Desktop", "Laptop"))),

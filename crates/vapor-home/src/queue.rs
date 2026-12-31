@@ -787,12 +787,46 @@ fn open_title(need: &Need, home: &Home, cx: &Cx, most: usize) -> Vec<Line> {
     lines
 }
 
+/// [queue.first] Only a client's live form has a position or field name
+/// above its question. Leave the full text and the version on the request.
+pub(crate) fn compact_text(need: &Need) -> &str {
+    use vapor_proto::home::Client;
+    if !matches!(need.kind, NeedKind::Question | NeedKind::CheckSession)
+        || !need.seen.starts_with("question-")
+    {
+        return &need.text;
+    }
+    let text = need.text.trim_start();
+    let prompt = match need.client {
+        Some(Client::Codex) => vapor_vt::question::codex_prompt(text),
+        // The question below the client's pane omits the client name.
+        Some(Client::Claude | Client::Antigravity) | None
+            if vapor_proto::below::is_part_of_form(need) =>
+        {
+            text.split_once('\n').map_or(text, |(_, body)| body)
+        }
+        // OpenCode puts the short field name, even an empty one, on a
+        // row of its own. The review has a blank line before the answers.
+        Some(Client::OpenCode) => match need.text.split_once('\n') {
+            Some((_, body)) if !body.starts_with('\n') => body,
+            _ => text,
+        },
+        _ => text,
+    };
+    // Descriptions and staged answers belong only in the open form.
+    let prompt = prompt.trim_start();
+    if prompt.is_empty() {
+        return text;
+    }
+    prompt.split_once("\n\n").map_or(prompt, |(ask, _)| ask)
+}
+
 /// An item that isn't open: its title, and its first words where there is room.
 fn peek(need: &Need, home: &Home, cx: &Cx) -> Line {
     let report = is_report(need).then(|| tiles::plain(&need.text));
     let first = report
         .as_deref()
-        .unwrap_or(&need.text)
+        .unwrap_or_else(|| compact_text(need))
         .lines()
         .next()
         .unwrap_or_default();
