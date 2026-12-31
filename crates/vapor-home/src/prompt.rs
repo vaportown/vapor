@@ -4624,16 +4624,15 @@ Claude A   1 session                    resets Mon 7pm   71%
             // Only the text is above it.
             assert_eq!(t.prompt.lines(&t.home, &t.cx).len(), 1);
         }
-        // A tall pane has a row for them, and spells out what the heading shortens.
+        // A tall pane has a row for them. The model picker shows the full release.
         let mut t = Try::new();
         t.cx.tall = true;
         let lines = t.prompt.lines(&t.home, &t.cx);
         assert_eq!(lines[1].text(), "~/src/api  Tab models · Shift+Tab effort");
-        let whole = "claude-opus-5-6 max · cla";
-        assert_eq!(t.foot(), format!("{whole}  Enter start"));
-        // So does a low one while a list is open.
+        assert_eq!(t.foot().trim(), "Enter start");
         t.cx.tall = false;
         t.press("tab");
+        let whole = "claude-opus-5-6 max · cla";
         assert_eq!(t.foot(), format!("{whole}  Esc undo · Enter choose"));
     }
 

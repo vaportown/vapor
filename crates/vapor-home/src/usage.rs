@@ -870,19 +870,22 @@ fn chart_labels(home: &Home) -> [String; 3] {
     [quota.into(), format!("{count} clients"), switches]
 }
 
+/// Keep the word “quota” even when the caption is too short for “weekly”.
+fn quota_label(full: &str, room: usize) -> &str {
+    [full, "Quota left"]
+        .into_iter()
+        .find(|title| title.width() <= room)
+        .unwrap_or("Quota")
+}
+
 /// Even a 19-cell caption has room for the number of clients.
 fn caption(home: &Home, cells: u16) -> String {
     let width = usize::from(cells);
     let [quota, clients, switches] = chart_labels(home);
-    if clients.is_empty() {
+    let room = width.saturating_sub(3 + clients.width());
+    let title = quota_label(&quota, room);
+    if clients.is_empty() || title.width() > room {
         return quota;
-    }
-    let mut title = quota.as_str();
-    while title.width() + 3 + clients.width() > width {
-        let Some((short, _)) = title.rsplit_once(' ') else {
-            return quota;
-        };
-        title = short;
     }
     let mut label = format!("{title} · {clients}");
     if !switches.is_empty() && label.width() + 3 + switches.width() <= width {
@@ -1129,8 +1132,17 @@ fn above(high: usize, home: &Home, cx: &Cx) -> Vec<Line> {
     let most = high + 1;
     let mut says = dates(home, (words, most), cx);
     let rates = token_rates(home, (words, most - says.len()));
-    if words > 0 && home.usage.curve.is_some() && says.len() + rates.len() < most {
-        says.push(combined(home, words));
+    let spare = most - says.len() - rates.len();
+    if words > 0 && home.usage.curve.is_some() && spare > 0 {
+        if spare == 1 {
+            says.push(combined(home, words));
+        } else {
+            // Use the same labels as the compact chart before shortening “Weekly quota left”.
+            let labels = chart_labels(home).into_iter().take(spare);
+            for label in labels.filter(|s| !s.is_empty()) {
+                says.push(Line::new("", vec![Piece::new(Tone::Quiet, label)]));
+            }
+        }
     }
     says.extend(rates);
     let taken = if says.is_empty() { 0 } else { words + GAP };
@@ -1628,8 +1640,17 @@ impl Usage {
         };
         let on = (cx.focused && here).then(|| self.on(acts));
         let login = login.unwrap_or_default();
-        let pill = |(n, act)| {
+        let pill = |(n, act): (usize, &Act)| {
             let tone = if on == Some(n) { Tone::On } else { tone };
+            if matches!(act, Act::Show(Step::Settings)) {
+                // The two buttons need 27 cells with F4. Keep them together on a phone.
+                let label = if cx.width >= 27 {
+                    crate::controls::SETTINGS_BUTTON.to_owned()
+                } else {
+                    self.label(act, login)
+                };
+                return Piece::tap(tone, label, crate::controls::SETTINGS);
+            }
             Piece::tap(tone, self.label(act, login), format!("pill {n} {login}"))
         };
         acts.iter().enumerate().map(pill).collect()
@@ -2050,10 +2071,8 @@ impl Part for Usage {
                 let mut labels = chart_labels(home);
                 // The curve keeps at least half of the available width.
                 let room = usize::from((cells / 2).min(cells - CHART));
-                if labels[0].width() + 2 > room
-                    && let Some(short) = labels[0].strip_suffix(" left")
-                {
-                    labels[0] = short.to_owned();
+                if labels[0].width() + 2 > room {
+                    labels[0] = quota_label(&labels[0], room.saturating_sub(2)).to_owned();
                 }
                 let span = labels
                     .iter()
@@ -2392,6 +2411,7 @@ impl Part for Usage {
                 }));
             }
             crate::controls::SETTINGS if !home.settings.rows.is_empty() => {
+                self.at = Row::Last;
                 return self.carry_out(Act::Show(Step::Settings), home, cx);
             }
             settings::REVIEW if self.step == Some(Step::Settings) => return self.review(),
