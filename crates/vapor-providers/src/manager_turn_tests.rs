@@ -1639,6 +1639,26 @@ fn mission_summary_recovers_after_a_malformed_claude_diagnostic() {
     assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
 }
 
+// [missions.turn] Pretty-printing a container must not turn a nested
+// result into a top-level frame that can authorize actions.
+#[test]
+fn mission_summary_rejects_a_claude_frame_inside_an_array() {
+    let result = &said(ProviderKind::Claude, ANSWER)[0];
+    for input in [
+        format!("[{result}]"),
+        format!("  [\n{result}\n]"),
+        format!("[\n  null,\n  {result}\n]"),
+        format!("[\n[\n{result}\n]\n]"),
+        format!("[\n{result}\n"),
+    ] {
+        let mut out = Said::default();
+        for line in input.split_inclusive('\n') {
+            out.line(ProviderKind::Claude, line.as_bytes());
+        }
+        assert!(matches!(out.outcome(&[]), Outcome::Failed(_)), "{input}");
+    }
+}
+
 // [missions.turn] A complete object in a list or next to a broken second
 // answer is not a whole decision, even if the client exited successfully.
 #[test]

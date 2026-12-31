@@ -265,7 +265,15 @@ fn summary(
                         .iter()
                         .any(|w| w.holds_place() && w.session.as_ref() == Some(&s.id)))
         });
-    vapor_core::missions::summary(mission, manager, state, landing, listed.latest.as_ref())
+    let mut summary =
+        vapor_core::missions::summary(mission, manager, state, landing, listed.latest.as_ref());
+    // [missions.any-client] [missions.recover] for_display adds restrictions
+    // the reader needs to see. An hourly wait already occupies the saved line.
+    summary.status_first = summary.latest.is_some()
+        && !mission.status_line.is_empty()
+        && (mission.status_line != listed.mission.status_line
+            || manager.before_hourly_wait.is_some());
+    summary
 }
 
 fn on_the_screen(

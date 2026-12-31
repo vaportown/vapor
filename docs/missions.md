@@ -231,6 +231,8 @@ While a mission waits, **landing** means an idle session has a live pull request
 
 A worker can finish between manager turns. The list shows the latest result or points to a problem in the log. Open the mission to compare the report with the manager’s summary. A report describes what happened at that point. It cannot mark the brief complete or restart a paused mission.
 
+If a warning needs the space, the row keeps the warning and you can read the new report in the details. In JSON, `summary.status_first` tells you when a warning takes priority. A completed brief can still show fresh results while checks continue.
+
 The manager has 240 characters for a routine headline. The log keeps up to 2,000 characters of a longer update, even when the headline stays the same. Use `vapor mission show ID --log 20` to read past a cut-off headline.
 
 Use `--summary` to read across missions. In JSON it includes a short `headline` and leaves out briefs, worker assignments and the full findings. Omit `--summary` for the full records. Add `--all` to include archives.

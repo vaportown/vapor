@@ -1049,6 +1049,9 @@ pub struct MissionSummary {
     /// The latest report the manager hasn't read, independent of the log page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest: Option<MissionReport>,
+    /// An operational warning takes the row. Keep the report in the details.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub status_first: bool,
 }
 
 // As with Home's live session rows, a newer daemon can describe activity
@@ -1070,7 +1073,16 @@ impl<'de> Deserialize<'de> for MissionSummary {
                     && !r.text.trim().is_empty()
                     && !r.by.trim().is_empty()
             });
-        Ok(Self { activity, latest })
+        let status_first = latest.is_some()
+            && fields
+                .get("status_first")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+        Ok(Self {
+            activity,
+            latest,
+            status_first,
+        })
     }
 }
 

@@ -975,23 +975,54 @@ fn headline(m: &Shown) -> String {
 /// [missions.list] Explicitly select fields for a short check-in. A new
 /// field on the full reply must not pull a brief or a worker log into it.
 fn summary_json(missions: &[Shown]) -> Result<String, String> {
-    let rows: Vec<_> = missions.iter().map(|m| {
-        let mission = &m.mission;
-        let progress = |key: &str| m.progress.as_ref()?.get(key);
-        serde_json::json!({
-            "id": mission.id, "title": mission.title,
-            "status": mission.status, "state": m.state, "done": mission.done,
-            "check_at": mission.check_at, "report_at": m.plan.as_ref().and_then(|p| p.report_at),
-            "paused_for_report_at": report_pause(m),
-            "checks_passed": mission.checks.as_ref().map(|c| c.problem.is_none()),
-            "updated": mission.updated, "last_line": mission.last_line,
-            "open_request": progress("open_request").and_then(serde_json::Value::as_bool),
-            "failures": progress("failures").and_then(serde_json::Value::as_u64),
-            "headline": headline(m), "summary": m.summary,
-            "expected_findings": m.expected_findings,
-            "findings_summary": (!m.findings.is_empty()).then(|| findings::summary(&m.findings)),
+    // Borrow the fields we already decoded. Building a second JSON tree
+    // copies the titles, reports and every field name on every row.
+    #[derive(serde::Serialize)]
+    struct Row<'a> {
+        id: &'a str,
+        title: &'a str,
+        status: vapor_proto::missions::Status,
+        state: vapor_proto::home::MissionState,
+        done: bool,
+        check_at: Option<Secs>,
+        report_at: Option<Secs>,
+        paused_for_report_at: Option<Secs>,
+        checks_passed: Option<bool>,
+        updated: Secs,
+        last_line: u64,
+        open_request: Option<bool>,
+        failures: Option<u64>,
+        headline: String,
+        summary: &'a vapor_proto::missions::MissionSummary,
+        expected_findings: Option<vapor_proto::missions::FindingTotals>,
+        findings_summary: Option<String>,
+    }
+    let rows: Vec<_> = missions
+        .iter()
+        .map(|m| {
+            let mission = &m.mission;
+            let progress = |key: &str| m.progress.as_ref()?.get(key);
+            Row {
+                id: &mission.id,
+                title: &mission.title,
+                status: mission.status,
+                state: m.state,
+                done: mission.done,
+                check_at: mission.check_at,
+                report_at: m.plan.as_ref().and_then(|p| p.report_at),
+                paused_for_report_at: report_pause(m),
+                checks_passed: mission.checks.as_ref().map(|c| c.problem.is_none()),
+                updated: mission.updated,
+                last_line: mission.last_line,
+                open_request: progress("open_request").and_then(serde_json::Value::as_bool),
+                failures: progress("failures").and_then(serde_json::Value::as_u64),
+                headline: headline(m),
+                summary: &m.summary,
+                expected_findings: m.expected_findings,
+                findings_summary: (!m.findings.is_empty()).then(|| findings::summary(&m.findings)),
+            }
         })
-    }).collect();
+        .collect();
     serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())
 }
 
@@ -1095,6 +1126,12 @@ fn list_rows(missions: &[Shown], summary: bool, now: Secs, offset: i32) -> Strin
         let title = vapor_home::view::cut(&m.mission.title, widest);
         let state = list_state(m, now, offset);
         let mut line = format!("{:<10}  {title:<widest$}  {state}", m.mission.id);
+        if m.summary.status_first {
+            if !summary {
+                return format!("{line}  {}", vapor_home::view::cut(&headline(m), 80));
+            }
+            line.push_str(&format!("\n  Status  {}", headline(m)));
+        }
         if let Some(report) = &m.summary.latest {
             let text = markdown::plain(&report.text);
             let text = if summary {
@@ -1107,7 +1144,7 @@ fn list_rows(missions: &[Shown], summary: bool, now: Secs, offset: i32) -> Strin
             }
             line.push_str(&format!("  {}  {text}", report_heading(report, now)));
         }
-        if summary && !m.mission.status_line.is_empty() {
+        if summary && !m.summary.status_first && !m.mission.status_line.is_empty() {
             let label = if m.summary.latest.is_some() {
                 STATUS_WITHOUT_REPORT
             } else {
@@ -1166,7 +1203,9 @@ fn id_and_state(shown: &Shown, now: Secs, offset: i32) -> String {
 // The detail view already gives the schedule and both limits separately.
 fn list_state(shown: &Shown, now: Secs, offset: i32) -> String {
     let mut state = state(shown, now, offset);
-    if shown.mission.status == vapor_proto::missions::Status::Active
+    // A priority headline already begins with the action limit.
+    if !shown.summary.status_first
+        && shown.mission.status == vapor_proto::missions::Status::Active
         && let Some(limit) = shown
             .progress
             .as_ref()
@@ -1381,14 +1420,17 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
         }
     }
     lines.extend(used(mission.limit, shown.fuel));
+    if shown.summary.status_first {
+        lines.push(markdown::report(&mission.status_line));
+    }
     if let Some(report) = &shown.summary.latest {
         lines.push(report_heading(report, now));
         lines.push(markdown::report(&report.text));
-        if !mission.status_line.is_empty() {
+        if !shown.summary.status_first && !mission.status_line.is_empty() {
             lines.push(STATUS_WITHOUT_REPORT.into());
         }
     }
-    if !mission.status_line.is_empty() {
+    if !shown.summary.status_first && !mission.status_line.is_empty() {
         lines.push(markdown::report(&mission.status_line));
     }
     if !shown.findings.is_empty() {

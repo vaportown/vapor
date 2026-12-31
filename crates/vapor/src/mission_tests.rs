@@ -863,6 +863,25 @@ Log
         assert!(summary.contains(words), "{summary}");
     }
     assert!(!summary.contains("private"));
+    let mut warning = serde_json::to_value(&current).unwrap();
+    warning["summary"]["status_first"] = serde_json::json!(true);
+    warning["status_line"] = serde_json::json!("A weaker model had room.");
+    let warning: Shown = serde_json::from_value(warning).unwrap();
+    for text in [
+        list_rows(std::slice::from_ref(&warning), true, NOW, 0),
+        show(&warning, NOW, 0),
+    ] {
+        assert!(
+            text.contains("weaker") && text.contains("Uploaded"),
+            "{text}"
+        );
+        assert!(text.find("weaker") < text.find("Uploaded"), "{text}");
+    }
+    let short = list(warning);
+    assert!(
+        short.contains("weaker") && !short.contains("Uploaded"),
+        "{short}"
+    );
     assert_eq!(summary_json(&[]).unwrap(), "[]");
     let detail = show(&current, NOW, 0);
     assert!(

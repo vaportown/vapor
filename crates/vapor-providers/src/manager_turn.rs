@@ -448,9 +448,10 @@ struct Said {
 impl Said {
     fn line(&mut self, provider: ProviderKind, line: &[u8]) {
         self.part.extend(line);
-        // Claude Code prints one object, which may span lines.
+        // Claude Code prints one object, which may span lines. Buffer
+        // arrays too so a nested result never becomes its own frame.
         let more = provider == ProviderKind::Claude
-            && self.part.trim_ascii_start().starts_with(b"{")
+            && matches!(self.part.trim_ascii_start().first(), Some(b'{' | b'['))
             && self.part.len() < LINE;
         match serde_json::from_slice(&self.part) {
             Ok(frame) => self.frame(provider, &frame),

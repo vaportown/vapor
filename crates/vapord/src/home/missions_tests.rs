@@ -3027,6 +3027,74 @@ async fn scripts_are_verified_on_creation_and_replacement_without_running_them()
     assert!(!home.path().join("executed").exists());
 }
 
+// [missions.recover] [missions.any-client] The report comes from another
+// worker. Keep it for the details while the list explains the restriction.
+#[tokio::test]
+async fn mission_summary_preserves_warnings_when_a_worker_reports() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "warnings").await;
+    let db = state.vapor_store().unwrap();
+    db.add_to_mission(
+        &id,
+        &NewEntry {
+            author: Author::Worker,
+            kind: EntryKind::Result,
+            text: "Uploaded the guide.".into(),
+            session: Some(format!("{id}-w2")),
+            key: None,
+        },
+        DaemonState::now_secs(),
+    )
+    .unwrap();
+    let listed = db.list_missions(Some(&id), 0).unwrap().pop().unwrap();
+    let mut manager = Manager::default();
+    let check = |manager: &Manager, line: &str, warning: Option<&str>| {
+        let (row, _) = on_the_screen(
+            &Listed {
+                manager: manager.json(),
+                mission: MissionRecord {
+                    status_line: line.into(),
+                    ..listed.mission.clone()
+                },
+                ..listed.clone()
+            },
+            &[],
+            &[],
+            str::to_string,
+        );
+        let summary = serde_json::to_value(&row.summary).unwrap();
+        assert_eq!(summary["latest"]["text"], "Uploaded the guide.");
+        assert_eq!(
+            summary["status_first"] == true,
+            warning.is_some(),
+            "{line} {summary}"
+        );
+        if let Some(why) = warning {
+            assert!(row.status.contains(why), "{}", row.status);
+        }
+    };
+    check(&manager, "Yesterday.", None);
+    manager.before_hourly_wait = Some("Yesterday.".into());
+    check(
+        &manager,
+        "At the hourly limit of six turns.",
+        Some("hourly limit"),
+    );
+    manager.before_hourly_wait = None;
+    manager.trouble.failed = 1;
+    manager.trouble.why = "More than 12 actions.".into();
+    check(&manager, "Yesterday.", Some("None ran."));
+    manager.trouble = Default::default();
+    manager.workers.push(
+        serde_json::from_value(json!({
+            "name": "w1", "session": "w1", "stage": Stage::Open, "model": "sol",
+            "brief": "Test it.", "weaker": "A weaker model had room."
+        }))
+        .unwrap(),
+    );
+    check(&manager, "Yesterday.", Some("weaker"));
+}
+
 // [missions.list] Routine scheduled results don't need a model turn to reach the list.
 #[tokio::test]
 async fn mission_summary_reads_the_same_report_with_or_without_log_lines() {

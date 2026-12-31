@@ -1222,7 +1222,11 @@ pub fn summary(
                 text,
             })
         });
-    MissionSummary { activity, latest }
+    MissionSummary {
+        activity,
+        latest,
+        ..Default::default()
+    }
 }
 
 /// What the list shows. `asked` says whether a question of this mission is open.

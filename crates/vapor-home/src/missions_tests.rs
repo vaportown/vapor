@@ -2356,6 +2356,84 @@ fn mission_summary_tracks_the_latest_report_in_both_layouts() {
     assert!(!Action::of(&home.missions[0]).contains(&Action::Set(MissionAct::CheckNow)));
 }
 
+// [missions.list] [missions.any-client] [missions.recover]
+// A new result must leave an operational warning visible on the row.
+#[test]
+fn mission_summary_prioritizes_a_warning_in_both_layouts() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Resting);
+    row.next_check = Some(NOW + 3_600);
+    row.status = "A weaker model had room.".into();
+    let mut data = serde_json::to_value(row).unwrap();
+    data["summary"] = serde_json::json!({
+        "status_first": true,
+        "latest":{"by":"w1", "kind":"result", "seq":5, "at":NOW - 60, "text":"Uploaded the guide."}
+    });
+    home.missions.push(serde_json::from_value(data).unwrap());
+    let part = Missions::default();
+    for state in [
+        MissionState::Resting,
+        MissionState::Working,
+        MissionState::Done,
+    ] {
+        home.missions[0].state = state;
+        for width in [40, 60, 80] {
+            for tiles in [false, true] {
+                let pane = Cx {
+                    tiles,
+                    ..tall(width, 40)
+                };
+                let lines = if tiles {
+                    part.tile("docs", &home, &pane)
+                } else {
+                    part.lines(&home, &pane)
+                };
+                let screen = text(&lines);
+                assert!(
+                    screen.contains("weaker") && !screen.contains("Uploaded"),
+                    "{screen}"
+                );
+            }
+            let preview = text(&part.preview("docs", &home, &beside(width, 50)));
+            assert!(
+                preview.contains("Uploaded") && preview.contains("weaker"),
+                "{preview}"
+            );
+            assert!(
+                preview.find("weaker") < preview.find("Uploaded"),
+                "{preview}"
+            );
+        }
+    }
+}
+
+// [missions.list] A completed brief that still checks can get a fresh result.
+#[test]
+fn mission_summary_follows_a_completed_brief_until_checks_stop() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Done);
+    row.next_check = Some(NOW + 3_600);
+    row.status = "Old report.".into();
+    let mut data = serde_json::to_value(row).unwrap();
+    data["summary"] = serde_json::json!({
+        "latest":{"by":"w1", "kind":"result", "seq":5, "at":NOW - 60, "text":"Uploaded the guide."}
+    });
+    home.missions.push(serde_json::from_value(data).unwrap());
+    for width in [40, 60, 80] {
+        let screen = draw(&Missions::default(), &home, width);
+        assert!(
+            screen.contains("checking") && screen.contains("Uploaded"),
+            "{screen}"
+        );
+    }
+    home.missions[0].next_check = None;
+    let screen = draw(&Missions::default(), &home, 80);
+    assert!(
+        screen.contains("Old report") && !screen.contains("Uploaded"),
+        "{screen}"
+    );
+}
+
 // [missions.list] [screen.tap] The report never becomes a command.
 // After a reorder or a manager acknowledgement, taps still name the mission.
 #[test]

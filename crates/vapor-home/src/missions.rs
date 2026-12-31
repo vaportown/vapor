@@ -800,9 +800,10 @@ pub fn report_heading(report: &MissionReport, now: Secs) -> String {
     )
 }
 
-fn report_lines(mission: &Mission, width: usize, now: Secs) -> Vec<Line> {
+fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec<Line> {
+    let mut status = tiles::prose(status, width, usize::MAX, Tone::Text);
     let Some(report) = &mission.summary.latest else {
-        return Vec::new();
+        return status;
     };
     let tone = if report.kind == EntryKind::Problem {
         Tone::Caution
@@ -814,9 +815,14 @@ fn report_lines(mission: &Mission, width: usize, now: Secs) -> Vec<Line> {
         cut(&report_heading(report, now), width),
     )])];
     lines.extend(tiles::prose(&report.text, width, 3, Tone::Text));
+    if mission.summary.status_first {
+        status.extend(lines);
+        return status;
+    }
     if !mission.status.is_empty() {
         lines.push(under(vec![Piece::new(Tone::Dim, STATUS_WITHOUT_REPORT)]));
     }
+    lines.extend(status);
     lines
 }
 
@@ -830,6 +836,7 @@ fn list_status(mission: &Mission, now: Secs) -> String {
         return one_line(&counts.text);
     }
     let show_update = matches!(mission.state, MissionState::Resting | MissionState::Working)
+        || (mission.state == MissionState::Done && active(mission))
         || (mission.state == MissionState::Paused
             && mission.report_pause.is_some()
             && !mission.failed);
@@ -839,6 +846,9 @@ fn list_status(mission: &Mission, now: Secs) -> String {
             && checks.problem.is_some()
         {
             return one_line(&checks.summary());
+        }
+        if mission.summary.status_first {
+            return status(mission);
         }
         let problem = if report.kind == EntryKind::Problem {
             " problem"
@@ -1096,8 +1106,7 @@ impl Missions {
         } else {
             (mission.status.as_str(), brief)
         };
-        let mut lines = report_lines(mission, width, cx.now);
-        lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
+        let mut lines = status_lines(mission, status, width, cx.now);
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty() || !mission.findings.is_empty();
@@ -1632,8 +1641,7 @@ impl Part for Missions {
             lines.extend(brief);
             lines.push(Line::blank());
         }
-        lines.extend(report_lines(mission, width, cx.now));
-        let status = tiles::prose(&mission.status, width, usize::MAX, Tone::Text);
+        let status = status_lines(mission, &mission.status, width, cx.now);
         if !status.is_empty() {
             lines.extend(status);
             lines.push(Line::blank());
