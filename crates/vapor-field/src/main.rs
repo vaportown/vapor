@@ -7,8 +7,8 @@
 
 use std::{env, path::PathBuf, process::ExitCode};
 use vapor_field::verification;
-use vapor_field::{check_draft, parse, project, render};
-use vapor_proto::field::Action;
+use vapor_field::{board_project, check_draft, parse, project, render};
+use vapor_proto::field::{Action, ProjectSource};
 use vapor_store::{VaporStore, default_vapor_db_path};
 
 const HELP: &str = "\
@@ -119,13 +119,14 @@ fn run(args: &[String]) -> Result<(String, bool), String> {
         .and_then(|path| path.into_os_string().into_string().ok())
         .and_then(|path| project(&path))
         .ok_or("Field could not find the project folder.")?;
-    let board = VaporStore::field_local(
+    let mut board = VaporStore::field_local(
         &default_vapor_db_path(&home),
         &folder,
         name,
         action,
         vapor_os::time::now_secs,
     )?;
+    board.project = Some(board_project(&folder, ProjectSource::CurrentFolder));
     if json {
         serde_json::to_string(&board)
             .map(|text| (text, true))

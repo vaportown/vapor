@@ -1864,6 +1864,21 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
     // A session's request cannot name a second project, even one with the same folder name.
     let (status, seen) = send(&agent, &other, read.clone()).await;
     assert_eq!(status, StatusCode::OK, "{seen}");
+    // [field.project] A session that changed directories must be able to tell
+    // its board from another project's board, even on an empty read.
+    let empty = json!({"read":{"topic":"no.notes"}});
+    let (_, here) = send("person", &folder, empty.clone()).await;
+    let (_, there) = send("person", &other, empty.clone()).await;
+    assert_eq!(seen["project"]["source"], "session_start");
+    assert_eq!(here["project"]["source"], "current_folder");
+    let id = seen["project"]["id"].as_str().unwrap();
+    assert_eq!(id.len(), 12);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(here["project"]["id"], id);
+    assert_ne!(there["project"]["id"], id);
+    let (_, unavailable) = send(&agent, &other.join("missing"), empty).await;
+    assert_eq!(unavailable["project"], seen["project"]);
+    assert!(!unavailable.to_string().contains(&writer.cwd));
     assert_eq!(seen["chapters"].as_array().unwrap().len(), 1);
     let chapter = &seen["chapters"][0];
     assert_eq!(chapter["session"], "writer");
@@ -1890,6 +1905,7 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
         "text":"Wait before trying again.","source":chapter["source"]}});
     let (status, written) = send(&agent, &other, note.clone()).await;
     assert_eq!(status, StatusCode::OK, "{written}");
+    assert_eq!(written["project"], seen["project"]);
     assert_eq!(written["entries"][0]["session"], "writer");
     assert_eq!(
         send("person", &other, note.clone()).await.0,

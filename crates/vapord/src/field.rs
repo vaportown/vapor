@@ -14,10 +14,10 @@ use axum::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use vapor_field::project;
+use vapor_field::{board_project, project};
 use vapor_proto::{
     TaskState,
-    field::{Action, Board, Citation, PAGE, Query, Request, chapter_id},
+    field::{Action, Board, Citation, PAGE, ProjectSource, Query, Request, chapter_id},
 };
 use vapor_store::field::Author;
 
@@ -41,13 +41,20 @@ pub(crate) async fn handle(
                 "Vapor could not find the project folder.".into(),
             ));
         };
-        answer(
+        let mut board = answer(
             &state,
             &project,
             session.as_deref().map_or(Author::Person, Author::Session),
             request.action,
         )
-        .map_err(|message| (StatusCode::CONFLICT, message))
+        .map_err(|message| (StatusCode::CONFLICT, message))?;
+        let source = if session.is_some() {
+            ProjectSource::SessionStart
+        } else {
+            ProjectSource::CurrentFolder
+        };
+        board.project = Some(board_project(&project, source));
+        Ok(board)
     })
     .await;
     match result {
@@ -166,6 +173,7 @@ fn answer(
             let at = now();
             let page = db.field_read(project, &q, at)?;
             let mut board = Board {
+                project: None,
                 entries: page.entries,
                 more: page.more,
                 chapters: Vec::new(),

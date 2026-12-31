@@ -96,8 +96,24 @@ pub struct Citation {
     pub chapter: Chapter,
 }
 
+/// A local label for comparing boards. It never selects a project or grants access.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BoardProject {
+    pub id: String,
+    pub source: ProjectSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSource {
+    SessionStart,
+    CurrentFolder,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Board {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<BoardProject>,
     pub entries: Vec<Entry>,
     pub chapters: Vec<Citation>,
     pub more: bool,
