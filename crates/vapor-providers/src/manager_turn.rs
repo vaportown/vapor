@@ -292,6 +292,10 @@ impl Drop for Running {
 
 enum Heard {
     Line(Vec<u8>, bool),
+    /// The beginning of a long line may open a multiline JSON frame.
+    TooLong {
+        possible_json: bool,
+    },
     Noise(Vec<u8>),
 }
 
@@ -389,6 +393,14 @@ impl Call {
                     }
                     said.line(self.provider, &line);
                 }
+                Ok(Heard::TooLong { possible_json }) => {
+                    if possible_json || !said.part.is_empty() {
+                        // The missing event may have replaced the answer.
+                        // Only the line-oriented clients can resynchronize.
+                        said.discard_answer();
+                        said.too_long = self.provider == ProviderKind::Claude;
+                    }
+                }
                 Ok(Heard::Noise(more)) => {
                     noise.extend(more);
                     noise.drain(..noise.len().saturating_sub(NOISE));
@@ -400,6 +412,8 @@ impl Call {
             }
         };
         drop(running);
+        // Even a cancelled call may have already reported usage.
+        said.finish_claude();
         if let (Some((command, brain)), Some(id), Some(started)) =
             (self.forget, conversation, started)
         {
@@ -415,12 +429,23 @@ fn lines(out: impl Read, send: &mpsc::Sender<Heard>) {
     let mut first = true;
     loop {
         let mut line = Vec::new();
-        match out.by_ref().take(LINE as u64).read_until(b'\n', &mut line) {
+        // One extra byte distinguishes a full final line from a longer one.
+        match out
+            .by_ref()
+            .take(LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+        {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
         let ends = line.ends_with(b"\n");
-        let whole = starts && (ends || line.len() < LINE);
+        let whole = starts && line.len() <= LINE;
+        if starts && !whole {
+            let possible_json = matches!(line.trim_ascii_start().first(), None | Some(b'{' | b'['));
+            if send.send(Heard::TooLong { possible_json }).is_err() {
+                return;
+            }
+        }
         starts = ends;
         if whole && send.send(Heard::Line(line, first)).is_err() {
             return;
@@ -437,8 +462,10 @@ struct Said {
     /// It ended its turn in good order.
     done: bool,
     trouble: String,
-    /// The start of an object that spans several lines.
+    /// Claude Code prints one JSON document that may span several lines.
     part: Vec<u8>,
+    /// Once a container is lost, later lines may be nested results.
+    too_long: bool,
     /// The model that was asked for.
     model: String,
     /// What each model used, once the client says so.
@@ -446,26 +473,86 @@ struct Said {
 }
 
 impl Said {
+    fn discard_answer(&mut self) {
+        self.done = false;
+        self.message.clear();
+    }
+
     fn line(&mut self, provider: ProviderKind, line: &[u8]) {
-        self.part.extend(line);
-        // Claude Code prints one object, which may span lines. Buffer
-        // arrays too so a nested result never becomes its own frame.
-        let more = provider == ProviderKind::Claude
-            && matches!(self.part.trim_ascii_start().first(), Some(b'{' | b'['))
-            && self.part.len() < LINE;
-        match serde_json::from_slice(&self.part) {
-            Ok(frame) => self.frame(provider, &frame),
-            Err(error) if more && error.is_eof() => return,
-            // A diagnostic could itself be an unfinished object. Start
-            // over at this line only when it cannot continue that object.
-            Err(error) if !error.is_eof() && self.part.len() > line.len() => {
-                self.part.clear();
-                self.line(provider, line);
-                return;
+        if provider != ProviderKind::Claude {
+            if let Ok(frame) = serde_json::from_slice(line) {
+                self.frame(provider, &frame);
+            } else if line.trim_ascii_start().starts_with(b"{") {
+                // A damaged event may have superseded the last answer.
+                self.discard_answer();
             }
-            Err(_) => {}
+            return;
         }
-        self.part.clear();
+        if self.too_long
+            || (self.part.is_empty()
+                && !matches!(line.trim_ascii_start().first(), Some(b'{' | b'[')))
+        {
+            return;
+        }
+        if self.part.len() + line.len() > LINE {
+            self.too_long = true;
+            self.part.clear();
+            return;
+        }
+        self.part.extend_from_slice(line);
+    }
+
+    /// Find complete frames once, without reparsing a growing document
+    /// on each line. IgnoredAny skips containers even if a number or the
+    /// nesting depth would keep Value from representing them.
+    fn finish_claude(&mut self) {
+        let buffered = std::mem::take(&mut self.part);
+        let mut rest = buffered.as_slice();
+        let mut result = false;
+        while !rest.is_empty() {
+            let mut values =
+                serde_json::Deserializer::from_slice(rest).into_iter::<serde::de::IgnoredAny>();
+            match values.next() {
+                Some(Ok(_)) => {
+                    // Include any trailing material on the same line.
+                    let end = values.byte_offset();
+                    let tail = rest[end..]
+                        .split_inclusive(|&b| b == b'\n')
+                        .next()
+                        .unwrap_or_default();
+                    let (line, next) = rest.split_at(end + tail.len());
+                    if let Ok(frame) = serde_json::from_slice::<Value>(line) {
+                        if frame["type"] == "result" {
+                            if result {
+                                self.discard_answer();
+                                self.trouble = "Expected one result.".into();
+                                return;
+                            }
+                            result = true;
+                        }
+                        self.frame(ProviderKind::Claude, &frame);
+                    }
+                    rest = next;
+                }
+                Some(Err(e)) if !e.is_eof() => {
+                    // A malformed diagnostic might end just before the
+                    // line that cannot continue it. Always skip one line.
+                    let skip = e.line().saturating_sub(1).max(1);
+                    for _ in 0..skip {
+                        let Some(end) = rest.iter().position(|&b| b == b'\n') else {
+                            return;
+                        };
+                        rest = &rest[end + 1..];
+                    }
+                }
+                Some(Err(_)) => {
+                    // The beginning of a second result is ambiguous too.
+                    self.discard_answer();
+                    return;
+                }
+                None => return,
+            }
+        }
     }
 
     fn frame(&mut self, provider: ProviderKind, frame: &Value) {
@@ -486,8 +573,7 @@ impl Said {
                 Some(event @ ("thread.started" | "turn.started" | "turn.failed")),
                 _,
             ) => {
-                self.done = false;
-                self.message.clear();
+                self.discard_answer();
                 // A limit may arrive as a separate error before turn.failed.
                 if event != "turn.failed" {
                     self.trouble.clear();
@@ -523,7 +609,11 @@ impl Said {
         }
     }
 
-    fn outcome(&self, noise: &[u8]) -> Outcome {
+    fn outcome(&mut self, noise: &[u8]) -> Outcome {
+        self.finish_claude();
+        if self.too_long {
+            return Outcome::Failed("The client’s reply exceeded 1 MiB.".into());
+        }
         let why = match answer(&self.message) {
             Ok((answer, next_check)) if self.done => {
                 return Outcome::Answer(answer, next_check);

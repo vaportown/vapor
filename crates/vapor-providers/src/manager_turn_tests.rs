@@ -1361,12 +1361,18 @@ fn a_huge_line_is_left_out() {
     let (send, heard) = mpsc::channel();
     lines(&text[..], &send);
     drop(send);
+    assert!(matches!(
+        heard.recv(),
+        Ok(Heard::TooLong {
+            possible_json: false
+        })
+    ));
     let heard = heard.iter().map(|heard| match heard {
         Heard::Line(line, first) => {
             assert!(!first);
             String::from_utf8(line).unwrap()
         }
-        Heard::Noise(_) => panic!("there is no noise here"),
+        Heard::Noise(_) | Heard::TooLong { .. } => panic!("expected the two remaining lines"),
     });
     assert_eq!(heard.collect::<Vec<_>>(), ["short\n", "last"]);
 }
@@ -1657,6 +1663,96 @@ fn mission_summary_rejects_a_claude_frame_inside_an_array() {
         }
         assert!(matches!(out.outcome(&[]), Outcome::Failed(_)), "{input}");
     }
+}
+
+// [missions.turn] A discarded line or a full buffer must not make an
+// inner result look like a fresh frame. Exercise the pipe as well as JSON.
+#[test]
+fn mission_summary_rejects_oversized_claude_containers() {
+    let result = &said(ProviderKind::Claude, ANSWER)[0];
+    let echo = |input| {
+        let mut call = shell(ProviderKind::Claude, "cat", Vec::new());
+        call.input = input;
+        run(call)
+    };
+    for prefix in [
+        format!("[{}\n", " ".repeat(LINE - 2)),
+        format!("[\n{}\n", " ".repeat(LINE - 3)),
+        format!("[\n{}\n", " ".repeat(LINE - 2)),
+        format!("[{}\n", " ".repeat(LINE + 1)),
+    ] {
+        let size = prefix.len();
+        let outcome = echo(format!("{prefix}{result}\n]\n"));
+        assert!(matches!(outcome, Outcome::Failed(_)), "{size}: {outcome:?}");
+    }
+    // A complete frame that fits exactly is valid. Large diagnostic
+    // lines before the frame can still be discarded.
+    let padded = format!(
+        "{{\n{}{}\n",
+        " ".repeat(LINE - result.len() - 2),
+        &result[1..]
+    );
+    assert_eq!(padded.len(), LINE);
+    let valid = echo(format!("{}\n{padded}", "x".repeat(LINE + 1)));
+    assert!(matches!(valid, Outcome::Answer(..)), "{valid:?}");
+    let final_line = echo(format!("{result}{}", " ".repeat(LINE - result.len())));
+    assert!(matches!(final_line, Outcome::Answer(..)), "{final_line:?}");
+}
+
+// [missions.turn] A valid JSON container can exceed the depth or number
+// range of a Value. A child is still part of that container.
+#[test]
+fn mission_summary_keeps_nested_results_inside_unrepresentable_frames() {
+    let result = &said(ProviderKind::Claude, ANSWER)[0];
+    for input in [
+        format!("[1e1000,\n{result}\n]"),
+        format!("{}\n{result}\n{}", "[".repeat(160), "]".repeat(160)),
+    ] {
+        let mut out = Said::default();
+        for line in input.split_inclusive('\n') {
+            out.line(ProviderKind::Claude, line.as_bytes());
+        }
+        assert!(matches!(out.outcome(&[]), Outcome::Failed(_)), "{input}");
+    }
+}
+
+// [missions.turn] A discarded event might replace an earlier answer.
+// Only a fresh complete answer can then authorize actions.
+#[test]
+fn mission_summary_needs_a_new_answer_after_a_missing_event() {
+    let provider = ProviderKind::Codex;
+    let mut events = said(provider, ANSWER);
+    let end = events.pop().unwrap();
+    let other = said(provider, &"a".repeat(LINE)).swap_remove(2);
+    let echo = |input| {
+        let mut call = shell(provider, "cat", Vec::new());
+        call.input = input;
+        run(call)
+    };
+    let first = events.join("\n");
+    let stale = echo(format!("{first}\n{other}\n{end}\n"));
+    assert!(matches!(stale, Outcome::Failed(_)), "{stale:?}");
+    let partial = echo(format!("{first}\n{{\"type\":\"item.completed\",\n{end}\n"));
+    assert!(matches!(partial, Outcome::Failed(_)), "{partial:?}");
+    let fresh = echo(format!("{other}\n{first}\n{end}\n"));
+    assert!(matches!(fresh, Outcome::Answer(..)), "{fresh:?}");
+}
+
+// [missions.turn] Claude's JSON mode gives one final decision, even when
+// diagnostics and the result are on separate lines.
+#[test]
+fn mission_summary_rejects_a_second_claude_decision() {
+    let provider = ProviderKind::Claude;
+    let result = &said(provider, ANSWER)[0];
+    for other in [result.as_str(), r#"{"type":"result","#] {
+        let outcome = hear(provider, vec![result.clone(), other.to_owned()]);
+        assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+    }
+    let single = hear(
+        provider,
+        vec!["[notice]".into(), result.clone(), "OK".into()],
+    );
+    assert!(matches!(single, Outcome::Answer(..)), "{single:?}");
 }
 
 // [missions.turn] A complete object in a list or next to a broken second
