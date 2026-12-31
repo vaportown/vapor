@@ -322,12 +322,10 @@ impl DaemonState {
         }
     }
 
-    /// A local session that ended and has no claim on its pane for recovery.
+    /// A local session that ended. Recovery can still claim its pane.
     pub(crate) fn finished_here(&self, task: &TaskRecord) -> bool {
         task.host_id.as_ref() == Some(self.host_id())
             && matches!(task.state, TaskState::Exited | TaskState::Failed)
-            && !lost::pending(task)
-            && !lost::marked(task)
     }
 
     /// [sessions.rex-untouched] [missions.recover] The manager handles worker
@@ -339,6 +337,8 @@ impl DaemonState {
         };
         let ready = |task: &TaskRecord| {
             self.finished_here(task)
+                && !lost::pending(task)
+                && !lost::marked(task)
                 && (task.state == TaskState::Exited
                     || matches!(mission_of(task), Some((_, Role::Worker)))
                     || now.saturating_sub(task.updated_at_secs) >= rex_link::KEEP_ERROR_SECS)

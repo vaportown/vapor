@@ -1892,15 +1892,28 @@ async fn a_closed_session_comes_back_while_rex_still_keeps_its_program() {
 #[tokio::test]
 async fn sweep_panes_remembers_a_mission_pane_when_a_retry_replaces_its_only_record() {
     use crate::rex_link::tests::list;
-    for role in [Role::Chat, Role::Worker] {
+    for (role, interrupted) in [
+        (Role::Chat, false),
+        (Role::Worker, false),
+        (Role::Worker, true),
+    ] {
         let fake = FakeRex::new();
         let state = daemon(&fake).await;
         let mut task = working(&state);
-        task.state = TaskState::Failed;
+        let session = vapor_proto::SessionId("vapor-1234-1".into());
+        task.session_id = Some(session.clone());
+        if !interrupted {
+            task.state = TaskState::Failed;
+        }
         task.facets.insert(OPENING.into(), "one".into());
         task.facets
             .insert(missions::FACET.into(), missions::facet_in("m", role, None));
         state.hold_tasks().upsert(task);
+        if interrupted {
+            // The manager can retry before the lost-session check clears this mark.
+            let task = state.hold_tasks().session_lost(&session, 2).unwrap();
+            assert!(lost::marked(&task));
+        }
         let rex = fake.serve(groups(), |ask| {
             // The old block survived a failed replacement split.
             if ask["run"] == "look" {
@@ -1909,6 +1922,13 @@ async fn sweep_panes_remembers_a_mission_pane_when_a_retry_replaces_its_only_rec
             willing(ask)
         });
         until(&state, Rex::Connected).await;
+        if interrupted {
+            state.sweep_panes(DaemonState::now_secs()).await;
+            assert!(
+                list(&rex).is_empty(),
+                "leave recovery in control until the retry"
+            );
+        }
         reopen(&state, "one", "another", None).await.unwrap();
         let reopened = state.get_task("one").unwrap();
         assert_eq!(reopened.rex_block.as_deref(), Some("b-new"));
