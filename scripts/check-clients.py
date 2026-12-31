@@ -88,6 +88,7 @@ AGY = "https://storage.googleapis.com/antigravity-public/antigravity-cli/{versio
 AGY_NEWEST = "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json"
 PARSER = {"question": "Which parser should stay?", "header": "Parser", "multiSelect": False,
           "options": [{"label": "Old", "description": "Use the old one"}, {"label": "New", "description": "Use the new one"}]}
+CODEX_ANSWERS = " | Old | New | None of the above  Optionally, add details in notes (tab)"
 CLAUDE_ASK = "vapor-vt/src/claude_question.rs"
 AGY_QUESTIONS = runpy.run_path(str(HERE / "test-agy-questions.py"))
 CLIENTS = {
@@ -120,7 +121,13 @@ CLIENTS = {
          'developer_instructions="Words"', "-c", 'model_reasoning_effort="xhigh"', "-c", 'sandbox_mode="workspace-write"',
          "--ask-for-approval", "on-request", "-c", 'approvals_reviewer="auto_review"'],
         [("Sign in with ChatGPT", "")],
-        {"a queued question": Dialog("Ask me", ("request_user_input_async", {"questions": [
+        {"a numbered question": Dialog("Ask me", ("request_user_input", {"questions": [
+            dict(id=f"q{i}", header="Scope", question=q,
+                 options=[dict(label=label, description="") for label in ("Old", "New")])
+            for i, q in enumerate(("Question about input/output?", "Which lexer should stay?"))]}),
+            "question Question about input/output?" + CODEX_ANSWERS,
+            "vapor-vt/src/question.rs", ("\x1b[C", "question Which lexer should stay?" + CODEX_ANSWERS)),
+         "a queued question": Dialog("Ask me", ("request_user_input_async", {"questions": [
             {"title": PARSER["question"], "options": ["Old", "New"]}]}), "queued Which parser should stay?",
             "vapor-vt/src/question.rs", ("\x1b[1;2D", "question Which parser should stay? | Old | New | Other")),
          # The question can follow a message that wrapped to the next line.
@@ -138,7 +145,7 @@ CLIENTS = {
         [("Select login method", "")],
         {"the active page of a question": Dialog("Ask me", ("ask_question", {"questions": [
             {"question": PARSER["question"], "options": ["Old", "New"]},
-            {"question": "Which lexer should stay?", "options": ["Old", "New"]}]}), "preview Which parser should stay?",
+            {"question": "Which lexer should stay?\n\n  Pick one.", "options": ["Old", "New"]}]}), "preview Which parser should stay?",
             "vapor-vt/src/antigravity_screen.rs", ("\x1b[C", "preview Which lexer should stay?"))}),
 }
 
@@ -487,6 +494,7 @@ notice.hide_rate_limit_model_nudge = true
 analytics.enabled = false
 features.daemon_auto_start = false
 features.daemon_updates = false
+features.default_mode_request_user_input = true
 features.send_message_to_user_async = true
 [model_providers.fixture]
 name = "Fixture"

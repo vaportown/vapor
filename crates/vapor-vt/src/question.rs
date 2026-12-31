@@ -331,8 +331,19 @@ fn window(kind: Kind, footer: &str) -> Option<(usize, usize)> {
 
 const QUEUE: &str = "• Queued follow-up inputs";
 
-fn request_header(row: &str) -> bool {
-    row.starts_with("Question ") && row.contains('/')
+// Both the question and a wrapped note can say "Question 1/2 next" or
+// name a path. Codex follows the fraction with an unanswered count.
+// Keep even a broken count as a boundary. Validate it before offering
+// the form so an older heading can't lend it a page number.
+fn request_header(rows: &[String]) -> bool {
+    let first = strip_box_frame(&rows[0]);
+    if !first.starts_with("Question ") || !first.contains('/') {
+        return false;
+    }
+    match first.split_once(" · auto-resolves in ") {
+        Some((counter, _)) => dialog::question_counter(&[counter]).is_some(),
+        None => dialog::question_counter(rows).is_some(),
+    }
 }
 
 /// [queue.answer-once] Codex prints earlier answers above its active form.
@@ -344,7 +355,7 @@ pub fn echo_rows(kind: Kind, lines: &[String]) -> std::ops::Range<usize> {
     let first = lines.len().saturating_sub(MAX_ROWS);
     let start = (first..lines.len()).rfind(|&i| match kind {
         Kind::Async => lines[i].trim_end() == QUEUE,
-        Kind::Request => request_header(strip_box_frame(&lines[i])),
+        Kind::Request => request_header(&lines[i..]),
         _ => false,
     });
     start.unwrap_or(first)..lines.len()
@@ -501,10 +512,10 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     };
     let stop = visible.len() - tail.len() + index;
     let navigation = binding.contains("next question") || binding.contains("prev question");
-    let start = visible[..stop].iter().rposition(|line| {
-        let row = strip_box_frame(line);
+    let start = (0..stop).rfind(|&i| {
+        let row = strip_box_frame(&visible[i]);
         match kind {
-            Kind::Request => request_header(row),
+            Kind::Request => request_header(&visible[i..stop]),
             // A single question has no counter. A status in an earlier
             // message must never widen the boundary into scrollback.
             Kind::Async => navigation && async_total(row).is_some(),

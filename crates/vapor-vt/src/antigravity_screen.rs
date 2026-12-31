@@ -401,7 +401,9 @@ pub(crate) fn question_panel(lines: &[String]) -> Option<Question> {
     }
     let start = rest
         .iter()
-        .position(|s| s.starts_with("> ") || s.starts_with("  "))?;
+        // An indented paragraph still belongs to the prompt. Look for
+        // a pointer or a numbered option before checking the whole list.
+        .position(|s| s.starts_with("> ") || s.strip_prefix("  ").and_then(option).is_some())?;
     let (gap, more) = rest[..start].split_last()?;
     if !gap.trim().is_empty() || !question_options(&rest[start..], editing) {
         return None;

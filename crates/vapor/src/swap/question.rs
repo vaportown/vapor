@@ -1206,6 +1206,24 @@ mod tests {
         assert!(!enters(&after.replace("    take", "  take")));
     }
 
+    // [queue.answer-once] A continuation can look like a page number.
+    #[test]
+    fn a_wrapped_note_can_refer_to_another_question() {
+        let empty = "Question 1/1 (1 unanswered)\nWhich target?\n› 1. Desktop\n  2. Phone\n› Add notes\ntab or esc to clear notes\nenter to submit answer";
+        let note = "The plan for the project is to Question 1/2 next";
+        let mut live = offer(empty, Value::Text(note.into()));
+        live.owner.size = (24, 40);
+        live.phase = Phase::Typing;
+        let echoed = empty.replace(
+            "› Add notes",
+            "  › The plan for the project is to\n    Question 1/2 next",
+        );
+        let enters = |s: &str| matches!(live.step(None, Codex, &rows(s)), Step::Enter);
+        assert!(enters(&echoed));
+        assert!(!enters(&echoed.replace("1/2", "2/2")));
+        assert!(!enters(&echoed.replace("Which target?", "Which file?")));
+    }
+
     #[test]
     fn repeated_words_cannot_steal_the_start_of_an_echo() {
         let mut lines =

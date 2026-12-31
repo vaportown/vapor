@@ -169,6 +169,13 @@ fn antigravity_previews_only_the_active_question() {
         read(&paragraphs).unwrap().original,
         "Which platform?\n\nPick one."
     );
+    for indent in ["  ", "    "] {
+        let spaced = paragraphs.replace("Pick one.", &format!("{indent}Pick one."));
+        assert_eq!(
+            read(&spaced).expect("indented paragraph").original,
+            "Which platform?\n\nPick one."
+        );
+    }
     let editing = screen
         .replace("> 1.", "  1.")
         .replace("  3.", "> 3.")
@@ -204,6 +211,26 @@ fn antigravity_previews_only_the_active_question() {
     ] {
         assert!(read(&changed).is_none(), "{changed}");
     }
+}
+
+// [queue.first] A slash in the question doesn't make it a page counter.
+#[test]
+fn a_codex_prompt_can_name_a_path_or_a_fraction() {
+    for prompt in [
+        "Question about input/output?",
+        "Question 1/2 next?",
+        "Question 1/2",
+        "Question 1/2 (next)",
+    ] {
+        let form = TARGET.replace("Which target?", prompt);
+        let q = read(&form).expect("question below the counter");
+        assert!(q.original.contains(prompt));
+        assert!(matches!(q.control, Control::Choices { .. }));
+        assert!(read(form.split_once('\n').unwrap().1).is_none());
+    }
+    // A broken counter must not attach new choices to an earlier prompt.
+    let damaged = TARGET.replace("1/1", "3/2");
+    assert!(read(&format!("Question 1/1 (1 unanswered)\nOld?\n{damaged}")).is_none());
 }
 
 // [queue.first] Codex 0.180 prints the questions once above the working

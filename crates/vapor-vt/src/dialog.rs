@@ -74,18 +74,25 @@ pub fn client_prompts(provider: ProviderKind, lines: &[String]) -> ClientPrompts
 
 // The counter can wrap mid-word in a narrow pane. Only combine adjacent
 // header fragments and only above the selected answer.
-pub(super) fn numbered_question(rows: &[impl AsRef<str>]) -> bool {
+pub(super) fn question_counter(rows: &[impl AsRef<str>]) -> Option<String> {
     let mut header = String::new();
     for line in rows.iter().take(3) {
         let row = strip_box_frame(line.as_ref());
         if row.is_empty() || header.len() + row.len() > 80 {
-            return false;
+            return None;
         }
         header.extend(row.chars().filter(|c| !c.is_whitespace()));
         if header.ends_with(')') {
             break;
         }
     }
+    header.ends_with("unanswered)").then_some(header)
+}
+
+pub(super) fn numbered_question(rows: &[impl AsRef<str>]) -> bool {
+    let Some(header) = question_counter(rows) else {
+        return false;
+    };
     let Some((index, rest)) = header
         .strip_prefix("Question")
         .and_then(|s| s.split_once('/'))
