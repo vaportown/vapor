@@ -1011,7 +1011,9 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
             Setting::ApprovePermissions => setting.says(),
             Setting::ContinueTurns => "After errors, limits, or missed work.",
             Setting::SwitchLogins => "The conversation can go to any client.",
-            Setting::Shepherd => "Checks health and GitHub PRs every 2h.",
+            Setting::Shepherd => {
+                "Checks health and GitHub PRs every 2h. Removes merged worktrees after 7 days."
+            }
             Setting::QuestionHints => {
                 return format!(
                     "[ ] {:<31}Send question lines to local Ollama.",
@@ -1023,7 +1025,7 @@ fn the_list_says_everything_and_one_enter_keeps_it() {
         format!("[✓] {:<31}{says}", setting.label())
     };
     let mut all = vec![
-        "Preview optional disk cleanup in a Git checkout".to_owned(),
+        "Preview build caches in a Git checkout".to_owned(),
         "vapor shepherd reclaim --dry-run".to_owned(),
         "Default effort for new sessions    Best uses up your limits sooner.".to_owned(),
         "(•) Best                           Opus max, Astra persistent, Neon xhigh.".to_owned(),
@@ -1332,9 +1334,9 @@ fn the_whole_list_shows_at_once_from_54_by_24_on() {
     assert_eq!(shown(50, 19), 19);
     assert_eq!(shown(76, 19), 19);
     // With more rows, all switch sentences show, and at last space between the switches.
-    assert_eq!(shown(50, 27), 27);
-    assert_eq!(shown(50, 33), 27);
-    assert_eq!(shown(50, 34), 34);
+    assert_eq!(shown(50, 28), 28);
+    assert_eq!(shown(50, 34), 28);
+    assert_eq!(shown(50, 35), 35);
     assert_eq!(shown(50, 5), 22);
 }
 
@@ -1527,9 +1529,9 @@ fn adding_multiple_logins_fits_a_short_row_while_it_runs() {
     assert_eq!(button().trim(), "Adding 3 logins…");
 }
 
-// [shepherd.disk] The hint survives a redraw. It cannot turn cleanup on.
+// [shepherd.disk] The cache hint survives a redraw. The switch explains automatic removal.
 #[test]
-fn first_run_shows_a_preview_without_attaching_cleanup_to_shepherd() {
+fn first_run_separates_the_cache_preview_from_automatic_worktree_cleanup() {
     let home = sample::defaults();
     for width in [27, 40, 48, 50, 60, 80] {
         let cx = Cx {
@@ -1558,6 +1560,10 @@ fn first_run_shows_a_preview_without_attaching_cleanup_to_shepherd() {
                 .join(" ");
             let check = check.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(check.contains("GitHub PRs every 2h."), "{check} at {width}");
+            assert!(
+                check.contains("Removes merged worktrees after 7 days."),
+                "{check} at {width}"
+            );
             assert_eq!(part.tap(&Tap("shepherd".into()), &home, &cx), Did::Done);
             part.changed(&home, &cx);
         }

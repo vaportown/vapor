@@ -61,6 +61,34 @@ impl VaporStore {
         })
     }
 
+    /// [shepherd.disk] Old wrappers reported the same timeout for a queued
+    /// message and a handoff. Only corroborate the latter on the destination
+    /// of the most recent switch. A late answer can keep the outcome "stood".
+    pub fn unanswered_switch(
+        &self,
+        session: &SessionId,
+        account: &AccountId,
+        provider: ProviderKind,
+    ) -> Result<Option<u64>, String> {
+        self.read(|db| {
+            let rows = db.query_cached(
+                "SELECT moved_at_secs FROM session_limit_history
+                 WHERE session_id = ?1 AND next_account_id = ?2 AND next_provider = ?3
+                   AND action IN ('moved', 'changed_client') AND moved_at_secs IS NOT NULL
+                   AND person_typed = 0 AND first_answer_at_secs IS NULL
+                   AND (outcome IS NULL OR outcome = 'stood')
+                   AND seen_at_secs = (SELECT MAX(seen_at_secs) FROM session_limit_history
+                                       WHERE session_id = ?1)",
+                &[
+                    session.0.as_str().into(),
+                    login_id(account),
+                    provider.as_str().into(),
+                ],
+            )?;
+            Ok(rows.first().map(|row| row.get_u64(0)))
+        })
+    }
+
     /// Count sessions hitting a limit, even when several share a login.
     pub fn session_limits(
         &self,
@@ -449,6 +477,38 @@ mod tests {
             .observe_session_limit(&event, Some(&facts), at)
             .unwrap();
         facts
+    }
+
+    // [shepherd.disk] A missing answer belongs to one move, even if the
+    // wrapper later reports the same error about a different message.
+    #[test]
+    fn a_new_limit_or_person_taking_over_settles_an_old_handoff_for_the_sweep() {
+        let store = VaporStore::open_in_memory("test").unwrap();
+        let target = AccountId("claude:second".into());
+        for (pid, typed) in [(1, true), (2, false)] {
+            let session = SessionId::new(pid, NOW - 10);
+            let mut facts = moved(&store, &session);
+            let check = |login: &AccountId, provider| {
+                store.unanswered_switch(&session, login, provider).unwrap()
+            };
+            assert_eq!(check(&target, ProviderKind::Claude), Some(NOW + 10));
+            assert_eq!(check(&target, ProviderKind::Codex), None);
+            assert_eq!(
+                check(&AccountId("claude:other".into()), ProviderKind::Claude),
+                None
+            );
+            if typed {
+                facts.person_typed = true;
+                store
+                    .observe_session_limit(&report(&session), Some(&facts), NOW + 20)
+                    .unwrap();
+            } else {
+                store
+                    .record_session_limit_at(&limit(&session, NOW + 20), NOW + 20)
+                    .unwrap();
+            }
+            assert_eq!(check(&target, ProviderKind::Claude), None);
+        }
     }
 
     // [shepherd.disk] Only the latest limit on the session's current login counts.

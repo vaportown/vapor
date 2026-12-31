@@ -1,11 +1,11 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Scheduled cache removal is independent of the disk watch and health missions.
+//! Host-local cleanup settings, progress, and removal history.
 
 use crate::{VaporStore, sqlite_ffi::SqliteConn};
 use serde::{Deserialize, Serialize};
-use vapor_proto::reclaim::{Run, Schedule};
+use vapor_proto::reclaim::{Automatic, Outcome, Run, Schedule};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,8 +20,34 @@ pub struct Job {
 pub struct Settings {
     /// Also advances for a pause while an enrollment is being checked.
     pub pause_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<Automatic>,
+    #[serde(default)]
+    pub scan_start: usize,
     pub jobs: Vec<Job>,
     pub last_apply: Option<Run>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktree_history: Vec<Run>,
+}
+
+impl Settings {
+    pub fn policy(&self) -> Automatic {
+        // Old pauses did not record their scope. Never undo one on upgrade.
+        self.automatic.clone().unwrap_or_else(|| Automatic {
+            paused: self.pause_revision != 0,
+            suspended: self.worktree_history.first().is_some_and(|run| {
+                run.outcomes()
+                    .any(|o| matches!(o, Outcome::Removing | Outcome::Stopped))
+            }),
+            excluded: self
+                .jobs
+                .iter()
+                .filter(|j| j.schedule.project.worktrees)
+                .map(|j| j.schedule.project.directory.clone())
+                .collect(),
+            ..Automatic::default()
+        })
+    }
 }
 
 fn read(db: &SqliteConn, host: &str) -> Result<Settings, String> {
@@ -73,6 +99,8 @@ mod tests {
         let off = Settings::default();
         let on = Settings {
             pause_revision: 0,
+            automatic: None,
+            scan_start: 0,
             jobs: vec![Job {
                 checkout: (1, 2),
                 repository: (1, 3),
@@ -80,7 +108,9 @@ mod tests {
                     project: Project {
                         directory: "/project".into(),
                         idle_days: 7,
+                        worktrees: false,
                     },
+                    worktrees: vec![],
                     caches: vec![".next/cache".into()],
                     below_bytes: 100,
                     next_check_secs: 3600,
@@ -88,6 +118,7 @@ mod tests {
                 },
             }],
             last_apply: None,
+            worktree_history: vec![],
         };
         assert_eq!(db.reclaim("here").unwrap(), off);
         assert!(db.save_reclaim("here", &off, &on).unwrap());
@@ -96,5 +127,28 @@ mod tests {
         assert!(db.save_reclaim("here", &on, &off).unwrap());
         assert!(!db.save_reclaim("here", &on, &on).unwrap());
         assert_eq!(db.reclaim("here").unwrap(), off);
+    }
+}
+
+#[cfg(test)]
+mod upgrade {
+    use super::*;
+
+    // [shepherd.disk]
+    #[test]
+    fn previously_paused_hosts_never_start_removing_worktrees_on_upgrade() {
+        let old = r#"{"pause_revision":2,"jobs":[],"last_apply":null}"#;
+        let settings: Settings = serde_json::from_str(old).unwrap();
+        assert!(!settings.policy().due(u64::MAX));
+        assert!(Settings::default().policy().due(0));
+        let mut policy = settings.policy();
+        policy.paused = false;
+        let resumed = Settings {
+            automatic: Some(policy),
+            ..settings
+        };
+        let roundtrip: Settings =
+            serde_json::from_str(&serde_json::to_string(&resumed).unwrap()).unwrap();
+        assert!(roundtrip.policy().due(0));
     }
 }

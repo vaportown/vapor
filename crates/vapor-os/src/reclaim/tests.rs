@@ -66,7 +66,14 @@ impl Fixture {
     }
 
     fn inspect(&self, handles: Handles) -> Check<Candidate> {
-        inspect_with(&self.root, Path::new(CACHE), self.id, cutoff(), handles)
+        inspect_with(
+            &self.root,
+            Path::new(CACHE),
+            self.id,
+            cutoff(),
+            handles,
+            Contents::Cache,
+        )
     }
 }
 
@@ -121,7 +128,16 @@ fn a_test_cache_can_be_removed_without_touching_adjacent_reports_or_copies() {
     write(&pointer);
     write(&report);
     write(&cache.join("data"));
-    let inspect = || inspect_with(&f.root, relative, f.id, cutoff(), |_, _, _| Ok(()));
+    let inspect = || {
+        inspect_with(
+            &f.root,
+            relative,
+            f.id,
+            cutoff(),
+            |_, _, _| Ok(()),
+            Contents::Cache,
+        )
+    };
     cold(&cache.join("repo"));
     cold(&cache);
     assert_eq!(inspect().err(), Some(PRIVATE));
@@ -245,9 +261,29 @@ fn refuse_traversal_and_a_swapped_parent_even_when_the_link_points_back() {
         "../project/target/debug/incremental",
         "/target/debug/incremental",
     ] {
-        assert!(inspect_with(&f.root, Path::new(bad), f.id, cutoff(), idle).is_err());
+        assert!(
+            inspect_with(
+                &f.root,
+                Path::new(bad),
+                f.id,
+                cutoff(),
+                idle,
+                Contents::Cache
+            )
+            .is_err()
+        );
     }
-    assert!(inspect_with(&f.root, Path::new(CACHE), (0, 0), cutoff(), idle).is_err());
+    assert!(
+        inspect_with(
+            &f.root,
+            Path::new(CACHE),
+            (0, 0),
+            cutoff(),
+            idle,
+            Contents::Cache
+        )
+        .is_err()
+    );
     let plan = f.inspect(idle).unwrap();
     let moved = f.root.join("renamed");
     fs::rename(f.root.join("target"), &moved).unwrap();
@@ -293,4 +329,89 @@ fn a_special_file_or_unbounded_depth_keeps_the_cache() {
     }
     cold(&path);
     assert!(f.inspect(idle).is_err());
+}
+
+// [shepherd.disk]
+#[test]
+fn only_reviewed_files_move_and_a_late_ignored_file_survives() {
+    let f = Fixture::new();
+    let tree = f.root.join("topic");
+    fs::DirBuilder::new().mode(0o700).create(&tree).unwrap();
+    write(&tree.join(".git"));
+    write(&tree.join("file.rs"));
+    let inspect = |names: &[&str]| {
+        inspect_with(
+            &f.root,
+            Path::new("topic"),
+            f.id,
+            SystemTime::now(),
+            |_, _, _| Ok(()),
+            Contents::Tracked(names),
+        )
+    };
+    assert!(inspect(&[]).is_err());
+    assert!(inspect(&["missing"]).is_err());
+    assert!(inspect(&["file.rs", "file.rs"]).is_err());
+    assert!(inspect(&["file.rs", "../file"]).is_err());
+    let reviewed = inspect(&["file.rs"]).unwrap();
+    assert!(reviewed.latest_secs() > 0);
+    let original = reviewed.fingerprint();
+    let staged = f.root.join(".vapor-reclaim-topic");
+    let result = reviewed.apply(|| {
+        if staged.exists() {
+            write(&staged.join("ignored"));
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(tree.join("ignored").is_file());
+    assert!(tree.join("file.rs").is_file());
+    assert!(inspect(&["file.rs"]).is_err());
+    fs::remove_file(tree.join("ignored")).unwrap();
+    let fresh = inspect(&["file.rs"]).unwrap();
+    assert_ne!(original, fresh.fingerprint());
+    fresh.apply(|| Ok(())).unwrap();
+    assert!(!tree.exists() && !staged.exists());
+}
+
+// [shepherd.disk]
+#[test]
+fn a_lock_private_ref_or_new_registration_prevents_metadata_removal() {
+    let f = Fixture::new();
+    let admin = f.root.join("topic");
+    fs::DirBuilder::new().mode(0o700).create(&admin).unwrap();
+    for file in ["HEAD", "gitdir", "commondir", "index"] {
+        write(&admin.join(file));
+    }
+    let inspect = || {
+        inspect_with(
+            &f.root,
+            Path::new("topic"),
+            f.id,
+            SystemTime::now(),
+            |_, _, _| Ok(()),
+            Contents::Registration,
+        )
+    };
+    let first = inspect().unwrap();
+    for file in ["locked", "index.lock", "MERGE_HEAD", "extra"] {
+        write(&admin.join(file));
+        assert!(inspect().is_err());
+        fs::remove_file(admin.join(file)).unwrap();
+    }
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(admin.join("refs"))
+        .unwrap();
+    let before = inspect().unwrap();
+    write(&admin.join("refs/local"));
+    assert!(inspect().is_err());
+    assert!(before.verify().is_err());
+    let prior = f.root.join("saved");
+    fs::rename(&admin, &prior).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&admin).unwrap();
+    write(&admin.join("HEAD"));
+    assert!(first.apply(|| Ok(())).is_err());
+    assert!(admin.join("HEAD").is_file());
+    assert!(prior.join("refs/local").is_file());
 }

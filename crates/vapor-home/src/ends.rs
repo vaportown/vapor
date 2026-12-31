@@ -619,7 +619,7 @@ pub(crate) fn about_ultra(cx: &Cx, enter: Enter) -> Foot {
     }
 }
 
-/// The exact release and the login code from Usage.
+/// The model picker spells out the release and login code. The prompt has its own heading.
 pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) -> Foot {
     let choice = pick.choice(home);
     if matches!(enter, Enter::Start | Enter::Choose)
@@ -679,6 +679,11 @@ pub(crate) fn foot(pick: &Pick, home: &Home, cx: &Cx, enter: Enter, open: bool) 
     let less = less.map(|why| in_short(&why, pick, home, cx));
     let left = match refusal(pick, home, cx, open).or(less) {
         Some(why) => vec![why],
+        // The heading has the model, effort, and login. An empty token suppresses
+        // the fallback shortcuts that already appear under the prompt.
+        None if !open && enter == Enter::Start && matches!(choice.target, Target::Model(_)) => {
+            vec![Token::none()]
+        }
         None => pick
             .shown(home)
             .map_or_else(Vec::new, |c| written_out(&c, home, cx)),

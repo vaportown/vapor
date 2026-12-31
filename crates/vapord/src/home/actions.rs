@@ -1341,6 +1341,12 @@ async fn leaves(state: &DaemonState, id: &str) -> Option<String> {
     let block = task.rex_block.clone()?;
     // Where the person started the session, the shell is theirs.
     if opened_here(&task) {
+        // [missions.recover] For an older opening the task can be the only
+        // record of the pane. A retry can replace its block even before
+        // the lost-session check runs. The sweep rechecks recovery.
+        if mission_of(&task).is_some() && state.finished_here(&task) {
+            rex_link::remember_session_pane(state, &task.rex_session, &block);
+        }
         rex_link::clear_shell(state, &block, &task.cwd).await;
     }
     Some(block)
@@ -1352,6 +1358,17 @@ pub(crate) fn conversation(task: &TaskRecord) -> Option<(&str, &str)> {
     let id = known["id"].as_str()?.trim();
     let account = known["account_id"].as_str()?;
     (!id.is_empty()).then_some((id, account))
+}
+
+/// A switch can commit before the new client reports a conversation. Until
+/// then only the previous client can open the recorded conversation.
+pub(crate) fn subscription_provider(task: &TaskRecord) -> Option<ProviderKind> {
+    // Connections pin their source. OpenCode uses a subscription provider's
+    // name for its wrapper, and the login identifies the actual client.
+    if task.uses_connection() || super::sessions::client(task) == Client::OpenCode {
+        return None;
+    }
+    task.conversation_provider()
 }
 
 /// Opens a new pane that continues a session's conversation, and sends `prompt` first. A
@@ -1521,10 +1538,7 @@ async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
 /// from before the copy. One that no other session has comes first. If another session has them
 /// all, it goes on with this conversation.
 async fn went_on(state: &DaemonState, task: &TaskRecord) -> Option<String> {
-    if task.uses_connection() {
-        return None;
-    }
-    let claude = task.provider == ProviderKind::Claude;
+    let claude = subscription_provider(task) == Some(ProviderKind::Claude);
     let (id, login) = conversation(task).filter(|_| claude)?;
     let (id, login, session) = (id.to_owned(), login.to_owned(), task.id.clone());
     let (logins, state) = (logins_here(state).await, state.clone());
@@ -1669,7 +1683,21 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     let managed = prompt.is_some() && matches!(mission_of(task), Some((_, Role::Worker)));
     // A checkpoint can know about changes made inside the client. A normal close
     // has only the wrapper's registration, or the last resume from an older wrapper.
-    let options = saved_options(task).cloned();
+    let mut options = saved_options(task).cloned();
+    if let Some(provider) = subscription_provider(task)
+        && provider != task.provider
+        && let Some((_, login)) = conversation(task)
+    {
+        task.account_id = Some(vapor_proto::AccountId(login.to_owned()));
+        task.provider = provider;
+        task.tier = None;
+        task.model = None;
+        // The replacement's model name won't work here. Keep the person's
+        // choice, effort, and restrictions, including unfamiliar options.
+        if let Some(Value::Object(saved)) = &mut options {
+            saved.remove("model");
+        }
+    }
     if let Some(options) = &options {
         task.facets.insert(OPTIONS.into(), options.clone());
     }

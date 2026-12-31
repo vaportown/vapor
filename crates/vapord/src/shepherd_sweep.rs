@@ -66,6 +66,7 @@ async fn handle_sweep(
     Extension(guard): Extension<Arc<Guard>>,
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     PrivateJson(mut request): PrivateJson<SessionSweepRequest>,
 ) -> Response {
     let peer = peer.map(|p| p.0.0);
@@ -83,12 +84,36 @@ async fn handle_sweep(
     }
     let daemon = state.clone();
     match crate::blocking::run(move || collect_and_evaluate(&daemon, &request)).await {
-        Ok(report) => Json(report).into_response(),
+        Ok(mut report) => {
+            if query.as_deref() != Some(vapor_proto::shepherd_sweep::HANDOFF_QUERY) {
+                for_older_clients(&mut report);
+            }
+            Json(report).into_response()
+        }
         Err(err) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("session sweep failed: {err}") })),
         )
             .into_response(),
+    }
+}
+
+/// Older CLIs still need the urgent finding and recovery steps. Keep the
+/// same ID and severity, and use the waiting codes they already understand.
+fn for_older_clients(report: &mut SessionSweepReport) {
+    use vapor_proto::shepherd_sweep::{SweepKind, SweepReason};
+    for item in &mut report.findings {
+        if item.kind != SweepKind::StalledHandoff {
+            continue;
+        }
+        item.kind = SweepKind::StalledWaiting;
+        for reason in &mut item.reasons {
+            if *reason == SweepReason::HandoffUnconfirmed {
+                *reason = SweepReason::WaitingTooLong {
+                    age_secs: item.age_secs,
+                };
+            }
+        }
     }
 }
 
@@ -307,6 +332,7 @@ fn collect_with(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let switching = crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins);
     let mut limit_history = None;
     let mut work = WorkFacts::default();
     // Snapshot SQLite facts (open notifications, landings, PRs, revivals, missions).
@@ -527,9 +553,7 @@ fn collect_with(
                     (BTreeSet::new(), false)
                 }
             };
-            if crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins) {
-                limit_history = Some(db);
-            }
+            limit_history = Some(db);
             (
                 notifs,
                 landings,
@@ -739,14 +763,44 @@ fn collect_with(
                     .as_ref()
                     .is_some_and(|s| notifs.contains(&s.0))
         });
+        let waiting = task
+            .attention
+            .as_ref()
+            .filter(|_| task.state == TaskState::Waiting);
+        let mut handoff_unconfirmed = waiting.is_some_and(|a| match a.kind {
+            vapor_proto::AttentionKind::Error => {
+                a.message.starts_with(vapor_proto::HANDOFF_TIMEOUT)
+            }
+            vapor_proto::AttentionKind::Limit => a.message.contains(vapor_proto::HANDOFF_NOT_SHOWN),
+            _ => false,
+        });
+        // Older wrappers also used this error for ordinary messages. Require
+        // an unanswered move on this exact wrapper, login and client.
+        let legacy = waiting.filter(|a| {
+            a.kind == vapor_proto::AttentionKind::Error
+                && a.message == vapor_proto::DELIVERY_TIMEOUT
+        });
+        let idle = switching && task.state == TaskState::Idle && task.attention.is_none();
         let unresolved_limit_at_secs = if in_scope
-            && task.state == TaskState::Idle
-            && task.attention.is_none()
+            && (idle || legacy.is_some())
             && let (Some(db), Some(session), Some(account)) =
                 (&limit_history, &task.session_id, &task.account_id)
         {
-            match db.unresolved_session_limit(session, account, task.provider) {
-                Ok(at) => at.filter(|&seen| seen >= task.created_at_secs),
+            let last = if legacy.is_some() {
+                db.unanswered_switch(session, account, task.provider)
+            } else {
+                db.unresolved_session_limit(session, account, task.provider)
+            };
+            match last {
+                Ok(at) => {
+                    let at = at.filter(|&seen| seen >= task.created_at_secs);
+                    if let Some(error) = legacy {
+                        handoff_unconfirmed = at.is_some_and(|moved| moved <= error.since_secs);
+                        None
+                    } else {
+                        at
+                    }
+                }
                 Err(_) => {
                     limit_history = None;
                     unknowns.push(SweepUnknown {
@@ -785,6 +839,7 @@ fn collect_with(
             updated_at_secs: task.updated_at_secs,
             state_since_secs: crate::tasks::state_since(task),
             unresolved_limit_at_secs,
+            handoff_unconfirmed,
             native_conversation,
             resumed_from,
             earlier_conversations,
@@ -964,6 +1019,15 @@ impl Inspections {
 }
 
 pub(crate) fn run_git(folder: &Path, args: &[&str], deadline: Instant) -> Result<String, String> {
+    git_command(folder, args, deadline, false)
+}
+
+pub(crate) fn git_command(
+    folder: &Path,
+    args: &[&str],
+    deadline: Instant,
+    strict: bool,
+) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args([
         "--no-optional-locks",
@@ -990,28 +1054,25 @@ pub(crate) fn run_git(folder: &Path, args: &[&str], deadline: Instant) -> Result
     let end = deadline.min(start + GIT_CMD_TIMEOUT);
     let out = capture(&mut cmd, GIT_MAX_OUTPUT, || Instant::now() >= end)
         .map_err(|e| format!("Git inspection failed: {e}"))?;
-    if !out.status.success() {
+    if !out.status.success() || (strict && !out.stderr.is_empty()) {
         // Git errors can quote private paths, remote URLs, and config values.
         return Err(format!("Git inspection failed with {}.", out.status));
     }
     String::from_utf8(out.stdout).map_err(|_| "Git output is not UTF-8.".into())
 }
 
-fn inspect_worktree(
+pub(crate) fn filter_overrides(
     root: &Path,
-    check_ignored: bool,
     deadline: Instant,
-) -> Result<WorktreeFact, String> {
-    let top = run_git(root, &["rev-parse", "--show-toplevel"], deadline)?;
-    if top.strip_suffix('\n') != root.to_str() {
-        return Err("Git reported a different worktree.".into());
-    }
+    strict: bool,
+) -> Result<(Vec<String>, bool), String> {
     // Read names only. Status can otherwise start a configured filter when
     // checking modified files. Never recurse into independently configured submodules.
-    let config = run_git(
+    let config = git_command(
         root,
         &["config", "--null", "--name-only", "--list"],
         deadline,
+        strict,
     )?;
     let mut overrides = Vec::new();
     let mut has_remote = false;
@@ -1027,6 +1088,19 @@ fn inspect_worktree(
             }
         }
     }
+    Ok((overrides, has_remote))
+}
+
+fn inspect_worktree(
+    root: &Path,
+    check_ignored: bool,
+    deadline: Instant,
+) -> Result<WorktreeFact, String> {
+    let top = run_git(root, &["rev-parse", "--show-toplevel"], deadline)?;
+    if top.strip_suffix('\n') != root.to_str() {
+        return Err("Git reported a different worktree.".into());
+    }
+    let (overrides, has_remote) = filter_overrides(root, deadline, false)?;
     let mut args = Vec::new();
     for key in &overrides {
         args.extend(["-c", key.as_str()]);
@@ -1158,7 +1232,7 @@ fn is_finder_junk(root: &Path, path: &str) -> bool {
             .is_ok_and(|m| m.is_file())
 }
 
-fn detect_base_ref(root: &Path, deadline: Instant) -> Result<Option<String>, String> {
+pub(crate) fn detect_base_ref(root: &Path, deadline: Instant) -> Result<Option<String>, String> {
     const BASES: [&str; 4] = [
         "refs/remotes/origin/main",
         "refs/remotes/origin/master",
@@ -1573,6 +1647,128 @@ mod tests {
                 .findings
                 .is_empty()
         );
+    }
+
+    // [shepherd.disk] [limit.other-client] The old wrapper used the same error
+    // for a lost handoff and a queued message. Only the former changed clients.
+    #[test]
+    fn sweep_finds_a_handoff_that_timed_out_after_a_switch() {
+        use vapor_proto::{
+            AccountId, AttentionKind, HandoffReceipt, LimitProgress, PoolEvent, SessionActivity,
+            SwapEpoch, TaskAttention,
+        };
+
+        let dir = crate::TempDir::new("sweep-handoff");
+        let state = test_daemon(&dir);
+        let mut waiting = task(&state, "moved", &dir, TaskState::Waiting);
+        let session = waiting.session_id.clone().unwrap();
+        let from = AccountId("claude:first".into());
+        let to = AccountId("codex:second".into());
+        let now = DaemonState::now_secs();
+        let switched = now - 605;
+        let seen = switched - 3;
+        waiting.created_at_secs = seen - 100;
+        waiting.updated_at_secs = now - 5;
+        waiting.pid = None;
+        waiting.account_id = Some(to.clone());
+        waiting.attention = Some(TaskAttention {
+            kind: AttentionKind::Error,
+            message: "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing.".into(),
+            since_secs: now - 5,
+        });
+        state.hold_tasks().upsert(waiting.clone());
+        let request = SessionSweepRequest::default();
+        let sweep = || collect_and_evaluate(&state, &request);
+        assert!(sweep().findings.is_empty());
+        let db = state.vapor_store().unwrap();
+        let mut progress = LimitProgress {
+            seen_at_secs: seen,
+            from_account: Some(from.clone()),
+            provider: Some(ProviderKind::Claude),
+            ..Default::default()
+        };
+        db.observe_session_limit(
+            &PoolEvent::LimitHit {
+                session_id: session.clone(),
+                account_id: from.clone(),
+                provider: ProviderKind::Claude,
+                reason: "weekly limit".into(),
+                resolved_by_reset: false,
+            },
+            Some(&progress),
+            seen,
+        )
+        .unwrap();
+        db.observe_session_limit(
+            &PoolEvent::HandoffCommitted(HandoffReceipt {
+                session_id: session.clone(),
+                swap_epoch: SwapEpoch(1),
+                from_account: from,
+                to_account: to,
+                to_provider: ProviderKind::Codex,
+                committed_at_secs: switched,
+                reason: None,
+            }),
+            Some(&progress),
+            switched,
+        )
+        .unwrap();
+        db.expire_session_limits(now).unwrap();
+        let before = db.session_limits(None, seen, now).unwrap();
+        let report = sweep();
+        let [item] = report.findings.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(item.kind.as_str(), "stalled_handoff");
+        assert_eq!(item.severity, SweepSeverity::High);
+        assert_eq!(item.session_id.as_deref(), Some("moved"));
+        assert!(item.next_step.contains("draft"));
+        assert_eq!(db.session_limits(None, seen, now).unwrap(), before);
+        // A queued message can time out on that very same login before a reply.
+        let mut queued = waiting.clone();
+        queued.attention.as_mut().unwrap().message = vapor_proto::MESSAGE_TIMEOUT.into();
+        state.hold_tasks().upsert(queued);
+        assert!(sweep().findings.is_empty());
+        state.hold_tasks().upsert(waiting.clone());
+        progress.first_answer_at_secs = Some(now);
+        db.observe_session_limit(
+            &PoolEvent::SessionStatus {
+                session_id: session,
+                activity: SessionActivity::Idle,
+                attention: None,
+                detail: None,
+            },
+            Some(&progress),
+            now,
+        )
+        .unwrap();
+        assert!(
+            sweep().findings.is_empty(),
+            "a late answer settles the move"
+        );
+
+        // A new wrapper can tell a handoff from other messages directly.
+        waiting.attention.as_mut().unwrap().message =
+            "Handoff timed out. Vapor didn't press Enter. Check the draft. If missing, ask for a recap of /private/data.json".into();
+        waiting.session_id = Some(SessionId("vapor-new".into()));
+        state.hold_tasks().upsert(waiting.clone());
+        let report = sweep();
+        assert_eq!(report.findings[0].kind.as_str(), "stalled_handoff");
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("/private/data.json")
+        );
+        // The original stays at its limit when no private draft can be verified.
+        let attention = waiting.attention.as_mut().unwrap();
+        attention.kind = AttentionKind::Limit;
+        attention.message = format!("Weekly limit. {}", vapor_proto::HANDOFF_NOT_SHOWN);
+        state.hold_tasks().upsert(waiting.clone());
+        assert_eq!(sweep().findings[0].kind.as_str(), "stalled_handoff");
+        waiting.state = TaskState::Idle;
+        waiting.attention = None;
+        state.hold_tasks().upsert(waiting);
+        assert!(sweep().findings.is_empty());
     }
 
     // [shepherd.disk] [limit.switch] A cancelled switch can leave the original
@@ -2399,6 +2595,46 @@ mod tests {
             "git.example.org/org/project"
         );
         assert_ne!(key("invalid"), "org/project");
+    }
+
+    // [shepherd.disk] Older CLIs reject a whole reply for one unknown kind or reason.
+    #[tokio::test]
+    async fn both_versions_of_the_sweep_show_the_stalled_handoff() {
+        let dir = crate::TempDir::new("sweep-handoff-clients");
+        let state = test_daemon(&dir);
+        let mut waiting = task(&state, "moved", &dir, TaskState::Waiting);
+        waiting.pid = None;
+        waiting.attention = Some(vapor_proto::TaskAttention {
+            kind: vapor_proto::AttentionKind::Error,
+            message: vapor_proto::HANDOFF_TIMEOUT.into(),
+            since_secs: waiting.updated_at_secs,
+        });
+        state.hold_tasks().upsert(waiting);
+        let path = state.issue_local_token().unwrap().unwrap();
+        let local = std::fs::read_to_string(path).unwrap();
+        let app = crate::http::router(state);
+        for (query, kind, reason) in [
+            ("", "stalled_waiting", "waiting_too_long"),
+            ("?handoffs=1", "stalled_handoff", "handoff_unconfirmed"),
+        ] {
+            let req = Request::post(format!("{SWEEP_ROUTE}{query}"))
+                .header("host", "127.0.0.1")
+                .header("authorization", format!("Bearer {}", local.trim()))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let item = &report["findings"][0];
+            assert_eq!(item["kind"], kind);
+            assert_eq!(item["severity"], "high");
+            assert_eq!(item["reasons"][0]["code"], reason);
+            assert!(item["next_step"].as_str().unwrap().contains("handoff"));
+        }
     }
 
     // [shepherd.disk]

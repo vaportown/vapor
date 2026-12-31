@@ -381,7 +381,9 @@ When you allow or deny a permission request, Vapor logs your choice. The choice 
 
 If you close the chat, Vapor archives the mission a minute later. If you close the whole Missions group in Rex, its missions pause, and **Needs you** asks whether to resume them.
 
-An archived mission closes its tabs. After a restart of Rex, the tab of a finished worker closes too. A tab stays open if you've used the shell in it.
+You can leave failed workers to the manager. About every 30 seconds, Vapor checks for panes it opened in Rex. It closes a failed worker's pane when the pane is still in its original group and Rex confirms the program has ended.
+
+An archived mission closes its tabs. After a restart of Rex, the manager reopens the sessions it needs and closes the tabs of finished workers. A tab stays open if you've used the shell in it.
 
 ## See what a mission used
 

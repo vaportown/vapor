@@ -8,6 +8,25 @@ use vapor_providers::rex_recovery::Checkpoint;
 
 const CONVERSATION: &str = "01a29d9f-6a00-7222-8333-444455556666";
 
+// [missions.recover] [sessions.reopen] A handover can carry the previous
+// wrapper's recovery preference. Only the manager reopens a mission.
+#[test]
+fn rex_recovery_leaves_mission_sessions_to_the_manager() {
+    for (mission, worker, enabled) in [
+        (true, true, true),
+        (true, false, true),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let mut config = RunnerConfig::new(ProviderKind::Codex, "/work");
+        config.mission = mission;
+        config.worker = worker;
+        let runner = PtySessionRunner::new(config, LocalPoolStore::in_memory())
+            .with_rex_recovery(enabled, None, None);
+        assert_eq!(runner.rex_recovery, enabled && !mission);
+    }
+}
+
 /// The two logins of one client that a session opens on: the one it ran on is at its weekly
 /// limit, and the other has room.
 fn full_and_free(client: ProviderKind, dir: &Path) -> [AccountRecord; 2] {

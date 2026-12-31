@@ -521,6 +521,168 @@ fn the_echo_cannot_join_or_split_words_inside_a_row() {
     }
 }
 
+// [limit.other-client] [limit.safe]
+#[test]
+fn the_private_codex_editor_never_gets_enter_or_an_unbracketed_line() {
+    for case in ["silent", "input", "disabled", "changed", "shown"] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.modes.bracketed_paste = true;
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        let line = "Check the guide";
+        if case == "disabled" {
+            tx.send(PtyEvent::Output(b"\x1b[?2004l".to_vec())).unwrap();
+        }
+        let sent = std::cell::Cell::new(false);
+        let ready = pty
+            .prepare_handoff(line, &pace, || {
+                if written.text().is_empty() {
+                    return false;
+                }
+                if !sent.replace(true) && case != "silent" {
+                    // A 164-column welcome redraw can break a PTY read
+                    // between "Ask Cod" and the rest of the placeholder.
+                    if case == "shown" {
+                        for part in [
+                            "\x1b[2J\x1b[H› Ask Cod",
+                            "ex to do anything\r\n\r\n  GPT-6.3 Astra max · ~/work\r\n",
+                        ] {
+                            tx.send(PtyEvent::Output(part.as_bytes().to_vec())).unwrap();
+                        }
+                    }
+                    let draft = if case == "changed" {
+                        "Check the budget"
+                    } else {
+                        line
+                    };
+                    tx.send(PtyEvent::Output(
+                        format!("\x1b[2J\x1b[H>_ OpenAI Codex\r\n\r\n\r\n› {draft}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n")
+                            .into_bytes(),
+                    ))
+                    .unwrap();
+                    if case == "changed" {
+                        // A restored echo must not erase a real conflict.
+                        tx.send(PtyEvent::Output(
+                            format!(
+                                "\x1b[2J\x1b[H› {line}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n"
+                            )
+                            .into_bytes(),
+                        ))
+                        .unwrap();
+                    }
+                }
+                case == "input"
+            })
+            .unwrap();
+        assert_eq!(ready, case == "shown", "{case}");
+        let paste = if case == "disabled" {
+            ""
+        } else {
+            "\x1b[200~Check the guide\x1b[201~"
+        };
+        assert_eq!(written.text(), paste, "{case}");
+        if ready {
+            pty.keeper = Some(Box::new(keeper::Keeper::handoff(
+                line,
+                None,
+                0,
+                Instant::now(),
+            )));
+            // A later logo update can already be waiting. Drain it before
+            // checking for unread output at the routing lock.
+            tx.send(PtyEvent::Output(b"\x1b7\x1b[2;2H.\x1b8".to_vec()))
+                .unwrap();
+            assert!(pty.ready_for_swap().unwrap());
+            pty.skip_handoff = true;
+            assert!(!pty.ready_for_swap().unwrap(), "handoffs turned off");
+            pty.skip_handoff = false;
+            tx.send(PtyEvent::Output(
+                vapor_vt::samples::CODEX_IDLE.as_bytes().to_vec(),
+            ))
+            .unwrap();
+            assert!(
+                !pty.ready_for_swap().unwrap(),
+                "draft disappeared before commit"
+            );
+        }
+        assert_eq!(pty.enters_written.get(), 0, "{case}");
+    }
+}
+
+// [limit.other-client] [limit.safe] A prefix can fill the row before the
+// handoff even names the file. Check both the paste and the last look.
+#[test]
+fn a_private_handoff_needs_more_than_a_prefix_at_the_right_edge() {
+    let prefix = "You are continuing an active coding se";
+    let line = format!("{prefix}ssion. Read /work/handoff.json.");
+    let wrapped = format!("{prefix}\r\n  ssion. Read /work/handoff.json.");
+    let long = long_text();
+    let folded = format!("[Pasted Content {} chars]", long.chars().count());
+    for (text, echo, expected) in [
+        (&line, prefix, false),
+        (&line, wrapped.as_str(), true),
+        (&long, folded.as_str(), true),
+    ] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.screen = VtScreen::new(24, 40, SCREEN_SCROLLBACK);
+        pty.modes.bracketed_paste = true;
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        let frame = |draft: &str| {
+            format!("\x1b[2J\x1b[H› {draft}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n")
+        };
+        let sent = Cell::new(false);
+        let ready = pty
+            .prepare_handoff(text, &pace, || {
+                if !written.text().is_empty() && !sent.replace(true) {
+                    tx.send(PtyEvent::Output(frame(echo).into_bytes())).unwrap();
+                }
+                false
+            })
+            .unwrap();
+        assert_eq!(written.text(), format!("\x1b[200~{text}\x1b[201~"));
+        if !expected {
+            assert_eq!(
+                vapor_vt::prompt_echo(to_vt_provider(pty.provider), &pty.screen, text),
+                Some(vapor_vt::PromptEcho::AtEdge),
+            );
+        }
+        assert_eq!(ready, expected, "{echo}");
+        pty.keeper = Some(Box::new(keeper::Keeper::handoff(
+            text,
+            None,
+            0,
+            Instant::now(),
+        )));
+        assert_eq!(pty.ready_for_swap().unwrap(), expected, "{echo}");
+        if text == &line && expected {
+            tx.send(PtyEvent::Output(frame(prefix).into_bytes()))
+                .unwrap();
+            assert!(!pty.ready_for_swap().unwrap(), "the last row vanished");
+            // It can vanish just after commit too, before the first Enter.
+            let now = Instant::now();
+            let mut keep = keeper::Keeper::handoff(text, Some("handoff"), 0, now);
+            keep.wrote(Some(pty.last_change), false, now);
+            pty.keeper = Some(Box::new(keep));
+            let router = InputRouter::new(Arc::clone(&pty.writer));
+            let mut reader = FailureReader::new(&pty, "/work");
+            let mut config = RunnerConfig::new(pty.provider, "/work");
+            config.pace = pace;
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(&pty),
+                now + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert_eq!(written.text(), format!("\x1b[200~{text}\x1b[201~"));
+        }
+        assert_eq!(pty.enters_written.get(), 0);
+    }
+}
+
 #[test]
 fn a_welcome_redraw_can_enable_or_disable_bracketed_paste_before_the_handoff() {
     for enabled in [false, true] {
@@ -1259,6 +1421,12 @@ fn a_client_that_is_busy_for_a_moment_has_not_taken_the_text_in_its_editor() {
         pty.keeper = Some(Box::new(keep));
         pty.draw(CLAUDE_IDLE.as_bytes());
         assert!(tick(&mut pty, 1_804) == keeper::Update::Notice);
+        if kind == keeper::Kind::Queued {
+            let message = &pty.blocked_handoff.as_ref().unwrap().message;
+            assert_ne!(message, vapor_proto::DELIVERY_TIMEOUT);
+            assert!(!message.starts_with(vapor_proto::HANDOFF_TIMEOUT));
+            assert!(message.contains("message"), "{message}");
+        }
         pty.draw(with_text(CLAUDE_WORKING).as_bytes());
         assert!(tick(&mut pty, 1_805) == keeper::Update::Waiting);
         pty.draw(CLAUDE_WORKING.as_bytes());
@@ -1431,6 +1599,117 @@ fn a_paste_drawn_after_forty_five_seconds_is_typed_and_sent_once() {
 #[test]
 fn a_silent_client_gets_no_second_paste_before_or_after_the_deadline() {
     check_late_paste(PasteResponse::Silent);
+}
+
+// [limit.other-client] The replacement can stay on its welcome screen without creating
+// a conversation. A blank prompt tells the person nothing about the missing handoff.
+#[test]
+fn a_blank_codex_after_the_handoff_deadline_says_whether_vapor_pressed_enter() {
+    let rule = "─".repeat(164);
+    let welcome = format!(
+        "\x1b[?1049h\x1b[2J\x1b[H  >_ OpenAI Codex (v0.180.0)\r\n     ~/work\r\n\
+         \r\n⚠ Heads up, you have less than 10% of your weekly limit left. Run /status for a breakdown.\r\n\
+         \x1b[42;3HLocal  ⌃x b cycle\r\n  ⚠ weekly limit: 9% left · resets at 8:39 PM on 5 Jan · /status\r\n\
+         {rule}\r\n› Ask Codex to do anything\r\n{rule}\r\n  GPT-6.3 Astra max · ~/work\r\n  \
+         ← for agents · ? for shortcuts     ⚠ 7 warnings · f2 to view\x1b[45;3H"
+    );
+    let small = format!("\x1b[?1049h{}", vapor_vt::samples::CODEX_IDLE);
+    for (cols, pasted, entered) in [
+        (40, false, false),
+        (60, true, false),
+        (80, true, true),
+        (164, false, false),
+        (164, true, false),
+        (164, true, true),
+    ] {
+        let welcome = if cols == 164 { &welcome } else { &small };
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.screen = VtScreen::new(48, cols, SCREEN_SCROLLBACK);
+        pty.draw(welcome.as_bytes());
+        assert!(ScreenView::read(&pty).at_empty_prompt);
+        let now = Instant::now();
+        let text = "Read the previous conversation.";
+        let id = "handoff-0123456789abcdef";
+        let mut keep = keeper::Keeper::handoff(text, Some(id), 0, now);
+        keep.wrote(pasted.then_some(pty.last_change), entered, now);
+        pty.keeper = Some(Box::new(keep));
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut reader = FailureReader::new(&pty, "/work");
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let mut tick = |pty: &mut LivePty, seconds| {
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(pty),
+                now + keeper::DEADLINE + Duration::from_secs(seconds),
+            )
+            .unwrap()
+        };
+        assert!(tick(&mut pty, 0) == keeper::Update::Notice);
+        let mut host = Vec::new();
+        pty.show_saved_handoff(&mut host, &config.handoff_dir, id)
+            .unwrap();
+        assert!(
+            host.is_empty(),
+            "the recovery notice must survive on the alternate screen"
+        );
+        let status = pty.supervision_status(&ScreenView::read(&pty)).unwrap();
+        let (kind, words) = status.attention.unwrap();
+        assert_eq!(kind, AttentionKind::Error);
+        assert!(words.contains("Handoff timed out"), "{words}");
+        assert!(words.contains(&format!("/handoffs/{id}.json")), "{words}");
+        assert!(words.contains("recap"), "{words}");
+        assert_eq!(words.contains("last turn"), entered, "{words}");
+        assert_eq!(words.contains("pressed Enter"), entered, "{words}");
+        assert_eq!(
+            words.contains("didn't press Enter"),
+            pasted && !entered,
+            "{words}"
+        );
+        assert_eq!(words.contains("didn't paste"), !pasted, "{words}");
+        assert!(!words.contains(text));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut shown = VtScreen::new(48, cols, SCREEN_SCROLLBACK);
+        shown.feed(welcome.as_bytes());
+        let cursor = shown.cursor();
+        let original = shown.visible_lines();
+        let mut show = |pty: &LivePty, host: &mut Vec<u8>| {
+            pty.show_handoff_notice(&ScreenView::read(pty), &mut notice, host)
+                .unwrap();
+        };
+        show(&pty, &mut host);
+        shown.feed(&host);
+        let expected = if cols == 164 { id } else { "Open Needs you." };
+        assert!(
+            shown
+                .visible_lines()
+                .iter()
+                .any(|line| line.contains(expected)),
+            "{cols}: {words}"
+        );
+        assert_eq!(shown.cursor(), cursor);
+        assert_eq!(pty.screen.visible_lines(), original);
+        host.clear();
+        assert!(tick(&mut pty, 1) == keeper::Update::Waiting);
+        show(&pty, &mut host);
+        assert!(host.is_empty(), "a stable pane shouldn't redraw");
+        let draft =
+            vapor_vt::samples::CODEX_IDLE.replace("Ask Codex to do anything", "My own draft");
+        pty.draw(draft.as_bytes());
+        tick(&mut pty, 2);
+        show(&pty, &mut host);
+        assert!(!notice.is_shown());
+        assert!(
+            pty.screen
+                .visible_lines()
+                .iter()
+                .any(|line| line.contains("My own draft"))
+        );
+        assert!(written.text().is_empty());
+    }
 }
 
 #[test]
@@ -1619,7 +1898,7 @@ fn check_late_paste(response: PasteResponse) {
 
 #[test]
 fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
-    for visible in [false, true] {
+    for (visible, late) in [(false, false), (true, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("rollout.jsonl");
         let (mut pty, _tx, written, _) = idle_handoff_client();
@@ -1638,29 +1917,44 @@ fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
         reader.child_pid = Some(42);
         reader.probed_output = Some(pty.last_change);
         reader.tree_path = Some(log.clone());
-        let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
-        fs::write(&log, format!("{user}\n")).unwrap();
         let now = Instant::now();
         let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, text, 0, now);
         keep.wrote(Some(pty.last_change), true, now);
         pty.keeper = Some(Box::new(keep));
         let router = InputRouter::new(Arc::clone(&pty.writer));
         let config = RunnerConfig::new(pty.provider, "/work");
-        let result = pty
-            .keep_prompt(
+        let mut tick = |pty: &mut LivePty, elapsed| {
+            pty.keep_prompt(
                 &mut io::sink(),
                 router.typing(),
                 &config,
                 &mut reader,
-                &ScreenView::read(&pty),
-                now + Duration::from_secs(88),
+                &ScreenView::read(pty),
+                now + elapsed,
             )
-            .unwrap();
+            .unwrap()
+        };
+        let result = if late {
+            fs::write(&log, "{\"type\":\"session_meta\"}\n").unwrap();
+            assert!(tick(&mut pty, keeper::DEADLINE) == keeper::Update::Notice);
+            assert!(pty.blocked_handoff.is_some());
+            // Codex 0.180 can record the request without a user_message event.
+            let user = serde_json::json!({"type":"response_item","payload":{
+                "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+            }});
+            fs::write(&log, format!("{user}\n")).unwrap();
+            tick(&mut pty, keeper::DEADLINE + Duration::from_secs(1))
+        } else {
+            let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+            fs::write(&log, format!("{user}\n")).unwrap();
+            tick(&mut pty, Duration::from_secs(88))
+        };
         assert!(matches!(
             result,
             keeper::Update::Accepted(keeper::Kind::Handoff)
         ));
         assert!(pty.keeper.is_none());
+        assert!(pty.blocked_handoff.is_none());
         assert!(written.text().is_empty());
     }
 }
@@ -2618,6 +2912,71 @@ fn the_session_goal_survives_title_changes() {
     assert_eq!(goal(&config).as_deref(), title);
     config.initial_prompt = Some(format!("{} Ask first.", "line ".repeat(500)));
     assert_eq!(goal(&config), config.initial_prompt);
+}
+
+// [queue.first] [queue.changed] Work can scroll the announcement away
+// while the same count stays above the editor. A new announcement must
+// retire the previous action even if the count didn't move.
+#[test]
+fn a_queued_title_survives_progress_but_not_a_replacement() {
+    use crate::client::question::Link;
+    use vapor_notify::question::{Answer, Input, Value};
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let link = Link::default();
+    let mut questions = question::Questions::default();
+    let mut draw = |above: &str, count: &str| {
+        let screen = format!(
+            "\x1b[2J\x1b[H{above}\n\n• Working (11s • esc to interrupt)\n\n\
+             • Queued follow-up inputs\n  ? {count}\n    ⇧← to answer\n\n\
+             › Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo"
+        );
+        pty.draw(screen.replace('\n', "\r\n").as_bytes());
+        pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+        let view = ScreenView::read(&pty);
+        assert!(view.working_question);
+        questions.observe(&link, &mut pty, &view, router.selection());
+        link.shown().0.unwrap()
+    };
+    let first = draw("? Which build?", "1 question");
+    assert_eq!(first.original, "Which build?");
+    assert!(first.input == Input::Reveal);
+    assert!(draw("• Ran the tests", "1 question · 19s") == first);
+    let second = draw("? Which project?", "1 question · 9s");
+    assert_eq!(second.original, "Which project?");
+    assert_ne!(first.id, second.id);
+    link.receive(Answer {
+        id: first.id,
+        value: Value::Reveal,
+        issued_ms: continuous_millis().unwrap(),
+    });
+    assert!(draw("• Ran the tests", "1 question") == second);
+    assert!(written.text().is_empty());
+    let conflict = draw("? Which project?\n\n? Which file?", "1 question");
+    assert_eq!(conflict.original, "1 question waiting in Codex");
+    assert_ne!(conflict.id, second.id);
+    assert!(conflict.input == Input::Reveal);
+    assert!(draw("• Ran the tests", "1 question") == conflict);
+    assert_eq!(
+        draw("• More work", "2 questions").original,
+        "2 questions waiting in Codex"
+    );
+    // [queue.unsure] A wrap can divide a word as well as two words.
+    for text in [
+        "? password=example",
+        "? passwor\n  d=example",
+        "? Which ghp_Samp\n  le1Sample?",
+        "? Use --password\n  example",
+    ] {
+        let hidden = draw(text, "1 question");
+        assert_eq!(hidden.original, "1 question waiting in Codex");
+        assert!(hidden.input == Input::Reveal);
+        assert!(draw("• More work", "1 question") == hidden);
+    }
+    let group = draw("? Which build?\n\n? passwor\n  d=example", "2 questions");
+    assert_eq!(group.original, "2 questions waiting in Codex");
+    assert!(group.input == Input::Reveal);
 }
 
 #[test]
