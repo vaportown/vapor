@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! A session can use a checkout it did not create. Only an explicit preview
-//! of that linked copy can authorize removal. Never delete a branch.
+//! Shepherd checks session worktrees automatically or from a manual plan.
+//! Both paths retain the branch and verify the exact checkout before removal.
 
 use super::{CHANGED, Check, Checkout, Plan, Target, activity};
 use crate::shepherd_sweep::{detect_base_ref, filter_overrides, git_command};
@@ -14,9 +14,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use vapor_os::private_file::{directory_identity, open_regular};
 use vapor_os::reclaim::{Candidate, inspect_registration, inspect_worktree};
-use vapor_proto::reclaim::{Outcome, Run, Worktree, WorktreeResult};
+use vapor_proto::reclaim::{DEFAULT_DAYS, HOUR, Outcome, Project, Run, Worktree, WorktreeResult};
 use vapor_proto::{LANDING_FACET, TaskState, missions};
-use vapor_store::reclaim::Job;
+use vapor_store::reclaim::{Job, Settings};
+
+const MAX_COPIES: usize = 16;
 
 const UNKNOWN: &str = "Shepherd couldn't verify this linked checkout.";
 const BUSY: &str = "A session, mission, or open pull request uses this worktree.";
@@ -383,6 +385,117 @@ fn inspect(
     ))
 }
 
+// [shepherd.disk] Visit only worktrees recorded by local, ended sessions.
+// Bound each pass and advance before inspection so a slow or permanently
+// busy checkout does not keep every later checkout out of the rotation.
+pub(super) fn automatic(
+    state: &DaemonState,
+    current: Settings,
+    now: u64,
+    alive: &dyn Fn() -> Check<()>,
+) -> Check<()> {
+    let mut policy = current.policy();
+    if !policy.due(now)
+        || state.home_signal().reclaim.missing_wrappers.get().is_some()
+        || !crate::settings::shepherd_active(state).unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let Some(cutoff) = now.checked_sub(u64::from(DEFAULT_DAYS) * 24 * HOUR) else {
+        return Ok(());
+    };
+    alive()?;
+    let copies = sessions(state)?
+        .into_iter()
+        .filter(|(at, owners)| {
+            owners.iter().all(|o| o.ended && o.updated <= cutoff)
+                && at
+                    .join(".git")
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+        })
+        .collect::<Vec<_>>();
+    let count = copies.len().min(MAX_COPIES);
+    let mut next = current.clone();
+    let start = current.scan_start % copies.len().max(1);
+    // If they all fit, rotate the first path too. A slow first mount
+    // could otherwise consume the entire deadline on every pass.
+    next.scan_start = start + if copies.len() > MAX_COPIES { count } else { 1 };
+    policy.next_check_secs = now.saturating_add(HOUR);
+    next.automatic = Some(policy);
+    alive()?;
+    super::save(state, &current, &next)?;
+    for (at, owners) in copies.iter().cycle().skip(start).take(count) {
+        alive()?;
+        if let Ok(plan) = automatic_plan(state, &next, at, owners, now, cutoff) {
+            return super::apply(state, next, None, plan, alive).map(drop);
+        }
+    }
+    Ok(())
+}
+
+fn automatic_plan(
+    state: &DaemonState,
+    settings: &Settings,
+    at: &Path,
+    owners: &[Owner],
+    now: u64,
+    cutoff: u64,
+) -> Check<Plan> {
+    let repository = activity::repository(at)?.ok_or(UNKNOWN)?;
+    require(repository.ends_with(".git"), UNKNOWN)?;
+    let root = repository.parent().and_then(Path::to_str).ok_or(UNKNOWN)?;
+    let policy = settings.automatic.as_ref().ok_or(UNKNOWN)?;
+    require(
+        !policy.excluded.contains(root) && !policy.excluded.contains(at.to_str().ok_or(UNKNOWN)?),
+        super::PAUSED,
+    )?;
+    let project = Project {
+        directory: root.into(),
+        idle_days: DEFAULT_DAYS,
+        worktrees: true,
+    };
+    let (checkout, space) = Checkout::open(&project)?;
+    require(checkout.repository == repository, CHANGED)?;
+    require(
+        !settings.jobs.iter().any(|job| {
+            job.schedule.project.worktrees
+                && (job.repository == checkout.shared || job.checkout == checkout.identity)
+        }),
+        super::PAUSED,
+    )?;
+    activity::idle(state, at, &repository)?;
+    let mut tree = listed(&checkout)?
+        .remove(at.to_str().ok_or(UNKNOWN)?)
+        .ok_or(UNKNOWN)?;
+    let (candidate, evidence, old) = inspect(state, &checkout, &mut tree, owners, cutoff)?;
+    require(old, WAIT)?;
+    // A session records a path. A new checkout can reuse that path and
+    // even the same branch. Both Git pointers must predate the last exit.
+    let last = owners.iter().map(|o| o.updated).max().ok_or(UNKNOWN)?;
+    require(
+        candidate.unchanged_by(c".git", last)
+            && evidence.metadata.unchanged_by(c"gitdir", last)
+            && evidence.metadata.unchanged_by(c"HEAD", last),
+        CHANGED,
+    )?;
+    let mut run = super::empty(project, now);
+    run.automatic = true;
+    run.available_bytes = Some(space.available_bytes);
+    run.worktrees.push(WorktreeResult {
+        worktree: tree,
+        can_schedule: false,
+        outcome: Outcome::Eligible,
+        reason: None,
+        estimated_bytes: Some(candidate.bytes()),
+    });
+    Ok(Plan {
+        run,
+        checkout,
+        ready: vec![(Target::Worktree(Box::new(evidence)), 0, candidate)],
+    })
+}
+
 pub(super) fn scan(
     state: &DaemonState,
     checkout: Checkout,
@@ -395,7 +508,6 @@ pub(super) fn scan(
     let sessions = sessions(state)?;
     let mut ready = vec![];
     // Bound the number of in-memory filesystem snapshots in one pass.
-    const MAX_COPIES: usize = 16;
     let mut reviewed = 0;
     if let Some(job) = job {
         let approved = &job.schedule.worktrees;

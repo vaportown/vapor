@@ -1261,6 +1261,7 @@ fn a_terminal_of_24_rows_shows_the_whole_list() {
             "vapor shepherd reclaim --dry-run",
             "Default effort",
             "GitHub PRs every 2h.",
+            "Removes merged worktrees after 7 days.",
             "Money,",
             "cents a day.",
             "Keep these",

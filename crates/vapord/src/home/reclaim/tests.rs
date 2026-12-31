@@ -52,7 +52,8 @@ fn invalid_request_or_cancellation_leaves_schedules_off() {
         assert!(Checkout::open(&project).is_err());
     }
     assert_eq!(settings(&state), Ok(Settings::default()));
-    assert_eq!(pause(&state, None), Ok(status(Settings::default())));
+    pause(&state, None).unwrap();
+    assert!(settings(&state).unwrap().policy().paused);
 }
 
 #[tokio::test]
@@ -65,7 +66,7 @@ async fn slow_scans_exclude_each_other_but_the_person_can_pause() {
         assert_eq!(
             act(&state, action).await.unwrap(),
             HomeReply::Reclaim {
-                report: Box::new(status(Settings::default())),
+                report: Box::new(status(&state, settings(&state).unwrap())),
             }
         );
     }
@@ -651,4 +652,145 @@ fn squash_merge_needs_the_ended_sessions_exact_head_and_age() {
     let result = apply(&state, settings(&state).unwrap(), None, old, &|| Ok(())).unwrap();
     assert_eq!(result.worktrees[0].outcome, Outcome::Stopped);
     assert!(tree.exists());
+}
+
+// [shepherd.disk] No preview, enrollment, or explicit directory is needed.
+#[tokio::test]
+#[ignore = "starts Git processes and checks visible open files"]
+async fn shepherd_finds_merged_session_worktrees_on_its_own() {
+    use crate::home::sessions::tests::task;
+    use vapor_proto::TaskState;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let main = root.join("app");
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    fs::create_dir(main.join("src")).unwrap();
+    fs::write(main.join("src/file"), "one").unwrap();
+    git(&main, &["add", "src/file"]);
+    git(&main, &["commit", "-qm", "one"]);
+    let first = root.join("a");
+    let second = root.join("b");
+    for path in [&first, &second] {
+        git(&main, &["worktree", "add", "-q", path.to_str().unwrap()]);
+    }
+    let ended = DaemonState::now_secs() + 2;
+    let later = ended + 8 * 24 * HOUR;
+    let open = || {
+        let state = daemon(&root);
+        for (name, path) in [("first", &first), ("second", &second)] {
+            let mut owner = task(name);
+            owner.state = TaskState::Exited;
+            owner.host_id = Some(state.host_id().clone());
+            owner.updated_at_secs = ended;
+            owner.cwd = path.join("src").to_str().unwrap().to_owned();
+            state.hold_tasks().upsert(owner);
+        }
+        state
+    };
+    let tick = |state: &DaemonState, at| {
+        scheduled(state, settings(state).unwrap(), at, &|| Ok(())).unwrap()
+    };
+    let state = open();
+    tick(&state, later);
+    assert!(first.exists() && second.exists());
+    crate::home::missions::set_shepherd(&state, true)
+        .await
+        .unwrap();
+    tick(&state, ended + 6 * 24 * HOUR);
+    assert!(first.exists() && second.exists());
+    tick(&state, later);
+    assert_ne!(
+        first.exists(),
+        second.exists(),
+        "expected one automatic removal"
+    );
+    assert!(settings(&state).unwrap().jobs.is_empty());
+    drop(state);
+    let state = open();
+    tick(&state, later + HOUR - 1);
+    assert_ne!(first.exists(), second.exists());
+    tick(&state, later + HOUR);
+    assert!(!first.exists() && !second.exists());
+    assert!(main.join("src/file").is_file());
+    assert_eq!(settings(&state).unwrap().worktree_history.len(), 2);
+    assert!(state.get_task("first").is_some());
+    git(
+        &main,
+        &["worktree", "add", "-q", first.to_str().unwrap(), "a"],
+    );
+    assert_eq!(fs::read(first.join("src/file")).unwrap(), b"one");
+
+    // An old session at the same path does not own this replacement.
+    let mut owner = state.get_task("first").unwrap();
+    owner.updated_at_secs = DaemonState::now_secs() - 60;
+    state.hold_tasks().upsert(owner.clone());
+    tick(&state, later + 2 * HOUR);
+    assert!(first.is_dir());
+    assert_eq!(settings(&state).unwrap().worktree_history.len(), 2);
+
+    // Another session really did use the replacement. Exclusions, an
+    // explicit schedule, and a global pause must all win over discovery.
+    owner.updated_at_secs = DaemonState::now_secs() + 2;
+    state.hold_tasks().upsert(owner);
+    let dir = main.to_str().unwrap();
+    let control = |directory: Option<&str>, paused| {
+        manual(
+            &state,
+            Action::Automatic {
+                directory: directory.map(str::to_owned),
+                paused,
+            },
+            &|| Ok(()),
+        )
+    };
+    control(Some(dir), true).unwrap();
+    tick(&state, later + 3 * HOUR);
+    assert!(first.exists());
+    control(Some(dir), false).unwrap();
+    let project = Project {
+        directory: dir.into(),
+        idle_days: 30,
+        worktrees: true,
+    };
+    let plan = scan(&state, project, later, None, &|| Ok(())).unwrap();
+    assert!(plan.run.worktrees[0].can_schedule);
+    plan.enroll(&state, &settings(&state).unwrap(), 1).unwrap();
+    assert!(control(Some(dir), false).is_err());
+    tick(&state, later + 4 * HOUR);
+    tick(&state, later + 4 * HOUR + 60);
+    assert!(first.exists());
+    pause(&state, Some(dir)).unwrap();
+    control(None, true).unwrap();
+    control(None, false).unwrap();
+    assert!(settings(&state).unwrap().policy().excluded.contains(dir));
+    control(Some(dir), false).unwrap();
+    control(None, true).unwrap();
+    tick(&state, later + 6 * HOUR);
+    assert!(first.exists());
+    control(None, false).unwrap();
+
+    // Stop the pass while the directory is staged. Roll back the move,
+    // persist the failure, and never repeat it unattended after a restart.
+    scheduled(&state, settings(&state).unwrap(), later + 7 * HOUR, &|| {
+        if first.exists() { Ok(()) } else { Err(STOPPED) }
+    })
+    .unwrap();
+    assert!(first.join("src/file").is_file());
+    drop(state);
+    let state = open();
+    let saved = settings(&state).unwrap();
+    assert!(saved.policy().suspended);
+    assert!(saved.worktree_history[0].automatic);
+    assert_eq!(
+        saved.worktree_history[0].worktrees[0].outcome,
+        Outcome::Stopped
+    );
+    scheduled(&state, saved, later + 9 * HOUR, &|| panic!("replayed")).unwrap();
+    crate::home::missions::set_shepherd(&state, false)
+        .await
+        .unwrap();
+    change(&state, None, false, false).unwrap();
+    tick(&state, later + 10 * HOUR);
+    assert!(first.is_dir());
 }

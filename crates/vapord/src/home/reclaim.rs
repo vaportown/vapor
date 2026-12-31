@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! One local pass at a time. A preview writes nothing. Persist the intent
-//! before moving a cache and never replay an interrupted removal.
+//! before moving a folder and never replay an interrupted removal.
 
 mod activity;
 mod rules;
@@ -62,8 +62,10 @@ fn save(state: &DaemonState, before: &Settings, after: &Settings) -> Check<()> {
     Ok(())
 }
 
-fn status(settings: Settings) -> Report {
+fn status(state: &DaemonState, settings: Settings) -> Report {
     Report::Status {
+        shepherd: crate::settings::shepherd_active(state).unwrap_or(false),
+        automatic: settings.policy(),
         schedules: settings.jobs.into_iter().map(|job| job.schedule).collect(),
         last_apply: settings.last_apply,
         worktree_history: settings.worktree_history,
@@ -71,13 +73,47 @@ fn status(settings: Settings) -> Report {
 }
 
 fn pause(state: &DaemonState, directory: Option<&str>) -> Check<Report> {
+    change(state, directory, true, true)
+}
+
+/// Pausing all cleanup also stops explicit schedules. Resuming automatic
+/// checks never recreates one of those grants or removes another exclusion.
+fn change(state: &DaemonState, directory: Option<&str>, paused: bool, all: bool) -> Check<Report> {
     let before = settings(state)?;
     let mut next = before.clone();
-    next.jobs
-        .retain(|j| directory.is_some_and(|p| p != j.schedule.project.directory));
+    let mut policy = before.policy();
+    if let Some(dir) = directory {
+        if !Path::new(dir).is_absolute() || dir.len() > 4096 || dir.chars().any(char::is_control) {
+            return Err("Choose an absolute checkout path.");
+        }
+        if paused {
+            policy.excluded.insert(dir.to_owned());
+        } else {
+            if before
+                .jobs
+                .iter()
+                .any(|job| job.schedule.project.worktrees && job.schedule.project.directory == dir)
+            {
+                return Err(
+                    "Pause the worktree schedule in this checkout before resuming automatic checks.",
+                );
+            }
+            policy.excluded.remove(dir);
+        }
+    } else {
+        policy.paused = paused;
+        if !paused {
+            policy.suspended = false;
+        }
+    }
+    next.automatic = Some(policy);
+    if all {
+        next.jobs
+            .retain(|j| directory.is_some_and(|p| p != j.schedule.project.directory));
+    }
     next.pause_revision = before.pause_revision.checked_add(1).ok_or(UNAVAILABLE)?;
     save(state, &before, &next)?;
-    Ok(status(next))
+    Ok(status(state, next))
 }
 
 enum Target {
@@ -149,6 +185,13 @@ impl Plan {
                 "Run `vapor shepherd reclaim --pause --dir .` in that checkout before changing its schedule.",
             );
         }
+        // A custom wait, threshold, or set of copies replaces the automatic
+        // policy in this checkout, even after the last listed copy is gone.
+        if self.run.project.worktrees {
+            let mut policy = before.policy();
+            policy.excluded.insert(self.run.project.directory.clone());
+            next.automatic = Some(policy);
+        }
         next.jobs.push(Job {
             checkout: self.checkout.identity,
             repository: self.checkout.shared,
@@ -174,12 +217,13 @@ impl Plan {
             },
         });
         save(state, before, &next)?;
-        Ok(status(next))
+        Ok(status(state, next))
     }
 }
 
 fn empty(project: Project, now: u64) -> Run {
     Run {
+        automatic: false,
         project,
         checked_at_secs: now,
         available_bytes: None,
@@ -276,7 +320,18 @@ fn record(
     run: &Run,
 ) -> Check<()> {
     let mut next = current.clone();
+    if run.automatic {
+        let mut policy = next.policy();
+        policy.suspended = run
+            .outcomes()
+            .any(|o| matches!(o, Outcome::Removing | Outcome::Stopped));
+        next.automatic = Some(policy);
+    }
     if let Some(i) = index {
+        if run.project.worktrees && next.automatic.is_none() {
+            // Remember a pre-upgrade custom schedule before it expires.
+            next.automatic = Some(current.policy());
+        }
         let schedule = &mut next.jobs[i].schedule;
         schedule.next_check_secs = run.checked_at_secs.saturating_add(HOUR);
         schedule.last = Some(run.clone());
@@ -363,6 +418,9 @@ fn apply(
             if threshold.is_some_and(|limit| free >= limit) {
                 return Err(ENOUGH);
             }
+            if run.automatic && !crate::settings::shepherd_active(state).unwrap_or(false) {
+                return Err(PAUSED);
+            }
             if settings(state)? != current {
                 return Err(PAUSED);
             }
@@ -405,7 +463,10 @@ fn manual(state: &DaemonState, action: Action, alive: &dyn Fn() -> Check<()>) ->
         | Action::Apply { project, .. }
         | Action::Schedule { project, .. } => project.clone(),
         Action::Pause { directory } => return pause(state, directory.as_deref()),
-        Action::Status => return settings(state).map(status),
+        Action::Automatic { directory, paused } => {
+            return change(state, directory.as_deref(), *paused, false);
+        }
+        Action::Status => return settings(state).map(|s| status(state, s)),
     };
     let before = settings(state)?;
     let plan = scan(state, project, DaemonState::now_secs(), None, alive)?;
@@ -445,7 +506,7 @@ fn scheduled(
         .filter(|(_, j)| j.schedule.due(now))
         .min_by_key(|(_, j)| j.schedule.next_check_secs)
     else {
-        return Ok(());
+        return worktrees::automatic(state, current, now, alive);
     };
     let project = job.schedule.project.clone();
     match scan(state, project.clone(), now, Some(job), alive) {
@@ -495,7 +556,10 @@ async fn worker<T: Send + 'static>(
 
 pub(super) async fn act(state: &DaemonState, action: Action) -> Reply {
     // Status and pause must remain available even during a slow scan.
-    let result = if matches!(action, Action::Status | Action::Pause { .. }) {
+    let result = if matches!(
+        action,
+        Action::Status | Action::Pause { .. } | Action::Automatic { paused: true, .. }
+    ) {
         let state = state.clone();
         crate::blocking::run(move || manual(&state, action, &|| Ok(())))
             .await
@@ -518,7 +582,7 @@ pub(crate) async fn run(state: DaemonState) {
             continue;
         };
         let now = DaemonState::now_secs();
-        if current.jobs.iter().any(|j| j.schedule.due(now)) {
+        if current.jobs.iter().any(|j| j.schedule.due(now)) || current.policy().due(now) {
             let _ = worker(&state, move |state, alive| {
                 scheduled(&state, current, now, alive)
             })

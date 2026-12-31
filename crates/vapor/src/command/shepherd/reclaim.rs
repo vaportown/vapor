@@ -67,12 +67,14 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
                 plan = Some(value()?.trim().to_owned());
                 mode = Some(flag);
             }
-            "--dry-run" | "--status" | "--pause" if mode.is_none() => mode = Some(flag),
+            "--dry-run" | "--status" | "--pause" | "--resume" if mode.is_none() => {
+                mode = Some(flag)
+            }
             _ => return Err(INVALID.into()),
         }
     }
     let mode = mode.as_deref().unwrap_or("--dry-run");
-    if worktrees && matches!(mode, "--status" | "--pause") {
+    if worktrees && mode == "--status" {
         return Err(INVALID.into());
     }
     if mode == "--schedule" && worktrees && below.is_none() {
@@ -94,6 +96,10 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
     };
     let action = match mode {
         "--status" if folder.is_none() && days.is_none() => Request::Status,
+        "--resume" | "--pause" if worktrees && days.is_none() => Request::Automatic {
+            directory: folder.as_deref().map(|s| directory(s, true)).transpose()?,
+            paused: mode == "--pause",
+        },
         "--pause" if days.is_none() => Request::Pause {
             directory: folder.as_deref().map(|s| directory(s, true)).transpose()?,
         },
@@ -115,6 +121,9 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
 }
 
 fn describe(run: &Run, lines: &mut Vec<String>) {
+    if run.automatic {
+        lines.push("Automatic worktree cleanup".into());
+    }
     lines.push(format!(
         "{} · idle for {}d · checked at {}",
         label(&run.project.directory),
@@ -188,7 +197,7 @@ fn text(report: &Report) -> String {
                             "Remove eligible worktrees once with `{command} --apply {id}`."
                         ));
                     }
-                    lines.push("An hourly schedule covers only these copies, including those waiting for the idle period.".into());
+                    lines.push("A custom schedule replaces automatic cleanup here. It covers only these copies, including those waiting for the idle period.".into());
                     lines.extend(
                         run.worktrees
                             .iter()
@@ -217,12 +226,36 @@ fn text(report: &Report) -> String {
         }
         Report::Apply { run } => describe(run, &mut lines),
         Report::Status {
+            shepherd,
+            automatic,
             schedules,
             last_apply,
             worktree_history,
         } => {
+            let state = if automatic.suspended {
+                "stopped after an interrupted removal"
+            } else if automatic.paused {
+                "paused"
+            } else if !shepherd {
+                "off while Shepherd is off or unavailable"
+            } else {
+                "on, hourly after 7 idle days"
+            };
+            lines.push(format!("Automatic worktree cleanup is {state}."));
+            if *shepherd && automatic.due(u64::MAX) && automatic.next_check_secs > 0 {
+                lines.push(format!(
+                    "Next check at {}.",
+                    vapor_os::time::rfc3339(automatic.next_check_secs)
+                ));
+            }
+            if automatic.suspended || automatic.paused {
+                lines.push("Inspect the folders before running `vapor shepherd reclaim --worktrees --resume`.".into());
+            }
+            for path in &automatic.excluded {
+                lines.push(format!("Excluded from automatic cleanup  {}", label(path)));
+            }
             if schedules.is_empty() {
-                lines.push("Scheduled cleanup is off.".into());
+                lines.push("No custom schedules.".into());
             }
             for s in schedules {
                 let next = if s.suspended() {
@@ -320,6 +353,14 @@ pub(super) async fn run(action: Request, json: bool) -> Result<i32, String> {
             }
         }
         (Request::Status, Report::Status { .. }) => 0,
+        (Request::Automatic { directory, paused }, Report::Status { automatic, .. })
+            if directory
+                .as_ref()
+                .map_or(automatic.paused, |p| automatic.excluded.contains(p))
+                == *paused =>
+        {
+            0
+        }
         (
             Request::Schedule {
                 project,
@@ -366,7 +407,7 @@ mod tests {
 
     // [shepherd.disk]
     #[test]
-    fn worktrees_require_a_separate_preview_and_schedule() {
+    fn custom_worktree_schedules_use_a_separate_plan() {
         let parse = |args: &str| parse(args.split_whitespace().map(str::to_owned));
         let id = "a".repeat(64);
         let Ok(Action::Reclaim {
@@ -388,11 +429,37 @@ mod tests {
         for bad in [
             "--worktrees --worktrees",
             "--worktrees --status",
-            "--worktrees --pause",
+            "--worktrees --resume --idle 1d",
+            "--resume",
+            "--resume --pause --worktrees",
             "--worktrees --below 1GiB",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    // [shepherd.disk]
+    #[test]
+    fn automatic_controls_need_no_plan_and_do_not_recreate_custom_schedules() {
+        for (command, expected) in [("--pause", true), ("--resume", false)] {
+            let action = parse(
+                ["--worktrees", command, "--dir", "."]
+                    .into_iter()
+                    .map(String::from),
+            )
+            .unwrap();
+            assert!(
+                matches!(action, Action::Reclaim { action: Request::Automatic { paused, directory: Some(_) }, .. } if paused == expected)
+            );
+        }
+        let report = Report::Status {
+            shepherd: true,
+            automatic: Default::default(),
+            schedules: vec![],
+            last_apply: None,
+            worktree_history: vec![],
+        };
+        assert!(text(&report).contains("Automatic worktree cleanup is on"));
     }
 
     // [shepherd.disk]

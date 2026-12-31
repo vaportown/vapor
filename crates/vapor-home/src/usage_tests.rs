@@ -2734,6 +2734,7 @@ fn the_settings_take_the_place_of_the_logins() {
  [✓] Focus Needs you when idle
  [✓] Questions below their session
  [✓] Run Vapor Shepherd
+     Removes merged worktrees after 7 days.
  [ ] Local question hints
      Send question lines to local Ollama.
  [ ] Close finished sessions
@@ -2996,7 +2997,7 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         (lines.len(), blank)
     };
     // One after the shortcuts, one under the words above the switches, and one between them.
-    let (all, close, short) = ((47, 14), (34, 1), (26, 1));
+    let (all, close, short) = ((48, 14), (35, 1), (27, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -3005,13 +3006,13 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(47), all),
-        (low(46), close),
-        (low(34), close),
-        (low(33), short),
+        (low(48), all),
+        (low(47), close),
+        (low(35), close),
+        (low(34), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 47), all),
-        (tall(48, 46), close),
+        (tall(48, 48), all),
+        (tall(48, 47), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");

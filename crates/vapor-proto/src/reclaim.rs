@@ -1,7 +1,7 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Local, person-only requests. A preview grants no permission to delete.
+//! Only the person can change cleanup settings. A preview changes nothing.
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,10 @@ pub enum Action {
         below_bytes: u64,
     },
     Status,
+    Automatic {
+        directory: Option<String>,
+        paused: bool,
+    },
     Pause {
         directory: Option<String>,
     },
@@ -116,6 +120,8 @@ pub struct WorktreeResult {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub automatic: bool,
     pub project: Project,
     pub checked_at_secs: u64,
     pub available_bytes: Option<u64>,
@@ -135,6 +141,23 @@ impl Run {
     }
 }
 
+/// The daemon checks linked worktrees on this computer while Shepherd is on.
+/// A stopped removal requires an explicit resume, including after restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Automatic {
+    pub paused: bool,
+    pub suspended: bool,
+    pub excluded: std::collections::BTreeSet<String>,
+    pub next_check_secs: u64,
+}
+
+impl Automatic {
+    pub fn due(&self, now: u64) -> bool {
+        !self.paused && !self.suspended && self.next_check_secs <= now
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum Report {
@@ -146,6 +169,10 @@ pub enum Report {
         run: Run,
     },
     Status {
+        #[serde(default)]
+        shepherd: bool,
+        #[serde(default)]
+        automatic: Automatic,
         schedules: Vec<Schedule>,
         last_apply: Option<Run>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]

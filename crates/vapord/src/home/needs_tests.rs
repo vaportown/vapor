@@ -2305,6 +2305,10 @@ async fn reclaim_requires_the_person_outside_a_session() {
             below_bytes: 123,
         },
         Action::Pause { directory: None },
+        Action::Automatic {
+            directory: None,
+            paused: false,
+        },
         Action::Status,
     ] {
         let body = HomeRequest::Reclaim { action };
@@ -2324,6 +2328,8 @@ async fn reclaim_requires_the_person_outside_a_session() {
         serde_json::from_slice::<HomeReply>(&reply).unwrap(),
         HomeReply::Reclaim {
             report: Box::new(Report::Status {
+                shepherd: false,
+                automatic: Default::default(),
                 schedules: vec![],
                 last_apply: None,
                 worktree_history: vec![],
