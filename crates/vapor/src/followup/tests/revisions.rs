@@ -36,6 +36,95 @@ fn the_first_frame_can_already_contain_a_submitted_answer() {
     review(&mut af, &mut f, &next);
 }
 
+// [sessions.by-hand] The first read ends with Enter and half a focus
+// report. The report finishes without changing the key generation.
+#[test]
+fn a_split_focus_report_can_confirm_a_submit_only_once() {
+    for case in ["startup", "later", "modal", "working", "blocked", "expired"] {
+        let (mut af, mut f, prior) = idle();
+        af.turn_seen = false;
+        if case != "startup" {
+            step(&mut af, &mut f, &prior);
+        }
+        f.selection_generation = 1;
+        f.seen.last_typed_ms = Some(12_025);
+        f.idle_non_modal = case != "modal";
+        f.seen.working = case == "working";
+        f.blocked = case == "blocked";
+        assert_eq!(step(&mut af, &mut f, &prior), FollowupAction::Nothing);
+        let mut next = changed(&prior);
+        next.at_ms = 12_030;
+        next.id = "after".into();
+        f.person_submit_ms = Some(12_025);
+        f.idle_non_modal = true;
+        f.seen.working = false;
+        f.blocked = false;
+        if case == "expired" {
+            f.seen.now_ms += 60_000;
+            f.seen.now += Duration::from_secs(60);
+        }
+        if matches!(case, "startup" | "later" | "working") {
+            let tx = review(&mut af, &mut f, &next);
+            tx.send(Ok((
+                FollowupVerdict::NeedsPerson {
+                    rationale: "Choose a format.".into(),
+                },
+                sample_judge(),
+            )))
+            .unwrap();
+            step(&mut af, &mut f, &next);
+            assert_eq!(af.turn_end(f.seen.now), Some(TurnEnd::Input));
+            f.person_submit_ms = None;
+            step(&mut af, &mut f, &next);
+            f.person_submit_ms = Some(12_025);
+            step(&mut af, &mut f, &next);
+            assert_eq!(af.turn_end(f.seen.now), Some(TurnEnd::Input));
+        } else {
+            for _ in 0..5 {
+                assert_eq!(
+                    step(&mut af, &mut f, &next),
+                    FollowupAction::Nothing,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+// [settings.now] Some providers retain form replies until the next
+// person-authored request. Preserve the order when the histories overlap.
+#[test]
+fn retained_choices_fit_the_review_once_across_automatic_replies() {
+    let (_, _, mut first) = idle();
+    let answer = |s: &str| PublicTurn {
+        role: "user".into(),
+        text: format!("<send_user_message_question_reply>{s}</send_user_message_question_reply>"),
+    };
+    let a = answer("First");
+    let b = answer(&"B".repeat(3100));
+    let c = answer("Correction");
+    first.recent_turns = vec![a.clone(), b.clone()];
+    let line = "Vapor follow-up: Finish the check.";
+    let mut sent = request::Request::capture(&first)
+        .unwrap()
+        .submitted(line.into(), 12_000);
+    for overlap in 0..=2 {
+        let (mut af, mut f, mut reply) = idle();
+        reply.id = "second".into();
+        reply.user_prompt = Some(line.into());
+        reply.at_ms = 12_005;
+        reply
+            .recent_turns
+            .extend_from_slice(&first.recent_turns[2 - overlap..]);
+        reply.recent_turns.push(c.clone());
+        sent.include(&mut reply);
+        assert_eq!(reply.recent_turns.len(), 3, "overlap {overlap}");
+        assert_eq!(reply.recent_turns, [a.clone(), b.clone(), c.clone()]);
+        let (prompt, _) = judge(&mut af, &mut f, &reply);
+        assert_eq!(prompt.matches(&b.text).count(), 1);
+    }
+}
+
 #[test]
 fn a_lost_review_of_an_amendment_has_its_own_bounded_retry() {
     let (mut af, mut f, first) = idle();

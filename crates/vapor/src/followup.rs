@@ -260,6 +260,9 @@ pub(crate) struct AutoFollowup {
     progress_lines: VecDeque<[u8; 32]>,
     inbox_read_until: Option<Instant>,
     last_selection_generation: Option<u64>,
+    /// A trailing partial sequence can hide a submitted Enter until
+    /// the next read identifies it as a passive terminal report.
+    can_confirm_submit: bool,
     human_typed_idle: bool,
     idle_since: Option<Instant>,
     next_check: Option<Instant>,
@@ -337,6 +340,7 @@ impl AutoFollowup {
             progress_lines: VecDeque::new(),
             inbox_read_until: None,
             last_selection_generation: None,
+            can_confirm_submit: false,
             human_typed_idle: false,
             idle_since: None,
             next_check: None,
@@ -456,6 +460,7 @@ impl AutoFollowup {
         // The original prompt can fail before the next supervision tick. Anchor
         // intervention to the selection that actually admitted this replacement.
         self.last_selection_generation = Some(selection_generation);
+        self.can_confirm_submit = false;
         self.needs_input = None;
         self.deferred = None;
         self.inbox_read_until = None;
@@ -507,6 +512,7 @@ impl AutoFollowup {
     /// and advance the client launch floor so turns finished while Approve was disabled are
     /// never evaluated retroactively when Approve is re-enabled.
     pub(crate) fn policy_changed(&mut self, now_ms: u64) {
+        self.can_confirm_submit = false;
         self.review_request = None;
         self.sent_request = None;
         self.revisions.retire();
@@ -704,20 +710,22 @@ impl AutoFollowup {
         }
 
         // Observe person-only input changes (terminal focus reports do not bump this).
-        let person_intervened = match self.last_selection_generation {
-            None => {
-                self.last_selection_generation = Some(selection_generation);
-                person_submit_ms.is_some()
-            }
-            Some(prev) if prev != selection_generation => {
-                self.last_selection_generation = Some(selection_generation);
-                if idle_non_modal && !seen.working {
-                    self.human_typed_idle = true;
-                }
-                true
-            }
-            Some(_) => false,
-        };
+        let previous = self.last_selection_generation.replace(selection_generation);
+        let new_keys = previous.is_some_and(|prev| prev != selection_generation);
+        if previous != Some(selection_generation) {
+            self.can_confirm_submit = selection_generation != 0;
+        }
+        if blocked || !idle_non_modal || seen.working {
+            self.can_confirm_submit = false;
+        }
+        let confirmed = self.can_confirm_submit && person_submit_ms.is_some();
+        if confirmed {
+            self.can_confirm_submit = false;
+        }
+        let person_intervened = new_keys || confirmed;
+        if person_intervened && idle_non_modal && !seen.working {
+            self.human_typed_idle = true;
+        }
 
         if !policy.enabled
             && (!self.answers.enabled || !self.is_quiet() || self.needs_input.is_some())
@@ -737,7 +745,11 @@ impl AutoFollowup {
             self.sent_request = None;
             self.clear_review();
             self.submitted_at = person_submit_ms
-                .filter(|at| idle_non_modal && !blocked && *at >= self.client_started_ms)
+                .filter(|at| {
+                    confirmed
+                        && *at >= self.client_started_ms
+                        && seen.now_ms.saturating_sub(*at) < 30_000
+                })
                 .map(|at| (at, seen.now));
             if self.human_typed_idle {
                 self.turn_seen = false;

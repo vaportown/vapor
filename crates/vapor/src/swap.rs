@@ -7455,6 +7455,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
             // Automatic follow-up on finished turns with reasonable remaining work.
             {
+                // Take the generation first. An Enter that clears the draft
+                // during this check must be observed on a later tick.
+                let (followup_typing, person_submit_ms) = router.typing_with_submit();
                 let followup_blocked = verifying_handoff
                     || tracker.hold_kind().is_some()
                     || rotation.phase() != RotationPhase::Running
@@ -7519,7 +7522,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
                 let screen_settled = active.editor_current();
-                let (followup_typing, person_submit_ms) = router.typing_with_submit();
                 let mut read_turn = || failures.read_completed_turn(active.last_change).into();
                 let mut check_floor = |prompt: &str| {
                     let branch = checked_out_branch(Path::new(&context.facts.cwd));

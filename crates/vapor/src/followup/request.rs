@@ -35,15 +35,7 @@ impl Request {
         if instructions.is_empty() {
             return None;
         }
-        let choices = turn
-            .recent_turns
-            .iter()
-            .filter(|t| t.role == "user" && is_question_reply(&t.text))
-            .map(|t| PublicTurn {
-                role: t.role.clone(),
-                text: redact_secrets(&t.text),
-            })
-            .collect();
+        let choices = choices(turn).collect();
         Some(Box::new(Self {
             before: turn.id.clone(),
             instructions,
@@ -59,6 +51,16 @@ impl Request {
             reply: None,
         }
     }
+}
+
+fn choices(turn: &TurnSnapshot) -> impl Iterator<Item = PublicTurn> {
+    turn.recent_turns
+        .iter()
+        .filter(|t| t.role == "user" && is_question_reply(&t.text))
+        .map(|t| PublicTurn {
+            role: t.role.clone(),
+            text: redact_secrets(&t.text),
+        })
 }
 
 impl Sent {
@@ -87,7 +89,15 @@ impl Sent {
         }
         self.reply = Some(turn.id.clone());
         turn.earlier_requests.clone_from(&self.request.instructions);
+        // Claude can retain the entire form history. Other readers can
+        // retain a suffix. Match only adjacent overlap, so A, B, A survives.
+        let saved = &self.request.choices;
+        let current: Vec<_> = choices(turn).take(saved.len()).collect();
+        let overlap = (1..=current.len())
+            .rev()
+            .find(|&n| saved.ends_with(&current[..n]))
+            .unwrap_or(0);
         turn.recent_turns
-            .splice(..0, self.request.choices.iter().cloned());
+            .splice(..0, saved[..saved.len() - overlap].iter().cloned());
     }
 }
