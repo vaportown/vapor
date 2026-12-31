@@ -46,7 +46,7 @@ const OPEN: Duration = Duration::from_secs(20);
 /// How long a request waits for a connection that is on its way.
 const SOON: Duration = Duration::from_secs(3);
 
-/// How long a failed start or an opening with no session stays readable.
+/// How long to show a personal error or wait for a new block's first layout.
 pub(crate) const KEEP_ERROR_SECS: u64 = 5 * 60;
 
 /// A pane that Rex reported.
@@ -518,6 +518,21 @@ pub(crate) async fn finish(
     matches!(link.answer(due).await, Ok(done) if done["closed"] == true)
 }
 
+/// [missions.recover] Keep the original group even when Rex answers a
+/// repeated request after the person has moved the pane.
+pub(crate) fn remember_session_pane(state: &DaemonState, group: &str, block: &str) {
+    let link = state.rex_link();
+    if block.is_empty() || group.is_empty() || link.now().marks.session_panes.contains_key(block) {
+        return;
+    }
+    link.mark(&marks_file(&state.effective_home_dir()), |marks| {
+        marks
+            .session_panes
+            .entry(block.to_owned())
+            .or_insert_with(|| (group.to_owned(), DaemonState::now_secs()));
+    });
+}
+
 /// Take a single connected snapshot. An opening can precede its first layout.
 /// Forget old receipts for absent blocks, including ones closed while offline.
 pub(crate) fn session_panes(
@@ -534,17 +549,23 @@ pub(crate) fn session_panes(
     }
     let layout = now.layout.clone()?;
     let visible: std::collections::HashSet<_> = layout.panes.iter().map(|p| &p.block).collect();
-    let panes = &mut now.marks.session_panes;
+    let Marks {
+        missions,
+        session_panes: panes,
+        ..
+    } = &mut now.marks;
     let before = panes.len();
     let mut owned = HashMap::new();
     panes.retain(|block, (group, opened)| {
-        if at.saturating_sub(*opened) < KEEP_ERROR_SECS {
-            return true;
-        }
+        let recent = at.saturating_sub(*opened) < KEEP_ERROR_SECS;
         if !visible.contains(block) {
-            return false;
+            return recent;
         }
-        owned.insert(block.clone(), group.clone());
+        // A rejected or superseded opening can have no task left. In the
+        // Missions group its manager handles errors from the first sweep.
+        if !recent || missions.id.as_ref() == Some(group) {
+            owned.insert(block.clone(), group.clone());
+        }
         true
     });
     if panes.len() != before
@@ -1344,15 +1365,8 @@ fn heard(state: &DaemonState, said: Said, ended: &mut Ended) {
         link.now().started = up.started.as_deref().and_then(parse_rfc3339_to_unix_secs);
     }
     ended.too_old |= said.too_old;
-    if let Some(pane) = said.session_pane
-        && !pane.group.is_empty()
-        && !pane.block.is_empty()
-    {
-        link.mark(&marks_file(&state.effective_home_dir()), |marks| {
-            marks
-                .session_panes
-                .insert(pane.block, (pane.group, DaemonState::now_secs()));
-        });
+    if let Some(pane) = said.session_pane {
+        remember_session_pane(state, &pane.group, &pane.block);
     }
     if let Some(id) = said.labeled {
         link.mark(&marks_file(&state.effective_home_dir()), |marks| {

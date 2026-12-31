@@ -1341,6 +1341,11 @@ async fn leaves(state: &DaemonState, id: &str) -> Option<String> {
     let block = task.rex_block.clone()?;
     // Where the person started the session, the shell is theirs.
     if opened_here(&task) {
+        // [missions.recover] For an older opening the task can be the only
+        // record of the pane. A retry is about to replace its block.
+        if mission_of(&task).is_some() && state.finished_here(&task) {
+            rex_link::remember_session_pane(state, &task.rex_session, &block);
+        }
         rex_link::clear_shell(state, &block, &task.cwd).await;
     }
     Some(block)

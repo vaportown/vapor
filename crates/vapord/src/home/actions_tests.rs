@@ -1888,6 +1888,50 @@ async fn a_closed_session_comes_back_while_rex_still_keeps_its_program() {
     assert_eq!(opens(&rex.lock().unwrap()).len(), 1);
 }
 
+// [missions.recover] [sessions.rex-untouched]
+#[tokio::test]
+async fn sweep_panes_remembers_a_mission_pane_when_a_retry_replaces_its_only_record() {
+    use crate::rex_link::tests::list;
+    for role in [Role::Chat, Role::Worker] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut task = working(&state);
+        task.state = TaskState::Failed;
+        task.facets.insert(OPENING.into(), "one".into());
+        task.facets
+            .insert(missions::FACET.into(), missions::facet_in("m", role, None));
+        state.hold_tasks().upsert(task);
+        let rex = fake.serve(groups(), |ask| {
+            // The old block survived a failed replacement split.
+            if ask["run"] == "look" {
+                return Some(json!({"done": {"ended": true}}));
+            }
+            willing(ask)
+        });
+        until(&state, Rex::Connected).await;
+        reopen(&state, "one", "another", None).await.unwrap();
+        let reopened = state.get_task("one").unwrap();
+        assert_eq!(reopened.rex_block.as_deref(), Some("b-new"));
+        assert_eq!(opens(&list(&rex))[0]["instead"]["block"], "b-2");
+
+        // The old task was the only record naming that block. A restart after
+        // the retry must leave the original block eligible for an exit check.
+        let later = fake.after_restart();
+        let state = later.daemon();
+        let rex = later.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        state
+            .sweep_panes(DaemonState::now_secs() + rex_link::KEEP_ERROR_SECS)
+            .await;
+        let asked = list(&rex);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0]["run"], "close");
+        assert_eq!(asked[0]["block"], "b-2");
+        assert_eq!(asked[0]["group"], "s-1");
+        assert_eq!(asked[0]["ended_only"], true);
+    }
+}
+
 #[tokio::test]
 async fn a_session_that_the_person_started_isnt_opened_twice() {
     let fake = FakeRex::new();

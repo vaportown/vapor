@@ -14,6 +14,8 @@ use std::time::Duration;
 use tokio::sync::Notify;
 use vapor_core::naming::tidy_title;
 use vapor_proto::TaskRecord;
+use vapor_proto::home::Role;
+use vapor_proto::missions::mission_of;
 
 /// The facet with the labels that Vapor gave a session's pane and tab, as far as Rex may still
 /// show them. A person gave every other label.
@@ -320,20 +322,26 @@ impl DaemonState {
         }
     }
 
-    /// [sessions.rex-untouched] [missions.recover] Failures stay readable for
-    /// five minutes. No amount of time turns a live session into a candidate.
+    /// A local session that ended and has no claim on its pane for recovery.
+    pub(crate) fn finished_here(&self, task: &TaskRecord) -> bool {
+        task.host_id.as_ref() == Some(self.host_id())
+            && matches!(task.state, TaskState::Exited | TaskState::Failed)
+            && !lost::pending(task)
+            && !lost::marked(task)
+    }
+
+    /// [sessions.rex-untouched] [missions.recover] The manager handles worker
+    /// failures. Leave chat and personal errors readable for five minutes.
     pub(crate) async fn sweep_panes(&self, now: u64) {
         crate::home::actions::reap_starts(self, now).await;
         let Some((layout, mut receipts)) = rex_link::session_panes(self, now) else {
             return;
         };
         let ready = |task: &TaskRecord| {
-            task.host_id.as_ref() == Some(self.host_id())
-                && !lost::pending(task)
-                && !lost::marked(task)
+            self.finished_here(task)
                 && (task.state == TaskState::Exited
-                    || (task.state == TaskState::Failed
-                        && now.saturating_sub(task.updated_at_secs) >= rex_link::KEEP_ERROR_SECS))
+                    || matches!(mission_of(task), Some((_, Role::Worker)))
+                    || now.saturating_sub(task.updated_at_secs) >= rex_link::KEEP_ERROR_SECS)
         };
         // A block can outlive its task. A task can also predate the separate
         // opening receipt. Either identifies an exact block in its original group.
@@ -447,7 +455,8 @@ mod tests {
         let fake = FakeRex::new();
         let state = fake.daemon();
         let panes = [
-            "done", "worker", "idle", "starting", "recover", "away", "manual", "shared",
+            "done", "worker", "chat", "personal", "idle", "starting", "recover", "away", "manual",
+            "shared",
         ];
         for block in panes {
             let mut row = task(&state, block);
@@ -455,7 +464,7 @@ mod tests {
             row.state = match block {
                 "idle" => TaskState::Idle,
                 "starting" => TaskState::Launching,
-                "worker" | "recover" => TaskState::Failed,
+                "worker" | "chat" | "personal" | "recover" => TaskState::Failed,
                 _ => TaskState::Exited,
             };
             if block != "manual" {
@@ -467,10 +476,15 @@ mod tests {
                     row.facets
                         .insert(vapor_proto::LOST_FACET.into(), json!({"rex_recovery":true}));
                 }
-                "worker" => {
+                "worker" | "chat" => {
+                    let role = if block == "worker" {
+                        Role::Worker
+                    } else {
+                        Role::Chat
+                    };
                     row.facets.insert(
                         vapor_proto::missions::FACET.into(),
-                        vapor_proto::missions::facet_in("m", vapor_proto::home::Role::Worker, None),
+                        vapor_proto::missions::facet_in("m", role, None),
                     );
                 }
                 _ => {}
@@ -493,11 +507,10 @@ mod tests {
         state.sweep_panes(10).await;
         let asked = list(&rex);
         assert_eq!(
-            asked.len(),
-            1,
-            "keep the error readable, collect the success"
+            asked.iter().map(|q| &q["block"]).collect::<Vec<_>>(),
+            ["done", "worker"],
+            "the manager handles its failures, while chat and personal errors stay readable"
         );
-        assert_eq!(asked[0]["block"], "done");
         state.sweep_panes(601).await;
         let asked = list(&rex);
         assert!(
@@ -507,10 +520,13 @@ mod tests {
         );
         let mut targets: Vec<_> = asked.iter().map(|a| a["block"].as_str().unwrap()).collect();
         targets.sort_unstable();
-        assert_eq!(targets, ["done", "done", "worker"]);
+        assert_eq!(
+            targets,
+            ["chat", "done", "done", "personal", "worker", "worker"]
+        );
         assert_eq!(state.hold_tasks().list(), before);
 
-        // A wrapper takes the pane after the snapshot but before the close.
+        // New wrappers take both panes after the snapshot but before the close.
         let turn = state.session_turn().lock().await;
         let sweep = state.sweep_panes(10);
         tokio::pin!(sweep);
@@ -519,9 +535,11 @@ mod tests {
             () = &mut sweep => panic!("cleanup skipped the opening lock"),
             () = std::future::ready(()) => {}
         }
-        let mut other = task(&state, "replacement");
-        other.rex_block = Some("done".into());
-        state.hold_tasks().upsert(other);
+        for block in ["done", "worker"] {
+            let mut other = task(&state, &format!("replacement-{block}"));
+            other.rex_block = Some(block.into());
+            state.hold_tasks().upsert(other);
+        }
         drop(turn);
         sweep.await;
         assert_eq!(list(&rex), asked);
