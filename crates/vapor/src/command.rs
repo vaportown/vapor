@@ -1694,13 +1694,19 @@ https://vapor.town/docs/grid#host
             let name = label
                 .or_else(|| email.clone())
                 .expect("validated label or email");
+            let address = email.as_deref().unwrap_or(&name);
+            let config_dir = config_dir.or_else(|| {
+                if provider != ProviderKind::Claude || !automatic || host.is_some() {
+                    return None;
+                }
+                let home = vapor_os::paths::local_client_home()?;
+                let folder = vapor_providers::claude_auth::folder_for_address(address, &home)?;
+                folder.to_str().map(str::to_owned)
+            });
             let resolved_id = match id {
                 Some(explicit) => AccountId(explicit),
-                None => vapor_providers::import::default_harness_id(
-                    provider,
-                    email.as_deref().unwrap_or(&name),
-                )
-                .ok_or("Pass a valid email or specify --id.")?,
+                None => vapor_providers::import::default_harness_id(provider, address)
+                    .ok_or("Pass a valid email or specify --id.")?,
             };
             let mut record = AccountRecord {
                 facets: Default::default(),

@@ -72,7 +72,7 @@ fn known(path: &str) -> Value {
     }
 }
 
-fn harness_add(home: &std::path::Path, daemon: String) -> Command {
+fn add_by_email(home: &std::path::Path, daemon: String) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
     cmd.env_clear()
         .env("HOME", home)
@@ -80,8 +80,13 @@ fn harness_add(home: &std::path::Path, daemon: String) -> Command {
         .env("VAPOR_AUTH_TOKEN", "fixture")
         .current_dir(home)
         .args(["harness", "add", "--provider", "claude"])
-        .args(["--email", "dev@example.org", "--config-dir"])
-        .arg(home);
+        .args(["--email", "dev@example.org"]);
+    cmd
+}
+
+fn harness_add(home: &std::path::Path, daemon: String) -> Command {
+    let mut cmd = add_by_email(home, daemon);
+    cmd.arg("--config-dir").arg(home);
     cmd
 }
 
@@ -122,6 +127,101 @@ fn adding_the_same_login_offline_changes_only_an_explicit_label() {
     );
     assert_eq!(add(&["--id", &first.id.0]), named);
     assert_eq!(pool.snapshot().unwrap().accounts.len(), 1);
+}
+
+// [usage.actions] The same local login can be added by address or by folder.
+#[test]
+fn adding_a_verified_default_claude_login_reuses_its_id_in_either_order() {
+    for explicit_first in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let own = home.join(".claude");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"Dev@example.org"}}"#,
+        )
+        .unwrap();
+        let add = |folder: Option<&std::path::Path>| {
+            let mut cmd = add_by_email(home, format!("unix://{}/absent.sock", home.display()));
+            if let Some(path) = folder {
+                cmd.arg("--config-dir").arg(path);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let path = own.as_path();
+        assert!(add(explicit_first.then_some(path)).contains("Added harness"));
+        let again = add((!explicit_first).then_some(path));
+        assert!(
+            again.contains("already has login `claude:dev-example`"),
+            "{again}"
+        );
+        let pool = client::LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        let rows = pool.snapshot().unwrap().accounts;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].config_dir.as_deref(), path.to_str());
+        // Another folder can hold a different organization for the same address.
+        let work = home.join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(
+            work.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"dev@example.org"}}"#,
+        )
+        .unwrap();
+        assert!(add(Some(&work)).contains("Added harness"));
+        let out = add_by_email(home, format!("unix://{}/absent.sock", home.display()))
+            .env("CLAUDE_CONFIG_DIR", &work)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("claude:dev-example-2")
+        );
+        assert_eq!(pool.snapshot().unwrap().accounts.len(), 2);
+    }
+}
+
+// [usage.actions] A prior import may have chosen the other macOS keychain login.
+#[test]
+fn adding_a_verified_default_claude_login_prefers_the_recorded_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let own = home.join(".claude");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"dev@example.org"}}"#,
+    )
+    .unwrap();
+    let add = || add_by_email(home, format!("unix://{}/absent.sock", home.display()));
+    for (id, folder) in [("claude:old", false), ("claude:current", true)] {
+        let mut cmd = add();
+        cmd.args(["--id", id]);
+        if folder {
+            cmd.arg("--config-dir").arg(&own);
+        }
+        assert!(cmd.output().unwrap().status.success());
+    }
+    let state = home.join(".local/state/vapor");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("claude-login-place"), "named").unwrap();
+    let out = add().output().unwrap();
+    assert!(out.status.success());
+    let words = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        words.contains("already has login `claude:current`"),
+        "{words}"
+    );
+    let pool = client::LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+    assert_eq!(pool.snapshot().unwrap().accounts.len(), 2);
 }
 
 // [usage.actions] An old command must leave the local login alone without a daemon.

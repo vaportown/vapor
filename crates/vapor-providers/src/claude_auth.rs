@@ -94,13 +94,36 @@ pub fn settings_file(folder: &Path) -> PathBuf {
 /// and then its sessions used the shell's.
 pub fn unsaved_folder(row: &AccountRecord, home: &Path) -> Option<PathBuf> {
     let address = address_in_name(&row.label)?;
-    let own = home.join(".claude");
-    let mut emails = [home.join(SETTINGS), own.join(SETTINGS)]
-        .into_iter()
-        .filter_map(|file| crate::claude::email_in(&file));
-    emails
+    default_addresses(home)
         .any(|email| email.eq_ignore_ascii_case(address))
-        .then_some(own)
+        .then(|| home.join(".claude"))
+}
+
+fn default_addresses(home: &Path) -> impl Iterator<Item = String> {
+    [home.join(SETTINGS), home.join(".claude").join(SETTINGS)]
+        .into_iter()
+        .filter_map(|file| crate::claude::email_in(&file))
+}
+
+/// A new registration can name the folder the client uses now. When both
+/// macOS logins have settings, neither one's address can stand for the other.
+pub fn folder_for_address(address: &str, home: &Path) -> Option<PathBuf> {
+    let own = home.join(".claude");
+    let folder = inherited_profile().unwrap_or_else(|| own.clone());
+    if !folder.is_absolute() {
+        return None;
+    }
+    let email = if same_folder(&folder, &own) {
+        let mut addresses = default_addresses(home);
+        let first = addresses.next()?;
+        if addresses.any(|other| !other.eq_ignore_ascii_case(&first)) {
+            return None;
+        }
+        first
+    } else {
+        crate::claude::email_in(&folder.join(SETTINGS))?
+    };
+    email.eq_ignore_ascii_case(address.trim()).then_some(folder)
 }
 
 /// The address that a login is called. Vapor 0.7 could write `you@example.com (local)`.
@@ -558,6 +581,18 @@ echo "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"$who\"}"
         saved(&[]);
         is_signed_in(None, Some("nobody"));
         assert_eq!(found().1, StatusLogin::Unknown);
+
+        // [usage.actions] Email alone cannot choose between two different logins here.
+        let settings = |dir: &Path, address: &str| {
+            let note = json!({"oauthAccount": {"emailAddress": address}});
+            std::fs::write(dir.join(SETTINGS), note.to_string()).unwrap();
+        };
+        assert_eq!(folder_for_address(ann, &home), None);
+        settings(&own, ann);
+        assert_eq!(folder_for_address(ann, &home).as_ref(), Some(&own));
+        settings(&home, bob);
+        assert_eq!(folder_for_address(ann, &home), None);
+        assert_eq!(folder_for_address(bob, &home), None);
     }
 
     #[test]

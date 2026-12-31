@@ -350,6 +350,62 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
     }
 }
 
+// [usage.actions] A login without a folder can predate the first import by years.
+#[test]
+fn importing_the_default_claude_login_keeps_its_browser_profile() {
+    use vapor_providers::onboarding::EnrollmentScan;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let own = home.join(".claude");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"Dev@example.org"}}"#,
+    )
+    .unwrap();
+    let saved = AccountRecord {
+        id: AccountId("claude:dev-example".into()),
+        label: "dev@example.org (local)".into(),
+        provider: ProviderKind::Claude,
+        config_dir: None,
+        readiness: AccountReadiness::Held {
+            reason: "Review".into(),
+        },
+        ..local()
+    };
+    let mut ledger = PoolLedger::new();
+    ledger.upsert_account(saved.clone());
+    let scan = |ledger: &PoolLedger| EnrollmentScan::new(ledger).discover(home);
+    for _ in 0..2 {
+        let applied = scan(&ledger).apply(&mut ledger, 0);
+        assert!(
+            applied.response.imported.is_empty(),
+            "{:?}",
+            applied.response
+        );
+        assert_eq!(
+            applied.response.inventory[0].account_id.as_ref(),
+            Some(&saved.id)
+        );
+        assert_eq!(ledger.accounts().count(), 1);
+        assert_eq!(ledger.get_account(&saved.id), Some(&saved));
+    }
+    let pending = scan(&ledger);
+    ledger.remove_account(&saved.id, false).unwrap();
+    assert!(pending.apply(&mut ledger, 0).changed.is_empty());
+    assert_eq!(ledger.accounts().count(), 0);
+
+    // Two addresses can produce the same slug. A different login still needs its own ID.
+    ledger.upsert_account(AccountRecord {
+        label: "dev@example.net (local)".into(),
+        ..saved
+    });
+    let added = scan(&ledger).apply(&mut ledger, 0).response.imported;
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].id.0, "claude:dev-example-2");
+    assert_eq!(added[0].config_dir.as_deref(), own.to_str());
+}
+
 #[cfg(unix)]
 #[test]
 fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {

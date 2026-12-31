@@ -67,6 +67,36 @@ pub fn keep_login_status(ledger: &PoolLedger, edit: &mut AccountRecord) -> std::
     Ok(())
 }
 
+/// The login's ID is also its Vapor Browser profile. Prefer a recorded folder.
+/// Only Claude Code's own settings can tie a legacy login to its default folder.
+fn folder_owner<'a>(
+    rows: impl Iterator<Item = &'a AccountRecord>,
+    provider: ProviderKind,
+    folder: &Path,
+    home: Option<&Path>,
+    name: &str,
+) -> Option<&'a AccountRecord> {
+    use crate::claude_auth::{address_in_name, same_folder, unsaved_folder};
+    let mut legacy = None;
+    for row in rows.filter(|row| row.provider == provider) {
+        if let Some(dir) = row.config_dir.as_deref().filter(|d| !d.is_empty()) {
+            if same_folder(folder, Path::new(dir)) {
+                return Some(row);
+            }
+        } else if provider == ProviderKind::Claude
+            && let Some(address) = address_in_name(&row.label)
+            && address_in_name(name).is_some_and(|other| address.eq_ignore_ascii_case(other))
+        {
+            legacy.get_or_insert(row);
+        }
+    }
+    let (row, home) = (legacy?, home?);
+    if !same_folder(folder, &home.join(".claude")) {
+        return None;
+    }
+    unsaved_folder(row, home).map(|_| row)
+}
+
 /// Match a local folder or pick the first available ID under the same ledger write lock.
 /// A new exclusive slot must not displace a live peer on its host.
 pub fn prepare_add(
@@ -74,22 +104,35 @@ pub fn prepare_add(
     record: &mut AccountRecord,
     installation: Option<&HostId>,
 ) -> Addition {
+    prepare_add_in(
+        ledger,
+        record,
+        installation,
+        vapor_os::paths::local_client_home().as_deref(),
+    )
+}
+
+/// Like [`prepare_add`], with the daemon's own client home.
+pub fn prepare_add_in(
+    ledger: &mut PoolLedger,
+    record: &mut AccountRecord,
+    installation: Option<&HostId>,
+    home: Option<&Path>,
+) -> Addition {
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState, ProviderConcurrency};
     let hostname = crate::host_identity::local_hostname();
     let local =
         |row: &AccountRecord| crate::host_identity::local_enrollment(row, installation, &hostname);
     // Two screens may both have discovered the login before either one saved it.
-    // A missing folder says nothing about whether the two logins share files.
     if local(record)
         && let Some(folder) = record.config_dir.as_deref().filter(|dir| !dir.is_empty())
-        && let Some(saved) = ledger.accounts().find(|row| {
-            row.provider == record.provider
-                && local(row)
-                && row.config_dir.as_deref().is_some_and(|other| {
-                    !other.is_empty()
-                        && crate::claude_auth::same_folder(Path::new(folder), Path::new(other))
-                })
-        })
+        && let Some(saved) = folder_owner(
+            ledger.accounts().filter(|row| local(row)),
+            record.provider,
+            Path::new(folder),
+            home,
+            &record.label,
+        )
     {
         return Addition::Existing(saved.clone());
     }
@@ -495,9 +538,25 @@ fn discover_local_inventory_for_host(
                 .then(|| crate::claude_auth::status(&claude, path, timeout))
                 .flatten();
             record.readiness = crate::claude_auth::readiness(status.as_ref());
-            if let crate::claude_auth::StatusLogin::SignedIn(email) =
-                crate::claude_auth::status_login(status.as_ref())
-            {
+            let login = crate::claude_auth::status_login(status.as_ref());
+            let name = match &login {
+                crate::claude_auth::StatusLogin::SignedIn(email) => email,
+                _ => &record.label,
+            };
+            if let Some(saved) = folder_owner(
+                existing
+                    .iter()
+                    .filter(|row| crate::host_identity::local_enrollment(row, host_id, &hostname)),
+                record.provider,
+                path,
+                Some(home),
+                name,
+            ) {
+                // Keep the old shape so the revision and removal checks at commit
+                // apply to the original enrollment, even for a symlink or a missing path.
+                record.id.clone_from(&saved.id);
+                record.config_dir.clone_from(&saved.config_dir);
+            } else if let crate::claude_auth::StatusLogin::SignedIn(email) = login {
                 use_address(&mut record, &email);
             }
         }

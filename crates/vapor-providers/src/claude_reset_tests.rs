@@ -448,6 +448,32 @@ fn a_press_needs_a_profile_that_is_signed_in_to_the_logins_organization() {
     }
 }
 
+// [limit.claim] The next scheduled look must see the sign-in the person just completed.
+#[test]
+fn a_failed_lookup_rechecks_its_own_profile_after_sign_in() {
+    for before in [None, Some(OTHER)] {
+        let (scene, mut browser) = (Scene::new(), Fake::new(&[ROW]));
+        browser.profiles = vec![
+            ("claude:a", before),
+            ("claude:old", Some(OTHER)),
+            ("claude:b", Some(ORG)),
+        ];
+        let others = ["claude:b".to_owned()];
+        let look = |browser: &Fake, at| {
+            let mut visit = scene.visit(browser, at);
+            visit.others = &others;
+            visit.look()
+        };
+        assert_eq!(look(&browser, now()), Err(Problem::SignedOut));
+        assert_eq!(browser.log(), ["account claude:a", "account claude:old"]);
+
+        browser.profiles[0].1 = Some(ORG);
+        assert_eq!(look(&browser, now() + HOUR), Ok(vec![known(ends())]));
+        assert_eq!(browser.log(), ["account claude:a", "usage claude:a"]);
+        assert!(!scene.journal().exists());
+    }
+}
+
 // Each member of an organization has limits and resets of their own.
 #[test]
 fn two_logins_of_one_organization_each_use_their_own_profile() {

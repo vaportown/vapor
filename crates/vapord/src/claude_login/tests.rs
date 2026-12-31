@@ -258,7 +258,28 @@ async fn a_login_saved_without_a_folder_gets_one_only_with_proof_and_is_saved_as
     settings("bob@example.com");
     assert_eq!(folder_of(load()).await.config_dir, None);
 
+    // [usage.actions] The person can sign in after the daemon has started.
+    let running = load();
+    running.find_claude_folder().await;
     settings("Ann@example.com");
+    let import = running.import_local_accounts().await.unwrap();
+    assert!(import.imported.is_empty());
+    let rows = running.accounts().await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, id);
+    assert!(local_profile(&running, &rows[0]).await.is_some());
+    assert_eq!(saved().config_dir, None);
+
+    // A concurrent add can be the first command to see the signed-in folder.
+    let adding = load();
+    let mut new = claude_row("claude:ann-example", Some(&own));
+    new.label = "Ann@example.com".into();
+    let (owner, added) = adding.save_account(new, true).await.unwrap();
+    assert!(!added);
+    assert_eq!(owner.id, id);
+    assert!(local_profile(&adding, &owner).await.is_some());
+    assert_eq!(saved().config_dir, None);
+
     let state = load();
     let row = folder_of(state.clone()).await;
     assert_eq!(row.config_dir.as_deref(), own.to_str());

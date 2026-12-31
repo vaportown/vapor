@@ -57,6 +57,14 @@ It runs the slower terminal tests and selected daemon tests.
 Keep delays, external network calls, and checks against the wall clock out of the fast suite.
 Give every ignored test a CI step or document its manual prerequisite in `scripts/verify-repo.sh`.
 
+To replay a missing Claude browser sign-in and a free reset, use a test machine or a headless
+guest with no running Vapor daemon. Set `BINS` to a folder containing the packaged programs.
+The trial runs a private Rex server and stand-ins for Claude Code and Vapor Browser.
+
+```sh
+python3 -B scripts/trial/run.py --bins "$BINS" --out /tmp/vapor-reset-trial --require usage.reset-sign-in usage.free-reset
+```
+
 ## Where changes belong
 
 | Crate | Responsibility |

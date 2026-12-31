@@ -46,6 +46,7 @@ struct Account {
     disabled: bool,
     presses: usize,
     visits: usize,
+    handoff: Option<Vec<String>>,
 }
 
 struct Browser {
@@ -80,8 +81,12 @@ impl BrowserTransport for Browser {
         Ok(vec![profile.into()])
     }
 
-    fn open_tab(&self, url: &str, _: &str, _: Instant) -> Result<String, String> {
-        lock(&self.account).visits += 1;
+    fn open_tab(&self, url: &str, profile: &str, _: Instant) -> Result<String, String> {
+        let mut account = lock(&self.account);
+        account.visits += 1;
+        if let Some(log) = &mut account.handoff {
+            log.push(format!("open {profile} {url}"));
+        }
         Ok(url.into())
     }
 
@@ -119,10 +124,30 @@ impl BrowserTransport for Browser {
         Ok(Value::String(page.to_string()))
     }
 
-    fn close_tab(&self, _: &str) {}
+    fn close_tab(&self, tab: &str) {
+        if let Some(log) = &mut lock(&self.account).handoff {
+            log.push(format!("close {tab}"));
+        }
+    }
 
-    fn show_window(&self, _: &str, _: bool, _: Option<&str>, _: Instant) -> Result<(), String> {
-        panic!("a look at the offers never shows a window");
+    fn show_window(
+        &self,
+        tab: &str,
+        visible: bool,
+        message: Option<&str>,
+        _: Instant,
+    ) -> Result<(), String> {
+        let mut account = lock(&self.account);
+        let log = account
+            .handoff
+            .as_mut()
+            .expect("a look at the offers never shows a window");
+        assert!(visible && message.unwrap().contains("Read again"));
+        log.push(format!("show {tab}"));
+        if account.offline {
+            return Err("private browser detail".into());
+        }
+        Ok(())
     }
 }
 
@@ -169,6 +194,7 @@ impl Scene {
             disabled: false,
             presses: 0,
             visits: 0,
+            handoff: None,
         }));
         let (page, meter) = (Arc::clone(&account), Arc::clone(&account));
         *lock(&state.resets().stand_in) = Some(StandIn {
@@ -1002,6 +1028,16 @@ async fn a_login_that_vapor_cant_look_at_is_said_at_the_limit() {
     let items = scene.items();
     assert_eq!(items.len(), 1, "{items:?}");
     assert!(items[0].0.contains("claude.ai"), "{items:?}");
+    // [limit.claim] Signing in and finding no offer clears the old warning.
+    let meter = Arc::clone(&scene.account);
+    lock(&scene.state.resets().stand_in)
+        .as_mut()
+        .unwrap()
+        .reading = Arc::new(move || (ORG.into(), reading(&lock(&meter))));
+    scene.change(|account| account.offers.clear());
+    scene.pass_after(HOUR).await;
+    assert_eq!(scene.presses(), 0);
+    assert!(scene.items().is_empty());
 }
 
 // Each member of an organization has limits and resets of their own.
@@ -1019,6 +1055,98 @@ async fn the_profile_of_another_login_never_claims_for_this_one() {
     assert_eq!(scene.presses(), 0);
     let words = &scene.items()[0].0;
     assert!(words.contains("isn't signed in to this login"), "{words}");
+    let open = format!("vapor-browser login claude:work {USAGE_PAGE}");
+    assert!(words.contains("claude:work"), "{words}");
+    assert!(!words.contains("claude:colleague"), "{words}");
+    assert!(words.contains("Read again"), "{words}");
+    let claim = scene
+        .state
+        .claim_reset(&scene.id, ClaimRequester::Person)
+        .await
+        .unwrap();
+    assert_eq!(claim.status, ClaimResetStatus::Unavailable);
+    assert!(claim.reason.unwrap().contains(&open));
+    assert_eq!(scene.presses(), 0);
+}
+
+#[test]
+fn only_plain_profile_names_go_in_a_browser_command() {
+    for name in [
+        "someone",
+        "claude:",
+        "claude:line\nnext",
+        "claude:work;echo",
+        "claude:$(echo)",
+    ] {
+        let text = sign_in::instructions(&AccountId(name.into()));
+        assert!(!text.contains("vapor-browser login"), "{text}");
+        assert!(!text.contains(name), "{text}");
+        assert!(text.contains(USAGE_PAGE));
+    }
+}
+
+// [limit.claim] Opening a missing profile never approves a claim.
+#[tokio::test(start_paused = true)]
+async fn only_the_person_can_open_a_reset_sign_in_and_only_in_this_profile() {
+    for (action, offline) in [("dismiss", false), ("open", false), ("open", true)] {
+        let scene = Scene::new(9_900).await;
+        scene.change(|account| account.profile = "default");
+        scene.pass().await;
+        assert_eq!(scene.items()[0].1, ["Open Claude", "Dismiss"]);
+        assert_eq!(lock(&scene.account).visits, 0);
+        scene.change(|account| {
+            account.offline = offline;
+            account.handoff = Some(Vec::new());
+        });
+        let need = needs::read(&scene.state).remove(0);
+        let answer = |seen, action: &str| {
+            needs::answer(
+                &scene.state,
+                need.id.clone(),
+                seen,
+                Given::One(action.into()),
+            )
+        };
+        assert!(answer("0".into(), "open").await.is_err());
+        let result = answer(need.seen.clone(), action).await;
+        assert_eq!(result.is_err(), offline);
+        let mut expected = vec![];
+        if action != "dismiss" {
+            let pending = needs::read(&scene.state).remove(0);
+            assert_eq!((pending.id, pending.seen), (need.id, need.seen));
+            expected.push(format!("open claude:work {USAGE_PAGE}"));
+            expected.push(format!("show {USAGE_PAGE}"));
+            if offline {
+                expected.push(format!("close {USAGE_PAGE}"));
+                let text = result.unwrap_err().1;
+                assert!(text.contains("vapor-browser login claude:work"), "{text}");
+                assert!(!text.contains("private browser detail"), "{text}");
+            }
+        } else {
+            assert!(scene.items().is_empty());
+        }
+        assert_eq!(lock(&scene.account).handoff.take().unwrap(), expected);
+        assert_eq!(scene.presses(), 0);
+    }
+}
+
+// [limit.claim] Opening the page is no answer to a later question about the same offer.
+#[tokio::test(start_paused = true)]
+async fn opening_an_offer_keeps_the_choice_to_claim_it() {
+    let scene = Scene::new(9_900).await;
+    let row = scene.state.account(&scene.id).await.unwrap();
+    let ask_about = |why| {
+        let end = Some(scene.ends);
+        let question = ask(&row, end, why, DaemonState::now_secs());
+        scene.state.ask_once(&key(ASK, &scene.id), end, question);
+    };
+    scene.change(|account| account.handoff = Some(Vec::new()));
+    ask_about(Stop::Page(Problem::SignedOut));
+    scene.answer("open").await;
+    assert_eq!(scene.items()[0].1, ["Open Claude", "Dismiss"]);
+    ask_about(Stop::Off);
+    assert_eq!(scene.items()[0].1, ["Claim it", "Dismiss"]);
+    assert_eq!(scene.presses(), 0);
 }
 
 #[tokio::test(start_paused = true)]

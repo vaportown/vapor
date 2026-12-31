@@ -311,6 +311,9 @@ impl<'a> Visit<'a> {
                 return Ok(profile);
             }
         }
+        // A failed search can ask the person to sign in here. The next scheduled
+        // visit must see that change even while we remember unrelated profiles.
+        self.seats().remove(self.login);
         Err(problem)
     }
 

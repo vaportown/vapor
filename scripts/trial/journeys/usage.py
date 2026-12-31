@@ -225,6 +225,52 @@ def free_reset(home):
     home.check(len(home.calls("reset claimed")) == 1, f"it was claimed {len(home.calls('reset claimed'))} times")
 
 
+@journey("usage.actions", "limit.claim", limit=150, new=True)
+def reset_sign_in(home):
+    """Claude Code knows the login. The person signs in to its missing browser profile and finds no reset."""
+    folder = home.login("claude", week=99, week_resets=60, web_signed_in=False)
+    home.free_reset(folder)
+    home.begin()
+    home.vapor("harness", "add", "--provider", "claude", "--email", "ana@example.com")
+    home.vapor("harness", "import")
+    rows = json.loads(home.ask("/v1/snapshot"))["accounts"]
+    home.check([r["id"] for r in rows] == ["claude:ana-example"], "the same login got another browser profile")
+    me = home.screen()
+    me.sees("may have a free reset", "claude:ana-example", "Open Claude", "Dismiss", within=60)
+    me.picture("signed-out")
+
+    def warnings():
+        pending = json.loads(home.ask("/v2/notifications"))["notifications"]
+        return [item["id"] for item in pending if item["key"] == "claude-reset:claude:ana-example"]
+
+    before = warnings()
+    home.check(len(before) == 1, "there should be one warning for this login")
+    for width in (40, 60, 80):
+        me.size(width, 36)
+        me.act("reads the profile name")
+        me.sees("claude:ana-example", "Read again")
+        if "Show actions" in me.text():
+            me.tap("Show actions")
+        me.sees("Open Claude", "Dismiss")
+        me.picture("warning")
+    me.size(99, 60)
+    home.check(not home.calls("window shown"), "a background check opened a browser window")
+    me.tap("Open Claude")
+    opened = until(lambda: home.calls("window shown"), "the warning didn't open Vapor Browser")
+    home.check(len(opened) == 1 and opened[0]["profile"] == "claude:ana-example"
+               and opened[0]["url"] == "https://claude.ai/settings/usage", "the wrong profile or page opened")
+    home.check(warnings() == before, "opening the window dismissed the warning")
+    home.meter(folder, web_signed_in=True, free=None)
+    me.tap(ROW.format("ana"), row=-1, cols=54)
+    me.tap("Read again", row=-1)
+    until(lambda: not warnings(), "the warning stayed after signing in", 60)
+    me.key("esc")
+    me.act("checks the queue")
+    me.misses("may have a free reset", "Open Claude", within=60)
+    home.check(not home.calls("reset claimed"), "opening the browser claimed a reset")
+    me.picture("signed-in")
+
+
 @journey("usage.actions", limit=150)
 def one_sign_in(home):
     """A sign-in waits for the person while Vapor's service starts again. The same button goes on with it and opens no second one."""
