@@ -75,6 +75,80 @@ fn each_primary_writer_syncs_the_wal_before_returning() {
     }
 }
 
+// [missions.recover] Restore can replace the file between inspecting it
+// and opening SQLite. Refuse the replacement before configuring its WAL.
+#[test]
+fn a_worker_does_not_reconfigure_a_replacement_database() {
+    use vapor_os::private_file::private_database;
+    let dir = Directory::new();
+    let path = dir.0.join("state.db");
+    let replacement = dir.0.join("restored.db");
+    drop(super::SqliteConn::open_durable(&path).unwrap());
+    let identity = private_database(&path).unwrap();
+    super::SqliteConn::seed_bytes_to_file(&replacement, b"retained").unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    if identity.is_some() {
+        assert!(super::SqliteConn::checked_file(&path, identity).is_err());
+    }
+    let mut perms = path.metadata().unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&path, perms).unwrap();
+    assert!(super::SqliteConn::checked_file(&path, identity).is_err());
+    assert!(path.metadata().unwrap().permissions().readonly());
+    assert_eq!(fs::read(&path).unwrap(), b"retained");
+}
+
+// [missions.recover] A worker opens a second connection to check its mission.
+// Only another process can tell whether that disturbed the daemon's file lock.
+#[test]
+fn a_worker_open_preserves_the_daemons_database_lock() {
+    use std::process::{Command, exit};
+    use vapor_os::rusqlite::ErrorCode;
+
+    const CHILD: &str = "VAPOR_STORE_LOCK_TEST";
+    const BUSY: i32 = 42;
+    const EXCLUSIVE: i32 = 43;
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        let db = super::sqlite_ffi::open_raw_for_tests("worker.db").unwrap();
+        db.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let result = db.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;");
+        let status = match result {
+            Ok(()) => EXCLUSIVE,
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => BUSY,
+            Err(e) => panic!("unexpected lock result: {e}"),
+        };
+        drop(db);
+        exit(status);
+    }
+
+    let dir = Directory::new();
+    let path = dir.0.join("worker.db");
+    let daemon = super::SqliteConn::open_durable(&path).unwrap();
+    daemon.exec_batch("CREATE TABLE sample(n INTEGER)").unwrap();
+    let check = |expected| {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .current_dir(&dir.0)
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    check(BUSY);
+    drop(super::SqliteConn::open_file(&path).unwrap());
+    check(BUSY);
+    drop(daemon);
+    check(EXCLUSIVE);
+}
+
 #[test]
 fn a_full_disk_refuses_the_whole_change_and_keeps_what_was_there() {
     let dir = Directory::new();
