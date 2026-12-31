@@ -929,6 +929,9 @@ pub enum SessionActivity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LiveActivity {
     TurnEnd(home::TurnEnd),
+    ReviewUnavailable,
+    ReviewTooLong,
+    FollowupLimit,
     Working,
     Thinking,
     ReadingFiles,
@@ -945,6 +948,9 @@ impl LiveActivity {
     pub const fn label(self) -> &'static str {
         match self {
             Self::TurnEnd(end) => end.label(),
+            Self::ReviewUnavailable => "Follow-up review unavailable",
+            Self::ReviewTooLong => "Exchange too long for follow-up review",
+            Self::FollowupLimit => "Automatic follow-up limit reached",
             Self::Working => "Working",
             Self::Thinking => "Thinking",
             Self::ReadingFiles => "Reading files",

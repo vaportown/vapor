@@ -24,6 +24,17 @@ impl Panel {
         if view.dialog != Some(vapor_vt::ClientDialog::Other) {
             return None;
         }
+        let title = view.panel.as_ref()?;
+        // A covered draft blocks automation. Keep its keys with the client,
+        // since a second draft could replace or join the first one.
+        if !is_admitted_state(view.classification)
+            && !vapor_vt::has_empty_working_composer(
+                vapor_vt::ProviderKind::ClaudeCode,
+                &client.screen,
+            )
+        {
+            return None;
+        }
         let lines = client.screen.visible_lines();
         let rows = VtScreen::claude_panel_rows(&lines)?;
         let mut footer: Vec<_> = rows
@@ -37,7 +48,7 @@ impl Panel {
         let footer = footer.join(" ");
         let offers = |hint: &str| footer.split(" · ").any(|s| s == hint);
         let mut keys = Vec::new();
-        let panel = match view.panel.as_ref()? {
+        let panel = match title {
             ClaudePanel::Opened(name) if name == "/btw" && offers("esc to close") => {
                 for hint in ["c to copy", "f to fork", "x to clear history"] {
                     if offers(hint) {
@@ -398,6 +409,14 @@ impl InputRouter {
         let mut keys = self.keys.lock().map_err(|err| err.to_string())?;
         let mut counts = self.input.counts();
         let seen = counts.read;
+        // Once the client has the opening marker, it must get the whole paste.
+        // A read on its way to the client can already hold that marker.
+        let key = TerminalInput::Keys as usize;
+        if !counts.panel.watches()
+            && (keys.in_paste || counts.split_at.is_some() || seen[key] != counts.flushed[key])
+        {
+            return Ok(());
+        }
         let ready = seen == counts.flushed && counts.split_at.is_none();
         let draft = &mut counts.panel;
         let editor = draft.observe(client, panel, view);

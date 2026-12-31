@@ -12,6 +12,20 @@ CREATE INDEX IF NOT EXISTS peer_pull ON peer_conditions(host,url,resolution) WHE
 CREATE INDEX IF NOT EXISTS peer_work ON peer_conditions(work) WHERE resolution IS NULL;
 CREATE INDEX IF NOT EXISTS peer_replies ON session_inbox_meta(reply_to_id) WHERE reply_to_id IS NOT NULL;
 
+-- Older hosts could leave a reply address open through a sender reset.
+-- Only new questions register a wait. Never infer one from old messages.
+CREATE TABLE IF NOT EXISTS peer_waits (
+    message TEXT PRIMARY KEY REFERENCES session_inbox(id) ON DELETE CASCADE,
+    sender TEXT NOT NULL,
+    created INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS peer_waits_by_sender ON peer_waits(sender,created);
+CREATE TRIGGER IF NOT EXISTS peer_claimed AFTER UPDATE OF state ON session_inbox
+WHEN OLD.source='msg' AND OLD.state='queued' AND NEW.state<>'queued'
+BEGIN
+    DELETE FROM peer_waits WHERE message=NEW.id;
+END;
+
 -- Reuse the stored lines. A prompt too long to type names its first message.
 CREATE TABLE IF NOT EXISTS peer_batches (
     message TEXT PRIMARY KEY REFERENCES session_inbox(id) ON DELETE CASCADE,

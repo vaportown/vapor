@@ -1281,6 +1281,7 @@ mod tests {
         let folder = dir.to_str().unwrap();
         let project = vapor_field::project(folder).unwrap();
         let answer = Answer {
+            source: None,
             items: vec![
                 Followup {
                     action: "Inspect the private draft.".into(),

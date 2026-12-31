@@ -2106,19 +2106,7 @@ impl VaporClient {
         let Some(token) = self.reports.session_approval_token(session).await else {
             return false;
         };
-        let Ok(body) = serde_json::to_vec(answer) else {
-            return true;
-        };
-        let result = http_request_async_with_auth(
-            endpoint,
-            "POST",
-            vapor_proto::work::FOLLOWUPS,
-            Some(&body),
-            Some(&token),
-            Duration::from_millis(250),
-            Duration::from_secs(1),
-        )
-        .await;
+        let result = post_followups(endpoint, &token, answer).await;
         // A lost reply is safe to retry. A malformed item or an older
         // daemon without the route should not hold later reports back.
         match result {
@@ -2965,6 +2953,32 @@ fn auth_token_from_env() -> Option<String> {
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
     pub(crate) body: Vec<u8>,
+}
+
+async fn post_followups(
+    endpoint: &DaemonEndpoint,
+    token: &str,
+    answer: &vapor_proto::work::Answer,
+) -> Result<HttpResponse, String> {
+    let mut message = answer.clone();
+    loop {
+        let body = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
+        let reply = http_request_async_with_auth(
+            endpoint,
+            "POST",
+            vapor_proto::work::FOLLOWUPS,
+            Some(&body),
+            Some(token),
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+        )
+        .await?;
+        // Older hosts reject an unknown field during decoding, before
+        // saving anything. Remove only the optional message ID, once.
+        if reply.status != 422 || message.source.take().is_none() {
+            return Ok(reply);
+        }
+    }
 }
 
 /// Why the daemon has no registration of a session, and whether it may take it later.

@@ -19,6 +19,77 @@ pub const ADDRESS_USED: &str = "This reply address is in use. Choose a new corre
 pub const WORK_CHANGED: &str = "The work changed. Read it again before sending.";
 pub const QUESTION_GONE: &str = "The question is no longer available.";
 
+/// [sessions.open] Automatic close and delivery must agree about which
+/// questions can produce a warning, including after a reset or reply.
+pub(crate) fn first_unclaimed(
+    conn: &SqliteConn,
+    wrapper: &str,
+    now: u64,
+    min_age: u64,
+) -> Result<Option<String>, String> {
+    let Some(before) = now.checked_sub(min_age) else {
+        return Ok(None);
+    };
+    let rows = conn.query_cached(
+        "SELECT w.message FROM peer_waits w
+         JOIN session_inbox_meta m ON m.message_id=w.message
+         JOIN session_inbox i ON i.id=w.message
+         WHERE w.sender=?1 AND w.created BETWEEN ?2 AND ?3
+           AND m.from_session=w.sender AND m.correlation_id IS NOT NULL
+           AND i.state='queued' AND i.claimed_at IS NULL AND i.outcome IS NULL
+           AND NOT EXISTS (SELECT 1 FROM session_inbox_meta r WHERE r.reply_to_id=w.message)
+         ORDER BY w.created,w.message LIMIT 1",
+        &[
+            wrapper.into(),
+            now.saturating_sub(crate::landings::INBOX_KEEP_SECS).into(),
+            before.into(),
+        ],
+    )?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.get_opt_string(0))
+        .filter(|id| vapor_proto::valid_peer_message_id(id)))
+}
+
+/// The caller holds the live sender's delivery reservation for the claim transaction.
+pub struct Sender<'a> {
+    pub record: &'a str,
+    pub line: fn(&str) -> String,
+}
+
+impl Sender<'_> {
+    /// [sessions.open] The original stays in its recipient's queue. A reset
+    /// closes its reply address, and a lost claim keeps its first timestamp.
+    pub(crate) fn unclaimed(
+        self,
+        conn: &SqliteConn,
+        wrapper: &str,
+        now: u64,
+    ) -> Result<Option<InboxMessage>, String> {
+        let Some(original) = first_unclaimed(conn, wrapper, now, 30 * 60)? else {
+            return Ok(None);
+        };
+        if crate::missions::rests(conn, self.record, now)? {
+            return Ok(None);
+        }
+        conn.execute_cached(
+            "DELETE FROM peer_waits WHERE message=?1",
+            &[original.as_str().into()],
+        )?;
+        let id = format!("unclaimed/{original}");
+        let text = (self.line)(&original);
+        // Settlement replaces the outcome. If the response is lost, the
+        // ordinary stale check retires this notice instead of offering it twice.
+        conn.execute_cached(
+            "INSERT INTO session_inbox(id,session,wrapper_session,text,source,state,created,claimed_at,outcome)
+             VALUES(?1,?2,?3,?4,'unclaimed','claimed',?5,?5,?6)",
+            &[id.as_str().into(), self.record.into(), wrapper.into(), text.as_str().into(),
+              now.into(), crate::landings::INBOX_STALE.into()],
+        )?;
+        Ok(Some(InboxMessage::simple(id, text)))
+    }
+}
+
 /// What the daemon authorized before acquiring the delivery lock.
 pub enum Condition {
     Merged(String),

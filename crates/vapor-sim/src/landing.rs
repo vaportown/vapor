@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use vapor_core::landing::{
-    ADVISORY_SECS, Bucket, Check, CommitChecks, Effect, LandingNow, LandingState, Line, LineFate,
-    MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, RECALL_LIMIT, RETRY_SECS, ReviewBlock,
-    judge_lines, next_poll_secs, step, verify_step,
+    ADVISORY_SECS, Bucket, Check, CommitChecks, DRAFT, Effect, HELD, LandingNow, LandingState,
+    Line, LineFate, MAX_AGE_SECS, NotifyKind, Observation, PrState, PrView, RECALL_LIMIT,
+    RETRY_SECS, ReviewBlock, judge_lines, next_poll_secs, step, verify_step,
 };
 use vapor_proto::{LandingPhase, MergeRecall};
 
@@ -556,10 +556,29 @@ pub fn run_landing_seed(seed: u64, faults: LandingFaults) -> LandingReport {
                 }
                 Effect::Notify { key, kind } => {
                     match kind {
-                        NotifyKind::ChecksPassed => {
+                        NotifyKind::ChecksPassed | NotifyKind::Prerequisite => {
                             assert_eq!(forge.state, PrState::Open, "seed {seed}");
-                            assert!(state.required_ready && !state.merge, "seed {seed}");
+                            assert!(
+                                state.required_ready && forge.review.is_none(),
+                                "seed {seed}"
+                            );
                             assert!(!truth_fails && !truth_asks, "seed {seed}");
+                            // [land.commit] A hold takes priority over the draft flag.
+                            if *kind == NotifyKind::Prerequisite {
+                                assert!(forge.hold || (forge.draft && merge), "seed {seed}");
+                                assert_eq!(
+                                    state.detail,
+                                    if forge.hold { HELD } else { DRAFT },
+                                    "seed {seed}"
+                                );
+                                assert_eq!(
+                                    key,
+                                    &format!("prerequisite/{}", forge.sha()),
+                                    "seed {seed}"
+                                );
+                            } else {
+                                assert!(!state.merge && !forge.hold, "seed {seed}");
+                            }
                         }
                         NotifyKind::Merged => {
                             assert_eq!(forge.state, PrState::Merged, "seed {seed}")
@@ -759,6 +778,19 @@ fn ask_for_line(
                         assert_eq!(stored.head_sha, sha, "seed {seed}");
                         assert_eq!(stored.phase, LandingPhase::Checking, "seed {seed}");
                         assert!(stored.required_ready && !stored.merge, "seed {seed}");
+                    }
+                    Some(Line::Prerequisite { sha }) => {
+                        assert_eq!(stored.head_sha, sha, "seed {seed}");
+                        assert_eq!(stored.phase, LandingPhase::Checking, "seed {seed}");
+                        assert!(stored.required_ready, "seed {seed}");
+                        assert!(
+                            stored.detail == HELD || (stored.detail == DRAFT && stored.merge),
+                            "seed {seed}"
+                        );
+                        assert!(
+                            !typed.iter().any(|line| line == *key),
+                            "seed {seed}: duplicate {key}"
+                        );
                     }
                     Some(Line::Failed { sha }) => assert!(
                         stored.head_sha == sha

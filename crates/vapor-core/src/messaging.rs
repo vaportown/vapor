@@ -13,7 +13,7 @@ use vapor_proto::{
 /// Who queues lines for a session, by the first segment of a line's key. Add a
 /// new sender here, and the daemon's test that goes through every line asks
 /// which of them are work and which are notices.
-pub const SENDERS: [&str; 11] = [
+pub const SENDERS: [&str; 12] = [
     "ask",
     crate::landing::MESSAGE_SOURCE,
     "landing-ended",
@@ -24,6 +24,7 @@ pub const SENDERS: [&str; 11] = [
     "msg",
     "reply",
     "shepherd",
+    "unclaimed",
     "work",
 ];
 

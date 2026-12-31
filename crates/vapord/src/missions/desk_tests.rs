@@ -4089,6 +4089,112 @@ fn an_ignored_report_keeps_the_workers_copy_after_the_merge_and_the_log_says_whe
     assert!(!copy.exists());
 }
 
+// [shepherd.disk] A retired worker's ignored test output keeps the checkout too.
+#[test]
+#[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
+fn tidy_rechecks_a_merged_copy_after_the_manager_forgets_the_worker() {
+    let mut bed = Bed::new();
+    let app = repository(&bed);
+    let id = bed.works("Uploads");
+    let session = bed.worker(&id).session.unwrap();
+    let task = bed.stand.state.get_task(&session).unwrap();
+    let copy = PathBuf::from(&task.cwd);
+    let branch = format!("vapor/{id}/w1");
+    std::fs::write(copy.join(".gitignore"), ".test/\n").unwrap();
+    git(&copy, &["add", ".gitignore"]);
+    git(&copy, &["commit", "-qm", "Work"]);
+    bed.finish(&session, "Done.");
+    let end = json!([{"do": "stop", "session": "w1"}]);
+    bed.clients([says("Done.", bed.now() + DAY, end)]);
+    bed.wait(60);
+
+    // A long mission drops ended workers from the manager's bounded list.
+    let db = bed.desk.state.database_path().unwrap();
+    vapor_store::sqlite_ffi::open_raw_for_tests(db)
+        .unwrap()
+        .execute(
+            "UPDATE missions SET manager=json_set(manager,'$.workers',json('[]')) WHERE id=?1",
+            [id.as_str()],
+        )
+        .unwrap();
+    bed.restart();
+    assert!(bed.mission(&id).1.workers.is_empty());
+    bed.desk.tidy(bed.now());
+    assert!(copy.exists(), "unmerged work");
+    git(&app, &["merge", "-q", &branch]);
+    bed.stand.change(&session, |t| t.state = TaskState::Working);
+    bed.desk.tidy(bed.now());
+    assert!(copy.exists(), "the session reopened");
+    bed.stand.change(&session, |t| {
+        t.state = TaskState::Exited;
+        t.facets.remove(FACET);
+    });
+    bed.desk.tidy(bed.now());
+    assert!(
+        copy.exists(),
+        "a matching name alone cannot prove ownership"
+    );
+    bed.stand.change(&session, |t| {
+        t.facets = task.facets.clone();
+        t.facets
+            .insert(vapor_proto::LANDING_FACET.into(), json!({}));
+    });
+    bed.desk.tidy(bed.now());
+    assert!(
+        copy.exists(),
+        "a broken landing cannot become a local merge"
+    );
+    // A path can start in the worker's copy and resolve to the main checkout.
+    let mut elsewhere = copy.clone();
+    for _ in copy.strip_prefix(bed.home.path()).unwrap().components() {
+        elsewhere.push("..");
+    }
+    elsewhere.push("work");
+    assert_eq!(
+        elsewhere.canonicalize().unwrap(),
+        app.canonicalize().unwrap()
+    );
+    bed.stand.change(&session, |t| {
+        t.facets = task.facets.clone();
+        t.cwd = elsewhere.to_string_lossy().into();
+    });
+    bed.desk.tidy(bed.now());
+    assert!(copy.exists(), "the session worked in a different folder");
+    bed.stand.change(&session, |t| t.cwd = task.cwd.clone());
+    let mut retry = task.clone();
+    retry.id = format!("{session}-2");
+    retry.state = TaskState::Failed;
+    let state = &bed.stand.state;
+    bed.stand.tokio.block_on(state.add_session(retry)).unwrap();
+    bed.desk.tidy(bed.now());
+    assert!(copy.exists(), "several possible sessions");
+    assert!(state.hold_tasks().remove(&format!("{session}-2")));
+    let alias = bed.home.path().join("alias");
+    std::os::unix::fs::symlink(&copy, &alias).unwrap();
+    let mut visitor = task.clone();
+    visitor.id = "visitor".into();
+    visitor.facets.clear();
+    visitor.cwd = alias.to_string_lossy().into();
+    visitor.state = TaskState::Working;
+    bed.stand
+        .tokio
+        .block_on(state.add_session(visitor))
+        .unwrap();
+    bed.desk.tidy(bed.now());
+    assert!(copy.exists(), "another session uses a link to the checkout");
+    bed.stand.change("visitor", |t| t.state = TaskState::Exited);
+    let output = copy.join(".test");
+    std::fs::create_dir(&output).unwrap();
+    let report = output.join("only-report");
+    std::fs::write(&report, "keep").unwrap();
+    bed.desk.tidy(bed.now());
+    assert_eq!(std::fs::read_to_string(&report).unwrap(), "keep");
+    std::fs::remove_file(report).unwrap();
+    std::fs::remove_dir(output).unwrap();
+    bed.desk.tidy(bed.now());
+    assert!(!copy.exists(), "a clean, merged copy can go");
+}
+
 // [missions.recover]
 #[test]
 fn a_worker_whose_merged_worktree_is_gone_gets_one_again_for_its_next_work() {

@@ -15,7 +15,11 @@ A check can also end by asking for action. Vapor names it to the session and kee
 
 When you use `--wait` in a Vapor session, the command confirms receipt of the result. If the daemon restarts before confirmation, it sends any pending notification to that session’s inbox. Starting a new conversation clears pending notifications from the previous one. You can still cancel the watch from that session with `vapor land --cancel <url>`.
 
-Vapor stops watching an unmerged pull request after 24 hours, even while it waits for approval. It tells the watching sessions how to restart. Run `vapor land --no-merge <url>` to watch again. After review and approval, use `vapor land --merge <url> --head <reviewed-commit> --base <branch>`.
+When required checks pass on a pull request labeled `hold`, Vapor can tell the watching session what blocks merging. If you requested a merge on a draft, Vapor can report the draft, too. It sends one blocker notice per commit and destination before the first merge attempt. A blocking review takes priority. A checks-only watch can report passing checks separately when the hold clears.
+
+Check the prerequisite in the pull request. For example, if the change depends on a package feed, check who publishes it and whether the feed is live. Passing checks alone cannot answer either question.
+
+After 20 minutes on the same commit, a checks-only watch on a passing draft or held change checks every five minutes once all jobs finish. Joining the watch requests a fresh poll. Vapor stops watching an unmerged pull request after 24 hours, even while it waits for approval. Check the original goal before restarting with `vapor land --no-merge <url>`. After review and approval, use `vapor land --merge <url> --head <reviewed-commit> --base <branch>`.
 
 For GitHub Enterprise, use the full URL to start, upgrade, or cancel a watch. For example, `vapor land --no-merge https://git.example/team/api/pull/7` watches the Enterprise pull request. A number with `--repo team/api` selects GitHub.com. If the same repository and number are already active on another host, Vapor leaves that watch alone. Check `vapor land --list` for the Enterprise host. When the same repository and number appear on multiple hosts, use the full URL to cancel the right watch.
 

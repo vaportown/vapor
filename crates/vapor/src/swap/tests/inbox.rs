@@ -1386,3 +1386,52 @@ fn input_router_detects_new_and_clear_conversation_reset_commands() {
     assert_eq!(router.conversation_resets(ProviderKind::Codex), 3);
     assert_eq!(router.conversation_resets(ProviderKind::Claude), 1);
 }
+
+// [sessions.open] [limit.safe] A stalled paste can leave the prompt looking empty
+// even after the quiet interval. Neither a message nor a switch can take it then.
+#[test]
+fn an_open_paste_keeps_the_editor_until_its_end_marker() {
+    for body in [b"".as_slice(), b"my first line\rmy next line"] {
+        let (client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        for part in [b"\x1b[2".as_slice(), b"00~"] {
+            router.forward_observed(router.input.observe(part));
+        }
+        router.input.typed_long_ago();
+        assert!(ScreenView::read(&client).at_empty_prompt);
+        let send = |bytes| {
+            client
+                .send_turn(bytes, &router, router.input_generation())
+                .unwrap()
+        };
+        assert!(!send(b"queued message"));
+        assert!(!send(b"\r"));
+        assert!(router.has_draft());
+        for provider in [
+            ProviderKind::Claude,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            assert!(!router.can_leave_limit(provider));
+        }
+        // A malformed marker is not the end. Even an interrupt belongs to
+        // the client and cannot by itself release the editor to Vapor.
+        router.forward(b"\x1b[201x");
+        router.forward(b"\x03");
+        assert!(written.text().ends_with("\x03"));
+        assert!(router.has_draft());
+        router.forward(body);
+        for part in [b"\x1b[201".as_slice(), b"~"] {
+            router.forward_observed(router.input.observe(part));
+        }
+        assert_eq!(router.enters(), 0);
+        assert_eq!(router.has_draft(), !body.is_empty());
+        if !body.is_empty() {
+            assert!(!send(b"\r"));
+            router.forward(b"\x15");
+        }
+        assert!(!router.has_draft());
+        assert!(send(b"queued message"));
+        assert_eq!(written.text().matches("queued message").count(), 1);
+    }
+}
