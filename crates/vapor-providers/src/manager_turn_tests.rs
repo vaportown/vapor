@@ -1744,15 +1744,57 @@ fn mission_summary_needs_a_new_answer_after_a_missing_event() {
 fn mission_summary_rejects_a_second_claude_decision() {
     let provider = ProviderKind::Claude;
     let result = &said(provider, ANSWER)[0];
-    for other in [result.as_str(), r#"{"type":"result","#] {
+    for other in [
+        result.as_str(),
+        r#"{"type":"result","#,
+        r#"{"type":"result","is_error":true} trailing"#,
+        r#"{"type":"result","is_error":true,"extra":1e1000}"#,
+        "OK\n  {\"type\":\"result\", broken}",
+    ] {
         let outcome = hear(provider, vec![result.clone(), other.to_owned()]);
-        assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
+        assert!(
+            matches!(outcome, Outcome::Failed(_)),
+            "{other}: {outcome:?}"
+        );
     }
     let single = hear(
         provider,
-        vec!["[notice]".into(), result.clone(), "OK".into()],
+        vec!["[notice]".into(), result.clone(), "[notice] OK".into()],
     );
     assert!(matches!(single, Outcome::Answer(..)), "{single:?}");
+}
+
+// [missions.turn] Discarding actions must not lose the cost of an answer
+// the client already reported, even if the call is then cancelled.
+#[test]
+fn mission_summary_keeps_usage_when_later_output_is_rejected() {
+    let provider = ProviderKind::Claude;
+    let mut receipt: Value = serde_json::from_str(&said(provider, ANSWER)[0]).unwrap();
+    receipt["usage"] = json!({"input_tokens":7, "output_tokens":3});
+    let receipt = format!("{receipt}\n");
+    let half = "x".repeat(LINE / 2);
+    let tokens = Tokens {
+        input: 7,
+        output: 3,
+        ..Tokens::default()
+    };
+    for more in [
+        format!("{half}\n{half}\n"),
+        format!("{half}{half}\n"),
+        "{\"type\":\"result\",\"is_error\":true} trailing\n".into(),
+    ] {
+        let mut call = shell(provider, "cat", Vec::new());
+        call.input = format!("{receipt}{more}");
+        let ran = call.run(PLENTY, &|| false);
+        assert!(matches!(ran.outcome, Some(Outcome::Failed(_))), "{ran:?}");
+        assert_eq!(ran.used.unwrap()[0].1, tokens);
+    }
+    let mut cancelled = Said::default();
+    for line in [&receipt, &half, &half] {
+        cancelled.line(provider, line.as_bytes());
+    }
+    cancelled.finish_claude();
+    assert_eq!(cancelled.used.unwrap()[0].1, tokens);
 }
 
 // [missions.turn] A complete object in a list or next to a broken second

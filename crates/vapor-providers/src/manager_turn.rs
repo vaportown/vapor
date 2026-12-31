@@ -495,8 +495,8 @@ impl Said {
             return;
         }
         if self.part.len() + line.len() > LINE {
+            // The bounded prefix can already contain a usage receipt.
             self.too_long = true;
-            self.part.clear();
             return;
         }
         self.part.extend_from_slice(line);
@@ -508,7 +508,6 @@ impl Said {
     fn finish_claude(&mut self) {
         let buffered = std::mem::take(&mut self.part);
         let mut rest = buffered.as_slice();
-        let mut result = false;
         while !rest.is_empty() {
             let mut values =
                 serde_json::Deserializer::from_slice(rest).into_iter::<serde::de::IgnoredAny>();
@@ -522,15 +521,20 @@ impl Said {
                         .unwrap_or_default();
                     let (line, next) = rest.split_at(end + tail.len());
                     if let Ok(frame) = serde_json::from_slice::<Value>(line) {
+                        self.frame(ProviderKind::Claude, &frame);
                         if frame["type"] == "result" {
-                            if result {
+                            // JSON mode has one final result. Even a second
+                            // object too damaged to decode casts doubt on
+                            // its actions. Keep the first usage receipt.
+                            if next
+                                .split(|&b| b == b'\n')
+                                .any(|after| after.trim_ascii_start().starts_with(b"{"))
+                            {
                                 self.discard_answer();
                                 self.trouble = "Expected one result.".into();
-                                return;
                             }
-                            result = true;
+                            return;
                         }
-                        self.frame(ProviderKind::Claude, &frame);
                     }
                     rest = next;
                 }
@@ -545,12 +549,7 @@ impl Said {
                         rest = &rest[end + 1..];
                     }
                 }
-                Some(Err(_)) => {
-                    // The beginning of a second result is ambiguous too.
-                    self.discard_answer();
-                    return;
-                }
-                None => return,
+                _ => return,
             }
         }
     }
