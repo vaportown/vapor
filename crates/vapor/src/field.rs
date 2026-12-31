@@ -5,8 +5,8 @@
 
 use crate::{VaporClient, shared};
 use std::time::Duration;
-use vapor_field::{HELP, parse, render, verification};
-use vapor_proto::field::{Action, Board, ROUTE, Request};
+use vapor_field::{HELP, board_project, parse, project, render, verification};
+use vapor_proto::field::{Action, Board, ProjectSource, ROUTE, Request};
 use vapor_proto::verification as checks;
 
 pub async fn run(args: &[String]) -> Result<i32, String> {
@@ -41,7 +41,11 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         Action::Read(q) => (q.page, q.suggest),
         _ => (0, false),
     };
-    let body = serde_json::to_vec(&Request { folder, action }).map_err(|e| e.to_string())?;
+    let body = serde_json::to_vec(&Request {
+        folder: folder.clone(),
+        action,
+    })
+    .map_err(|e| e.to_string())?;
     let (status, bytes) =
         shared::send(&client, "POST", ROUTE, Some(&body), Duration::from_secs(20)).await?;
     if status == 404 {
@@ -50,6 +54,11 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
     let text = shared::answer(status, &bytes)?;
     let mut board: Board = serde_json::from_slice(text.as_bytes())
         .map_err(|_| "Vapor could not read the Field reply.")?;
+    if let Some(id) = other_project(&board, &folder) {
+        eprintln!(
+            "Field used the session's starting project. This folder belongs to project {id}."
+        );
+    }
     if json {
         println!("{}", shared::terminal_safe(&text));
     } else {
@@ -62,6 +71,16 @@ pub async fn run(args: &[String]) -> Result<i32, String> {
         );
     }
     Ok(0)
+}
+
+// The daemon chooses the board. Compare the local folder only for the notice.
+fn other_project(board: &Board, folder: &str) -> Option<String> {
+    let selected = board.project.as_ref()?;
+    if selected.source != ProjectSource::SessionStart {
+        return None;
+    }
+    let local = board_project(&project(folder)?, ProjectSource::CurrentFolder);
+    (selected.id != local.id).then_some(local.id)
 }
 
 async fn send_checks(
@@ -87,4 +106,38 @@ async fn send_checks(
     }
     serde_json::from_slice(shared::answer(status, &bytes)?.as_bytes())
         .map_err(|_| "Vapor could not read the Field checks.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    // [field.project]
+    #[test]
+    fn a_session_warns_for_another_clone_but_not_a_linked_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let start = root.path().join("app");
+        let peer = root.path().join("peer");
+        let clone = root.path().join("second/app");
+        fs::create_dir_all(start.join(".git/worktrees/peer")).unwrap();
+        fs::create_dir_all(peer.join("src")).unwrap();
+        fs::create_dir_all(clone.join(".git")).unwrap();
+        fs::write(peer.join(".git"), "gitdir: ../app/.git/worktrees/peer\n").unwrap();
+        fs::write(start.join(".git/worktrees/peer/commondir"), "../..\n").unwrap();
+        let key = project(start.to_str().unwrap()).unwrap();
+        let other = clone.to_str().unwrap();
+        let mut board = Board::default();
+        assert_eq!(other_project(&board, other), None);
+        board.project = Some(board_project(&key, ProjectSource::SessionStart));
+        assert_eq!(
+            other_project(&board, peer.join("src").to_str().unwrap()),
+            None
+        );
+        assert_eq!(other_project(&board, "relative"), None);
+        let id = board_project(&project(other).unwrap(), ProjectSource::CurrentFolder).id;
+        assert_eq!(other_project(&board, other), Some(id));
+        board.project = Some(board_project(&key, ProjectSource::CurrentFolder));
+        assert_eq!(other_project(&board, other), None);
+    }
 }

@@ -188,6 +188,7 @@ impl VaporStore {
                 let read = q.read()?;
                 let page = open()?.field_page(project, read, now(), false)?;
                 return Ok(Board {
+                    project: None,
                     entries: page.entries,
                     more: page.more,
                     chapters: Vec::new(),
