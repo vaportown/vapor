@@ -135,7 +135,9 @@ def replay(vapor, home, env, account, request):
                   host_id=installation, pinned_host=installation,
                   facets={"vapor-exclusive-slot": {"state": "active"}})
     assert request("/v1/accounts", dict(active, readiness="signed_out"))[0] // 100 == 2
-    assert request("/v1/accounts/antigravity:work/hold", {"reason": "pause"})[0] == 404
+    # The retired route can return 404 as soon as it reads the headers.
+    # Send an empty POST so a second write cannot race the closed socket.
+    assert request("/v1/accounts/antigravity:work/hold", method="POST")[0] == 404
     with start("agy") as child:
         hello = read(child.stdout)
         assert not hello["ready"] and hello["issue"] == "providerUnavailable", hello
@@ -197,13 +199,13 @@ def exercise(binaries, home):
             self.sock.settimeout(5)
             self.sock.connect(str(endpoint))
 
-    def request(path, body=None):
+    def request(path, body=None, *, method=None):
         with contextlib.closing(Local("localhost")) as connection:
             # Only this disposable daemon and its synthetic logins exist in home.
             headers = {"Content-Type": "application/json"}
             token = home / ".local/share/vapor/local-token"
             headers["Authorization"] = "Bearer " + token.read_text().strip()
-            connection.request("GET" if body is None else "POST", path,
+            connection.request(method or ("GET" if body is None else "POST"), path,
                                None if body is None else json.dumps(body), headers)
             response = connection.getresponse()
             raw = response.read()

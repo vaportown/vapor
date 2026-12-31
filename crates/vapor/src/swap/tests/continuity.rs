@@ -2914,6 +2914,71 @@ fn the_session_goal_survives_title_changes() {
     assert_eq!(goal(&config), config.initial_prompt);
 }
 
+// [queue.first] [queue.changed] Work can scroll the announcement away
+// while the same count stays above the editor. A new announcement must
+// retire the previous action even if the count didn't move.
+#[test]
+fn a_queued_title_survives_progress_but_not_a_replacement() {
+    use crate::client::question::Link;
+    use vapor_notify::question::{Answer, Input, Value};
+    let (mut pty, _tx, written, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let link = Link::default();
+    let mut questions = question::Questions::default();
+    let mut draw = |above: &str, count: &str| {
+        let screen = format!(
+            "\x1b[2J\x1b[H{above}\n\n• Working (11s • esc to interrupt)\n\n\
+             • Queued follow-up inputs\n  ? {count}\n    ⇧← to answer\n\n\
+             › Ask Codex to do anything\n\n  GPT-6.3 Astra persistent · ~/demo"
+        );
+        pty.draw(screen.replace('\n', "\r\n").as_bytes());
+        pty.last_change = Instant::now().checked_sub(APPROVAL_REDRAW_SETTLE).unwrap();
+        let view = ScreenView::read(&pty);
+        assert!(view.working_question);
+        questions.observe(&link, &mut pty, &view, router.selection());
+        link.shown().0.unwrap()
+    };
+    let first = draw("? Which build?", "1 question");
+    assert_eq!(first.original, "Which build?");
+    assert!(first.input == Input::Reveal);
+    assert!(draw("• Ran the tests", "1 question · 19s") == first);
+    let second = draw("? Which project?", "1 question · 9s");
+    assert_eq!(second.original, "Which project?");
+    assert_ne!(first.id, second.id);
+    link.receive(Answer {
+        id: first.id,
+        value: Value::Reveal,
+        issued_ms: continuous_millis().unwrap(),
+    });
+    assert!(draw("• Ran the tests", "1 question") == second);
+    assert!(written.text().is_empty());
+    let conflict = draw("? Which project?\n\n? Which file?", "1 question");
+    assert_eq!(conflict.original, "1 question waiting in Codex");
+    assert_ne!(conflict.id, second.id);
+    assert!(conflict.input == Input::Reveal);
+    assert!(draw("• Ran the tests", "1 question") == conflict);
+    assert_eq!(
+        draw("• More work", "2 questions").original,
+        "2 questions waiting in Codex"
+    );
+    // [queue.unsure] A wrap can divide a word as well as two words.
+    for text in [
+        "? password=example",
+        "? passwor\n  d=example",
+        "? Which ghp_Samp\n  le1Sample?",
+        "? Use --password\n  example",
+    ] {
+        let hidden = draw(text, "1 question");
+        assert_eq!(hidden.original, "1 question waiting in Codex");
+        assert!(hidden.input == Input::Reveal);
+        assert!(draw("• More work", "1 question") == hidden);
+    }
+    let group = draw("? Which build?\n\n? passwor\n  d=example", "2 questions");
+    assert_eq!(group.original, "2 questions waiting in Codex");
+    assert!(group.input == Input::Reveal);
+}
+
 #[test]
 fn the_first_writer_can_close_while_the_terminal_is_still_busy() {
     let dir = tempfile::tempdir().unwrap();
