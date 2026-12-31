@@ -1061,6 +1061,7 @@ async fn a_mission_at_its_limit_says_until_when() {
     let until = Some(DaemonState::now_secs() + 2 * 24 * 60 * 60);
     let full = json!({"limit": {"full": {"limit": 1_500, "until": until}}});
     let mut listed = Listed {
+        latest: None,
         mission: MissionRecord {
             limit: Some(1_500),
             status_line: "Two tests are left.".into(),
@@ -1608,6 +1609,7 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         updated: 1,
     };
     let mut listed = Listed {
+        latest: None,
         mission,
         manager: "{}".into(),
         log: vec![
@@ -3023,4 +3025,148 @@ async fn scripts_are_verified_on_creation_and_replacement_without_running_them()
     };
     assert!(refused(&ask(&state, "person", &edit).await));
     assert!(!home.path().join("executed").exists());
+}
+
+// [missions.list] Routine scheduled results don't need a model turn to reach the list.
+#[tokio::test]
+async fn mission_summary_reads_the_same_report_with_or_without_log_lines() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "summary").await;
+    let db = state.vapor_store().unwrap();
+    let now = DaemonState::now_secs() + 120;
+    assert_eq!(look(&db, &id, now, None), 1);
+    assert_eq!(look(&db, &id, now, Some(now + 86400)), 1);
+    let add = |author, kind, text: &str| {
+        db.add_to_mission(
+            &id,
+            &NewEntry {
+                author,
+                kind,
+                text: text.into(),
+                session: Some(format!("{id}-w2")),
+                key: None,
+            },
+            now,
+        )
+        .unwrap()
+    };
+    add(Author::Worker, EntryKind::Problem, "First attempt failed.");
+    let seq = add(
+        Author::Worker,
+        EntryKind::Result,
+        "Retry passed.\n  DB_PASSWORD=example-value\tAll files agree.",
+    );
+    for _ in 0..LINES + 1 {
+        add(Author::Vapor, EntryKind::Note, "Kept the worktree.");
+    }
+    let saved = db.mission_record(&id).unwrap().unwrap();
+    let expected = json!({"seq":seq, "at":now, "by":"w2", "kind":"result",
+        "text":"Retry passed. DB_PASSWORD=[redacted] All files agree."});
+    let row = &read(&state, &[], &[])[0];
+    assert_eq!(
+        serde_json::to_value(row).unwrap()["summary"]["latest"],
+        expected
+    );
+    assert_eq!(row.status, "Fine.");
+    for n in [0, 1, 60] {
+        let shown = super::look(&state, Some(id.clone()), n)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(shown.log.len(), n.min(saved.last_line as usize));
+        assert_eq!(shown.mission, saved);
+        assert_eq!(
+            serde_json::to_value(&shown).unwrap()["summary"]["latest"],
+            expected
+        );
+    }
+    let Said::Missions { missions } = ask(&state, "person", &Request::List { all: false }).await
+    else {
+        panic!("no list")
+    };
+    assert!(missions[0].log.is_empty());
+    assert_eq!(
+        serde_json::to_value(&missions[0]).unwrap()["summary"]["latest"],
+        expected
+    );
+    assert_eq!(db.mission_record(&id).unwrap().unwrap(), saved);
+    assert_eq!(look(&db, &id, now + 121, None), 2);
+    assert_eq!(look(&db, &id, now + 121, Some(now + 86400)), 2);
+    let row = &read(&state, &[], &[])[0];
+    assert!(serde_json::to_value(row).unwrap()["summary"]["latest"].is_null());
+}
+
+// [missions.stop] A late report can inform the reader without starting work.
+#[tokio::test]
+async fn mission_summary_preserves_a_report_pause_after_a_late_problem() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "paused").await;
+    pause_for_report(&state, &id);
+    let db = state.vapor_store().unwrap();
+    let saved = db.mission_record(&id).unwrap().unwrap();
+    let at = DaemonState::now_secs();
+    let seq = db
+        .add_to_mission(
+            &id,
+            &NewEntry {
+                author: Author::Vapor,
+                kind: EntryKind::Problem,
+                text: "The check failed.".into(),
+                session: Some(format!("{id}-w1")),
+                key: None,
+            },
+            at,
+        )
+        .unwrap();
+    let row = &read(&state, &[], &[])[0];
+    assert_eq!(row.state, MissionState::Paused);
+    assert_eq!(row.status, saved.status_line);
+    assert!(row.next_check.is_none() && row.report_pause.is_some());
+    assert_eq!(
+        serde_json::to_value(row).unwrap()["summary"]["latest"],
+        json!({"seq":seq, "at":at, "by":"vapor", "kind":"problem", "text":"The check failed."})
+    );
+}
+
+// [missions.list] A session can finish, change missions, or lose its watch
+// between two draws of the same card.
+#[tokio::test]
+async fn mission_summary_uses_only_the_current_missions_live_landing() {
+    use vapor_proto::home::{Place, TurnEnd};
+    use wire::MissionActivity;
+    let (_home, state) = state();
+    let id = new_mission(&state, "landing").await;
+    let (chat, _) = session(&state, "chat", Some((&id, Role::Chat))).await;
+    let mut listed = state
+        .vapor_store()
+        .unwrap()
+        .list_missions(Some(&id), 0)
+        .unwrap()
+        .pop()
+        .unwrap();
+    listed.mission.chat = Some(chat.clone());
+    let mut row = crate::home::read(&state)
+        .sessions
+        .into_iter()
+        .find(|s| s.id == chat)
+        .unwrap();
+    row.place = Place::Rex {
+        group: "missions".into(),
+        tab: "one".into(),
+        order: 0,
+    };
+    row.state = SessionState::Done;
+    row.turn_end = Some(TurnEnd::Landing);
+    let show = |s: &Session| on_the_screen(&listed, std::slice::from_ref(s), &[], str::to_string).0;
+    assert_eq!(show(&row).summary.activity, Some(MissionActivity::Landing));
+    row.state = SessionState::Working;
+    assert_eq!(show(&row).state, MissionState::Working);
+    assert_eq!(show(&row).summary.activity, None);
+    row.state = SessionState::Done;
+    row.mission = Some("other".into());
+    assert_eq!(show(&row).summary.activity, None);
+    row.mission = Some(id);
+    row.place = Place::Nowhere;
+    assert_eq!(show(&row).summary.activity, None);
 }

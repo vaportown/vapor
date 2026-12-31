@@ -454,7 +454,14 @@ impl Said {
             && self.part.len() < LINE;
         match serde_json::from_slice(&self.part) {
             Ok(frame) => self.frame(provider, &frame),
-            Err(_) if more => return,
+            Err(error) if more && error.is_eof() => return,
+            // A diagnostic could itself be an unfinished object. Start
+            // over at this line only when it cannot continue that object.
+            Err(error) if !error.is_eof() && self.part.len() > line.len() => {
+                self.part.clear();
+                self.line(provider, line);
+                return;
+            }
             Err(_) => {}
         }
         self.part.clear();
@@ -471,9 +478,24 @@ impl Said {
                     _ => text(&frame["result"]),
                 };
             }
+            // [missions.turn] Completion belongs to one answer. A new or
+            // interrupted turn cannot authorize the previous turn's actions.
+            (
+                ProviderKind::Codex,
+                Some(event @ ("thread.started" | "turn.started" | "turn.failed")),
+                _,
+            ) => {
+                self.done = false;
+                self.message.clear();
+                // A limit may arrive as a separate error before turn.failed.
+                if event != "turn.failed" {
+                    self.trouble.clear();
+                }
+            }
             (ProviderKind::Codex, Some("item.completed"), _)
                 if frame["item"]["type"] == "agent_message" =>
             {
+                self.done = false;
                 self.message = text(&frame["item"]["text"]);
             }
             (ProviderKind::Codex, Some("turn.completed"), _) => {
@@ -541,6 +563,13 @@ fn answer(message: &str) -> Result<(ManagerAnswer, Secs), String> {
     let (Some(from), Some(to)) = (message.find('{'), message.rfind('}')) else {
         return Err("It gave no answer".into());
     };
+    // Wrapped prose and code fences are fine, but never pull one action
+    // object out of a list or the middle of a truncated second answer.
+    let prefix = &message[..from];
+    let suffix = &message[to + 1..];
+    if prefix.contains(['}', '[', ']']) || suffix.contains(['{', '[', ']']) {
+        return Err("Give one JSON object as the answer.".into());
+    }
     let object = message.get(from..=to).unwrap_or_default();
     let answer: ManagerAnswer = serde_json::from_str(object)
         .map_err(|e| format!("The answer doesn't have the right shape: {e}"))?;

@@ -11,6 +11,7 @@ use vapor_proto::home::{
     MissionFuel, MissionState, Model, ModelRow, Need, NeedKind, Now, Outlook, Place, PullState,
     Recent, Reply, Rex, Role, Room, Secs, Session, SessionState, Target, Window,
 };
+use vapor_proto::missions::{EntryKind, MissionActivity, MissionReport};
 use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
 /// Thursday, 24 December 2026, 3:20pm UTC.
@@ -973,12 +974,34 @@ fn missions() -> Vec<Mission> {
                 checks: None,
                 auto_stop: None,
                 failed: false,
+                summary: Default::default(),
                 report_pause: None,
             }
         })
         .collect();
     missions[1].models = vec![Family::Opus, Family::Sol];
-    missions[2].every = Some(DAY);
+    // A morning run finished before the next manager turn.
+    let issues = &mut missions[2];
+    issues.every = Some(DAY);
+    issues.summary.activity = Some(MissionActivity::Scheduled);
+    issues.summary.latest = Some(MissionReport {
+        seq: 3,
+        by: "w1".into(),
+        kind: EntryKind::Result,
+        at: issues.updated,
+        text: issues.status.clone(),
+    });
+    issues.status = "Six issues need a reply this morning.".into();
+    issues.log[0].by = "w1".into();
+    issues.log.insert(
+        1,
+        entry(
+            issues.updated - 15 * MINUTE,
+            LogKind::Result,
+            "Manager",
+            &issues.status,
+        ),
+    );
     // This one is close to its limit.
     let packages = &mut missions[3];
     (packages.every, packages.limit) = (Some(7 * DAY), Some(300));

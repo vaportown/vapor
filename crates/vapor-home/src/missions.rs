@@ -20,6 +20,8 @@ use vapor_proto::home::{
     Secs, Session, SessionState,
 };
 
+use vapor_proto::missions::{EntryKind, MissionActivity, MissionReport};
+
 /// From this width on, the log in the list says who wrote each line.
 const ROOMY: u16 = 52;
 /// A longer line is hard to read.
@@ -124,20 +126,11 @@ impl Action {
     const fn of(mission: &Mission) -> &'static [Self] {
         match mission.state {
             MissionState::Archived => &[Self::Open, Self::Set(MissionAct::Reopen)],
-            MissionState::Paused => &[
+            _ if !active(mission) => &[
                 Self::Open,
                 Self::Set(MissionAct::Resume),
                 Self::Set(MissionAct::Archive),
             ],
-            MissionState::Done | MissionState::NeedsYou
-                if mission.auto_stop.is_some() && mission.next_check.is_none() =>
-            {
-                &[
-                    Self::Open,
-                    Self::Set(MissionAct::Resume),
-                    Self::Set(MissionAct::Archive),
-                ]
-            }
             _ => &[
                 Self::Open,
                 Self::Set(MissionAct::Pause),
@@ -208,10 +201,12 @@ fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
 }
 
 const fn active(mission: &Mission) -> bool {
-    !matches!(mission.state, MissionState::Paused | MissionState::Archived)
-        && !(matches!(mission.state, MissionState::Done | MissionState::NeedsYou)
-            && mission.auto_stop.is_some()
-            && mission.next_check.is_none())
+    match mission.state {
+        MissionState::Paused | MissionState::Archived => false,
+        MissionState::Done => mission.next_check.is_some(),
+        MissionState::NeedsYou if mission.auto_stop.is_some() => mission.next_check.is_some(),
+        _ => true,
+    }
 }
 
 pub(crate) fn any_active(home: &Home) -> bool {
@@ -387,6 +382,14 @@ fn report_pause(mission: &Mission, now: Secs) -> Option<ReportPause> {
     })
 }
 
+pub fn activity_label(activity: MissionActivity) -> &'static str {
+    match activity {
+        MissionActivity::Landing => "landing",
+        MissionActivity::Blocked => "blocked",
+        MissionActivity::Scheduled => "scheduled",
+    }
+}
+
 /// What it does, or when Vapor looks at it again, and shorter words for a narrow row.
 fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
     let time = |at| match at <= cx.now {
@@ -422,10 +425,24 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
         (MissionState::Done, _) if !active(mission) => {
             dim("brief complete".into()).or(5, "complete")
         }
-        (MissionState::Done, _) => dim("done".into()),
-        (MissionState::Resting, _) => mission
-            .next_check
-            .map_or_else(Token::none, |at| dim(time(at))),
+        (MissionState::Done, _) => dim("done, still checking".into()).or(5, "checking"),
+        (MissionState::Resting, _) => {
+            let Some(at) = mission.next_check.map(time) else {
+                return Token::none();
+            };
+            match mission.summary.activity {
+                Some(activity) => {
+                    let label = activity_label(activity);
+                    let short = if activity == MissionActivity::Scheduled {
+                        at.as_str()
+                    } else {
+                        label
+                    };
+                    dim(format!("{label} {at}")).or(5, short)
+                }
+                None => dim(at),
+            }
+        }
     }
 }
 
@@ -535,7 +552,7 @@ fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
 /// before adding the next check or the comparison bar.
 fn update(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     let width = cx.width.saturating_sub(2);
-    let mut words = list_status(mission);
+    let mut words = list_status(mission, cx.now);
     if words.is_empty() {
         words = mission.every.map(every).unwrap_or_else(|| models(mission));
     }
@@ -764,14 +781,76 @@ fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
         .collect()
 }
 
+/// A turn can finish after a report arrived without having seen it.
+pub const STATUS_WITHOUT_REPORT: &str = "Status without this report";
+
+/// [missions.list] Keep the source and the time attached to a report,
+/// including when a later note pushes it past the visible log.
+pub fn report_heading(report: &MissionReport, now: Secs) -> String {
+    let kind = if report.kind == EntryKind::Problem {
+        "problem"
+    } else {
+        "result"
+    };
+    format!(
+        "{} {kind} #{} · {}",
+        report.by,
+        report.seq,
+        age(now, report.at)
+    )
+}
+
+fn report_lines(mission: &Mission, width: usize, now: Secs) -> Vec<Line> {
+    let Some(report) = &mission.summary.latest else {
+        return Vec::new();
+    };
+    let tone = if report.kind == EntryKind::Problem {
+        Tone::Caution
+    } else {
+        Tone::Dim
+    };
+    let mut lines = vec![under(vec![Piece::new(
+        tone,
+        cut(&report_heading(report, now), width),
+    )])];
+    lines.extend(tiles::prose(&report.text, width, 3, Tone::Text));
+    if !mission.status.is_empty() {
+        lines.push(under(vec![Piece::new(Tone::Dim, STATUS_WITHOUT_REPORT)]));
+    }
+    lines
+}
+
 /// [missions.stop] A receiving mission can verify a repair after the
 /// manager's final line. Keep the dated report in the details.
-fn list_status(mission: &Mission) -> String {
+fn list_status(mission: &Mission, now: Secs) -> String {
     if mission.state == MissionState::Done
         && !active(mission)
         && let Some(counts) = mission.findings.first()
     {
         return one_line(&counts.text);
+    }
+    let show_update = matches!(mission.state, MissionState::Resting | MissionState::Working)
+        || (mission.state == MissionState::Paused
+            && mission.report_pause.is_some()
+            && !mission.failed);
+    if show_update && let Some(report) = &mission.summary.latest {
+        // A result cannot override a failed required check.
+        if let Some(checks) = &mission.checks
+            && checks.problem.is_some()
+        {
+            return one_line(&checks.summary());
+        }
+        let problem = if report.kind == EntryKind::Problem {
+            " problem"
+        } else {
+            ""
+        };
+        return format!(
+            "{}{problem} {} · {}",
+            report.by,
+            age(now, report.at),
+            one_line(&report.text)
+        );
     }
     status(mission)
 }
@@ -982,7 +1061,7 @@ impl Missions {
             let words = if more && !cx.tiles {
                 String::new()
             } else {
-                list_status(mission)
+                list_status(mission, cx.now)
             };
             let below = below(mission, scale, &words, cx, more);
             lines.extend(Some(below).filter(|row| !more || !row.left.is_empty()));
@@ -1017,7 +1096,8 @@ impl Missions {
         } else {
             (mission.status.as_str(), brief)
         };
-        let mut lines = tiles::prose(status, width, usize::MAX, Tone::Text);
+        let mut lines = report_lines(mission, width, cx.now);
+        lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty() || !mission.findings.is_empty();
@@ -1552,6 +1632,7 @@ impl Part for Missions {
             lines.extend(brief);
             lines.push(Line::blank());
         }
+        lines.extend(report_lines(mission, width, cx.now));
         let status = tiles::prose(&mission.status, width, usize::MAX, Tone::Text);
         if !status.is_empty() {
             lines.extend(status);

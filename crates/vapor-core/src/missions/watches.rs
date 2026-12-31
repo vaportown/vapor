@@ -90,6 +90,12 @@ pub struct Observation {
 }
 
 impl State {
+    /// A single blocked objective does not stop independent work.
+    pub(super) fn all_blocked(&self) -> bool {
+        let mut open = self.objectives.values().filter(|o| o.open()).peekable();
+        open.peek().is_some() && open.all(|o| o.state == "blocked")
+    }
+
     /// [missions.stop] Recheck the rule before each read and at commit.
     /// A timeout or expiry is evaluated locally, without a final poll.
     pub fn accepts_sample(&self, key: &str, now: Secs) -> bool {

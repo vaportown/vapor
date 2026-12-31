@@ -10,8 +10,8 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 use vapor_core::missions::{
-    Count, Doing, Folder, MAX_ACTIONS, Manager, Question, Seen, Stage, Why, Worker, for_a_model,
-    grouped, may_hire,
+    Count, Doing, Folder, HEADLINE, MAX_ACTIONS, Manager, Question, Seen, Stage, Why, Worker,
+    for_a_model, grouped, may_hire,
 };
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::home::{
@@ -610,7 +610,7 @@ Your answer is one JSON object and nothing else:
 
 {{"status": "The parser is merged. One worker fixes two screen tests.", "next_check": "{example}", "done": false, "totals": {{"p0": 0, "p1": 0}}, "actions": []}}
 
-- `status` is one line for the person. Give the verified outcome, remaining blocker, and next action or wake. Record routine updates here without asking a question.
+- Start `status` with the verified outcome, any blocker, and the next action. Keep that summary within {HEADLINE} characters on one line. Vapor shows the next check separately. Use the rest of a final report for details. Record routine updates without asking a question.
 - `next_check` is when to look again if nothing happens before, from 5 minutes to {longest} from now. You wake for results from workers you assign, failures, 20 minutes of worker silence, and messages from the person or another mission. So choose a late time while workers work.
 - `done` is true when the brief is met and you checked it. {done_line}
 - `totals` counts distinct P0 and P1 findings in the whole report, including assigned, deferred, and verified findings. Count from the evidence, including this turn, even if you need more turns to record them all. Use zero when there are none. Vapor checks both totals against the saved records before completion.

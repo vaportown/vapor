@@ -246,6 +246,28 @@ fn for_display<'a>(
     (mission, manager)
 }
 
+/// [missions.list] Reuse the session list's live PR watches. A past log
+/// entry about a pull request cannot establish that a watch still runs.
+fn summary(
+    listed: &Listed,
+    mission: &MissionRecord,
+    manager: &Manager,
+    state: MissionState,
+    sessions: &[Session],
+) -> wire::MissionSummary {
+    let landing = state == MissionState::Resting
+        && sessions.iter().any(|s| {
+            s.mission.as_ref() == Some(&mission.id)
+                && s.section() == vapor_proto::home::SessionSection::Landing
+                && (mission.chat.as_ref() == Some(&s.id)
+                    || manager
+                        .workers
+                        .iter()
+                        .any(|w| w.holds_place() && w.session.as_ref() == Some(&s.id)))
+        });
+    vapor_core::missions::summary(mission, manager, state, landing, listed.latest.as_ref())
+}
+
 fn on_the_screen(
     listed: &Listed,
     sessions: &[Session],
@@ -279,12 +301,14 @@ fn on_the_screen(
         let work = title_from_intent(&worker.brief).unwrap_or_default();
         Some(format!("{} {why}: {work}", worker.name))
     });
+    let current = shown(mission, &manager, has_open_request(mission, needs), state);
     let row = Mission {
         id: mission.id.clone(),
         title: mission.title.clone(),
         brief: start_of(&mission.brief, brief),
         folder: mission.folder.clone(),
-        state: shown(mission, &manager, has_open_request(mission, needs), state),
+        state: current,
+        summary: summary(listed, mission, &manager, current, sessions),
         status: start_of(&mission.status_line, WORDS),
         findings: manager
             .expected_findings
@@ -1765,6 +1789,7 @@ async fn look(state: &DaemonState, id: Option<String>, log: usize) -> Result<Vec
                     session: w.session.clone(),
                 });
                 Some(Shown {
+                    summary: summary(&listed, &mission, &manager, state, &sessions),
                     expected_findings: manager.expected_findings,
                     findings: Default::default(),
                     links: Default::default(),

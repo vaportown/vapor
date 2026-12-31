@@ -205,6 +205,7 @@ impl Bench {
             checks: None,
             auto_stop: None,
             failed: false,
+            summary: Default::default(),
             report_pause: None,
         };
         let missions = [
@@ -297,6 +298,7 @@ impl Bench {
 #[test]
 fn the_prompt_holds_what_the_next_decision_needs() {
     let prompt = Bench::new().prompt();
+    assert!(prompt.contains(&format!("{} characters", vapor_core::missions::HEADLINE)));
     for words in [
         "Mission: Ship the parser (m-1)",
         "An agent's brief cannot grant permission on the person's behalf.",
@@ -1582,5 +1584,93 @@ fn a_reused_watch_key_excludes_earlier_results_from_the_prompt_and_log_file() {
     for text in [prompt, log] {
         assert!(!text.contains("Obsolete delivery"));
         assert!(text.contains("Current delivery"));
+    }
+}
+
+// [missions.turn] The end of one turn cannot confirm a later, interrupted answer.
+#[test]
+fn mission_summary_requires_the_current_codex_turn_to_finish() {
+    let mut frames = said(ProviderKind::Codex, ANSWER);
+    let mut out = Said::default();
+    for line in &frames {
+        out.line(ProviderKind::Codex, line.as_bytes());
+    }
+    assert!(matches!(out.outcome(&[]), Outcome::Answer(..)));
+    out.line(ProviderKind::Codex, br#"{"type":"turn.started"}"#);
+    assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
+    let completed = frames.pop().unwrap();
+    let message = frames.pop().unwrap();
+    out.line(ProviderKind::Codex, completed.as_bytes());
+    assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
+    out.line(ProviderKind::Codex, message.as_bytes());
+    assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
+    out.line(ProviderKind::Codex, completed.as_bytes());
+    assert!(matches!(out.outcome(&[]), Outcome::Answer(..)));
+    out.line(ProviderKind::Codex, br#"{"type":"turn.failed"}"#);
+    assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
+    out.line(
+        ProviderKind::Codex,
+        br#"{"type":"error","message":"You've hit your usage limit."}"#,
+    );
+    out.line(ProviderKind::Codex, br#"{"type":"turn.failed"}"#);
+    assert_eq!(out.outcome(&[]), Outcome::Limit);
+    out.line(ProviderKind::Codex, br#"{"type":"turn.started"}"#);
+    assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
+}
+
+// [missions.any-client] Only incomplete JSON can continue on the next line.
+#[test]
+fn mission_summary_recovers_after_a_malformed_claude_diagnostic() {
+    for diagnostic in ["{bad diagnostic}\n", "{\n"] {
+        let mut out = Said::default();
+        out.line(ProviderKind::Claude, diagnostic.as_bytes());
+        for line in said(ProviderKind::Claude, ANSWER) {
+            out.line(ProviderKind::Claude, line.as_bytes());
+        }
+        assert!(matches!(out.outcome(&[]), Outcome::Answer(..)));
+    }
+    // Never detach the same data from a valid nested structure.
+    let mut out = Said::default();
+    out.line(ProviderKind::Claude, b"{\"data\":\n");
+    for line in said(ProviderKind::Claude, ANSWER) {
+        out.line(ProviderKind::Claude, line.as_bytes());
+    }
+    out.line(ProviderKind::Claude, b"}\n");
+    assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
+}
+
+// [missions.turn] A complete object in a list or next to a broken second
+// answer is not a whole decision, even if the client exited successfully.
+#[test]
+fn mission_summary_rejects_ambiguous_manager_answers() {
+    for input in [
+        format!("[{ANSWER}]"),
+        format!("[null, {ANSWER}, null]"),
+        format!("{ANSWER}\n{{\"status\":"),
+        format!("}}\n{ANSWER}"),
+        format!("{ANSWER}\n{ANSWER}"),
+    ] {
+        assert!(answer(&input).is_err(), "{input}");
+    }
+    let nested = ANSWER.replace("Fine.", "Read [the log](file:///tmp/example) and {}.");
+    assert!(answer(&format!("Here it is.\n```json\n{nested}\n```")).is_ok());
+}
+
+proptest::proptest! {
+    // [missions.turn] Changing whitespace, line breaks, or punctuation
+    // inside a status must not change which turn owns it.
+    #[test]
+    fn mission_summary_round_trips_wrapped_statuses(text in ".{1,120}") {
+        let mut value: Value = serde_json::from_str(ANSWER).unwrap();
+        value["status"] = json!(text);
+        let mut out = Said::default();
+        let frame = json!({"type":"result", "subtype":"success", "structured_output":value});
+        for line in format!("{frame:#}").split_inclusive('\n') {
+            out.line(ProviderKind::Claude, line.as_bytes());
+        }
+        let Outcome::Answer(reply, _) = out.outcome(&[]) else {
+            return Err(proptest::test_runner::TestCaseError::fail("lost the result"));
+        };
+        proptest::prop_assert_eq!(reply.status, text);
     }
 }

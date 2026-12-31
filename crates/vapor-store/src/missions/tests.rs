@@ -4666,3 +4666,59 @@ fn editing_another_field_cannot_rebind_a_watch_after_a_downgrade() {
         .unwrap();
     assert_eq!(scope(), "/moved");
 }
+
+// [missions.list] Sequence, not a wall clock or the length of a log page,
+// identifies a new report. Never carry an old answer across an edited brief.
+#[test]
+fn mission_summary_stops_at_a_changed_brief_and_does_not_replay_reports() {
+    let db = store();
+    let id = start(&db, "reports").id;
+    let fetch = || {
+        db.list_missions(Some(&id), 0)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .latest
+    };
+    let mut report = line(Author::Worker, EntryKind::Result, "First report.");
+    report.session = Some(format!("{id}-w1"));
+    report.key = Some("first".into());
+    let first = db.add_to_mission(&id, &report, NOW).unwrap();
+    assert_eq!(fetch().unwrap().seq, first);
+    db.edit_mission(
+        &id,
+        &Edit {
+            brief: Some("A different assignment.".into()),
+            ..Default::default()
+        },
+        Author::Person,
+        None,
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(fetch(), None);
+    assert_eq!(db.add_to_mission(&id, &report, NOW + 1).unwrap(), first);
+    assert_eq!(fetch(), None);
+    let next = line(Author::Worker, EntryKind::Problem, "Missing files.");
+    let seq = db.add_to_mission(&id, &next, NOW - 1).unwrap();
+    let visible = fetch().unwrap();
+    assert_eq!((visible.seq, visible.kind), (seq, EntryKind::Problem));
+    // A gap can conceal a change of brief. Don't show even a readable
+    // result until Vapor can inspect the whole unread range.
+    let write = |kind: &str| {
+        db.write_missions(|conn| {
+            conn.execute(
+                "UPDATE mission_log SET kind=?1 WHERE mission_id=?2 AND seq=?3",
+                &[kind.into(), id.as_str().into(), first.into()],
+            )
+        })
+        .unwrap()
+    };
+    write("future");
+    assert_eq!(fetch(), None);
+    write("result");
+    assert_eq!(fetch(), Some(visible));
+    db.set_mission(HOST, &id, MissionAct::Archive, NOW + 2)
+        .unwrap();
+    assert_eq!(fetch(), None);
+}

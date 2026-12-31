@@ -225,6 +225,24 @@ The Vapor screen lists your missions. First comes what needs you, then what work
 
 Scroll **Missions** to see more missions without moving **Sessions**. Each card shows what the mission does or when Vapor checks it next. The second row shows the latest update and fuel use.
 
+A mission can meet its brief and keep checking. Look for the next check before deciding to archive it. A completed mission with no next check has stopped. A pause at report time can leave work unfinished.
+
+While a mission waits, **landing** means an idle session has a live pull request watch. **Blocked** means every unfinished objective is blocked. A scheduled time tells you when Vapor checks again. A question or work in progress takes priority.
+
+A worker can finish between manager turns. The list shows the latest result or points to a problem in the log. Open the mission to compare the report with the manager’s summary. A report describes what happened at that point. It cannot mark the brief complete or restart a paused mission.
+
+The manager has 240 characters for a routine headline. The log keeps up to 2,000 characters of a longer update, even when the headline stays the same. Use `vapor mission show ID --log 20` to read past a cut-off headline.
+
+Use `--summary` to read across missions. In JSON it includes a short `headline` and leaves out briefs, worker assignments and the full findings. Omit `--summary` for the full records. Add `--all` to include archives.
+
+```sh
+vapor mission list --summary
+vapor mission list --all --summary --json
+vapor mission show ID --log 20 --json
+```
+
+Replace `ID` with the mission ID. Check `status` for scheduling and `state` for what is happening. The optional `summary.activity` explains a wait. When `summary.latest` is present, its `seq`, `at`, `by`, and `kind` identify the log entry. Its `text` gives a short excerpt or a reference. A newer report can replace it. It disappears when the manager reads it. Requesting fewer log lines leaves the summary unchanged.
+
 The three letters name the repository. The bar compares [what your active missions used](#see-what-a-mission-used) in the last seven days, and the one that used the most fills it. `118f` stands for 118 fuel. A single active mission has nothing to compare with, so its row shows the number alone. From 80% of [its limit](#see-what-a-mission-used) on, the row says how much of the limit the mission has used.
 
 Tap a mission or select it with the arrow keys and press Enter to read its brief, workers, and latest log entries. The details fill the pane below 92 columns, replace the grids at 92 through 218 columns, and open in the middle from 219 columns. Choose **Open chat** to talk to the manager. You can also choose **Pause**, **Check now**, or **Archive**. Press Esc to return to the list.

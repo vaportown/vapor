@@ -1041,9 +1041,69 @@ pub enum Reply {
     },
 }
 
+/// [missions.list] The list shows new activity without changing the saved status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MissionSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<MissionActivity>,
+    /// The latest report the manager hasn't read, independent of the log page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<MissionReport>,
+}
+
+// As with Home's live session rows, a newer daemon can describe activity
+// this client can't show. Drop just that hint. Scheduling stays strict.
+impl<'de> Deserialize<'de> for MissionSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let serde_json::Value::Object(mut fields) = serde_json::Value::deserialize(d)? else {
+            return Ok(Self::default());
+        };
+        let activity = fields
+            .remove("activity")
+            .and_then(|v| serde_json::from_value(v).ok());
+        let latest = fields
+            .remove("latest")
+            .and_then(|v| serde_json::from_value::<MissionReport>(v).ok())
+            .filter(|r| {
+                matches!(r.kind, EntryKind::Result | EntryKind::Problem)
+                    && r.seq != 0
+                    && !r.text.trim().is_empty()
+                    && !r.by.trim().is_empty()
+            });
+        Ok(Self { activity, latest })
+    }
+}
+
+impl MissionSummary {
+    pub fn is_empty(&self) -> bool {
+        self.activity.is_none() && self.latest.is_none()
+    }
+}
+
+/// What the mission waits for between turns. The scheduler only uses [`Status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionActivity {
+    Landing,
+    Blocked,
+    Scheduled,
+}
+
+/// A redacted excerpt. The sequence number points to the full log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionReport {
+    pub seq: u64,
+    pub at: Secs,
+    pub by: String,
+    pub kind: EntryKind,
+    pub text: String,
+}
+
 /// A mission as the commands print it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shown {
+    #[serde(default, skip_serializing_if = "MissionSummary::is_empty")]
+    pub summary: MissionSummary,
     /// Earlier counts that exceed the saved records, even after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_findings: Option<FindingTotals>,

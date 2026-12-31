@@ -38,8 +38,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family, MissionState, ModelRow, Secs, SessionState};
 use vapor_proto::missions::{
-    ANSWER, Act, Author, AutoStop, Entry, EntryKind, Limit, ManagerAnswer, MissionRecord,
-    NO_ANSWER, Status,
+    ANSWER, Act, Author, AutoStop, Entry, EntryKind, Limit, ManagerAnswer, MissionActivity,
+    MissionRecord, MissionReport, MissionSummary, NO_ANSWER, Status,
 };
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, MessageDeliveryMode};
@@ -89,7 +89,8 @@ const MAX_BRIEF: usize = 20_000;
 const MAX_TOLD: usize = 8_000;
 /// How much of a worker's last answer goes into the log. A turn gets all of it in a file.
 const RESULT: usize = 2_000;
-const HEADLINE: usize = 240;
+/// Maximum characters in a routine mission update, including the ellipsis.
+pub const HEADLINE: usize = 240;
 /// Ended workers that stay in the record.
 const REMEMBERED: usize = 12;
 /// This many pending entries call for a review even if none asks for one.
@@ -1157,6 +1158,71 @@ pub fn finished_with_sessions(
             matches!(w.stage, Stage::Open | Stage::Ended { closing: false, .. })
                 && w.session.as_deref().is_some_and(busy)
         })
+}
+
+/// [missions.list] Preserve the manager's answer and cursor. A worker's
+/// update can arrive in the same second or while an earlier turn runs.
+pub fn summary(
+    mission: &MissionRecord,
+    manager: &Manager,
+    state: MissionState,
+    landing: bool,
+    report: Option<&Entry>,
+) -> MissionSummary {
+    let activity = if state != MissionState::Resting {
+        None
+    } else if landing {
+        Some(MissionActivity::Landing)
+    } else if manager.watches.all_blocked()
+        && !manager
+            .workers
+            .iter()
+            .any(|worker| stop::worker_busy(worker, None))
+    {
+        Some(MissionActivity::Blocked)
+    } else if mission.run_at.is_some() && mission.run_at == mission.check_at {
+        Some(MissionActivity::Scheduled)
+    } else {
+        None
+    };
+    let accepts_reports = mission.status == Status::Active
+        || (state == MissionState::Paused
+            && manager
+                .plan
+                .reported_deadline(manager.wake.reported_at, manager.wake.observed_at.is_some())
+                .is_some());
+    let latest = report
+        .filter(|e| accepts_reports && !manager.has_read(mission, e))
+        .and_then(|e| {
+            // Use the same redaction as the log before collapsing line breaks.
+            // A problem can contain diagnostics that belong only in the log.
+            let text = match e.kind {
+                EntryKind::Problem if e.author == Author::Worker => {
+                    format!("See log entry {}.", e.seq)
+                }
+                EntryKind::Result | EntryKind::Problem => {
+                    head(&redact_secrets(&one_line(&for_a_model(e))), HEADLINE)
+                }
+                _ => return None,
+            };
+            let by = match e.author {
+                Author::Worker => e
+                    .by(&mission.id)
+                    .strip_prefix('w')
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .map_or_else(|| "worker".into(), |n| format!("w{n}")),
+                Author::Vapor => "vapor".into(),
+                _ => return None,
+            };
+            (!text.is_empty()).then_some(MissionReport {
+                seq: e.seq,
+                at: e.at,
+                kind: e.kind,
+                by,
+                text,
+            })
+        });
+    MissionSummary { activity, latest }
 }
 
 /// What the list shows. `asked` says whether a question of this mission is open.
@@ -2747,13 +2813,16 @@ impl<'a> Work<'a> {
         let mut status = redact_secrets(&one_line(&answer.status));
         // A worker can delay the notice past a restart. Save the final result
         // with the mission so the notice and the log have the same words.
-        if answer.done && mission.auto_stop.is_some() {
+        let final_report = answer.done && mission.auto_stop.is_some();
+        if final_report {
             if status.len() > Entry::MAX_BYTES {
                 status.truncate(status.floor_char_boundary(Entry::MAX_BYTES - '…'.len_utf8()));
                 status.push('…');
             }
         } else {
-            status = head(&status, HEADLINE);
+            // The screen only has room for a headline. Keep the same
+            // amount of detail in the log as for a worker's answer.
+            status = head(&status, RESULT);
         }
         if status.is_empty() {
             return Err("The status is empty.".into());
@@ -2791,12 +2860,19 @@ impl<'a> Work<'a> {
         // partial batch and ask for the missing records before auto-stop.
         let missing = self.step.manager.reconcile(answer);
         let recount = held.is_none() && missing.is_some();
-        let status = held.map(str::to_owned).or(missing).unwrap_or(status);
+        let note = held.map(str::to_owned).or(missing).unwrap_or(status);
         self.step.done = answer.done && held.is_none() && !recount;
         let blocked = self.block_unverified_completion();
         if !blocked {
-            if status != mission.status_line {
-                self.line(Author::Manager, EntryKind::Note, status.clone(), None);
+            let status = if final_report {
+                note.clone()
+            } else {
+                head(&note, HEADLINE)
+            };
+            // Equal headlines don't imply equal conclusions. Only skip
+            // an update when the saved line contains the entire note.
+            if note != mission.status_line {
+                self.line(Author::Manager, EntryKind::Note, note, None);
             }
             self.step.status_line = status;
         }

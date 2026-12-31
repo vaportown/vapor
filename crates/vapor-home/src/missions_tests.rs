@@ -83,6 +83,7 @@ fn mission(id: &str, title: &str, state: MissionState) -> Mission {
         checks: None,
         auto_stop: None,
         failed: false,
+        summary: Default::default(),
         report_pause: None,
     }
 }
@@ -2265,4 +2266,134 @@ fn a_team_policy_preserves_inspection_and_stopping_without_restarting_work() {
         "{shown}"
     );
     assert_eq!(part.action, Action::Open);
+}
+
+// [missions.list] Results inform the row without replacing the manager's report or controls.
+#[test]
+fn mission_summary_tracks_the_latest_report_in_both_layouts() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Resting);
+    row.status = "Try again tomorrow.".into();
+    row.next_check = Some(NOW + 3_600);
+    let mut data = serde_json::to_value(&row).unwrap();
+    data["summary"] = serde_json::json!({
+        "activity": "landing",
+        "latest":{"by":"w1", "kind":"result", "seq":5, "at":NOW - 60, "text":"Uploaded the guide."}
+    });
+    home.missions.push(serde_json::from_value(data).unwrap());
+    for width in [40, 60, 80] {
+        for tiles in [false, true] {
+            let pane = Cx {
+                tiles,
+                ..tall(width, 40)
+            };
+            let part = Missions::default();
+            let lines = if tiles {
+                part.tile("docs", &home, &pane)
+            } else {
+                part.lines(&home, &pane)
+            };
+            let screen = text(&lines);
+            assert!(
+                screen.contains("landing") && screen.contains("Uploaded"),
+                "{screen}"
+            );
+            assert!(
+                screen.contains("w1 1m") && !screen.contains("tomorrow"),
+                "{screen}"
+            );
+        }
+        let preview = text(&Missions::default().preview("docs", &home, &beside(width, 50)));
+        assert!(
+            preview.contains("Uploaded")
+                && preview.contains("Status without this report")
+                && preview.contains("tomorrow")
+                && preview.contains("#5"),
+            "{preview}"
+        );
+    }
+    for state in [
+        MissionState::NeedsYou,
+        MissionState::WaitingForUsage { until: None },
+        MissionState::Paused,
+    ] {
+        home.missions[0].state = state;
+        let screen = draw(&Missions::default(), &home, 80);
+        assert!(
+            screen.contains("tomorrow") && !screen.contains("Uploaded"),
+            "{screen}"
+        );
+    }
+    home.missions[0].state = MissionState::Resting;
+    home.missions[0].checks = Some(vapor_proto::missions::Checks {
+        required: vec![vapor_proto::verification::Requirement {
+            id: "upload".into(),
+            digest: "a".repeat(64),
+        }],
+        problem: Some("Replay failed.".into()),
+    });
+    let screen = draw(&Missions::default(), &home, 80);
+    assert!(
+        screen.contains("Replay failed") && !screen.contains("Uploaded"),
+        "{screen}"
+    );
+    home.missions[0] = row;
+    home.missions[0].state = MissionState::Done;
+    for width in [40, 60, 80] {
+        let screen = draw(&Missions::default(), &home, width);
+        assert!(screen.contains("checking"), "{screen}");
+    }
+    // Older records can lack a stop policy. The next check, if any,
+    // tells us whether the daemon still plans to run.
+    home.missions[0].next_check = None;
+    assert!(!any_active(&home));
+    assert!(heading(&home, 80).contains("1 complete"));
+    let screen = draw(&Missions::default(), &home, 80);
+    assert!(
+        screen.contains("complete") && !screen.contains("checking"),
+        "{screen}"
+    );
+    assert!(!Action::of(&home.missions[0]).contains(&Action::Set(MissionAct::CheckNow)));
+}
+
+// [missions.list] [screen.tap] The report never becomes a command.
+// After a reorder or a manager acknowledgement, taps still name the mission.
+#[test]
+fn mission_summary_follows_the_row_through_a_reorder_and_acknowledgement() {
+    for width in [40, 60, 80] {
+        let mut home = Home::empty();
+        let mut docs = mission("docs", "Docs", MissionState::Resting);
+        docs.next_check = Some(NOW + 300);
+        docs.summary.latest = Some(MissionReport {
+            by: "w1".into(),
+            at: NOW,
+            kind: EntryKind::Result,
+            seq: 4,
+            text: "Uploaded.".into(),
+        });
+        home.missions.push(docs);
+        let pane = tall(width, 40);
+        let mut part = Missions::default();
+        let rows = part.lines(&home, &pane);
+        let update = rows
+            .iter()
+            .find(|row| row.text().contains("Uploaded"))
+            .unwrap();
+        let tap = update.tap.clone().unwrap();
+        assert_eq!(tap, Tap("mission docs".into()));
+        home.missions
+            .push(mission("build", "Build", MissionState::Working));
+        home.missions[0].summary.latest = None;
+        home.missions[0].status = "Verified the upload.".into();
+        part.changed(&home, &pane);
+        assert_eq!(part.tap(&tap, &home, &pane), Did::Done);
+        assert_eq!(part.chosen(), Some("docs"));
+        let screen = draw(&part, &home, width);
+        assert!(
+            screen.contains("Verified") && !screen.contains("Uploaded."),
+            "{screen}"
+        );
+        press_in(&mut part, &home, &pane, &[Code::Esc]);
+        assert_eq!(part.chosen(), Some("docs"));
+    }
 }

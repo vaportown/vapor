@@ -168,6 +168,8 @@ pub struct OtherManager {
 /// A mission, as the screen and the commands show it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
+    /// Candidate for the list, even when the caller requests no log.
+    pub latest: Option<Entry>,
     pub mission: MissionRecord,
     /// See [`Managed::manager`].
     pub manager: String,
@@ -381,8 +383,16 @@ pub fn checking_result(mission: &mut MissionRecord, checking: bool) {
 
 /// Leave the record and its read position intact for a version that understands them.
 fn listed_record(conn: &SqliteConn, row: &SqlRow) -> Result<MissionRecord, String> {
+    checked_record(conn, row).map(|(record, _)| record)
+}
+
+/// A missing or unreadable entry could be a change of brief. Only
+/// promote a report if this version understands the whole unread range.
+fn checked_record(conn: &SqliteConn, row: &SqlRow) -> Result<(MissionRecord, bool), String> {
     let (mut mission, problem) = inspect(conn, row)?;
-    checking_result(&mut mission, row.get_i64(24) != 0);
+    let checking = row.get_i64(24) != 0;
+    let readable = !checking && problem.is_none();
+    checking_result(&mut mission, checking);
     if let Some(why) = problem {
         mission.done = false;
         mission.status_line = why;
@@ -394,7 +404,7 @@ fn listed_record(conn: &SqliteConn, row: &SqlRow) -> Result<MissionRecord, Strin
                 .push_str(" This mission is paused until Vapor can read it.");
         }
     }
-    Ok(mission)
+    Ok((mission, readable))
 }
 
 fn entry(row: &SqlRow) -> Entry {
@@ -489,6 +499,31 @@ fn started_by(conn: &SqliteConn, request_id: &str) -> Result<Option<MissionRecor
 fn stored_status(conn: &SqliteConn, id: &str) -> Result<Option<String>, String> {
     let rows = conn.query_cached("SELECT status FROM missions WHERE id=?1", &[id.into()])?;
     Ok(rows.first().map(|row| row.get_string(0)))
+}
+
+/// [missions.list] Read one candidate from the same snapshot as the mission.
+/// A new brief, an edit, or a pause report ends the previous run's updates.
+/// Ordinary notes can outnumber the lines on the screen.
+fn latest_report(conn: &SqliteConn, mission: &MissionRecord) -> Result<Option<Entry>, String> {
+    if mission.status == Status::Archived || mission.read_to >= mission.last_line {
+        return Ok(None);
+    }
+    let rows = conn.query_cached(
+        "SELECT seq,at,author,kind,text,session_id,NULL FROM mission_log
+         WHERE mission_id=?1 AND seq>?2 AND seq<=?3 AND (
+            kind='brief' OR (kind='decision' AND author IN ('person','chat') AND request_id IS NULL)
+            OR (author IN ('worker','vapor') AND kind IN ('result','problem')))
+         ORDER BY seq DESC LIMIT 1",
+        &[
+            mission.id.as_str().into(),
+            mission.read_to.into(),
+            mission.last_line.into(),
+        ],
+    )?;
+    Ok(rows.first().map(entry).filter(|e| {
+        matches!(e.kind, EntryKind::Result | EntryKind::Problem)
+            && !(e.author == Author::Vapor && e.kind == EntryKind::Result && e.session.is_none())
+    }))
 }
 
 /// The newest entries through a given line, in the order they were written.
@@ -1705,8 +1740,13 @@ impl VaporStore {
                 )?
                 .iter()
                 .map(|row| {
-                    let mission = listed_record(conn, row)?;
+                    let (mission, readable) = checked_record(conn, row)?;
                     Ok(Listed {
+                        latest: if readable {
+                            latest_report(conn, &mission)?
+                        } else {
+                            None
+                        },
                         log: entries(conn, &mission.id, mission.last_line, lines)?,
                         manager: manager_text(row, 19).to_owned(),
                         mission,
@@ -1725,6 +1765,7 @@ impl VaporStore {
                         .first()
                     {
                         listed.push(Listed {
+                            latest: None,
                             mission: listed_record(conn, row)?,
                             manager: manager_text(row, 19).into(),
                             log: Vec::new(),
@@ -1784,6 +1825,7 @@ impl VaporStore {
                 mission.done = !stale;
             }
             Ok(Some(Listed {
+                latest: None,
                 mission,
                 manager: manager_text(row, 19).to_owned(),
                 log: Vec::new(),

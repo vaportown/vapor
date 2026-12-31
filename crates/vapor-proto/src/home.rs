@@ -1253,6 +1253,11 @@ pub struct Mission {
     pub brief: String,
     pub folder: String,
     pub state: MissionState,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::missions::MissionSummary::is_empty"
+    )]
+    pub summary: crate::missions::MissionSummary,
     /// The manager's latest line on how the work is going.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub status: String,

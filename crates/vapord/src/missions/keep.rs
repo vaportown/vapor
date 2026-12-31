@@ -475,7 +475,8 @@ pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Cop
         "You are {name}, a worker of the Vapor mission \"{title}\". Do the work below and \
          nothing else. {place}\n\n\
          When you are done, or can't go on, write what you did, how you checked it, and what is \
-         left into the mission's log. The manager reads it and decides what happens next:\n\n\
+         left into the mission's log. Put the outcome and any blocker in the first {limit} \
+         characters. The manager reads the entry and decides what happens next.\n\n\
          \x20   vapor mission log --result \"TEXT\"\n\
          \x20   vapor mission log --problem \"TEXT\"\n\n\
          Put a long report into a file, name the file in the log, and say there what matters in \
@@ -488,6 +489,7 @@ pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Cop
          work first. Report a blocker with --problem, including evidence, attempted fixes, \
          unresolved effects, and the safest next step. Do not wait here for a reply.\n\n\
          {checks}Your work:\n\n{brief}",
+        limit = vapor_core::missions::HEADLINE,
         checks = crate::home::missions::check_hint(mission),
         name = worker.name,
         title = mission.title,
@@ -513,6 +515,7 @@ fn a_worker_routes_blockers_to_its_manager() {
     }))
     .unwrap();
     let text = prompt(&mission, &worker, None);
+    assert!(text.contains(&format!("{} characters", vapor_core::missions::HEADLINE)));
     assert!(text.contains("vapor mission log --problem"));
     assert!(text.contains("Leave questions to the manager"));
     assert!(!text.contains("vapor ask"));
