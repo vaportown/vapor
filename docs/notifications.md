@@ -16,9 +16,11 @@ Vapor puts the question below the client in the pane that asked it. This works w
 2. Choose an answer with the arrow keys, or type your own words where **Other…** is offered. A draft in the client stays as it is.
 3. Press Enter to send the answer, or Esc to return to the client without answering.
 
-You can click an answer instead if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
+You can click an answer if the client uses the mouse. **Later** folds the question to one row and puts it behind the others under **Needs you**. When no question waits, Ctrl+Q goes to the client again.
 
-Click **Expand** or press Ctrl+Q and then F6 to read a request before you decide. The answers move above the text. Use the arrow keys, Page Up, Page Down, or the wheel to read. You can also click **Next** or **Prev**. If you skip part of a long request, Vapor takes you to the first unread line before it accepts an answer. Esc folds the request. Press Esc again to return to the client.
+Click **Expand** or press Ctrl+Q and then F6 to read a request before you decide. If you see **Show all**, that also opens the full request. Use the arrow keys, Page Up, Page Down, or the wheel to read. You can also click **Next** or **Prev**.
+
+The answers move above the text. To reach them, press Up on the first page or Down on the last. If you skip part of a long request, Vapor takes you to the first unread line before it accepts an answer. Esc folds the request. Press Esc again to return to the client.
 
 When you review a mission rename, compare the saved title with the proposed title. An older saved title can end in an ellipsis. If the current brief still starts with those words, Vapor shows the full first line separately.
 

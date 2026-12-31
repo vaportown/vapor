@@ -698,8 +698,7 @@ final class DesktopTests: XCTestCase {
         XCTAssertFalse(shows("SESSIONS"), engine.plainTextLines().joined(separator: "\n"))
     }
 
-    // [sessions.chapters] Read an agent's answer through the same PTY and canvas as the menu bar.
-    func testAgentMarkdownReachesTheCanvas() throws {
+    private func withHiddenScreen(_ role: String, _ check: (TerminalCanvasView, GhosttyTerminalEngine) throws -> Void) throws {
         guard let binary = ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_TERMINAL"], !binary.isEmpty else {
             throw XCTSkip("Set VAPOR_MAC_TEST_TERMINAL with scripts/desktop-fixture.py.")
         }
@@ -712,7 +711,7 @@ final class DesktopTests: XCTestCase {
         let grid = engine.currentGeometry
         let session = try PTYSession(
             executablePath: binary, arguments: ["--exact", "the_program_in_the_terminal", "--nocapture"],
-            environment: ["VAPOR_HOME_TEST_ROLE": "markdown", "HOME": home.path,
+            environment: ["VAPOR_HOME_TEST_ROLE": role, "HOME": home.path,
                           "VAPOR_HOME_TEST_SAVED": home.appendingPathComponent("screen").path],
             workingDirectory: home.path, cols: grid.cols, rows: grid.rows,
             widthPx: UInt16(clamping: grid.cellWidthPx * UInt32(grid.cols)),
@@ -723,6 +722,34 @@ final class DesktopTests: XCTestCase {
         engine.onWritePTY = { [weak session] in session?.write($0) }
         canvas.onWriteInput = session.write
         session.start()
+        try check(canvas, engine)
+        XCTAssertFalse(window.isVisible)
+    }
+
+    // [queue.show-all] [screen.guard] Use the same arrow events as the window and menu bar.
+    func testUpReachesTheAnswersAboveALongRequest() throws {
+        try withHiddenScreen("long-request") { canvas, engine in
+            let arrows: NSEvent.ModifierFlags = [.function, .numericPad]
+            awaitText("Show all", in: engine)
+            canvas.keyDown(with: try key("\u{f701}", code: 0x7d, in: canvas, modifiers: arrows))
+            awaitText("↵ show all", in: engine)
+            // Give the newly focused row its 400 ms before pressing Return.
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            canvas.keyDown(with: try key("\r", code: 36, in: canvas, modifiers: []))
+            awaitText("▸   Read this line.", in: engine)
+            canvas.keyDown(with: try key("\u{f700}", code: 0x7e, in: canvas, modifiers: arrows))
+            awaitText("▸   Allow once", in: engine)
+            canvas.keyDown(with: try key("\u{f701}", code: 0x7d, in: canvas, modifiers: arrows))
+            awaitText("▸   Read this line.", in: engine)
+        }
+    }
+
+    // [sessions.chapters] Read an agent's answer through the same PTY and canvas as the menu bar.
+    func testAgentMarkdownReachesTheCanvas() throws {
+        try withHiddenScreen("markdown", checkMarkdown)
+    }
+
+    private func checkMarkdown(_ canvas: TerminalCanvasView, _ engine: GhosttyTerminalEngine) throws {
         awaitText("Release", in: engine)
         // [screen.guard] The session row must stay put for 400 ms before it accepts a click.
         RunLoop.current.run(until: Date().addingTimeInterval(0.5))
@@ -736,7 +763,6 @@ final class DesktopTests: XCTestCase {
         awaitText("Latest answer", in: engine)
         awaitText("#412", in: engine)
         try display(canvas)
-        XCTAssertFalse(window.isVisible)
         let answer = engine.plainTextLines().joined(separator: "\n")
         XCTAssertTrue(answer.contains("upload lock"))
         for syntax in ["## Done", "**", "`upload lock`", "[#412]", "https://github.com"] {

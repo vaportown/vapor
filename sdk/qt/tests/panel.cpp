@@ -6,6 +6,7 @@
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QTemporaryDir>
 #include <QtTest>
 
@@ -34,6 +35,12 @@ class PanelTest : public QObject {
     void click(const QString &name) {
         QTRY_VERIFY(button(name) && button(name)->isEnabled());
         button(name)->click();
+    }
+    void arrow(Qt::Key key, QWidget *to, Qt::KeyboardModifiers modifiers = {}) {
+        auto from = panel->focusWidget();
+        QVERIFY(from && to);
+        QTest::keyClick(from, key, modifiers);
+        QCOMPARE(panel->focusWidget(), to);
     }
     void open(int width = 340) {
         panel = std::make_unique<Vapor::AgentPanel>(nullptr, program);
@@ -114,6 +121,45 @@ private slots:
         editor->setPlainText(QString(130 * 1024, 'a'));
         QVERIFY(!button("Review")->isEnabled());
     }
+    void readerArrows_data() { review_data(); }
+    // [screen.widths]
+    void readerArrows() {
+        QFETCH(int, width);
+        open(width);
+        const auto question = QString("Which take should I keep?\n").repeated(80);
+        editor->setPlainText(question);
+        click("Review");
+        QTRY_VERIFY(preview->hasFocus());
+        auto scroll = preview->verticalScrollBar();
+        QVERIFY(scroll->maximum() > 0);
+        arrow(Qt::Key_Down, preview);
+        QVERIFY(scroll->value() > 0);
+        arrow(Qt::Key_Up, preview);
+        QCOMPARE(scroll->value(), 0);
+        arrow(Qt::Key_Up, preview);
+        scroll->setValue(scroll->maximum());
+        arrow(Qt::Key_Down, preview, Qt::ShiftModifier);
+        scroll->setValue(scroll->maximum());
+        arrow(Qt::Key_Down, button("Back"));
+        arrow(Qt::Key_Down, button("Back"));
+        arrow(Qt::Key_Up, preview);
+        QCOMPARE(scroll->value(), scroll->maximum());
+        arrow(Qt::Key_Down, button("Back"), Qt::KeypadModifier);
+        arrow(Qt::Key_Right, button("Send"));
+        arrow(Qt::Key_Up, preview);
+        QCOMPARE(events(), QByteArray("check codex\n"));
+
+        click("Send");
+        QTRY_VERIFY(button("Edit question"));
+        QCOMPARE(scroll->maximum(), 0);
+        arrow(Qt::Key_Up, preview);
+        arrow(Qt::Key_Down, button("Edit question"));
+        arrow(Qt::Key_Up, preview);
+        QVERIFY(button("Copy reply"));
+        click("Edit question");
+        QCOMPARE(editor->toPlainText(), question);
+        arrow(Qt::Key_Down, editor);
+    }
     void setup() {
         mode("offline");
         open(288);
@@ -177,6 +223,9 @@ private slots:
             click("Review");
             click("Send");
             QTRY_COMPARE(events().count("What should I cut to?"), i);
+            arrow(Qt::Key_Down, button("Cancel"));
+            arrow(Qt::Key_Up, preview);
+            QCOMPARE(events().count("cancelled"), i - 1);
             if (i == 1) click("Cancel");
             if (i == 2) panel->setContext("Scene 4");
             if (i == 3) panel.reset();

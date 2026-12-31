@@ -11,7 +11,7 @@
 
 pub mod below;
 
-use crate::controls::ChoiceRows;
+use crate::controls::{ChoiceRows, PageFocus, page_key};
 use crate::cursor::{Field, Typed};
 use crate::dictation::{Dictation, End, Taps};
 use crate::fit::{self, Token};
@@ -84,9 +84,8 @@ pub struct Queue {
     neutral: Option<(String, String)>,
     /// The ticked answers of each version of an item.
     ticked: HashMap<(String, String), Vec<usize>>,
-    /// The person reads the item by itself. This is the row with the highlight, or the number
-    /// of rows for the answers, and the width that gave these rows.
-    page: Option<(usize, u16)>,
+    /// The person reads the item by itself.
+    page: Option<PageFocus>,
     /// The rows of a request that were in view while the person read it by itself. Another
     /// version of it has other words, and another width has other rows.
     read: HashMap<String, HashSet<usize>>,
@@ -131,7 +130,7 @@ struct Place {
     version: (String, String),
     from: String,
     choice: Option<Choice>,
-    page: Option<(usize, u16)>,
+    page: Option<PageFocus>,
     writing: bool,
     open: bool,
 }
@@ -249,11 +248,6 @@ pub fn key(need: &Need) -> String {
 /// Names the rows of a request at this width.
 fn rows(need: &Need, cx: &Cx) -> String {
     format!("{} {}", key(need), cx.width)
-}
-
-fn page_key(key: &str) -> Option<(&str, usize)> {
-    let (rows, first) = key.rsplit_once('/')?;
-    Some((rows, first.parse().ok()?))
 }
 
 /// Whether the rows with this name belong to the item. Each page of a long request has a name
@@ -1236,12 +1230,7 @@ impl Queue {
 
     /// Where the person reads. Another width has other rows, so they start again.
     fn reads(&self, shown: &Shown<'_>, cx: &Cx) -> Option<usize> {
-        let (row, width) = self.page?;
-        Some(if width == cx.width {
-            row.min(shown.text.len())
-        } else {
-            0
-        })
+        Some(self.page?.row(cx.width, shown.text.len()))
     }
 
     /// The current open item when it shows an inline text field.
@@ -1280,13 +1269,26 @@ impl Queue {
         let need = shown.need;
         let sends = self.hears(need) && self.voice.sends();
         // Show all can hide a draft. Keep it for the reader without taking its arrows.
-        if sends || self.edits(shown) || !self.can_choose(shown, cx) {
+        if sends || self.edits(shown) {
             return None;
+        }
+        let enters = !self.can_choose(shown, cx);
+        if enters {
+            // Enter from below only if the request already has a default. Keep
+            // an explicit choice, a draft, or a request with no selection.
+            let first = self.reads(shown, cx) == Some(0) && code == Code::Up;
+            if !first || self.on.is_some() || shown.on.is_none() || need.reply == Reply::Text {
+                return None;
+            }
         }
         let lines = pills(need, &shown.choices, shown.on, self.ticks(need), cx);
         let rows = ChoiceRows::new(&lines);
         // A text-only reply has a field in place of its first pill.
-        let tap = rows.tap(rows.step(code)?);
+        let tap = if enters {
+            rows.bottom_left()?
+        } else {
+            rows.tap(rows.step(code)?)
+        };
         let mut choices = shown.choices.iter().copied();
         choices.find(|choice| target(*choice, need) == tap.0)
     }
@@ -1324,7 +1326,7 @@ impl Queue {
 
     fn send(&mut self, shown: &Shown<'_>, given: Given, home: &Home, cx: &Cx) -> Did {
         if let Some(row) = self.unread(shown, cx) {
-            self.page = Some((row, cx.width));
+            self.page = Some(PageFocus::Row(row, cx.width));
             return Did::And(Then::Say("Read these rows first.".into()));
         }
         let need = shown.need;
@@ -1388,7 +1390,14 @@ impl Queue {
                     on: None,
                 };
                 let fits = all.height(home, cx) <= usize::from(cx.rows);
-                self.page = Some((if fits { shown.text.len() } else { 0 }, cx.width));
+                self.page = Some(if fits {
+                    PageFocus::Above {
+                        row: 0,
+                        width: cx.width,
+                    }
+                } else {
+                    PageFocus::Row(0, cx.width)
+                });
                 // Someone who has words in the field comes back to them.
                 self.on = self.writing.then_some(Choice::Write);
             }
@@ -1829,7 +1838,7 @@ impl Part for Queue {
                         .or(1, format!("{all} lines")),
                 ],
                 right: vec![
-                    dim("↑↓ page").or(2, ""),
+                    dim("↑↓ pages and choices").or(1, "↑↓ move").or(2, ""),
                     dim("Esc back").or(3, "Back").tap("Esc"),
                 ],
             };
@@ -2099,9 +2108,11 @@ impl Part for Queue {
             && let Some(choice) = self.arrow(&shown, key.code, cx)
         {
             self.on = Some(choice);
-            return Did::Done;
+            if chooses {
+                return Did::Done;
+            }
         }
-        match (key.code, self.reads(&shown, cx)) {
+        match (key.code, self.page) {
             // The loop holds back Enter alone while an item is new, so no other key may do this.
             (Code::Enter, _) if chooses && !key.shift => return self.act(&shown, home, cx),
             (Code::Tab, _) if chooses && key.shift => (self.on, self.writing) = to(before),
@@ -2110,15 +2121,10 @@ impl Part for Queue {
                 (self.on, self.writing) = to(shown.on.map_or(0, |on| on + 1));
             }
             (Code::Enter | Code::Tab | Code::Left | Code::Right, _) => {}
-            (Code::Up | Code::PageUp, Some(row)) => {
-                let page = self.page_size(&shown, cx);
-                let before = row.saturating_sub(1) / page * page;
-                self.page = Some((before, cx.width));
-            }
-            (Code::Down | Code::PageDown, Some(row)) => {
-                let page = self.page_size(&shown, cx);
-                let next = ((row / page + 1) * page).min(shown.text.len());
-                self.page = Some((next, cx.width));
+            (Code::Up | Code::PageUp | Code::Down | Code::PageDown, Some(at)) if !key.shift => {
+                let down = matches!(key.code, Code::Down | Code::PageDown);
+                self.page =
+                    Some(at.step(down, cx.width, shown.text.len(), self.page_size(&shown, cx)));
             }
             (Code::Esc, Some(_)) => (self.page, self.on) = (None, None),
             (Code::Esc, None) if self.open => self.open = false,
@@ -2198,9 +2204,7 @@ impl Part for Queue {
             if !self.is_at(need) {
                 self.stand(index, home, cx);
             }
-            if self.page.is_some() {
-                self.page = Some((shown.text.len(), cx.width));
-            }
+            self.page = self.page.map(|page| page.above(cx.width));
             self.on = Some(shown.choices[on]);
             // A tap opens the field, and only Enter sends what is in it.
             self.writing = shown.choices[on] == Choice::Write;
@@ -2250,10 +2254,7 @@ impl Part for Queue {
                 if !self.is_at(need) {
                     self.stand(index, home, cx);
                 }
-                if self.page.is_some() {
-                    let cx = under(cx);
-                    self.page = Some((self.shown(need, home, &cx).text.len(), cx.width));
-                }
+                self.page = self.page.map(|page| page.above(drawn.width));
                 self.on = Some(Choice::Write);
                 self.writing = true;
                 return Did::Done;
@@ -2367,18 +2368,32 @@ impl Part for Queue {
         self.open || self.page.is_some() || self.finished().is_some()
     }
 
+    fn anchor_choices(&mut self, visible: Range<usize>, cx: &Cx) -> bool {
+        let Some(page) = &mut self.page else {
+            return false;
+        };
+        let width = under(cx).width;
+        let row = match *page {
+            PageFocus::Above { row, width: w } if w == width && visible.contains(&row) => row,
+            _ => visible.start,
+        };
+        *page = PageFocus::Above { row, width };
+        true
+    }
+
     fn resume_page(&mut self, key: &str, nth: usize, down: bool, cx: &Cx) -> bool {
         let (Some(page), Some((_, first))) = (&mut self.page, page_key(key)) else {
             return false;
         };
         let edge = first + nth;
-        let next = if down {
+        let row = if down {
             edge + 1
         } else {
             edge.saturating_sub(1)
         };
-        *page = (next, under(cx).width);
-        true
+        *page = PageFocus::Row(row, under(cx).width);
+        // At the top, let the same Up continue from the first row into the choices.
+        down || edge != 0
     }
 
     fn was_in_view(&mut self, key: &str, nth: usize) {

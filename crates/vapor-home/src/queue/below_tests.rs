@@ -899,10 +899,10 @@ fn a_line_count_never_hides_the_key_to_read_a_request() {
 // [queue.person-answers]
 #[test]
 fn page_down_reaches_the_end_even_in_the_smallest_split() {
-    for cols in [22, 32, 40, 60, 80] {
+    for cols in [20, 22, 32, 40, 60, 80] {
         for rows in [8, 9, 10, 12, 16] {
             let mut ask = permission();
-            ask.detail = Some((1..=24).map(|i| format!("Row {i:02}\n")).collect());
+            ask.detail = Some((1..=24).map(|i| format!("Row {i:02} 終\n")).collect());
             let mut pane = Pane::new(cols, rows, vec![ask]);
             assert!(pane.types(CTRL_Q).is_empty());
             assert!(pane.types(F6).is_empty());
@@ -910,14 +910,14 @@ fn page_down_reaches_the_end_even_in_the_smallest_split() {
             for _ in 0..48 {
                 let text = pane.text();
                 seen.push_str(&text);
-                if text.contains("Row 24") {
+                if text.contains("Row 24 終") {
                     break;
                 }
                 assert!(pane.types("\x1b[6~").is_empty());
             }
             for i in 1..=24 {
                 assert!(
-                    seen.contains(&format!("Row {i:02}")),
+                    seen.contains(&format!("Row {i:02} 終")),
                     "{cols}x{rows} {i}\n{}",
                     pane.text()
                 );
@@ -1980,6 +1980,25 @@ fn ticks_stay_with_the_words_beside_them() {
     pane.types(" ");
     pane.set(Vec::new());
     assert!(!pane.below.busy());
+}
+
+// [queue.show-all] [queue.person-answers]
+#[test]
+fn up_from_the_first_page_reaches_the_choices_below_a_session() {
+    for cols in [40, 60, 80] {
+        for open in ["\r", F6] {
+            let mut question = store();
+            question.text = "Which store?\n".repeat(60);
+            let mut pane = Pane::new(cols, 24, vec![question]);
+            assert_eq!(pane.types(CTRL_Q), []);
+            assert_eq!(pane.types(open), []);
+            assert!(pane.text().contains("Which store?"), "{}", pane.text());
+            assert_eq!(pane.types("\x1b[A"), []);
+            assert!(pane.text().contains("▸   Redis"), "{}", pane.text());
+            assert_eq!(pane.types(DOWN), []);
+            assert!(pane.text().contains("▸   Which store?"), "{}", pane.text());
+        }
+    }
 }
 
 // [queue.first]

@@ -979,7 +979,12 @@ impl Below {
             self.place(false);
             return None;
         }
-        if plain && free && self.turns_page(key.code, &cx) {
+        if plain
+            && free
+            && self
+                .targets
+                .resume_page(&self.frame, Which::Queue, key.code, &mut self.queue, &cx)
+        {
             self.place(false);
             return None;
         }
@@ -1048,23 +1053,6 @@ impl Below {
         let hides = free && self.frame.rows[at].cut.hides();
         let sees = !self.lost && self.targets.is_out();
         !hides && (writes || sees) && self.targets.steady(ms)
-    }
-
-    /// The wheel left the highlight behind. The arrows go on from what is in view.
-    fn turns_page(&mut self, code: Code, cx: &Cx) -> bool {
-        let down = matches!(code, Code::Down | Code::PageDown);
-        let moves = down || matches!(code, Code::Up | Code::PageUp);
-        if !moves || self.frame.pages.is_none() || self.frame.target().is_some() {
-            return false;
-        }
-        let queue = &mut self.queue;
-        let mut rows = self.targets.visible(Which::Queue);
-        let resume = |(name, nth)| queue.resume_page(name, nth, down, cx);
-        if down {
-            rows.rev().any(resume)
-        } else {
-            rows.any(resume)
-        }
     }
 
     fn paste(&mut self, text: &str, ms: u64) {
@@ -1322,10 +1310,12 @@ impl Queue {
                 (self.on, self.page) = (Some(Choice::Write), None);
                 (self.writing, self.behind) = (true, true);
                 let shown = self.shown(need, home, cx);
-                // The field of a long question stands at its end.
+                // The field of an expanded question stands above its text.
                 let long = !shown.choices.contains(&Choice::Write);
-                let end = shown.text.len();
-                self.page = long.then_some((end, cx.width));
+                self.page = long.then_some(super::PageFocus::Above {
+                    row: 0,
+                    width: cx.width,
+                });
             }
         }
     }
