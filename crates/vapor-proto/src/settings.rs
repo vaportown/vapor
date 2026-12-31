@@ -173,7 +173,7 @@ impl Setting {
                 "After one idle minute in a background Rex pane. Done shows the same reply from the saved conversation."
             }
             Self::Shepherd => {
-                "Checks health and GitHub PRs every 2h. A low-effort agent uses gh for your PRs."
+                "Checks health and GitHub PRs every 2h. Removes merged worktrees after 7 days. A low-effort agent uses gh for your PRs."
             }
             Self::RenewSignIns => {
                 "For Claude, with Vapor Browser. Signs in again before a sign-in ends."

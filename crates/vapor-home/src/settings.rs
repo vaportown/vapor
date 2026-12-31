@@ -486,7 +486,8 @@ impl List {
         for (n, item) in self.items.iter().enumerate() {
             let space = match n.cmp(&values) {
                 Less => look == Look::Whole,
-                Equal => n > 0,
+                // In compact setup give this gap to the worktree notice.
+                Equal => n > 0 && !(self.setup && look == Look::Short),
                 Greater => airy,
             };
             if space {
@@ -556,7 +557,9 @@ impl Item {
     /// that Enter opens it.
     pub fn foot(&self, short: bool, cx: &Cx) -> Foot {
         let says = if short && !self.must && !self.says.is_empty() {
-            &self.says
+            self.says.as_str()
+        } else if self.what == What::Switch(Setting::Shepherd) && !self.must {
+            halves(&self.more).1
         } else {
             &self.more
         };
@@ -674,7 +677,17 @@ impl Item {
         let room = width.saturating_sub(beside.unwrap_or(under)).min(MOST);
         let name = self.name(width.saturating_sub(self.indent()));
         let key = self.what.name();
-        let says = self.says(room, look);
+        let mut says = self.says(room, look);
+        // The cleanup notice stays beside the switch even when the other
+        // details move to the footer. A tap on it toggles the same setting.
+        if self.what == What::Switch(Setting::Shepherd) && !self.must {
+            let (cleanup, _) = halves(&self.more);
+            says.extend(
+                sentence(cleanup, room)
+                    .into_iter()
+                    .map(|line| vec![Piece::new(Tone::Dim, line)]),
+            );
+        }
         let mut lines = rows_of(key, (self.indent(), name), says, beside, under);
         for line in &mut lines {
             line.tap = Some(Tap(key.into()));
