@@ -26,7 +26,7 @@ use vapor_providers::agy_login::{
 };
 use vapor_providers::browser::{BrowserTransport, HttpBrowserClient};
 use vapor_providers::claude_reset::{resolve_browser_token, resolve_browser_url};
-use vapor_providers::onboarding::{Addition, prepare_add_in};
+use vapor_providers::onboarding::{Addition, prepare_add};
 use vapor_store::locks::Mutex as StdMutex;
 use vapor_store::notifications::{Step, Write, fresh_id};
 
@@ -290,17 +290,19 @@ impl DaemonState {
         ledger: &mut PoolLedger,
         account: &mut AccountRecord,
         allocate: bool,
+        claude: Option<&vapor_proto::ClaudeAdd>,
     ) -> io::Result<(Addition, bool)> {
         use crate::agy_login::{activate, registered, registrations};
 
         let ordinary = |ledger: &mut PoolLedger, row: &mut AccountRecord| {
             let addition = if allocate {
-                prepare_add_in(
+                prepare_add(
                     ledger,
                     row,
                     Some(self.host_id()),
                     self.clients_home().as_deref(),
-                )
+                    claude,
+                )?
             } else {
                 Addition::New { promoted: None }
             };
@@ -364,7 +366,7 @@ impl DaemonState {
             // Allocate an ID without mistaking the shared folder for a duplicate.
             if allocate {
                 let folder = account.config_dir.take();
-                prepare_add_in(ledger, account, Some(self.host_id()), None);
+                prepare_add(ledger, account, Some(self.host_id()), None, None)?;
                 account.config_dir = folder;
             }
             ledger.upsert_account(account.clone());

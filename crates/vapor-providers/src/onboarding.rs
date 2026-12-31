@@ -103,26 +103,32 @@ pub fn prepare_add(
     ledger: &mut PoolLedger,
     record: &mut AccountRecord,
     installation: Option<&HostId>,
-) -> Addition {
-    prepare_add_in(
-        ledger,
-        record,
-        installation,
-        vapor_os::paths::local_client_home().as_deref(),
-    )
-}
-
-/// Like [`prepare_add`], with the daemon's own client home.
-pub fn prepare_add_in(
-    ledger: &mut PoolLedger,
-    record: &mut AccountRecord,
-    installation: Option<&HostId>,
     home: Option<&Path>,
-) -> Addition {
+    claude: Option<&vapor_proto::ClaudeAdd>,
+) -> std::io::Result<Addition> {
+    use crate::claude_auth::{address_in_name, folder_address};
+    use std::io::{Error, ErrorKind::WouldBlock};
     use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState, ProviderConcurrency};
     let hostname = crate::host_identity::local_hostname();
     let local =
         |row: &AccountRecord| crate::host_identity::local_enrollment(row, installation, &hostname);
+    let claude = claude.filter(|_| record.provider == ProviderKind::Claude && local(record));
+    let name = claude.map_or(record.label.as_str(), |add| &add.address);
+    let inferred = claude
+        .filter(|_| record.config_dir.is_none())
+        .and_then(|add| add.inferred_folder.as_deref());
+    if let Some(folder) = inferred {
+        if !home
+            .and_then(|home| folder_address(Path::new(folder), home))
+            .is_some_and(|address| address.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::new(
+                WouldBlock,
+                "The Claude sign-in changed. Check the login and try again.",
+            ));
+        }
+        record.config_dir = Some(folder.to_owned());
+    }
     // Two screens may both have discovered the login before either one saved it.
     if local(record)
         && let Some(folder) = record.config_dir.as_deref().filter(|dir| !dir.is_empty())
@@ -131,10 +137,23 @@ pub fn prepare_add_in(
             record.provider,
             Path::new(folder),
             home,
-            &record.label,
+            name,
         )
     {
-        return Addition::Existing(saved.clone());
+        // Two macOS logins can share a folder. An inferred path cannot
+        // decide between different addresses or rename the other login.
+        if inferred.is_some()
+            && saved
+                .last_email()
+                .or_else(|| address_in_name(&saved.label))
+                .is_some_and(|address| !address.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::new(
+                WouldBlock,
+                "Another Claude login uses this folder. Check `vapor harness ls` and choose a login with --id.",
+            ));
+        }
+        return Ok(Addition::Existing(saved.clone()));
     }
     let used = ledger.accounts().map(|a| a.id.clone()).collect();
     record.id = crate::import::next_unique_account_id(record.id.clone(), &used);
@@ -179,12 +198,12 @@ pub fn prepare_add_in(
             }
             .apply_to_record(&mut owner);
             ledger.upsert_account(owner.clone());
-            return Addition::New {
+            return Ok(Addition::New {
                 promoted: Some(owner),
-            };
+            });
         }
     }
-    Addition::New { promoted: None }
+    Ok(Addition::New { promoted: None })
 }
 
 #[derive(Default)]

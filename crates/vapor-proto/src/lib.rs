@@ -223,6 +223,29 @@ pub struct AccountRecord {
     pub supports_images: bool,
 }
 
+/// The private body of `harness add`. Older commands send only the account.
+#[derive(Serialize, Deserialize)]
+pub struct AddLogin {
+    #[serde(flatten)]
+    pub account: AccountRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude: Option<ClaudeAdd>,
+}
+
+/// A new display name need not include the address. Keep the folder that
+/// Claude Code suggests separate from one the person explicitly chose.
+#[derive(Serialize, Deserialize)]
+pub struct ClaudeAdd {
+    pub address: String,
+    pub inferred_folder: Option<String>,
+}
+
+impl ClaudeAdd {
+    /// Older daemons must reject this request. They would ignore the address
+    /// and could save another profile after a command-line upgrade.
+    pub const ROUTE: &'static str = "/v1/accounts/add/claude";
+}
+
 /// Active lease binding a session on a host to a pooled account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lease {

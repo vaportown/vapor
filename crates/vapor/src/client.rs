@@ -508,7 +508,8 @@ impl LocalPoolStore {
         edit: AccountEdit,
     ) -> Result<AccountRecord, String> {
         let relabel = !matches!(edit, AccountEdit::Add);
-        self.save_login(account, edit, relabel).map(|(row, _)| row)
+        self.save_login(account, edit, relabel, None)
+            .map(|(row, _)| row)
     }
 
     fn save_login(
@@ -516,6 +517,7 @@ impl LocalPoolStore {
         mut account: AccountRecord,
         edit: AccountEdit,
         relabel: bool,
+        claude: Option<&vapor_proto::ClaudeAdd>,
     ) -> Result<(AccountRecord, bool), String> {
         account.facets.remove(vapor_proto::NATIVE_LOGIN);
         let _writer = self.begin_write()?;
@@ -526,16 +528,26 @@ impl LocalPoolStore {
             let host = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .and_then(|home| vapor_providers::host_identity::load_host_id(&home));
-            if let Addition::Existing(saved) =
-                prepare_add(&mut guard.ledger, &mut account, host.as_ref())
+            if let Addition::Existing(mut saved) = prepare_add(
+                &mut guard.ledger,
+                &mut account,
+                host.as_ref(),
+                vapor_os::paths::local_client_home().as_deref(),
+                claude,
+            )
+            .map_err(|e| e.to_string())?
             {
                 if !relabel || account.label == saved.label {
                     return Ok((saved, false));
                 }
-                account = AccountRecord {
-                    label: account.label,
-                    ..saved
-                };
+                // A rename can remove the only evidence of a legacy profile's folder.
+                if saved.provider == ProviderKind::Claude
+                    && saved.config_dir.as_deref().is_none_or(str::is_empty)
+                {
+                    saved.config_dir = account.config_dir;
+                }
+                saved.label = account.label;
+                account = saved;
             }
         } else if matches!(edit, AccountEdit::SignIn)
             && vapor_core::ranking::operator_hold(&account.readiness)
@@ -1139,7 +1151,7 @@ impl VaporClient {
         &self,
         method: &str,
         path: &str,
-        account: &AccountRecord,
+        account: &impl serde::Serialize,
         wait: Duration,
     ) -> Result<(AccountRecord, bool), RegistrationError> {
         use RegistrationError::{Failed, Unconfirmed};
@@ -1196,7 +1208,7 @@ impl VaporClient {
     /// Only an explicit label in `harness add` renames a matching login.
     pub(crate) async fn add_from_command(
         &self,
-        account: &AccountRecord,
+        login: vapor_proto::AddLogin,
         allocate: bool,
         relabel: bool,
     ) -> Result<(AccountRecord, bool), String> {
@@ -1206,10 +1218,15 @@ impl VaporClient {
             } else {
                 AccountEdit::SignIn
             };
-            return pool.save_login(account.clone(), edit, relabel);
+            return pool.save_login(login.account, edit, relabel, login.claude.as_ref());
         }
-        let path = format!("/v1/accounts/add?allocate={allocate}&relabel={relabel}");
-        self.register_login("POST", &path, account, Duration::from_secs(30))
+        let route = if login.claude.is_some() {
+            vapor_proto::ClaudeAdd::ROUTE
+        } else {
+            "/v1/accounts/add"
+        };
+        let path = format!("{route}?allocate={allocate}&relabel={relabel}");
+        self.register_login("POST", &path, &login, Duration::from_secs(30))
             .await
             .map_err(RegistrationError::message)
     }

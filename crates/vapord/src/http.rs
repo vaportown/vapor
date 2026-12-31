@@ -180,6 +180,7 @@ fn scoped_router(
         )
         .route("/v1/accounts/new", post(add_harness))
         .route("/v1/accounts/add", post(add_from_command))
+        .route(vapor_proto::ClaudeAdd::ROUTE, post(add_from_command))
         .route("/v1/accounts/import", post(import_accounts))
         .route("/v1/accounts/{id}", delete(remove_account))
         .route("/v1/accounts/{id}/unhold", post(unhold_account));
@@ -645,7 +646,7 @@ async fn upsert_account(
     by: By,
     Json(account): Json<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    save_login(state, by, account, false, true)
+    save_login(state, by, account, false, true, None)
         .await
         .map(|(_, row)| row)
 }
@@ -674,9 +675,17 @@ async fn add_from_command(
     state: State<DaemonState>,
     by: By,
     axum::extract::Query(options): axum::extract::Query<AddOptions>,
-    PrivateJson(account): PrivateJson<AccountRecord>,
+    PrivateJson(login): PrivateJson<vapor_proto::AddLogin>,
 ) -> Result<(StatusCode, Json<AccountRecord>), (StatusCode, String)> {
-    save_login(state, by, account, options.allocate, options.relabel).await
+    save_login(
+        state,
+        by,
+        login.account,
+        options.allocate,
+        options.relabel,
+        login.claude,
+    )
+    .await
 }
 
 async fn save_login(
@@ -685,6 +694,7 @@ async fn save_login(
     account: AccountRecord,
     allocate: bool,
     relabel: bool,
+    claude: Option<vapor_proto::ClaudeAdd>,
 ) -> Result<(StatusCode, Json<AccountRecord>), (StatusCode, String)> {
     // [usage.actions] An older client can't create a pause by saving a whole login.
     // The ledger preserves one already on disk across a fresh sign-in.
@@ -700,7 +710,14 @@ async fn save_login(
         state.account(&account.id).await.map(|row| row.readiness)
     };
     let (saved, added) = state
-        .save_login(account, LoginEdit::Save { allocate, relabel })
+        .save_login(
+            account,
+            LoginEdit::Save {
+                allocate,
+                relabel,
+                claude,
+            },
+        )
         .await
         .map_err(registration_error)?;
     let signed_out = |readiness: &AccountReadiness| {
@@ -734,7 +751,7 @@ async fn add_harness(
     by: By,
     PrivateJson(account): PrivateJson<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
-    save_login(state, by, account, true, false)
+    save_login(state, by, account, true, false, None)
         .await
         .map(|(_, row)| row)
 }
@@ -1588,6 +1605,61 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         held.label = "Work".into();
         assert_eq!(state.snapshot().await.accounts, [held]);
+    }
+
+    #[tokio::test]
+    async fn a_claude_rename_rechecks_the_address_after_daemon_startup() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let folder = home.join(".claude");
+        std::fs::create_dir(&folder).unwrap();
+        let state = DaemonState::new(Default::default(), None, None).with_home_dir(home.to_owned());
+        state.set_local_token("person".into());
+        let mut old = nearly_full_login();
+        old.id = AccountId("claude:old".into());
+        old.provider = vapor_proto::ProviderKind::Claude;
+        old.label = "dev@example.org (local)".into();
+        let mut expected = state.upsert_account(old).await.unwrap();
+        assert!(!state.find_claude_folder().await);
+        let app = router(state.clone());
+        let mut login = expected.clone();
+        login.id = AccountId("claude:dev-example".into());
+        login.label = "Work".into();
+        let body = serde_json::to_vec(&vapor_proto::AddLogin {
+            account: login,
+            claude: Some(vapor_proto::ClaudeAdd {
+                address: "dev@example.org".into(),
+                inferred_folder: Some(folder.to_str().unwrap().into()),
+            }),
+        })
+        .unwrap();
+        let add = || {
+            app.clone().oneshot(
+                Request::post("/v1/accounts/add/claude?allocate=true&relabel=true")
+                    .header("authorization", "Bearer person")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+        };
+        // [usage.actions] A stale suggestion from the command must leave the login alone.
+        assert_eq!(add().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(state.accounts().await, [expected.clone()]);
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"Dev@example.org"}}"#,
+        )
+        .unwrap();
+        expected.config_dir = Some(folder.to_str().unwrap().into());
+        expected.label = "Work".into();
+        for _ in 0..2 {
+            assert_eq!(add().await.unwrap().status(), StatusCode::OK);
+            assert_eq!(state.accounts().await, [expected.clone()]);
+        }
     }
 
     #[tokio::test]

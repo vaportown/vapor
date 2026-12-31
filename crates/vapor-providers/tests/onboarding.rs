@@ -1546,9 +1546,16 @@ fn a_second_automatic_slot_gets_its_own_profile_and_waits_for_activation() {
     let mut second = account.clone();
     let installation = vapor_proto::HostId("this-installation".into());
     second.pinned_host = Some(installation.clone());
-    let _ = vapor_providers::onboarding::prepare_add(&mut ledger, &mut account, None);
+    vapor_providers::onboarding::prepare_add(&mut ledger, &mut account, None, None, None).unwrap();
     ledger.upsert_account(account.clone());
-    let _ = vapor_providers::onboarding::prepare_add(&mut ledger, &mut second, Some(&installation));
+    vapor_providers::onboarding::prepare_add(
+        &mut ledger,
+        &mut second,
+        Some(&installation),
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(second.id.0, "agy:dev-example-2");
     let slot = ExclusiveSlotMeta::from_record(&second).unwrap();
     assert_eq!(slot.state, ExclusiveSlotState::Parked);
@@ -1584,8 +1591,14 @@ fn adding_a_parked_slot_preserves_the_single_local_legacy_owner() {
             last_switch_error: None,
         }
         .apply_to_record(&mut named);
-        let _ =
-            vapor_providers::onboarding::prepare_add(&mut ledger, &mut named, Some(&installation));
+        vapor_providers::onboarding::prepare_add(
+            &mut ledger,
+            &mut named,
+            Some(&installation),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             ExclusiveSlotMeta::from_record(&named).unwrap().state,
             ExclusiveSlotState::Parked

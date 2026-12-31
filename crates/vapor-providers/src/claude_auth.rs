@@ -108,22 +108,27 @@ fn default_addresses(home: &Path) -> impl Iterator<Item = String> {
 /// A new registration can name the folder the client uses now. When both
 /// macOS logins have settings, neither one's address can stand for the other.
 pub fn folder_for_address(address: &str, home: &Path) -> Option<PathBuf> {
-    let own = home.join(".claude");
-    let folder = inherited_profile().unwrap_or_else(|| own.clone());
+    let folder = inherited_profile().unwrap_or_else(|| home.join(".claude"));
+    folder_address(&folder, home)?
+        .eq_ignore_ascii_case(address.trim())
+        .then_some(folder)
+}
+
+/// Recheck the command's suggestion on the host that saves the login.
+pub(crate) fn folder_address(folder: &Path, home: &Path) -> Option<String> {
     if !folder.is_absolute() {
         return None;
     }
-    let email = if same_folder(&folder, &own) {
+    if same_folder(folder, &home.join(".claude")) {
         let mut addresses = default_addresses(home);
         let first = addresses.next()?;
         if addresses.any(|other| !other.eq_ignore_ascii_case(&first)) {
             return None;
         }
-        first
+        Some(first)
     } else {
-        crate::claude::email_in(&folder.join(SETTINGS))?
-    };
-    email.eq_ignore_ascii_case(address.trim()).then_some(folder)
+        crate::claude::email_in(&folder.join(SETTINGS))
+    }
 }
 
 /// The address that a login is called. Vapor 0.7 could write `you@example.com (local)`.

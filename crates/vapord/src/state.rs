@@ -146,7 +146,11 @@ fn local_host_id() -> HostId {
 }
 
 pub(crate) enum LoginEdit {
-    Save { allocate: bool, relabel: bool },
+    Save {
+        allocate: bool,
+        relabel: bool,
+        claude: Option<vapor_proto::ClaudeAdd>,
+    },
     Details,
 }
 
@@ -2568,6 +2572,7 @@ impl DaemonState {
             LoginEdit::Save {
                 allocate,
                 relabel: !allocate,
+                claude: None,
             },
         )
         .await
@@ -2600,16 +2605,22 @@ impl DaemonState {
             let mut live = self.inner.ledger.clone().write_owned().await;
             let mut next = writing.as_ref().map(|_| live.clone());
             let ledger = next.as_mut().unwrap_or(&mut live);
-            let (allocate, relabel) = match edit {
-                LoginEdit::Save { allocate, relabel } => (allocate, relabel),
+            let (allocate, relabel, claude) = match edit {
+                LoginEdit::Save {
+                    allocate,
+                    relabel,
+                    claude,
+                } => (allocate, relabel, claude),
                 LoginEdit::Details => {
                     vapor_providers::onboarding::keep_login_status(ledger, &mut account)?;
-                    (false, true)
+                    (false, true, None)
                 }
             };
             let known = !allocate && ledger.get_account(&account.id).is_some();
             let label = (allocate && relabel).then(|| account.label.clone());
-            let (addition, mut added) = self.prepare_login(ledger, &mut account, allocate).await?;
+            let (addition, mut added) = self
+                .prepare_login(ledger, &mut account, allocate, claude.as_ref())
+                .await?;
             let promoted = match addition {
                 Addition::Existing(mut saved) => {
                     // A folderless Claude login matches only with proof from

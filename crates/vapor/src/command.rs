@@ -1695,14 +1695,22 @@ https://vapor.town/docs/grid#host
                 .or_else(|| email.clone())
                 .expect("validated label or email");
             let address = email.as_deref().unwrap_or(&name);
-            let config_dir = config_dir.or_else(|| {
-                if provider != ProviderKind::Claude || !automatic || host.is_some() {
-                    return None;
-                }
-                let home = vapor_os::paths::local_client_home()?;
-                let folder = vapor_providers::claude_auth::folder_for_address(address, &home)?;
-                folder.to_str().map(str::to_owned)
-            });
+            let claude =
+                (provider == ProviderKind::Claude && automatic && host.is_none()).then(|| {
+                    let inferred_folder = if config_dir.is_none() {
+                        vapor_os::paths::local_client_home()
+                            .and_then(|home| {
+                                vapor_providers::claude_auth::folder_for_address(address, &home)
+                            })
+                            .and_then(|folder| folder.into_os_string().into_string().ok())
+                    } else {
+                        None
+                    };
+                    vapor_proto::ClaudeAdd {
+                        address: address.trim().to_owned(),
+                        inferred_folder,
+                    }
+                });
             let resolved_id = match id {
                 Some(explicit) => AccountId(explicit),
                 None => vapor_providers::import::default_harness_id(provider, address)
@@ -1760,7 +1768,11 @@ https://vapor.town/docs/grid#host
                 }
                 .apply_to_record(&mut record);
             }
-            let (stored, added) = client.add_from_command(&record, automatic, relabel).await?;
+            let login = vapor_proto::AddLogin {
+                account: record,
+                claude,
+            };
+            let (stored, added) = client.add_from_command(login, automatic, relabel).await?;
             let action = if added {
                 "Added harness"
             } else {
