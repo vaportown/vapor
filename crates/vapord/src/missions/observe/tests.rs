@@ -7,7 +7,7 @@ use serde_json::json;
 use std::fs;
 use vapor_events::{Append, Draft, Origin, Retention, Subject, Timestamp};
 
-fn source(kind: Kind, target: &str) -> Source {
+pub(super) fn source(kind: Kind, target: &str) -> Source {
     Source {
         kind,
         target: target.into(),
@@ -280,6 +280,7 @@ fn calendar_coalesces_late_polls_and_a_clock_rollback_cannot_repeat_a_tick() {
 
 // [missions.reads-only]
 #[tokio::test]
+#[ignore = "runs Git against a real repository under the observer deadline (scripts/long-tests.sh)"]
 async fn git_uses_only_project_refs_and_never_treats_a_ref_as_an_option() {
     crate::blocking::run(|| {
         let repo = tempfile::tempdir().unwrap();

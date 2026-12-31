@@ -136,7 +136,7 @@ JSON sources default to `"test": "ready"`. Set `"test": "changed"` to compare ve
 
 Set up `http`, `command`, `event`, `session`, `idle`, and `mission` from your own terminal. Keep secrets out of targets, comparisons, evidence, and signals. Review every command and its dependencies first. A creation preview checks the script’s bytes against its digest without running it. Vapor runs the verified script bytes under `/bin/sh` with your user permissions in the project directory. A digest pins the script alone. Use a read-only probe that is safe to repeat, including after a crash.
 
-For a script or JSON scalar, readiness accepts `true`, `ready`, `ok`, `success`, `done`, `healthy`, or a nonzero number. When a check cannot run, inspect the observation and its failure count. Three consecutive incomplete readings prompt the manager to investigate. The mission can keep working on other objectives while it waits.
+For a script or JSON scalar, readiness accepts `true`, `ready`, `ok`, `success`, `done`, `healthy`, or a nonzero number. When a check cannot run, inspect the observation and its failure count. A Git or command timeout leaves the result unknown. Three consecutive incomplete readings prompt the manager to investigate. The mission can keep working on other objectives while it waits.
 
 ### Get a report after five days
 
@@ -229,7 +229,9 @@ A mission can meet its brief and keep checking. Look for the next check before d
 
 While a mission waits, **landing** means an idle session has a live pull request watch. **Manager follow-up** means the remaining objectives need investigation or verification and no worker is handling them. A scheduled time tells you when Vapor checks again. A question or work in progress takes priority.
 
-A worker can finish between manager turns. The list shows the latest result or points to a problem in the log. Details keep the latest unread result and problem in time order. One worker’s result can leave another worker’s problem unresolved. Open the mission to compare the report with the manager’s summary. A report describes what happened at that point. It cannot mark the brief complete or restart a paused mission.
+A worker can finish between manager turns. The list shows the latest result or points to a problem in the log. Details keep the latest unread result and problem in log order. One worker’s result can leave another worker’s problem unresolved. Open the mission to compare the report with the manager’s summary. A report describes what happened at that point. It cannot mark the brief complete or restart a paused mission.
+
+On a Mac, open **Mission checks** from the menu bar to see that evidence alongside the required checks you pinned. Choose **Open in Rex** for the full mission. The window lists only missions with pinned checks.
 
 If a warning needs the space, the row keeps the warning and you can read the new report in the details. In JSON, `summary.status_first` tells you when a warning takes priority. A completed brief can still show fresh results while checks continue.
 

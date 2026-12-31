@@ -53,6 +53,7 @@ VAPORD_LONG_RUN=(
   missions::git::tests::local_cleanup_requires_the_workers_commit_on_the_mission_branch
   missions::git::tests::low_space_waits_before_making_a_branch_or_directory
   missions::git::tests::measure_the_checked_out_commit_including_sibling_folders
+  missions::observe::tests::git_uses_only_project_refs_and_never_treats_a_ref_as_an_option
   probe::tests::a_global_agy_meter_cannot_be_copied_to_multiple_accounts
   probe::tests::a_limit_stays_with_the_account_that_reached_it
   probe::tests::native_claude_probe_lifts_session_limit_on_model_only_cap_and_preserves_timed_hold
