@@ -11,15 +11,85 @@
 //! answers 426, and the question stays on the screen alone until the wrapper is replaced. An
 //! earlier daemon answers 404.
 
-use crate::home::{HomeRequest, Need};
+use crate::home::{Chapter, Client, HomeRequest, Live, Mission, Need, Secs, Session, SessionState};
+use crate::{views, work};
 use serde::{Deserialize, Serialize};
 
 /// Takes a [`Read`] and answers with [`Asks`].
 pub const READ: &str = "/v2/question/below";
+/// Takes a [`PaneRead`] and answers with a [`Pane`]. This request never reports a visible question.
+pub const DETAILS: &str = "/v2/session/details";
 /// Takes an [`Act`] and answers with a [`HomeReply`](crate::home::HomeReply).
 pub const ACT: &str = "/v2/question/below/act";
 /// The daemon holds a [`Read`] for at most this long.
 pub const HOLD_SECS: u64 = 20;
+
+/// A reader has no actions and makes no claims about visible questions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneRead {
+    pub format: u32,
+    pub session_id: String,
+    pub instance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub have: Option<u64>,
+    /// Ask for complete records only while the reader is open.
+    #[serde(default)]
+    pub expanded: bool,
+    /// Only while reading a mission log. Zero asks for the latest page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_through: Option<u64>,
+}
+
+/// The part of Home that belongs to one open Rex pane. The wrapper cannot
+/// choose a different session, mission, or login. No input requests travel here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pane {
+    pub version: u64,
+    /// Absent when the person has disabled details or the session has closed.
+    pub details: Option<Details>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Details {
+    pub session: Session,
+    /// The short label from Usage. The login's address and ID stay on Home.
+    pub login_code: String,
+    pub limits: Vec<Limit>,
+    pub live: Vec<Live>,
+    /// Newest first. The expanded reader gets all the chapters.
+    pub chapters: Vec<Chapter>,
+    pub earlier: usize,
+    pub mission: Option<Mission>,
+    /// Present when the mission log holds complete entries for this page.
+    pub log: Option<LogPage>,
+    pub members: Vec<Member>,
+    pub work: Vec<work::Card>,
+    pub work_unavailable: bool,
+    pub views: Vec<views::Card>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogPage {
+    /// Echo the requested upper bound, so a late page can never replace another.
+    pub through: u64,
+    pub older: Option<u64>,
+    pub newer: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limit {
+    pub name: String,
+    pub left: u8,
+    pub resets: Option<Secs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    pub title: String,
+    pub client: Client,
+    pub state: SessionState,
+    pub chat: bool,
+}
 
 /// The first line of each question in a form of several. A client shows them together. Vapor asks
 /// one after the other, and at last whether all the answers may go.

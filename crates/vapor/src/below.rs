@@ -11,10 +11,10 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{mpsc, watch};
 use vapor_home::keys::{Input, Parser};
-use vapor_home::queue::below::{Below, CHORD};
+use vapor_home::queue::below::{Below, CHORD, DETAILS};
 use vapor_home::theme::Depth;
 use vapor_home::view::{Code, Key};
-use vapor_proto::below::Asks;
+use vapor_proto::below::{Asks, Details};
 use vapor_proto::home::{HomeReply, HomeRequest};
 use vapor_vt::{TerminalInput, terminal_inputs};
 
@@ -52,6 +52,10 @@ pub(crate) struct Told {
     pub(crate) hint: u64,
     /// The questions that stand in the terminal.
     pub(crate) shows: Vec<String>,
+    /// There is a terminal big enough for a reader.
+    pub(crate) room: bool,
+    pub(crate) expanded: bool,
+    pub(crate) log_through: Option<u64>,
 }
 
 /// What stands in the rows.
@@ -144,8 +148,13 @@ impl Rows {
         let shows = state.card.needs().filter(|_| on_screen);
         let shows: Vec<_> = shows.map(|need| need.id.clone()).collect();
         self.0.told.send_if_modified(|told| {
-            let new = told.shows != shows;
+            let expanded = on_screen && state.card.reading_details();
+            let log_through = state.card.log_through().filter(|_| on_screen);
+            let new =
+                told.shows != shows || told.expanded != expanded || told.log_through != log_through;
+            told.log_through = log_through;
             told.shows = shows;
+            told.expanded = expanded;
             new
         });
     }
@@ -160,6 +169,10 @@ impl Rows {
         if state.size != (cols, rows) {
             state.size = (cols, rows);
             state.card.resize(cols, rows, ms);
+            let room = state.card.room_for_details();
+            self.0
+                .told
+                .send_if_modified(|told| std::mem::replace(&mut told.room, room) != room);
             state.open(ms);
             state.version += 1;
         }
@@ -181,9 +194,7 @@ impl Rows {
         state.version += u64::from(more);
         if state.now != now {
             state.now = now;
-            let stood = state.card.height() > 0;
-            state.card.tick(now, ms);
-            let mut changed = stood || state.card.height() > 0;
+            let mut changed = state.card.tick(now, ms);
             if state.parser.pasting() && ms > state.fed + PASTE {
                 let mut inputs = Vec::new();
                 state.parser.settle(&mut inputs);
@@ -244,16 +255,23 @@ impl Rows {
 
     // ---- For the link to the daemon ----
 
+    pub(crate) fn details(&self, data: Option<Details>) {
+        let mut state = self.state();
+        if state.card.details(data, self.ms()) {
+            state.version += 1;
+        }
+    }
+
     /// What the session asks, from the daemon.
     pub(crate) fn set(&self, asks: Asks) {
         let ms = self.ms();
         let mut state = self.state();
-        state.card.set(asks.needs, ms);
+        let changed = state.card.set(asks.needs, ms);
         if let Some(need) = asks.opened {
             state.came = Some((need, ms));
         }
-        state.open(ms);
-        state.version += 1;
+        let opened = state.open(ms);
+        state.version += u64::from(changed || opened);
     }
 
     pub(crate) fn reply(&self, to: &HomeRequest, reply: HomeReply) {
@@ -310,7 +328,7 @@ impl Rows {
         // stalled paste. The client keeps its end marker even then.
         if state.paste.is_some_and(|at| ms > at + PASTE)
             && !state.card.here()
-            && state.card.height() > 0
+            && state.card.has_question()
             && read_key(read) == Some(CHORD)
             && terminal_inputs(read)
                 .flat_map(|(_, part)| pieces(part))
@@ -354,7 +372,7 @@ impl State {
 
     /// Turns to the question that somebody came for. Says whether anything can look different.
     fn open(&mut self, ms: u64) -> bool {
-        if self.card.height() == 0 || self.paste.is_some() {
+        if !self.card.has_question() || self.paste.is_some() {
             return false;
         }
         let came = self.came.take().filter(|(_, at)| ms <= *at + CAME);
@@ -409,7 +427,9 @@ impl State {
                 return self.parser.feed(piece, inputs);
             }
             if let Some(key) = read_key(piece) {
-                if key == CHORD && self.card.height() > 0 {
+                if key == CHORD && self.card.has_question()
+                    || key == DETAILS && self.card.has_details() && self.above.is_some()
+                {
                     return inputs.push(Input::Key(key));
                 }
                 if self.card.drops(key, ms) {

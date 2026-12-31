@@ -214,6 +214,8 @@ impl Choice {
 /// An item as it is on screen.
 struct Shown<'a> {
     need: &'a Need,
+    /// The rule below a client replaces exactly one title row.
+    title_rows: usize,
     /// The rows of the request, and under them what its client says about it.
     text: Vec<Line>,
     /// Only the first rows of it stand here.
@@ -234,7 +236,8 @@ impl Shown<'_> {
         let text = self.text.len();
         let text = if self.cut { text.min(START + 1) } else { text };
         let answers = pills(self.need, &self.choices, None, &[], cx).len();
-        open_title(self.need, home, cx, 2).len() + held(self.need, cx).len() + text + answers
+        let title = open_title(self.need, home, cx, self.title_rows).len();
+        title + held(self.need, cx).len() + text + answers
     }
 }
 
@@ -721,13 +724,18 @@ fn wait(need: &Need, now: Secs) -> (Piece, usize) {
     let Some(left) = need.until.map(|until| until.saturating_sub(now)) else {
         return (Piece::new(Tone::Dim, age(now, need.since)), 3);
     };
+    let (tone, left) = remaining(left);
+    (Piece::new(tone, format!("ends in {left}")), 14)
+}
+
+fn remaining(left: Secs) -> (Tone, String) {
     let tone = if left < LAST { Tone::Soon } else { Tone::Dim };
     let left = match left {
         0..60 => format!("{left} s"),
         60..3600 => format!("{} min", left / 60),
         _ => format!("{} h", left / 3600),
     };
-    (Piece::new(tone, format!("ends in {left}")), 14)
+    (tone, left)
 }
 
 /// The first row of an item: its sign, these words, and at the right who asks and for how long.
@@ -1153,6 +1161,7 @@ impl Queue {
         };
         let mut shown = Shown {
             need,
+            title_rows: if self.below { 1 } else { 2 },
             text,
             cut: false,
             choices: choices(need, None, home, cx),
@@ -1360,14 +1369,19 @@ impl Queue {
     }
 
     fn act(&mut self, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
-        let need = shown.need;
         let Some(choice) = shown.choice() else {
             return Did::And(Then::Say(self.first(shown, cx).1.into()));
         };
+        self.perform(choice, shown, home, cx)
+    }
+
+    fn perform(&mut self, choice: Choice, shown: &Shown<'_>, home: &Home, cx: &Cx) -> Did {
+        let need = shown.need;
         match choice {
             Choice::ShowAll(_) | Choice::ShowActions | Choice::ShowAnswers => {
                 let all = Shown {
                     need,
+                    title_rows: shown.title_rows,
                     text: shown.text.clone(),
                     cut: false,
                     choices: choices(need, None, home, cx),
@@ -1554,14 +1568,21 @@ impl Queue {
     /// The open item, with its choices. `here` is whether it has the highlight.
     fn full(&self, shown: &Shown<'_>, here: bool, home: &Home, cx: &Cx) -> Vec<Line> {
         let need = shown.need;
-        let mut lines = open_title(need, home, cx, 2);
+        let mut lines = open_title(need, home, cx, shown.title_rows);
         lines[0].marked = here;
         lines.extend(held(need, cx));
         let all = shown.text.len();
         let alone = matches!(shown.choices[0], Choice::ShowAll(_));
+        let mut answers = self.answers(shown, &key(need), here, cx);
+        // A session has no preview column. Use the space above Show all
+        // for the request, right up to the last row that fits.
+        let mut inline = self.inline_rows();
+        if self.below {
+            inline = inline.max(usize::from(cx.rows).saturating_sub(lines.len() + answers.len()));
+        }
         let shows = match (shown.cut, alone) {
             (false, _) => all,
-            (true, true) => all.min(self.inline_rows()),
+            (true, true) => all.min(inline),
             (true, false) => START,
         };
         let mut text = shown.text[..shows].to_vec();
@@ -1573,7 +1594,6 @@ impl Queue {
                 ..row(need, Piece::new(Tone::Dim, more))
             });
         }
-        let mut answers = self.answers(shown, &key(need), here, cx);
         // A short question stands on the row of its answers. A request never does, because it
         // has to stand out.
         if let [text] = &mut *text

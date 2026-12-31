@@ -574,6 +574,7 @@ pub enum Code {
     /// Speaks where somebody can type.
     F2,
     F4,
+    F6,
     F12,
     /// Cmd+C and Ctrl+Shift+C. The loop copies what is selected, so no part gets this one.
     Copy,

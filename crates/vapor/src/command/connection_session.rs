@@ -444,6 +444,62 @@ fn from_record<'a>(home: &'a Path, cwd: PathBuf, task: &'a TaskRecord) -> Result
     })
 }
 
+/// A named connection deliberately has no automatic summary or
+/// wrapper capabilities. Show only what the person chose at launch.
+fn connection_details(selection: &Selection, folder: &str) -> vapor_proto::below::Details {
+    use vapor_proto::{
+        below::Details,
+        dispatch::Launched,
+        home::{Client, Place, Session, SessionState},
+    };
+    let client = Client::for_connection(selection);
+    Details {
+        session: Session {
+            id: String::new(),
+            title: format!("Connection · {}", selection.id),
+            client,
+            family: None,
+            effort: None,
+            ultra: false,
+            launch: Some(Launched {
+                client,
+                model: selection.model.clone(),
+                effort: None,
+                changed: false,
+            }),
+            folder: folder.into(),
+            state: SessionState::Working,
+            turn_end: None,
+            cut_off: false,
+            uses_current_settings: false,
+            archive_revision: None,
+            place: Place::Elsewhere,
+            started: 0,
+            updated: 0,
+            summary: format!(
+                "Payer {} (configured) · No automatic switch",
+                selection.payer
+            ),
+            mission: None,
+            role: None,
+            login: None,
+            repository: None,
+            branch: None,
+        },
+        login_code: String::new(),
+        limits: vec![],
+        live: vec![],
+        chapters: vec![],
+        earlier: 0,
+        mission: None,
+        log: None,
+        members: vec![],
+        work: vec![],
+        work_unavailable: false,
+        views: vec![],
+    }
+}
+
 impl Plan<'_> {
     async fn run(self, client: VaporClient) -> Result<i32, String> {
         let conn = &self.bound.connection;
@@ -574,17 +630,24 @@ impl Plan<'_> {
             {
                 return Err(CHANGED.into());
             }
-            let mut child = tokio::process::Command::from(command)
-                .kill_on_drop(true)
-                .spawn()
+            let mut child = crate::swap::direct::Child::spawn(command)
                 .map_err(|e| format!("Vapor couldn't start the selected client. {e}"))?;
+            let rows = child.rows();
+            let mut enabled = false;
             let mut check = tokio::time::interval(Duration::from_secs(2));
             check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let status = loop {
                 tokio::select! {
                     result = child.wait() => break result.map_err(|e| e.to_string())?,
-                    _ = check.tick(), if native.is_none() => {
-                        if let Some(id) = discover() {
+                    _ = check.tick(), if native.is_none() || rows.is_some() => {
+                        if let Some(rows) = &rows {
+                            let settings = super::opencode::saved_settings(Some(self.home));
+                            let on = settings.is_on(vapor_proto::settings::Setting::SessionDetails) == Some(true);
+                            if std::mem::replace(&mut enabled, on) != on {
+                                rows.details(on.then(|| connection_details(&identity.selection, folder)));
+                            }
+                        }
+                        if native.is_none() && let Some(id) = discover() {
                             native = Some(id);
                             let _ = reports.send(ToDaemon::Register(registration(native.clone())));
                         }
@@ -834,6 +897,21 @@ mod tests {
             from_record(home, home.to_owned(), task)
         }
         let opening = plan(&home, &task).unwrap();
+        // [sessions.live] The launch summary is local and carries no
+        // conversation, credential source, or session capabilities.
+        let details = connection_details(&saved, "/work");
+        assert_eq!(details.session.title, "Connection · payments");
+        assert!(details.session.summary.contains("Work"));
+        assert_eq!(details.session.folder, "/work");
+        assert_eq!(details.session.launch.as_ref().unwrap().model, "model");
+        assert!(details.session.id.is_empty() && details.session.login.is_none());
+        assert!(
+            details.mission.is_none() && details.work.is_empty() && details.chapters.is_empty()
+        );
+        let words = serde_json::to_string(&details).unwrap();
+        for hidden in ["WORK_API_KEY", "Initial instructions", &saved.token()] {
+            assert!(!words.contains(hidden));
+        }
         assert_eq!(opening.prompt, Some("Initial instructions"));
         assert_eq!(opening.resume, None);
         let space = opening.space;

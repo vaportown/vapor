@@ -14,6 +14,8 @@
 //! A click can be a whole answer, so it counts when the button goes up, as everywhere in Vapor.
 //! Whoever slides off an answer has changed their mind.
 
+mod details;
+
 use super::{
     CLOSE_FINISHED, Choice, Left, Queue, called, is, pills, sign, ticks, under, version, wait,
 };
@@ -28,7 +30,7 @@ use crate::theme::{Depth, Theme};
 use crate::view::{
     CellWidth, Code, Cx, Did, Foot, Head, Key, Line, Part, Piece, Tap, Then, Tone, Which,
 };
-use vapor_proto::below::is_part_of_form;
+use vapor_proto::below::{Details, is_part_of_form};
 use vapor_proto::home::{Home, HomeReply, HomeRequest, Need, Reply, Secs};
 
 /// Turns to the question, and back to the client. The client doesn't get this key while a
@@ -37,6 +39,10 @@ pub const CHORD: Key = Key {
     ctrl: true,
     ..Key::plain(Code::Char('q'))
 };
+/// Open the visible summary. Once at a question this expands its request instead.
+pub const DETAILS: Key = Key::plain(Code::F6);
+const EXPAND: &str = "question.expand";
+
 /// A terminal with fewer rows has none to spare.
 const LOWEST: u16 = 8;
 /// Somebody who answers gets this many rows, also when the client keeps only two.
@@ -56,6 +62,7 @@ pub struct Below {
     /// Only what this session asks.
     home: Home,
     queue: Queue,
+    panel: details::Panel,
     theme: Theme,
     utc_offset: i32,
     now: Secs,
@@ -106,6 +113,7 @@ impl Below {
     pub fn new(depth: Depth, utc_offset: i32) -> Self {
         Self {
             home: Home::empty(),
+            panel: details::Panel::default(),
             queue: Queue {
                 below: true,
                 ..Queue::default()
@@ -143,10 +151,10 @@ impl Below {
         if (cols, rows) != (self.cols, self.rows) {
             (self.cols, self.rows) = (cols, rows);
             self.height = 0;
-            let here = self.here;
+            let here = self.here();
             // Other answers can come into view, and nobody has read them yet.
             self.again();
-            if here && !self.here {
+            if here && !self.here() {
                 // There is no room for the question, and somebody may write on.
                 self.gone = ms + HOLD;
             }
@@ -156,28 +164,67 @@ impl Below {
     /// The rows have moved on the terminal, so each of them counts as new.
     pub fn again(&mut self) {
         self.end_press();
+        self.panel.again();
         self.targets = Targets::default();
         self.place(true);
     }
 
+    /// The daemon's read-only part of Home. No change here resets an answer.
+    pub fn details(&mut self, data: Option<Details>, ms: u64) -> bool {
+        let open = self.panel.open;
+        if !self.panel.set(data) {
+            return false;
+        }
+        self.place_details();
+        if open && !self.panel.open {
+            self.gone = ms + HOLD;
+        }
+        true
+    }
+
+    pub const fn room_for_details(&self) -> bool {
+        details::fits(self.cols, self.rows)
+    }
+
+    fn place_details(&mut self) {
+        self.panel
+            .place(&self.home, &self.cx(), self.cols, self.rows, self.height);
+    }
+
     /// The time of day, for the seconds that are left to answer.
-    pub fn tick(&mut self, now: Secs, ms: u64) {
+    pub fn tick(&mut self, now: Secs, ms: u64) -> bool {
         if now != self.now {
+            let minute = now / 60 != self.now / 60;
+            if minute {
+                self.panel.tick();
+            }
             self.now = now;
             self.said
                 .take_if(|(_, until)| until.is_some_and(|until| until <= now));
             if self.next.take_if(|until| *until <= now).is_some() {
                 self.goes_away(ms);
             }
-            self.place(false);
+            // A sent answer hides its question while the daemon takes
+            // it. Keep its timer running even with no rows visible.
+            if self.height > 0 || !self.home.needs.is_empty() {
+                let before = self.frame.clone();
+                self.place(false);
+                return self.frame != before || minute && self.panel.height > 0;
+            }
+            if minute && self.panel.height > 0 {
+                let before = self.panel.frame.clone();
+                self.place_details();
+                return self.panel.frame != before;
+            }
         }
+        false
     }
 
     /// What the session asks, in the order of the queue.
-    pub fn set(&mut self, needs: Vec<Need>, ms: u64) {
+    pub fn set(&mut self, needs: Vec<Need>, ms: u64) -> bool {
         let needs: Vec<_> = needs.into_iter().map(own).collect();
         if needs == self.home.needs {
-            return;
+            return false;
         }
         let (was, height) = (self.stands(), self.height);
         self.home.needs = needs;
@@ -200,6 +247,7 @@ impl Below {
             self.goes_away(ms);
         }
         self.place_news(height);
+        true
     }
 
     /// Lays out what the daemon said. The rows end where the terminal ends, so another `height`
@@ -227,20 +275,36 @@ impl Below {
         self.home.needs.iter().filter(move |_| stand)
     }
 
-    /// The rows that the client can't have. Without a question there are none.
+    pub const fn has_question(&self) -> bool {
+        self.height > 0
+    }
+
+    pub const fn reading_details(&self) -> bool {
+        self.panel.open
+    }
+
+    pub fn log_through(&self) -> Option<u64> {
+        self.panel.log_through()
+    }
+
+    pub const fn has_details(&self) -> bool {
+        self.panel.height > 0
+    }
+
+    /// The rows that the client can't have.
     pub const fn height(&self) -> u16 {
-        self.height
+        self.height + self.panel.height
     }
 
     /// Whether what somebody types comes here.
     pub const fn here(&self) -> bool {
-        self.here
+        self.here || self.panel.open
     }
 
     /// Whether somebody is at an answer. Another program in this terminal would lose it.
     pub fn busy(&self) -> bool {
         let ticked = self.queue.ticked.values().any(|picks| !picks.is_empty());
-        self.here || ticked || self.queue.has_draft() || !self.queue.sent.is_empty()
+        self.here() || ticked || self.queue.has_draft() || !self.queue.sent.is_empty()
     }
 
     /// Somebody turns to the first question, or another screen sends them to this one. The Enter
@@ -272,12 +336,20 @@ impl Below {
 
     /// The client gets the keys again. A written answer stays where it is.
     pub fn leave(&mut self) {
+        self.panel.close();
         self.turn_away();
         self.place(false);
     }
 
     fn turn_away(&mut self) {
         if std::mem::take(&mut self.here) {
+            // The focused question can use more than half a short pane.
+            // Leave the reader and the client at least two rows apiece.
+            self.height = if self.queue.page.is_some() {
+                0
+            } else {
+                self.height.min(self.rows / 2)
+            };
             if std::mem::take(&mut self.by_hand) {
                 self.gone = 0;
             }
@@ -293,7 +365,47 @@ impl Below {
 
     /// Takes what somebody typed or clicked, with rows that count from the first one here. What
     /// it returns is for the daemon.
-    pub fn input(&mut self, input: Input, ms: u64) -> Option<HomeRequest> {
+    pub fn input(&mut self, mut input: Input, ms: u64) -> Option<HomeRequest> {
+        if self.has_details() {
+            match &mut input {
+                Input::Key(CHORD) if self.has_question() => {
+                    self.take(None, ms);
+                    return None;
+                }
+                Input::Key(key) if self.panel.open => {
+                    self.panel.key(*key);
+                    self.place_details();
+                    return None;
+                }
+                Input::Key(DETAILS) => {
+                    self.end_press();
+                    self.panel.toggle();
+                    self.place_details();
+                    return None;
+                }
+                Input::Paste(_) | Input::PasteStopped(_) | Input::PasteEnd if self.panel.open => {
+                    return None;
+                }
+                Input::Press { row, .. }
+                | Input::Release { row, .. }
+                | Input::Drag { row, .. }
+                | Input::Wheel { row, .. }
+                | Input::Point { row, .. }
+                | Input::Tap { row, .. } => {
+                    if *row < self.panel.height {
+                        self.end_press();
+                        if !self.lost {
+                            self.panel.pointer(input, ms);
+                        }
+                        self.place_details();
+                        return None;
+                    }
+                    self.panel.cancel_press();
+                    *row -= self.panel.height;
+                }
+                _ => {}
+            }
+        }
         if !self.here && matches!(input, Input::Paste(_) | Input::PasteStopped(_)) {
             // Its question went away, and somebody may write on.
             self.gone = ms + HOLD;
@@ -402,7 +514,7 @@ impl Below {
 
     /// Whether these rows have a say in the next key, also when they have just gone.
     pub fn listens(&self, ms: u64) -> bool {
-        self.height > 0 || ms < self.gone || self.is_again(ms)
+        self.height() > 0 || ms < self.gone || self.is_again(ms)
     }
 
     /// Whether a key that comes after a question still belongs to it. A second Enter, or one
@@ -465,6 +577,7 @@ impl Below {
 
     /// The terminal has taken the rows. Only from here on can somebody have read them.
     pub fn shown(&mut self, ms: u64) {
+        self.panel.targets.shown(ms);
         self.targets.shown(ms);
         self.lost = false;
     }
@@ -472,24 +585,36 @@ impl Below {
     /// The terminal has moved the rows, and nobody can tell where to. Until it gets them anew,
     /// nobody can see which answer has the highlight.
     pub fn lost(&mut self) {
+        self.panel.cancel_press();
         self.lost = true;
     }
 
     /// The rows from top to bottom, without anything that moves to another row.
     pub fn print(&self) -> Vec<String> {
-        let mut canvas = Canvas::new(&self.frame, self.height, &self.theme);
+        let mut rows = Vec::with_capacity(self.height().into());
+        if self.panel.height > 0 {
+            self.draw(&self.panel.frame, self.panel.height, &mut rows);
+        }
+        if self.height > 0 {
+            self.draw(&self.frame, self.height, &mut rows);
+        }
+        rows
+    }
+
+    fn draw(&self, frame: &Frame, height: u16, rows: &mut Vec<String>) {
+        let mut canvas = Canvas::new(frame, height, &self.theme);
         let end = Margins::of(self.cols).across().end;
         canvas.grid.extend(end, 0);
         if let Some(cursor) = canvas.cursor {
             canvas.grid.point(cursor);
         }
-        (0..self.height).map(|y| canvas.grid.row(y)).collect()
+        rows.extend((0..height).map(|y| canvas.grid.row(y)));
     }
 
     fn cx(&self) -> Cx {
         Cx {
             width: Margins::of(self.cols).width,
-            rows: self.most(),
+            rows: self.most() - u16::from(self.pager()),
             focused: self.here,
             now: self.now,
             utc_offset: self.utc_offset,
@@ -502,10 +627,16 @@ impl Below {
         }
     }
 
+    fn pager(&self) -> bool {
+        self.here && self.queue.page.is_some() && self.most() >= 7 && self.cols >= 12
+    }
+
     /// The most rows that a question takes. The client keeps at least two.
     fn most(&self) -> u16 {
         let half = self.rows / 2;
-        if self.here {
+        if self.here && self.queue.page.is_some() {
+            self.rows.saturating_sub(2)
+        } else if self.here {
             half.max(ANSWERS.min(self.rows.saturating_sub(2)))
         } else {
             half
@@ -585,10 +716,16 @@ impl Below {
             (self.placed, self.scroll) = (stands, Scroll::default());
         }
         let margins = Margins::of(self.cols);
-        let scroll = &mut self.scroll;
-        self.frame = layout::alone(Which::Queue, lines, margins, self.height, scroll);
+        // Only a request that overflows needs to give up a row for paging.
+        let controls = self.pager() && lines.len() > usize::from(self.most());
+        let room = self.height.saturating_sub(controls.into());
+        self.frame = layout::alone(Which::Queue, lines, margins, room, &mut self.scroll);
+        if controls {
+            self.frame.page_controls(Which::Queue, margins, room);
+        }
         self.targets.top = self.rows.saturating_sub(self.height);
         self.targets.prepare(&self.frame, by_daemon);
+        self.place_details();
     }
 
     fn lines(&mut self) -> Vec<Line> {
@@ -630,7 +767,17 @@ impl Below {
     /// While something is `selected`, those are about that.
     fn rule(&self, cx: &Cx, selected: Foot) -> Line {
         let dim = |text: &str| Token::new(Tone::Dim, text);
-        let turn = |does| vec![Token::new(Tone::Text, "Ctrl+Q"), dim(does).gap(" ")];
+        let turn = |does| {
+            let action = dim(does).gap(" ");
+            vec![
+                Token::new(Tone::Text, "Ctrl+Q"),
+                if cx.width < 32 {
+                    action.or(6, "")
+                } else {
+                    action
+                },
+            ]
+        };
         let (need, at, count) = self.queue.opened(&self.home, cx);
         let sign = need.map_or_else(|| Piece::new(Tone::Text, "?"), sign);
         let line = |mut head: Head| {
@@ -662,22 +809,40 @@ impl Below {
         let Some(need) = need else {
             return line(Head::about(sign, Vec::new()));
         };
-        let mut left = vec![Token::new(tone, called(need))];
+        let name = Token::new(tone, called(need));
+        let mut left = vec![if need.care {
+            name.or(4, "High risk")
+        } else {
+            name.or(7, "")
+        }];
         if count > 1 {
             left.push(dim(&format!("{} of {count}", at + 1)).or(2, ""));
         }
-        if need.until.is_some() {
+        if let Some(until) = need.until {
             let (left_over, cells) = wait(need, self.now);
-            left.push(Token::of(left_over).cells(cells));
+            let (_, short) = super::remaining(until.saturating_sub(self.now));
+            left.push(Token::of(left_over).cells(cells).or(1, short).or(5, ""));
         }
         if !self.here {
             if self.folded {
                 let first = need.text.lines().next().unwrap_or_default();
                 left.push(Token::title(Tone::Dim, first, 0).gap("  "));
             }
-            return line(Head::about(sign, left).right(turn("answer")).tap(TURN));
+            let mut right = turn("answer");
+            if !self.folded {
+                right.insert(0, dim("Expand").or(1, "").tap(EXPAND));
+            }
+            return line(Head::about(sign, left).right(right).tap(TURN));
         }
-        let foot = self.queue.foot(&self.home, cx);
+        let mut foot = self.queue.foot(&self.home, cx);
+        // The queue has a separate key row. Here there is just one Esc
+        // button, and the page count can move to the controls below.
+        let review = |t: &Token| t.does().is_some_and(|tap| tap.0 == "Esc");
+        let reviewing = foot.right.iter().any(review);
+        foot.right.retain(|t| !review(t));
+        if self.queue.page.is_some() || cx.width < 36 {
+            foot.left = foot.left.into_iter().map(|t| t.until(3)).collect();
+        }
         left.extend(if selected.left.is_empty() {
             foot.left
         } else {
@@ -685,19 +850,79 @@ impl Below {
         });
         let mut right = selected.right;
         if right.is_empty() {
+            let name = if self.queue.page.is_some() {
+                "F6 fold"
+            } else {
+                "F6 expand"
+            };
+            right.push(Token::new(Tone::Text, name).or(3, "F6").tap(EXPAND));
             let arrows = self.queue.arrows(&self.home, cx);
-            right.extend(arrows.iter().map(|arrows| dim(arrows).or(3, "")));
-            right.extend(foot.right);
-            if !self.queue.open() && !self.queue.writing {
-                right.push(dim("Esc back").or(4, ""));
+            right.extend(arrows.iter().map(|arrows| dim(arrows).or(2, "")));
+            let short = cx.width <= 42;
+            right.extend(foot.right.into_iter().map(|token| {
+                if short {
+                    token.gap(" ").until(6)
+                } else {
+                    token
+                }
+            }));
+            if !self.queue.writing || reviewing {
+                let back = dim("Esc back").or(4, "Esc").or(5, "").tap("Esc");
+                right.push(if short { back.gap(" ") } else { back });
             }
         }
         line(Head::about(sign, left).right(right).tap(TURN))
     }
 
+    /// Expand even a request that fits inline. Keep the queue's existing
+    /// version, read tracking, choices, and drafts. Expansion never sends.
+    fn expand(&mut self, ms: u64) {
+        if self.next.is_some() || self.queue.finished().is_some() {
+            return;
+        }
+        self.take(None, ms);
+        if !self.here {
+            return;
+        }
+        self.note_read(ms);
+        if self.queue.page.take().is_none() {
+            let mut cx = self.cx();
+            let (Some(need), ..) = self.queue.opened(&self.home, &cx) else {
+                return;
+            };
+            // Use Show all's focus and read rules, with the space the
+            // expanded request will have after the next terminal resize.
+            cx.rows = self.rows.saturating_sub(2);
+            let cx = under(&cx);
+            let shown = self.queue.shown(need, &self.home, &cx);
+            let keep = self.queue.on;
+            self.queue
+                .perform(Choice::ShowAll(shown.text.len()), &shown, &self.home, &cx);
+            self.queue.on = keep;
+        }
+        // Retain a deliberate choice, in particular Reject. An expansion
+        // button itself is never a choice of the underlying request.
+        if matches!(
+            self.queue.on,
+            Some(Choice::ShowAll(_) | Choice::ShowAnswers | Choice::ShowActions)
+        ) {
+            self.queue.on = None;
+        }
+        self.scroll = Scroll::default();
+        self.height = 0;
+        self.pressed = Some(ms);
+        self.end_press();
+        self.targets = Targets::default();
+        self.place(true);
+    }
+
     fn key(&mut self, key: Key, ms: u64) -> Option<HomeRequest> {
         if self.next.is_none() && self.selection.key(key, self.queue.field()) {
             self.place(false);
+            return None;
+        }
+        if key == DETAILS || key == Key::plain(Code::Esc) && self.queue.page.is_some() {
+            self.expand(ms);
             return None;
         }
         // Ctrl+C is the way out of anything. The next one is for the client.
@@ -722,6 +947,19 @@ impl Below {
         let enter = key == Key::plain(Code::Enter);
         let again = self.is_again(ms);
         self.pressed = enter.then_some(ms);
+        if self.queue.page.is_some()
+            && plain
+            && !self.queue.writing
+            && let Some(pages) = self.frame.pages
+            && matches!(key.code, Code::Home | Code::End)
+        {
+            pages.go(
+                &mut self.scroll,
+                if key.code == Code::Home { "Top" } else { "End" },
+            );
+            self.place(false);
+            return None;
+        }
         let free = self.scroll.follow();
         // It closes words whose question has gone, and nobody gets them back. Right after that,
         // it was meant for the question.
@@ -911,6 +1149,21 @@ impl Below {
         });
         // The rows can come under a finger that is already on its way down.
         if again && !types || !self.targets.settled(hit.row, at) {
+            return None;
+        }
+        if self.frame.rows[hit.row].key == crate::controls::PAGES
+            && let Some(pages) = self.frame.pages
+        {
+            pages.go(&mut self.scroll, &hit.tap.0);
+            self.place(false);
+            return None;
+        }
+        if hit.tap.0 == EXPAND || hit.tap.0 == "Esc" && self.queue.page.is_some() {
+            self.expand(ms);
+            return None;
+        }
+        if hit.tap.0 == "Esc" && self.here && !self.queue.writing {
+            self.leave();
             return None;
         }
         if let Some(key) = self.selection.key_of(&hit.tap.0, ms) {

@@ -19,6 +19,7 @@ mod live;
 pub(crate) mod missions;
 pub(crate) mod models;
 pub(crate) mod needs;
+pub(crate) mod pane;
 pub(crate) mod projects;
 mod recent;
 pub(crate) mod reclaim;

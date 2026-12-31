@@ -312,6 +312,20 @@ impl Frame {
         }
     }
 
+    /// The row below a standalone reader. It follows the actual viewport
+    /// even after a drag leaves the keyboard highlight out of sight.
+    pub(crate) fn page_controls(&mut self, which: Which, margins: Margins, y: u16) {
+        if let Some(line) = self.pages.and_then(|p| p.controls(margins.width)) {
+            self.fill(
+                Region::Main,
+                margins,
+                y,
+                [((which, line), Cut::default())],
+                0..0,
+            );
+        }
+    }
+
     /// Adds the preview in these rows of the screen. It scrolls by itself, and the highlight
     /// never goes there.
     pub fn beside(
@@ -859,6 +873,32 @@ pub(crate) fn alone(
     let mut frame = Frame::empty(margins.end());
     frame.pages = pages;
     frame.fill(Region::Main, margins, 0, list, thumb);
+    frame
+}
+
+/// A fixed heading over a read-only document. A wheel step need only
+/// copy the visible lines, even in a long chapter or a mission log.
+pub(crate) fn reader(
+    which: Which,
+    head: Line,
+    lines: &[Line],
+    margins: Margins,
+    room: usize,
+    at: usize,
+) -> Frame {
+    let mut frame = Frame::empty(margins.end());
+    let visible = lines[at..].iter().take(room).cloned();
+    let rows = std::iter::once(head)
+        .chain(visible)
+        .map(|line| ((which, line), Cut::default()));
+    let track = thumb(room, at, lines.len());
+    frame.fill(
+        Region::Main,
+        margins,
+        0,
+        rows,
+        1 + track.start..1 + track.end,
+    );
     frame
 }
 

@@ -286,7 +286,7 @@ pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) ->
 }
 
 /// When Vapor looks at it again. A mission that waits for usage goes on when there is some.
-fn check(mission: &Mission, cx: &Cx) -> Option<String> {
+pub(crate) fn check(mission: &Mission, cx: &Cx) -> Option<String> {
     if let MissionState::WaitingForUsage { until: Some(_) } = mission.state {
         return None;
     }
@@ -628,7 +628,7 @@ fn auto_stop(mission: &Mission, cx: &Cx) -> Option<String> {
 }
 
 /// Where it works, how often, and on which models. Then what it used, and what fuel is.
-fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
+pub(crate) fn facts(mission: &Mission, width: usize, cx: &Cx) -> Vec<Line> {
     let folder = tiles::folder(&mission.folder);
     let often = often(mission, cx).into_iter().flatten();
     let facts = [folder]

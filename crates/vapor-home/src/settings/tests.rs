@@ -344,12 +344,12 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 50, 14, false),
-        (50, 50, 14, false),
-        (49, 37, 1, false),
-        (37, 37, 1, false),
-        (36, 28, 1, true),
-        (4, 28, 1, true),
+        (60, 53, 15, false),
+        (53, 53, 15, false),
+        (52, 39, 1, false),
+        (39, 39, 1, false),
+        (38, 29, 1, true),
+        (4, 29, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
@@ -377,6 +377,7 @@ Vapor does these without asking.
   [✓] Also switch to another client
 [✓] Focus Needs you when idle
 [✓] Questions below their session
+[✓] Session details in Rex
 [✓] Run Vapor Shepherd
     Removes merged worktrees after 7 days.
 [ ] Local question hints

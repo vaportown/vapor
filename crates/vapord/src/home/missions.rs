@@ -392,6 +392,66 @@ fn waits(
     }
 }
 
+/// Keep the shared Home preview small. Only a reader on the Log tab needs
+/// a page of original entries, including the brief as it was written then.
+/// The cursor is an entry number in this mission, never an offset from now.
+pub(super) fn complete(
+    db: &VaporStore,
+    row: &mut Mission,
+    log_through: Option<u64>,
+    missions: &[Mission],
+) -> Option<vapor_proto::below::LogPage> {
+    let count = if log_through == Some(0) { LINES } else { 0 };
+    let listed = db.list_missions(Some(&row.id), count).ok()?.pop()?;
+    let m = listed.mission;
+    if m.updated != row.updated || m.title != row.title || m.id != row.id {
+        return None;
+    }
+    let brief = if m.status == Status::Archived {
+        WORDS
+    } else {
+        BRIEF
+    };
+    // Several edits can land in a second. Check the preview itself too.
+    if row.brief == start_of(&m.brief, brief) {
+        row.brief = m.brief;
+    }
+    if row.status == start_of(&m.status_line, WORDS) {
+        row.status = m.status_line;
+    }
+    let through = log_through?;
+    let entries = if through == 0 {
+        listed.log
+    } else {
+        db.mission_log_through(&row.id, through.min(m.last_line), LINES)
+            .ok()?
+    };
+    let oldest = entries.first()?.seq;
+    let newest = entries.last()?.seq;
+    let next = newest.saturating_add(LINES as u64);
+    let title = |id: &str| {
+        missions
+            .iter()
+            .find(|m| m.id == id)
+            .map_or_else(|| "another mission".into(), |m| m.title.clone())
+    };
+    row.log = entries
+        .into_iter()
+        .rev()
+        .map(|entry| LogLine {
+            at: entry.at,
+            kind: kind(entry.kind),
+            by: by(&entry, &row.id, title),
+            text: entry.text,
+        })
+        .collect();
+    Some(vapor_proto::below::LogPage {
+        through,
+        older: (oldest > 1).then(|| oldest - 1),
+        newer: (newest < m.last_line).then_some(if next < m.last_line { next } else { 0 }),
+    })
+}
+
 fn start_of(text: &str, most: usize) -> String {
     match text.char_indices().nth(most) {
         Some((end, _)) => format!("{}…", text[..end].trim_end()),
@@ -746,19 +806,36 @@ async fn create(
     Ok(mission.id)
 }
 
-/// The first line of the prompt that says something. The chat finds a better title.
-fn title(prompt: &str) -> String {
-    const LONGEST: usize = 60;
+fn first_line(prompt: &str) -> String {
     let line = prompt
         .lines()
         .map(|l| l.trim_start_matches(['#', '-', '*', ' ', '\t']).trim())
         .find(|l| !l.is_empty())
         .unwrap_or("Mission");
     let line = redact_secrets(line);
-    let line: String = line.chars().filter(|c| !c.is_control()).collect();
+    line.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// A saved title can end with an ellipsis, even before this release.
+/// Show the matching source line separately. A later brief cannot
+/// supply the missing words of an unrelated, older title.
+pub(super) fn title_context(db: &VaporStore, notification: &str) -> Option<String> {
+    let mission = db.mission_under_review(notification).ok()??;
+    let prefix = mission.title.strip_suffix('…').filter(|s| !s.is_empty())?;
+    let line = first_line(&mission.brief);
+    (line.starts_with(prefix) && line != mission.title && line.len() > prefix.len())
+        .then(|| format!("First line of the brief {line:?}"))
+}
+
+/// The first line of the prompt that says something. The chat finds a better title.
+fn title(prompt: &str) -> String {
+    const LONGEST: usize = vapor_notify::record::MAX_TITLE;
+    let line = first_line(prompt);
     let Some((end, _)) = line.char_indices().nth(LONGEST) else {
         return line;
     };
+    // Leave one character for the ellipsis, also for multibyte titles.
+    let end = line.floor_char_boundary(end - 1);
     let end = line[..end]
         .rfind(' ')
         .filter(|n| *n > end / 2)

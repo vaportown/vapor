@@ -143,7 +143,7 @@ pub(crate) async fn read(
     peer: Option<Extension<ConnectInfo<Peer>>>,
     body: Bytes,
 ) -> Result<Json<Asks>, StatusCode> {
-    let session = caller(&state, &writer, &rule, peer, &body).await?;
+    let (session, _) = caller(&state, &writer, &rule, peer, &body).await?;
     let Read { have, shows, .. } =
         serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let until = Instant::now() + Duration::from_secs(HOLD_SECS);
@@ -196,7 +196,7 @@ pub(crate) async fn act(
     peer: Option<Extension<ConnectInfo<Peer>>>,
     body: Bytes,
 ) -> Result<Json<HomeReply>, StatusCode> {
-    let session = caller(&state, &writer, &rule, peer, &body).await?;
+    let (session, _) = caller(&state, &writer, &rule, peer, &body).await?;
     let Act { request, .. } = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let (HomeRequest::Answer { need, .. } | HomeRequest::Later { need }) = &request else {
         return Err(StatusCode::FORBIDDEN);
@@ -242,13 +242,13 @@ struct Head {
 }
 
 /// The session that the caller runs. Everybody else is refused.
-async fn caller(
+pub(in crate::home) async fn caller(
     state: &DaemonState,
     writer: &Writer,
     rule: &HostRule,
     peer: Option<Extension<ConnectInfo<Peer>>>,
     body: &[u8],
-) -> Result<String, StatusCode> {
+) -> Result<(String, u32), StatusCode> {
     let head: Head = serde_json::from_slice(body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let here = matches!(rule, HostRule::Loopback(_) | HostRule::Socket);
     let own = matches!(writer, Writer::Wrapper { session } if *session == head.session_id);
@@ -256,14 +256,14 @@ async fn caller(
         return Err(StatusCode::FORBIDDEN);
     }
     let (reader, peer) = (state.clone(), peer.map(|p| p.0.0));
-    let (session, _) = crate::blocking::run(move || wrapper(&reader, &head.session_id, peer))
+    let binding = crate::blocking::run(move || wrapper(&reader, &head.session_id, peer))
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .ok_or(StatusCode::FORBIDDEN)?;
     if head.format != wire::FORMAT {
         return Err(StatusCode::UPGRADE_REQUIRED);
     }
-    Ok(session)
+    Ok(binding)
 }
 
 /// In the order of the queue. `None` when the store can't be read.

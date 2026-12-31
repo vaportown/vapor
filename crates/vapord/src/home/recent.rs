@@ -455,6 +455,16 @@ impl Eyes {
     }
 }
 
+/// OpenCode has no saved chapter summaries. Only use the latest reply
+/// from its own database. A new unanswered request hides the last reply.
+pub(super) fn opencode_answer(state: &DaemonState, id: &str, expanded: bool) -> Option<String> {
+    use vapor_proto::home::MomentKind;
+    let place = Place::at(state, id)?;
+    let last = opencode::latest(&state.effective_home_dir(), &place, expanded)?;
+    (matches!(last.kind, MomentKind::Said | MomentKind::Update) && place.current(state, id))
+        .then_some(last.text)
+}
+
 /// The local companion reads one bounded transcript without leaving a screen open.
 pub(super) fn conversation(
     state: &DaemonState,

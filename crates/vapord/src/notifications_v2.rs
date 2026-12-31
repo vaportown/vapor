@@ -12,6 +12,7 @@
 //! | `answer`, `acknowledge`, `snooze` | Yes | No | No |
 //! | `resolve` | Yes | Only `withdrawn`, for what its session asked | No |
 //! | `POST /v2/question/below`, and its `act` | No | No | Yes, for its own session |
+//! | `POST /v2/session/details` | No | No | Yes, for its own Rex pane |
 //!
 //! A question and its answer can hold a password. A session needs no token to read its own,
 //! because the daemon forgets them when it restarts and 0.7.85 sends none: the program that
@@ -649,6 +650,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
                 .route("/permission-menu/timed", post(needs::report))
                 .route("/question/timed", post(needs::report_question))
                 .route("/question/below", post(needs::read_below))
+                .route("/session/details", post(crate::home::pane::read))
                 .route("/question/below/act", post(needs::act_below))
                 .route("/question/ask", post(needs::ask_client))
                 .route("/question/opencode", post(needs::opencode_question))

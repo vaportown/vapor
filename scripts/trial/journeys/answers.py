@@ -259,6 +259,35 @@ def said(home, count=1):
     return [r["text"] for r in got]
 
 
+@journey("sessions.live", "queue.person-answers", "settings.now", limit=200, new=True, classic=True)
+def session_details(home):
+    """Each client keeps its draft while the person reads the pane. The setting also changes in an open pane."""
+    for client in MODELS:
+        home.login(client)
+    home.begin()
+    home.screen()
+    home.wait_for_logins(len(MODELS))
+    for client, model in MODELS.items():
+        task = f"Plan a page with {client}"
+        home.plan(**{task: [["say", "The plan is ready."]]})
+        session = home.start_session(task, model)
+        home.client(task)
+        home.act(do="open", session=session)
+        home.front("The plan is ready.", "F6 Details", picture=f"{client}-summary")
+        home.app.type("Keep this draft")
+        home.front("Keep this draft")
+        home.app.key("f6")
+        home.front("Session", "Esc close", "Started", picture=f"{client}-details")
+        home.app.key("enter")
+        home.app.key("esc")
+        home.front("Keep this draft", "F6 Details")
+        home.check(not any(r["prompt"] == "Keep this draft" for r in home.calls("prompt")), "the reader submitted the draft")
+    home.vapor("settings", "session-details", "off")
+    until(lambda: "F6 Details" not in home.app.text(), "the summary still takes up space", 30)
+    home.vapor("settings", "session-details", "on")
+    home.front("Keep this draft", "F6 Details")
+
+
 @journey("queue.first", "queue.answer-once", limit=200, classic=True)
 def below_its_client(home):
     """Each client's session asks something. The person opens it from Vapor's screen, finds the question below the client, and answers there."""
@@ -274,6 +303,8 @@ def below_its_client(home):
         me.tap("Open")
         # They came to answer, so the question has the keys at once.
         home.front(ASKED, *OPTIONS, "Esc back", picture=f"{client}-asks")
+        home.app.key("f6")
+        home.front(ASKED, *OPTIONS, "F6 fold", picture=f"{client}-expanded")
         time.sleep(0.5)  # What was drawn a moment ago takes no answer.
         home.app.key("right")
         home.front("Esc back")
@@ -348,6 +379,7 @@ def two_below(home):
     home.front("I asked twice.", "Which color?", "Blue", "Ctrl+Q answer", picture="the-first")
     home.vapor("settings", "session-questions", "off")
     until(lambda: "Which color?" not in home.app.text(), "the question stays below the session although the setting is off", 40)
+    home.front("F6 Details")
     me.sees("Which color?")
     home.vapor("settings", "session-questions", "on")
     home.front("Which color?", "Blue", within=40)

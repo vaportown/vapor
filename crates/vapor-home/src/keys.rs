@@ -436,6 +436,7 @@ fn csi(rest: &[u8]) -> Step {
             Some(6) => key(Code::PageDown, mods & 0x3f),
             Some(12) => key(Code::F2, mods & 0x3f),
             Some(14) => key(Code::F4, mods & 0x3f),
+            Some(17) => key(Code::F6, mods & 0x3f),
             Some(24) => key(Code::F12, mods & 0x3f),
             // Another way to send a key with its modifiers.
             Some(27) => named(field(2, 0).unwrap_or(0), None, None, mods & 0x3f),
@@ -452,6 +453,7 @@ fn named(code: u32, shifted: Option<u32>, base: Option<u32>, mods: u16) -> Optio
     let code = match code {
         27 => Code::Esc,
         57367 => Code::F4,
+        57369 => Code::F6,
         57375 => Code::F12,
         13 | 57414 => Code::Enter,
         9 => Code::Tab,
@@ -584,6 +586,7 @@ mod tests {
             (b"\x1bOQ", b"\x1b[12~", F2, 0),
             (b"\x1b[Q", b"\x1b[1;1:1Q", F2, 0),
             (b"\x1bOS", b"\x1b[14~", F4, 0),
+            (b"\x1b[17~", b"\x1b[57369u", F6, 0),
             (b"\x1b[S", b"\x1b[57367u", F4, 0),
             (b"\x1b[24~", b"\x1b[57375u", F12, 0),
             (b"\x1b[24;2~", b"\x1b[57375;2u", F12, SHIFT),

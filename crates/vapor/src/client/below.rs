@@ -8,7 +8,7 @@ use super::{DaemonEndpoint, VaporClient, http_request_async_with_auth};
 use crate::below::{Rows, Told};
 use std::time::Duration;
 use tokio::time::{Instant, sleep};
-use vapor_proto::below::{ACT, Act, Asks, HOLD_SECS, READ, Read};
+use vapor_proto::below::{ACT, Act, Asks, DETAILS, HOLD_SECS, Pane, PaneRead, READ, Read};
 use vapor_proto::home::{FORMAT, HomeReply, Refusal};
 
 /// Without the daemon for this long, a question goes away. Its answer would reach nobody.
@@ -34,6 +34,41 @@ trait Daemon: Sync {
     fn post(&self, path: &'static str, body: Vec<u8>) -> impl Future<Output = Reply> + Send;
 }
 
+impl VaporClient {
+    /// OpenCode has its own approval channel. It has no subscription
+    /// settings poll to hint at new questions, so check while the pane
+    /// has room. The broker drops this future when the client exits.
+    pub(crate) async fn watch_opencode_pane(&self, session: String, rows: Option<Rows>) {
+        let (Some(endpoint), Some(rows)) = (self.session_access_endpoint(), rows) else {
+            return;
+        };
+        let mut random = [0_u8; 16];
+        if vapor_os::secrets::fill_random(&mut random).is_err() {
+            return;
+        }
+        let instance = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let hints = async {
+            let mut told = rows.told();
+            while told.wait_for(|t| t.room).await.is_ok() {
+                sleep(Duration::from_secs(3)).await;
+                if told.borrow().shows.is_empty() {
+                    rows.hint();
+                }
+            }
+        };
+        tokio::join!(
+            hints,
+            watch(
+                self.clone(),
+                endpoint.clone(),
+                session,
+                instance,
+                rows.clone()
+            )
+        );
+    }
+}
+
 pub(super) async fn watch(
     client: VaporClient,
     endpoint: DaemonEndpoint,
@@ -50,7 +85,16 @@ pub(super) async fn watch(
         endpoint: &endpoint,
         session: &session,
     };
-    tokio::join!(wrapper.read(&rows, &daemon), wrapper.act(&rows, &daemon));
+    let details = async {
+        if crate::rex::is_inside_rex() && crate::host_tty::stdio_is_interactive() {
+            wrapper.details(&rows, &daemon).await;
+        }
+    };
+    tokio::join!(
+        wrapper.read(&rows, &daemon),
+        wrapper.act(&rows, &daemon),
+        details
+    );
 }
 
 /// The wrapper that asks.
@@ -61,6 +105,62 @@ struct Wrapper<'a> {
 }
 
 impl Wrapper<'_> {
+    /// A separate wait, even when the queue is empty. A resize that
+    /// hides the reader cancels the request. On return, ask for fresh data.
+    async fn details(self, rows: &Rows, daemon: &impl Daemon) {
+        let mut told = rows.told();
+        let mut have = None;
+        let mut retry = AGAIN;
+        loop {
+            if told.wait_for(|t| t.room).await.is_err() {
+                return;
+            }
+            let Told {
+                expanded,
+                log_through,
+                ..
+            } = *told.borrow();
+            let read = json(&PaneRead {
+                format: FORMAT,
+                session_id: self.session.into(),
+                instance: self.instance.into(),
+                have,
+                expanded,
+                log_through,
+            });
+            let reply = tokio::select! {
+                biased;
+                change = async {
+                    told.wait_for(|t| !t.room || t.expanded != expanded || t.log_through != log_through).await.map(|t| t.room)
+                } => {
+                    if !matches!(change, Ok(true)) { rows.details(None); }
+                    have = None;
+                    continue;
+                }
+                reply = daemon.post(DETAILS, read) => reply,
+            };
+            match reply.and_then(|body| parse::<Pane>(&body)) {
+                Ok(pane) => {
+                    if have != Some(pane.version) {
+                        rows.details(pane.details);
+                    }
+                    have = Some(pane.version);
+                    retry = AGAIN;
+                }
+                Err(no) => {
+                    rows.details(None);
+                    have = None;
+                    if no == No::Ever {
+                        // A different daemon may replace the old one.
+                        retry = Duration::from_secs(60);
+                    }
+                    sleep(retry).await;
+                    retry = (retry * 2).min(Duration::from_secs(60));
+                }
+            }
+        }
+    }
+
     /// Asks when the daemon has hinted at something. While a question stands, a request is held
     /// there all the time, so the question goes away with its answer.
     async fn read(self, rows: &Rows, daemon: &impl Daemon) {
@@ -70,7 +170,7 @@ impl Wrapper<'_> {
         // changes, so its last reply says little.
         let mut away: Option<Instant> = None;
         loop {
-            let Told { hint, shows } = told.borrow_and_update().clone();
+            let Told { hint, shows, .. } = told.borrow_and_update().clone();
             if have.is_none() && seen == Some(hint) {
                 if told.changed().await.is_err() {
                     return;
@@ -257,6 +357,111 @@ mod tests {
             let asked = timeout(Duration::from_secs(600), self.0.recv()).await;
             assert!(asked.is_err(), "{:?}", asked.unwrap().map(|a| a.body));
         }
+    }
+
+    // [sessions.live] Size gates the long poll. A disconnected
+    // wrapper forgets private rows and asks again without a version.
+    #[tokio::test(start_paused = true)]
+    async fn a_small_or_disconnected_terminal_keeps_no_details() {
+        let rows = Rows::default();
+        let (test, asked) = mpsc::unbounded_channel();
+        let own = rows.clone();
+        let task = tokio::spawn(async move {
+            Wrapper {
+                session: "own",
+                instance: "wrapper",
+            }
+            .details(&own, &test)
+            .await;
+        });
+        let mut asks = Requests(asked);
+        asks.hears_nothing().await;
+        rows.resize(60, 24);
+        let first = asks.next().await;
+        assert_eq!(first.path, DETAILS);
+        assert_eq!(first.body["session_id"], "own");
+        assert_eq!(first.body["shows"], Value::Null);
+        let mut data = crate::below::tests::details();
+        let mut mission = vapor_home::sample::busy().missions.remove(0);
+        mission.waiting.clear();
+        mission.log = vec![vapor_proto::home::LogLine {
+            at: 1,
+            kind: vapor_proto::home::LogKind::Message,
+            by: "Manager".into(),
+            text: "Entry five".into(),
+        }];
+        data.session.role = Some(vapor_proto::home::Role::Worker);
+        data.session.mission = Some(mission.id.clone());
+        data.mission = Some(mission);
+        let pane = Pane {
+            version: 42,
+            details: Some(data),
+        };
+        first.say(&pane);
+        let mut held = asks.next().await;
+        assert_eq!(held.body["have"], 42);
+        assert!(!rows.latest().lines.is_empty());
+        rows.draw();
+        assert!(rows.sort(b"\x1b[17~", false).is_empty());
+        rows.draw();
+        held.dropped().await;
+        let open = asks.next().await;
+        assert_eq!(open.body["expanded"], true);
+        assert_eq!(open.body["have"], Value::Null);
+        let mut full = pane.clone();
+        full.version = 43;
+        full.details.as_mut().unwrap().session.summary = "Full answer".into();
+        open.say(&full);
+        let mut held = asks.next().await;
+        assert_eq!(held.body["have"], 43);
+        assert!(rows.latest().lines.join("\n").contains("Full answer"));
+        assert_eq!(held.body["log_through"], Value::Null);
+        assert!(rows.sort(b"\x1b[C\x1b[C", false).is_empty());
+        rows.draw();
+        held.dropped().await;
+        let latest = asks.next().await;
+        assert_eq!(latest.body["log_through"], 0);
+        full.version = 44;
+        full.details.as_mut().unwrap().log = Some(vapor_proto::below::LogPage {
+            through: 0,
+            older: Some(4),
+            newer: None,
+        });
+        latest.say(&full);
+        let mut held = asks.next().await;
+        rows.draw();
+        assert!(rows.sort(b"\x1b[6~", false).is_empty());
+        rows.draw();
+        held.dropped().await;
+        let mut held = asks.next().await;
+        assert_eq!(held.body["log_through"], 4);
+        assert_eq!(held.body["have"], Value::Null);
+        assert!(rows.sort(b"\x1b[17~", false).is_empty());
+        rows.draw();
+        held.dropped().await;
+        let closed = asks.next().await;
+        assert_ne!(closed.body["expanded"], true);
+        assert_eq!(closed.body["log_through"], Value::Null);
+        assert_eq!(closed.body["have"], Value::Null);
+        closed.say(&pane);
+        let mut held = asks.next().await;
+        rows.resize(60, 7);
+        held.dropped().await;
+        assert!(rows.latest().lines.is_empty());
+        asks.hears_nothing().await;
+        rows.resize(60, 24);
+        let fresh = asks.next().await;
+        assert_eq!(fresh.body["have"], Value::Null);
+        fresh.say(&pane);
+        asks.next().await.fail(No::Yet);
+        let retry = asks.next().await;
+        assert_eq!(retry.body["have"], Value::Null);
+        assert!(rows.latest().lines.is_empty());
+        retry.say(&pane);
+        asks.next().await.fail(No::Ever);
+        tokio::task::yield_now().await;
+        assert!(rows.latest().lines.is_empty());
+        task.abort();
     }
 
     /// The link of a session that asks nothing yet.

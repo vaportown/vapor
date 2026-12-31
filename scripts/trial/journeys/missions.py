@@ -9,6 +9,49 @@ from journeys import journey
 from rex import TERMINAL
 
 
+@journey("missions.chat", "sessions.live", "queue.person-answers", limit=210, new=True)
+def read_an_edit(home):
+    """Read the mission itself, then inspect a proposed rename below the independent session asking for permission."""
+    home.login("claude")
+    home.begin()
+    home.screen()
+    home.wait_for_logins(1)
+    topic = "Compare the nightly builds"
+    first = topic + ". " + "Measure startup and record the cold run. " * 7 + "Include the last target."
+    brief = first + "\nOnly publish a report after the closing review."
+    home.set("manager", [{"when": topic, "status": "Waiting for the next build.", "next_check": 3600, "done": False, "actions": []}])
+    chat, task = "You are the chat of a Vapor mission", "Suggest a clearer title"
+    home.plan(**{chat: [["say", "I can see the nightly builds."]], task: [["work", 900]]})
+    mission = json.loads(home.vapor("mission", "create", brief, "--json"))["id"]
+    home.act(do="open", session=mission)
+    home.client(chat, 90)
+    home.front("Mission chat", "F6 Details", picture="chat-summary")
+    home.app.key("f6")
+    home.front("BRIEF", "Include the last target.", "after the closing review.", "Esc close", picture="whole-brief")
+    home.app.key("esc")
+    home.front("Mission chat", "F6 Details")
+
+    session = home.start_session(task, "opus")
+    home.client(task)
+    home.act(do="open", session=session)
+    home.front("F6 Details")
+    home.app.type("Keep my draft")
+    home.front("Keep my draft")
+    command = f"vapor mission edit {mission} --title 'Nightly build comparisons'"
+    home.tell(task, "steps", steps=[["shell", command], ["say", "I proposed a title."]])
+    home.front("Apply this mission edit?", "Ctrl+Q answer", picture="review")
+    home.app.key("q", "ctrl")
+    home.front("Esc back")
+    home.app.key("f6")
+    home.front("F6 fold", "Saved title", "Nightly build comparisons", "Include the last target.", "Reject", picture="whole-edit")
+    home.app.key("esc")
+    home.front("F6 expand")
+    home.app.key("esc")
+    home.front("Keep my draft", "Ctrl+Q answer")
+    shown = json.loads(home.vapor("mission", "show", mission, "--json"))
+    home.check(shown["title"].startswith(topic), "reading or folding the edit approved it")
+
+
 @journey("missions.list", "missions.wait", "missions.any-client", "missions.stop", limit=330)
 def from_brief_to_archive(home):
     home.login("claude")

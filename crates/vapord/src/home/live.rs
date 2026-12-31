@@ -132,6 +132,43 @@ impl Lines {
     }
 }
 
+/// A pane already shows the client's terminal. Use its reports and watch
+/// results without tailing another copy of the conversation in every tab.
+#[derive(Default)]
+pub(super) struct Pane {
+    changes: Changes,
+    pulls: Pulls,
+}
+
+impl Pane {
+    pub(super) fn read(&mut self, state: &crate::state::DaemonState, row: &Session) -> Vec<Live> {
+        let (beside, runs) = Sights::read(state, &row.id);
+        let clock = crate::state::DaemonState::now_secs();
+        if let Some(change) = self.changes.read(state, &row.id)
+            && let Some(live) = change.live(runs.as_ref(), clock)
+        {
+            // A pending switch can name another login. The pane has no address book.
+            return vec![match live {
+                Live::Changing(vapor_proto::home::Changing::Login(_)) => {
+                    Live::Changing(vapor_proto::home::Changing::Switching)
+                }
+                other => other,
+            }];
+        }
+        let mut live: Vec<_> = self
+            .pulls
+            .read(state, &row.id)
+            .iter()
+            .filter_map(|p| p.live(clock))
+            .collect();
+        if row.state == SessionState::Working {
+            live.extend(runs.map(|doing| Live::Doing(doing.what)));
+            live.extend((beside > 0).then_some(Live::Beside(beside)));
+        }
+        live
+    }
+}
+
 impl Line {
     fn live(&mut self, working: bool, now: Instant, clock: Secs) -> Option<Vec<Live>> {
         let facts = self.facts.as_ref()?;
