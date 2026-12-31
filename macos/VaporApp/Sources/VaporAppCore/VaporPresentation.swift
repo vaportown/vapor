@@ -20,7 +20,6 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private let presentPopover: @MainActor (NSPopover) -> Void
     private let presentWindow: @MainActor (NSWindow) -> Void
     private var savedFrame: NSRect?
-    private(set) var hasShownScreen = false
     private(set) var popover: NSPopover?
     private(set) var window: NSWindow?
 
@@ -44,6 +43,8 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
             self?.window?.setContentSize(preset.size)
         }
     }
+
+    var hasScreen: Bool { window != nil || popover != nil }
 
     var isFrontmost: Bool {
         popover?.isShown == true || window?.isKeyWindow == true
@@ -123,7 +124,6 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
     }
 
     private func attach(to container: NSView, desktop: NSWindow?) {
-        hasShownScreen = true
         // A transfer keeps focus in Vapor. Do not send a terminal blur and focus pair.
         screen.terminalView.movingBetweenHosts = screen.view.window != nil
         defer { screen.terminalView.movingBetweenHosts = false }

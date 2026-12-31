@@ -419,6 +419,32 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(StatusBarController.clickAction(type: .rightMouseUp, modifiers: .option), .options)
     }
 
+    // [settings.first-run] Closing the small view must not silently choose Later.
+    func testReopeningAfterAQuickLookOffersSetupUntilThePersonChoosesLater() throws {
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { nil }, openRexHandler: { false })
+        let screen = VaporPopoverController(daemonClient: client)
+        let host = VaporPresentation(screen: screen, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { _ in })
+        defer { host.close() }
+        let setup = MacSetup(locate: { nil }, proceed: { host.showWindow() })
+        func needsSetup() -> Bool { setup.shouldShow(hasScreen: host.hasScreen) }
+        XCTAssertTrue(needsSetup())
+        host.showPopover()
+        XCTAssertFalse(needsSetup(), "Keep an open draft accessible")
+        let panel = try XCTUnwrap(host.popover)
+        host.popoverDidClose(Notification(name: NSPopover.didCloseNotification, object: panel))
+        XCTAssertTrue(needsSetup())
+
+        setup.later()
+        XCTAssertNotNil(host.window)
+        host.close()
+        XCTAssertNil(host.window)
+        XCTAssertFalse(needsSetup(), "Remember Later until quit")
+    }
+
     // [screen.select] The same commands reach the first responder in any window.
     func testMainMenuRoutesEditsToTheResponderAndReopenToVapor() throws {
         _ = NSApplication.shared
@@ -1178,9 +1204,7 @@ final class DesktopTests: XCTestCase {
         let host = VaporPresentation(screen: owner, presentPopover: { panel in
             if !unavailable { compact.contentView = panel.contentViewController?.view }
         }, presentWindow: { window in XCTAssertFalse(window.isVisible) })
-        XCTAssertFalse(host.hasShownScreen)
         host.showPopover()
-        XCTAssertTrue(host.hasShownScreen)
         let original = try XCTUnwrap(host.popover)
         let terminal = owner.terminalView
         let engine = try XCTUnwrap(owner.engine)
@@ -1282,7 +1306,6 @@ final class DesktopTests: XCTestCase {
         let idle = try XCTUnwrap(owner.idleTeardownWorkItem)
         idle.perform()
         XCTAssertFalse(owner.isTerminalRunning)
-        XCTAssertTrue(host.hasShownScreen, "Reopening after idle must not repeat setup")
         host.showWindow()
         XCTAssertTrue(owner.isTerminalRunning)
         host.close()

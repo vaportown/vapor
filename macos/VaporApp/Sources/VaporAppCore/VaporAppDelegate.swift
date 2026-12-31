@@ -216,18 +216,8 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
             (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
     }
 
-    private var needsSetup: Bool {
-        guard bundled else { return false }
-        if setup.inProgress { return true }
-        // Choosing Later lasts until quit, even if the person closes the window.
-        if statusBarController?.hasShownScreen == true { return false }
-        let plist = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/town.vapor.vapord.plist")
-        return RexInstaller.installedURL() == nil || !FileManager.default.fileExists(atPath: plist.path)
-    }
-
     private func showScreen(_ requested: VaporLaunch) {
-        if needsSetup {
+        if bundled && setup.shouldShow(hasScreen: statusBarController?.hasScreen == true) {
             setup.show()
         } else if requested == .window {
             statusBarController?.showWindow()

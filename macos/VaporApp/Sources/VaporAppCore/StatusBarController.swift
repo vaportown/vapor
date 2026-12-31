@@ -50,7 +50,7 @@ public final class StatusBarController: NSObject {
     }
 
     var isScreenInFront: Bool { presentation.isFrontmost }
-    var hasShownScreen: Bool { presentation.hasShownScreen }
+    var hasScreen: Bool { presentation.hasScreen }
 
     private func configureStatusButton() {
         guard let button = statusItem.button else { return }
