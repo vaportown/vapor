@@ -168,8 +168,10 @@ pub struct OtherManager {
 /// A mission, as the screen and the commands show it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Listed {
-    /// Candidate for the list, even when the caller requests no log.
-    pub latest: Option<Entry>,
+    /// A missing or unreadable entry prevents a current view of the log.
+    pub incomplete: bool,
+    /// Latest result and problem, newest first, even for a zero-length log.
+    pub reports: Vec<Entry>,
     pub mission: MissionRecord,
     /// See [`Managed::manager`].
     pub manager: String,
@@ -501,29 +503,75 @@ fn stored_status(conn: &SqliteConn, id: &str) -> Result<Option<String>, String> 
     Ok(rows.first().map(|row| row.get_string(0)))
 }
 
-/// [missions.list] Read one candidate from the same snapshot as the mission.
-/// A new brief, an edit, or a pause report ends the previous run's updates.
-/// Ordinary notes can outnumber the lines on the screen.
-fn latest_report(conn: &SqliteConn, mission: &MissionRecord) -> Result<Option<Entry>, String> {
+/// [missions.list] Read at most two candidates from the mission snapshot.
+/// Seek backwards for each kind, stopping at a new brief or pause report.
+/// A settings edit or a chat decision may leave both reports relevant.
+fn latest_reports(
+    conn: &SqliteConn,
+    mission: &MissionRecord,
+    manager: &str,
+) -> Result<Vec<Entry>, String> {
     if mission.status == Status::Archived || mission.read_to >= mission.last_line {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let rows = conn.query_cached(
-        "SELECT seq,at,author,kind,text,session_id,NULL FROM mission_log
-         WHERE mission_id=?1 AND seq>?2 AND seq<=?3 AND (
-            kind='brief' OR (kind='decision' AND author IN ('person','chat') AND request_id IS NULL)
-            OR (author IN ('worker','vapor') AND kind IN ('result','problem')))
-         ORDER BY seq DESC LIMIT 1",
+        "WITH ahead AS (
+           SELECT value FROM json_each(CASE WHEN json_valid(?4) THEN ?4 END,'$.read_ahead')
+           WHERE type='integer'
+         ), wanted(kind) AS (VALUES('result'),('problem'))
+         SELECT seq,at,author,kind,text,session_id,NULL FROM mission_log
+         WHERE mission_id=?1 AND seq IN (
+           SELECT (
+             SELECT seq FROM mission_log AS line
+             WHERE mission_id=?1 AND seq>?2 AND seq<=?3 AND (
+               line.kind='brief'
+               OR (line.kind='result' AND author='vapor' AND session_id IS NULL)
+               OR (line.kind=wanted.kind AND author IN ('worker','vapor') AND seq NOT IN ahead)
+             )
+             ORDER BY seq DESC LIMIT 1
+           ) FROM wanted
+         ) AND kind IN ('result','problem')
+           AND NOT (kind='result' AND author='vapor' AND session_id IS NULL)
+         ORDER BY seq DESC",
         &[
             mission.id.as_str().into(),
             mission.read_to.into(),
             mission.last_line.into(),
+            manager.into(),
         ],
     )?;
-    Ok(rows.first().map(entry).filter(|e| {
-        matches!(e.kind, EntryKind::Result | EntryKind::Problem)
-            && !(e.author == Author::Vapor && e.kind == EntryKind::Result && e.session.is_none())
-    }))
+    let mut reports: Vec<_> = rows.iter().map(entry).collect();
+    let Some(oldest) = reports.last().map(|e| e.seq) else {
+        return Ok(reports);
+    };
+    // A plan, folder, or checks edit can also change the assignment.
+    // Reuse the recovery parser. Bound memory even across a long history
+    // of unrelated chat actions, and never scan before the older report.
+    const PAGE: usize = 16;
+    let mut through = mission.last_line;
+    while through > oldest {
+        let edits = conn.query_cached(
+            "SELECT seq,text FROM mission_log
+             WHERE mission_id=?1 AND seq>?2 AND seq<=?3 AND kind='decision'
+               AND request_id IS NULL AND author IN ('person','chat')
+             ORDER BY seq DESC LIMIT ?4",
+            &[
+                mission.id.as_str().into(),
+                oldest.into(),
+                through.into(),
+                (PAGE as i64).into(),
+            ],
+        )?;
+        if let Some(edit) = edits.iter().find(|r| scope_change(r.text(1))) {
+            reports.retain(|e| e.seq > edit.get_u64(0));
+            break;
+        }
+        if edits.len() < PAGE {
+            break;
+        }
+        through = edits[PAGE - 1].get_u64(0) - 1;
+    }
+    Ok(reports)
 }
 
 /// The newest entries through a given line, in the order they were written.
@@ -1036,6 +1084,16 @@ fn lift_report_deadline(
             old.id
         ));
     }
+    let review_due = saved["watches"]["objectives"]
+        .as_object()
+        .is_some_and(|goals| {
+            goals.values().any(|goal| {
+                vapor_proto::missions::objective_needs_review(
+                    goal["state"].as_str().unwrap_or_default(),
+                    goal["unchanged"].as_u64().unwrap_or_default(),
+                )
+            })
+        });
     plan.report_at = None;
     let manager = saved.as_object_mut().ok_or(CHANGED)?;
     // Preserve the original watch definitions, including fields a newer
@@ -1056,10 +1114,12 @@ fn lift_report_deadline(
         manager.remove(key);
     }
     // Run the scheduler immediately without moving a later manager review.
-    // If a scheduled tick passed during the pause, use the next tick.
+    // Skip missed worker ticks. A manager's investigation may have been
+    // due at that exact time, even during a long pause.
     manager.insert("check_at".into(), now.into());
     if let (Some(run), Some(every)) = (old.run_at, old.every_secs)
         && manager.get("look_at").and_then(serde_json::Value::as_u64) == Some(run)
+        && !review_due
     {
         manager.insert("look_at".into(), next_run(run, every, now).into());
     }
@@ -1742,10 +1802,11 @@ impl VaporStore {
                 .map(|row| {
                     let (mission, readable) = checked_record(conn, row)?;
                     Ok(Listed {
-                        latest: if readable {
-                            latest_report(conn, &mission)?
+                        incomplete: !readable,
+                        reports: if readable {
+                            latest_reports(conn, &mission, manager_text(row, 19))?
                         } else {
-                            None
+                            Vec::new()
                         },
                         log: entries(conn, &mission.id, mission.last_line, lines)?,
                         manager: manager_text(row, 19).to_owned(),
@@ -1765,7 +1826,8 @@ impl VaporStore {
                         .first()
                     {
                         listed.push(Listed {
-                            latest: None,
+                            incomplete: false,
+                            reports: Vec::new(),
                             mission: listed_record(conn, row)?,
                             manager: manager_text(row, 19).into(),
                             log: Vec::new(),
@@ -1825,7 +1887,8 @@ impl VaporStore {
                 mission.done = !stale;
             }
             Ok(Some(Listed {
-                latest: None,
+                incomplete: false,
+                reports: Vec::new(),
                 mission,
                 manager: manager_text(row, 19).to_owned(),
                 log: Vec::new(),
@@ -2120,6 +2183,14 @@ impl VaporStore {
                     next.turns(count)
                 };
                 object.insert("turns".into(), serde_json::json!(turns));
+            }
+            // Do not let the old headline return when an hourly wait ends.
+            // A display change alone cannot discard an in-flight turn.
+            if scope_changed {
+                object.remove("review");
+                object.remove("before_hourly_wait");
+            }
+            if plan_changed || reset_watches || scope_changed {
                 conn.execute_cached(
                     "UPDATE missions SET manager=?2 WHERE id=?1",
                     &[id.into(), saved.to_string().into()],
@@ -2215,7 +2286,7 @@ impl VaporStore {
         conn.execute_cached(
                 "UPDATE missions SET title=?2,brief=?3,folder=?4,every_secs=?5,run_at=?6,
                      check_at=?7,max_workers=?8,models=?9,done=CASE WHEN ?10 THEN 0 ELSE done END,
-                     status_line=CASE WHEN ?10 AND done THEN '' ELSE status_line END,
+                     status_line=CASE WHEN ?12 OR (?10 AND done) THEN '' ELSE status_line END,
                      revision=revision+1,
                      brief_revision=CASE WHEN ?10 THEN revision+1 ELSE brief_revision END,
                      updated=CASE WHEN status='archived' THEN updated ELSE max(updated,?11) END WHERE id=?1",
@@ -2233,6 +2304,7 @@ impl VaporStore {
                         .into(),
                     reconsider.into(),
                     now.into(),
+                    scope_changed.into(),
                 ],
             )?;
         if reconsider {

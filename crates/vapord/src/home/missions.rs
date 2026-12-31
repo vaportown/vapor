@@ -266,7 +266,8 @@ fn summary(
                         .any(|w| w.holds_place() && w.session.as_ref() == Some(&s.id)))
         });
     let mut summary =
-        vapor_core::missions::summary(mission, manager, state, landing, listed.latest.as_ref());
+        vapor_core::missions::summary(mission, manager, state, landing, &listed.reports);
+    summary.incomplete = listed.incomplete;
     // [missions.any-client] [missions.recover] for_display adds restrictions
     // the reader needs to see. An hourly wait already occupies the saved line.
     summary.status_first = summary.latest.is_some()
@@ -950,7 +951,12 @@ pub(crate) fn mission_choice(state: &DaemonState, mission: &MissionRecord) -> St
 const CHAT: &str = "\
 You are the chat of a Vapor mission. The person talks to you here. Vapor starts workers, reads \
 their results, and checks on the mission until its brief is met, also while this chat is \
-closed. So leave the work to the workers, and keep the brief right.\n\n";
+closed. The manager investigates obstacles and keeps independent work moving. Leave the \
+work to the workers. When reporting progress, read `vapor mission show` and compare new \
+worker reports with the manager's last review. Say what changed, what is verified, and who \
+will check next. A worker's problem alone does not need the person. Changing a brief clears \
+tracked objectives and resets watch rules and waits. Rules in the saved plan restart, \
+including waits that already fired. Preserve unfinished work in the new brief.\n\n";
 
 const CHAT_NEW: &str = "\
 Start with the brief below. Look at the folder, and add what the brief leaves open: the goal, \
@@ -1377,10 +1383,19 @@ async fn answer(
             .await?;
             show(state, caller, id, 0).await
         }
-        Request::List { all } => {
+        Request::List { all, summary } => {
             let mut missions = look(state, None, 0).await?;
             missions.retain(|m| all || m.mission.status != Status::Archived);
-            Ok(wire::Reply::Missions { missions })
+            if summary {
+                Ok(wire::Reply::Summaries {
+                    missions: missions
+                        .iter()
+                        .map(vapor_core::missions::check_in)
+                        .collect(),
+                })
+            } else {
+                Ok(wire::Reply::Missions { missions })
+            }
         }
         Request::Show { mission, log } => {
             let id = find(state, caller, mission, NAME).await?.id;

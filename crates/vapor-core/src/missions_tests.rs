@@ -3723,7 +3723,7 @@ fn mission_summary_explains_only_the_wait_it_can_confirm() {
     use MissionActivity::*;
     let mut bed = Bed::checked();
     let activity =
-        |b: &Bed, state, landing| summary(&b.mission, &b.manager, state, landing, None).activity;
+        |b: &Bed, state, landing| summary(&b.mission, &b.manager, state, landing, &[]).activity;
     let waiting = |b: &Bed| activity(b, MissionState::Resting, false);
     assert_eq!(waiting(&bed), None);
     bed.mission.every_secs = Some(DAY);
@@ -3747,13 +3747,15 @@ fn mission_summary_explains_only_the_wait_it_can_confirm() {
         .unwrap();
     };
     track(&mut bed, "docs", "blocked");
-    assert_eq!(waiting(&bed), Some(Blocked));
-    for state in ["open", "working", "uncertain"] {
+    assert_eq!(waiting(&bed), Some(ManagerReview));
+    for state in ["open", "working"] {
         track(&mut bed, "code", state);
         assert_eq!(waiting(&bed), None);
     }
+    track(&mut bed, "code", "uncertain");
+    assert_eq!(waiting(&bed), Some(ManagerReview));
     track(&mut bed, "code", "done");
-    assert_eq!(waiting(&bed), Some(Blocked));
+    assert_eq!(waiting(&bed), Some(ManagerReview));
     assert_eq!(activity(&bed, MissionState::Resting, true), Some(Landing));
     for state in [
         MissionState::NeedsYou,
@@ -3788,13 +3790,43 @@ fn mission_summary_respects_a_read_ahead_on_restart_and_redacts_before_cutting()
     };
     bed.mission.last_line = entry.seq;
     let report = |manager: &Manager, e: &Entry| {
-        summary(&bed.mission, manager, MissionState::Resting, false, Some(e)).latest
+        summary(
+            &bed.mission,
+            manager,
+            MissionState::Resting,
+            false,
+            std::slice::from_ref(e),
+        )
+        .latest
     };
     let latest = report(&bed.manager, &entry).unwrap();
     assert_eq!(latest.by, "w3");
     assert_eq!(latest.text.chars().count(), HEADLINE);
     assert!(latest.text.ends_with('…') && latest.text.contains("[redacted]"));
     assert!(!latest.text.contains("hidden") && !latest.text.contains(char::is_control));
+    // A nonempty log entry can have no printable text. Keep the evidence
+    // pointer and any earlier problem visible through a wire round trip.
+    entry.text = "\u{7} \u{1b}".into();
+    let earlier = Entry {
+        kind: EntryKind::Problem,
+        seq: entry.seq - 1,
+        text: "Read the logs.".into(),
+        ..entry.clone()
+    };
+    let shown = summary(
+        &bed.mission,
+        &bed.manager,
+        MissionState::Resting,
+        false,
+        &[entry.clone(), earlier],
+    );
+    let shown: MissionSummary =
+        serde_json::from_value(serde_json::to_value(shown).unwrap()).unwrap();
+    assert_eq!(
+        shown.latest.unwrap().text,
+        format!("See log entry {}.", entry.seq)
+    );
+    assert_eq!(shown.earlier.unwrap().seq, entry.seq - 1);
     entry.kind = EntryKind::Problem;
     let problem = report(&bed.manager, &entry).unwrap();
     assert_eq!(problem.text, format!("See log entry {}.", entry.seq));
@@ -3803,4 +3835,55 @@ fn mission_summary_respects_a_read_ahead_on_restart_and_redacts_before_cutting()
     assert_eq!(report(&restored, &entry), None);
     entry.seq = bed.mission.read_to;
     assert_eq!(report(&bed.manager, &entry), None);
+}
+
+// [missions.list] A later note can advance the mission's updated time,
+// but cannot change the answer's date, scope, log entry, or read cursor.
+#[test]
+fn mission_summary_preserves_only_a_review_of_this_brief() {
+    let mut b = Bed::new();
+    b.wait(120);
+    let now = b.now;
+    let check = |b: &Bed| {
+        let value = summary(&b.mission, &b.manager, MissionState::Resting, false, &[]);
+        serde_json::to_value(value).unwrap()["review"].clone()
+    };
+    assert!(check(&b).is_null());
+    b.answer(
+        now + DAY,
+        false,
+        vec![Act::Track {
+            key: "release".into(),
+            state: "blocked".into(),
+            evidence: "Tests failed. PASSWORD=private-sample".into(),
+            next: "Check the test.".into(),
+        }],
+    );
+    let review = check(&b);
+    assert_eq!(review["at"], now);
+    assert_eq!(review["brief_revision"], b.mission.brief_revision);
+    assert_eq!(review["read_through"], b.mission.read_to);
+    assert_eq!(review["headline"], b.mission.status_line);
+    assert_eq!(review["seq"], b.last().seq);
+    let displayed = serde_json::to_value(summary(
+        &b.mission,
+        &b.manager,
+        MissionState::Resting,
+        false,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(
+        displayed["objectives"]["step"]["evidence"],
+        "Tests failed. PASSWORD=[redacted]"
+    );
+    b.manager = Manager::decode(&b.manager.json()).unwrap();
+    b.mission.updated += 100;
+    assert_eq!(check(&b), review);
+    b.mission.brief_revision += 1;
+    assert!(check(&b).is_null());
+    let mut data = serde_json::to_value(&b.manager).unwrap();
+    data["review"] = serde_json::json!({"at":"future", "headline": false});
+    b.manager = Manager::decode(&data.to_string()).unwrap();
+    assert!(check(&b).is_null());
 }

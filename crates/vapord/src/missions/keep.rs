@@ -475,8 +475,8 @@ pub(super) fn prompt(mission: &MissionRecord, worker: &Worker, copy: Option<&Cop
         "You are {name}, a worker of the Vapor mission \"{title}\". Do the work below and \
          nothing else. {place}\n\n\
          When you are done, or can't go on, write what you did, how you checked it, and what is \
-         left into the mission's log. Put the outcome and any blocker in the first {limit} \
-         characters. The manager reads the entry and decides what happens next.\n\n\
+         left into the mission's log. Put the outcome, evidence, and any obstacle in the first {limit} \
+         characters. The manager investigates problems and decides what happens next.\n\n\
          \x20   vapor mission log --result \"TEXT\"\n\
          \x20   vapor mission log --problem \"TEXT\"\n\n\
          Put a long report into a file, name the file in the log, and say there what matters in \

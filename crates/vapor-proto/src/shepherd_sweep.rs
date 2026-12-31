@@ -646,6 +646,10 @@ pub struct SweepSummary {
     pub low: usize,
     pub worktrees_scanned: usize,
     pub worktrees_unreadable: usize,
+    /// Older daemons included budget skips in worktrees_unreadable.
+    /// None means the two counts cannot be separated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktrees_skipped: Option<usize>,
     pub prs_scanned: usize,
     pub landings_scanned: usize,
     #[serde(default)]

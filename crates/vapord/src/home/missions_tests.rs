@@ -14,7 +14,6 @@ use vapor_proto::{
     AccountId, AdoptSessionRequest, AttachTaskRequest, EmitEventRequest, PoolEvent, ProviderKind,
     SessionId,
 };
-use vapor_store::missions::MissionStep;
 
 fn state() -> (tempfile::TempDir, DaemonState) {
     let home = tempfile::tempdir().unwrap();
@@ -1061,7 +1060,8 @@ async fn a_mission_at_its_limit_says_until_when() {
     let until = Some(DaemonState::now_secs() + 2 * 24 * 60 * 60);
     let full = json!({"limit": {"full": {"limit": 1_500, "until": until}}});
     let mut listed = Listed {
-        latest: None,
+        incomplete: false,
+        reports: Vec::new(),
         mission: MissionRecord {
             limit: Some(1_500),
             status_line: "Two tests are left.".into(),
@@ -1126,26 +1126,8 @@ fn look(db: &VaporStore, id: &str, now: Secs, mut answer: Option<Secs>) -> u64 {
         let Some(step) = step else {
             return manager.turns;
         };
-        let step = MissionStep {
-            id: id.into(),
-            revision: found.mission.revision,
-            manager: step.manager.json(),
-            busy: step.busy(),
-            status: step.status,
-            status_line: step.status_line,
-            done: step.done,
-            check_at: step.check_at,
-            run_at: step.run_at,
-            read_to: step.read_to,
-            lines: Vec::new(),
-            messages: Vec::new(),
-            asks: Vec::new(),
-            withdraw: Vec::new(),
-            notices: Vec::new(),
-            clear_notices: Vec::new(),
-            limit: None,
-            auto_stop: None,
-        };
+        // Persist the same log entries and review position as the daemon.
+        let step = crate::missions::stored(&found.mission, step);
         assert!(db.step_mission("host", &step, now).unwrap());
     }
 }
@@ -1562,7 +1544,10 @@ async fn a_title_finds_its_mission_when_only_one_has_it() {
     assert!(refused(&ask(&state, "person", &show).await));
     act(&state, one, MissionAct::Archive).await.unwrap();
     assert!(!refused(&ask(&state, "person", &show).await));
-    let list = |all| Request::List { all };
+    let list = |all| Request::List {
+        all,
+        summary: false,
+    };
     for (all, count) in [(false, 1), (true, 2)] {
         let Said::Missions { missions } = ask(&state, "person", &list(all)).await else {
             panic!("the list comes back");
@@ -1609,7 +1594,8 @@ fn the_screen_gets_the_start_of_each_line_and_a_name_for_who_wrote_it() {
         updated: 1,
     };
     let mut listed = Listed {
-        latest: None,
+        incomplete: false,
+        reports: Vec::new(),
         mission,
         manager: "{}".into(),
         log: vec![
@@ -3104,6 +3090,23 @@ async fn mission_summary_reads_the_same_report_with_or_without_log_lines() {
     let now = DaemonState::now_secs() + 120;
     assert_eq!(look(&db, &id, now, None), 1);
     assert_eq!(look(&db, &id, now, Some(now + 86400)), 1);
+    let first = super::look(&state, Some(id.clone()), 10)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let review = first.summary.review.unwrap();
+    assert_eq!(review.at, now);
+    assert_eq!(review.brief_revision, first.mission.brief_revision);
+    assert_eq!(review.read_through, first.mission.read_to);
+    let note = first
+        .log
+        .iter()
+        .find(|e| Some(e.seq) == review.seq)
+        .unwrap();
+    assert_eq!(note.author, Author::Manager);
+    assert_eq!(note.kind, EntryKind::Note);
+    assert_eq!(note.text, review.headline);
     let add = |author, kind, text: &str| {
         db.add_to_mission(
             &id,
@@ -3149,7 +3152,15 @@ async fn mission_summary_reads_the_same_report_with_or_without_log_lines() {
             expected
         );
     }
-    let Said::Missions { missions } = ask(&state, "person", &Request::List { all: false }).await
+    let Said::Missions { missions } = ask(
+        &state,
+        "person",
+        &Request::List {
+            all: false,
+            summary: false,
+        },
+    )
+    .await
     else {
         panic!("no list")
     };
@@ -3158,11 +3169,118 @@ async fn mission_summary_reads_the_same_report_with_or_without_log_lines() {
         serde_json::to_value(&missions[0]).unwrap()["summary"]["latest"],
         expected
     );
+    let compact = ask(
+        &state,
+        "person",
+        &Request::List {
+            all: false,
+            summary: true,
+        },
+    )
+    .await;
+    let Said::Summaries { missions: ref rows } = compact else {
+        panic!("no compact list")
+    };
+    assert_eq!(rows, &[vapor_core::missions::check_in(&missions[0])]);
+    assert_eq!(rows[0].summary.review.as_ref(), Some(&review));
+    assert!(review.read_through < seq);
+    let wire = serde_json::to_string(&compact).unwrap();
+    assert!(wire.len() < serde_json::to_string(&missions).unwrap().len());
+    for excluded in [
+        "example-value",
+        "First attempt failed.",
+        "Kept the worktree.",
+        "\"folder\"",
+        "\"log\"",
+        "\"workers\"",
+        "\"brief\"",
+        "\"progress\"",
+    ] {
+        assert!(!wire.contains(excluded), "{excluded}");
+    }
+    let earlier = rows[0].summary.earlier.as_ref().unwrap();
+    assert_eq!(earlier.seq, seq - 1);
+    assert_eq!(earlier.kind, EntryKind::Problem);
+    assert_eq!(earlier.text, format!("See log entry {}.", seq - 1));
     assert_eq!(db.mission_record(&id).unwrap().unwrap(), saved);
     assert_eq!(look(&db, &id, now + 121, None), 2);
     assert_eq!(look(&db, &id, now + 121, Some(now + 86400)), 2);
     let row = &read(&state, &[], &[])[0];
     assert!(serde_json::to_value(row).unwrap()["summary"]["latest"].is_null());
+    let updated = row.summary.review.as_ref().unwrap();
+    assert_eq!(updated.at, now + 121);
+    assert!(updated.read_through >= seq);
+    assert_eq!(updated.seq, None, "An identical headline adds no log entry");
+}
+
+// [missions.any-client] Exercise the authenticated worker endpoint and
+// both projections for every family, including OpenCode's wrapper records.
+#[tokio::test]
+async fn mission_summary_accepts_worker_receipts_from_every_client() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "clients").await;
+    let mut seen = Vec::new();
+    for (i, family) in Family::ALL.into_iter().enumerate() {
+        let client = family.client();
+        if !seen.contains(&client) {
+            seen.push(client);
+        }
+        let (task_id, token) =
+            session(&state, &format!("test-{i}"), Some((&id, Role::Worker))).await;
+        let mut task = state.get_task(&task_id).unwrap();
+        task.provider = match client {
+            Client::Claude | Client::OpenCode => ProviderKind::Claude,
+            Client::Codex => ProviderKind::Codex,
+            Client::Antigravity => ProviderKind::Antigravity,
+        };
+        task.facets
+            .insert("vapor.choice".into(), json!(Started::new(family, None)));
+        state.hold_tasks().upsert(task);
+        let saved = state.get_task(&task_id).unwrap();
+        assert_eq!(super::super::sessions::client(&saved), client);
+        let write = |kind, text: &str, key: &str| Request::Log {
+            to: None,
+            kind,
+            text: text.into(),
+            key: format!("{i}-{key}"),
+        };
+        let problem = write(EntryKind::Problem, "Unfiltered diagnostics.", "problem");
+        let result = write(
+            EntryKind::Result,
+            "Verified.\nDB_PASSWORD=example-value",
+            "result",
+        );
+        let Said::Logged { seq: first } = ask(&state, &token, &problem).await else {
+            panic!("{family:?} failed to log the problem")
+        };
+        let Said::Logged { seq } = ask(&state, &token, &result).await else {
+            panic!("{family:?} failed to log the result")
+        };
+        assert_eq!(ask(&state, &token, &result).await, Said::Logged { seq });
+        let Said::Summaries { missions } = ask(
+            &state,
+            "person",
+            &Request::List {
+                all: false,
+                summary: true,
+            },
+        )
+        .await
+        else {
+            panic!("missing check-in")
+        };
+        let summary = &missions[0].summary;
+        assert_eq!(*summary, read(&state, &[], &[])[0].summary);
+        let latest = summary.latest.as_ref().unwrap();
+        assert_eq!(latest.seq, seq);
+        assert_eq!(latest.text, "Verified. DB_PASSWORD=[redacted]");
+        let earlier = summary.earlier.as_ref().unwrap();
+        assert_eq!(earlier.seq, first);
+        assert_eq!(earlier.text, format!("See log entry {first}."));
+    }
+    for client in Client::ALL {
+        assert!(seen.contains(&client), "untested client {client:?}");
+    }
 }
 
 // [missions.stop] A late report can inform the reader without starting work.

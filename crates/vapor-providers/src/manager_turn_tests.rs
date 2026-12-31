@@ -395,11 +395,14 @@ fn the_manager_routes_reviews_to_workers_before_asking_the_person() {
     let mut bench = Bench::new();
     bench.log[2].kind = EntryKind::Problem;
     bench.log[2].text = "The parser may lose data. Ask the person to find a reviewer.".into();
-    for model in [Family::Astra, Family::Opus] {
+    for model in [Family::Astra, Family::Opus, Family::Carbon] {
         bench.manager.turn.as_mut().unwrap().model = model;
         let prompt = bench.prompt();
         let (rules, files) = prompt.split_once("===== brief.md =====").unwrap();
         assert!(files.contains("NEW 3, T999903, w1, problem:"));
+        assert!(rules.contains("You own each obstacle"));
+        assert!(rules.contains("A waiting objective leaves the mission active"));
+        assert!(rules.contains("what changed since the previous check"));
         assert!(files.contains(&bench.log[2].text));
         let assignment = rules
             .lines()
@@ -1128,6 +1131,53 @@ fn only_claude_code_gets_tools_and_they_only_read() {
     }
 }
 
+// [missions.any-client] Distinguish the environment of the service from
+// the one it supplies to a manager. Never change the other tests' settings.
+#[test]
+fn mission_summary_managers_keep_the_services_proxy_and_exclusions() {
+    const CHILD: &str = "VAPOR_TEST_MANAGER_NETWORK";
+    let settings = [
+        ("HTTP_PROXY", "http://proxy.invalid:8001"),
+        ("https_proxy", "http://proxy.invalid:8002"),
+        ("ALL_PROXY", "http://proxy.invalid:8003"),
+        ("NO_PROXY", "localhost,.example.org"),
+        ("no_proxy", "localhost,.example.org"),
+    ];
+    let Some(mode) = std::env::var_os(CHILD) else {
+        let home = test_dir();
+        for mode in ["direct", "proxy"] {
+            let mut service = Command::new(std::env::current_exe().unwrap());
+            service
+                .env_clear()
+                .env(CHILD, mode)
+                .env("HOME", &*home)
+                .env("TMPDIR", &*home)
+                .env("PATH", "/usr/bin:/bin");
+            if mode == "proxy" {
+                service.envs(settings);
+            }
+            let out = service.args([
+                "--exact",
+                "manager_turn::tests::mission_summary_managers_keep_the_services_proxy_and_exclusions",
+            ]).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+        return;
+    };
+    let dir = test_dir();
+    for provider in CLIENTS {
+        let job = call(provider, Path::new("/bin/true"), &dir, &[], &dir);
+        let env = job.command.get_envs().collect::<BTreeMap<_, _>>();
+        for (key, value) in settings {
+            let actual = env.get(std::ffi::OsStr::new(key)).copied().flatten();
+            let expected = (mode == "proxy").then_some(std::ffi::OsStr::new(value));
+            assert_eq!(actual, expected, "{provider:?} {key}");
+        }
+        assert!(!env.contains_key(std::ffi::OsStr::new(CHILD)));
+    }
+}
+
 #[test]
 fn a_client_gets_no_secret_of_the_daemon() {
     // Cargo's own variables stand in for whatever a daemon may have.
@@ -1358,21 +1408,16 @@ fn what_a_client_leaves_running_doesnt_hold_the_turn() {
 fn a_huge_line_is_left_out() {
     let mut text = vec![b'x'; 3 * LINE];
     text.extend(b"\nshort\nlast");
-    let (send, heard) = mpsc::channel();
+    let (send, heard) = mpsc::sync_channel(4);
     lines(&text[..], &send);
     drop(send);
-    assert!(matches!(
-        heard.recv(),
-        Ok(Heard::TooLong {
-            possible_json: false
-        })
-    ));
+    assert!(matches!(heard.recv(), Ok(Heard::TooLong(Skipped::Noise))));
     let heard = heard.iter().map(|heard| match heard {
         Heard::Line(line, first) => {
             assert!(!first);
             String::from_utf8(line).unwrap()
         }
-        Heard::Noise(_) | Heard::TooLong { .. } => panic!("expected the two remaining lines"),
+        _ => panic!("expected the two remaining lines"),
     });
     assert_eq!(heard.collect::<Vec<_>>(), ["short\n", "last"]);
 }
@@ -1624,6 +1669,68 @@ fn mission_summary_requires_the_current_codex_turn_to_finish() {
     assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
 }
 
+// [missions.turn] Only a new turn can follow a terminal failure. Keep
+// counting the usage reported by the client even when it cannot act.
+#[test]
+fn mission_summary_preserves_a_codex_failure_until_a_fresh_start() {
+    let provider = ProviderKind::Codex;
+    let frames = said(provider, ANSWER);
+    let message = frames[2].as_bytes();
+    let receipt = br#"{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":4}}"#;
+    for failed in [
+        r#"{"type":"turn.failed"}"#,
+        r#"{"type":"turn.completed","status":"failed"}"#,
+    ] {
+        for start in [r#"{"type":"thread.started"}"#, r#"{"type":"turn.started"}"#] {
+            let mut out = Said::default();
+            out.line(provider, frames[0].as_bytes());
+            out.line(provider, failed.as_bytes());
+            out.line(provider, br#"{"type":"error","message":"Reconnecting."}"#);
+            out.line(provider, message);
+            out.line(provider, receipt);
+            assert!(matches!(out.outcome(&[]), Outcome::Failed(_)), "{failed}");
+            assert_eq!(out.used.as_ref().unwrap()[0].1.input, 9);
+            out.line(provider, start.as_bytes());
+            out.line(provider, br#"{"type":"error","message":"Reconnecting."}"#);
+            out.line(provider, message);
+            out.line(provider, receipt);
+            assert!(matches!(out.outcome(&[]), Outcome::Answer(..)), "{start}");
+        }
+    }
+}
+
+// [missions.turn] A second message cannot replace an already completed
+// decision or its receipt. A fresh turn can still use interim commentary.
+#[test]
+fn mission_summary_rejects_a_second_codex_decision_without_a_fresh_start() {
+    let provider = ProviderKind::Codex;
+    let a = said(provider, ANSWER);
+    let b = said(provider, &ANSWER.replace("Go on.", "Do something else."));
+    for stop in ["turn.completed", "turn.failed"] {
+        for diagnostic in [true, false] {
+            let mut out = Said::default();
+            out.line(provider, a[2].as_bytes());
+            let first = json!({"type": stop, "usage":{"input_tokens":17, "output_tokens":4}});
+            out.line(provider, first.to_string().as_bytes());
+            if diagnostic {
+                out.line(provider, br#"{"type":"error","message":"Reconnecting."}"#);
+            }
+            for line in &b[2..] {
+                out.line(provider, line.as_bytes());
+            }
+            assert!(matches!(out.outcome(&[]), Outcome::Failed(_)), "{stop}");
+            assert_eq!(out.used.as_ref().unwrap()[0].1.input, 17);
+            out.line(provider, br#"{"type":"turn.started"}"#);
+            out.line(provider, a[2].as_bytes());
+            for line in &b[2..] {
+                out.line(provider, line.as_bytes());
+            }
+            assert_eq!(out.message, ANSWER.replace("Go on.", "Do something else."));
+            assert!(matches!(out.outcome(&[]), Outcome::Answer(..)));
+        }
+    }
+}
+
 // [missions.any-client] Only incomplete JSON can continue on the next line.
 #[test]
 fn mission_summary_recovers_after_a_malformed_claude_diagnostic() {
@@ -1643,6 +1750,24 @@ fn mission_summary_recovers_after_a_malformed_claude_diagnostic() {
     }
     out.line(ProviderKind::Claude, b"}\n");
     assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
+}
+
+// [missions.turn] A damaged JSON frame can also end just before an
+// otherwise valid result. It is not a plain client diagnostic.
+#[test]
+fn mission_summary_rejects_a_damaged_json_prefix_before_a_claude_result() {
+    for prefix in [
+        "{\"type\":\"result\",\n",
+        "{\n  \"data\": [}\n",
+        "[false, bad\n",
+    ] {
+        let mut out = Said::default();
+        out.line(ProviderKind::Claude, prefix.as_bytes());
+        for line in said(ProviderKind::Claude, ANSWER) {
+            out.line(ProviderKind::Claude, line.as_bytes());
+        }
+        assert!(matches!(out.outcome(&[]), Outcome::Failed(_)), "{prefix:?}");
+    }
 }
 
 // [missions.turn] Pretty-printing a container must not turn a nested
@@ -1738,6 +1863,116 @@ fn mission_summary_needs_a_new_answer_after_a_missing_event() {
     assert!(matches!(fresh, Outcome::Answer(..)), "{fresh:?}");
 }
 
+// [missions.turn] A discarded prefix can open an array of events. Even
+// a line ending in '}' can leave the outer container open across lines.
+#[test]
+fn mission_summary_never_acts_on_events_inside_an_oversized_container() {
+    for provider in [ProviderKind::Codex, ProviderKind::Antigravity] {
+        let frames = said(provider, ANSWER).join("\n");
+        for tail in ["[", r#"[{"log":"}]}"},"#, r#"{"outer":{}"#] {
+            let mut call = shell(provider, "cat", Vec::new());
+            call.input = format!("{}{tail}\n{frames}\n", " ".repeat(LINE + 1));
+            let outcome = run(call);
+            assert!(
+                matches!(outcome, Outcome::Failed(_)),
+                "{provider:?} {tail} {outcome:?}"
+            );
+        }
+        let mut call = shell(provider, "cat", Vec::new());
+        let event = json!({"type":"log","message":r#""\{["#.repeat(LINE / 3)});
+        call.input = format!("{event}\n{frames}\n");
+        let outcome = run(call);
+        assert!(
+            matches!(outcome, Outcome::Answer(..)),
+            "{provider:?} {outcome:?}"
+        );
+    }
+}
+
+// [missions.turn] A final message cannot turn an interrupted run into
+// permission to act, including when the process closes its pipes first.
+#[test]
+fn mission_summary_requires_a_successful_client_exit() {
+    for provider in CLIENTS {
+        let script = r#"cat >/dev/null; printf '%s\n' "$@"; exec 1>&- 2>&-; exit 7"#;
+        let outcome = run(shell(provider, script, said(provider, ANSWER)));
+        assert!(
+            matches!(outcome, Outcome::Failed(_)),
+            "{provider:?} {outcome:?}"
+        );
+    }
+}
+
+// [missions.any-client] Even a valid action object needs an unambiguous
+// envelope. The last field in a JSON map must not overrule an earlier one.
+#[test]
+fn mission_summary_rejects_conflicting_envelopes() {
+    for (provider, bad) in [
+        (ProviderKind::Claude, r#""is_err\u006fr":true"#),
+        (ProviderKind::Claude, r#""error":"stopped""#),
+        (ProviderKind::Codex, r#""type":"turn.failed""#),
+        (ProviderKind::Codex, r#""status":"cancelled""#),
+        (ProviderKind::Antigravity, r#""event":"error""#),
+        (ProviderKind::Antigravity, r#""status":"FAILED""#),
+    ] {
+        let mut lines = said(provider, ANSWER);
+        lines.last_mut().unwrap().insert_str(1, &format!("{bad},"));
+        let mut output = Said::default();
+        for line in lines {
+            output.line(provider, line.as_bytes());
+        }
+        let result = output.outcome(&[]);
+        assert!(
+            matches!(result, Outcome::Failed(_)),
+            "{provider:?} {bad} {result:?}"
+        );
+    }
+}
+
+// [missions.turn] Codex and Antigravity emit one JSON event per line.
+// Neither a nested decision nor an event after an error can complete a turn.
+#[test]
+fn mission_summary_rejects_nested_or_interrupted_stream_results() {
+    for provider in [ProviderKind::Codex, ProviderKind::Antigravity] {
+        let events = said(provider, ANSWER).join("\n");
+        let error = match provider {
+            ProviderKind::Codex => r#"{"type":"error","message":"lost connection"}"#,
+            _ => r#"{"event":"error","message":"lost connection"}"#,
+        };
+        for input in [
+            format!("{events}\n{error}"),
+            format!("[\n{events}\n]"),
+            format!("{{\"diagnostic\":\n{events}"),
+            format!("{events}\n["),
+        ] {
+            let mut out = Said::default();
+            for line in input.split_inclusive('\n') {
+                out.line(provider, line.as_bytes());
+            }
+            let outcome = out.outcome(&[]);
+            assert!(matches!(outcome, Outcome::Failed(_)), "{input} {outcome:?}");
+        }
+    }
+}
+
+// [missions.turn] A second conversation or result cannot inherit the first
+// one's decision. Keep the original receipt when rejecting the actions.
+#[test]
+fn mission_summary_anchors_antigravity_to_one_result() {
+    let provider = ProviderKind::Antigravity;
+    let lines = said(provider, ANSWER);
+    let mut receipt: Value = serde_json::from_str(lines.last().unwrap()).unwrap();
+    receipt["result"]["usage"] = json!({"input_tokens":9,"output_tokens":4});
+    for extra in [lines.first().unwrap(), lines.last().unwrap()] {
+        let mut out = Said::default();
+        for line in [&lines[0], &receipt.to_string(), extra] {
+            out.line(provider, line.as_bytes());
+        }
+        assert!(matches!(out.outcome(&[]), Outcome::Failed(_)));
+        assert_eq!(out.used.unwrap()[0].1.input, 9);
+    }
+}
+
 // [missions.turn] Claude's JSON mode gives one final decision, even when
 // diagnostics and the result are on separate lines.
 #[test]
@@ -1815,6 +2050,23 @@ fn mission_summary_rejects_ambiguous_manager_answers() {
 }
 
 proptest::proptest! {
+    // A read can split a string, an escape, or a multibyte character.
+    // Consuming the skipped line must leave the next event intact.
+    #[test]
+    fn mission_summary_keeps_event_boundaries_across_reads(text in ".{1,80}", cut in 0..2048usize, whole in proptest::bool::ANY) {
+        let mut frame = json!({"log":[{"text":text},"\\\"}]{" ]}).to_string();
+        if !whole {
+            frame.pop();
+        }
+        let cut = cut % (frame.len()+1);
+        let mut bytes = frame.into_bytes();
+        bytes.extend_from_slice(b"\nnext\n");
+        let mut tail = &bytes[cut..];
+        let got = skip_long_line(&mut tail, bytes[..cut].to_vec()).unwrap();
+        proptest::prop_assert_eq!(matches!(got,Skipped::Object),whole);
+        proptest::prop_assert_eq!(tail,b"next\n");
+    }
+
     // [missions.turn] Changing whitespace, line breaks, or punctuation
     // inside a status must not change which turn owns it.
     #[test]

@@ -3546,6 +3546,70 @@ fn reviewed_auto_stop_changes_preserve_other_settings() {
     assert_eq!(read().auto_stop, Some(bounds));
 }
 
+// [missions.chat] Show the cost of changing scope before approval. A
+// rename alone leaves the manager's observations intact.
+#[test]
+fn mission_summary_explains_what_a_brief_edit_resets() {
+    let db = store();
+    let mission = start(&db, "docs");
+    for changed in [false, true] {
+        let edit = Edit {
+            title: Some("Updated examples".into()),
+            brief: Some(if changed {
+                "Test the examples.".into()
+            } else {
+                mission.brief.clone()
+            }),
+            ..Edit::default()
+        };
+        let request = db
+            .propose_mission_edit(HOST, &mission, "outside", &edit, NOW)
+            .unwrap();
+        let row = db.notification(&request).unwrap().unwrap();
+        let body = row.content.body.as_deref().unwrap();
+        assert_eq!(body.contains("tracked objectives"), changed, "{body}");
+        assert_eq!(body.contains("watch rules"), changed, "{body}");
+        assert_eq!(body.contains("mission log"), changed, "{body}");
+        assert!(!body.contains("saved plan"), "{body}");
+        answer(&db, &row, "reject_once", None);
+        assert_eq!(db.mission_record(&mission.id).unwrap().unwrap(), mission);
+    }
+}
+
+// [missions.chat] The person needs to know that a consumed wait in
+// the saved plan will be armed again before they approve a new brief.
+#[test]
+fn mission_summary_preserves_the_warning_about_restarting_saved_waits() {
+    let db = store();
+    let m = start(&db, "watched");
+    let mut active = step(&m);
+    active.manager = serde_json::json!({
+        "plan":{"watches":{"wait":[{"key":"later","after_secs":3600}]}},
+        "watches":{"approved_folder":m.folder,"initialized":true,"rules":{}}
+    })
+    .to_string();
+    assert!(db.step_mission(HOST, &active, NOW).unwrap());
+    let saved = || db.managed_mission(&m.id).unwrap().unwrap();
+    let edit = Edit {
+        brief: Some("Test the examples.".into()),
+        ..Default::default()
+    };
+    let request = db
+        .propose_mission_edit(HOST, &saved().mission, "outside", &edit, NOW)
+        .unwrap();
+    let row = db.notification(&request).unwrap().unwrap();
+    let body = row.content.body.as_deref().unwrap();
+    assert!(
+        body.contains("saved plan") && body.contains("already fired"),
+        "{body}"
+    );
+    answer(&db, &row, "allow_once", None);
+    let after: serde_json::Value = serde_json::from_str(&saved().manager).unwrap();
+    assert_eq!(after["plan"]["watches"]["wait"][0]["key"], "later");
+    assert_eq!(after["watches"]["armed_at"], NOW + 9);
+    assert!(after["watches"]["initialized"].is_null());
+}
+
 // [missions.chat] Neither half of an approved edit survives a failed write.
 #[test]
 fn reviewed_auto_stop_and_brief_roll_back_together() {
@@ -4153,6 +4217,66 @@ fn a_long_schedule_keeps_its_first_judgment_after_an_earlier_bound() {
     }
 }
 
+// [missions.stop] [missions.recover] After an authorized resume, skip
+// missed worker ticks and keep the manager's coincident follow-up.
+#[test]
+fn mission_summary_preserves_due_investigations_on_report_resume() {
+    for (state, unchanged, investigate) in [
+        ("blocked", 0, true),
+        ("uncertain", 0, true),
+        ("working", 2, true),
+        ("working", 1, false),
+        ("done", 3, false),
+    ] {
+        let db = store();
+        let id = start(&db, "cadence").id;
+        let tick = NOW + 600;
+        let every = 14 * 86_400;
+        let edit = Edit {
+            schedule: Some(Schedule::Every {
+                secs: every,
+                next: tick,
+            }),
+            ..Default::default()
+        };
+        let m = db
+            .edit_mission(&id, &edit, Author::Person, None, NOW)
+            .unwrap();
+        let mut pause = step(&m);
+        pause.status = Status::Paused;
+        pause.check_at = None;
+        pause.run_at = Some(tick);
+        pause.manager = serde_json::json!({
+            "plan":{"report_at":NOW + 60}, "wake":{"reported_at":NOW + 60},
+            "look_at": tick,
+            "watches":{"objectives":{"upload":{
+                "state":state, "unchanged":unchanged, "evidence":"Queued.",
+                "next":"Check status.", "changed_at":NOW
+            }}}
+        })
+        .to_string();
+        assert!(db.step_mission(HOST, &pause, NOW + 60).unwrap());
+        let revision = db.mission_record(&id).unwrap().unwrap().revision;
+        let resumed = db
+            .set_mission(
+                HOST,
+                &id,
+                MissionAct::ResumeAfterReport { revision },
+                tick + 60,
+            )
+            .unwrap();
+        assert_eq!(resumed.run_at, Some(tick + every));
+        assert_eq!(resumed.check_at, Some(tick + 60));
+        let saved = db.managed_mission(&id).unwrap().unwrap();
+        let manager: serde_json::Value = serde_json::from_str(&saved.manager).unwrap();
+        assert_eq!(
+            manager["look_at"],
+            if investigate { tick } else { tick + every },
+            "{state}"
+        );
+    }
+}
+
 // [missions.stop] A delayed scheduler must not extend the authorized window.
 #[test]
 fn a_queued_wake_at_the_report_deadline_does_not_need_a_scheduler_pass() {
@@ -4667,6 +4791,107 @@ fn editing_another_field_cannot_rebind_a_watch_after_a_downgrade() {
     assert_eq!(scope(), "/moved");
 }
 
+// [missions.list] A later report may have been shown to the manager
+// across a gap. Keep the newest unread report of each kind, in order.
+#[test]
+fn mission_summary_keeps_both_unread_kinds_across_read_ahead() {
+    let db = store();
+    let id = start(&db, "paired").id;
+    let report = |kind, text| {
+        let mut new = line(Author::Worker, kind, text);
+        new.session = Some(format!("{id}-w1"));
+        db.add_to_mission(&id, &new, NOW).unwrap()
+    };
+    let result = report(EntryKind::Result, "A passed.");
+    let issue = report(EntryKind::Problem, "B needs work.");
+    let limit = Edit {
+        max_workers: Some(1),
+        ..Default::default()
+    };
+    db.edit_mission(&id, &limit, Author::Person, None, NOW)
+        .unwrap();
+    let later = report(EntryKind::Result, "C passed.");
+    let track = line(
+        Author::Chat,
+        EntryKind::Decision,
+        "Objective guide is open.",
+    );
+    db.add_to_mission(&id, &track, NOW).unwrap();
+    let last = report(EntryKind::Problem, "D needs work.");
+    let visible =
+        |read: &[u64]| {
+            db.write_missions(|conn| {
+                conn.execute(
+            "UPDATE missions SET manager=json_set(manager,'$.read_ahead',json(?1)) WHERE id=?2",
+            &[serde_json::to_string(read).unwrap().into(), id.as_str().into()]
+        )
+            })
+            .unwrap();
+            db.list_missions(Some(&id), 0)
+                .unwrap()
+                .pop()
+                .unwrap()
+                .reports
+                .into_iter()
+                .map(|e| e.seq)
+                .collect::<Vec<_>>()
+        };
+    assert_eq!(visible(&[]), [last, later]);
+    assert_eq!(visible(&[last]), [later, issue]);
+    assert_eq!(visible(&[last, later]), [issue, result]);
+    assert_eq!(visible(&[last, issue]), [later]);
+    assert!(visible(&[result, issue, later, last]).is_empty());
+
+    // Only a change of scope retires the pair, even with many newer edits.
+    let change = Edit {
+        title: Some("New target".into()),
+        folder: Some("/src/other".into()),
+        ..Default::default()
+    };
+    db.edit_mission(&id, &change, Author::Person, None, NOW)
+        .unwrap();
+    for _ in 0..33 {
+        db.add_to_mission(&id, &track, NOW).unwrap();
+    }
+    assert!(visible(&[]).is_empty());
+    let recent = report(EntryKind::Result, "New target passed.");
+    assert_eq!(visible(&[]), [recent]);
+}
+
+// [missions.list] A renamed brief keeps its review. Different instructions
+// retire the previous status without deleting the original log.
+#[test]
+fn mission_summary_retires_a_headline_only_when_the_brief_changes() {
+    let db = store();
+    let id = start(&db, "scope").id;
+    db.write_missions(|conn| {
+        conn.execute(
+            "UPDATE missions SET status_line='Old conclusion.' WHERE id=?1",
+            &[id.as_str().into()],
+        )
+    })
+    .unwrap();
+    let rename = Edit {
+        title: Some("Release".into()),
+        ..Default::default()
+    };
+    let renamed = db
+        .edit_mission(&id, &rename, Author::Person, None, NOW)
+        .unwrap();
+    assert_eq!(renamed.status_line, "Old conclusion.");
+    let change = Edit {
+        brief: Some("Check the new release.".into()),
+        ..Default::default()
+    };
+    let changed = db
+        .edit_mission(&id, &change, Author::Person, None, NOW)
+        .unwrap();
+    assert!(changed.status_line.is_empty());
+    assert!(changed.brief_revision > renamed.brief_revision);
+    let log = db.mission_log(&id, 20).unwrap();
+    assert_eq!(log.iter().filter(|e| e.kind == EntryKind::Brief).count(), 2);
+}
+
 // [missions.list] Sequence, not a wall clock or the length of a log page,
 // identifies a new report. Never carry an old answer across an edited brief.
 #[test]
@@ -4678,13 +4903,29 @@ fn mission_summary_stops_at_a_changed_brief_and_does_not_replay_reports() {
             .unwrap()
             .pop()
             .unwrap()
-            .latest
+            .reports
+            .into_iter()
+            .next()
     };
     let mut report = line(Author::Worker, EntryKind::Result, "First report.");
     report.session = Some(format!("{id}-w1"));
     report.key = Some("first".into());
     let first = db.add_to_mission(&id, &report, NOW).unwrap();
     assert_eq!(fetch().unwrap().seq, first);
+    for (title, by) in [("Delivery", Author::Person), ("Release", Author::Chat)] {
+        db.edit_mission(
+            &id,
+            &Edit {
+                title: Some(title.into()),
+                ..Default::default()
+            },
+            by,
+            None,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(fetch().unwrap().seq, first, "{title}");
+    }
     db.edit_mission(
         &id,
         &Edit {
@@ -4716,8 +4957,10 @@ fn mission_summary_stops_at_a_changed_brief_and_does_not_replay_reports() {
     };
     write("future");
     assert_eq!(fetch(), None);
+    assert!(db.list_missions(Some(&id), 0).unwrap()[0].incomplete);
     write("result");
     assert_eq!(fetch(), Some(visible));
+    assert!(!db.list_missions(Some(&id), 0).unwrap()[0].incomplete);
     db.set_mission(HOST, &id, MissionAct::Archive, NOW + 2)
         .unwrap();
     assert_eq!(fetch(), None);

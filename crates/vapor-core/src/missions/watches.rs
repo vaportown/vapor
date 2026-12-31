@@ -56,8 +56,24 @@ pub struct Objective {
 }
 
 impl Objective {
+    fn valid(key: &str, state: &str, evidence: &str, next: &str) -> bool {
+        valid_name(key)
+            && matches!(
+                state,
+                "open" | "working" | "blocked" | "uncertain" | "done" | "dropped"
+            )
+            && !evidence.trim().is_empty()
+            && evidence.len() <= 512
+            && next.len() <= 512
+            && (matches!(state, "done" | "dropped") || !next.trim().is_empty())
+    }
+
     pub(super) fn open(&self) -> bool {
         !matches!(self.state.as_str(), "done" | "dropped")
+    }
+
+    pub(super) fn needs_review(&self) -> bool {
+        vapor_proto::missions::objective_needs_review(&self.state, u64::from(self.unchanged))
     }
 }
 
@@ -90,10 +106,71 @@ pub struct Observation {
 }
 
 impl State {
-    /// A single blocked objective does not stop independent work.
-    pub(super) fn all_blocked(&self) -> bool {
-        let mut open = self.objectives.values().filter(|o| o.open()).peekable();
-        open.peek().is_some() && open.all(|o| o.state == "blocked")
+    /// Older daemons include structured objectives in progress, without
+    /// the summary. Ignore unfamiliar records instead of guessing a count.
+    pub(super) fn earlier_objectives(
+        raw: &serde_json::Value,
+    ) -> Option<vapor_proto::missions::ObjectiveSummary> {
+        if !(1..=16).contains(&raw.as_object()?.len()) {
+            return None;
+        }
+        let objectives = BTreeMap::<String, Objective>::deserialize(raw).ok()?;
+        if !objectives
+            .iter()
+            .all(|(key, o)| Objective::valid(key, &o.state, &o.evidence, &o.next))
+        {
+            return None;
+        }
+        Self {
+            objectives,
+            ..Self::default()
+        }
+        .summary()
+    }
+
+    /// [missions.list] Select one recorded step deterministically. Verify
+    /// uncertain effects before repeating them. Otherwise prefer work that
+    /// can move, then the oldest evidence. The map breaks ties by key.
+    pub(super) fn summary(&self) -> Option<vapor_proto::missions::ObjectiveSummary> {
+        use vapor_proto::missions::{ObjectiveStep, ObjectiveSummary};
+        let open = || self.objectives.values().filter(|o| o.open());
+        let done = self
+            .objectives
+            .values()
+            .filter(|o| o.state == "done")
+            .count();
+        let remaining = open().count();
+        if done + remaining == 0 {
+            return None;
+        }
+        let step = self
+            .objectives
+            .iter()
+            .filter(|(_, o)| o.open() && !o.next.trim().is_empty())
+            .min_by_key(|(_, o)| {
+                (
+                    match o.state.as_str() {
+                        "uncertain" => 0,
+                        "blocked" => 2,
+                        _ => 1,
+                    },
+                    o.changed_at,
+                )
+            })
+            .map(|(key, o)| ObjectiveStep {
+                key: head(&redact_secrets(&one_line(key)), 64),
+                evidence: head(&redact_secrets(&one_line(&o.evidence)), HEADLINE),
+                next: head(&redact_secrets(&one_line(&o.next)), HEADLINE),
+                unchanged: o.unchanged,
+                changed_at: o.changed_at,
+            });
+        Some(ObjectiveSummary {
+            done,
+            remaining,
+            waiting: open().filter(|o| o.state == "blocked").count(),
+            uncertain: open().filter(|o| o.state == "uncertain").count(),
+            step,
+        })
     }
 
     /// [missions.stop] Recheck the rule before each read and at commit.
@@ -116,14 +193,29 @@ impl State {
         Some(&self.rules.get(key)?.rule)
     }
 
-    /// A matching observation can replace daily reviews except when the
-    /// manager needs to reconcile uncertain effects or resolve a stall.
-    pub fn long_review(&self) -> bool {
-        !self.rules.is_empty()
-            && !self
-                .objectives
-                .values()
-                .any(|o| o.open() && (o.state == "uncertain" || o.unchanged >= 2))
+    /// [missions.recover] These objectives need a follow-up even if no
+    /// observation changes. A wait by itself does not require a paid turn.
+    pub fn needs_review(&self) -> bool {
+        self.objectives.values().any(Objective::needs_review)
+    }
+
+    // A timer added before the first turn can set quiet after chat already
+    // requested a follow-up. Check saved state as well as newly added rules.
+    pub(super) fn waits_quietly(&self) -> bool {
+        self.quiet && !self.needs_review()
+    }
+
+    /// Keep the manager's instructions and the scheduler's bound together.
+    pub fn review_days(&self, scheduled: bool) -> u64 {
+        if self.needs_review() {
+            1
+        } else if !self.rules.is_empty() {
+            366
+        } else if scheduled {
+            7
+        } else {
+            1
+        }
     }
 
     pub(super) fn dormant(&self) -> bool {
@@ -218,16 +310,7 @@ impl State {
     ) -> Result<bool, String> {
         let evidence = redact_secrets(&one_line(evidence));
         let next = redact_secrets(&one_line(next));
-        if !valid_name(key)
-            || !matches!(
-                state,
-                "open" | "working" | "blocked" | "uncertain" | "done" | "dropped"
-            )
-            || evidence.trim().is_empty()
-            || evidence.len() > 512
-            || next.len() > 512
-            || (!matches!(state, "done" | "dropped") && next.trim().is_empty())
-        {
+        if !Objective::valid(key, state, &evidence, &next) {
             return Err("Choose an objective key and state. Include evidence and a next step for unfinished work, up to 512 bytes each.".into());
         }
         let mut item = Objective {
@@ -385,6 +468,34 @@ impl Manager {
 }
 
 impl Work<'_> {
+    /// [missions.recover] Let an existing one-shot observation collect
+    /// evidence before paying for the first turn. A match or timeout wakes
+    /// the manager immediately. Polls and chat edits cannot move the bound.
+    pub(super) fn review_objective(&mut self, key: &str) {
+        let manager = &mut self.step.manager;
+        let watches = &manager.watches;
+        let Some(goal) = watches.objectives.get(key).filter(|o| o.needs_review()) else {
+            return;
+        };
+        let plan = manager.plan.watches.as_deref();
+        if manager.turns == 0
+            && watches.quiet
+            && watches.rules.values().any(|w| w.once && w.external(plan))
+        {
+            // Before the first obstacle, look_at can be a dormant creation
+            // time. Once a review is pending, honor the earlier deadline.
+            let by = goal.changed_at.min(self.view.now).saturating_add(DAY);
+            manager.look_at = Some(
+                manager
+                    .look_at
+                    .filter(|_| self.view.manager.watches.needs_review())
+                    .map_or(by, |at| at.min(by)),
+            );
+        } else {
+            manager.request_check(self.view.mission, self.view.now);
+        }
+    }
+
     pub(super) fn arrange(&mut self, by: &Author, act: &Act) -> Result<(), String> {
         let now = self.view.now;
         let manager = &mut self.step.manager;

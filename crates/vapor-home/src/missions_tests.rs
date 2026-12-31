@@ -1187,14 +1187,14 @@ fn the_preview_tells_the_whole_story() {
     assert_eq!(
         rows[..10],
         [
+            "   The parser is merged. One worker is fixing two screen tests.",
+            "",
             "   /src/vapor   next check in 20m   any model",
             "   118 fuel in 7 days   12,690 in all",
             "   One fuel is one US cent at API prices.",
             "",
             "   Ship the new version.",
             "   More.",
-            "",
-            "   The parser is merged. One worker is fixing two screen tests.",
             "",
             " ● Fix the two failing screen tests  2m",
         ]
@@ -1336,7 +1336,7 @@ fn a_long_title_is_whole_in_the_preview() {
         [
             "   Move billing to its own service without a",
             "   minute of rest",
-            "   /src/vapor   next check in 20m   any model",
+            "   The parser is merged. One worker is fixing two",
         ]
     );
     // Where the heading has all of it, nobody needs to read it twice.
@@ -2266,6 +2266,140 @@ fn a_team_policy_preserves_inspection_and_stopping_without_restarting_work() {
         "{shown}"
     );
     assert_eq!(part.action, Action::Open);
+}
+
+// [missions.list] A worker's update does not settle another worker's
+// problem. Put the plan with the evidence, above the original brief.
+#[test]
+fn mission_summary_shows_both_reports_and_the_managers_next_step() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "調査", MissionState::Resting);
+    row.brief = "Long brief. ".repeat(500);
+    row.next_check = Some(NOW + 120);
+    row.status = "Investigating the build.".into();
+    row.summary = serde_json::from_value(serde_json::json!({
+        "activity":"manager_review",
+        "latest":{"by":"w2","kind":"result","seq":7,"at":NOW - 60,"text":"Docs checked."},
+        "earlier":{"by":"w1","kind":"problem","seq":5,"at":NOW - 600,"text":"See log entry 5."},
+        "objectives":{"done":4,"remaining":2,"waiting":1,"uncertain":1,
+            "step":{"key":"build","evidence":"Run 237.","next":"Read the build log.","unchanged":3,"changed_at":NOW-100}}
+    }))
+    .unwrap();
+    home.missions.push(row);
+    for width in [40, 60, 80] {
+        let part = Missions::default();
+        let compact = draw(&part, &home, width);
+        assert!(
+            compact.contains("follow-up") && compact.contains("w2 1m"),
+            "{compact}"
+        );
+        let cue = if cx(width).narrow() {
+            "+ problem"
+        } else {
+            "earlier problem"
+        };
+        assert!(compact.contains(cue), "{compact}");
+        let preview = text(&part.preview("docs", &home, &beside(width, 50)));
+        for expected in [
+            "w2 result #7",
+            "w1 problem #5",
+            "See log entry 5.",
+            "4 done",
+            "2 left",
+            "1 waiting",
+            "1 to verify",
+            "Evidence for build",
+            "Run 237.",
+            "Next for build",
+            "Read the build log.",
+            "3 manager checks",
+        ] {
+            assert!(preview.contains(expected), "{width} {expected}\n{preview}");
+        }
+        assert!(preview.find("Next for build") < preview.find("Long brief"));
+        assert!(!preview.contains("needs you") && !preview.contains("blocked"));
+    }
+}
+
+// [missions.list] In a real tile the comparison bar and fuel share
+// the row with two reports. Keep room for the start of the result.
+#[test]
+fn mission_summary_keeps_both_reports_beside_the_fuel() {
+    let home = crate::sample::busy();
+    let issue = home.missions.iter().find(|m| m.id == "m2").unwrap();
+    for width in [38, 40, 60, 80] {
+        let cx = Cx {
+            now: crate::sample::NOW,
+            tiles: true,
+            ..cx(width)
+        };
+        let line = update(issue, &home, &cx).text();
+        for word in ["46f", "w1", "problem", "Si"] {
+            assert!(line.contains(word), "{width} {word}: {line}");
+        }
+        let detail = text(&Missions::default().preview("m2", &home, &cx));
+        assert!(
+            detail.contains("w1 result #4") && detail.contains("w1 problem #3"),
+            "{detail}"
+        );
+    }
+}
+
+// [missions.list] The last accepted review cannot vouch for missing
+// history. Keep the warning above the evidence, even in a narrow view.
+#[test]
+fn mission_summary_distinguishes_a_review_from_a_gap_in_history() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Check the guide", MissionState::Resting);
+    row.status = "Checking the log.".into();
+    row.summary = serde_json::from_value(serde_json::json!({
+        "incomplete":true,
+        "review":{"at":NOW-120,"seq":17,"read_through":15,"brief_revision":1,"headline":"Edition 3 passed."}
+    })).unwrap();
+    home.missions.push(row);
+    for width in [40, 60, 80] {
+        let part = Missions::default();
+        let list = draw(&part, &home, width);
+        assert!(list.contains("History incomplete"), "{width} {list}");
+        let preview = text(&part.preview("docs", &home, &beside(width, 50)));
+        let words = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "History incomplete.",
+            "Manager review #17",
+            "read through #15",
+            "Last reviewed status",
+            "Edition 3 passed.",
+        ] {
+            assert!(words.contains(expected), "{width} {expected}\n{preview}");
+        }
+        assert!(words.find("History incomplete") < words.find("Manager review"));
+    }
+}
+
+#[test]
+fn mission_summary_keeps_a_question_visible_after_a_report_pause() {
+    let mut home = Home::empty();
+    let mut row = mission("docs", "Docs", MissionState::Paused);
+    row.report_pause = Some(ReportPause::Resume { revision: 9 });
+    home.missions.push(row);
+    let mut need = crate::sample::busy().needs.remove(0);
+    need.kind = NeedKind::Question;
+    need.mission = Some("docs".into());
+    home.needs.push(need);
+    for width in [40, 60, 80] {
+        let screen = draw(&Missions::default(), &home, width);
+        assert!(
+            screen.contains("needs you") && screen.contains("report"),
+            "{screen}"
+        );
+        assert_eq!(sign(&home.missions[0], &home), queue::sign(&home.needs[0]));
+        let actions: Vec<_> = Action::available(&home.missions[0], &home, NOW).collect();
+        assert!(!actions.contains(&Action::Set(MissionAct::Resume)));
+        assert!(actions.contains(&Action::Set(MissionAct::ResumeAfterReport { revision: 9 })));
+        assert!(!any_active(&home));
+    }
+    home.needs.clear();
+    assert!(!draw(&Missions::default(), &home, 40).contains("needs you"));
 }
 
 // [missions.list] Results inform the row without replacing the manager's report or controls.

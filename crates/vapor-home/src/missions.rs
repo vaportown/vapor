@@ -20,7 +20,7 @@ use vapor_proto::home::{
     Secs, Session, SessionState,
 };
 
-use vapor_proto::missions::{EntryKind, MissionActivity, MissionReport};
+use vapor_proto::missions::{EntryKind, MissionActivity, MissionReport, MissionSummary};
 
 /// From this width on, the log in the list says who wrote each line.
 const ROOMY: u16 = 52;
@@ -220,13 +220,9 @@ fn any(home: &Home, now: Secs) -> bool {
     home.missions.iter().any(shows)
 }
 
-// [missions.stop] A manual pause can leave a question open. Keep the Resume action.
+// [missions.stop] A pause can leave a question open. Its answer does not resume work.
 fn request<'a>(mission: &Mission, home: &'a Home) -> Option<&'a Need> {
-    if mission.state != MissionState::NeedsYou
-        && (mission.state != MissionState::Paused
-            || mission.failed
-            || mission.report_pause.is_some())
-    {
+    if !matches!(mission.state, MissionState::NeedsYou | MissionState::Paused) {
         return None;
     }
     home.needs
@@ -385,7 +381,7 @@ fn report_pause(mission: &Mission, now: Secs) -> Option<ReportPause> {
 pub fn activity_label(activity: MissionActivity) -> &'static str {
     match activity {
         MissionActivity::Landing => "landing",
-        MissionActivity::Blocked => "blocked",
+        MissionActivity::ManagerReview => "manager follow-up",
         MissionActivity::Scheduled => "scheduled",
     }
 }
@@ -406,6 +402,17 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
             words.or(5, format!("until {at}")).or(8, at)
         }
         (MissionState::WaitingForUsage { .. }, _) => dim("waits for usage".into()).or(5, "waits"),
+        (MissionState::Paused, _) if request(mission, home).is_some() => {
+            if mission.failed {
+                Token::new(Tone::NeedsYou, "failed, needs you").or(8, "needs you")
+            } else if mission.report_pause.is_some() {
+                Token::new(Tone::Caution, "report pause, needs you")
+                    .or(5, "report, needs you")
+                    .or(8, "needs you")
+            } else {
+                asking()
+            }
+        }
         (MissionState::Paused, _) if mission.failed => Token::new(Tone::NeedsYou, "failed"),
         (MissionState::Paused, _) if mission.report_pause.is_some() => {
             if report_pause(mission, cx.now) == Some(ReportPause::Limited) {
@@ -414,7 +421,6 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
                 dim("paused at report time".into()).or(5, "report pause")
             }
         }
-        (MissionState::Paused, _) if request(mission, home).is_some() => asking(),
         (MissionState::Paused, _) => dim("paused".into()),
         (MissionState::Archived, _) => dim(age(cx.now, mission.updated)),
         (_, Some(used)) => {
@@ -433,10 +439,10 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
             match mission.summary.activity {
                 Some(activity) => {
                     let label = activity_label(activity);
-                    let short = if activity == MissionActivity::Scheduled {
-                        at.as_str()
-                    } else {
-                        label
+                    let short = match activity {
+                        MissionActivity::Scheduled => at.as_str(),
+                        MissionActivity::ManagerReview => "follow-up",
+                        MissionActivity::Landing => label,
                     };
                     dim(format!("{label} {at}")).or(5, short)
                 }
@@ -552,7 +558,7 @@ fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
 /// before adding the next check or the comparison bar.
 fn update(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     let width = cx.width.saturating_sub(2);
-    let mut words = list_status(mission, cx.now);
+    let mut words = list_status(mission, cx);
     if words.is_empty() {
         words = mission.every.map(every).unwrap_or_else(|| models(mission));
     }
@@ -782,7 +788,13 @@ fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
 }
 
 /// A turn can finish after a report arrived without having seen it.
-pub const STATUS_WITHOUT_REPORT: &str = "Status without this report";
+pub fn status_heading(summary: &MissionSummary) -> &'static str {
+    if summary.earlier.is_some() {
+        "Status without these reports"
+    } else {
+        "Status without this report"
+    }
+}
 
 /// [missions.list] Keep the source and the time attached to a report,
 /// including when a later note pushes it past the visible log.
@@ -800,35 +812,110 @@ pub fn report_heading(report: &MissionReport, now: Secs) -> String {
     )
 }
 
+/// [missions.list] The recorded step is evidence of a plan. It cannot
+/// prove that a worker started, a wait ended, or the whole brief is met.
+pub fn progress_lines(summary: &MissionSummary, now: Secs) -> Vec<String> {
+    let mut lines = Vec::new();
+    if summary.incomplete {
+        lines.push("History incomplete. New reports may be missing.".into());
+    }
+    if let Some(review) = &summary.review {
+        let note = review.seq.map(|n| format!(" #{n}")).unwrap_or_default();
+        let covered = if review.read_through == 0 {
+            String::new()
+        } else {
+            format!(" · read through #{}", review.read_through)
+        };
+        lines.push(format!(
+            "Manager review{note} · {}{covered}",
+            age(now, review.at)
+        ));
+        if summary.incomplete {
+            lines.push(format!(
+                "Last reviewed status · {}",
+                one_line(&review.headline)
+            ));
+        }
+    }
+    let Some(p) = &summary.objectives else {
+        return lines;
+    };
+    lines.push(format!(
+        "Objectives · {} done · {} left",
+        p.done, p.remaining
+    ));
+    let mut notes = Vec::new();
+    if p.waiting != 0 {
+        notes.push(format!("{} waiting", p.waiting));
+    }
+    if p.uncertain != 0 {
+        notes.push(format!("{} to verify", p.uncertain));
+    }
+    if !notes.is_empty() {
+        lines.push(notes.join(" · "));
+    }
+    if let Some(step) = &p.step {
+        if !step.evidence.is_empty() {
+            lines.push(format!(
+                "Evidence for {} · {} · {}",
+                one_line(&step.key),
+                age(now, step.changed_at),
+                one_line(&step.evidence)
+            ));
+        }
+        lines.push(format!(
+            "Next for {} · {}",
+            one_line(&step.key),
+            one_line(&step.next)
+        ));
+        if step.unchanged >= 2 {
+            lines.push(format!(
+                "Same evidence for {} manager checks",
+                step.unchanged
+            ));
+        }
+    }
+    lines
+}
+
 fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec<Line> {
-    let mut status = tiles::prose(status, width, usize::MAX, Tone::Text);
-    let Some(report) = &mission.summary.latest else {
-        return status;
-    };
-    let tone = if report.kind == EntryKind::Problem {
-        Tone::Caution
-    } else {
-        Tone::Dim
-    };
-    let mut lines = vec![under(vec![Piece::new(
-        tone,
-        cut(&report_heading(report, now), width),
-    )])];
-    lines.extend(tiles::prose(&report.text, width, 3, Tone::Text));
+    let mut lines = Vec::new();
     if mission.summary.status_first {
-        status.extend(lines);
-        return status;
+        lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
     }
-    if !mission.status.is_empty() {
-        lines.push(under(vec![Piece::new(Tone::Dim, STATUS_WITHOUT_REPORT)]));
+    for report in mission.summary.reports() {
+        let tone = if report.kind == EntryKind::Problem {
+            Tone::Caution
+        } else {
+            Tone::Dim
+        };
+        lines.push(under(vec![Piece::new(
+            tone,
+            cut(&report_heading(report, now), width),
+        )]));
+        lines.extend(tiles::prose(&report.text, width, 3, Tone::Text));
     }
-    lines.extend(status);
+    if !mission.summary.status_first {
+        if mission.summary.latest.is_some() && !mission.status.is_empty() {
+            lines.push(under(vec![Piece::new(
+                Tone::Dim,
+                status_heading(&mission.summary),
+            )]));
+        }
+        lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
+    }
+    for text in progress_lines(&mission.summary, now) {
+        lines.extend(words_in(Tone::Dim, flow(&text, width, 0)));
+    }
     lines
 }
 
 /// [missions.stop] A receiving mission can verify a repair after the
 /// manager's final line. Keep the dated report in the details.
-fn list_status(mission: &Mission, now: Secs) -> String {
+fn list_status(mission: &Mission, cx: &Cx) -> String {
+    if mission.summary.incomplete {
+        return "History incomplete. Check the log.".into();
+    }
     if mission.state == MissionState::Done
         && !active(mission)
         && let Some(counts) = mission.findings.first()
@@ -855,10 +942,19 @@ fn list_status(mission: &Mission, now: Secs) -> String {
         } else {
             ""
         };
+        let earlier = if report.kind == EntryKind::Result && mission.summary.earlier.is_some() {
+            if cx.narrow() {
+                " + problem"
+            } else {
+                " · earlier problem"
+            }
+        } else {
+            ""
+        };
         return format!(
-            "{}{problem} {} · {}",
+            "{}{problem} {}{earlier} · {}",
             report.by,
-            age(now, report.at),
+            age(cx.now, report.at),
             one_line(&report.text)
         );
     }
@@ -1071,7 +1167,7 @@ impl Missions {
             let words = if more && !cx.tiles {
                 String::new()
             } else {
-                list_status(mission, cx.now)
+                list_status(mission, cx)
             };
             let below = below(mission, scale, &words, cx, more);
             lines.extend(Some(below).filter(|row| !more || !row.left.is_empty()));
@@ -1630,6 +1726,11 @@ impl Part for Missions {
                 tiles::begin(&mission.title, width, 3, 0),
             ));
         }
+        let status = status_lines(mission, &mission.status, width, cx.now);
+        if !status.is_empty() {
+            lines.extend(status);
+            lines.push(Line::blank());
+        }
         if !(cx.tiles && self.shows_more(mission)) {
             lines.extend(finding_lines(mission, home, width));
         }
@@ -1639,11 +1740,6 @@ impl Part for Missions {
         let brief = tiles::prose(brief(mission), width, usize::from(cx.rows / 3), Tone::Dim);
         if !brief.is_empty() {
             lines.extend(brief);
-            lines.push(Line::blank());
-        }
-        let status = status_lines(mission, &mission.status, width, cx.now);
-        if !status.is_empty() {
-            lines.extend(status);
             lines.push(Line::blank());
         }
         let most = if workers.len() > 1 {
