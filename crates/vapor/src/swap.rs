@@ -741,6 +741,9 @@ struct LivePty {
     conversation_source: Option<crate::trail::NativeSource>,
     /// The client's own conversation id, when it is known at launch.
     native_id: Option<String>,
+    /// A fresh client can have an ID before it writes its conversation.
+    /// Keep using the ID to find its file, but leave recovery on the last login.
+    waiting_for_record: bool,
     master: Box<dyn MasterPty + Send>,
     writer: SharedPtyWriter,
     child: Box<dyn Child + Send + Sync>,
@@ -1315,6 +1318,7 @@ impl LivePty {
             agy: (provider == ProviderKind::Antigravity).then(|| agy_opus::Client::new(spec)),
             session_access: None,
             native_id,
+            waiting_for_record: false,
             trail_source,
             conversation_source,
             master,
@@ -2297,6 +2301,12 @@ impl LivePty {
         writer.write_all(bytes)?;
         writer.flush()?;
         Ok(true)
+    }
+
+    fn saved_id(&self) -> Option<&str> {
+        self.native_id
+            .as_deref()
+            .filter(|_| !self.waiting_for_record)
     }
 
     /// A retry belongs only to the draft we just typed. Clients wrap or clip long
@@ -4282,7 +4292,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             && due
         {
             self.follow(&active.account, id, running::STEP);
-            if self.runs(&active.account) != *self.registered.borrow() {
+            if !active.waiting_for_record && self.runs(&active.account) != *self.registered.borrow()
+            {
                 self.registers(&active.account, Some(id));
             }
         }
@@ -6659,6 +6670,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         view = ScreenView::read(&active);
                     }
                     copied = true;
+                } else if active.waiting_for_record
+                    && let Some(path) = failures.named_claude_path()
+                    && conversation_in(&path) == active.native_id.as_deref()
+                    && path.metadata().is_ok_and(|file| file.len() > 0)
+                {
+                    active.waiting_for_record = false;
+                    self.registers(&active.account, active.saved_id());
                 }
             }
             if copied
@@ -6707,6 +6725,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 false
             };
             if copied || discovered {
+                active.waiting_for_record = false;
                 if copied && let Some(recorder) = &mut recovery {
                     recorder.follow(
                         &self.config,
@@ -7516,6 +7535,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &mut host_out,
                     ) && active.native_id.as_ref() != Some(&id)
                     {
+                        active.waiting_for_record = false;
                         let prior = active.native_id.replace(id.clone());
                         if prior.is_some() {
                             network = network::Recovery::default();
@@ -8246,6 +8266,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut last_target_label: Option<String> = None;
                 let mut admitted_rep_progress: Option<u64> = None;
                 let mut rep_compromised = false;
+                let mut handoff_check = prompt::HandoffCheck::Unneeded;
 
                 let elapsed_ms =
                     |since: Instant| u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -8315,9 +8336,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 if anew {
                     unopened.push(active.account.id.clone());
                 }
-                // Whether the replacement opens the same conversation, which needs no file to read. One
-                // that never worked on the handoff it got has to hear of it again.
-                let mut goes_on = false;
                 let input = evidence.input_at_detection;
                 let withdraw = |rotation: &mut InPlaceRotation| {
                     // No pending lease belongs to the reducer while selection is in flight.
@@ -8758,7 +8776,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 || !evidence.waiting.is_empty()
                                 || active.keeper.as_ref().is_some_and(|k| k.waits());
                             let same = matches!(next, NextConversation::Running(_));
-                            goes_on = same && (unread || evidence.source.previous.is_none());
+                            // A client that never worked on the previous handoff needs
+                            // its full text again, even if it can reopen the conversation.
+                            let goes_on = same && (unread || evidence.source.previous.is_none());
+                            handoff_check = prompt::HandoffCheck::new(
+                                &self.config.handoff_dir,
+                                &handoff,
+                                goes_on.then_some(evidence.source.action),
+                            );
                             let falls_back = work && same;
                             last_falls_back = falls_back;
                             attempt_seq = attempt_seq.saturating_add(1);
@@ -9038,7 +9063,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             }
                             let mut report = match before.check(
                                 active,
-                                Candidate::Subscription(pending_pty.as_mut()),
+                                Candidate::Subscription(pending_pty.as_mut(), &mut handoff_check),
                                 host_out,
                                 router,
                                 &evidence,
@@ -9076,9 +9101,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 Decision::Discard {
                                     record_miss: true, ..
                                 } if rest_steps < RESUMED_REST_STEPS
-                                    && pending_pty
-                                        .as_mut()
-                                        .is_some_and(LivePty::only_has_to_rest) =>
+                                    && !matches!(handoff_check, prompt::HandoffCheck::Failed)
+                                    && pending_pty.as_mut().is_some_and(|rep| {
+                                        rep.paste_screen.is_none() && rep.only_has_to_rest()
+                                    }) =>
                                 {
                                     rest_steps += 1;
                                     if let Some(rep) = pending_pty.as_mut() {
@@ -9111,7 +9137,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                             Some(replacement_ready),
                                             Some(replacement_current),
                                         );
-                                        let (reason, miss) = if rep.paste_screen.is_some() {
+                                        let failed_handoff =
+                                            matches!(handoff_check, prompt::HandoffCheck::Failed)
+                                                || rep.paste_screen.is_some();
+                                        let (reason, miss) = if failed_handoff {
                                             (
                                                 vapor_proto::SwitchAttemptReason::HandoffFailed,
                                                 SwitchMiss::DraftNotShown,
@@ -9145,24 +9174,20 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 }
                                 Decision::Report(report) => report,
                             };
-                            // Codex can draw an empty welcome screen before its editor takes
-                            // input. Keep the original until the private client shows the
-                            // actual draft. Release the input lock first, then run the full
-                            // check again: a key, a new turn or changed settings can veto it.
+                            // An empty editor can appear before it takes input. Keep the
+                            // original until the private client shows the handoff, even
+                            // on another login of the same client. Release the input lock
+                            // while waiting and recheck both clients before switching.
                             if report.can_continue()
-                                && active.provider != ProviderKind::Codex
                                 && !active.skip_handoff
-                                && !goes_on
                                 && let Some(rep) = pending_pty.as_mut()
-                                && rep.provider == ProviderKind::Codex
-                                && rep.modes.bracketed_paste
+                                && (rep.modes.bracketed_paste || rep.modes.enabled_paste)
                                 && rep.keeper.is_none()
                                 && let Some(bundle) = &staged
-                                && !bundle.continuation_prompt.is_empty()
+                                && let Some((line, id)) = handoff_check.draft(bundle)
                             {
                                 drop(report);
                                 let generation = evidence.input_at_detection;
-                                let line = &bundle.continuation_prompt;
                                 // A dead replacement loses this attempt, never the original.
                                 if rep
                                     .prepare_handoff(line, &self.config.pace, || {
@@ -9172,12 +9197,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 {
                                     rep.keeper = Some(Box::new(keeper::Keeper::handoff(
                                         line,
-                                        Some(&bundle.handoff_id),
+                                        id,
                                         generation,
                                         Instant::now(),
                                     )));
                                 } else {
-                                    rep_compromised = true;
+                                    handoff_check = prompt::HandoffCheck::Failed;
                                 }
                                 queue.push_front(RotationEffect::CheckOriginalBeforeStop);
                                 continue;
@@ -9248,16 +9273,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 .clear(host_out, &active.screen)
                                 .map_err(|e| format!("failed to clear switch notice: {e}"))?;
                             let from_account = active.account.id.clone();
-                            if let Some(bundle) = staged.take_if(|_| goes_on) {
+                            let goes_on = matches!(handoff_check, prompt::HandoffCheck::Resume(_));
+                            if let prompt::HandoffCheck::Resume(text) = &handoff_check
+                                && let Some(bundle) = staged.take()
+                            {
                                 let dir = &self.config.handoff_dir;
                                 let _ = std::fs::remove_file(stage::handoff_json_path(
                                     dir,
                                     &bundle.handoff_id,
                                 ));
-                                let text = recap::go_on(&bundle, evidence.source.action);
                                 deliver_prompts.retain_mut(|prompt| {
                                     let word_to_go_on = prompt.id.starts_with("continuation:");
-                                    if word_to_go_on && let Some(text) = &text {
+                                    if word_to_go_on && let Some(text) = text {
                                         prompt.text.clone_from(text);
                                     }
                                     !word_to_go_on || text.is_some()
@@ -9445,9 +9472,18 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             if had_finished {
                                 self.nothing_was_cut_off();
                             }
-                            // After the handoff, never before: the daemon hears of the switch, and
-                            // then which conversation the next client runs.
-                            self.registers(&active.account, active.native_id.as_deref());
+                            // A generated --session-id can name a file that doesn't
+                            // exist yet. Register the login now and the ID once saved.
+                            active.waiting_for_record = !goes_on
+                                && active.launch.explicit_id.is_some()
+                                && active.launch.explicit_id == active.native_id;
+                            // Starting over on the same login needs no new
+                            // registration yet. None there means a deliberate clear.
+                            if receipt.from_account != receipt.to_account
+                                || active.saved_id().is_some()
+                            {
+                                self.registers(&active.account, active.saved_id());
+                            }
                             if let Some(cb) = &self.on_handoff {
                                 cb(&receipt);
                             }
@@ -11560,7 +11596,7 @@ struct BeforeSwap {
 }
 
 enum Candidate<'a> {
-    Subscription(Option<&'a mut LivePty>),
+    Subscription(Option<&'a mut LivePty>, &'a mut prompt::HandoffCheck),
     OpenCode(&'a mut crate::command::paid_fallback::Ready),
 }
 
@@ -11593,9 +11629,9 @@ impl BeforeSwap {
         // The private client can ask about terminal capabilities.
         // Finish that exchange before sampling the original's
         // transcript, pending screen output and watermark.
-        let (mut pending_pty, mut paid) = match candidate {
-            Candidate::Subscription(pty) => (pty, None),
-            Candidate::OpenCode(server) => (None, Some(server)),
+        let (mut pending_pty, mut paid, handoff) = match candidate {
+            Candidate::Subscription(pty, check) => (pty, None, Some(check)),
+            Candidate::OpenCode(server) => (None, Some(server), None),
         };
         let readiness = if paid.is_some() {
             SwapReadiness::Ready
@@ -11712,6 +11748,12 @@ impl BeforeSwap {
                     watermark.is_some_and(|wm| !stage::watermark_unchanged(wm).unwrap_or(false))
                 }
             };
+
+        // Check the saved file after the last redraw and settings read.
+        // Keep filesystem access outside the input lock.
+        let replacement_ready = replacement_ready
+            && handoff.is_none_or(prompt::HandoffCheck::recheck)
+            && paid.as_ref().is_none_or(|ready| ready.handoff_current());
 
         // Serialize the last input check and the target change. A key
         // racing this transition stays on A and cancels the walk, or
@@ -12983,7 +13025,7 @@ enum SwitchMiss {
     CodexRefused(String),
     /// A prompt did not become available. The client may need the person.
     DidNotStart,
-    /// The private Codex editor did not retain the handoff.
+    /// Vapor couldn't verify the saved handoff or the replacement's draft.
     DraftNotShown,
     /// It waits for an answer that only the person gives. The command opens this login.
     Asks(StartQuestion, String),
@@ -16868,6 +16910,7 @@ mod tests {
             agy: None,
             session_access: None,
             native_id: vapor_providers::trail::new_claude_id(&[]),
+            waiting_for_record: false,
             trail_source: None,
             conversation_source: None,
             master: pair.master,

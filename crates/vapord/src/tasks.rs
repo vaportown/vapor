@@ -214,7 +214,7 @@ fn keep_earlier(task: &mut TaskRecord, new: Option<&serde_json::Value>) {
 }
 
 /// The switch receipt and the registration can arrive in either order. Compare
-/// with the saved conversation, since the active provider can already be new.
+/// with the saved conversation, since the active login can already be new.
 fn note_registration(
     task: &mut TaskRecord,
     account: &AccountId,
@@ -222,10 +222,12 @@ fn note_registration(
     same_wrapper: bool,
 ) {
     if same_wrapper
-        && id.is_none()
-        && crate::home::actions::subscription_provider(task).is_some_and(|old| old != task.provider)
+        && !id.is_some_and(vapor_proto::is_conversation_id)
+        && let Some(owner) = crate::home::actions::subscription_provider(task)
         && crate::home::actions::conversation(task).is_some_and(|(saved, login)| {
-            vapor_proto::is_conversation_id(saved) && !login.is_empty()
+            vapor_proto::is_conversation_id(saved)
+                && !login.is_empty()
+                && (owner != task.provider || login != account.0)
         })
     {
         back_in_rex(task);
@@ -234,7 +236,7 @@ fn note_registration(
     note_conversation(task, task.provider, account, id);
 }
 
-/// Record a conversation or clear it when its own client reports none.
+/// Record a conversation or clear it when its own login reports none.
 pub(crate) fn note_conversation(
     task: &mut TaskRecord,
     provider: ProviderKind,
@@ -1690,32 +1692,42 @@ mod tests {
     // reports takes over once. Until then the old client owns the saved ID.
     #[test]
     fn a_blank_replacement_only_keeps_the_previous_id_until_its_own_arrives() {
-        use ProviderKind::{Claude, Codex};
+        use ProviderKind::{Antigravity, Claude, Codex};
         let original_id = "0f8e6c1a-1111-4222-8333-444455556666";
         let replacement_id = "1f8e6c1a-1111-4222-8333-444455556666";
-        for (from, to) in [(Claude, Codex), (Codex, Claude)] {
+        let providers = [Claude, Codex, Antigravity];
+        for (from, to) in providers
+            .into_iter()
+            .flat_map(|from| providers.map(|to| (from, to)))
+        {
             let mut store = TaskStore::new();
             let mut request = adopt_request("switch", &format!("{}:a", from.as_str()));
             request.provider = from;
             request.native_session_id = Some(original_id.into());
             let first = store.adopt(&request, None, None, 100);
             let saved = &first.facets[NATIVE_SESSION_FACET];
-            request.account_id = AccountId(format!("{}:a", to.as_str()));
+            request.account_id = AccountId(format!("{}:b", to.as_str()));
             request.provider = to;
-            request.native_session_id = None;
-            for at in [101, 102] {
+            for (at, native) in [(101, None), (102, Some("")), (103, Some("incomplete"))] {
+                request.native_session_id = native.map(str::to_owned);
                 let pending = store.adopt(&request, None, None, at);
                 assert_eq!(pending.provider, to);
+                assert_eq!(
+                    pending.conversation_provider(),
+                    Some(from),
+                    "{from:?} to {to:?}"
+                );
+                assert_eq!(pending.conversation_account(), first.account_id);
                 assert_eq!(pending.facets.get(NATIVE_SESSION_FACET), Some(saved));
                 assert!(!pending.facets.contains_key(EARLIER));
             }
-            let lost = store.session_lost(&request.session_id, 103).unwrap();
+            let lost = store.session_lost(&request.session_id, 104).unwrap();
             assert_eq!(
                 lost.resumable_conversation(),
                 (from == Claude).then_some(original_id)
             );
             request.native_session_id = Some(replacement_id.into());
-            for at in [104, 105] {
+            for at in [105, 106] {
                 let current = store.adopt(&request, None, None, at);
                 assert_eq!(current.facets[NATIVE_SESSION_FACET]["id"], replacement_id);
                 assert_eq!(
