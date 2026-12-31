@@ -75,6 +75,14 @@ impl Link for StandIn {
                 let home = match role.split_once(' ') {
                     _ if role == "many" => sample::many(40),
                     _ if role == "markdown" => sample::markdown(),
+                    _ if role == "long-request" => {
+                        let mut home = sample::busy();
+                        let request = &mut home.needs[0];
+                        request.text = "Read this line.\n".repeat(100);
+                        request.held = None;
+                        request.care = false;
+                        home
+                    }
                     Some((_, count)) => all_at_work(count.parse().unwrap()),
                     None => sample::busy(),
                 };
