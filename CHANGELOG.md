@@ -9,6 +9,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 - **Answer an agent in the same pane.** Press Ctrl+Q or click the question at the bottom of the pane. You can also answer in Needs you. Answering in either place closes the question in both.
 - **Read queued Codex questions in Needs you.** While Codex works, Vapor shows the questions together when it can read the whole group. Otherwise, it shows the count. Choose Show question to answer.
 - **Let the manager recover a mission after Rex restarts.** The manager reopens the sessions it needs. Vapor closes a failed worker's pane when it can confirm that it opened the pane in that group and the program has ended.
+- **Keep the mission database locked during a write.** A worker can now check its mission as it starts without releasing the service's lock on the database.
 - **Check an unclaimed handoff.** Send the message with `--mode main --expect-reply`. If nobody claims it within 30 minutes, Vapor can alert the sender. Run `vapor msg status MESSAGE_ID` to check delivery.
 - **See why a passing pull request is waiting.** `vapor land` can name the draft, hold, or review that still blocks the merge.
 - **Keep pending input when work resumes.** Vapor checks follow-ups against the request you sent and waits while you are typing.
