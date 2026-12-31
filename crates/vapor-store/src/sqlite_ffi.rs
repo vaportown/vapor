@@ -270,9 +270,8 @@ impl SqliteConn {
     pub fn open_file(path: &Path) -> Result<Self, String> {
         Self::configure(Self::file_connection(path)?)
     }
-    /// Seed a fresh test file from pre-migrated WAL or witness bytes, linking a
-    /// completed private sibling into place so racing openers preserve the winner.
-    #[cfg(any(test, feature = "test-template"))]
+    /// Publish a private sibling only after closing it. Racing openers
+    /// all use the winner, including tests that seed a migrated image.
     pub(crate) fn seed_bytes_to_file(path: &Path, bytes: &[u8]) -> Result<bool, String> {
         use std::io::Write;
         use vapor_os::private_file::{Create, open};
@@ -325,16 +324,29 @@ impl SqliteConn {
     }
     fn file_connection(path: &Path) -> Result<Connection, String> {
         sqlite_init();
-        Self::prepare_parent(path)?;
-        let file = Self::database_file(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
+        // [missions.recover] A worker can open the same database as the
+        // daemon. Close a new file before publishing its name, and let
+        // SQLite own every descriptor for the published database.
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            Self::seed_bytes_to_file(path, &[])?;
         }
-        drop(file);
-        Self::existing_file(path)
+        let identity = vapor_os::private_file::private_database(path).map_err(|e| e.to_string())?;
+        Self::checked_file(path, identity)
+    }
+    pub(super) fn checked_file(
+        path: &Path,
+        identity: Option<(u64, u64)>,
+    ) -> Result<Connection, String> {
+        let conn = Self::existing_file(path)?;
+        if vapor_os::private_file::private_database(path).map_err(|e| e.to_string())? != identity
+            || !vapor_os::sqlite_files_current(&conn, &[c"main"]).map_err(text)?
+        {
+            return Err("The database changed while Vapor was opening it".into());
+        }
+        if conn.is_readonly("main").map_err(text)? {
+            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).to_string());
+        }
+        Ok(conn)
     }
     fn existing_file(path: &Path) -> Result<Connection, String> {
         Connection::open_with_flags(
@@ -342,16 +354,6 @@ impl SqliteConn {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(text)
-    }
-    pub(crate) fn database_file(path: &Path) -> Result<std::fs::File, String> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(path).map_err(|e| e.to_string())
     }
     /// An independent local store can use the same initialized SQLite build, file
     /// permissions and connection settings as the daemon.

@@ -284,6 +284,28 @@ fn owned_regular(m: &Metadata) -> bool {
     m.is_file() && m.uid() == effective_uid()
 }
 
+/// Check a database without opening another descriptor. Closing one on
+/// Unix drops the process's record locks, including locks held by SQLite.
+/// Do not change permissions by name. A restore could replace the file.
+pub fn private_database(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if !owned_regular(&metadata) || metadata.mode() & 0o7777 != 0o600 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Vapor needs a database owned by the current user with permissions 0600",
+            ));
+        }
+    }
+    Ok(file_identity(&metadata))
+}
+
 /// Inspect a file for cleanup without following links or reading its contents.
 /// Leave files with another owner or another name alone.
 pub fn owned_single_file(path: &Path) -> io::Result<Option<Metadata>> {
@@ -630,6 +652,26 @@ mod tests {
             .permissions()
             .mode()
             & 0o777
+    }
+
+    #[test]
+    fn a_database_requires_private_owner_access_and_refuses_links() {
+        let Temp(ref root) = temp("database");
+        let path = root.join("state.db");
+        let link = root.join("link");
+        std::fs::write(&path, b"retained").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(private_database(&link).is_err());
+        assert_eq!(mode(&path), 0o644);
+        assert!(private_database(&path).is_err());
+        assert_eq!(mode(&path), 0o644);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        private_database(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(private_database(&path).is_err());
+        assert_eq!(mode(&path), 0o400);
+        assert_eq!(std::fs::read(&path).unwrap(), b"retained");
     }
 
     // [missions.reads-only]
