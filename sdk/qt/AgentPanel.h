@@ -28,6 +28,7 @@ signals:
     void replyReady(const QString &text);
 
 private:
+    bool eventFilter(QObject *source, QEvent *event) override;
     struct State;
     std::unique_ptr<State> d;
 };
