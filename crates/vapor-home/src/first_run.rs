@@ -21,6 +21,9 @@ use std::fmt::{self, Debug};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
+use vapor_core::local_models::{
+    CURATED, GIB, fits_disk, fits_ram, format_gb, recommended, required_disk_bytes,
+};
 use vapor_proto::home::{Client, Home, HomeReply, HomeRequest, Outlook, Rex, Secs};
 use vapor_proto::settings::{LocalChoice, Setting};
 
@@ -105,85 +108,8 @@ pub struct PullProgress {
     pub total: u64,
 }
 
-const GIB: u64 = 1024 * 1024 * 1024;
-const DISK_RESERVE_BYTES: u64 = 4 * GIB;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CuratedLocal {
-    id: &'static str,
-    ram_label: &'static str,
-    disk_label: &'static str,
-    download_bytes: u64,
-    min_ram_bytes: u64,
-    min_disk_bytes: u64,
-}
-
-/// Curated open models matching `vapor_providers::opencode::local::CURATED`.
-const CURATED_LOCAL: [CuratedLocal; 3] = [
-    CuratedLocal {
-        id: "muse-glimmer-1.5:30b",
-        ram_label: "32 GB RAM",
-        disk_label: "24 GB free",
-        download_bytes: 19_234_564_765,
-        min_ram_bytes: 30 * GIB,
-        min_disk_bytes: 24 * GIB,
-    },
-    CuratedLocal {
-        id: "qwen3.5:9b",
-        ram_label: "16 GB RAM",
-        disk_label: "11 GB free",
-        download_bytes: 6_550_825_550,
-        min_ram_bytes: 14 * GIB,
-        min_disk_bytes: 11 * GIB,
-    },
-    CuratedLocal {
-        id: "qwen3.5:4b",
-        ram_label: "8 GB RAM",
-        disk_label: "8 GB free",
-        download_bytes: 3_324_173_934,
-        min_ram_bytes: 7 * GIB,
-        min_disk_bytes: 8 * GIB,
-    },
-];
-
-fn recommended_local(
-    ram_bytes: Option<u64>,
-    free_disk_bytes: Option<u64>,
-) -> Option<&'static CuratedLocal> {
-    let disk_ok =
-        |model: &CuratedLocal| free_disk_bytes.is_none_or(|free| free >= model.min_disk_bytes);
-    match ram_bytes {
-        Some(ram) => CURATED_LOCAL
-            .iter()
-            .find(|model| ram >= model.min_ram_bytes && disk_ok(model)),
-        None => CURATED_LOCAL[1..].iter().find(|model| disk_ok(model)),
-    }
-}
-
-fn required_disk_bytes(tag: &str) -> u64 {
-    CURATED_LOCAL
-        .iter()
-        .find(|model| model.id == tag)
-        .map_or(DISK_RESERVE_BYTES, |model| model.min_disk_bytes)
-}
-
-fn format_gb(bytes: u64) -> String {
-    const GB: f64 = 1_000_000_000.0;
-    const MB: f64 = 1_000_000.0;
-    if bytes >= 100_000_000 {
-        format!("{:.1} GB", bytes as f64 / GB)
-    } else if bytes >= 1_000_000 {
-        format!("{:.0} MB", bytes as f64 / MB)
-    } else if bytes > 0 {
-        "<1 MB".into()
-    } else {
-        "0 GB".into()
-    }
-}
-
 fn format_ram(bytes: u64) -> String {
-    const GIB_F64: f64 = 1_073_741_824.0;
-    let gib = bytes as f64 / GIB_F64;
+    let gib = bytes as f64 / GIB as f64;
     let rounded = gib.round();
     if (gib - rounded).abs() < 0.05 && rounded >= 1.0 {
         format!("{rounded:.0} GB")
@@ -1669,7 +1595,7 @@ impl Page<'_> {
             }
             OllamaStatus::NotInstalled => {
                 self.words(Tone::Text, "Ollama is not installed on this machine.");
-                let about = match recommended_local(state.ram_bytes, state.free_disk_bytes) {
+                let about = match recommended(state.ram_bytes, state.free_disk_bytes) {
                     Some(rec) => format!(
                         "Install Ollama to run local models offline for question hints and \
                          session summaries. Recommended for this machine: {} ({}).",
@@ -1794,24 +1720,23 @@ impl Page<'_> {
                     }
                 }
 
-                let missing: Vec<&CuratedLocal> = CURATED_LOCAL
+                let missing: Vec<_> = CURATED
                     .iter()
                     .filter(|curated| !state.installed.iter().any(|info| info.id == curated.id))
                     .collect();
                 if !missing.is_empty() {
                     self.gap();
                     self.words(Tone::Title, "Download a model");
-                    let rec_id =
-                        recommended_local(state.ram_bytes, state.free_disk_bytes).map(|m| m.id);
+                    let rec_id = recommended(state.ram_bytes, state.free_disk_bytes).map(|m| m.id);
                     for model in missing {
-                        let ram_ok = state.ram_bytes.is_none_or(|ram| ram >= model.min_ram_bytes);
-                        let disk_ok = state
-                            .free_disk_bytes
-                            .is_none_or(|free| free >= model.min_disk_bytes);
-                        let (badge, badge_tone) = if !ram_ok {
+                        let (badge, badge_tone) = if fits_ram(model, state.ram_bytes) == Some(false)
+                        {
                             (format!("needs {}", model.ram_label), Tone::Caution)
-                        } else if !disk_ok {
-                            (format!("needs {}", model.disk_label), Tone::Caution)
+                        } else if fits_disk(model, state.free_disk_bytes) == Some(false) {
+                            (
+                                format!("needs {} GB free", model.min_disk_bytes.div_ceil(GIB)),
+                                Tone::Caution,
+                            )
                         } else if rec_id == Some(model.id) {
                             ("recommended".to_owned(), Tone::Good)
                         } else {
