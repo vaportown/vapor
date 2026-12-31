@@ -12039,6 +12039,13 @@ impl FailureReader {
 
     fn set_native_id(&mut self, native_id: Option<&str>) {
         if self.native_id.as_deref() != native_id {
+            // On the first report the terminal can already know this
+            // writer. It may save its first turn and close before the next
+            // scan. Keep only a verified path for this exact rollout.
+            let first_codex = self.provider == ProviderKind::Codex && self.native_id.is_none();
+            let verified = self.last_verified_codex.take().filter(|path| {
+                first_codex && native_id.is_some() && codex::conversation_of(path) == native_id
+            });
             // An unchanged screen is possible after /new. A scan finishing
             // for the previous conversation has no authority on this one.
             self.probed_output = None;
@@ -12046,7 +12053,7 @@ impl FailureReader {
             self.probe = None;
             self.waiting_for_writer = None;
             self.tree_path = None;
-            self.last_verified_codex = None;
+            self.last_verified_codex = verified;
             self.agy_pending_full.take();
             self.agy_scan_blocked = false;
             self.validation = RolloutValidation::default();

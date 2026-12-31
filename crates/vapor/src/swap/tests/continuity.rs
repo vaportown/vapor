@@ -55,11 +55,22 @@ fn a_fresh_client_has_to_save_its_own_turn_before_reopening() {
         runner.register_saved_turn(&mut active, &reader);
         assert!(active.saved_id().is_none());
         assert!(rx.try_recv().is_err());
+        if provider == Codex {
+            // The heartbeat first names the writer between the header
+            // and the final write. The client exits without another scan.
+            active.native_id = Some(id.to_owned());
+            reader.set_native_id(Some(id));
+            assert_eq!(reader.closed_codex_path().as_ref(), Some(&file));
+        }
         std::fs::write(&file, format!("{header}\n{request}\n")).unwrap();
         runner.register_saved_turn(&mut active, &reader);
         runner.register_saved_turn(&mut active, &reader);
         assert_eq!(active.saved_id(), Some(id), "{provider:?}");
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [id]);
+        if provider == Codex {
+            reader.set_native_id(Some("1f8e6c1a-bbbb-4bbb-8ccc-0123456789ab"));
+            assert!(reader.closed_codex_path().is_none());
+        }
     }
 }
 

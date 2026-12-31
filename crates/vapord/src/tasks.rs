@@ -236,6 +236,16 @@ fn note_registration(
     note_conversation(task, task.provider, account, id);
 }
 
+/// A lost wrapper may have selected a new login without saving a turn.
+/// Keep the client and login that own the verified recovery record together.
+pub(crate) fn restore_login(task: &mut TaskRecord, provider: ProviderKind, account: &AccountId) {
+    switched_to(task, account);
+    if task.provider != provider {
+        task.provider = provider;
+        task.model = None;
+    }
+}
+
 /// Record a conversation or clear it when its own login reports none.
 pub(crate) fn note_conversation(
     task: &mut TaskRecord,
@@ -753,8 +763,12 @@ impl TaskStore {
             .attention
             .as_ref()
             .is_some_and(|attention| attention.kind == AttentionKind::Limit);
-        if let (Some(id), Some(account)) = (saved, task.account_id.clone()) {
-            note_conversation(task, task.provider, &account, Some(id));
+        if let (Some(id), Some(account)) = (saved, task.conversation_account()) {
+            // The reaper checked this exact conversation under the task lock.
+            // Without a saved ID, only the active login could have matched.
+            let provider = task.conversation_provider().unwrap_or(task.provider);
+            restore_login(task, provider, &account);
+            note_conversation(task, provider, &account, Some(id));
             // Its pane went away because its program had ended. The person closed nothing.
             task.facets.remove(crate::home::actions::ENDED);
             task.facets.remove(crate::home::finish::FACET);
