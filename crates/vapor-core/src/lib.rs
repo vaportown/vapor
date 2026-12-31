@@ -17,6 +17,7 @@ pub mod forge;
 pub mod health;
 pub mod landing;
 pub mod lease;
+pub mod local_models;
 pub mod messaging;
 pub mod mission_routing;
 pub mod missions;
