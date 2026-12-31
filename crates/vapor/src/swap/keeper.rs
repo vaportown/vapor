@@ -131,7 +131,15 @@ impl Keeper {
             && client.screen.frame_complete()
             && client.screen.drawn_since_resize()
             && client.delivery_refusal(true, false).is_none()
-            && client.shows_prompt(&self.line)
+            && client.shows_complete_prompt(&self.line)
+    }
+
+    fn matches_editor(&self, client: &LivePty) -> bool {
+        if self.kind == Kind::Handoff && client.provider == ProviderKind::Codex {
+            client.shows_complete_prompt(&self.line)
+        } else {
+            client.shows_prompt(&self.line)
+        }
     }
 
     fn timeout_notice(&self, dir: &Path) -> String {
@@ -139,7 +147,7 @@ impl Keeper {
             return "A message waits here. Vapor types it once the editor is empty.".into();
         }
         if self.kind != Kind::Handoff {
-            return vapor_proto::DELIVERY_TIMEOUT.into();
+            return vapor_proto::MESSAGE_TIMEOUT.into();
         }
         let action = if self.entered {
             "Vapor pressed Enter. Check the last turn and draft."
@@ -613,7 +621,7 @@ impl LivePty {
         }
 
         let provider = to_vt_provider(self.provider);
-        let echo = typed && self.shows_prompt(&pending.line);
+        let echo = typed && pending.matches_editor(self);
         let clear = view.at_empty_prompt
             && !shows_draft(provider, &self.screen)
             && (kind != Kind::Own || self.can_continue(view));
@@ -650,7 +658,7 @@ impl LivePty {
                             && pty.screen.frame_complete()
                             && pty.screen.drawn_since_resize()
                             && !matches!(&receipt, Receipt::Missing(rev) if !rev.unchanged())
-                            && pty.shows_prompt(&pending.line)
+                            && pending.matches_editor(pty)
                             && pty.delivery_refusal(true, false).is_none()
                     },
                 )?

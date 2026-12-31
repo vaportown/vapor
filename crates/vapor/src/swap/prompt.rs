@@ -254,10 +254,14 @@ impl LivePty {
                 return false;
             }
             matched.set(draft.visible);
-            if draft.echo.is_some() {
+            let confirmed = match destination {
+                Destination::PrivateDraft => draft.echo == Some(vapor_vt::PromptEcho::Complete),
+                Destination::Active => draft.echo.is_some(),
+            };
+            if confirmed {
                 saw_our_draft.set(true);
             }
-            !require_echo || draft.echo.is_some()
+            !require_echo || confirmed
         };
         let drawing = |pty: &Self| {
             before_key(pty, true)
@@ -333,7 +337,7 @@ impl LivePty {
             return Ok(PromptDelivery::Withheld { typed: true });
         }
         if destination == Destination::PrivateDraft {
-            return Ok(if self.shows_prompt(&collapsed) {
+            return Ok(if self.shows_complete_prompt(&collapsed) {
                 PromptDelivery::Drafted
             } else {
                 PromptDelivery::Withheld { typed: true }

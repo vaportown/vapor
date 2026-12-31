@@ -66,6 +66,7 @@ async fn handle_sweep(
     Extension(guard): Extension<Arc<Guard>>,
     peer: Option<Extension<ConnectInfo<crate::http::Peer>>>,
     headers: HeaderMap,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
     PrivateJson(mut request): PrivateJson<SessionSweepRequest>,
 ) -> Response {
     let peer = peer.map(|p| p.0.0);
@@ -83,12 +84,36 @@ async fn handle_sweep(
     }
     let daemon = state.clone();
     match crate::blocking::run(move || collect_and_evaluate(&daemon, &request)).await {
-        Ok(report) => Json(report).into_response(),
+        Ok(mut report) => {
+            if query.as_deref() != Some(vapor_proto::shepherd_sweep::HANDOFF_QUERY) {
+                for_older_clients(&mut report);
+            }
+            Json(report).into_response()
+        }
         Err(err) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("session sweep failed: {err}") })),
         )
             .into_response(),
+    }
+}
+
+/// Older CLIs still need the urgent finding and recovery steps. Keep the
+/// same ID and severity, and use the waiting codes they already understand.
+fn for_older_clients(report: &mut SessionSweepReport) {
+    use vapor_proto::shepherd_sweep::{SweepKind, SweepReason};
+    for item in &mut report.findings {
+        if item.kind != SweepKind::StalledHandoff {
+            continue;
+        }
+        item.kind = SweepKind::StalledWaiting;
+        for reason in &mut item.reasons {
+            if *reason == SweepReason::HandoffUnconfirmed {
+                *reason = SweepReason::WaitingTooLong {
+                    age_secs: item.age_secs,
+                };
+            }
+        }
     }
 }
 
@@ -1699,6 +1724,12 @@ mod tests {
         assert_eq!(item.session_id.as_deref(), Some("moved"));
         assert!(item.next_step.contains("draft"));
         assert_eq!(db.session_limits(None, seen, now).unwrap(), before);
+        // A queued message can time out on that very same login before a reply.
+        let mut queued = waiting.clone();
+        queued.attention.as_mut().unwrap().message = vapor_proto::MESSAGE_TIMEOUT.into();
+        state.hold_tasks().upsert(queued);
+        assert!(sweep().findings.is_empty());
+        state.hold_tasks().upsert(waiting.clone());
         progress.first_answer_at_secs = Some(now);
         db.observe_session_limit(
             &PoolEvent::SessionStatus {
@@ -2564,6 +2595,46 @@ mod tests {
             "git.example.org/org/project"
         );
         assert_ne!(key("invalid"), "org/project");
+    }
+
+    // [shepherd.disk] Older CLIs reject a whole reply for one unknown kind or reason.
+    #[tokio::test]
+    async fn both_versions_of_the_sweep_show_the_stalled_handoff() {
+        let dir = crate::TempDir::new("sweep-handoff-clients");
+        let state = test_daemon(&dir);
+        let mut waiting = task(&state, "moved", &dir, TaskState::Waiting);
+        waiting.pid = None;
+        waiting.attention = Some(vapor_proto::TaskAttention {
+            kind: vapor_proto::AttentionKind::Error,
+            message: vapor_proto::HANDOFF_TIMEOUT.into(),
+            since_secs: waiting.updated_at_secs,
+        });
+        state.hold_tasks().upsert(waiting);
+        let path = state.issue_local_token().unwrap().unwrap();
+        let local = std::fs::read_to_string(path).unwrap();
+        let app = crate::http::router(state);
+        for (query, kind, reason) in [
+            ("", "stalled_waiting", "waiting_too_long"),
+            ("?handoffs=1", "stalled_handoff", "handoff_unconfirmed"),
+        ] {
+            let req = Request::post(format!("{SWEEP_ROUTE}{query}"))
+                .header("host", "127.0.0.1")
+                .header("authorization", format!("Bearer {}", local.trim()))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let item = &report["findings"][0];
+            assert_eq!(item["kind"], kind);
+            assert_eq!(item["severity"], "high");
+            assert_eq!(item["reasons"][0]["code"], reason);
+            assert!(item["next_step"].as_str().unwrap().contains("handoff"));
+        }
     }
 
     // [shepherd.disk]

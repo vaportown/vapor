@@ -383,14 +383,14 @@ fn prompt_echo_inner(
     }
     let lines = client_rows(provider, screen);
     let main;
-    let (rows, width, marks): (&[String], usize, &[char]) = match provider {
+    let (rows, width): (&[String], usize) = match provider {
         ProviderKind::Codex => {
             main = if allow_working {
                 codex_screen::draft_for_enter_while_working(lines, screen.cols())?
             } else {
                 codex_screen::draft_for_enter(lines, screen.cols())?
             };
-            (&main.0, main.1, &['›', '»'])
+            (&main.0, main.1)
         }
         ProviderKind::ClaudeCode => {
             let editor = claude_screen::composer(&lines)?;
@@ -410,7 +410,6 @@ fn prompt_echo_inner(
             (
                 &lines[top + 1..bottom],
                 crate::rows::text_width(lines[bottom].trim_end()),
-                &['❯', '>'],
             )
         }
         ProviderKind::Antigravity => {
@@ -432,17 +431,17 @@ fn prompt_echo_inner(
             if !draft_ok {
                 return None;
             }
-            (composer.input, composer.width, &['>'])
+            (composer.input, composer.width)
         }
     };
-    prompt_rows(rows, marks, prompt, width.min(screen.cols()))
+    prompt_rows(rows, provider, prompt, width.min(screen.cols()))
 }
 
 /// Whether a client draws `prompt` as the label that is all its editor shows. Claude Code does that
 /// with a paste of more than 800 characters, Codex with one of more than 1,000, and Antigravity has
 /// such a label, too. None shows a word of it, so this holds for a text that Vapor has pasted into an empty editor, for as long as
 /// nobody types. Vapor pastes one line: a label that counts lines stands for somebody else's text.
-fn folded(label: &str, prompt: &str) -> bool {
+fn folded(provider: ProviderKind, label: &str, prompt: &str) -> bool {
     // Half of what a client folds today. A short text is always drawn in its own words.
     const LONG: usize = 400;
     let long = prompt.chars().count();
@@ -454,24 +453,34 @@ fn folded(label: &str, prompt: &str) -> bool {
             number(pasted) && (count.parse() == Ok(long) || count.parse() == Ok(prompt.len()))
         })
     };
-    long > LONG
+    if long <= LONG {
+        return false;
+    }
+    // Only Codex's own character count can stand in for its hidden draft.
+    if let Some(count) = between("[Pasted Content ", " chars]") {
+        return count.parse::<usize>() == Ok(long);
+    }
+    provider != ProviderKind::Codex
         && (between("[Pasted text #", "]").is_some_and(number)
-            || between("[Pasted text #", " chars]").is_some_and(counted)
-            || between("[Pasted Content ", " chars]")
-                .is_some_and(|count| count.parse::<usize>() == Ok(long)))
+            || between("[Pasted text #", " chars]").is_some_and(counted))
 }
 
 fn prompt_rows(
     rows: &[String],
-    marks: &[char],
+    provider: ProviderKind,
     prompt: &str,
     width: usize,
 ) -> Option<PromptProgress> {
+    let marks: &[char] = match provider {
+        ProviderKind::Codex => &['›', '»'],
+        ProviderKind::ClaudeCode => &['❯', '>'],
+        ProviderKind::Antigravity => &['>'],
+    };
     let (line, rest) = rows.split_first()?;
     let first = line.trim_start().strip_prefix(marks)?;
     let drawn = std::iter::once(first).chain(rest.iter().map(String::as_str));
     let label: Vec<&str> = drawn.flat_map(str::split_whitespace).collect();
-    if folded(&label.join(" "), prompt) {
+    if folded(provider, &label.join(" "), prompt) {
         return Some(PromptProgress {
             visible: prompt.chars().filter(|c| !c.is_whitespace()).count(),
             echo: Some(PromptEcho::Complete),
@@ -518,7 +527,7 @@ pub fn codex_btw_received(screen: &VtScreen, prompt: &str) -> bool {
     };
     settled(screen)
         && codex_screen::side_question(screen.visible_lines())
-            .and_then(|rows| prompt_rows(&rows, &['›', '»'], question, screen.cols()))
+            .and_then(|rows| prompt_rows(&rows, ProviderKind::Codex, question, screen.cols()))
             .is_some_and(|p| p.echo == Some(PromptEcho::Complete))
 }
 
@@ -1671,12 +1680,18 @@ mod tests {
             ("[Pasted text #2 500 chars]".into(), &wide, true),
             ("[Pasted text #2 1000 chars]".into(), &wide, true),
         ] {
-            assert_eq!(folded(&label, prompt), ours, "{label}");
+            assert_eq!(
+                folded(ProviderKind::Antigravity, &label, prompt),
+                ours,
+                "{label}"
+            );
         }
         let codex = |editor: String| echo(ProviderKind::Codex, &editor, &long);
         let label = |count: usize| format!("[Pasted Content {count} chars]");
         assert_eq!(codex(label(count)), Some(PromptEcho::Complete));
         for other in [
+            "[Pasted text #1]".to_owned(),
+            format!("[Pasted text #1 {count} chars]"),
             label(count - 1),
             label(count + 1),
             format!("{} and more", label(count)),

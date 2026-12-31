@@ -891,6 +891,9 @@ pub const KEPT_BY_TEXT: &str = "Vapor keeps this login, because you typed in the
 
 /// An older wrapper used this for both queued messages and handoffs.
 pub const DELIVERY_TIMEOUT: &str = "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing.";
+/// An ordinary message or a continuation on the same login timed out.
+pub const MESSAGE_TIMEOUT: &str =
+    "Vapor couldn't confirm this message after ten minutes. Check the last turn and draft.";
 /// Only a failed handoff has this prefix. The rest can name a private file.
 pub const HANDOFF_TIMEOUT: &str = "Handoff timed out.";
 /// A failed draft check kept the session on its original login.
@@ -1054,11 +1057,19 @@ impl TaskRecord {
             })
     }
 
-    /// The Claude conversation this session ran when it was lost, if it can be resumed:
+    /// The client that owns the last reported conversation. A switch changes
+    /// the running client before the replacement reports a conversation.
+    pub fn conversation_provider(&self) -> Option<ProviderKind> {
+        let known = self.facets.get(NATIVE_SESSION_FACET)?;
+        Some(ProviderKind::deserialize(&known["provider"]).unwrap_or(self.provider))
+    }
+
+    /// The saved Claude conversation of a lost session, if it can be resumed:
     /// its wrapper vanished (a crash, a reboot, a killed process), or a resume of it never
     /// started, rather than it exiting or being closed; and its conversation id is known.
     pub fn resumable_conversation(&self) -> Option<&str> {
-        if self.state != TaskState::Failed || self.provider != ProviderKind::Claude {
+        if self.state != TaskState::Failed || self.conversation_provider()? != ProviderKind::Claude
+        {
             return None;
         }
         if !self.facets.contains_key(LOST_FACET) {

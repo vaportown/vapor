@@ -591,7 +591,10 @@ async fn sweep(mut request: SessionSweepRequest, json: bool) -> Result<i32, Stri
     let (status, reply) = crate::shared::send(
         &daemon,
         "POST",
-        SWEEP_ROUTE,
+        &format!(
+            "{SWEEP_ROUTE}?{}",
+            vapor_proto::shepherd_sweep::HANDOFF_QUERY
+        ),
         Some(&body),
         Duration::from_secs(if request.github { 60 } else { 25 }),
     )

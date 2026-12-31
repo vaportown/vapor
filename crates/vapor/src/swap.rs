@@ -2305,6 +2305,13 @@ impl LivePty {
         vapor_vt::prompt_echo(to_vt_provider(self.provider), &self.screen, prompt).is_some()
     }
 
+    /// A clipped handoff can end before the path to its file. Keep the
+    /// original client until the whole draft or its matching fold is visible.
+    fn shows_complete_prompt(&self, prompt: &str) -> bool {
+        vapor_vt::prompt_echo(to_vt_provider(self.provider), &self.screen, prompt)
+            == Some(vapor_vt::PromptEcho::Complete)
+    }
+
     fn native_activity(&self) -> SessionActivity {
         self.reported
             .as_ref()

@@ -11668,11 +11668,12 @@ perl -0777 -e '
         let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
         let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
         let original = dir.join("original");
+        // Record every key up to and including the first Enter.
         write_executable_script(
             &original,
             &format!(
-                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\n\
-             IFS= read -r answer && test \"$answer\" = stay || exit 3\n"
+                "#!/bin/sh\n{WATCHDOG}\nstty raw -echo\ncat '{limit}'\n\
+                 perl -e '$/ = \"\\r\"; print scalar <STDIN>' >original-keys\n"
             ),
         );
         let replacement = dir.join("codex");
@@ -11747,6 +11748,10 @@ exec perl -0777 -e '
         let output = screen.as_string();
         assert_eq!(outcome.exit_code, 0, "{output}");
         if !another_login {
+            // Parking can move the pointer once toward the free wait option
+            // before the person's keys arrive. No redraw permits another key.
+            let keys = fs::read(dir.join("original-keys")).unwrap();
+            assert_eq!(keys.strip_prefix(b"\x1b[B").unwrap_or(&keys), b"stay\r");
             assert_eq!(tried.len(), 2, "{tried:?}");
             assert_eq!(outcome.active_account_id, tried[0]);
             assert!(outcome.handoff_receipts.is_empty());

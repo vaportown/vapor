@@ -11,6 +11,10 @@ use crate::{ProviderKind, TrackedPrAction};
 /// Local daemon route for the read-only session sweep.
 pub const SWEEP_ROUTE: &str = "/v1/shepherd/sweep";
 
+/// Older CLIs reject unknown finding types. A query keeps the request
+/// body readable by older daemons, which ignore the query.
+pub const HANDOFF_QUERY: &str = "handoffs=1";
+
 /// Default lookback window for ended sessions (7 days).
 pub const DEFAULT_SWEEP_SINCE_SECS: u64 = 7 * 24 * 60 * 60;
 

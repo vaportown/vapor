@@ -609,6 +609,80 @@ fn the_private_codex_editor_never_gets_enter_or_an_unbracketed_line() {
     }
 }
 
+// [limit.other-client] [limit.safe] A prefix can fill the row before the
+// handoff even names the file. Check both the paste and the last look.
+#[test]
+fn a_private_handoff_needs_more_than_a_prefix_at_the_right_edge() {
+    let prefix = "You are continuing an active coding se";
+    let line = format!("{prefix}ssion. Read /work/handoff.json.");
+    let wrapped = format!("{prefix}\r\n  ssion. Read /work/handoff.json.");
+    let long = long_text();
+    let folded = format!("[Pasted Content {} chars]", long.chars().count());
+    for (text, echo, expected) in [
+        (&line, prefix, false),
+        (&line, wrapped.as_str(), true),
+        (&long, folded.as_str(), true),
+    ] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.screen = VtScreen::new(24, 40, SCREEN_SCROLLBACK);
+        pty.modes.bracketed_paste = true;
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        let frame = |draft: &str| {
+            format!("\x1b[2J\x1b[H› {draft}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n")
+        };
+        let sent = Cell::new(false);
+        let ready = pty
+            .prepare_handoff(text, &pace, || {
+                if !written.text().is_empty() && !sent.replace(true) {
+                    tx.send(PtyEvent::Output(frame(echo).into_bytes())).unwrap();
+                }
+                false
+            })
+            .unwrap();
+        assert_eq!(written.text(), format!("\x1b[200~{text}\x1b[201~"));
+        if !expected {
+            assert_eq!(
+                vapor_vt::prompt_echo(to_vt_provider(pty.provider), &pty.screen, text),
+                Some(vapor_vt::PromptEcho::AtEdge),
+            );
+        }
+        assert_eq!(ready, expected, "{echo}");
+        pty.keeper = Some(Box::new(keeper::Keeper::handoff(
+            text,
+            None,
+            0,
+            Instant::now(),
+        )));
+        assert_eq!(pty.ready_for_swap().unwrap(), expected, "{echo}");
+        if text == &line && expected {
+            tx.send(PtyEvent::Output(frame(prefix).into_bytes()))
+                .unwrap();
+            assert!(!pty.ready_for_swap().unwrap(), "the last row vanished");
+            // It can vanish just after commit too, before the first Enter.
+            let now = Instant::now();
+            let mut keep = keeper::Keeper::handoff(text, Some("handoff"), 0, now);
+            keep.wrote(Some(pty.last_change), false, now);
+            pty.keeper = Some(Box::new(keep));
+            let router = InputRouter::new(Arc::clone(&pty.writer));
+            let mut reader = FailureReader::new(&pty, "/work");
+            let mut config = RunnerConfig::new(pty.provider, "/work");
+            config.pace = pace;
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(&pty),
+                now + Duration::from_secs(1),
+            )
+            .unwrap();
+            assert_eq!(written.text(), format!("\x1b[200~{text}\x1b[201~"));
+        }
+        assert_eq!(pty.enters_written.get(), 0);
+    }
+}
+
 #[test]
 fn a_welcome_redraw_can_enable_or_disable_bracketed_paste_before_the_handoff() {
     for enabled in [false, true] {
@@ -1347,6 +1421,12 @@ fn a_client_that_is_busy_for_a_moment_has_not_taken_the_text_in_its_editor() {
         pty.keeper = Some(Box::new(keep));
         pty.draw(CLAUDE_IDLE.as_bytes());
         assert!(tick(&mut pty, 1_804) == keeper::Update::Notice);
+        if kind == keeper::Kind::Queued {
+            let message = &pty.blocked_handoff.as_ref().unwrap().message;
+            assert_ne!(message, vapor_proto::DELIVERY_TIMEOUT);
+            assert!(!message.starts_with(vapor_proto::HANDOFF_TIMEOUT));
+            assert!(message.contains("message"), "{message}");
+        }
         pty.draw(with_text(CLAUDE_WORKING).as_bytes());
         assert!(tick(&mut pty, 1_805) == keeper::Update::Waiting);
         pty.draw(CLAUDE_WORKING.as_bytes());

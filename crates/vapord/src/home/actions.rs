@@ -1354,16 +1354,15 @@ pub(crate) fn conversation(task: &TaskRecord) -> Option<(&str, &str)> {
     (!id.is_empty()).then_some((id, account))
 }
 
-/// A switch can commit before the new client saves its first turn. Until
+/// A switch can commit before the new client reports a conversation. Until
 /// then only the previous client can open the recorded conversation.
-fn subscription_provider(task: &TaskRecord) -> Option<ProviderKind> {
+pub(crate) fn subscription_provider(task: &TaskRecord) -> Option<ProviderKind> {
     // Connections pin their source. OpenCode uses a subscription provider's
     // name for its wrapper, and the login identifies the actual client.
     if task.uses_connection() || super::sessions::client(task) == Client::OpenCode {
         return None;
     }
-    let known = task.facets.get(NATIVE_SESSION_FACET)?;
-    Some(ProviderKind::deserialize(&known["provider"]).unwrap_or(task.provider))
+    task.conversation_provider()
 }
 
 /// Opens a new pane that continues a session's conversation, and sends `prompt` first. A
