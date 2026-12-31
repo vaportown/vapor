@@ -764,9 +764,19 @@ impl LocalAccountInventory {
     }
 
     pub fn apply(self, ledger: &mut PoolLedger, now_secs: u64) -> AppliedImport {
+        self.apply_for(ledger, Reconcile::Import, now_secs)
+    }
+
+    /// Use the same host for discovery and matching, from both the CLI and the daemon.
+    pub fn apply_for(
+        self,
+        ledger: &mut PoolLedger,
+        scope: Reconcile,
+        now_secs: u64,
+    ) -> AppliedImport {
         let host = self.home_host.clone();
         let hostname = crate::host_identity::local_hostname();
-        self.reconcile(ledger, Reconcile::Import, now_secs, move |row| {
+        self.reconcile(ledger, scope, now_secs, move |row| {
             crate::host_identity::local_enrollment(row, host.as_ref(), &hostname)
         })
     }

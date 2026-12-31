@@ -644,7 +644,7 @@ async fn local_snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> 
 async fn upsert_account(
     state: State<DaemonState>,
     by: By,
-    Json(account): Json<AccountRecord>,
+    PrivateJson(account): PrivateJson<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     save_login(state, by, account, false, true, None)
         .await
@@ -656,7 +656,7 @@ async fn upsert_account(
 async fn update_login_details(
     State(state): State<DaemonState>,
     _: By,
-    Json(account): Json<AccountRecord>,
+    PrivateJson(account): PrivateJson<AccountRecord>,
 ) -> Result<Json<AccountRecord>, (StatusCode, String)> {
     state
         .save_login(account, LoginEdit::Details)
@@ -1605,6 +1605,35 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         held.label = "Work".into();
         assert_eq!(state.snapshot().await.accounts, [held]);
+    }
+
+    // [usage.actions] All login edits must reject bad input without echoing private fields.
+    #[tokio::test]
+    async fn login_edits_keep_malformed_account_details_private() {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        state.set_local_token("person".into());
+        let app = router(state.clone());
+        for request in [
+            Request::post("/v1/accounts"),
+            Request::patch("/v1/accounts"),
+            Request::post("/v1/accounts/new"),
+            Request::post("/v1/accounts/add?allocate=true&relabel=true"),
+            Request::post("/v1/accounts/add/claude?allocate=true&relabel=true"),
+        ] {
+            let request = request
+                .header("authorization", "Bearer person")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"provider":"private@example.org"}"#))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains("private@example.org"));
+        }
+        assert!(state.accounts().await.is_empty());
     }
 
     #[tokio::test]

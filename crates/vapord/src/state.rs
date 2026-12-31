@@ -2768,9 +2768,7 @@ impl DaemonState {
             .map_err(io::Error::other)?;
         let applied = {
             let mut ledger = self.inner.ledger.write().await;
-            let mut applied = discovered.reconcile(&mut ledger, scope, Self::now_secs(), |row| {
-                crate::trail::local_enrollment(row, self.host_id())
-            });
+            let mut applied = discovered.apply_for(&mut ledger, scope, Self::now_secs());
             // Only new registrations can claim the slot. A provider
             // observation on an existing row must keep the switch intact.
             for row in &mut applied.response.imported {

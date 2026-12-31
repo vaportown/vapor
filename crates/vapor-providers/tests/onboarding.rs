@@ -353,7 +353,7 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
 // [usage.actions] A login without a folder can predate the first import by years.
 #[test]
 fn importing_the_default_claude_login_keeps_its_browser_profile() {
-    use vapor_providers::onboarding::EnrollmentScan;
+    use vapor_providers::onboarding::{EnrollmentScan, Reconcile};
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let own = home.join(".claude");
@@ -394,6 +394,29 @@ fn importing_the_default_claude_login_keeps_its_browser_profile() {
     ledger.remove_account(&saved.id, false).unwrap();
     assert!(pending.apply(&mut ledger, 0).changed.is_empty());
     assert_eq!(ledger.accounts().count(), 0);
+
+    // A refresh on a particular computer must use the host that did the scan.
+    let host = vapor_proto::HostId("desktop".into());
+    let pinned = AccountRecord {
+        pinned_host: Some(host.clone()),
+        ..saved.clone()
+    };
+    let mut paired = PoolLedger::new();
+    paired.upsert_account(pinned.clone());
+    for (computer, here) in [(host, true), (vapor_proto::HostId("laptop".into()), false)] {
+        let scope = Reconcile::Enrolled;
+        let inventory = EnrollmentScan::for_host(&paired, computer).discover_for(home, scope);
+        let result = inventory.apply_for(&mut paired, scope, 0).response;
+        assert!(result.imported.is_empty());
+        assert_eq!(
+            result
+                .inventory
+                .iter()
+                .any(|r| r.account_id.as_ref() == Some(&pinned.id)),
+            here
+        );
+        assert_eq!(paired.get_account(&pinned.id), Some(&pinned));
+    }
 
     // Two addresses can produce the same slug. A different login still needs its own ID.
     ledger.upsert_account(AccountRecord {
