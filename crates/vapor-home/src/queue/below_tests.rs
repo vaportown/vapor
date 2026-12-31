@@ -1320,6 +1320,23 @@ fn ticks_stay_with_the_words_beside_them() {
     assert!(!pane.below.busy());
 }
 
+// [queue.show-all] [queue.person-answers]
+#[test]
+fn up_from_the_first_page_reaches_the_choices_below_a_session() {
+    for cols in [40, 60, 80] {
+        let mut question = store();
+        question.text = "Which store?\n".repeat(60);
+        let mut pane = Pane::new(cols, 24, vec![question]);
+        assert_eq!(pane.types(CTRL_Q), []);
+        assert_eq!(pane.types("\r"), []);
+        assert!(pane.text().contains("Which store?"), "{}", pane.text());
+        assert_eq!(pane.types("\x1b[A"), []);
+        assert!(pane.text().contains("▸   Redis"), "{}", pane.text());
+        assert_eq!(pane.types(DOWN), []);
+        assert!(pane.text().contains("▸   Which store?"), "{}", pane.text());
+    }
+}
+
 // [queue.first]
 #[test]
 fn a_low_window_leads_to_the_answers() {

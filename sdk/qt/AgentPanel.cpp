@@ -6,9 +6,11 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QComboBox>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QVBoxLayout>
 
@@ -56,6 +58,9 @@ struct AgentPanel::State {
         editor->setPlaceholderText(tr("What would you like to know?"));
         preview->setReadOnly(true);
         preview->setTabChangesFocus(true);
+        preview->installEventFilter(panel);
+        back->installEventFilter(panel);
+        primary->installEventFilter(panel);
         editor->setTabChangesFocus(true);
         for (auto button : {check, setup, review, back, primary})
             button->setAutoDefault(false);
@@ -208,6 +213,29 @@ struct AgentPanel::State {
 AgentPanel::AgentPanel(QWidget *parent, const QString &executable)
     : QWidget(parent), d(std::make_unique<State>(this, executable)) {}
 AgentPanel::~AgentPanel() = default;
+
+bool AgentPanel::eventFilter(QObject *source, QEvent *event)
+{
+    if (event->type() != QEvent::KeyPress || !d->preview->isVisible())
+        return QWidget::eventFilter(source, event);
+    const auto key = static_cast<QKeyEvent *>(event);
+    if (key->modifiers() & ~Qt::KeypadModifier)
+        return false;
+    if (source == d->preview) {
+        auto scroll = d->preview->verticalScrollBar();
+        if (key->key() != Qt::Key_Down || scroll->value() < scroll->maximum())
+            return false;
+        // Focus the first button, leaving Send and Copy reply for an explicit choice.
+        d->back->setFocus(Qt::TabFocusReason);
+        return true;
+    }
+    if (key->key() == Qt::Key_Up) {
+        d->preview->setFocus(Qt::BacktabFocusReason);
+        return true;
+    }
+    // Holding Down must not cycle through the buttons into the login selector.
+    return key->key() == Qt::Key_Down;
+}
 
 void AgentPanel::setContext(const QString &text)
 {

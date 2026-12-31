@@ -351,6 +351,24 @@ def check_screen(binary):
     # A fresh process must read the preference. Restore it through the same controls.
     subprocess.run([*THIS, "--restore", binary], check=True)
     assert saved.read_text() == "default"
+    subprocess.run([*THIS, "--long-request", binary], check=True)
+
+
+# [queue.show-all] [screen.guard] Move from the first page to its answers and back.
+def long_request(binary):
+    os.environ["VAPOR_HOME_TEST_ROLE"] = "long-request"
+    os.environ.pop("VAPOR_HOME_TEST_SAVED", None)
+    journey(
+        [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
+        [
+            ("Show all", lambda app: app.send(b"\x1b[B")),
+            ("↵ show all", lambda app: app.send(b"\r"), 600),
+            ("▸   Read this line.", lambda app: app.send(b"\x1b[A")),
+            ("▸   Allow once", lambda app: app.send(b"\x1b[B")),
+            ("▸   Read this line.", lambda app: app.send(b"\x03")),
+            ("again to quit", lambda app: app.send(b"\x03")),
+        ],
+    )
 
 
 def restore(binary):
@@ -370,7 +388,7 @@ def restore(binary):
 
 
 if __name__ == "__main__":
-    parts = {"--restore": restore, "--paste": paste, "--manager": slow_manager}
+    parts = {"--restore": restore, "--long-request": long_request, "--paste": paste, "--manager": slow_manager}
     if sys.argv[1:] and sys.argv[1] in parts:
         parts[sys.argv[1]](*sys.argv[2:])
         sys.exit(0)
