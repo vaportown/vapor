@@ -69,7 +69,7 @@ pub(crate) fn program(client: ProviderKind, home: &Path) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Place {
     pub(crate) client: ProviderKind,
-    /// The folder with the login's files. Nothing for Antigravity, which has one login, and
+    /// The folder with the login's files. Nothing for the shared Antigravity login, and
     /// for a Claude login that Vapor 0.7 saved without its folder.
     pub(crate) folder: Option<PathBuf>,
 }
@@ -92,7 +92,15 @@ impl Made {
     }
 
     pub(crate) fn current_folder(&self, home: &Path) -> Option<&Path> {
-        let folder = self.place.folder.as_deref()?;
+        let mut folder = self.place.folder.as_deref()?;
+        if self.place.client == ProviderKind::Antigravity {
+            // The record names the data folder. The handle pins the private home.
+            let name = vapor_providers::agy_profile::folder(folder).ok()?;
+            if vapor_providers::agy_profile::resolve(home, name).ok()? != folder {
+                return None;
+            }
+            folder = folder.ancestors().nth(2)?;
+        }
         let parent = profiles(self.place.client, &home.canonicalize().ok()?);
         if folder.parent()?.canonicalize().ok()? != parent {
             return None;
@@ -178,6 +186,19 @@ impl Place {
         rows: &[AccountRecord],
     ) -> Result<Made, String> {
         let failed = |e: std::io::Error| format!("Vapor couldn't make a folder for the login: {e}");
+        if client == ProviderKind::Antigravity {
+            let config = vapor_providers::agy_profile::create(home).map_err(failed)?;
+            let root = config
+                .ancestors()
+                .nth(2)
+                .ok_or("Check the private Antigravity folder.")?;
+            let directory = std::fs::File::open(root).map_err(failed)?;
+            let place = Self {
+                client,
+                folder: Some(config),
+            };
+            return Ok(Made { place, directory });
+        }
         let parent = profiles(client, home);
         private_file::create_dir(&parent, true).map_err(failed)?;
         // A missing folder can still name an existing login in the keychain.

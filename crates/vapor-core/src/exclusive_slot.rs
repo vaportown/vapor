@@ -3,10 +3,8 @@
 
 //! Pure planner for host-exclusive login slot providers (such as Antigravity).
 //!
-//! Unlike concurrent-profile providers (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), an
-//! exclusive-slot provider exposes one active login per host at a time. Switching
-//! harnesses requires draining active leases on the slot, signing out, and signing
-//! into the target harness through its Vapor Browser profile.
+//! Switching the shared sign-in requires draining its leases before signing out.
+//! A private Antigravity profile has its own sign-in and stays out of that switch.
 
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, BasisPoints, ExclusiveSlotMeta, ExclusiveSlotState,
@@ -53,11 +51,15 @@ pub fn active_slot_account<'a>(
     )
 }
 
-fn active_member<'a>(local: impl Iterator<Item = &'a AccountRecord>) -> Option<&'a AccountRecord> {
+/// Resolve the shared owner among all local registrations of one client.
+/// A missing slot is a legacy login. A malformed slot vetoes the reading.
+pub fn active_member<'a>(
+    local: impl Iterator<Item = &'a AccountRecord>,
+) -> Option<&'a AccountRecord> {
     let mut legacy = None;
     let mut count = 0usize;
     let mut owner = None;
-    for row in local {
+    for row in local.filter(|row| !row.has_agy_profile()) {
         count += 1;
         if !row.facets.contains_key(vapor_proto::EXCLUSIVE_SLOT_FACET) {
             legacy = Some(row);
@@ -97,6 +99,9 @@ pub fn plan_slot_switch(
         .filter(|lease| {
             lease.provider == provider
                 && lease.expires_at_secs > now_secs
+                && !accounts
+                    .iter()
+                    .any(|row| row.id == lease.account_id && row.has_agy_profile())
                 && (lease.host_id == *host_id
                     || (lease.host_id.0 == "local"
                         && local.iter().any(|row| row.id == lease.account_id)))
@@ -167,6 +172,7 @@ pub fn plan_local_slot_switch(
     let Some((target, email)) = candidate else {
         let earliest_reset_secs = local
             .iter()
+            .filter(|row| !row.has_agy_profile())
             .filter_map(|acc| earliest_future_reset(acc, now_secs))
             .min();
         return SlotSwitchPlan::WaitForReset {
@@ -199,7 +205,7 @@ pub fn slot_on_hold(account: &AccountRecord, now_secs: u64) -> bool {
 }
 
 fn is_local_slot_member(acc: &AccountRecord, provider: ProviderKind, host_id: &HostId) -> bool {
-    if acc.provider != provider {
+    if acc.provider != provider || acc.has_agy_profile() {
         return false;
     }
     if let Some(origin) = &acc.host_id
@@ -332,6 +338,61 @@ mod tests {
         }
         .apply_to_record(&mut record);
         record
+    }
+
+    // [usage.actions]
+    #[test]
+    fn private_profiles_neither_own_nor_delay_the_shared_slot() {
+        use ExclusiveSlotState::{Active, Parked};
+        let host = HostId("mac".into());
+        let provider = ProviderKind::Antigravity;
+        let active = agy_harness("a", "a@example.com", Active, 100, false, Some(9_000));
+        let other = agy_harness("b", "b@example.com", Parked, 0, false, None);
+        let mut private = agy_harness("c", "c@example.com", Parked, 0, false, Some(1_100));
+        private.config_dir = Some("/private/c".into());
+        private.active_sessions = 2;
+        let lease = Lease {
+            token: LeaseToken(1),
+            session_id: SessionId("session".into()),
+            host_id: host.clone(),
+            account_id: private.id.clone(),
+            provider,
+            tier: ModelTier::Standard,
+            acquired_at_secs: 900,
+            expires_at_secs: 2_000,
+        };
+        for marker in [
+            serde_json::json!({"email":"c@example.com", "version":"1.6.7"}),
+            serde_json::Value::Null,
+        ] {
+            private
+                .facets
+                .insert(vapor_proto::AGY_PROFILE.into(), marker);
+            let rows = [active.clone(), private.clone(), other.clone()];
+            assert_eq!(active_slot_account(&rows, provider, &host), Some(&active));
+            assert_eq!(
+                plan_slot_switch(
+                    &rows,
+                    std::slice::from_ref(&lease),
+                    provider,
+                    &host,
+                    1_000,
+                    &[]
+                ),
+                SlotSwitchPlan::SwitchTo {
+                    from: Some(active.id.clone()),
+                    to: other.id.clone(),
+                    email: Some("b@example.com".into()),
+                    browser_profile: "b".into(),
+                }
+            );
+            assert_eq!(
+                plan_local_slot_switch(&rows[..2], 0, 1_000, &[]),
+                SlotSwitchPlan::WaitForReset {
+                    earliest_reset_secs: Some(9_000)
+                }
+            );
+        }
     }
 
     #[test]

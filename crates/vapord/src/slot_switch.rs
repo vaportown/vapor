@@ -107,6 +107,7 @@ fn observe_login(
 fn switching_row(ledger: &PoolLedger, marked: &AccountRecord) -> Option<AccountRecord> {
     let row = ledger.get_account(&marked.id)?;
     (row.provider == marked.provider
+        && !row.has_agy_profile()
         && row.host_id == marked.host_id
         && row.pinned_host == marked.pinned_host
         && row.config_dir == marked.config_dir
@@ -283,8 +284,8 @@ impl DaemonState {
         lock(&self.slot_switches().switching).contains(&ProviderKind::Antigravity)
     }
 
-    /// Called under the enrollment lock. All Antigravity logins share a
-    /// folder, so match their registrations before the ordinary folder check.
+    /// Called under the enrollment lock. For the shared folder, match
+    /// registrations before the ordinary folder check.
     pub(crate) async fn prepare_login(
         &self,
         ledger: &mut PoolLedger,
@@ -308,8 +309,7 @@ impl DaemonState {
             };
             Ok((addition, true))
         };
-        if account.provider != ProviderKind::Antigravity
-            || !crate::trail::local_enrollment(account, self.host_id())
+        if !self.shared_login(account)
             || self.switching_antigravity()
             || (!allocate && ledger.get_account(&account.id).is_some())
         {
@@ -512,10 +512,15 @@ impl DaemonState {
         }
     }
 
+    fn shared_login(&self, row: &AccountRecord) -> bool {
+        row.provider == ProviderKind::Antigravity
+            && !row.has_agy_profile()
+            && crate::trail::local_enrollment(row, self.host_id())
+    }
+
     async fn maybe_signed_in(&self) -> bool {
         self.ledger().read().await.accounts().any(|row| {
-            row.provider == ProviderKind::Antigravity
-                && crate::trail::local_enrollment(row, self.host_id())
+            self.shared_login(row)
                 && row.readiness != AccountReadiness::SignedOut
                 && ExclusiveSlotMeta::from_record(row)
                     .is_none_or(|slot| slot.state != ExclusiveSlotState::Parked)
@@ -533,10 +538,7 @@ impl DaemonState {
         let ledger = self.ledger().read().await;
         let local: Vec<_> = ledger
             .accounts_at(now_secs)
-            .filter(|row| {
-                row.provider == ProviderKind::Antigravity
-                    && crate::trail::local_enrollment(row, self.host_id())
-            })
+            .filter(|row| self.shared_login(row))
             .collect();
         let live = self.slot_leases(&ledger, ProviderKind::Antigravity, now_secs);
         plan_local_slot_switch(&local, live, now_secs, &excluded)
@@ -551,6 +553,9 @@ impl DaemonState {
                 lease.provider == provider
                     && lease.expires_at_secs > now
                     && (lease.host_id == *self.host_id() || self.local_leases().includes(lease))
+                    && !ledger
+                        .get_account(&lease.account_id)
+                        .is_some_and(AccountRecord::has_agy_profile)
             })
             .count() as u32
     }
@@ -559,9 +564,7 @@ impl DaemonState {
     // old Switching marker or infer Active while both logins are Switching.
     // Keep the new identity, but only the verified switch may activate it.
     pub(crate) fn park_during_switch(&self, row: &mut AccountRecord) -> bool {
-        if row.provider.concurrency_mode() != ProviderConcurrency::ExclusiveHostSlot
-            || !lock(&self.slot_switches().switching).contains(&row.provider)
-            || !crate::trail::local_enrollment(row, self.host_id())
+        if !self.shared_login(row) || !lock(&self.slot_switches().switching).contains(&row.provider)
         {
             return false;
         }
@@ -642,6 +645,9 @@ impl DaemonState {
             return refused(&format!("Harness `{}` is not registered.", target_id.0));
         };
 
+        if target.has_agy_profile() {
+            return refused("This login has its own folder. Choose it when you start a session.");
+        }
         if target.provider.concurrency_mode() != ProviderConcurrency::ExclusiveHostSlot {
             return Ok(SwitchSlotResponse {
                 account_id: target.id,
@@ -721,12 +727,7 @@ impl DaemonState {
             .accounts_at(now)
             .find(|row| row.id == *target_id)
             .unwrap();
-        let local = || {
-            ledger.accounts().filter(|acc| {
-                acc.provider == target.provider
-                    && crate::trail::local_enrollment(acc, self.host_id())
-            })
-        };
+        let local = || ledger.accounts().filter(|acc| self.shared_login(acc));
         let previous =
             vapor_providers::antigravity::native_owner(local()).filter(|prev| prev.id != target.id);
         let previous_id = previous.map(|prev| prev.id.clone());
@@ -1053,12 +1054,9 @@ impl DaemonState {
         let committed_at = Self::now_secs();
         let updated_rows = {
             let mut changed = Vec::new();
-            let host = self.host_id().clone();
             let peers: Vec<AccountRecord> = ledger
                 .accounts()
-                .filter(|acc| {
-                    acc.provider == target.provider && crate::trail::local_enrollment(acc, &host)
-                })
+                .filter(|acc| self.shared_login(acc))
                 .cloned()
                 .collect();
             for mut peer in peers {
@@ -1271,6 +1269,124 @@ mod tests {
 
     fn confirmed() -> Email {
         Box::pin(async { Some("two@example.com".into()) })
+    }
+
+    fn private_agy(host: &HostId) -> AccountRecord {
+        let email = "separate@example.org";
+        let mut private = make_agy("agy:private", email, host, ExclusiveSlotState::Parked, 10);
+        private.config_dir = Some("/example/private/.gemini/antigravity-cli".into());
+        private.facets.insert(
+            vapor_proto::AGY_PROFILE.into(),
+            serde_json::json!({
+                "email": email, "version": "1.6.7"
+            }),
+        );
+        private
+    }
+
+    // [usage.actions]
+    #[tokio::test]
+    async fn private_agy_release_cannot_trigger_a_shared_sign_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, first, second) = switch_fixture(dir.path()).await;
+        let private = private_agy(state.host_id());
+        let now = DaemonState::now_secs();
+        {
+            let mut ledger = state.ledger().write().await;
+            ledger.upsert_account(private.clone());
+            let full = AccountReadiness::Limited {
+                resets_at_secs: Some(now + 3_600),
+                reason: "limit".into(),
+            };
+            ledger.set_account_readiness(&first, full).unwrap();
+        }
+        let mut request = AcquireLeaseRequest {
+            session_id: SessionId("private".into()),
+            host_id: HostId("local".into()),
+            provider: ProviderKind::Antigravity,
+            tier: ModelTier::Standard,
+            ttl_secs: 600,
+            exclude_accounts: vec![],
+            has_queued_images: false,
+            allow_model_fallback: false,
+            allow_cross_provider: false,
+        };
+        let lease = state.acquire_lease(request.clone()).await.unwrap().unwrap();
+        assert_eq!(lease.account_id, private.id);
+        assert!(matches!(state.antigravity_plan(now).await,
+            SlotSwitchPlan::SwitchTo { to, .. } if to == second));
+        assert!(state.release_lease(lease.token).await.unwrap());
+        assert!(lock(&state.slot_switches().planned).is_empty());
+
+        // Ending a session on the full shared login does let the standby take over.
+        request.session_id = SessionId("shared".into());
+        request.exclude_accounts.push(private.id);
+        let shared = state
+            .acquire_at_limit(request, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared.account_id, first);
+        assert!(state.release_lease(shared.token).await.unwrap());
+        assert_eq!(*lock(&state.slot_switches().planned), [second]);
+        state.ledger().read().await.verify_invariants().unwrap();
+    }
+
+    // [usage.actions]
+    #[tokio::test]
+    async fn private_agy_sessions_do_not_hold_or_move_with_the_shared_login() {
+        use vapor_proto::{Lease, LeaseToken};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, first, second) = switch_fixture(dir.path()).await;
+        let private = private_agy(state.host_id());
+        let id = private.id.clone();
+        let now = DaemonState::now_secs();
+        let lease = Lease {
+            token: LeaseToken(1),
+            session_id: SessionId("active".into()),
+            host_id: state.host_id().clone(),
+            account_id: id.clone(),
+            provider: private.provider,
+            tier: ModelTier::Standard,
+            acquired_at_secs: now,
+            expires_at_secs: now + 600,
+        };
+        let before = {
+            let mut ledger = state.ledger().write().await;
+            ledger.upsert_account(private);
+            ledger.restore_leases(vec![lease.clone()], now);
+            ledger.get_account(&id).unwrap().clone()
+        };
+        let driver = Arc::new(FakeDriver::default());
+        let refused = state
+            .switch_exclusive_slot_with(
+                &id,
+                true,
+                driver.clone(),
+                || panic!("private sign-in opened the browser"),
+                Arc::new(|| -> Email { panic!("checked the shared login") }),
+            )
+            .await
+            .unwrap();
+        assert!(!refused.switched);
+        let changed = state
+            .switch_exclusive_slot_with(
+                &second,
+                true,
+                driver.clone(),
+                || Box::new(DummyBrowser::Online),
+                after_sign_in(confirmed),
+            )
+            .await
+            .unwrap();
+        assert!(changed.switched, "{:?}", changed.reason);
+        assert_eq!(changed.previous_account_id, Some(first));
+        assert_eq!(driver.sign_outs.load(Ordering::Relaxed), 1);
+        let ledger = state.ledger().read().await;
+        assert_eq!(ledger.get_account(&id), Some(&before));
+        assert_eq!(ledger.leases().collect::<Vec<_>>(), [&lease]);
+        ledger.verify_invariants().unwrap();
     }
 
     // Give every answer a distinct time so two readings with the same quota

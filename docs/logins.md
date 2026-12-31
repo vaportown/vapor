@@ -10,7 +10,7 @@ These instructions cover subscription logins. To use an API key or cloud profile
 
 Choose a [model for each client](settings.md#pick-a-default-model-for-each-client) in **New sessions**. Check `vapor connections here` before starting a client. If Codex has a [connection default](connections.md#remember-a-connection-for-one-client), use `vapor codex --subscription` for one session on a login. A folder rule or an administrator can require a connection and block subscription starts.
 
-A login you add normally shares the files of another login of the same client. The source folder is usually `~/.codex` or `~/.claude`. A login you used before setting up Vapor may have its own files. For example, you might see this for Claude Code.
+A Claude Code or Codex login you add normally shares the files of another login of the same client. The source folder is usually `~/.codex` or `~/.claude`. A login you used before setting up Vapor may have its own files. For example, you might see this for Claude Code.
 
 ```text
 ⚠ claude:work has its own CLAUDE.md and 2 skills. A session that moves there works by other rules.
@@ -25,6 +25,29 @@ For Claude Code and Codex, the source build groups logins that point to the same
 | Keep this login’s files, shared preferences, and automatic switches | **Keep** when asked |
 | Keep this login’s files and turn off shared preferences and automatic switches | [**Keep separate…** under Usage](#keep-a-work-login-separate) |
 | Share one preference across different clients | [Review the audience for guidance](#share-a-preference-across-clients) |
+
+## Keep two Antigravity logins ready
+
+With a CLI and service built from the same [source](../README.md), check the client version and find the login marked **standby**.
+
+```sh
+agy --version
+vapor harness ls
+```
+
+With Antigravity 1.6.7, run this in your own terminal. Replace `agy:work` with the standby ID. To add a new account, use `agy` in its place.
+
+```sh
+vapor harness login agy:work --private --default
+```
+
+Antigravity asks you to sign in once. It stores this sign-in in a file under `~/.config/vapor/profiles/agy/` in a folder only your user can open. The session uses that folder as its home, with its own settings and conversation history. Your shared login stays signed in, and any sessions using it keep running. An unrecognized client version or a different address stops the private launch.
+
+When several logins have room for the same model release and effort, new Antigravity sessions try your default first. To choose a different ready login, run `vapor harness login <id> --default`. A login you pick for one session takes precedence. Without a private folder, logins take turns using the shared sign-in.
+
+A conversation stays in the folder where it began. `--continue` opens the latest conversation for the login you start. Removing a private login from Vapor leaves its sign-in and conversation files on disk.
+
+**Ask your agent** “Run `vapor harness ls` and tell me which Antigravity logins are ready and which one is the default.”
 
 ## Share a preference across clients
 
@@ -46,7 +69,7 @@ vapor guidance --for codex:work
 
 **Who can read it?** Each selected client includes its current and future logins on this computer unless you keep them separate. A login that keeps its own files with **Keep** can read shared preferences. Keep private account details and credentials out.
 
-**Keep separate** appears under **Usage** for Claude Code and Codex when there are files or logins to share. Antigravity uses one settings folder. To leave out an entire client, omit it from the topic’s client list. For example, use `claude,codex` to leave out Antigravity.
+**Keep separate** appears under **Usage** for Claude Code and Codex when there are files or logins to share. Antigravity logins with a private folder keep their own settings. To leave out an entire client, omit it from the topic’s client list. For example, use `claude,codex` to leave out Antigravity.
 
 **Ask your agent** “Run `vapor guidance` and tell me which instructions you can read for this project. Leave my files and settings alone.”
 
@@ -113,7 +136,7 @@ Both ways also start a session on a login that shows no limits. Each token can c
 | --- | --- | --- |
 | Claude Code | `CLAUDE.md`, `settings.json`, `keybindings.json`, rules, skills, agents, commands, hooks, output styles, themes, workflows, plugins, MCP servers, and memory | Sign-ins, history, memory of subagents, and skills from claude.ai |
 | Codex | `AGENTS.md`, `config.toml` with its MCP servers, profiles, rules, skills, agents, prompts, hooks, and plugins | Sign-ins, history, and memories |
-| Antigravity | All of its files, because one login is active at a time | The sign-in |
+| Antigravity | Settings and history for logins using the shared sign-in | A private login keeps its sign-in, settings, and conversations in its own folder |
 
 A server that needs a sign-in asks for it once on each login.
 

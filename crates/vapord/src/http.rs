@@ -60,6 +60,9 @@ impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<DaemonState> for
 struct AcquireLease {
     #[serde(flatten)]
     lease: AcquireLeaseRequest,
+    /// A wrapper that knows to isolate a private Antigravity login at launch.
+    #[serde(default)]
+    agy_profiles: bool,
     /// The person lets this session use what is left for mission managers.
     #[serde(default)]
     use_reserve: bool,
@@ -186,6 +189,8 @@ fn scoped_router(
         .route("/v1/accounts/{id}/unhold", post(unhold_account));
     if local {
         login_changes = login_changes
+            .route(vapor_proto::AgySignIn::CHECK, post(agy_profiles))
+            .route(vapor_proto::AgySignIn::ROUTE, post(sign_in_agy))
             .route("/v1/accounts/{id}/renew-sign-in", post(renew_sign_in))
             .route("/v1/accounts/{id}/activate", post(activate_account_slot));
     }
@@ -821,6 +826,29 @@ impl axum::extract::FromRequest<DaemonState> for AccountCommand {
     }
 }
 
+/// Test the local service and the caller before opening the client's sign-in.
+async fn agy_profiles(
+    State(state): State<DaemonState>,
+    _: ByThePerson,
+) -> Result<Json<bool>, (StatusCode, String)> {
+    state.subscription_access().map_err(registration_error)?;
+    Ok(Json(true))
+}
+
+async fn sign_in_agy(
+    State(state): State<DaemonState>,
+    _: ByThePerson,
+    PrivateJson(ask): PrivateJson<vapor_proto::AgySignIn>,
+) -> Result<Json<AccountRecord>, (StatusCode, String)> {
+    let signing_in = ask.folder.is_some();
+    let saved = state.sign_in_agy(ask).await.map_err(registration_error)?;
+    if signing_in {
+        record_harness_changed(&state, "harness.signed_in", &saved.id, &Writer::Person);
+        read_new(&state, &saved).await;
+    }
+    Ok(Json(saved))
+}
+
 async fn unhold_account(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
@@ -877,7 +905,18 @@ async fn acquire_lease(
     axum::Extension(LeaseCaller(local)): axum::Extension<LeaseCaller>,
     Json(ask): Json<AcquireLease>,
 ) -> Result<Json<Option<Lease>>, (StatusCode, String)> {
-    let lease = if ask.at_limit {
+    let lease = if !ask.agy_profiles {
+        state
+            .acquire_by(
+                ask.lease,
+                local,
+                !ask.at_limit && ask.use_reserve,
+                ask.at_limit,
+                ask.at_work.filter(|_| local && !ask.at_limit),
+                false,
+            )
+            .await
+    } else if ask.at_limit {
         state.acquire_at_limit(ask.lease, local).await
     } else {
         let at_work = ask.at_work.filter(|_| local);

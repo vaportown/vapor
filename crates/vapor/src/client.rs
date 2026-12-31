@@ -522,6 +522,12 @@ impl LocalPoolStore {
         account.facets.remove(vapor_proto::NATIVE_LOGIN);
         let _writer = self.begin_write()?;
         let mut guard = self.current_pool()?;
+        vapor_providers::onboarding::guard_agy_edit(
+            &guard.ledger,
+            &mut account,
+            matches!(edit, AccountEdit::Add),
+        )
+        .map_err(|err| err.to_string())?;
         let previous = self.path.as_ref().map(|_| guard.ledger.clone());
         if matches!(edit, AccountEdit::Add) {
             use vapor_providers::onboarding::{Addition, prepare_add};
@@ -867,6 +873,7 @@ impl std::fmt::Debug for VaporClient {
 struct AcquireLeaseBody<'a> {
     #[serde(flatten)]
     lease: &'a AcquireLeaseRequest,
+    agy_profiles: bool,
     use_reserve: bool,
     at_limit: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1205,6 +1212,44 @@ impl VaporClient {
             .map(|(row, _)| row)
     }
 
+    /// A private login requires a local service that knows its storage rules.
+    /// Do this before asking anyone to sign in.
+    pub(crate) async fn supports_agy_profiles(&self) -> Result<(), String> {
+        let (status, body) = crate::shared::send_authenticated(
+            self,
+            "POST",
+            vapor_proto::AgySignIn::CHECK,
+            Some(b"{}"),
+            Duration::from_secs(8),
+        )
+        .await?;
+        if matches!(status, 404 | 405) {
+            return Err(
+                "Update Vapor's service before signing in separately to Antigravity.".into(),
+            );
+        }
+        if changed_login::<bool>(status, &body)? {
+            Ok(())
+        } else {
+            Err("Vapor's service cannot save a separate Antigravity login.".into())
+        }
+    }
+
+    pub(crate) async fn save_agy_sign_in(
+        &self,
+        login: &vapor_proto::AgySignIn,
+    ) -> Result<AccountRecord, String> {
+        self.register_login(
+            "POST",
+            vapor_proto::AgySignIn::ROUTE,
+            login,
+            Duration::from_secs(45),
+        )
+        .await
+        .map(|(row, _)| row)
+        .map_err(RegistrationError::message)
+    }
+
     /// Only an explicit label in `harness add` renames a matching login.
     pub(crate) async fn add_from_command(
         &self,
@@ -1357,8 +1402,14 @@ impl VaporClient {
     pub async fn acquire_lease(&self, req: &AcquireLeaseRequest) -> Result<Option<Lease>, String> {
         vapor_providers::connections::allow_subscriptions()?;
         if let Some(ep) = &self.endpoint {
-            let body = serde_json::to_vec(req)
-                .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
+            let body = serde_json::to_vec(&AcquireLeaseBody {
+                lease: req,
+                agy_profiles: true,
+                use_reserve: false,
+                at_limit: false,
+                at_work: None,
+            })
+            .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
             match self
                 .req_async(ep, "POST", "/v1/leases/acquire", Some(&body))
                 .await
@@ -1406,6 +1457,7 @@ impl VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&AcquireLeaseBody {
                 lease: req,
+                agy_profiles: true,
                 use_reserve,
                 at_limit,
                 at_work,
@@ -4741,7 +4793,16 @@ exit 1
         let url = format!("http://{}", listener.local_addr().unwrap());
         let mut online = client.clone();
         online.endpoint = Some(DaemonEndpoint::parse(&url).unwrap());
-        let body = serde_json::to_vec(&request).unwrap();
+        // The wrapper advertises that it can start a private Antigravity login,
+        // including on a request that allows a move from another client.
+        let body = serde_json::to_vec(&AcquireLeaseBody {
+            lease: &request,
+            agy_profiles: true,
+            use_reserve: false,
+            at_limit: false,
+            at_work: None,
+        })
+        .unwrap();
         let server = tokio::spawn(async move {
             let mut stream = accept_tcp_bounded(&listener).await;
             let mut bytes = Vec::new();

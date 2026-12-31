@@ -164,7 +164,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// can be from before Claude Code copied the conversation for another login. It leads to the
     /// copy, and the person is told.
     pub(super) fn name_what_continues(&mut self) -> Result<Option<&'static str>, String> {
-        if self.config.provider != ProviderKind::Claude || self.opens().is_some() {
+        if self.opens().is_some() {
+            return Ok(None);
+        }
+        if self.config.provider == ProviderKind::Antigravity {
+            self.name_agy_conversation()?;
+            return Ok(None);
+        }
+        if self.config.provider != ProviderKind::Claude {
             return Ok(None);
         }
         let only = self.only_login();
@@ -191,6 +198,62 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             claude::resume_instead(&mut config.extra_args, place.id());
             "This conversation went on under another ID, so Vapor opens that one."
         }))
+    }
+
+    // [usage.actions] An explicit conversation belongs to the home with its database.
+    // Leave --continue to the client in the chosen login, where it means the latest there.
+    fn name_agy_conversation(&self) -> Result<(), String> {
+        let args = &self.config.extra_args;
+        let id = args
+            .iter()
+            .take_while(|a| *a != "--")
+            .enumerate()
+            .filter_map(|(i, arg)| {
+                let (name, value) = arg
+                    .split_once('=')
+                    .map_or((arg.as_str(), None), |(name, value)| (name, Some(value)));
+                if !matches!(name, "-r" | "--conversation" | "--resume") {
+                    return None;
+                }
+                value.or_else(|| args.get(i + 1).map(String::as_str))
+            })
+            .last();
+        let Some(id) = id.filter(|id| vapor_providers::trail::uuid(id)) else {
+            return Ok(());
+        };
+        let logins = self.accounts_for_launch()?;
+        if !logins.iter().any(AccountRecord::has_agy_profile) {
+            return Ok(());
+        }
+        let home = vapor_os::paths::local_client_home().ok_or("Set HOME first.")?;
+        let host = vapor_providers::host_identity::load_host_id(&home);
+        let hostname = vapor_providers::host_identity::local_hostname();
+        let here = model_cache::local_catalogs(&logins, host.as_ref(), &hostname);
+        let only = self.only_login();
+        let mut found = here
+            .into_iter()
+            .filter(|a| {
+                a.provider == ProviderKind::Antigravity
+                    && only.as_ref().is_none_or(|only| a.id == *only)
+            })
+            .filter_map(|login| {
+                let conversation = ResumeConversation {
+                    id: id.to_owned(),
+                    account: login.id.clone(),
+                };
+                super::verified_conversation(&self.config, login, &conversation)?;
+                Some(conversation)
+            });
+        let Some(conversation) = found.next() else {
+            return Err(
+                "Vapor couldn't find this conversation in the selected Antigravity logins.".into(),
+            );
+        };
+        if found.next().is_some() {
+            return Err("More than one Antigravity login has this conversation. Choose a login for this session.".into());
+        }
+        self.named.replace(Some(conversation));
+        Ok(())
     }
 
     /// The client of the model that the person chose last. In every other one, that client's
@@ -264,7 +327,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
     /// What the conversation ran with that opens again. What was typed beside it is the
     /// person's newest word, so it also outlives a move before the first reply.
     pub(super) fn remember_what_it_resumes(&self) {
-        if self.opens().is_none() {
+        if self.opens().is_none() && self.config.provider != ProviderKind::Antigravity {
             let (client, args) = (self.config.provider, &self.config.extra_args);
             let id = match client {
                 ProviderKind::Claude => claude::resumed_conversation(args).map(|(_, id)| id),

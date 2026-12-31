@@ -1056,6 +1056,11 @@ impl LivePty {
             // The shell, or the session that this one starts in, can name another login's folder.
             cmd.env_remove("CLAUDE_CONFIG_DIR");
         }
+        if account.has_agy_profile() {
+            for key in vapor_providers::agy_profile::REMOVE {
+                cmd.env_remove(*key);
+            }
+        }
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -1065,6 +1070,10 @@ impl LivePty {
         renderer::only_one(&mut cmd, spec);
         cmd.env("VAPOR_ACCOUNT_ID", &account.id.0);
         let notice = wish::nothing_else_decides(&mut cmd, spec, provider);
+        crate::client::session_access::apply_link_folder(
+            &mut cmd,
+            account.has_agy_profile() && identity.link.is_some(),
+        );
         identity.apply(&mut cmd);
         // Only Vapor speaks for this pane. The clients and the programs they
         // launch run inside its PTY and must not be able to replace its record.
@@ -4212,9 +4221,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let from = accounts
             .iter()
             .find(|login| Some(&login.id) == from.as_ref());
-        let apart: Vec<_> = availability::apart(&accounts, from, &self.config)
-            .cloned()
-            .collect();
+        let apart: Vec<_> =
+            availability::apart(&accounts, from, &self.config, &self.config.host_id)
+                .cloned()
+                .collect();
         let why = no_eligible_harness_error(self.config.provider, &accounts, &apart, now, offset);
         let paid = accounts.iter().find(|login| {
             chosen.is_empty()
@@ -8244,6 +8254,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 let mut attempt_same_conversation: Option<bool> = None;
                 let mut last_falls_back = false;
                 let mut last_target_label: Option<String> = None;
+                let mut other_agy_home = false;
                 let mut admitted_rep_progress: Option<u64> = None;
                 let mut rep_compromised = false;
 
@@ -8668,6 +8679,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     }) {
                                         Ok(handoff) => {
                                             last_target_label = Some(target_account.label.clone());
+                                            other_agy_home = active.provider
+                                                == ProviderKind::Antigravity
+                                                && target_account.provider == active.provider
+                                                && !agy_can_resume(
+                                                    Some(&active.account),
+                                                    target_account,
+                                                );
                                             let (next, _) =
                                                 rotation.step(RotationInput::ReplacementLeased {
                                                     now_secs: now_secs(),
@@ -8743,7 +8761,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 .as_ref()
                                 .filter(|_| lease.provider == active.provider && !launch_only);
                             let next = match same {
-                                Some(_) if anew => NextConversation::New,
+                                Some(_) if anew || other_agy_home => NextConversation::New,
                                 Some(running) => NextConversation::Running(running.clone()),
                                 None => NextConversation::AsNamed,
                             };
@@ -9616,8 +9634,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         let initial = leaves.is_none();
         // A session that opens again starts on its own login while that has room, else on
         // another one of its client. When none has room, it opens at the limit, again on its
-        // own login first, and goes on as every session does at one. All Antigravity
-        // sessions of a Mac share one login.
+        // own login first, and goes on as every session does at one. Antigravity
+        // can open the original conversation only in the home that holds it.
         let opens = self.starts_from().filter(|_| initial);
         // The person chose the login for this start, so it starts there or not at all.
         let only = self.only_login().filter(|_| initial);
@@ -9649,6 +9667,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && (named || !initial || other.readiness != AccountReadiness::SignedOut)
         };
         let not_for_it = |now: &availability::Snapshot, login: &AccountRecord| {
+            if self.config.provider == ProviderKind::Antigravity
+                && let Some(resume) = &opens
+            {
+                let original = now.accounts.iter().find(|row| row.id == resume.account);
+                if !agy_can_resume(original, login) {
+                    return true;
+                }
+            }
             let own = own_login.as_ref() == Some(&login.id);
             if own && named {
                 return opens.is_some() && self.leaves_paid(now, login, &tried, &lists);
@@ -9707,13 +9733,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 request.exclude_accounts.extend(unfit);
                 let mut logins = before.accounts.iter();
                 let from = logins.find(|login| Some(&login.id) == comes_from.as_ref());
-                let apart = availability::apart(&before.accounts, from, &self.config).cloned();
+                let apart = availability::apart(
+                    &before.accounts,
+                    from,
+                    &self.config,
+                    before.host(&self.config),
+                )
+                .cloned();
                 request.exclude_accounts.extend(apart);
             }
             // The lease has to be for this login.
             if let Some(own) = &own {
                 let reads = request.allow_cross_provider && std::mem::take(&mut reads_again);
-                let host = &self.config.host_id;
+                let host = before.host(&self.config);
                 let others = before.accounts.iter().filter(|login| {
                     let full = !ranking::is_account_eligible(login, host, &[], false, before.at);
                     login.id != *own && !(reads && full && login.provider == req.provider)
@@ -10184,11 +10216,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         leased: &AccountRecord,
     ) -> Result<(), String> {
         let client = leased.provider;
-        // All Antigravity logins of a Mac use one folder.
-        if client == ProviderKind::Antigravity {
-            return Ok(());
-        }
         let had = self.find_account(&resume.account).ok();
+        if client == ProviderKind::Antigravity {
+            return agy_can_resume(had.as_ref(), leased)
+                .then_some(())
+                .ok_or_else(|| {
+                    "Open the conversation on its original Antigravity login.".to_owned()
+                });
+        }
         if had.as_ref().is_some_and(|had| had.provider != client) {
             return Err("Only the client that held a conversation can resume it.".into());
         }
@@ -10406,6 +10441,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 self.place_resumed_conversation(&resume, account)?;
             }
             extra.extend(open_command(account.provider, &resume.id));
+        }
+        if include_initial_prompt
+            && account.provider == ProviderKind::Antigravity
+            && let Some(named) = self.named.borrow().as_ref()
+            && verified_conversation(&self.config, account, named).is_none()
+        {
+            return Err("Open the conversation on its original Antigravity login.".into());
         }
         // Codex looks for the conversation that the person named only in its own login.
         if include_initial_prompt
@@ -10798,6 +10840,17 @@ fn replacement_cli_args(provider: ProviderKind, args: &[String]) -> Option<Vec<S
             continue;
         }
         if provider == ProviderKind::Antigravity {
+            // The switch chooses the conversation after choosing the login.
+            // A new home has a different history, including its last conversation.
+            let name = arg.split('=').next().unwrap_or_default();
+            if matches!(name, "-c" | "--continue") {
+                i += 1;
+                continue;
+            }
+            if matches!(name, "-r" | "--resume" | "--conversation") {
+                i += if arg.contains('=') { 1 } else { 2 };
+                continue;
+            }
             if arg == "--prompt-interactive" || arg == "-i" {
                 i += 2;
                 continue;
@@ -11793,6 +11846,22 @@ impl From<CompletedTurnRead> for TurnRead {
             CompletedTurnRead::Pending => Self::Pending,
             CompletedTurnRead::NotCompleted | CompletedTurnRead::NoTranscript => Self::None,
         }
+    }
+}
+
+/// A shared login can reopen another shared login's conversation. Private
+/// homes have independent databases and take a handoff on a live switch.
+fn agy_can_resume(original: Option<&AccountRecord>, target: &AccountRecord) -> bool {
+    if target.has_agy_profile() {
+        original.is_some_and(|from| {
+            from.has_agy_profile()
+                && from.id == target.id
+                && from.config_dir == target.config_dir
+                && from.agy_profile().is_some()
+                && from.agy_profile() == target.agy_profile()
+        })
+    } else {
+        original.is_none_or(|from| from.provider == target.provider && !from.has_agy_profile())
     }
 }
 
@@ -13451,8 +13520,14 @@ fn verified_conversation(
     account: &AccountRecord,
     resume: &ResumeConversation,
 ) -> Option<()> {
-    // Antigravity inherits HOME. Its adapter never passes the login's config_dir.
     let profile = match account.provider {
+        ProviderKind::Antigravity if account.has_agy_profile() => {
+            vapor_providers::agy_profile::local_config(
+                &vapor_os::paths::local_client_home()?,
+                account,
+            )
+            .ok()?
+        }
         ProviderKind::Antigravity => {
             vapor_os::paths::local_client_home()?.join(".gemini/antigravity-cli")
         }
@@ -20733,6 +20808,49 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
                 let mut implicit = account.clone();
                 implicit.config_dir = None;
                 assert!(runner.build_spawn_spec(&implicit, true).is_ok());
+
+                // The default must not redirect a conversation named on the command line.
+                let host = vapor_providers::host_identity::load_or_create_host_id(&home).unwrap();
+                let path = vapor_providers::agy_profile::create(&home).unwrap();
+                let mut private = account.clone();
+                private.id = AccountId("agy:work".into());
+                private.config_dir = Some(path.to_string_lossy().into_owned());
+                private.host_id = Some(host.clone());
+                private.pinned_host = Some(host);
+                private.facets.insert(
+                    vapor_proto::AGY_PROFILE.into(),
+                    serde_json::json!({"email":"work@example.org","version":vapor_providers::agy_profile::VERSION}),
+                );
+                private
+                    .facets
+                    .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+                let named = |args: Vec<String>| {
+                    let mut config = RunnerConfig::new(provider, cwd);
+                    config.extra_args = args;
+                    let mut run = PtySessionRunner::new(config, LocalPoolStore::in_memory());
+                    run.launch_accounts
+                        .replace(Some(vec![account.clone(), private.clone()]));
+                    run.name_what_continues()?;
+                    run.remember_what_it_resumes();
+                    Ok::<_, String>(run.starts_from().map(|from| from.account))
+                };
+                assert_eq!(
+                    named(vec![format!("--conversation={id}")]),
+                    Ok(Some(account.id.clone()))
+                );
+                fs::create_dir_all(path.join("conversations")).unwrap();
+                let private_id = "0198f0aa-1111-7222-8333-444455556667";
+                fs::write(
+                    path.join(format!("conversations/{private_id}.db")),
+                    "history",
+                )
+                .unwrap();
+                assert_eq!(
+                    named(vec!["-r".into(), private_id.into()]),
+                    Ok(Some(private.id.clone()))
+                );
+                fs::write(path.join(&file), "another").unwrap();
+                assert!(named(vec!["--resume".into(), id.into()]).is_err());
             }
 
             let first = runner.build_spawn_spec(&account, true).unwrap().argv;
@@ -20740,7 +20858,7 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
             let later = runner.build_spawn_spec(&account, false).unwrap().argv;
             assert!(!later.iter().any(|a| a == id), "{later:?}");
 
-            // Another login of the client opens it, too. Antigravity's logins share a folder.
+            // Another shared Antigravity login opens the same folder.
             runner.transport.upsert_account(account.clone()).unwrap();
             let mut next = account.clone();
             next.id = AccountId("login:b".into());
@@ -23378,6 +23496,44 @@ esac
                 let want = (Some(chosen.0), Some(chosen.1));
                 assert_eq!((runs.model(), runs.effort()), want, "{argv:?}");
             }
+        }
+    }
+
+    #[test]
+    fn private_agy_replacements_start_in_their_own_history() {
+        let mut shared = codex_account("agy:a", "Shared", Path::new("/shared"), false);
+        shared.provider = ProviderKind::Antigravity;
+        let mut private = shared.clone();
+        private.id = AccountId("agy:b".into());
+        private.config_dir = Some("/private".into());
+        private.facets.insert(
+            vapor_proto::AGY_PROFILE.into(),
+            serde_json::json!({"email":"work@example.org","version":vapor_providers::agy_profile::VERSION}),
+        );
+        assert!(agy_can_resume(Some(&shared), &shared));
+        assert!(agy_can_resume(Some(&private), &private));
+        assert!(!agy_can_resume(Some(&shared), &private));
+        assert!(!agy_can_resume(Some(&private), &shared));
+        assert!(!agy_can_resume(None, &private));
+        let mut moved = private.clone();
+        moved.config_dir = Some("/another".into());
+        assert!(!agy_can_resume(Some(&private), &moved));
+        for resume in [
+            "--conversation previous",
+            "--resume=previous",
+            "-r previous",
+            "--continue",
+            "-c",
+        ] {
+            let args = format!("--model gemini {resume} --mode plan")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                replacement_cli_args(ProviderKind::Antigravity, &args).unwrap(),
+                ["--model", "gemini", "--mode", "plan"],
+                "{resume}"
+            );
         }
     }
 

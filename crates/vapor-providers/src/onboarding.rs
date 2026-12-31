@@ -20,6 +20,40 @@ pub enum Addition {
     New { promoted: Option<AccountRecord> },
 }
 
+/// [usage.actions] Ordinary saves, including pre-upgrade clients with a stale
+/// copy of the pool, cannot create or remove a private login or pick a default.
+pub fn guard_agy_edit(
+    ledger: &PoolLedger,
+    row: &mut AccountRecord,
+    allocate: bool,
+) -> std::io::Result<()> {
+    use vapor_proto::{AGY_DEFAULT, AGY_PROFILE, ExclusiveSlotMeta};
+    let saved = (!allocate).then(|| ledger.get_account(&row.id)).flatten();
+    let address = ExclusiveSlotMeta::email_for(row);
+    if row.facets.contains_key(AGY_PROFILE)
+        || saved.is_some_and(AccountRecord::has_agy_profile)
+        || row.provider == ProviderKind::Antigravity
+            && ledger.accounts().any(|other| {
+                other.has_agy_profile()
+                    && (row.config_dir.is_some() && row.config_dir == other.config_dir
+                        || address
+                            .as_deref()
+                            .zip(other.last_email())
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+            })
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "Use `vapor harness login <id> --private` in your terminal for this Antigravity login.",
+        ));
+    }
+    row.facets.remove(AGY_DEFAULT);
+    if row.provider == ProviderKind::Antigravity && saved.is_some_and(AccountRecord::agy_default) {
+        row.facets.insert(AGY_DEFAULT.into(), true.into());
+    }
+    Ok(())
+}
+
 /// [usage.actions] Check under the ledger lock. A sign-in can finish after a
 /// provider restriction arrives, or while a pause from an earlier release applies.
 pub fn keep_login_restriction(live: &AccountRecord, edit: &AccountRecord) -> bool {
@@ -32,6 +66,47 @@ fn same_login(live: &AccountRecord, edit: &AccountRecord) -> bool {
     live.provider == edit.provider
         && (live.config_dir.as_deref().is_none_or(str::is_empty)
             || live.config_dir == edit.config_dir)
+}
+
+#[test]
+fn private_agy_login_leaves_the_shared_slot_free() {
+    use vapor_proto::{ExclusiveSlotMeta, ExclusiveSlotState};
+    let mut shared = AccountRecord {
+        id: AccountId("agy:shared".into()),
+        provider: ProviderKind::Antigravity,
+        host_id: None,
+        pinned_host: None,
+        label: "Shared".into(),
+        facets: Default::default(),
+        config_dir: None,
+        readiness: AccountReadiness::Ready,
+        usage: None,
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: false,
+    };
+    ExclusiveSlotMeta {
+        state: ExclusiveSlotState::Active,
+        email: Some("shared@example.org".into()),
+        browser_profile: None,
+        last_active_at_secs: None,
+        last_switch_error: None,
+    }
+    .apply_to_record(&mut shared);
+    let mut private = shared.clone();
+    private.id = AccountId("agy:private".into());
+    private.config_dir = Some("/tmp/private/.gemini/antigravity-cli".into());
+    private.facets.insert(
+        vapor_proto::AGY_PROFILE.into(),
+        serde_json::json!({"email":"private@example.org", "version":"1.6.7"}),
+    );
+    let mut ledger = PoolLedger::new();
+    ledger.upsert_account(private);
+    prepare_add(&mut ledger, &mut shared, None, None, None).unwrap();
+    assert_eq!(
+        ExclusiveSlotMeta::from_record(&shared).unwrap().state,
+        ExclusiveSlotState::Active
+    );
 }
 
 /// [usage.actions] A sign-in that saw an old pause has no new status or
@@ -171,6 +246,7 @@ pub fn prepare_add(
         let on_this_host = local(record);
         if ledger.accounts().any(|other| {
             other.provider == record.provider
+                && !other.has_agy_profile()
                 && (if on_this_host {
                     local(other)
                 } else {
@@ -1125,6 +1201,7 @@ fn existing(ledger: &PoolLedger, record: &AccountRecord) -> Option<AccountId> {
                     .accounts()
                     .find(|a| {
                         a.provider == ProviderKind::Antigravity
+                            && !a.has_agy_profile()
                             && crate::import::is_local_antigravity_id(&a.id.0)
                     })
                     .map(|a| a.id.clone())

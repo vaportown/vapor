@@ -113,6 +113,7 @@ impl CachedLogin {
 
     fn matches(&self, row: &AccountRecord) -> bool {
         row.provider == ProviderKind::Antigravity
+            && !row.has_agy_profile()
             && row.id == self.account_id
             && registered(row).is_none_or(|address| {
                 self.login
@@ -387,8 +388,8 @@ fn discard_unconfirmed(
     true
 }
 
-/// A native reading describes the shared slot. A fallback file describes
-/// the old row and cannot confirm whose usage it recorded.
+/// Only the shared meter can follow a change of the host's login. A private
+/// meter carries its own sign-in check and never uses a cached reading.
 pub(crate) fn assign_meter(
     check: Option<&Check>,
     ledger: &PoolLedger,
@@ -397,6 +398,10 @@ pub(crate) fn assign_meter(
     readings.retain_mut(|reading| {
         if reading.account.provider != ProviderKind::Antigravity {
             return true;
+        }
+        if reading.account.has_agy_profile() {
+            return reading.account.usage.is_none()
+                || (reading.native && reading.account.agy_profile().is_some());
         }
         let Some(owner) = check.and_then(|c| c.owner.as_ref()) else {
             return false;

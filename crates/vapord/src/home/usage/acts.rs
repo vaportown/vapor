@@ -8,8 +8,8 @@ use crate::rex_link::{self, Closes, NewPane, OurGroup};
 use crate::state::{DaemonState, PROBE_REPLY_WAIT, RemoveAccountStateError};
 use std::io;
 use vapor_core::RemoveAccountError;
-use vapor_proto::home::{Client, HomeReply, LoginAct, Refusal};
-use vapor_proto::{AccountId, ClaimResetResponse, ClaimResetStatus};
+use vapor_proto::home::{AntigravityLogin, Client, HomeReply, LoginAct, Refusal};
+use vapor_proto::{AccountId, ClaimResetResponse, ClaimResetStatus, ExclusiveSlotState};
 use vapor_providers::codex_rpc::ClaimRequester;
 use vapor_providers::model_cache;
 
@@ -33,10 +33,42 @@ pub(crate) async fn act(state: &DaemonState, id: String, act: LoginAct) -> Reply
         }
         LoginAct::ReadAgain => read_again(state, &id).await?,
         LoginAct::ClaimReset => claim(state, id).await?,
-        // The command also makes a login of Antigravity the active one.
-        LoginAct::SignIn | LoginAct::MakeActive => {
+        // [usage.actions] The person's terminal runs the command. A delayed press
+        // on a shared login must never replace a private sign-in, or vice versa.
+        LoginAct::SignIn
+        | LoginAct::MakeActive
+        | LoginAct::SignInPrivately
+        | LoginAct::SetDefault => {
             let client = model_cache::client(row.provider).name();
-            sign_in(state, format!("Sign in to {client}"), id.0).await?;
+            let changed = || No::new(Refusal::Failed, "Check the login in Usage and try again.");
+            let agy = AntigravityLogin::from_record(&row);
+            if agy.is_some() && !crate::trail::local_enrollment(&row, state.host_id()) {
+                return Err(changed());
+            }
+            let slot = agy.and_then(|agy| agy.slot);
+            let parked = slot == Some(ExclusiveSlotState::Parked);
+            let (title, flag) = match act {
+                LoginAct::SignInPrivately if parked => {
+                    ("Sign in privately".into(), Some("--private"))
+                }
+                LoginAct::SetDefault
+                    if agy.is_some_and(|agy| !agy.default)
+                        && crate::trail::local_ready(
+                            &row,
+                            state.host_id(),
+                            DaemonState::now_secs(),
+                        ) =>
+                {
+                    ("Set the Antigravity default".into(), Some("--default"))
+                }
+                LoginAct::MakeActive if parked => ("Change the shared sign-in".into(), None),
+                LoginAct::SignIn if slot != Some(ExclusiveSlotState::Switching) => (
+                    format!("Sign in to {client}"),
+                    row.has_agy_profile().then_some("--private"),
+                ),
+                _ => return Err(changed()),
+            };
+            sign_in(state, title, id.0, flag).await?;
         }
         LoginAct::Share => files::change(state, id, true).await.map_err(unsaved)?,
         LoginAct::KeepSeparate => files::change(state, id, false).await.map_err(unsaved)?,
@@ -57,10 +89,17 @@ pub(crate) async fn add(state: &DaemonState, client: Client) -> Reply {
             return Err(No::new(Refusal::Failed, say));
         }
     };
+    // Keep the shared sign-in available to its sessions when adding another login.
+    let private = client == Client::Antigravity
+        && state.accounts().await.iter().any(|row| {
+            crate::trail::local_enrollment(row, state.host_id())
+                && AntigravityLogin::from_record(row).is_some_and(|agy| agy.slot.is_some())
+        });
     sign_in(
         state,
         format!("Add a {} login", client.name()),
         login.into(),
+        private.then_some("--private"),
     )
     .await?;
     Ok(HomeReply::Done)
@@ -133,12 +172,18 @@ fn was_claimed(answer: io::Result<ClaimResetResponse>) -> Result<(), No> {
 }
 
 /// Opens the client's own sign-in in a pane, and brings that forward.
-async fn sign_in(state: &DaemonState, title: String, login: String) -> Result<(), No> {
+async fn sign_in(
+    state: &DaemonState,
+    title: String,
+    login: String,
+    flag: Option<&'static str>,
+) -> Result<(), No> {
     let state = state.clone();
     let opened = crate::spawn_background(async move {
         let turn = state.session_turn().lock().await;
         crate::home::connections::logins(&state)?;
-        let command = ["harness", "login", &login];
+        let mut command = vec!["harness", "login", &login];
+        command.extend(flag);
         let pane = NewPane {
             key: rex_link::random(),
             group: OurGroup::Sessions,
@@ -151,7 +196,12 @@ async fn sign_in(state: &DaemonState, title: String, login: String) -> Result<()
             instead: None,
             closes: Closes::AfterSuccess,
         };
-        let block = rex_link::open_sign_in(&state, login, pane).await?;
+        // Repeated presses resume the same command, never a different one for this ID.
+        let key = match flag {
+            Some(flag) => format!("{login} {flag}"),
+            None => login,
+        };
+        let block = rex_link::open_sign_in(&state, key, pane).await?;
         drop(turn);
         rex_link::focus_sign_in(&state, &block).await
     });
@@ -333,7 +383,7 @@ mod tests {
         let state = connected.clone().with_rex_client(Arc::new(Missing));
         let no = No::new(Refusal::Failed, "Run vapor update.");
         assert_eq!(
-            sign_in(&state, "Sign in".into(), "claude".into()).await,
+            sign_in(&state, "Sign in".into(), "claude".into(), None).await,
             Err(no.clone())
         );
         assert_eq!(rex_link::show(&state, None, false).await, Err(no));
@@ -419,6 +469,78 @@ mod tests {
             assert_eq!(ask(&state, LoginAct::SignIn).await, HomeReply::Done);
             assert_eq!(runs(&list(&rex)), does);
         }
+    }
+
+    // [usage.actions]
+    #[tokio::test]
+    async fn antigravity_profiles_open_the_requested_command_only_for_the_person() {
+        use vapor_proto::{AGY_PROFILE, EXCLUSIVE_SLOT_FACET};
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let rex = fake.serve(groups(), shows);
+        until(&state, Rex::Connected).await;
+        let mut row: vapor_proto::AccountRecord = serde_json::from_value(json!({
+            "id":"agy:work", "label":"work", "provider":"antigravity", "readiness":"ready",
+            "active_sessions":0, "active_frontier_sessions":0, "supports_images":false
+        }))
+        .unwrap();
+        let id = row.id.0.clone();
+        let login = |act| HomeRequest::Login {
+            id: id.clone(),
+            act,
+        };
+        let run = |request| carry_out(&state, request);
+        let check = |who: &str, flag: &str| {
+            let asked = rex.lock().unwrap();
+            let open = asked.iter().rev().find(|ask| ask["run"] == "open").unwrap();
+            let argv = open["command"].as_array().unwrap();
+            assert_eq!(argv[argv.len() - 4..], ["harness", "login", who, flag]);
+        };
+        row.facets
+            .insert(EXCLUSIVE_SLOT_FACET.into(), json!({"state":"parked"}));
+        // A generic account edit cannot create a profile. Seed the same record as a sign-in.
+        state.ledger().write().await.upsert_account(row.clone());
+        assert!(matches!(
+            run(login(LoginAct::SetDefault)).await,
+            HomeReply::Refused { .. }
+        ));
+        assert!(matches!(
+            ask(&state, LoginAct::SignInPrivately).await,
+            HomeReply::Refused { .. }
+        ));
+        assert!(rex.lock().unwrap().is_empty());
+        assert_eq!(run(login(LoginAct::SignInPrivately)).await, HomeReply::Done);
+        check(&id, "--private");
+        row.facets
+            .insert(EXCLUSIVE_SLOT_FACET.into(), json!({"state":"active"}));
+        state.ledger().write().await.upsert_account(row.clone());
+        assert_eq!(
+            run(HomeRequest::AddLogin {
+                client: Client::Antigravity
+            })
+            .await,
+            HomeReply::Done
+        );
+        check("antigravity", "--private");
+        row.host_id = Some(state.host_id().clone());
+        row.pinned_host = row.host_id.clone();
+        row.config_dir = Some("/profiles/work".into());
+        row.facets.insert(
+            AGY_PROFILE.into(),
+            json!({"email":"work@example.com", "version":vapor_proto::AgyProfile::VERSION}),
+        );
+        state.ledger().write().await.upsert_account(row);
+        rex.lock().unwrap().clear();
+        assert!(matches!(
+            run(login(LoginAct::MakeActive)).await,
+            HomeReply::Refused { .. }
+        ));
+        assert!(rex.lock().unwrap().is_empty());
+        assert_eq!(run(login(LoginAct::SetDefault)).await, HomeReply::Done);
+        check(&id, "--default");
+        // Signing in again from a notice must use the private folder too.
+        assert_eq!(run(login(LoginAct::SignIn)).await, HomeReply::Done);
+        check(&id, "--private");
     }
 
     #[tokio::test]

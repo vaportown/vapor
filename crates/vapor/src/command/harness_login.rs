@@ -19,7 +19,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, Sharing,
 };
-use vapor_providers::{claude_auth, sharing};
+use vapor_providers::{agy_profile, claude_auth, sharing};
 
 /// What people trip over on Claude's pages. The address goes in first, and then a field asks for
 /// a code next to a button that says "Verify email address".
@@ -28,7 +28,8 @@ Claude asks you to sign in again, even when claude.ai is open in that browser.
 If it asks for a verification code, open the link in the newest email from Claude to see the code, \
 because the code of an older email is refused.";
 
-const USAGE: &str = "usage: vapor harness login <claude|codex|antigravity|harness-id>";
+const USAGE: &str =
+    "usage: vapor harness login <claude|codex|antigravity|harness-id> [--private] [--default]";
 
 const ELSEWHERE: &str = "This signs in on the computer that Vapor's daemon runs on. Run it there, \
 or unset VAPOR_DAEMON_URL to use the daemon of this computer.";
@@ -40,14 +41,48 @@ pub(super) enum Who {
     New(ProviderKind),
     /// The login with this harness ID, again.
     Harness(String),
+    Antigravity {
+        id: Option<String>,
+        private: bool,
+        prefer: bool,
+    },
 }
 
 /// Reads the words after `vapor harness login`.
-pub(super) fn parse(args: impl Iterator<Item = String>) -> Result<Who, String> {
-    let args: Vec<String> = args.collect();
+pub(super) fn parse(words: impl Iterator<Item = String>) -> Result<Who, String> {
+    let mut private = false;
+    let mut prefer = false;
+    let mut args = Vec::new();
+    for arg in words {
+        match arg.as_str() {
+            "--private" if !private => private = true,
+            "--default" if !prefer => prefer = true,
+            _ => args.push(arg),
+        }
+    }
     let [who] = args.as_slice() else {
         return Err(format!("Name one client or one harness ID. {USAGE}"));
     };
+    if private || prefer {
+        let id = match who.as_str() {
+            "agy" | "antigravity" if private => None,
+            "agy" | "antigravity" => {
+                return Err("Name the Antigravity login to use by default.".into());
+            }
+            "claude" | "codex" | "opencode" | "" => {
+                return Err("Only Antigravity accepts --private and --default.".into());
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option `{flag}`. {USAGE}"));
+            }
+            id => Some(id.to_owned()),
+        };
+        return Ok(Who::Antigravity {
+            id,
+            private,
+            prefer,
+        });
+    }
     Ok(match who.as_str() {
         "claude" => Who::New(ProviderKind::Claude),
         "codex" => Who::New(ProviderKind::Codex),
@@ -121,9 +156,23 @@ struct Progress {
 impl SignIn {
     async fn run(mut self, who: Who) -> Result<i32, String> {
         let (client, row) = match who {
+            Who::Antigravity {
+                id,
+                private,
+                prefer,
+            } => {
+                let row = match id {
+                    Some(id) => Some(self.find(&id).await?),
+                    None => None,
+                };
+                return self.profile(row.as_ref(), private, prefer).await;
+            }
             Who::New(client) => (client, None),
             Who::Harness(id) => {
                 let row = self.find(&id).await?;
+                if row.has_agy_profile() {
+                    return self.profile(Some(&row), true, false).await;
+                }
                 (row.provider, Some(row))
             }
         };
@@ -551,7 +600,158 @@ impl SignIn {
         }
     }
 
-    /// Makes a login the one that Antigravity uses. It keeps one at a time on a computer.
+    /// Only the person may put the login in its own home or choose it for new sessions.
+    /// Let the client own its prompts and code. A failed check never calls logout.
+    async fn profile(
+        &self,
+        row: Option<&AccountRecord>,
+        private: bool,
+        prefer: bool,
+    ) -> Result<i32, String> {
+        let mut created = None;
+        let request = match self.prepare_agy(row, private, prefer, &mut created).await {
+            Ok(request) => request,
+            Err(why) => {
+                if let Some(made) = created {
+                    self.discard(made).await;
+                }
+                return Err(why);
+            }
+        };
+        // Once the service has seen the request, even a lost reply can mean it saved the folder.
+        let saved = self.client.save_agy_sign_in(&request).await?;
+        let email = terminal_safe(&request.email);
+        if private {
+            println!("Antigravity signed in separately as {email}.");
+        }
+        if saved.agy_default() {
+            println!(
+                "New Antigravity sessions try {email} first when it can run the chosen model and effort."
+            );
+        }
+        Ok(0)
+    }
+
+    async fn prepare_agy(
+        &self,
+        row: Option<&AccountRecord>,
+        private: bool,
+        prefer: bool,
+        created: &mut Option<logins::Made>,
+    ) -> Result<vapor_proto::AgySignIn, String> {
+        const WAIT: Duration = Duration::from_secs(5);
+        let client = ProviderKind::Antigravity;
+        if row.is_some_and(|a| a.provider != client) {
+            return Err("Only Antigravity accepts --private and --default.".into());
+        }
+        let enrolled = row.is_some_and(AccountRecord::has_agy_profile);
+        let standby = row.is_some_and(|a| slot(a).state == ExclusiveSlotState::Parked);
+        if private && row.is_some() && !enrolled && !standby {
+            return Err("Choose a standby login, or add another account with `vapor harness login agy --private`.".into());
+        }
+        if !private && standby && !enrolled {
+            return Err(
+                "Sign in to the standby login with --private before choosing it as the default."
+                    .into(),
+            );
+        }
+        let expected = row.and_then(logins::address);
+        if private && row.is_some() && expected.is_none() {
+            return Err(
+                "Vapor cannot confirm the address of that login. Add another Antigravity login."
+                    .into(),
+            );
+        }
+        self.client.supports_agy_profiles().await?;
+        let program = self.program(client)?;
+        let bin = program
+            .to_str()
+            .ok_or("Check the path to Antigravity.")?
+            .to_owned();
+        let (folder, email) = if private {
+            let home = self.home.clone();
+            let directory = if enrolled {
+                let path = row
+                    .and_then(|a| a.config_dir.as_deref())
+                    .ok_or("The private login has no folder.")?;
+                PathBuf::from(path)
+            } else {
+                let made = created.insert(Place::make(client, &home, &[])?);
+                made.place().files(&home)
+            };
+            let name = agy_profile::folder(&directory)
+                .map_err(|e| e.to_string())?
+                .to_string();
+            let step = {
+                let (home, dir, bin) = (home.clone(), directory.clone(), bin.clone());
+                tokio::task::spawn_blocking(move || {
+                    agy_profile::prepare(&home, &dir, &bin, enrolled, WAIT)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?
+            };
+            let email = match step {
+                agy_profile::SignIn::SignedIn(email) => email,
+                agy_profile::SignIn::Prompt(command) => {
+                    if row.is_some_and(|a| a.active_sessions > 0) {
+                        return Err(
+                            "A session is using this login. Sign in again when it finishes.".into(),
+                        );
+                    }
+                    if let Some(address) = &expected {
+                        println!("Sign in as {}.", terminal_safe(address));
+                    }
+                    println!(
+                        "Antigravity saves this sign-in in a folder only your user can open. Your shared login stays signed in."
+                    );
+                    println!("Open the link from Antigravity, then paste its code here.");
+                    if !in_this_terminal(Command::from(command))
+                        .await
+                        .map_err(|e| e.to_string())?
+                    {
+                        return Err(
+                            "Antigravity didn't finish signing in. Vapor kept your logins.".into(),
+                        );
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        agy_profile::identity(&home, &directory, &bin, WAIT)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?
+                    .email
+                }
+            };
+            (Some(name), email)
+        } else {
+            let address = match &expected {
+                Some(address) => address.clone(),
+                None => match self.read(&Place::own(client, &self.home), &program).await {
+                    Reading::SignedIn(login) if !enrolled => login.email,
+                    _ => return Err("Vapor couldn't verify this Antigravity login.".into()),
+                },
+            };
+            (None, address)
+        };
+        if let Some(expected) = expected
+            && !expected.eq_ignore_ascii_case(&email)
+        {
+            return Err(format!(
+                "Antigravity signed in as {}. Vapor kept your logins. Try again as {}.",
+                terminal_safe(&email),
+                terminal_safe(&expected)
+            ));
+        }
+        Ok(vapor_proto::AgySignIn {
+            id: row.map(|a| a.id.clone()),
+            folder,
+            email,
+            prefer,
+        })
+    }
+
+    /// Change the login in the shared slot. Private profiles are independent.
     async fn antigravity(
         &mut self,
         asked: Option<&AccountRecord>,
@@ -561,7 +761,8 @@ impl SignIn {
         let program = self.program(client)?;
         let place = Place::own(client, &self.home);
         if !progress.signed_in {
-            let rows = self.rows(client).await?;
+            let mut rows = self.rows(client).await?;
+            rows.retain(|row| !row.has_agy_profile());
             if rows
                 .iter()
                 .any(|row| slot(row).state == ExclusiveSlotState::Switching)
@@ -631,12 +832,12 @@ impl SignIn {
                 _ => ("sessions use", "them"),
             };
             return Err(Failed::Because(format!(
-                "{sessions} {use_it} Antigravity as {}. A new sign-in would replace that login, so finish {them} first.",
+                "{sessions} {use_it} Antigravity as {}. To keep both logins, run `vapor harness login agy --private`. To replace this login, finish {them} first.",
                 now.email
             )));
         }
         let replaces = format!(
-            "Antigravity keeps one login at a time on this computer. Signing in replaces {}.",
+            "Signing in replaces {} in the shared Antigravity login. To keep both logins, run `vapor harness login agy --private`.",
             now.email
         );
         if self.person.is_away() {
@@ -664,7 +865,8 @@ impl SignIn {
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        let rows = self.rows(ProviderKind::Antigravity).await?;
+        let mut rows = self.rows(ProviderKind::Antigravity).await?;
+        rows.retain(|row| !row.has_agy_profile());
         let asked = asked.map(|row| &row.id);
         let (parked, active) = active_login(rows, asked, replaced, now, at);
         for row in &parked {
@@ -681,6 +883,22 @@ impl SignIn {
     async fn unused_folder<'a>(&self, made: &'a logins::Made) -> Option<&'a Path> {
         let place = made.place();
         let pool = self.client.snapshot_for_cleanup().await.ok()?;
+        if place.client == ProviderKind::Antigravity {
+            let root = made.current_folder(&self.home)?;
+            let in_use = pool
+                .accounts
+                .iter()
+                .filter_map(logins::saved_folder)
+                .any(|dir| {
+                    let path = Path::new(dir);
+                    path.starts_with(root)
+                        || path.canonicalize().is_ok_and(|dir| dir.starts_with(root))
+                });
+            if in_use {
+                return None;
+            }
+            return made.current_folder(&self.home);
+        }
         let rows = logins::rows(pool, place.client, &self.home);
         if place.row_in(&rows, &self.home).is_some() {
             return None;
@@ -933,6 +1151,216 @@ mod tests {
 
     fn login(id: &str, name: &str, folder: Option<&str>) -> (String, String, Option<String>) {
         (id.into(), name.into(), folder.map(str::to_owned))
+    }
+
+    // [usage.actions] An interruption and a wrong Google account change
+    // nothing. A successful sign-in and launch use the same private home.
+    #[test]
+    fn private_agy_sign_in_keeps_the_shared_client_running() {
+        use vapor_core::ProviderAdapter;
+        use vapor_providers::AntigravityAdapter;
+        alone(|home| async move {
+            home.daemon_runs();
+            let host = vapor_providers::host_identity::load_or_create_host_id(&home.0).unwrap();
+            let shared = home.0.join(".gemini/antigravity-cli");
+            fs::create_dir_all(&shared).unwrap();
+            fs::write(shared.join("login"), "personal@example.org").unwrap();
+            let agy = home.0.join("bin/agy");
+            fs::rename(&agy, agy.with_extension("original")).unwrap();
+            vapor_test_support::write_ready_script(
+                &agy,
+                r#"#!/bin/sh
+set -eu
+root=${0%/bin/agy}
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1
+test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true
+case "$HOME" in "$root"/.config/vapor/profiles/agy/*) ;; *) exit 3 ;; esac
+login="$HOME/.gemini/antigravity-cli/login"
+case "$*" in
+--version) echo 1.6.7 ;;
+"--no-server login --status")
+    test -f "$login" || exit 1
+    echo "Signed in as $(cat "$login") (Google OAuth)." ;;
+"--no-server login --no-browser")
+    who=$(cat "$root/choice")
+    test "$who" != cancel || exit 1
+    echo "$who" > "$login" ;;
+"--no-server --model gemini-4-neon")
+    test "$(cat "$login")" = work@example.org ;;
+*) exit 2 ;;
+esac
+"#,
+                0o755,
+            );
+            let email = "work@example.org";
+            let mut row = logins::record(
+                &Place::own(ProviderKind::Antigravity, &home.0),
+                &Account {
+                    email: email.into(),
+                    subject: None,
+                },
+            );
+            let mut meta = slot(&row);
+            meta.state = ExclusiveSlotState::Parked;
+            meta.apply_to_record(&mut row);
+            let published = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let requests = published.clone();
+            let saved = row.clone();
+            let snapshot = serde_json::to_string(&home.store().snapshot().unwrap()).unwrap();
+            let address = crate::onboarding::stand_in::serve(move |asked| {
+                if asked.what == "GET /v1/snapshot" {
+                    asked.answer(200, &snapshot);
+                    return;
+                }
+                assert_eq!(asked.auth.as_deref(), Some("Bearer token"));
+                let route = vapor_proto::AgySignIn::ROUTE;
+                if asked.what == format!("POST {}", vapor_proto::AgySignIn::CHECK) {
+                    asked.answer(200, "true");
+                } else if asked.what == format!("POST {route}") {
+                    let body: vapor_proto::AgySignIn = serde_json::from_slice(&asked.body).unwrap();
+                    requests.lock().unwrap().push(body);
+                    asked.answer(200, &serde_json::to_string(&saved).unwrap());
+                } else {
+                    asked.answer(404, "");
+                }
+            });
+            let sign_in = SignIn {
+                client: VaporClient::new(&format!("http://{address}"), None).unwrap(),
+                home: home.0.clone(),
+                person: Person::Answers(Default::default()),
+            };
+            for choice in ["cancel", "another@example.org", email] {
+                fs::write(home.0.join("choice"), choice).unwrap();
+                let result = sign_in.profile(Some(&row), true, true).await;
+                assert_eq!(result.is_ok(), choice == email, "{result:?}");
+                assert_eq!(
+                    fs::read_dir(home.0.join(".config/vapor/profiles/agy"))
+                        .unwrap()
+                        .count(),
+                    usize::from(choice == email),
+                    "only a completed sign-in keeps the private folder"
+                );
+                assert_eq!(
+                    fs::read_to_string(shared.join("login")).unwrap(),
+                    "personal@example.org"
+                );
+            }
+            // A registration can succeed even if its reply is lost. Do not
+            // remove the folder once the service could have saved it.
+            let unavailable = crate::onboarding::stand_in::serve(|asked| {
+                if asked.what == format!("POST {}", vapor_proto::AgySignIn::CHECK) {
+                    asked.answer(200, "true");
+                } else {
+                    assert_eq!(
+                        asked.what,
+                        format!("POST {}", vapor_proto::AgySignIn::ROUTE)
+                    );
+                    asked.answer(503, "");
+                }
+            });
+            let retry = SignIn {
+                client: VaporClient::new(&format!("http://{unavailable}"), None).unwrap(),
+                home: home.0.clone(),
+                person: Person::Away,
+            };
+            assert!(retry.profile(Some(&row), true, true).await.is_err());
+            assert_eq!(
+                fs::read_dir(home.0.join(".config/vapor/profiles/agy"))
+                    .unwrap()
+                    .count(),
+                2
+            );
+            let mut posted = published.lock().unwrap();
+            assert_eq!(posted.len(), 1);
+            let pending = posted.pop().unwrap();
+            assert_eq!(pending.id, Some(row.id.clone()));
+            assert_eq!(pending.email, email);
+            assert!(pending.prefer);
+            let path = agy_profile::resolve(&home.0, &pending.folder.unwrap()).unwrap();
+            row.pinned_host = Some(host.clone());
+            row.host_id = Some(host);
+            row.config_dir = Some(path.to_string_lossy().into_owned());
+            row.facets.insert(
+                vapor_proto::AGY_PROFILE.into(),
+                serde_json::json!({"email": email, "version": "1.6.7"}),
+            );
+            let build = || {
+                AntigravityAdapter::new().build_spawn_spec(
+                    &row,
+                    home.0.to_str().unwrap(),
+                    Some("gemini-4-neon"),
+                    &[],
+                )
+            };
+            let spec = build().unwrap();
+            let result = std::process::Command::new(spec.program)
+                .args(spec.argv)
+                .envs(spec.env)
+                .status()
+                .unwrap();
+            assert!(result.success());
+            fs::write(path.join("login"), "wrong@example.org").unwrap();
+            assert!(build().is_err());
+            assert_eq!(
+                fs::read_to_string(shared.join("login")).unwrap(),
+                "personal@example.org"
+            );
+        });
+    }
+
+    #[test]
+    fn private_agy_cleanup_keeps_replaced_or_registered_homes() {
+        alone(|home| async move {
+            let sign_in = SignIn {
+                client: VaporClient::standalone(home.store()),
+                home: home.0.clone(),
+                person: Person::Away,
+            };
+            let make = || Place::make(ProviderKind::Antigravity, &home.0, &[]).unwrap();
+            let made = make();
+            let root = made.current_folder(&home.0).unwrap().to_owned();
+            let config = made.place().files(&home.0);
+            fs::rename(&root, home.0.join("moved")).unwrap();
+            vapor_os::private_file::create_dir(&config, true).unwrap();
+            sign_in.discard(made).await;
+            assert!(config.is_dir());
+
+            let used = make();
+            let config = used.place().files(&home.0);
+            let record = logins::record(
+                used.place(),
+                &Account {
+                    email: "registered@example.org".into(),
+                    subject: None,
+                },
+            );
+            home.store().upsert_account(record).unwrap();
+            sign_in.discard(used).await;
+            assert!(config.is_dir());
+            assert_eq!(home.calls("agy logout"), 0);
+        });
+    }
+
+    #[test]
+    fn private_agy_login_can_also_set_a_default() {
+        let read = |words: &[&str]| parse(words.iter().map(|word| (*word).to_owned()));
+        for words in [
+            &["agy", "--private"][..],
+            &["antigravity", "--private", "--default"],
+            &["agy:work", "--default", "--private"],
+            &["agy:work", "--default"],
+        ] {
+            assert!(read(words).is_ok(), "{words:?}");
+        }
+        for words in [
+            &["codex", "--private"][..],
+            &["claude", "--default"],
+            &["agy", "--default"],
+            &["agy", "--private", "--private"],
+            &["agy:work", "--default", "--force"],
+        ] {
+            assert!(read(words).is_err(), "{words:?}");
+        }
     }
 
     #[test]
