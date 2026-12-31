@@ -5,7 +5,7 @@ The [release page](https://github.com/vaportown/vapor/releases) describes the ve
 ## 0.8.25 (prerelease)
 
 - **Tell whether a mission can keep working.** Run `vapor mission show ID` while a question is open. The status tells you whether the mission is active or paused. An active mission can check again while it waits for your answer.
-- **Keep a mission moving when reports arrive together.** After two interruptions from another mission, the manager can finish reading the entries it started with. It checks later messages on the next turn. An unread report blocks a final answer and its actions.
+- **Keep a mission moving when reports arrive together.** After two interruptions from another mission, the manager can finish reading the entries it started with. It checks later messages on the next turn. An unread message from another mission blocks a final answer and its actions.
 - **Check a result after an interruption.** Vapor reads the saved position and any later reports before another mission can use the result. You can answer unrelated questions while that check runs.
 - **Check whether a message arrived.** Run `vapor msg status MESSAGE_ID` with the ID from `vapor msg send` or `vapor msg reply`. A queued message is waiting for delivery.
 - **Keep your draft if a session cannot start.** Open the model list while Vapor starts a session. If the start fails, the draft stays visible. If you mistype a name after `/model` or `/effort`, Vapor keeps the prompt so you can edit it.
