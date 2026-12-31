@@ -47,6 +47,7 @@ fn invalid_request_or_cancellation_leaves_schedules_off() {
         let project = Project {
             directory: path.into(),
             idle_days: days,
+            worktrees: false,
         };
         assert!(Checkout::open(&project).is_err());
     }
@@ -92,6 +93,7 @@ fn schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement() {
     let project = Project {
         directory: dir.to_str().unwrap().into(),
         idle_days: 7,
+        worktrees: false,
     };
     let preview = || {
         manual(
@@ -236,6 +238,7 @@ fn test_output_needs_a_dedicated_ignored_cache_with_its_own_tag() {
     let project = Project {
         directory: dir.to_str().unwrap().into(),
         idle_days: 7,
+        worktrees: false,
     };
     let preview = || {
         scan(
@@ -299,6 +302,7 @@ fn fixture_plan() -> Plan {
     let project = Project {
         directory: "/checkout".into(),
         idle_days: 7,
+        worktrees: false,
     };
     let mut run = empty(project, 1);
     run.caches.push(Cache {
@@ -376,4 +380,243 @@ fn missing_startup_inventory_blocks_scans_but_leaves_status_and_pause_available(
     assert_eq!(schedules.len(), 1);
     pause(&state, None).unwrap();
     assert!(settings(&state).unwrap().jobs.is_empty());
+}
+
+// [shepherd.disk]
+#[test]
+#[ignore = "starts Git processes and checks visible open files"]
+fn reviewed_worktrees_age_after_merge_and_survive_reuse_or_interruption() {
+    use crate::home::sessions::tests::task;
+    use vapor_proto::TaskState;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let main = root.join("app");
+    let tree = root.join("topic copy");
+    let place = tree.to_str().unwrap();
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    fs::write(main.join(".gitignore"), "/report\n").unwrap();
+    git(&main, &["add", ".gitignore"]);
+    git(&main, &["commit", "-qm", "base"]);
+    git(&main, &["worktree", "add", "-q", "-b", "test-topic", place]);
+    fs::write(tree.join("work"), "saved").unwrap();
+    git(&tree, &["add", "work"]);
+    git(&tree, &["commit", "-qm", "feature"]);
+    let state = daemon(home.path());
+    let now = DaemonState::now_secs();
+    let later = now + 8 * 24 * HOUR;
+    let mut owner = task("editor");
+    owner.host_id = Some(state.host_id().clone());
+    owner.state = TaskState::Exited;
+    owner.cwd = place.to_owned();
+    owner.updated_at_secs = now;
+    let project = Project {
+        directory: main.to_str().unwrap().to_owned(),
+        idle_days: 7,
+        worktrees: true,
+    };
+    let preview = |time| scan(&state, project.clone(), time, None, &|| Ok(())).unwrap();
+    assert!(scan(&state, project.clone(), 1, None, &|| Ok(())).is_err());
+    assert!(preview(later).run.worktrees.is_empty());
+    state.hold_tasks().upsert(owner.clone());
+    assert!(preview(later).id("host").unwrap().is_none());
+    git(&main, &["merge", "--ff-only", "test-topic"]);
+    let reviewed = preview(now);
+    assert_eq!(reviewed.run.worktrees.len(), 1);
+    assert!(reviewed.run.worktrees[0].can_schedule, "{:?}", reviewed.run);
+    assert!(reviewed.ready.is_empty());
+    assert!(preview(now + 7 * 24 * HOUR - 1).ready.is_empty());
+    let old = preview(later);
+    assert_eq!(old.ready.len(), 1, "{:?}", old.run);
+    assert_eq!(old.id("here").unwrap(), preview(later).id("here").unwrap());
+    assert!(settings(&state).unwrap().jobs.is_empty());
+    fs::write(tree.join("report"), "keep me").unwrap();
+    assert!(preview(later).id("host").unwrap().is_none());
+    assert!(
+        apply(&state, settings(&state).unwrap(), None, old, &|| Ok(()))
+            .unwrap()
+            .outcomes()
+            .any(|o| *o == Outcome::Stopped)
+    );
+    assert_eq!(fs::read(tree.join("report")).unwrap(), b"keep me");
+    fs::remove_file(tree.join("report")).unwrap();
+    fs::write(tree.join("work"), "local changes").unwrap();
+    assert!(preview(later).id("host").unwrap().is_none());
+    git(&tree, &["update-index", "--assume-unchanged", "work"]);
+    assert!(preview(later).id("host").unwrap().is_none());
+    assert_eq!(fs::read(tree.join("work")).unwrap(), b"local changes");
+    git(&tree, &["update-index", "--no-assume-unchanged", "work"]);
+    fs::write(tree.join("work"), "saved").unwrap();
+    git(&main, &["worktree", "lock", place]);
+    assert!(preview(later).id("host").unwrap().is_none());
+    git(&main, &["worktree", "unlock", place]);
+    for status in [TaskState::Idle, TaskState::Failed] {
+        owner.state = status;
+        state.hold_tasks().upsert(owner.clone());
+        assert!(preview(later).id("host").unwrap().is_none());
+    }
+    owner.state = TaskState::Exited;
+    owner.updated_at_secs = later;
+    state.hold_tasks().upsert(owner.clone());
+    assert!(preview(later).ready.is_empty());
+    owner.updated_at_secs = now;
+    state.hold_tasks().upsert(owner.clone());
+    let fresh = preview(later);
+    assert_eq!(fresh.ready.len(), 1, "{:?}", fresh.run);
+    let current = settings(&state).unwrap();
+    let result = apply(&state, current, None, fresh, &|| {
+        if !tree.exists() {
+            return Err(STOPPED);
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(result.worktrees[0].outcome, Outcome::Stopped);
+    assert!(tree.join("work").is_file());
+    preview(now)
+        .enroll(&state, &settings(&state).unwrap(), u64::MAX)
+        .unwrap();
+    let job = settings(&state).unwrap();
+    assert_eq!(job.jobs[0].schedule.worktrees.len(), 1);
+    // Same name, branch, content, and commit in a different checkout.
+    git(&main, &["worktree", "remove", place]);
+    git(&main, &["worktree", "add", "-q", place, "test-topic"]);
+    scheduled(&state, job, later, &|| Ok(())).unwrap();
+    assert!(tree.is_dir());
+    let stale = settings(&state).unwrap();
+    assert_eq!(
+        stale.jobs[0].schedule.last.as_ref().unwrap().worktrees[0]
+            .reason
+            .as_deref(),
+        Some(CHANGED)
+    );
+    pause(&state, None).unwrap();
+    preview(now)
+        .enroll(&state, &settings(&state).unwrap(), u64::MAX)
+        .unwrap();
+    let job = settings(&state).unwrap();
+    git(&tree, &["commit", "-qm", "another commit", "--allow-empty"]);
+    scheduled(&state, job, later, &|| Ok(())).unwrap();
+    assert!(tree.is_dir());
+    pause(&state, None).unwrap();
+    git(&main, &["merge", "--ff-only", "test-topic"]);
+    preview(now)
+        .enroll(&state, &settings(&state).unwrap(), u64::MAX)
+        .unwrap();
+    scheduled(&state, settings(&state).unwrap(), later, &|| Ok(())).unwrap();
+    let saved = settings(&state).unwrap();
+    assert!(saved.jobs.is_empty(), "{saved:?}");
+    let result = saved.last_apply.unwrap();
+    assert_eq!(result.worktrees[0].outcome, Outcome::Removed);
+    assert!(!tree.exists());
+    assert!(state.get_task("editor").is_some());
+    git(&main, &["worktree", "add", "-q", place, "test-topic"]);
+    assert_eq!(fs::read(tree.join("work")).unwrap(), b"saved");
+    drop(state);
+    let saved = settings(&daemon(home.path())).unwrap();
+    assert_eq!(
+        saved.worktree_history[0].worktrees[0].outcome,
+        Outcome::Removed
+    );
+}
+
+// [shepherd.disk] A squash merge need not make the head an ancestor of main.
+#[test]
+#[ignore = "starts Git processes and checks visible open files"]
+fn squash_merge_needs_the_ended_sessions_exact_head_and_age() {
+    use crate::home::sessions::tests::task;
+    use vapor_proto::{LANDING_FACET, LandingPhase, TaskState};
+    use vapor_store::landings::{LandingSave, NewLanding};
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let main = root.join("app");
+    let tree = root.join("change");
+    let place = tree.to_str().unwrap();
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["commit", "--allow-empty", "-qm", "base"]);
+    git(&main, &["worktree", "add", "-q", "-b", "change", place]);
+    git(&tree, &["commit", "--allow-empty", "-qm", "work"]);
+    let head = crate::shepherd_sweep::run_git(
+        &tree,
+        &["rev-parse", "HEAD"],
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let head = head.trim_end();
+    let state = daemon(home.path());
+    let now = DaemonState::now_secs();
+    let later = now + 8 * 24 * HOUR;
+    let mut owner = task("owner");
+    owner.host_id = Some(state.host_id().clone());
+    owner.state = TaskState::Exited;
+    owner.cwd = place.into();
+    let db = state.vapor_store().unwrap();
+    let url = "https://github.com/example/app/pull/9";
+    let mut landing = vapor_core::landing::LandingState::new("example/app", 9, url, false, now);
+    landing.phase = LandingPhase::Merged;
+    let new = NewLanding {
+        id: "land",
+        host: &state.host_id().0,
+        repo: "example/app",
+        pr: 9,
+        url,
+        merge: false,
+        merge_method: "squash",
+        upgrade_merge: false,
+        preserve_merge: false,
+        phase: "checking",
+        state_json: "{}",
+        session: Some(("owner", None)),
+    };
+    db.landing_register(&new, now).unwrap();
+    let mut save = |sha: &str, when| {
+        landing.head_sha = sha.into();
+        landing.merged_head = Some(sha.into());
+        assert!(
+            db.landing_save(
+                &LandingSave {
+                    id: "land",
+                    phase: "merged",
+                    head_sha: Some(sha),
+                    merge_sha: None,
+                    state_json: &serde_json::to_string(&landing).unwrap(),
+                    next_poll: None
+                },
+                when
+            )
+            .unwrap()
+        );
+    };
+    let project = Project {
+        directory: main.to_str().unwrap().to_owned(),
+        idle_days: 7,
+        worktrees: true,
+    };
+    let preview = || scan(&state, project.clone(), later, None, &|| Ok(())).unwrap();
+    owner.facets.insert(
+        LANDING_FACET.into(),
+        serde_json::json!({
+            "repo": "example/app", "pr": 9, "url": url, "phase": "merged",
+            "checks_passed": 1, "checks_total": 1
+        }),
+    );
+    state.hold_tasks().upsert(owner.clone());
+    save(&"a".repeat(40), now);
+    assert!(preview().id("host").unwrap().is_none());
+    save(head, later);
+    let recent = preview();
+    assert!(recent.run.worktrees[0].can_schedule, "{:?}", recent.run);
+    assert!(recent.ready.is_empty());
+    save(head, now);
+    let old = preview();
+    assert_eq!(old.ready.len(), 1, "{:?}", old.run);
+    owner
+        .facets
+        .insert(LANDING_FACET.into(), serde_json::Value::Null);
+    state.hold_tasks().upsert(owner);
+    assert!(preview().id("host").unwrap().is_none());
+    let result = apply(&state, settings(&state).unwrap(), None, old, &|| Ok(())).unwrap();
+    assert_eq!(result.worktrees[0].outcome, Outcome::Stopped);
+    assert!(tree.exists());
 }

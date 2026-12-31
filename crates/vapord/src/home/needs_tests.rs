@@ -2281,6 +2281,7 @@ async fn reclaim_requires_the_person_outside_a_session() {
     let project = Project {
         directory: "/checkout".into(),
         idle_days: 7,
+        worktrees: false,
     };
     for action in [
         Action::Preview {
@@ -2289,6 +2290,14 @@ async fn reclaim_requires_the_person_outside_a_session() {
         Action::Apply {
             project: project.clone(),
             plan: "a".repeat(64),
+        },
+        Action::Schedule {
+            project: Project {
+                worktrees: true,
+                ..project.clone()
+            },
+            plan: "c".repeat(64),
+            below_bytes: u64::MAX,
         },
         Action::Schedule {
             project,
@@ -2316,7 +2325,8 @@ async fn reclaim_requires_the_person_outside_a_session() {
         HomeReply::Reclaim {
             report: Box::new(Report::Status {
                 schedules: vec![],
-                last_apply: None
+                last_apply: None,
+                worktree_history: vec![],
             })
         }
     );

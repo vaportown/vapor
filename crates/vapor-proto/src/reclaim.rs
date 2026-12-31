@@ -35,6 +35,9 @@ pub enum Action {
 pub struct Project {
     pub directory: String,
     pub idle_days: u16,
+    /// Cache plans never authorize removing a checkout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worktrees: bool,
 }
 
 impl Project {
@@ -52,6 +55,8 @@ pub struct Schedule {
     pub project: Project,
     /// The exact cache names the person saw. An update cannot add another.
     pub caches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<Worktree>,
     pub below_bytes: u64,
     pub next_check_secs: u64,
     pub last: Option<Run>,
@@ -61,9 +66,8 @@ impl Schedule {
     /// A missing result is not permission to repeat a removal.
     pub fn suspended(&self) -> bool {
         self.last.as_ref().is_some_and(|run| {
-            run.caches
-                .iter()
-                .any(|c| matches!(c.outcome, Outcome::Removing | Outcome::Stopped))
+            run.outcomes()
+                .any(|outcome| matches!(outcome, Outcome::Removing | Outcome::Stopped))
         })
     }
 
@@ -92,13 +96,43 @@ pub struct Cache {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worktree {
+    pub directory: String,
+    pub branch: String,
+    pub head: String,
+    /// Binds the checkout to the reviewed files and Git registration.
+    pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeResult {
+    pub worktree: Worktree,
+    pub can_schedule: bool,
+    pub outcome: Outcome,
+    pub reason: Option<String>,
+    pub estimated_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub project: Project,
     pub checked_at_secs: u64,
     pub available_bytes: Option<u64>,
     pub after_bytes: Option<u64>,
     pub caches: Vec<Cache>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<WorktreeResult>,
     pub reason: Option<String>,
+}
+
+impl Run {
+    pub fn outcomes(&self) -> impl Iterator<Item = &Outcome> {
+        self.caches
+            .iter()
+            .map(|c| &c.outcome)
+            .chain(self.worktrees.iter().map(|w| &w.outcome))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,5 +148,7 @@ pub enum Report {
     Status {
         schedules: Vec<Schedule>,
         last_apply: Option<Run>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        worktree_history: Vec<Run>,
     },
 }
