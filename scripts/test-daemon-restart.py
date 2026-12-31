@@ -39,7 +39,7 @@ while IFS= read -r line; do
     quit) exit 3 ;;
     reveal)
       stty raw -echo
-      cat "$HOME/collapsed"
+      cat "$HOME/announced"
       dd bs=1 count=6 of="$HOME/show" 2>/dev/null
       stty -raw -echo
       screen=last ;;
@@ -133,6 +133,11 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
         "\x1b[2J\x1b[H• Working (4s · esc to interrupt)\r\n• Queued follow-up inputs\r\n"
         "  ? 1 question\r\n    ⇧← to answer\r\n\r\n› Ask Codex to do anything\r\n\r\n"
         "  GPT-6.3-Astra persistent · ~")
+    (home / "announced").write_text(
+        "\x1b[2J\x1b[H? Which name?\r\n\r\n• Working (11s • esc to interrupt)\r\n\r\n"
+        "• Queued follow-up inputs\r\n  ? 1 question · 19s\r\n    ⇧← to answer\r\n\r\n"
+        "› Ask Codex to do anything\r\n\r\n  GPT-6.3 Astra persistent · ~/demo\r\n"
+        "  ← for agents    Persistent (11s) | ⚠ 1 · f2")
     (home / "fragment").write_text("\x1b[2J\x1b[H  Which device should show the first")
     prompt = queued + "  Which device should show the first frame?\r\n\r\n"
     draft = prompt + "    1. Phone\r\n  › 2. private"
@@ -314,13 +319,20 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
             assert (home / "confirm").read_bytes() == b"\r"
             back_at_prompt("writein")
 
-            # [queue.changed] A reveal and the new form can share a
-            # delivery. A local paste must retire that form immediately.
+            # [queue.first] The title is visible before the editor opens.
+            # The only action on the queue is to open it.
             os.write(terminal, b"reveal\r")
             hidden = until("the queue", question_item)
+            assert hidden["text"] == "Which name?", hidden
+            early = dict(do="answer", need=hidden["id"], seen=hidden["seen"], given=dict(text="Alpha"))
+            assert ask("POST", "/v1/home/act", early)["result"] == "refused"
+            # [queue.changed] A reveal and the new form can share a
+            # delivery. A local paste must retire that form immediately.
             show = dict(do="answer", need=hidden["id"], seen=hidden["seen"], given=dict(one="reveal"))
             assert ask("POST", "/v1/home/act", show)["result"] == "done"
-            offered = until("revealed editor", lambda: (n := question_item()) and "Which name?" in n["text"] and n)
+            offered = until("revealed editor", lambda: (n := question_item()) and n["reply"]["with"] == "text"
+                            and "Which name?" in n["text"] and n)
+            assert offered["seen"] != hidden["seen"]
             assert (home / "show").read_bytes() == b"\x1b[1;2D"
             says("private")
             until("the local draft", lambda: b"private note" in shown)

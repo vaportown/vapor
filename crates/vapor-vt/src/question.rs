@@ -885,6 +885,62 @@ pub fn read_question(provider: ProviderKind, lines: &[String]) -> Option<Questio
     read_inner(provider, lines, None)
 }
 
+// [queue.first] Codex prints each question at the margin, followed by
+// optional indented bullets. Only a whole group immediately before the
+// working row or queue can supply titles. The bullets are not controls.
+fn queued_titles(lines: &[String], count: u32) -> Option<String> {
+    let rows = &lines[lines.len().saturating_sub(MAX_ROWS)..];
+    let start = rows
+        .iter()
+        .rposition(|s| !s.trim().is_empty() && !s.starts_with("  ") && !s.starts_with("? "))
+        .map_or(0, |i| i + 1);
+    let first = start + rows[start..].iter().position(|s| s.starts_with("? "))?;
+    let mut titles: Vec<String> = Vec::new();
+    let mut blank = first == 0 || rows[first - 1].trim().is_empty();
+    let mut options = false;
+    let mut bytes = 0;
+    for row in &rows[first..] {
+        bytes += row.len();
+        if bytes > MAX_BYTES || !safe(row) {
+            return None;
+        }
+        let row = row.trim_end();
+        if row.is_empty() {
+            blank = true;
+            continue;
+        }
+        if let Some(title) = row.strip_prefix("? ") {
+            if !blank || title.starts_with(' ') {
+                return None;
+            }
+            titles.push(title.to_owned());
+            options = false;
+        } else if row.starts_with("  • ") {
+            if !blank && !options {
+                return None;
+            }
+            options = true;
+        } else if blank {
+            return None;
+        } else if options {
+            row.strip_prefix("    ")?;
+        } else {
+            let next = row.strip_prefix("  ").filter(|s| !s.starts_with(' '))?;
+            let title = titles.last_mut()?;
+            title.push(' ');
+            title.push_str(next);
+        }
+        blank = false;
+    }
+    if titles.len() != count as usize {
+        return None;
+    }
+    match count {
+        1 => titles.pop(),
+        _ => Some(format!("{count} questions\n• {}", titles.join("\n• "))),
+    }
+}
+
 fn read_inner(
     provider: ProviderKind,
     lines: &[String],
@@ -909,14 +965,14 @@ fn read_inner(
             }
             return Some(q);
         }
-        if let Some(count) = codex_screen::queued_count(lines) {
+        if let Some((count, above)) = codex_screen::queued_input(lines) {
             let label = if count == 1 {
-                "1 question".to_owned()
+                "1 question waiting in Codex".to_owned()
             } else {
-                format!("{count} questions")
+                format!("{count} questions waiting in Codex")
             };
             return Some(Question {
-                original: format!("Queued follow-up inputs\n{label}"),
+                original: queued_titles(above, count).unwrap_or_else(|| label.clone()),
                 body: label,
                 private: Vec::new(),
                 control: Control::Reveal,
