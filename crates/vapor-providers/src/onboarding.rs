@@ -140,18 +140,26 @@ pub fn prepare_add(
             name,
         )
     {
-        // Two macOS logins can share a folder. An inferred path cannot
-        // decide between different addresses or rename the other login.
-        if inferred.is_some()
-            && saved
-                .last_email()
-                .or_else(|| address_in_name(&saved.label))
-                .is_some_and(|address| !address.eq_ignore_ascii_case(name))
-        {
-            return Err(Error::new(
-                WouldBlock,
-                "Another Claude login uses this folder. Check `vapor harness ls` and choose a login with --id.",
-            ));
+        if let Some(folder) = inferred {
+            // Claude Code can use two macOS logins for the default folder.
+            // If both are enrolled, a name like “Work” cannot tell them apart.
+            let conflict = match saved.last_email().or_else(|| address_in_name(&saved.label)) {
+                Some(address) => !address.eq_ignore_ascii_case(name),
+                None => home.is_some_and(|home| {
+                    crate::claude_auth::same_folder(Path::new(folder), &home.join(".claude"))
+                        && ledger.accounts().any(|row| {
+                            row.provider == ProviderKind::Claude
+                                && row.config_dir.as_deref().is_none_or(str::is_empty)
+                                && local(row)
+                        })
+                }),
+            };
+            if conflict {
+                return Err(Error::new(
+                    WouldBlock,
+                    "Another Claude login uses this folder. Check `vapor harness ls` and choose a login with --id.",
+                ));
+            }
         }
         return Ok(Addition::Existing(saved.clone()));
     }

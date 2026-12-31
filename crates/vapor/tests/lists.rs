@@ -281,32 +281,54 @@ fn a_claude_label_cannot_rename_the_other_login_by_inference() {
     let add = || add_by_email(home, format!("unix://{}/absent.sock", home.display()));
     let own = home.join(".claude");
     std::fs::create_dir(&own).unwrap();
-    std::fs::write(
-        home.join(".claude.json"),
-        r#"{"oauthAccount":{"emailAddress":"dev@example.org"}}"#,
-    )
-    .unwrap();
-    let old = add().args(["--id", "claude:old"]).output().unwrap();
-    assert!(old.status.success());
-    let other = add()
-        .args(["--id", "claude:other", "--label", "other@example.org"])
-        .arg("--config-dir")
-        .arg(&own)
-        .output()
-        .unwrap();
-    assert!(other.status.success());
+    let settings = r#"{"oauthAccount":{"emailAddress":"dev@example.org"}}"#;
+    std::fs::write(home.join(".claude.json"), settings).unwrap();
     let saved = stand_in::Home(home.into());
-    let before = saved.logins();
-    assert_eq!(before.len(), 2);
-    for args in [&[][..], &["--label", "Work"]] {
-        let out = add().args(args).output().unwrap();
-        assert!(!out.status.success(), "{out:?}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("--id"));
+    for (old, label) in [
+        ("dev@example.org", "other@example.org"),
+        ("dev@example.org (local)", "Work"),
+        ("Personal", "Work"),
+    ] {
+        let first = add()
+            .args(["--id", "claude:old", "--label", old])
+            .output()
+            .unwrap();
+        assert!(first.status.success());
+        let other = add()
+            .args(["--id", "claude:other", "--label", label])
+            .arg("--config-dir")
+            .arg(&own)
+            .output()
+            .unwrap();
+        assert!(other.status.success());
+        let before = saved.logins();
+        assert_eq!(before.len(), 2);
+        for args in [&["--label", "Home"][..], &[]] {
+            let out = add().args(args).output().unwrap();
+            assert!(!out.status.success(), "{old} / {label} {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("--id"));
+            assert_eq!(saved.logins(), before);
+        }
+        let explicit = add().arg("--config-dir").arg(&own).output().unwrap();
+        assert!(explicit.status.success());
+        assert!(String::from_utf8_lossy(&explicit.stdout).contains("claude:other"));
         assert_eq!(saved.logins(), before);
     }
-    let explicit = add().arg("--config-dir").arg(&own).output().unwrap();
-    assert!(explicit.status.success());
-    assert!(String::from_utf8_lossy(&explicit.stdout).contains("claude:other"));
+    // The old login provides no evidence about an independent, named folder.
+    let separate = home.join("separate");
+    std::fs::create_dir(&separate).unwrap();
+    std::fs::write(separate.join(".claude.json"), settings).unwrap();
+    let separate_add = || {
+        add()
+            .env("CLAUDE_CONFIG_DIR", &separate)
+            .args(["--label", "Studio"])
+            .output()
+            .unwrap()
+    };
+    assert!(separate_add().status.success());
+    let before = saved.logins();
+    assert_eq!(before.len(), 3);
+    assert!(separate_add().status.success());
     assert_eq!(saved.logins(), before);
 }
 
