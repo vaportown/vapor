@@ -77,9 +77,8 @@ impl Deferred {
         let source = &self.source;
         turn.user_prompt.clone_from(&source.user_prompt);
         turn.earlier_requests.clone_from(&source.earlier_requests);
-        let choices = turn.recent_turns.split_off(history_len);
-        turn.recent_turns.clone_from(&source.recent_turns);
-        turn.recent_turns.extend(choices);
+        turn.recent_turns.drain(..history_len);
+        request::restore_history(&source.recent_turns, &mut turn.recent_turns);
         // Do not use a delimiter that an answer can supply itself.
         let reply = std::mem::replace(
             &mut turn.assistant_response,

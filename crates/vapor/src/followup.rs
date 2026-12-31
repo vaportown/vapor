@@ -1247,13 +1247,7 @@ impl AutoFollowup {
             // A person can answer a form during the recap. Keep their
             // verified choices after the original context, without copying
             // progress or the recap itself into the review.
-            let replies = std::mem::take(&mut turn.recent_turns);
-            turn.recent_turns.clone_from(&source.recent_turns);
-            turn.recent_turns.extend(
-                replies.into_iter().filter(|t| {
-                    t.role == "user" && vapor_core::followup::is_question_reply(&t.text)
-                }),
-            );
+            request::restore_history(&source.recent_turns, &mut turn.recent_turns);
             turn.earlier_requests.clone_from(&source.earlier_requests);
             turn.user_prompt.clone_from(&source.user_prompt);
             turn.assistant_response
@@ -1606,6 +1600,7 @@ mod tests {
             "missing request",
             "open question",
             "new choice",
+            "retained choice",
             "choices too long",
             "over budget",
             "background",
@@ -1622,12 +1617,12 @@ mod tests {
                 user_prompt: (case != "missing request").then(|| "Check both builds.".into()),
                 assistant_response: "Builds passed.".into(),
                 earlier_requests: Vec::new(),
-                recent_turns: if case == "over budget" {
+                recent_turns: if matches!(case, "over budget" | "retained choice") {
                     vec![vapor_proto::PublicTurn {
                         role: "user".into(),
                         text: format!(
                             "<send_user_message_question_reply>{}</send_user_message_question_reply>",
-                            "?".repeat(6100)
+                            "?".repeat(if case == "over budget" { 6100 } else { 3100 })
                         ),
                     }]
                 } else {
@@ -1638,6 +1633,7 @@ mod tests {
             };
             let mut turn = sample_turn("summary", 12_000, Some(prompt), "Recapped.");
             match case {
+                "retained choice" => turn.recent_turns.clone_from(&source.recent_turns),
                 "new choice" | "choices too long" => turn.recent_turns.push(PublicTurn{
                     role:"user".into(),
                     text:format!("<send_user_message_question_reply>Skip smoke tests. {}</send_user_message_question_reply>",if case=="choices too long" {"?".repeat(6100)}else{String::new()})
@@ -1666,7 +1662,10 @@ mod tests {
             }
             frame.seen.now += Duration::from_millis(30);
             let action = tick(&mut af, frame);
-            if matches!(case, "done" | "needs person" | "new choice") {
+            if matches!(
+                case,
+                "done" | "needs person" | "new choice" | "retained choice"
+            ) {
                 let FollowupAction::StartJudge {
                     turn_id,
                     prompt,

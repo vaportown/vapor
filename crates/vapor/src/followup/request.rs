@@ -53,14 +53,48 @@ impl Request {
     }
 }
 
+fn is_choice(t: &PublicTurn) -> bool {
+    t.role == "user" && is_question_reply(&t.text)
+}
+
 fn choices(turn: &TurnSnapshot) -> impl Iterator<Item = PublicTurn> {
     turn.recent_turns
         .iter()
-        .filter(|t| t.role == "user" && is_question_reply(&t.text))
+        .filter(|t| is_choice(t))
         .map(|t| PublicTurn {
             role: t.role.clone(),
             text: redact_secrets(&t.text),
         })
+}
+
+// Claude can retain the entire form history. Other readers can retain
+// a suffix. Match only adjacent overlap, so A, B, A survives.
+fn overlap(saved: &[PublicTurn], current: &[PublicTurn]) -> usize {
+    // Keep the comparison bounded before a large recap reaches the review
+    // budget. An overlong original will fail that check in full.
+    const LIMIT: usize =
+        vapor_core::followup::MAX_CONTEXT_CHARS / "<send_user_message_question_reply>".len();
+    let prior: Vec<_> = saved
+        .iter()
+        .filter(|t| is_choice(t))
+        .take(LIMIT + 1)
+        .collect();
+    if prior.len() > LIMIT {
+        return 0;
+    }
+    let current: Vec<_> = current.iter().take(prior.len()).collect();
+    (1..=current.len())
+        .rev()
+        .find(|&n| prior.ends_with(&current[..n]))
+        .unwrap_or(0)
+}
+
+/// An inbox reply or a recap can add choices but not replace the history
+/// of the exchange being reviewed.
+pub(super) fn restore_history(saved: &[PublicTurn], received: &mut Vec<PublicTurn>) {
+    received.retain(is_choice);
+    let common = overlap(saved, received);
+    received.splice(..common, saved.iter().cloned());
 }
 
 impl Sent {
@@ -89,15 +123,10 @@ impl Sent {
         }
         self.reply = Some(turn.id.clone());
         turn.earlier_requests.clone_from(&self.request.instructions);
-        // Claude can retain the entire form history. Other readers can
-        // retain a suffix. Match only adjacent overlap, so A, B, A survives.
         let saved = &self.request.choices;
         let current: Vec<_> = choices(turn).take(saved.len()).collect();
-        let overlap = (1..=current.len())
-            .rev()
-            .find(|&n| saved.ends_with(&current[..n]))
-            .unwrap_or(0);
+        let common = overlap(saved, &current);
         turn.recent_turns
-            .splice(..0, saved[..saved.len() - overlap].iter().cloned());
+            .splice(..0, saved[..saved.len() - common].iter().cloned());
     }
 }

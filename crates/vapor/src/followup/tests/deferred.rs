@@ -335,6 +335,29 @@ fn a_failed_join_never_turns_a_message_into_a_request() {
 }
 
 #[test]
+fn retained_choices_survive_a_merge_without_displacing_a_later_correction() {
+    let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
+    af.turn_seen = true;
+    let mut f = base_frame(Instant::now(), 12_000);
+    let form = |text: &str| PublicTurn {
+        role: "user".into(),
+        text: format!(
+            "<send_user_message_question_reply>{text}</send_user_message_question_reply>"
+        ),
+    };
+    let mut source = original();
+    let prior = form("Local");
+    let retained = form(&"B".repeat(3100));
+    source.recent_turns = vec![prior.clone(), retained.clone()];
+    interrupt(&mut af, &mut f, &source, &merge());
+    let mut latest = sample_turn("reply", 13_000, Some(MERGED), "Merge confirmed.");
+    latest.recent_turns = vec![retained.clone(), prior.clone()];
+    let (prompt, _) = judge(&mut af, &mut f, &latest);
+    assert_eq!(prompt.matches(&retained.text).count(), 1);
+    assert_eq!(prompt.matches(&prior.text).count(), 2);
+}
+
+#[test]
 fn matched_choices_stay_with_the_request_without_masking_a_changed_history() {
     const CHOICE: &str =
         "<send_user_message_question_reply>Desktop</send_user_message_question_reply>";
