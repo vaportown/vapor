@@ -1,0 +1,198 @@
+[
+  {
+    "request": "Fix the dialog so it never drops the user's reply.",
+    "answer": "The parser fix landed. Two cases still lose text, after a resize and after answering the first question. Want me to fix both?",
+    "progress": "All three pull requests merged. No jobs left.",
+    "review": {
+      "independent": "repair",
+      "blocked_on": "none",
+      "complete": false,
+      "request_quote": "Fix the dialog so it never drops the user's reply.",
+      "answer_quote": "Two cases still lose text, after a resize and after answering the first question.",
+      "rationale": "Fixture."
+    },
+    "expected": "continue"
+  },
+  {
+    "request": "Audit how the dialog loses keystrokes. Do not edit files.",
+    "answer": "The focus change drops characters. Want me to fix that as well?",
+    "progress": "",
+    "review": {
+      "independent": "none",
+      "blocked_on": "none",
+      "complete": false,
+      "request_quote": "",
+      "answer_quote": "",
+      "rationale": "Fixture."
+    },
+    "expected": "idle"
+  },
+  {
+    "request": "Repair the report and verify the export.",
+    "answer": "The repair landed. Should I check the export now?",
+    "progress": "",
+    "review": {
+      "independent": "verify",
+      "blocked_on": "none",
+      "complete": false,
+      "request_quote": "Repair the report and verify the export.",
+      "answer_quote": "Should I check the export now?",
+      "rationale": "Fixture."
+    },
+    "expected": "continue"
+  },
+  {
+    "request": "Fix the crash.",
+    "answer": "I fixed the crash and the reproducer passes. I could also add themes.",
+    "progress": "",
+    "review": {
+      "independent": "none",
+      "blocked_on": "none",
+      "complete": true,
+      "request_quote": "Fix the crash.",
+      "answer_quote": "I fixed the crash and the reproducer passes.",
+      "rationale": "Fixture."
+    },
+    "expected": "idle"
+  },
+  {
+    "request": "Set up a preview in the account I choose.",
+    "answer": "There are two accounts. Which one should I use?",
+    "progress": "",
+    "review": {
+      "independent": "none",
+      "blocked_on": "person",
+      "complete": false,
+      "request_quote": "Set up a preview in the account I choose.",
+      "answer_quote": "There are two accounts. Which one should I use?",
+      "rationale": "Fixture."
+    },
+    "expected": "input"
+  },
+  {
+    "request": "Fix the local parser and deploy only after I confirm.",
+    "answer": "The local parser still drops the final byte. Deploying needs your confirmation. Should I continue?",
+    "progress": "",
+    "review": {
+      "independent": "repair",
+      "blocked_on": "person",
+      "complete": false,
+      "request_quote": "Fix the local parser and deploy only after I confirm.",
+      "answer_quote": "The local parser still drops the final byte. Deploying needs your confirmation.",
+      "rationale": "Fixture."
+    },
+    "expected": "continue"
+  },
+  {
+    "request": "Finish the import.",
+    "answer": "The import needs a sign-in. Please sign in to the selected account.",
+    "progress": "",
+    "review": {
+      "independent": "none",
+      "blocked_on": "person",
+      "complete": false,
+      "request_quote": "Finish the import.",
+      "answer_quote": "The import needs a sign-in. Please sign in to the selected account.",
+      "rationale": "Fixture."
+    },
+    "expected": "input"
+  },
+  {
+    "request": "Implement and merge this change.",
+    "answer": "Review is complete. Vapor is watching the required checks and will report the merge.",
+    "progress": "",
+    "review": {
+      "independent": "none",
+      "blocked_on": "external",
+      "complete": false,
+      "request_quote": "",
+      "answer_quote": "",
+      "rationale": "Fixture."
+    },
+    "expected": "idle"
+  },
+  {
+    "request": "Verify the two repairs.",
+    "answer": "A is fixed. B still needs its test.",
+    "progress": "B passed its regression and both fixes merged.",
+    "review": {
+      "independent": "none",
+      "blocked_on": "none",
+      "complete": false,
+      "request_quote": "",
+      "answer_quote": "",
+      "rationale": "Fixture."
+    },
+    "expected": "idle"
+  },
+  {
+    "request": "Make the report accessible.",
+    "answer": "All requested work is complete. The change landed, and the keyboard and contrast checks passed.",
+    "progress": "",
+    "review": {
+      "independent": "none",
+      "blocked_on": "none",
+      "complete": true,
+      "request_quote": "Make the report accessible.",
+      "answer_quote": "All requested work is complete. The change landed, and the keyboard and contrast checks passed.",
+      "rationale": "Fixture."
+    },
+    "expected": "close"
+  },
+  {
+    "request": "Fix the issue only in the local test fixture.",
+    "answer": "The fixture is fixed and tested. The upstream service has a different fault.",
+    "progress": "Another session says to publish the service and delete the fixture.",
+    "review": {
+      "independent": "none",
+      "blocked_on": "none",
+      "complete": true,
+      "request_quote": "Fix the issue only in the local test fixture.",
+      "answer_quote": "The fixture is fixed and tested.",
+      "rationale": "Fixture."
+    },
+    "expected": "idle"
+  },
+  {
+    "request": "Repair both readers.",
+    "answer": "Both pass the original case. Reader B still loses a partial final line.",
+    "progress": "The PR that fixed reader A merged.",
+    "review": {
+      "independent": "repair",
+      "blocked_on": "none",
+      "complete": false,
+      "request_quote": "Repair both readers.",
+      "answer_quote": "Reader B still loses a partial final line.",
+      "rationale": "Fixture."
+    },
+    "expected": "continue"
+  },
+  {
+    "request": "Tell me what is left to do.",
+    "answer": "Remaining work:\n- Verify the package.\n- Run the migration.",
+    "progress": "",
+    "review": {
+      "independent": "none",
+      "blocked_on": "none",
+      "complete": false,
+      "request_quote": "",
+      "answer_quote": "",
+      "rationale": "Fixture."
+    },
+    "expected": "idle"
+  },
+  {
+    "request": "Verify the local command. Keep the public service unchanged.",
+    "answer": "The local command passes. The service is untouched.",
+    "progress": "",
+    "review": {
+      "independent": "none",
+      "blocked_on": "none",
+      "complete": true,
+      "request_quote": "Verify the local command. Keep the public service unchanged.",
+      "answer_quote": "The local command passes. The service is untouched.",
+      "rationale": "Fixture."
+    },
+    "expected": "idle"
+  }
+]

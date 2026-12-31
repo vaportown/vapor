@@ -179,11 +179,23 @@ fn a_merge_keeps_the_unfinished_repairs_and_the_original_question() {
     assert_eq!(data["assistant_response"], reply);
     assert_eq!(data["progress"], ack);
     assert!(af.take_answer().is_none());
-    send(&tx, "Repair both cases of lost edits and test each one.");
-    assert!(matches!(
-        step(&mut af, &mut frame, &latest),
-        FollowupAction::Paste { .. }
-    ));
+    let review = vapor_core::followup::Assessment::parse(
+        &serde_json::json!({
+            "independent":"repair", "blocked_on":"none", "complete":false,
+            "request_quote":"the preview loses edits",
+            "answer_quote":"The field clears on focus.",
+            "rationale":"Two editor defects remain."
+        })
+        .to_string(),
+    )
+    .unwrap();
+    tx.send(Ok((review.resolve(&prompt).unwrap(), sample_judge())))
+        .unwrap();
+    let FollowupAction::Paste { line, .. } = step(&mut af, &mut frame, &latest) else {
+        panic!("the verified defects should resume");
+    };
+    assert!(line.starts_with(vapor_core::followup::FOLLOWUP_PREFIX));
+    assert!(!line.contains("Two editor defects") && !line.contains("merged"));
     frame.seen.at_empty_prompt = false;
     assert_eq!(step(&mut af, &mut frame, &latest), FollowupAction::Enter);
     assert_eq!(af.consecutive_sent(), 1);

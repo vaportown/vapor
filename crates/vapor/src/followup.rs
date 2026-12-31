@@ -20,6 +20,7 @@
 
 mod deferred;
 mod finished;
+mod revisions;
 pub(crate) use finished::FinishCheck;
 
 use std::collections::VecDeque;
@@ -30,7 +31,7 @@ use vapor_core::followup::{
     FollowupContext, FollowupTurn, FollowupVerdict, followup_prompt, format_followup_line,
     is_vapor_automated_prompt,
 };
-use vapor_proto::{ProviderKind, PublicTurn};
+use vapor_proto::{LiveActivity, ProviderKind, PublicTurn};
 use vapor_providers::completed_turn::{CompletedTurn, can_follow};
 use vapor_providers::judge::FollowupReviewResult;
 
@@ -119,6 +120,8 @@ impl TurnSnapshot {
 /// Terminal and policy observations for one supervision tick.
 #[derive(Clone, Copy)]
 pub(crate) struct FollowupFrame {
+    /// This generation includes a flushed Enter for a person's draft.
+    pub person_submit: bool,
     pub seen: Observed,
     pub policy: Policy,
     /// Counts the person's keys (`router.typing().generation`). A look at the pane, such as
@@ -236,11 +239,17 @@ pub(crate) struct AutoFollowup {
     client_started_ms: u64,
     consecutive: u8,
     evaluated: VecDeque<String>,
+    revisions: revisions::Revisions,
     last_followup_ms: Option<u64>,
     turn_seen: bool,
+    /// A confirmed draft submission can finish between frames. Until
+    /// the log catches up this is permission to read only.
+    submitted_at: Option<(u64, Instant)>,
     /// Only a verdict for the same turn can ask for input. The judge's words
     /// stay private, and this flag gives no authority to type.
     needs_input: Option<[u8; 32]>,
+    /// An idle explanation, never a question. No review text leaves the wrapper.
+    stopped: Option<([u8; 32], LiveActivity)>,
     answers: deferred::Answers,
     finished: finished::Finished,
     deferred: Option<Box<deferred::Deferred>>,
@@ -263,6 +272,7 @@ pub(crate) struct AutoFollowup {
 impl AutoFollowup {
     /// Vapor typed `line`, and it still needs its Enter.
     pub(crate) fn watch(&mut self, line: &str, selection_generation: u64) {
+        self.revisions.retire();
         self.finished.cancel();
         self.typed = Some(Typed {
             line: line.to_owned(),
@@ -309,9 +319,12 @@ impl AutoFollowup {
             client_started_ms,
             consecutive: 0,
             evaluated: VecDeque::new(),
+            revisions: revisions::Revisions::default(),
             last_followup_ms: None,
             turn_seen: false,
+            submitted_at: None,
             needs_input: None,
+            stopped: None,
             answers: deferred::Answers::default(),
             finished: finished::Finished::default(),
             deferred: None,
@@ -379,6 +392,13 @@ impl AutoFollowup {
         }
     }
 
+    // [sessions.live] Idle is not evidence of a successful review.
+    pub(crate) fn idle_detail(&self, now: Instant) -> Option<LiveActivity> {
+        self.turn_end(now)
+            .map(LiveActivity::TurnEnd)
+            .or_else(|| self.stopped.map(|(_, reason)| reason))
+    }
+
     /// What the screen can say while the client is at its prompt.
     pub(crate) fn turn_end(&self, now: Instant) -> Option<vapor_proto::home::TurnEnd> {
         use vapor_proto::home::TurnEnd;
@@ -421,6 +441,9 @@ impl AutoFollowup {
     /// requires a fresh turn on the new client, while preserving the consecutive follow-up
     /// cap and already-evaluated turn IDs.
     pub(crate) fn client_replaced(&mut self, client_started_ms: u64, selection_generation: u64) {
+        self.revisions.retire();
+        self.submitted_at = None;
+        self.stopped = None;
         self.finished.cancel();
         // The original prompt can fail before the next supervision tick. Anchor
         // intervention to the selection that actually admitted this replacement.
@@ -476,6 +499,9 @@ impl AutoFollowup {
     /// and advance the client launch floor so turns finished while Approve was disabled are
     /// never evaluated retroactively when Approve is re-enabled.
     pub(crate) fn policy_changed(&mut self, now_ms: u64) {
+        self.revisions.retire();
+        self.submitted_at = None;
+        self.stopped = None;
         self.finished.cancel();
         self.needs_input = None;
         self.deferred = None;
@@ -584,6 +610,9 @@ impl AutoFollowup {
         self.next_check = Some(due);
         let pending = self.pending_judge.as_ref().expect("review in flight");
         if self.retry.is_some() || pending.turn_id.starts_with("screen:") {
+            self.stopped = self
+                .review_evidence
+                .map(|key| (key, LiveActivity::ReviewUnavailable));
             self.clear_review();
         } else {
             self.retry = self
@@ -622,6 +651,7 @@ impl AutoFollowup {
         draft_shown: &mut dyn FnMut(&str) -> bool,
     ) -> FollowupAction {
         let FollowupFrame {
+            person_submit,
             seen,
             policy,
             selection_generation,
@@ -681,9 +711,19 @@ impl AutoFollowup {
 
         if person_intervened || (seen.working && self.deferred.is_none()) {
             self.needs_input = None;
+            self.revisions.retire();
+        }
+        if person_intervened || seen.working {
+            self.stopped = None;
         }
         if person_intervened {
             self.clear_review();
+            self.submitted_at = seen
+                .last_typed_ms
+                .filter(|at| {
+                    person_submit && idle_non_modal && !blocked && *at >= self.client_started_ms
+                })
+                .map(|at| (at, seen.now));
             if self.human_typed_idle {
                 self.turn_seen = false;
             }
@@ -707,6 +747,7 @@ impl AutoFollowup {
 
         // Track working transitions and confirm submitted follow-ups.
         if seen.working && !self.awaiting_receipt() {
+            self.submitted_at = None;
             self.turn_seen = true;
             self.idle_since = None;
             self.next_check = None;
@@ -992,7 +1033,12 @@ impl AutoFollowup {
         let recently_typed = seen
             .last_typed_ms
             .is_some_and(|at| seen.now_ms.saturating_sub(at) <= self.person_quiet_ms);
-        if !self.turn_seen
+        self.submitted_at.take_if(|(_, start)| {
+            blocked
+                || !idle_non_modal
+                || seen.now.saturating_duration_since(*start) >= Duration::from_secs(30)
+        });
+        if (!self.turn_seen && self.submitted_at.is_none())
             || self.retry.as_ref().is_some_and(|(_, due)| seen.now < *due)
             || blocked
             || !seen.at_empty_prompt
@@ -1031,7 +1077,27 @@ impl AutoFollowup {
                 turn
             }
         };
+        if let Some((sent, _)) = self.submitted_at {
+            // The transcript clock must distinguish this answer from the
+            // previous one. Never use screen text or a notification here.
+            if !self.verified(&turn)
+                || turn.at_ms <= sent
+                || self.is_evaluated(&turn.id)
+                || !turn.user_prompt.as_deref().is_some_and(|p| {
+                    !p.trim().is_empty()
+                        && !is_vapor_automated_prompt(p)
+                        && !vapor_core::followup::is_question_reply(p)
+                })
+            {
+                return FollowupAction::Nothing;
+            }
+            self.submitted_at = None;
+            self.turn_seen = true;
+            self.human_typed_idle = false;
+        }
         self.finished.observe(&turn);
+        self.stopped
+            .take_if(|(key, _)| turn.has_active_background || *key != turn.evidence());
         // A client can append to the same message without another busy frame.
         // A verified inbox reply has its own check in resume_message.
         if self.deferred.is_none()
@@ -1039,6 +1105,13 @@ impl AutoFollowup {
             && (turn.has_active_background || self.needs_input != Some(turn.evidence()))
         {
             self.needs_input = None;
+            // Withdraw the stale question before a new review. The next
+            // idle read must confirm any amendment to that same answer.
+            if self.verified(&turn) && self.revisions.can_review(&turn) {
+                self.observe_answer(&turn);
+                self.next_check = Some(seen.now + self.pace.idle_settle);
+                return FollowupAction::Nothing;
+            }
         }
         if let Some((expected, _)) = &self.retry
             && (turn.id != *expected
@@ -1063,7 +1136,9 @@ impl AutoFollowup {
             // the latter can bind the new turn to the exact handoff.
             return FollowupAction::Nothing;
         }
-        if self.is_evaluated(&turn.id) {
+        if self.is_evaluated(&turn.id)
+            && !(self.verified(&turn) && self.revisions.can_review(&turn))
+        {
             return FollowupAction::Nothing;
         }
         // Transcript evidence must be at least as new as this launch and
@@ -1082,6 +1157,9 @@ impl AutoFollowup {
         }
 
         if self.consecutive >= self.max_consecutive {
+            if self.verified(&turn) {
+                self.stopped = Some((turn.evidence(), LiveActivity::FollowupLimit));
+            }
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         }
@@ -1185,12 +1263,19 @@ impl AutoFollowup {
             auto_followups_so_far: self.consecutive,
             max_auto_followups: self.max_consecutive,
         }) else {
+            self.stopped = Some((evidence, LiveActivity::ReviewTooLong));
             self.clear_review();
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         };
         self.needs_input = None;
+        self.stopped = None;
         self.review_evidence = Some(evidence);
+        if self.deferred.is_none() && self.recap.is_none() && self.verified(&turn) {
+            self.revisions.observe(&turn);
+        } else {
+            self.revisions.retire();
+        }
         FollowupAction::StartJudge {
             turn_id: turn.id,
             prompt,
@@ -1214,6 +1299,7 @@ fn sample_judge() -> vapor_proto::ApprovalJudge {
 mod tests {
     mod deferred;
     mod finished;
+    mod revisions;
     use super::*;
     use vapor_core::approval::FloorFacts;
     use vapor_core::followup::followup_floor;
@@ -1261,6 +1347,7 @@ mod tests {
 
     fn base_frame(now: Instant, now_ms: u64) -> FollowupFrame {
         FollowupFrame {
+            person_submit: false,
             seen: Observed {
                 now,
                 now_ms,
@@ -1355,7 +1442,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             af.set_pending_judge(turn_id, selection_generation, policy, rx);
             assert_eq!(af.turn_end(frame.seen.now), Some(TurnEnd::Checking));
-            tracker.turn_end(af.turn_end(frame.seen.now));
+            tracker.idle_detail(af.idle_detail(frame.seen.now));
             assert!(matches!(tracker.poll(frame.seen.now, 12, false),
                Some(vapor_proto::PoolEvent::SessionStatus { activity: vapor_proto::SessionActivity::Idle,
                     attention: None, detail: Some(label), .. }) if label == TurnEnd::Checking.label()));
@@ -1381,7 +1468,7 @@ mod tests {
                 continue;
             }
             assert_eq!(af.turn_end(frame.seen.now), Some(TurnEnd::Input));
-            tracker.turn_end(af.turn_end(frame.seen.now));
+            tracker.idle_detail(af.idle_detail(frame.seen.now));
             // [queue.unsure] Expose the decision without a control that
             // could submit the judge's own words to the client.
             let held = fast_pace().needs_you_hold;
@@ -1407,7 +1494,7 @@ mod tests {
             }
             assert_eq!(tick(&mut af, frame, &turn), FollowupAction::Nothing);
             assert_eq!(af.turn_end(frame.seen.now), None, "{case}");
-            tracker.turn_end(af.turn_end(frame.seen.now));
+            tracker.idle_detail(af.idle_detail(frame.seen.now));
             assert!(matches!(
                 tracker.poll(frame.seen.now, 14, false),
                 Some(vapor_proto::PoolEvent::SessionStatus { detail: None, .. })

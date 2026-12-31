@@ -93,12 +93,12 @@ impl Deferred {
     }
 }
 
-/// A completed answer need only be inspected once, including when an inbox
-/// message interrupts the judge. Keep the ID and derived items on this host.
+/// A client can append to the same message. Remember the answer that
+/// produced the suggestions, without keeping the conversation text.
 #[derive(Default)]
 pub(super) struct Answers {
     pub(super) enabled: bool,
-    seen: VecDeque<String>,
+    seen: VecDeque<[u8; 32]>,
     next: Option<Answer>,
 }
 
@@ -165,11 +165,7 @@ impl AutoFollowup {
 
     // [work.request]
     pub(super) fn observe_answer(&mut self, turn: &TurnSnapshot) {
-        if !self.answers.enabled
-            || !self.verified(turn)
-            || self.answers.seen.contains(&turn.id)
-            || self.progress_only(turn)
-        {
+        if !self.answers.enabled || !self.verified(turn) || self.progress_only(turn) {
             return;
         }
         let Some(prompt) = turn.user_prompt.as_deref() else {
@@ -196,10 +192,19 @@ impl AutoFollowup {
                 })?
             });
         let Some(request) = request else { return };
+        let mut hash = Sha256::new();
+        for part in [turn.id.as_str(), request, turn.assistant_response.trim()] {
+            hash.update(part.len().to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        let revision = hash.finalize().into();
+        if self.answers.seen.contains(&revision) {
+            return;
+        }
         if self.answers.seen.len() >= MAX_REMEMBERED_TURNS {
             self.answers.seen.pop_front();
         }
-        self.answers.seen.push_back(turn.id.clone());
+        self.answers.seen.push_back(revision);
         self.answers.next = vapor_core::obligations::extract(request, &turn.assistant_response);
     }
 
@@ -215,6 +220,7 @@ impl AutoFollowup {
     /// The editor belongs to the inbox. Drop the verdict immediately, but
     /// keep the digest so only the same answer can wait for this message.
     pub(crate) fn yield_to_message(&mut self, message: &InboxMessage) {
+        self.revisions.retire();
         self.finished.cancel();
         if !Deferred::accepts(message) || self.recap.is_some() {
             self.deferred = None;

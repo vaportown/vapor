@@ -239,9 +239,15 @@ pub(super) struct HostInputQueue {
 
 impl HostInputQueue {
     /// Runs `source` on a thread of its own. It passes on each read, until that returns false.
-    pub(super) fn read_from(source: impl FnOnce(&dyn Fn(&[u8]) -> bool) + Send + 'static) -> Self {
+    pub(super) fn read_from(
+        below: crate::below::Rows,
+        source: impl FnOnce(&dyn Fn(&[u8]) -> bool) + Send + 'static,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel();
         let progress = Arc::<InputProgress>::default();
+        // A paste can start before the client or its first question appears.
+        // The rows need to see the opening marker to leave the rest with the client.
+        progress.share(below);
         let reads = Arc::clone(&progress);
         std::thread::spawn(move || source(&|bytes| reads.queue(bytes, &sender)));
         Self { progress, receiver }
@@ -395,7 +401,7 @@ impl TurnKeys {
         let mut keys = terminal_inputs(input)
             .filter_map(|(kind, part)| (kind == TerminalInput::Keys).then_some(part));
         let mut out = TurnKeysRead::default();
-        if self.side_question == SideQuestion::Open {
+        if self.side_question == SideQuestion::Open && !self.in_paste {
             // The client drops what comes in one read with the key that closes its panel.
             if keys.next().is_some_and(closes_side_question) {
                 self.side_question = SideQuestion::Closed;
@@ -425,7 +431,14 @@ impl TurnKeys {
                     self.in_paste = true;
                     self.line_dirty = true;
                 }
-                b"\x1b[201~" => self.in_paste = false,
+                b"\x1b[201~" => {
+                    self.in_paste = false;
+                    // A side question can take the keyboard during a paste.
+                    // Later keys in this read cannot submit the draft.
+                    if self.side_question == SideQuestion::Open {
+                        break;
+                    }
+                }
                 // Escape to interrupt a turn, and then `/new` or `/clear`, can arrive
                 // together.
                 [0x1b, b'/'] => {
@@ -573,19 +586,23 @@ impl InputRouter {
         }
     }
 
-    /// Whether the person has typed text or pasted lines since the last submitted turn.
-    pub(super) fn has_draft(&self) -> bool {
-        self.keys.lock().is_ok_and(|keys| keys.drafted) || self.input.counts().panel.holding()
+    /// A bracketed paste belongs to the person from the first marker. The body
+    /// can arrive after any quiet interval, while the editor looks empty.
+    fn input_free(&self, check_text: bool) -> bool {
+        self.keys
+            .lock()
+            .is_ok_and(|keys| !(keys.in_paste || check_text && keys.drafted))
+            && !self.input.counts().panel.holding()
     }
 
-    /// Antigravity leaves its live editor under the refusal. The client can
-    /// read keys before painting them, even a paste marker without its body.
+    pub(super) fn has_draft(&self) -> bool {
+        !self.input_free(true)
+    }
+
+    /// Antigravity leaves its live editor under the refusal. It can take
+    /// text before painting it. Other clients can take keys for the picker.
     pub(super) fn can_leave_limit(&self, provider: ProviderKind) -> bool {
-        provider != ProviderKind::Antigravity
-            || self
-                .keys
-                .lock()
-                .is_ok_and(|keys| !keys.drafted && !keys.in_paste)
+        self.input_free(provider == ProviderKind::Antigravity)
     }
 
     /// A read after which nothing else comes for a while.
@@ -781,6 +798,38 @@ mod tests {
         // Back in the client, a key is one again.
         router.forward(b"x");
         assert!(!typed.current() && router.has_draft());
+    }
+
+    // [queue.person-answers] The terminal can send the first read while the client starts.
+    #[test]
+    fn a_question_opened_at_startup_waits_for_a_paste_to_the_client() {
+        let rows = below::asking(Vec::new());
+        let queue = HostInputQueue::read_from(rows.clone(), |read| assert!(read(b"\x1b[200~")));
+        let start = queue.next().unwrap();
+        let router = InputRouter {
+            input: Arc::clone(&queue.progress),
+            ..router()
+        };
+        router.forward_observed(start);
+        assert!(router.has_draft());
+        rows.set(vapor_proto::below::Asks {
+            needs: vec![below::question("q", &["Yes", "No"])],
+            opened: Some("q".into()),
+            ..Default::default()
+        });
+        rows.draw();
+        let rest = b"first\rsecond\x1b[201~";
+        let input = router.input.observe(rest);
+        assert_eq!(input.bytes, rest);
+        router.forward_observed(input);
+        assert!(rows.here());
+        assert_eq!(router.enters(), 0);
+        assert!(router.has_draft());
+
+        router.forward(b"\x11");
+        rows.wait(below::PAUSE);
+        router.forward(b"\x15");
+        assert!(!router.has_draft());
     }
 
     #[test]
@@ -1067,7 +1116,7 @@ mod tests {
     #[test]
     fn an_escape_that_nothing_follows_is_a_key() {
         let written = Arc::new(Mutex::new(Vec::new()));
-        let queue = HostInputQueue::read_from(|read| assert!(read(b"\x1b")));
+        let queue = HostInputQueue::read_from(Rows::default(), |read| assert!(read(b"\x1b")));
         let router = InputRouter::with_input(
             Arc::new(Mutex::new(Box::new(Client(Arc::clone(&written))))),
             Arc::clone(&queue.progress),
@@ -1102,7 +1151,7 @@ mod tests {
             (vec![&b"\x1b[200~two\r\x1b"[..], b"[201~\r"], 1), // a paste
         ] {
             let sent = reads.clone();
-            let queue = HostInputQueue::read_from(move |read| {
+            let queue = HostInputQueue::read_from(Rows::default(), move |read| {
                 assert!(sent.iter().all(|bytes| read(bytes)));
             });
             let router = InputRouter {

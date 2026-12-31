@@ -2168,10 +2168,15 @@ impl LivePty {
             || !self.screen.drawn_since_resize()
             || offers_paid_usage(&self.screen)
             || (bytes != b"\x1b" && self.codex_model_offer())
-            || vapor_vt::client_dialog_lines(
-                to_vt_provider(self.provider),
-                &self.screen.visible_lines(),
-            ) == Some(vapor_vt::ClientDialog::Question)
+        {
+            return Ok(false);
+        }
+        // A complete echo behind a newly opened panel cannot authorize Enter.
+        let lines = self.screen.visible_lines();
+        if vapor_vt::client_dialog_lines(to_vt_provider(self.provider), &lines)
+            == Some(vapor_vt::ClientDialog::Question)
+            || (self.provider == ProviderKind::Claude
+                && self.screen.claude_panel_over_editor(&lines).is_some())
         {
             return Ok(false);
         }
@@ -3943,7 +3948,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
 
         let reader = self.paid.as_mut().and_then(|route| route.reader());
-        let host_in = HostInputQueue::read_from(move |pass_on| {
+        let rows = self.approval_control.below.clone();
+        let host_in = HostInputQueue::read_from(rows, move |pass_on| {
             if let Some(reader) = reader {
                 return reader.run(pass_on);
             }
@@ -3979,7 +3985,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         host_in: Option<mpsc::Receiver<Vec<u8>>>,
     ) -> Result<SessionOutcome, String> {
         let host_in = host_in.map(|rx| {
-            HostInputQueue::read_from(move |pass_on| {
+            HostInputQueue::read_from(self.approval_control.below.clone(), move |pass_on| {
                 while let Ok(bytes) = rx.recv()
                     && pass_on(&bytes)
                 {}
@@ -4398,7 +4404,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             .as_ref()
             .map(|input| Arc::clone(&input.progress))
             .unwrap_or_default();
-        progress.share(below.clone());
         let router = InputRouter::with_input(Arc::clone(&active.writer), progress);
         if let Some(queue) = host_in {
             let input = router.clone();
@@ -7393,6 +7398,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             && followup.before_message(
                                 message,
                                 FollowupFrame {
+                                    person_submit: false,
                                     seen,
                                     policy,
                                     selection_generation: router.typing().generation,
@@ -7401,11 +7407,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     screen_settled: current,
                                     screen_epoch: active.screen.screen_epoch(),
                                 },
-                                &mut || match failures.read_completed_turn(active.last_change) {
-                                    CompletedTurnRead::Found(turn) => TurnRead::Ready(turn.into()),
-                                    CompletedTurnRead::Pending => TurnRead::Pending,
-                                    _ => TurnRead::None,
-                                },
+                                &mut || failures.read_completed_turn(active.last_change).into(),
                             )
                         {
                             inbox.withheld();
@@ -7518,31 +7520,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 }
                 let screen_settled = active.editor_current();
                 let followup_typing = router.typing();
-                let mut read_turn = || match failures.read_completed_turn(active.last_change) {
-                    CompletedTurnRead::Found(turn) => TurnRead::Ready(turn.into()),
-                    CompletedTurnRead::Pending => TurnRead::Pending,
-                    CompletedTurnRead::NotCompleted => TurnRead::None,
-                    CompletedTurnRead::NoTranscript => {
-                        let raw_tail = active.screen.tail_text(100);
-                        let clean =
-                            vapor_providers::antigravity::sanitize_public_screen_tail(&raw_tail);
-                        let trimmed = clean.trim();
-                        if trimmed.is_empty() {
-                            return TurnRead::None;
-                        }
-                        TurnRead::Ready(TurnSnapshot {
-                            id: screen_turn_id(trimmed),
-                            at_ms: 0,
-                            earlier_requests: Vec::new(),
-                            user_prompt: None,
-                            assistant_response: trimmed.to_owned(),
-                            recent_turns: Vec::new(),
-                            from_screen_tail: true,
-                            has_active_background: false,
-                            has_pending_question: false,
-                        })
-                    }
-                };
+                let mut read_turn = || failures.read_completed_turn(active.last_change).into();
                 let mut check_floor = |prompt: &str| {
                     let branch = checked_out_branch(Path::new(&context.facts.cwd));
                     let floor_facts = vapor_core::approval::FloorFacts {
@@ -7555,6 +7533,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 let mut followup_draft_shown = |text: &str| draft_shown(text);
                 let frame = FollowupFrame {
+                    person_submit: followup_typing.generation != 0
+                        && router.input.submitted() == followup_typing.generation,
                     seen,
                     policy,
                     selection_generation: followup_typing.generation,
@@ -7864,7 +7844,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let checking_limit = screen_limit.is_some()
                 && writer_recheck
                     .is_some_and(|retry| retry.misses <= 6 && now_for_limit < retry.next);
-            tracker.turn_end(followup.turn_end(now));
+            tracker.idle_detail(followup.idle_detail(now));
             if let Some(event) = tracker.poll_with_network(
                 now,
                 now_secs(),
@@ -11105,10 +11085,11 @@ impl ScreenView {
                 pty.declinable.set(Some(declinable));
             }
         }
-        // The classic renderer can keep a panel above a prompt that looks ready. A
-        // "done" report ends the turn, but only closing the panel frees the editor.
+        // The panel takes the keyboard even when the editor underneath shows
+        // the expected draft. Only closing the panel frees the editor.
         if pty.provider == ProviderKind::Claude
-            && (view.at_empty_prompt || view.at_empty_working_composer)
+            && view.dialog.is_none()
+            && !view.asks()
             && let Some(panel) = pty.screen.claude_panel_over_editor(&lines)
         {
             return Self {
@@ -11720,17 +11701,16 @@ enum CompletedTurnRead {
     NoTranscript,
 }
 
-fn screen_turn_id(screen_tail: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut digest = Sha256::new();
-    digest.update(b"screen\0");
-    digest.update(screen_tail.as_bytes());
-    let mut id = String::from("screen:");
-    for byte in digest.finalize() {
-        use std::fmt::Write as _;
-        let _ = write!(&mut id, "{byte:02x}");
+/// [settings.now] A redraw cannot establish what the person requested.
+/// Keep waiting for the transcript, even if the editor looks ready.
+impl From<CompletedTurnRead> for TurnRead {
+    fn from(read: CompletedTurnRead) -> Self {
+        match read {
+            CompletedTurnRead::Found(turn) => Self::Ready(turn.into()),
+            CompletedTurnRead::Pending => Self::Pending,
+            CompletedTurnRead::NotCompleted | CompletedTurnRead::NoTranscript => Self::None,
+        }
     }
-    id
 }
 
 fn agy_brain_dir(account: &AccountRecord) -> Option<PathBuf> {

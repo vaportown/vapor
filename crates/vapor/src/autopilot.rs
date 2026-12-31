@@ -1490,13 +1490,13 @@ impl StatusTracker {
 
     /// Keep the editor idle for the person's reply. Report a decision separately
     /// so it cannot replace a live prompt or change input eligibility.
-    pub(crate) fn turn_end(&mut self, end: Option<vapor_proto::home::TurnEnd>) {
+    pub(crate) fn idle_detail(&mut self, detail: Option<LiveActivity>) {
         if let Some(base) = self
             .base
             .as_mut()
             .filter(|s| s.activity == SessionActivity::Idle)
         {
-            base.detail = end.map(LiveActivity::TurnEnd);
+            base.detail = detail;
         }
     }
 
