@@ -85,7 +85,6 @@ impl Assessment {
             source: String,
             user_prompt: Option<String>,
             earlier_requests: Vec<String>,
-            continued_request: Option<String>,
             assistant_response: String,
             progress: String,
         }
@@ -114,7 +113,6 @@ impl Assessment {
             .user_prompt
             .iter()
             .chain(&row.earlier_requests)
-            .chain(&row.continued_request)
             .any(|s| person(s) && cites(s, self.request_quote.trim()))
         {
             return Err(invalid);

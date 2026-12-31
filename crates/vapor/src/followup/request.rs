@@ -1,0 +1,93 @@
+// Copyright 2026 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+//! [settings.now] A client's recent history can hold only progress messages.
+//! Carry the reviewed request through an Enter we wrote and its exact reply.
+
+use super::*;
+use vapor_core::{followup::is_question_reply, secrets::redact_secrets};
+
+pub(super) struct Request {
+    before: String,
+    instructions: Vec<String>,
+    choices: Vec<PublicTurn>,
+}
+
+pub(super) struct Sent {
+    request: Box<Request>,
+    line: String,
+    at_ms: u64,
+    reply: Option<String>,
+}
+
+impl Request {
+    /// Only after the redacted exchange has fit the review budget.
+    pub(super) fn capture(turn: &TurnSnapshot) -> Option<Box<Self>> {
+        let instructions: Vec<_> = turn
+            .earlier_requests
+            .iter()
+            .chain(&turn.user_prompt)
+            .filter(|s| {
+                !s.trim().is_empty() && !is_vapor_automated_prompt(s) && !is_question_reply(s)
+            })
+            .map(|s| redact_secrets(s))
+            .collect();
+        if instructions.is_empty() {
+            return None;
+        }
+        let choices = turn
+            .recent_turns
+            .iter()
+            .filter(|t| t.role == "user" && is_question_reply(&t.text))
+            .map(|t| PublicTurn {
+                role: t.role.clone(),
+                text: redact_secrets(&t.text),
+            })
+            .collect();
+        Some(Box::new(Self {
+            before: turn.id.clone(),
+            instructions,
+            choices,
+        }))
+    }
+
+    pub(super) fn submitted(self: Box<Self>, line: String, at_ms: u64) -> Sent {
+        Sent {
+            request: self,
+            line,
+            at_ms,
+            reply: None,
+        }
+    }
+}
+
+impl Sent {
+    fn matches(&self, turn: &TurnSnapshot) -> bool {
+        turn.id != self.request.before
+            && self.reply.as_ref().is_none_or(|id| *id == turn.id)
+            && can_follow(turn.at_ms, self.at_ms)
+            && turn.user_prompt.as_deref() == Some(self.line.as_str())
+            && turn.earlier_requests.is_empty()
+            && !turn.from_screen_tail
+    }
+
+    pub(super) fn request_for_work(&self, turn: &TurnSnapshot) -> Option<&str> {
+        self.request
+            .instructions
+            .last()
+            .filter(|_| self.matches(turn))
+            .map(String::as_str)
+    }
+
+    /// Bind once per submission, including retries and amendments. Extend
+    /// only the review copy so the transcript digest stays reproducible.
+    pub(super) fn include(&mut self, turn: &mut TurnSnapshot) {
+        if !self.matches(turn) {
+            return;
+        }
+        self.reply = Some(turn.id.clone());
+        turn.earlier_requests.clone_from(&self.request.instructions);
+        turn.recent_turns
+            .splice(..0, self.request.choices.iter().cloned());
+    }
+}

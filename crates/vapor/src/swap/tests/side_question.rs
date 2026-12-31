@@ -411,7 +411,11 @@ fn a_classic_panel_blocks_enter_even_over_a_matching_draft() {
 // [queue.changed] A redraw cannot split one paste between the client and Vapor.
 #[test]
 fn an_open_paste_keeps_the_editor_until_its_end_marker_across_a_panel() {
-    for queued in [false, true] {
+    for (before, after) in [
+        (None, Some(after_turn(100, MODEL))),
+        (Some(after_turn(100, MODEL)), None),
+        (Some(panel("")), Some(after_turn(100, ASIDE))),
+    ] {
         let (mut client, _reader, written, _) = idle_handoff_client();
         let router = InputRouter::new(Arc::clone(&client.writer));
         let mut notice = renewal::SwitchNotice::new();
@@ -423,13 +427,13 @@ fn an_open_paste_keeps_the_editor_until_its_end_marker_across_a_panel() {
                 .classic_panel(&client, &view, &mut notice, &mut io::sink())
                 .unwrap();
         };
-        let mut marker = Some(router.input.observe(b"\x1b[200~"));
-        if !queued {
-            router.forward_observed(marker.take().unwrap());
+        let marker = router.input.observe(b"\x1b[200~");
+        if let Some(before) = before {
+            sync(&before);
         }
-        sync(&after_turn(100, MODEL));
-        if let Some(marker) = marker {
-            router.forward_observed(marker);
+        router.forward_observed(marker);
+        if let Some(after) = after {
+            sync(&after);
         }
         router.forward(b"first\rsecond");
         sync(&panel(""));
@@ -439,6 +443,31 @@ fn an_open_paste_keeps_the_editor_until_its_end_marker_across_a_panel() {
         sync(vapor_vt::samples::CLAUDE_IDLE);
         router.forward(b"\x15");
         assert!(!router.has_draft());
+    }
+}
+
+// [queue.unsure] A side question keeps its shortcuts out of the pasted words.
+#[test]
+fn a_split_paste_cannot_close_a_side_question_or_start_a_turn() {
+    let start = b"\x1b[200~";
+    let end = b"\x1b[201~";
+    for split in 1..start.len() {
+        let (client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        router.forward_observed(router.input.observe(&start[..split]));
+        router.set_side_question(true);
+        router.forward_observed(router.input.observe(&start[split..]));
+        assert!(router.has_draft());
+        router.forward(b"\x1b[201x");
+        router.forward(b"\r");
+        router.forward(b"/clear\r");
+        router.forward_observed(router.input.observe(&end[..split]));
+        assert!(router.has_draft());
+        router.forward_observed(router.input.observe(&end[split..]));
+        assert!(!router.has_draft());
+        assert_eq!(router.enters(), 0);
+        assert_eq!(router.conversation_resets(ProviderKind::Claude), 0);
+        assert_eq!(written.text(), "\x1b[200~\x1b[201x\r/clear\r\x1b[201~");
     }
 }
 

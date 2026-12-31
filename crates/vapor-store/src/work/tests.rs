@@ -998,6 +998,7 @@ fn answer_replay_keeps_a_blocker_and_the_owners_resolution_across_restart() {
     let dir = crate::TestDir::new("answer");
     let path = dir.join("store");
     let answer = vapor_proto::work::Answer {
+        source: None,
         items: vec![
             vapor_proto::work::Followup {
                 action: "Check the preview.".into(),
@@ -1039,6 +1040,162 @@ fn answer_replay_keeps_a_blocker_and_the_owners_resolution_across_restart() {
     assert_eq!(open.updated, 15);
     assert!(open.pending.is_none() && open.target.is_none() && open.until.is_none());
     assert!(open.key.starts_with("followup-"));
+}
+
+fn suggestion(source: u8, action: &str, wait: Option<&str>) -> vapor_proto::work::Answer {
+    vapor_proto::work::Answer {
+        source: Some([source; 16]),
+        items: vec![vapor_proto::work::Followup {
+            action: action.into(),
+            wait: wait.map(str::to_owned),
+        }],
+    }
+}
+
+// [work.request] A revised reply can add a condition to its own step.
+#[test]
+fn answer_revision_attaches_a_wait_once_and_survives_restart() {
+    let dir = crate::TestDir::new("answer-revision");
+    let path = dir.join("store");
+    let initial = suggestion(1, "Deploy the preview", None);
+    let revised = suggestion(1, "Deploy the preview", Some("after review."));
+    let db = VaporStore::open(&path, "local").unwrap();
+    assert!(db.work_followups("author", PROJECT, &initial, 10).unwrap());
+    let first = db.work_list(None).unwrap().remove(0);
+    drop(db);
+    let db = VaporStore::open(&path, "local").unwrap();
+    assert!(db.work_followups("author", PROJECT, &revised, 12).unwrap());
+    let mut expected = first.clone();
+    expected.wait = revised.items[0].wait.clone();
+    expected.revision += 1;
+    expected.updated = 12;
+    assert_eq!(db.work_list(None).unwrap(), std::slice::from_ref(&expected));
+    assert_eq!(
+        db.work_history(first.id, 2).unwrap(),
+        [Event {
+            revision: 2,
+            at: 12,
+            actor: "vapor".into(),
+            edit: Edit::Wait {
+                reason: "after review.".into(),
+                next: first.next.clone(),
+            },
+        }]
+    );
+    drop(db);
+    let db = VaporStore::open(&path, "local").unwrap();
+    let mut duplicate = revised.clone();
+    duplicate.source = Some([2; 16]);
+    let mut legacy = revised.clone();
+    legacy.source = None;
+    for answer in [
+        initial,
+        revised,
+        duplicate,
+        legacy,
+        suggestion(1, &first.next, Some("when ready.")),
+    ] {
+        assert!(!db.work_followups("author", PROJECT, &answer, 20).unwrap());
+    }
+    assert_eq!(db.work_list(None).unwrap(), [expected]);
+    let bindings = db
+        .lock()
+        .conn
+        .query(
+            "SELECT count(*) FROM _vapor_meta WHERE key GLOB 'work.*'",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(bindings[0].get_u64(0), 2);
+}
+
+// [work.request] The wait, its history, and retry identity commit together.
+#[test]
+fn answer_revision_can_retry_after_an_interrupted_write() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    let initial = suggestion(1, "Deploy", None);
+    let revised = suggestion(1, "Deploy", Some("after review."));
+    for author in ["author", "other"] {
+        assert!(db.work_followups(author, PROJECT, &initial, 10).unwrap());
+    }
+    let before = db.work_list(None).unwrap();
+    db.lock()
+        .conn
+        .exec_batch(
+            "CREATE TEMP TRIGGER interrupt BEFORE INSERT ON _vapor_meta
+         WHEN NEW.key GLOB 'work.wait.*' BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    assert!(db.work_followups("author", PROJECT, &revised, 11).is_err());
+    assert_eq!(db.work_list(None).unwrap(), before);
+    assert!(db.work_history(before[0].id, 2).unwrap().is_empty());
+    db.lock().conn.exec_batch("DROP TRIGGER interrupt").unwrap();
+    assert!(db.work_followups("author", PROJECT, &revised, 12).unwrap());
+    assert_eq!(db.work_get(before[1].id).unwrap(), before[1]);
+    assert_eq!(
+        db.work_get(before[0].id).unwrap().wait,
+        revised.items[0].wait
+    );
+}
+
+// [work.request] Neither an edit nor a cancellation can be undone by a late reply.
+#[test]
+fn answer_revision_respects_the_persons_edits_and_closed_items() {
+    for edit in [
+        Edit::Cancel,
+        Edit::Progress {
+            next: "Deploy".into(),
+        },
+    ] {
+        let db = VaporStore::open_in_memory("here").unwrap();
+        let initial = suggestion(1, "Deploy", None);
+        db.work_followups("author", PROJECT, &initial, 10).unwrap();
+        let first = db.work_list(None).unwrap().remove(0);
+        let changed = db
+            .work_change(first.id, 1, "person", &edit, 11, None, None, |r| {
+                r.cancelled = edit == Edit::Cancel;
+                Ok(())
+            })
+            .unwrap();
+        let revised = suggestion(1, "Deploy", Some("after review."));
+        assert!(!db.work_followups("author", PROJECT, &revised, 12).unwrap());
+        assert_eq!(db.work_get(first.id).unwrap(), changed);
+        assert_eq!(
+            db.work_list(None).unwrap().len(),
+            usize::from(changed.open())
+        );
+    }
+}
+
+// [work.request] A full list limits additions, not new conditions on a saved step.
+#[test]
+fn answer_revision_keeps_the_wait_at_capacity_and_does_not_touch_other_messages() {
+    let db = VaporStore::open_in_memory("here").unwrap();
+    let initial = suggestion(1, "Deploy", None);
+    db.work_followups("author", PROJECT, &initial, 10).unwrap();
+    let other = suggestion(2, "Deploy", None);
+    assert!(!db.work_followups("author", PROJECT, &other, 11).unwrap());
+    let wait = suggestion(2, "Deploy", Some("after review."));
+    assert!(db.work_followups("author", PROJECT, &wait, 12).unwrap());
+    // An older copy of the same answer cannot relax an initial wait.
+    assert!(!db.work_followups("author", PROJECT, &other, 12).unwrap());
+    for i in 0..10 {
+        let item = suggestion(1, &format!("Check {i}"), None);
+        db.work_followups("author", PROJECT, &item, 13).unwrap();
+    }
+    let mut before = db.work_list(None).unwrap();
+    assert_eq!(before.len(), 12);
+    assert_eq!(before[0].wait, None);
+    assert_eq!(before[1].wait.as_deref(), Some("after review."));
+    let mut revised = suggestion(1, "Extra", None);
+    revised
+        .items
+        .extend(suggestion(1, "Deploy", Some("after tests.")).items);
+    assert!(db.work_followups("author", PROJECT, &revised, 15).unwrap());
+    before[0].wait = Some("after tests.".into());
+    before[0].revision = 2;
+    before[0].updated = 15;
+    assert_eq!(db.work_list(None).unwrap(), before);
 }
 
 #[test]

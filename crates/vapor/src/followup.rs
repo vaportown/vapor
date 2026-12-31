@@ -20,6 +20,7 @@
 
 mod deferred;
 mod finished;
+mod request;
 mod revisions;
 pub(crate) use finished::FinishCheck;
 
@@ -120,8 +121,8 @@ impl TurnSnapshot {
 /// Terminal and policy observations for one supervision tick.
 #[derive(Clone, Copy)]
 pub(crate) struct FollowupFrame {
-    /// This generation includes a flushed Enter for a person's draft.
-    pub person_submit: bool,
+    /// Time of the flushed Enter paired with this key generation.
+    pub person_submit_ms: Option<u64>,
     pub seen: Observed,
     pub policy: Policy,
     /// Counts the person's keys (`router.typing().generation`). A look at the pane, such as
@@ -213,6 +214,7 @@ struct Typed {
 }
 
 struct PendingPaste {
+    request: Option<Box<request::Request>>,
     line: String,
     transcript: Option<[u8; 32]>,
     // Only a last-moment inbox claim, before the first byte, can return
@@ -240,6 +242,8 @@ pub(crate) struct AutoFollowup {
     consecutive: u8,
     evaluated: VecDeque<String>,
     revisions: revisions::Revisions,
+    review_request: Option<Box<request::Request>>,
+    sent_request: Option<request::Sent>,
     last_followup_ms: Option<u64>,
     turn_seen: bool,
     /// A confirmed draft submission can finish between frames. Until
@@ -320,6 +324,8 @@ impl AutoFollowup {
             consecutive: 0,
             evaluated: VecDeque::new(),
             revisions: revisions::Revisions::default(),
+            review_request: None,
+            sent_request: None,
             last_followup_ms: None,
             turn_seen: false,
             submitted_at: None,
@@ -441,6 +447,8 @@ impl AutoFollowup {
     /// requires a fresh turn on the new client, while preserving the consecutive follow-up
     /// cap and already-evaluated turn IDs.
     pub(crate) fn client_replaced(&mut self, client_started_ms: u64, selection_generation: u64) {
+        self.review_request = None;
+        self.sent_request = None;
         self.revisions.retire();
         self.submitted_at = None;
         self.stopped = None;
@@ -499,6 +507,8 @@ impl AutoFollowup {
     /// and advance the client launch floor so turns finished while Approve was disabled are
     /// never evaluated retroactively when Approve is re-enabled.
     pub(crate) fn policy_changed(&mut self, now_ms: u64) {
+        self.review_request = None;
+        self.sent_request = None;
         self.revisions.retire();
         self.submitted_at = None;
         self.stopped = None;
@@ -531,9 +541,15 @@ impl AutoFollowup {
                         until,
                         check_at,
                         again,
-                        ..
+                        sent_ms,
                     } = &mut paste.step
                     {
+                        if paste.enters == 1 {
+                            self.sent_request = paste
+                                .request
+                                .take()
+                                .map(|request| request.submitted(paste.line.clone(), *sent_ms));
+                        }
                         *check_at += elapsed;
                         *again += elapsed;
                         if let Some(until) = until {
@@ -588,6 +604,7 @@ impl AutoFollowup {
     }
 
     fn clear_review(&mut self) {
+        self.review_request = None;
         self.finished.cancel();
         self.deferred = None;
         self.review_evidence = None;
@@ -651,7 +668,7 @@ impl AutoFollowup {
         draft_shown: &mut dyn FnMut(&str) -> bool,
     ) -> FollowupAction {
         let FollowupFrame {
-            person_submit,
+            person_submit_ms,
             seen,
             policy,
             selection_generation,
@@ -690,7 +707,7 @@ impl AutoFollowup {
         let person_intervened = match self.last_selection_generation {
             None => {
                 self.last_selection_generation = Some(selection_generation);
-                false
+                person_submit_ms.is_some()
             }
             Some(prev) if prev != selection_generation => {
                 self.last_selection_generation = Some(selection_generation);
@@ -717,12 +734,10 @@ impl AutoFollowup {
             self.stopped = None;
         }
         if person_intervened {
+            self.sent_request = None;
             self.clear_review();
-            self.submitted_at = seen
-                .last_typed_ms
-                .filter(|at| {
-                    person_submit && idle_non_modal && !blocked && *at >= self.client_started_ms
-                })
+            self.submitted_at = person_submit_ms
+                .filter(|at| idle_non_modal && !blocked && *at >= self.client_started_ms)
                 .map(|at| (at, seen.now));
             if self.human_typed_idle {
                 self.turn_seen = false;
@@ -966,6 +981,7 @@ impl AutoFollowup {
             let reviewed = self.review_evidence;
             let transcript = (!latest.from_screen_tail).then_some(reviewed).flatten();
             let direct = self.recap.is_none() && self.deferred.is_none();
+            let request = self.review_request.take();
             let deferred = self.deferred.take();
             self.clear_review();
             self.next_check = Some(seen.now + self.pace.idle_recheck);
@@ -1002,6 +1018,7 @@ impl AutoFollowup {
             self.human_typed_idle = false;
             self.watch(&line, selection_generation);
             self.pending_paste = Some(PendingPaste {
+                request,
                 line: line.clone(),
                 transcript,
                 deferred,
@@ -1136,7 +1153,9 @@ impl AutoFollowup {
             // the latter can bind the new turn to the exact handoff.
             return FollowupAction::Nothing;
         }
-        if self.is_evaluated(&turn.id)
+        // An exact retry was verified above, including for an amended ID.
+        if self.retry.is_none()
+            && self.is_evaluated(&turn.id)
             && !(self.verified(&turn) && self.revisions.can_review(&turn))
         {
             return FollowupAction::Nothing;
@@ -1242,6 +1261,18 @@ impl AutoFollowup {
             self.remember_evaluated(turn.id);
             return FollowupAction::Nothing;
         }
+        // Retain the original turn for the revision key. An automatic
+        // request can acquire context only from its matching submission.
+        if self.deferred.is_none() && self.recap.is_none() && self.verified(&turn) {
+            self.revisions.observe(&turn);
+        } else {
+            self.revisions.retire();
+        }
+        if self.deferred.is_none()
+            && let Some(sent) = &mut self.sent_request
+        {
+            sent.include(&mut turn);
+        }
         let recent: Vec<FollowupTurn<'_>> = turn
             .recent_turns
             .iter()
@@ -1271,11 +1302,7 @@ impl AutoFollowup {
         self.needs_input = None;
         self.stopped = None;
         self.review_evidence = Some(evidence);
-        if self.deferred.is_none() && self.recap.is_none() && self.verified(&turn) {
-            self.revisions.observe(&turn);
-        } else {
-            self.revisions.retire();
-        }
+        self.review_request = request::Request::capture(&turn);
         FollowupAction::StartJudge {
             turn_id: turn.id,
             prompt,
@@ -1347,7 +1374,7 @@ mod tests {
 
     fn base_frame(now: Instant, now_ms: u64) -> FollowupFrame {
         FollowupFrame {
-            person_submit: false,
+            person_submit_ms: None,
             seen: Observed {
                 now,
                 now_ms,

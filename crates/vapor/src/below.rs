@@ -18,7 +18,8 @@ use vapor_proto::below::Asks;
 use vapor_proto::home::{HomeReply, HomeRequest};
 use vapor_vt::{TerminalInput, terminal_inputs};
 
-/// The end of a paste that hasn't come after this much silence never comes.
+/// After this much silence Ctrl+Q can focus the question during a client paste.
+/// A paste into the card itself settles after the same pause.
 const PASTE: u64 = 10_000;
 /// Somebody who came for a question and didn't get it for so long does something else.
 const CAME: u64 = 10_000;
@@ -305,11 +306,27 @@ impl Rows {
         let alone = alone || read == ESCAPE;
         let ms = self.ms();
         let mut state = self.state();
+        // Only a separate Ctrl+Q after a pause can take the keyboard from a
+        // stalled paste. The client keeps its end marker even then.
+        if state.paste.is_some_and(|at| ms > at + PASTE)
+            && !state.card.here()
+            && state.card.height() > 0
+            && read_key(read) == Some(CHORD)
+            && terminal_inputs(read)
+                .flat_map(|(_, part)| pieces(part))
+                .nth(1)
+                .is_none()
+        {
+            state.card.take(None, ms);
+            state.version += 1;
+            return Vec::new();
+        }
         let (mut inputs, mut rest) = (Vec::new(), Vec::with_capacity(read.len()));
         let mut changed = false;
         for (kind, part) in terminal_inputs(read) {
             let to_card = state.parser.pasting();
-            if !to_card && (half || kind == TerminalInput::Report || state.pastes(ms)) {
+            let to_client = state.paste.is_some() && (!state.card.here() || part == PASTE_END);
+            if !to_card && (half || kind == TerminalInput::Report || to_client) {
                 state.passes(part, ms);
                 rest.extend_from_slice(part);
             } else if !to_card && kind == TerminalInput::Pointer {
@@ -335,15 +352,9 @@ impl State {
         self.card.listens(ms) || self.parser.pasting() || self.button == Some(Side::Card)
     }
 
-    /// Whether a paste to the client goes on.
-    fn pastes(&mut self, ms: u64) -> bool {
-        self.paste.take_if(|at| ms > *at + PASTE);
-        self.paste.is_some()
-    }
-
     /// Turns to the question that somebody came for. Says whether anything can look different.
     fn open(&mut self, ms: u64) -> bool {
-        if self.card.height() == 0 || self.pastes(ms) {
+        if self.card.height() == 0 || self.paste.is_some() {
             return false;
         }
         let came = self.came.take().filter(|(_, at)| ms <= *at + CAME);
@@ -374,7 +385,7 @@ impl State {
         rest: &mut Vec<u8>,
     ) {
         let pasting = self.parser.pasting();
-        if pasting || self.card.here() && !self.pastes(ms) {
+        if pasting || self.card.here() {
             self.fed = ms;
             self.parser.feed(piece, inputs);
             // Pasted text can hold an Escape and go on. Only the key stops a paste.
@@ -392,7 +403,7 @@ impl State {
             // Half a letter came before the question went away.
             self.parser = Parser::default();
         }
-        if !self.pastes(ms) {
+        if self.paste.is_none() {
             if piece == PASTE_START && self.card.drops_paste(ms) {
                 self.fed = ms;
                 return self.parser.feed(piece, inputs);

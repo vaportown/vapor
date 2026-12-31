@@ -7398,7 +7398,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             && followup.before_message(
                                 message,
                                 FollowupFrame {
-                                    person_submit: false,
+                                    person_submit_ms: None,
                                     seen,
                                     policy,
                                     selection_generation: router.typing().generation,
@@ -7519,7 +7519,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     }
                 }
                 let screen_settled = active.editor_current();
-                let followup_typing = router.typing();
+                let (followup_typing, person_submit_ms) = router.typing_with_submit();
                 let mut read_turn = || failures.read_completed_turn(active.last_change).into();
                 let mut check_floor = |prompt: &str| {
                     let branch = checked_out_branch(Path::new(&context.facts.cwd));
@@ -7533,8 +7533,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 };
                 let mut followup_draft_shown = |text: &str| draft_shown(text);
                 let frame = FollowupFrame {
-                    person_submit: followup_typing.generation != 0
-                        && router.input.submitted() == followup_typing.generation,
+                    person_submit_ms,
                     seen,
                     policy,
                     selection_generation: followup_typing.generation,

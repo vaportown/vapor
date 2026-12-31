@@ -39,6 +39,38 @@ fn original() -> TurnSnapshot {
     sample_turn("source", 11_000, Some(REQUEST), ANSWER)
 }
 
+// [settings.now] Inbox receipts can outlast the client's short history.
+#[test]
+fn inbox_during_a_continuation_preserves_the_bound_request() {
+    let mut af = AutoFollowup::new(true, 5, 10_000, fast_pace());
+    let mut f = base_frame(Instant::now(), 12_000);
+    let line = "Vapor follow-up: Verify the cleanup.";
+    af.sent_request = Some(
+        request::Request::capture(&original())
+            .unwrap()
+            .submitted(line.into(), 11_200),
+    );
+    af.turn_seen = true;
+    let answer = sample_turn(
+        "step",
+        11_500,
+        Some(line),
+        "The cleanup needs another check.",
+    );
+    let message = sibling();
+    interrupt(&mut af, &mut f, &answer, &message);
+    let ack = sample_turn("sibling", 13_000, Some(&message.text), "No conflicts.");
+    f.seen.now_ms = 14_000;
+    interrupt(&mut af, &mut f, &ack, &merge());
+    let latest = sample_turn("merge", 15_000, Some(MERGED), "Merged.");
+    let (prompt, _) = judge(&mut af, &mut f, &latest);
+    let data: serde_json::Value =
+        serde_json::from_str(prompt.split_once("\nDATA:\n").unwrap().1).unwrap();
+    assert_eq!(data["earlier_requests"], serde_json::json!([REQUEST]));
+    assert_eq!(data["user_prompt"], line);
+    assert_eq!(data["progress"], "No conflicts.\n\nMerged.");
+}
+
 pub(super) fn step(
     af: &mut AutoFollowup,
     frame: &mut FollowupFrame,

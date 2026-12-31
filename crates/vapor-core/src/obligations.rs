@@ -394,7 +394,10 @@ pub fn extract(request: &str, response: &str) -> Option<Answer> {
             }
         }
     }
-    let answer = Answer { items };
+    let answer = Answer {
+        source: None,
+        items,
+    };
     valid(&answer).then_some(answer)
 }
 

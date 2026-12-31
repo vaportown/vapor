@@ -180,16 +180,19 @@ impl AutoFollowup {
             .chain(turn.earlier_requests.iter().rev().map(String::as_str))
             .find(person)
             .or_else(|| {
-                (prompt.starts_with(vapor_core::followup::FOLLOWUP_PREFIX)
-                    || prompt.starts_with(vapor_providers::interrupted::CONTINUE_PROMPT))
-                .then(|| {
-                    turn.recent_turns
-                        .iter()
-                        .rev()
-                        .filter(|t| t.role == "user")
-                        .map(|t| t.text.as_str())
-                        .find(person)
-                })?
+                if prompt.starts_with(vapor_core::followup::FOLLOWUP_PREFIX) {
+                    return self.sent_request.as_ref()?.request_for_work(turn);
+                }
+                prompt
+                    .starts_with(vapor_providers::interrupted::CONTINUE_PROMPT)
+                    .then(|| {
+                        turn.recent_turns
+                            .iter()
+                            .rev()
+                            .filter(|t| t.role == "user")
+                            .map(|t| t.text.as_str())
+                            .find(person)
+                    })?
             });
         let Some(request) = request else { return };
         let mut hash = Sha256::new();
@@ -206,6 +209,11 @@ impl AutoFollowup {
         }
         self.answers.seen.push_back(revision);
         self.answers.next = vapor_core::obligations::extract(request, &turn.assistant_response);
+        if let Some(answer) = &mut self.answers.next {
+            let mut key = [0; 16];
+            key.copy_from_slice(&Sha256::digest(turn.id.as_bytes())[..16]);
+            answer.source = Some(key);
+        }
     }
 
     pub(super) fn verified(&self, turn: &TurnSnapshot) -> bool {
@@ -348,6 +356,11 @@ impl AutoFollowup {
                 > vapor_core::followup::MAX_REVIEW_CHARS
         {
             return false;
+        }
+        // Once the inbox takes the editor, later receipts have their own
+        // identity. Bind any preceding automatic request before that happens.
+        if let Some(sent) = &mut self.sent_request {
+            sent.include(&mut turn);
         }
         self.remember_progress(&message.text);
         self.deferred = Some(Box::new(Deferred {

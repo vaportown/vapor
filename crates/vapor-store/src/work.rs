@@ -195,6 +195,57 @@ fn open_work(conn: &SqliteConn) -> Result<Vec<Record>, String> {
     open_rows(conn, None)?.iter().map(record).collect()
 }
 
+fn followup_digest(value: &impl serde::Serialize) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+// Keep message identity out of the public key and history. One local
+// binding belongs to the answer that created the record. Only attaching
+// its first wait can add another, for retries of that exact suggestion.
+fn bind_followup(conn: &SqliteConn, binding: &str, key: &str) -> Result<(), String> {
+    conn.execute_cached(
+        "INSERT OR IGNORE INTO _vapor_meta(key,value) VALUES(?1,?2)",
+        &[binding.into(), key.into()],
+    )?;
+    Ok(())
+}
+
+fn save_edit(
+    conn: &SqliteConn,
+    id: u64,
+    current: &Record,
+    actor: &str,
+    edit: &Edit,
+    effect_key: Option<String>,
+) -> Result<(), String> {
+    let state = serde_json::to_string(current).map_err(|e| e.to_string())?;
+    let action = serde_json::to_string(edit).map_err(|e| e.to_string())?;
+    conn.execute_cached(
+        "UPDATE work_records SET owner=?2,open=?3,state=?4 WHERE id=?1",
+        &[
+            id.into(),
+            current.owner.key().into(),
+            current.open().into(),
+            state.into(),
+        ],
+    )?;
+    conn.execute_cached(
+        "INSERT INTO work_events(work,revision,at,actor,edit,effect_key)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        &[
+            id.into(),
+            current.revision.into(),
+            current.updated.into(),
+            actor.into(),
+            action.into(),
+            effect_key.into(),
+        ],
+    )?;
+    Ok(())
+}
+
 impl VaporStore {
     /// [sessions.open] A monitor ending, a green check, or a task going idle
     /// cannot release another wait. Read all owners from one committed snapshot.
@@ -406,24 +457,64 @@ impl VaporStore {
         answer: &vapor_proto::work::Answer,
         now: u64,
     ) -> Result<bool, String> {
-        use sha2::{Digest, Sha256};
         let owner = Subject::Session(session.to_owned());
         self.write_tx(|conn| {
-            let open = open_work(conn)?;
+            let mut open = open_work(conn)?;
             let ours = open
                 .iter()
                 .filter(|r| r.origin == owner && r.key.starts_with("followup-"))
                 .count();
-            let room = 12_usize
+            let mut room = 12_usize
                 .saturating_sub(ours)
                 .min(96_usize.saturating_sub(open.len()));
-            let mut added = 0;
+            let mut changed = false;
             for item in &answer.items {
-                if added == room {
-                    break;
+                let source = answer
+                    .source
+                    .map(|id| {
+                        followup_digest(&(session, project, id, &item.action))
+                            .map(|hash| format!("work.source.{hash}"))
+                    })
+                    .transpose()?;
+                let alias = format!("work.wait.{}", followup_digest(&(session, project, item))?);
+                let known = conn.query_cached(
+                    "SELECT key,value FROM _vapor_meta WHERE key IN (?1,?2)",
+                    &[source.clone().into(), alias.as_str().into()],
+                )?;
+                if !known.is_empty() {
+                    // A retry, edit, transfer, or closure keeps the original key
+                    // reserved. Only the originating message may add a wait.
+                    if let Some(reason) = &item.wait
+                        && let Some(bound) = known
+                            .iter()
+                            .find(|row| Some(row.text(0)) == source.as_deref())
+                        && let Some(current) = open
+                            .iter_mut()
+                            .find(|r| r.origin == owner && r.key == bound.text(1))
+                        && current.open()
+                        && current.revision == 1
+                        && current.wait.is_none()
+                        && current.project == project
+                        && current.owner == owner
+                        && current.next == item.action
+                    {
+                        let edit = Edit::Wait {
+                            reason: reason.clone(),
+                            next: current.next.clone(),
+                        };
+                        current.wait = Some(reason.clone());
+                        current.revision += 1;
+                        current.updated = now.max(current.updated);
+                        save_edit(conn, current.id, current, "vapor", &edit, None)?;
+                        bind_followup(conn, &alias, &current.key)?;
+                        changed = true;
+                    }
+                    continue;
                 }
-                let encoded = serde_json::to_vec(item).map_err(|e| e.to_string())?;
-                let digest = format!("{:x}", Sha256::digest(encoded));
+                if room == 0 {
+                    continue;
+                }
+                let digest = followup_digest(item)?;
                 // Keep each part below the threshold for an opaque private
                 // value so the normal Work key and snapshot checks apply.
                 let key = format!(
@@ -447,10 +538,15 @@ impl VaporStore {
                     item.wait.as_deref(),
                 )?;
                 if record.open() && !open.iter().any(|r| r.id == record.id) {
-                    added += 1;
+                    if let Some(source) = source {
+                        bind_followup(conn, &source, &record.key)?;
+                    }
+                    open.push(record);
+                    room -= 1;
+                    changed = true;
                 }
             }
-            Ok(added > 0)
+            Ok(changed)
         })
     }
 
@@ -673,29 +769,7 @@ impl VaporStore {
             }
             current.revision = new as u64;
             current.updated = at;
-            let state = serde_json::to_string(&current).map_err(|e| e.to_string())?;
-            let action = serde_json::to_string(edit).map_err(|e| e.to_string())?;
-            conn.execute_cached(
-                "UPDATE work_records SET owner=?2,open=?3,state=?4 WHERE id=?1",
-                &[
-                    id.into(),
-                    current.owner.key().into(),
-                    current.open().into(),
-                    state.into(),
-                ],
-            )?;
-            conn.execute_cached(
-                "INSERT INTO work_events(work,revision,at,actor,edit,effect_key)
-                 VALUES(?1,?2,?3,?4,?5,?6)",
-                &[
-                    id.into(),
-                    new.into(),
-                    at.into(),
-                    actor.into(),
-                    action.into(),
-                    effect_key.into(),
-                ],
-            )?;
+            save_edit(conn, id, &current, actor, edit, effect_key)?;
             delivery::record(conn, &current, edit, recipient, at)?;
             notice::changed(conn, &self.device.host, &current, edit, at)?;
             if !current.open() || current.owner != owner {

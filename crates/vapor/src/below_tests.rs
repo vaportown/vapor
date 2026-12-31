@@ -391,12 +391,18 @@ fn an_escape_in_pasted_text_never_turns_the_rest_into_keys() {
 
 #[test]
 fn a_paste_without_an_end_does_not_keep_the_keys_forever() {
-    // One for the client.
-    let rows = folders();
-    assert_eq!(rows.read(b"\x1b[200~one"), "\x1b[200~one");
-    rows.wait(PASTE + 1);
-    assert_eq!(rows.read(b"\x11"), "");
-    assert!(rows.here());
+    // After a pause, only a separate Ctrl+Q turns to the question.
+    for chord in CHORDS {
+        let rows = folders();
+        assert_eq!(rows.read(b"\x1b[200~one"), "\x1b[200~one");
+        rows.wait(PASTE + 1);
+        let body = [chord, b"two\r"].concat();
+        assert_eq!(rows.read(&body).as_bytes(), body);
+        assert!(!rows.here());
+        rows.wait(PASTE + 1);
+        assert_eq!(rows.read(chord), "");
+        assert!(rows.here());
+    }
     // One for the question, which goes on without another key.
     let rows = folders();
     assert_eq!(rows.read(b"\x11\x1b[200~one"), "");

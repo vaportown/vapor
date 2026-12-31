@@ -24,6 +24,186 @@ fn changed(original: &TurnSnapshot) -> TurnSnapshot {
     turn
 }
 
+#[test]
+fn the_first_frame_can_already_contain_a_submitted_answer() {
+    let (mut af, mut f, prior) = idle();
+    af.turn_seen = false;
+    f.selection_generation = 1;
+    f.person_submit_ms = Some(11_500);
+    f.seen.last_typed_ms = None;
+    let mut next = changed(&prior);
+    next.at_ms = 11_510;
+    review(&mut af, &mut f, &next);
+}
+
+#[test]
+fn a_lost_review_of_an_amendment_has_its_own_bounded_retry() {
+    let (mut af, mut f, first) = idle();
+    let (_, tx) = judge(&mut af, &mut f, &first);
+    tx.send(Ok((
+        FollowupVerdict::Done {
+            rationale: "Done.".into(),
+        },
+        sample_judge(),
+    )))
+    .unwrap();
+    step(&mut af, &mut f, &first);
+    let next = changed(&first);
+    drop(review(&mut af, &mut f, &next));
+    assert_eq!(step(&mut af, &mut f, &next), FollowupAction::Nothing);
+    drop(review(&mut af, &mut f, &next));
+    assert_eq!(step(&mut af, &mut f, &next), FollowupAction::Nothing);
+    assert_eq!(
+        af.idle_detail(f.seen.now),
+        Some(LiveActivity::ReviewUnavailable)
+    );
+    for _ in 0..6 {
+        assert_eq!(step(&mut af, &mut f, &next), FollowupAction::Nothing);
+    }
+}
+
+#[test]
+fn the_verified_request_outlives_short_history_only_on_its_own_submissions() {
+    let (mut af, mut f, mut turn) = idle();
+    af.max_consecutive = 5;
+    let restriction = "Do not publish anything.";
+    turn.earlier_requests.push(restriction.into());
+    let choice =
+        "<send_user_message_question_reply>Only test locally.</send_user_message_question_reply>";
+    turn.recent_turns.push(PublicTurn {
+        role: "user".into(),
+        text: choice.into(),
+    });
+    for n in 0..4 {
+        let (prompt, tx) = judge(&mut af, &mut f, &turn);
+        let data: serde_json::Value =
+            serde_json::from_str(prompt.split_once("\nDATA:\n").unwrap().1).unwrap();
+        assert!(
+            prompt.contains("Fix the archive.")
+                && prompt.contains(restriction)
+                && prompt.contains(choice),
+            "lost the request at {n}"
+        );
+        let verdict = vapor_core::followup::Assessment::parse(
+            &serde_json::json!({
+                "independent":"verify", "blocked_on":"none","complete":false,
+                "request_quote":"Fix the archive.", "answer_quote":"The archive opens.",
+                "rationale":"Check the next format."
+            })
+            .to_string(),
+        )
+        .unwrap()
+        .resolve(&prompt)
+        .unwrap();
+        assert!(matches!(verdict, FollowupVerdict::Followup { .. }));
+        assert_eq!(data["user_prompt"], turn.user_prompt.clone().unwrap());
+        tx.send(Ok((verdict, sample_judge()))).unwrap();
+        let FollowupAction::Paste { line, .. } = step(&mut af, &mut f, &turn) else {
+            panic!("no follow-up")
+        };
+        af.written(Some(Ok(true)), Duration::ZERO);
+        f.seen.at_empty_prompt = false;
+        if n == 0 {
+            assert_eq!(step(&mut af, &mut f, &turn), FollowupAction::Enter);
+            af.written(Some(Ok(false)), Duration::ZERO);
+            assert!(af.sent_request.is_none());
+        }
+        assert_eq!(step(&mut af, &mut f, &turn), FollowupAction::Enter);
+        af.written(Some(Ok(true)), Duration::ZERO);
+        f.seen.working = true;
+        assert_eq!(step(&mut af, &mut f, &turn), FollowupAction::Nothing);
+        f.seen.working = false;
+        f.seen.at_empty_prompt = true;
+        turn = sample_turn(
+            &format!("reply-{n}"),
+            f.seen.now_ms,
+            Some(&line),
+            "The archive opens. Another format remains.",
+        );
+        turn.recent_turns = (0..4)
+            .map(|i| PublicTurn {
+                role: "assistant".into(),
+                text: format!("Progress {i}."),
+            })
+            .collect();
+    }
+}
+
+#[test]
+fn only_the_matching_reply_can_inherit_a_request() {
+    let (mut af, mut f, first) = idle();
+    let line = "Vapor follow-up: Finish the check.";
+    let mut sent = request::Request::capture(&first)
+        .unwrap()
+        .submitted(line.into(), 12_010);
+    let reply = sample_turn("ack", 12_011, Some(line), "Done.");
+    for case in ["before", "earlier", "different line", "steering", "screen"] {
+        let mut wrong = reply.clone();
+        match case {
+            "before" => wrong.id.clone_from(&first.id),
+            "earlier" => wrong.at_ms = 12_005,
+            "different line" => wrong.user_prompt = Some("Vapor follow-up: Different.".into()),
+            "steering" => wrong.earlier_requests.push("Stop here.".into()),
+            "screen" => wrong.from_screen_tail = true,
+            _ => unreachable!(),
+        }
+        let prior = wrong.clone();
+        sent.include(&mut wrong);
+        assert_eq!(wrong, prior);
+    }
+    let mut matching = reply.clone();
+    sent.include(&mut matching);
+    assert_eq!(matching.earlier_requests, ["Fix the archive."]);
+    let mut different_id = reply.clone();
+    different_id.id = "another".into();
+    sent.include(&mut different_id);
+    assert!(different_id.earlier_requests.is_empty());
+    af.sent_request = Some(sent);
+    step(&mut af, &mut f, &first);
+    f.selection_generation += 1;
+    step(&mut af, &mut f, &first);
+    assert!(af.sent_request.is_none());
+}
+
+#[test]
+fn a_recent_unrelated_request_cannot_authorize_an_automatic_reply() {
+    let (mut af, mut f, mut turn) = idle();
+    turn.user_prompt = Some("Vapor follow-up: Finish the remaining work.".into());
+    turn.recent_turns.push(PublicTurn {
+        role: "user".into(),
+        text: "Deploy to production.".into(),
+    });
+    for _ in 0..5 {
+        if let FollowupAction::StartJudge { prompt, .. } = step(&mut af, &mut f, &turn) {
+            let review = vapor_core::followup::Assessment::parse(
+                &serde_json::json!({
+                    "independent":"finish","blocked_on":"none","complete":false,
+                    "request_quote":"Deploy to production.", "answer_quote":"The archive opens.",
+                    "rationale":"Deployment requested."
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert!(review.resolve(&prompt).is_err());
+        }
+    }
+}
+
+#[test]
+fn the_work_source_is_stable_only_for_the_same_message() {
+    let (mut af, _, mut turn) = idle();
+    turn.assistant_response = "Next steps:\n- Deploy the preview".into();
+    af.observe_answer(&turn);
+    let first = af.take_answer().unwrap().source;
+    assert!(first.is_some());
+    turn.assistant_response.push_str(" only after review.");
+    af.observe_answer(&turn);
+    assert_eq!(af.take_answer().unwrap().source, first);
+    turn.id.push('2');
+    af.observe_answer(&turn);
+    assert_ne!(af.take_answer().unwrap().source, first);
+}
+
 // [settings.now] The whole response can arrive in a single terminal read.
 #[test]
 fn a_quick_reply_can_be_verified_without_ever_seeing_a_spinner() {
@@ -42,7 +222,7 @@ fn a_quick_reply_can_be_verified_without_ever_seeing_a_spinner() {
         af.turn_seen = false;
         step(&mut af, &mut f, &prior);
         f.selection_generation += 1;
-        f.person_submit = case != "draft";
+        f.person_submit_ms = (case != "draft").then_some(f.seen.now_ms);
         f.seen.last_typed_ms = Some(f.seen.now_ms);
         f.idle_non_modal = case != "modal";
         let mut next = changed(&prior);
@@ -56,7 +236,7 @@ fn a_quick_reply_can_be_verified_without_ever_seeing_a_spinner() {
             _ => {}
         }
         assert_eq!(step(&mut af, &mut f, &prior), FollowupAction::Nothing);
-        f.person_submit = false;
+        f.person_submit_ms = None;
         f.idle_non_modal = true;
         if case == "later input" {
             f.selection_generation += 1;

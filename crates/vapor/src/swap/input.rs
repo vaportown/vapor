@@ -401,15 +401,14 @@ impl TurnKeys {
         let mut keys = terminal_inputs(input)
             .filter_map(|(kind, part)| (kind == TerminalInput::Keys).then_some(part));
         let mut out = TurnKeysRead::default();
-        if self.side_question == SideQuestion::Open && !self.in_paste {
+        let side_question = self.side_question == SideQuestion::Open;
+        if side_question {
             // The client drops what comes in one read with the key that closes its panel.
-            if keys.next().is_some_and(closes_side_question) {
+            if !self.in_paste && keys.next().is_some_and(closes_side_question) {
                 self.side_question = SideQuestion::Closed;
             }
-            return out;
-        }
-        // The mouse alone doesn't take back the key before it.
-        if let Some(key) = keys.next() {
+        } else if let Some(key) = keys.next() {
+            // The mouse alone doesn't take back the key before it.
             let alone = keys.next().is_none() && !self.drafted && !self.in_paste;
             self.lone_enter = alone && matches!(key, b"\r" | b"\n");
             self.lone_letter = match key {
@@ -423,22 +422,17 @@ impl TurnKeys {
         }
         for (kind, part) in terminal_inputs(input) {
             match part {
-                _ if kind == TerminalInput::Report => {}
+                // Even when a side question takes the keys, the client gets
+                // both paste markers. A redraw cannot take the bytes between.
+                b"\x1b[200~" => {
+                    self.in_paste = true;
+                    self.line_dirty |= !side_question;
+                }
+                b"\x1b[201~" => self.in_paste = false,
+                _ if side_question || kind == TerminalInput::Report => {}
                 // Moving the mouse or its wheel leaves the cursor where it is in the draft.
                 // A click can move it.
                 [0x1b, b'[', b'<', b'3'..=b'9', b'0'..=b'9', ..] => {}
-                b"\x1b[200~" => {
-                    self.in_paste = true;
-                    self.line_dirty = true;
-                }
-                b"\x1b[201~" => {
-                    self.in_paste = false;
-                    // A side question can take the keyboard during a paste.
-                    // Later keys in this read cannot submit the draft.
-                    if self.side_question == SideQuestion::Open {
-                        break;
-                    }
-                }
                 // Escape to interrupt a turn, and then `/new` or `/clear`, can arrive
                 // together.
                 [0x1b, b'/'] => {
@@ -624,7 +618,13 @@ impl InputRouter {
         if let Ok(mut keys) = self.keys.lock() {
             let at_limit = self.at_limit.load(Ordering::Relaxed);
             let read = keys.read(&input.whole, at_limit, self.asks.load(Ordering::Relaxed));
-            submitted = read.submits > 0 && matches!(input.whole.last(), Some(b'\r' | b'\n'));
+            // A focus or pointer report can share the read with Enter.
+            submitted = read.submits > 0
+                && !keys.in_paste
+                && terminal_inputs(&input.whole)
+                    .filter_map(|(kind, part)| (kind == TerminalInput::Keys).then_some(part))
+                    .last()
+                    .is_some_and(|part| matches!(part.last(), Some(b'\r' | b'\n')));
             self.enters.fetch_add(read.submits, Ordering::Relaxed);
             self.pressed.fetch_add(read.enters, Ordering::Relaxed);
             self.new_resets
@@ -657,9 +657,10 @@ impl InputRouter {
             // the same client must leave any earlier failed write outstanding.
             if counts.flushed != counts.sent {
                 input.count(&mut counts.flushed);
-            }
-            if submitted {
-                counts.submitted = counts.flushed[TerminalInput::Keys as usize];
+                let key = TerminalInput::Keys as usize;
+                if submitted && counts.flushed[key] == counts.sent[key] {
+                    counts.submitted = counts.flushed[key];
+                }
             }
         }
     }
@@ -670,10 +671,10 @@ impl InputRouter {
         *target = Arc::clone(next);
         let mut counts = self.input.counts();
         counts.flushed = counts.sent;
+        counts.submitted = 0;
     }
 
-    fn seen(&self, kind: TerminalInput) -> MenuSelection<'_> {
-        let counts = self.input.counts();
+    fn seen(&self, kind: TerminalInput, counts: &InputCounts) -> MenuSelection<'_> {
         MenuSelection {
             router: self,
             kind,
@@ -684,17 +685,31 @@ impl InputRouter {
 
     /// The person's keys. A look at the pane changes nothing here.
     pub(super) fn typing(&self) -> MenuSelection<'_> {
-        self.seen(TerminalInput::Keys)
+        self.seen(TerminalInput::Keys, &self.input.counts())
+    }
+
+    /// The submit time and the keys it belongs to must come from the same read.
+    /// A later key, even one still on its way, can start a different turn.
+    pub(super) fn typing_with_submit(&self) -> (MenuSelection<'_>, Option<u64>) {
+        let counts = self.input.counts();
+        let typing = self.seen(TerminalInput::Keys, &counts);
+        let submit = counts.last_key_ms.filter(|_| {
+            counts.submitted != 0
+                && counts.submitted == typing.generation
+                && typing.read == typing.generation
+                && counts.split_at.is_none()
+        });
+        (typing, submit)
     }
 
     /// All that can change the choice in a menu: the keys and the pointer.
     pub(super) fn selection(&self) -> MenuSelection<'_> {
-        self.seen(TerminalInput::Pointer)
+        self.seen(TerminalInput::Pointer, &self.input.counts())
     }
 
     /// Every byte, also what the terminal sent by itself.
     pub(super) fn arrived(&self) -> MenuSelection<'_> {
-        self.seen(TerminalInput::Report)
+        self.seen(TerminalInput::Report, &self.input.counts())
     }
 
     pub(super) fn input_generation(&self) -> u64 {
@@ -803,33 +818,66 @@ mod tests {
     // [queue.person-answers] The terminal can send the first read while the client starts.
     #[test]
     fn a_question_opened_at_startup_waits_for_a_paste_to_the_client() {
-        let rows = below::asking(Vec::new());
-        let queue = HostInputQueue::read_from(rows.clone(), |read| assert!(read(b"\x1b[200~")));
-        let start = queue.next().unwrap();
-        let router = InputRouter {
-            input: Arc::clone(&queue.progress),
-            ..router()
-        };
-        router.forward_observed(start);
-        assert!(router.has_draft());
-        rows.set(vapor_proto::below::Asks {
-            needs: vec![below::question("q", &["Yes", "No"])],
-            opened: Some("q".into()),
-            ..Default::default()
-        });
-        rows.draw();
-        let rest = b"first\rsecond\x1b[201~";
-        let input = router.input.observe(rest);
-        assert_eq!(input.bytes, rest);
-        router.forward_observed(input);
-        assert!(rows.here());
-        assert_eq!(router.enters(), 0);
-        assert!(router.has_draft());
+        for delay in [0, 10_001] {
+            let rows = below::asking(Vec::new());
+            let queue = HostInputQueue::read_from(rows.clone(), |read| assert!(read(b"\x1b[200~")));
+            let start = queue.next().unwrap();
+            let router = InputRouter {
+                input: Arc::clone(&queue.progress),
+                ..router()
+            };
+            router.forward_observed(start);
+            assert!(router.has_draft());
+            rows.wait(delay);
+            rows.set(vapor_proto::below::Asks {
+                needs: vec![below::question("q", &["Yes", "No"])],
+                opened: Some("q".into()),
+                ..Default::default()
+            });
+            rows.draw();
+            rows.wait(below::PAUSE);
+            let rest = b"first\rsecond\x1b[201~";
+            let input = router.input.observe(rest);
+            assert_eq!(input.bytes, rest);
+            router.forward_observed(input);
+            assert!(rows.here());
+            assert_eq!(router.enters(), 0);
+            assert!(router.has_draft());
 
+            router.forward(b"\x11");
+            rows.wait(below::PAUSE);
+            router.forward(b"\x15");
+            assert!(!router.has_draft());
+        }
+    }
+
+    // [queue.person-answers] Ctrl+Q can turn to a question while a paste is
+    // stalled. A late end marker belongs to the client that got its start.
+    #[test]
+    fn a_stalled_client_paste_can_end_while_answering_a_question() {
+        let rows = below::folders();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let writer = Client(Arc::clone(&written));
+        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(writer))));
+        router.input.share(rows.clone());
+        router.forward(b"\x1b[200~");
+        rows.wait(10_001);
+        router.forward(b"\x11");
+        assert!(rows.here() && router.has_draft());
+        router.forward(b"\x1b[200~answer\x1b[201~");
+        rows.find("answer");
+        assert!(router.has_draft());
+        assert_eq!(*written.lock().unwrap(), b"\x1b[200~");
+
+        router.forward_observed(router.input.observe(b"\x1b[20"));
+        router.forward_observed(router.input.observe(b"1~"));
+        assert!(rows.here() && !router.has_draft());
+        assert_eq!(*written.lock().unwrap(), b"\x1b[200~\x1b[201~");
         router.forward(b"\x11");
         rows.wait(below::PAUSE);
-        router.forward(b"\x15");
-        assert!(!router.has_draft());
+        router.forward(b"build\r");
+        assert_eq!(router.enters(), 1);
+        assert!(router.typing_with_submit().1.is_some());
     }
 
     #[test]
@@ -931,6 +979,50 @@ mod tests {
         assert_eq!(router.last_typed_ms(), Some(next_morning));
     }
 
+    // [sessions.by-hand] A fast reply can belong only to the last delivered submit.
+    #[test]
+    fn only_a_current_flushed_submit_has_a_transcript_time() {
+        let router = router();
+        assert_eq!(router.typing_with_submit().1, None);
+        router.forward_at(router.input.observe(b"build\r"), 1000);
+        let (typing, submitted) = router.typing_with_submit();
+        assert_eq!((typing.generation, submitted), (1, Some(1000)));
+        router.forward_at(router.input.observe(b"\x1b[I"), 2000);
+        assert_eq!(router.typing_with_submit().1, Some(1000));
+
+        // Half a sequence can be another key. Only a completed report leaves
+        // the earlier submission current.
+        router.forward_at(router.input.observe(b"\x1b["), 3000);
+        assert_eq!(router.typing_with_submit().1, None);
+        router.forward_at(router.input.observe(b"O"), 3100);
+        assert_eq!(router.typing_with_submit().1, Some(1000));
+
+        let next = router.input.observe(b"test\r\x1b[I");
+        let (typing, submitted) = router.typing_with_submit();
+        assert_eq!((typing.generation, typing.read, submitted), (1, 2, None));
+        router.forward_at(next, 4000);
+        let (typing, submitted) = router.typing_with_submit();
+        assert_eq!((typing.generation, submitted), (2, Some(4000)));
+        let replacement: SharedPtyWriter = Arc::new(Mutex::new(Box::new(io::sink())));
+        router.hand_over(&mut router.target.lock().unwrap(), &replacement);
+        assert_eq!(router.typing_with_submit().1, None);
+        router.forward_at(router.input.observe(b"another\rnext"), 5000);
+        assert_eq!(router.typing_with_submit().1, None);
+    }
+
+    #[test]
+    fn a_failed_submit_has_no_transcript_time() {
+        let (writes, written) = mpsc::channel();
+        let (finish, result) = mpsc::channel();
+        let writer = WaitingWriter(writes, result);
+        let router = InputRouter::new(Arc::new(Mutex::new(Box::new(writer))));
+        finish.send(Err(io::ErrorKind::WouldBlock.into())).unwrap();
+        router.forward_at(router.input.observe(b"build\r"), 1000);
+        assert_eq!(written.try_iter().count(), 1);
+        let (typing, submitted) = router.typing_with_submit();
+        assert_eq!((typing.generation, typing.read, submitted), (0, 1, None));
+    }
+
     #[test]
     fn a_look_at_the_pane_is_not_typing() {
         for look in LOOKS {
@@ -951,6 +1043,11 @@ mod tests {
             assert!(!typed.current() && !menu.current(), "{look:?}");
             router.forward(&[look, &b"\r"[..], look].concat());
             assert_eq!(router.enters(), 1, "{look:?}");
+            assert_eq!(
+                router.input.submitted(),
+                router.input_generation(),
+                "{look:?}"
+            );
         }
     }
 
@@ -1075,7 +1172,7 @@ mod tests {
     // [limit.switch]
     #[test]
     fn what_an_ended_client_never_got_leaves_the_next_one_alone() {
-        for look in LOOKS {
+        for look in LOOKS.iter().copied().chain([b"build\r".as_slice()]) {
             for (during_the_write, succeeds) in [(false, false), (true, false), (true, true)] {
                 let (writes, written) = mpsc::channel();
                 let (finish, result) = mpsc::channel();
@@ -1106,6 +1203,7 @@ mod tests {
                     hand_over();
                 }
                 assert_eq!(router.arrived().generation, 1, "{look:?} settled once");
+                assert_eq!(router.typing_with_submit().1, None);
                 assert!(!router.arrived().current() && !router.selection().current());
                 router.forward_observed(queued);
                 assert!(router.selection().current() && router.arrived().current());
