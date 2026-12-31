@@ -295,6 +295,7 @@ pub struct TermModes {
     pub focus_events: bool,
     pub mouse_sgr: bool,
     mouse_rxvt: bool,
+    mouse_pixels: bool,
     pub bracketed_paste: bool,
     pub cursor_hidden: bool,
     alternate_scroll: Option<bool>,
@@ -316,6 +317,7 @@ impl TermModes {
             || self.focus_events
             || self.mouse_sgr
             || self.mouse_rxvt
+            || self.mouse_pixels
             || self.bracketed_paste
             || self.cursor_hidden
             || self.alternate_scroll == Some(false)
@@ -346,6 +348,9 @@ impl TermModes {
         }
         if self.mouse_rxvt {
             out.extend_from_slice(b"\x1b[?1015l");
+        }
+        if self.mouse_pixels {
+            out.extend_from_slice(b"\x1b[?1016l");
         }
         out.extend_from_slice(
             b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?25h",
@@ -395,9 +400,13 @@ impl TermModes {
                     b"1002" => self.mouse_button = on,
                     b"1003" => self.mouse_any = on,
                     b"1004" => self.focus_events = on,
-                    b"1006" => self.mouse_sgr = on,
+                    b"1006" => {
+                        self.mouse_sgr = on;
+                        self.mouse_pixels = false;
+                    }
                     b"1007" => self.alternate_scroll = Some(on),
                     b"1015" => self.mouse_rxvt = on,
+                    b"1016" => self.mouse_pixels = on,
                     b"2004" => self.bracketed_paste = on,
                     b"2026" => self.synchronized_output = on,
                     b"2031" => self.color_events = on,
@@ -447,6 +456,10 @@ impl TermModes {
         }
         if self.mouse_sgr {
             out.extend_from_slice(b"\x1b[?1006h");
+        }
+        // The last of these three counts.
+        if self.mouse_pixels {
+            out.extend_from_slice(b"\x1b[?1016h");
         }
         if let Some(scroll) = self.alternate_scroll {
             out.extend_from_slice(if scroll {
@@ -3178,6 +3191,20 @@ mod tests {
         assert!(modes.needs_reset());
         modes.feed(b"\x1b[?2026l\x1b[?1049h\x1b[>7u\x1b[<u\x1b[?1049l");
         assert!(!modes.needs_reset());
+    }
+
+    #[test]
+    fn modes_keep_a_pointer_that_counts_in_pixels() {
+        let mut modes = TermModes::default();
+        modes.feed(b"\x1b[?1000;1006;1016h");
+        assert_eq!(modes.restore_bytes(), b"\x1b[?1000h\x1b[?1006h\x1b[?1016h");
+        let reset = modes.reset_bytes();
+        assert!(String::from_utf8_lossy(&reset).contains("\x1b[?1016l"));
+        modes.feed(&reset);
+        assert!(!modes.needs_reset());
+        // The last one counts.
+        modes.feed(b"\x1b[?1016h\x1b[?1006h");
+        assert_eq!(modes.restore_bytes(), b"\x1b[?1006h");
     }
 
     #[test]

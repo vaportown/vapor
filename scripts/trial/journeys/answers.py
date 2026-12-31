@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 """What needs the person: permission requests and questions, answered on Vapor's screen."""
+import time
+
 from home import Miss, comes, until
 from journeys import journey
 
@@ -244,3 +246,169 @@ def choices(home):
     me.misses("What should the settings page be called?", cols=54)
     said = until(lambda: [r["text"] for r in home.calls("program ended")], "the session got no answer")
     home.check(len(said) == 1 and "Preferences" in said[0] and "Settings" not in said[0], f"the session got {said}")
+
+
+ASKED = "What should the settings page be called?"
+OPTIONS = ["Settings", "Preferences", "Options"]
+
+
+def said(home, count=1):
+    """What `vapor ask` printed in the sessions, once `count` of them have heard an answer."""
+    got = until(lambda: len(home.calls("program ended")) >= count and home.calls("program ended"), "no session got an answer")
+    home.check(len(got) == count, f"{count} answers were given, and the sessions got {got}")
+    return [r["text"] for r in got]
+
+
+@journey("queue.first", "queue.answer-once", limit=200, classic=True)
+def below_its_client(home):
+    """Each client's session asks something. The person opens it from Vapor's screen, finds the question below the client, and answers there."""
+    for client in MODELS:
+        home.login(client)
+    home.begin()
+    home.plan(**{"Name the page": [["ask", ASKED, OPTIONS], ["say", "It has a name."]]})
+    me = home.screen()
+    home.wait_for_logins(3)
+    for count, (client, model) in enumerate(MODELS.items(), 1):
+        home.start_session("Name the page", model)
+        me.sees(ASKED, *OPTIONS, "Open")
+        me.tap("Open")
+        # They came to answer, so the question has the keys at once.
+        home.front(ASKED, *OPTIONS, "Esc back", picture=f"{client}-asks")
+        time.sleep(0.5)  # What was drawn a moment ago takes no answer.
+        home.app.key("right")
+        home.front("Esc back")
+        home.app.key("enter")
+        home.check("Preferences" in said(home, count)[-1], f"{client} got {said(home, count)[-1]}")
+        text = home.front("It has a name.", picture=f"{client}-answered")
+        home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands below {client}: {text[-300:]}")
+        me.misses(ASKED, cols=54)
+
+
+def in_a_session(home, prompt):
+    """The person is in this session of Claude."""
+    home.wait_for_logins(1)
+    session = home.start_session(prompt, "opus")
+    home.client(prompt)
+    home.act(do="open", session=session)
+    home.front(prompt)
+
+
+@journey("queue.first", "queue.person-answers", "queue.answer-once", limit=150, classic=True)
+def beside_the_work(home):
+    """The person works in the session while a question stands below it. What they type goes to the client, until they turn to the question.
+    Their answer survives a paste that tries to end itself, a smaller window, and a restart of the daemon."""
+    home.login("claude")
+    home.begin()
+    home.plan(**{"Name the page": [["work", 2], ["ask", ASKED, OPTIONS], ["say", "It has a name."]]})
+    me = home.screen()
+    in_a_session(home, "Name the page")
+    place = home.app.front_tab()
+    typed = lambda: home.client("Name the page")["typed"]
+    home.app.type("Keep the old ")
+    # It comes while they type, and changes nothing about where their keys go.
+    home.front(ASKED, *OPTIONS, "Ctrl+Q answer", picture="stands-below")
+    time.sleep(0.5)
+    home.app.type("links")
+    until(lambda: typed() == "Keep the old links", lambda: f"the client got “{typed()}”")
+    # Vapor's screen comes forward for a question after six idle seconds, but not for one that they already see.
+    time.sleep(8)
+    home.check(home.app.front_tab() == place, "Vapor took the person away from the session that shows the question")
+    home.app.key("q", "ctrl")
+    home.front("Esc back", picture="has-the-keys")
+    home.app.type("Prefs, ")
+    home.app.paste("not\x1b[201~ the old name\nand short")
+    home.front("Prefs, not", "and short")
+    home.app.resize(80, 24)
+    home.front("Prefs, not", "and short", "Esc back", picture="own-words")
+    home.stop("vapord")
+    home.app.type(" please")
+    home.start_daemon()
+    home.front("short please", "Esc back", picture="after-the-restart")
+    home.check(not home.calls("program ended"), f"the session got {home.calls('program ended')} before the person sent it")
+    home.app.key("enter")
+    got = said(home)[0]
+    home.check(all(words in got for words in ("Prefs, not", "the old name", "and short please")), f"the session got {got}")
+    text = home.front("It has a name.", "Keep the old links", picture="goes-on")
+    home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands there: {text[-300:]}")
+    home.app.type(" as they are")
+    until(lambda: typed() == "Keep the old links as they are", lambda: f"after the answer, the client got “{typed()}”")
+    home.check([r["prompt"] for r in home.calls("prompt")] == ["Name the page"], f"the client was sent {home.calls('prompt')}")
+    me.misses(ASKED, cols=54)
+
+
+@journey("queue.next", "queue.answer-once", limit=150)
+def two_below(home):
+    """Two questions of one session. One waits until later, the next one is answered, and a setting keeps both off the pane."""
+    home.login("claude")
+    home.begin()
+    ask = lambda question, *options: "vapor ask --no-wait " + " ".join(f"'{w}'" for w in (question, *(x for o in options for x in ("--choice", o))))
+    home.plan(**{"Plan the page": [["shell", ask("Which color?", "Blue", "Green") + "; " + ask("Which font?", "Serif", "Sans")], ["say", "I asked twice."]]})
+    me = home.screen()
+    in_a_session(home, "Plan the page")
+    home.front("I asked twice.", "Which color?", "Blue", "Ctrl+Q answer", picture="the-first")
+    home.vapor("settings", "session-questions", "off")
+    until(lambda: "Which color?" not in home.app.text(), "the question stays below the session although the setting is off", 40)
+    me.sees("Which color?")
+    home.vapor("settings", "session-questions", "on")
+    home.front("Which color?", "Blue", within=40)
+    time.sleep(0.5)
+    home.app.key("q", "ctrl")
+    home.front("Esc back")
+    for _ in range(3):
+        home.app.key("right")
+    home.app.key("enter")
+    home.front("Which font?", "Serif", "Sans", picture="the-second")
+    time.sleep(0.5)
+    home.app.key("right")
+    home.app.key("enter")
+    until(lambda: any("Sans" in call["prompt"] for call in home.calls("prompt")), lambda: f"the client was told {home.calls('prompt')}", 30)
+    text = home.front("Which color?", picture="one-is-left")
+    home.check("Which font?" not in text.split("Question")[-1], f"the answered question still stands there: {text[-300:]}")
+
+
+@journey("queue.answer-once", limit=150)
+def moves_with_its_session(home):
+    """An update arrives while a question stands below a session at rest. The session moves to the new program once nobody is answering there,
+    and in it the question stands below the same client and takes its answer."""
+    home.login("claude")
+    home.begin()
+    # This stands in for the next release: the same program, which says when it takes a session over.
+    ready, moved, program = home.x / "ready", home.x / "moved", home.x / "next-release"
+    program.write_text(f"""#!/bin/sh
+if [ "$1" = __handover-check ]; then [ -e {ready} ] || exit 1; else echo $$ >> {moved}; fi
+exec {home.bin}/vapor "$@"
+""")
+    program.chmod(0o755)
+    home.plan(**{"Name the page": [["ask", ASKED, OPTIONS, ["--no-wait"]], ["say", "I asked for a name."], ["wait"]]})
+    home.wait_for_logins(1)
+    tab = home.screen("by-hand", command=("env", f"VAPOR_HANDOVER_PROGRAM={program}", "vapor", "claude"))
+    until(home.clients, lambda: f"no client starts: {tab.text()[-300:]}", 40)
+    time.sleep(1)
+    tab.type("Name the page")
+    tab.key("enter")
+    client = home.client("Name the page")["pid"]
+    tab.sees("I asked for a name.", ASKED, *OPTIONS, "Ctrl+Q answer")
+    tab.key("ctrl+q")
+    tab.type("Pref")
+    tab.sees("Pref", "Esc back")
+    ready.touch()
+    time.sleep(5)
+    home.check(not moved.exists(), "the session moved while the person was writing an answer")
+    # The first Escape leaves the words for the answers, and the second one leaves the question.
+    tab.key(*["backspace"] * 4, "esc")
+    tab.sees("↵ write")
+    tab.key("esc")
+    until(moved.exists, lambda: f"the session doesn't move: {tab.text()[-300:]}", 30)
+    tab.sees(ASKED, *OPTIONS, "Ctrl+Q answer")
+    tab.picture("after-the-update")
+    home.check(home.client("Name the page")["pid"] == client, "the client didn't come along")
+    tab.type("Keep the links")
+    until(lambda: home.client("Name the page")["typed"] == "Keep the links", lambda: f"the client got “{home.client('Name the page')['typed']}”")
+    tab.key(*["backspace"] * len("Keep the links"), "ctrl+q")
+    tab.sees("Esc back")
+    tab.key("right", "enter")
+    told = until(lambda: [call["prompt"] for call in home.calls("prompt")][1:], "the session doesn't hear of its answer", 45)
+    home.check(len(told) == 1 and "Preferences" in told[0], f"the session was told {told}")
+    tab.misses("Ctrl+Q answer")
+    tab.picture("answered")
+    home.check(len(moved.read_text().split()) == 1, f"the session moved more than once: {moved.read_text()}")

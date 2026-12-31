@@ -15,6 +15,9 @@ use vapor_vt::{InputJoiner, TerminalInput, terminal_inputs};
 /// How long the rest of a split sequence may take, also over a slow connection. A person
 /// can't press Escape and the next key within it.
 const SPLIT: Duration = Duration::from_millis(50);
+/// The same for what no person types, while the client hasn't got the first part. The rest must
+/// not end up in somebody's answer.
+const LATE: Duration = Duration::from_secs(1);
 
 /// What has come in, and how much of it the client has got. A read counts before its bytes
 /// go anywhere, so a check under the writer lock can't miss a key, even while an earlier
@@ -46,8 +49,13 @@ struct InputCounts {
     /// on something that they don't see, so nothing of the pointer goes to the client.
     pointer_held: bool,
     panel: classic::Draft,
-    /// Half a sequence that came meanwhile. The client gets it with its rest.
+    /// What the session asks below its client. Keys and clicks for it stop here. They aren't
+    /// typing in the client, so nothing counts them.
+    below: Option<crate::below::Rows>,
+    /// A panel, a question, or a held pointer needs the whole sequence before routing it.
     kept: Vec<u8>,
+    /// The client got the first half of a sequence, so the rest goes there too.
+    passed_half: bool,
     /// The read of keys that last submitted a draft. That starts a new turn even if the
     /// client refuses it without showing a spinner.
     submitted: u64,
@@ -87,15 +95,25 @@ impl InputCounts {
         bytes.extend_from_slice(read);
         let mut whole = self.joiner.push(read);
         self.split_at = self.joiner.waits().then(Instant::now);
-        if self.pointer_held || self.panel.watches() && bytes.starts_with(&whole) {
+        let below = self.below.as_ref();
+        let sorts = below.is_some_and(crate::below::Rows::listens);
+        if (self.pointer_held || sorts || self.panel.watches()) && !self.passed_half {
             self.kept = bytes.split_off(whole.len());
-        }
-        if self.pointer_held {
-            whole = terminal_inputs(&bytes)
-                .filter(|(kind, _)| *kind != TerminalInput::Pointer)
-                .flat_map(|(_, part)| part.iter().copied())
-                .collect();
+            if let Some(below) = below {
+                whole = below.sort(&whole, false);
+            }
+            if self.pointer_held {
+                whole = terminal_inputs(&whole)
+                    .filter(|(kind, _)| *kind != TerminalInput::Pointer)
+                    .flat_map(|(_, part)| part.iter().copied())
+                    .collect();
+            }
             bytes.clone_from(&whole);
+        } else {
+            if let Some(below) = below {
+                below.passes(&whole);
+            }
+            self.passed_half = self.joiner.waits();
         }
         self.filter(bytes, whole)
     }
@@ -110,11 +128,23 @@ impl InputCounts {
         input
     }
 
+    /// When a sequence came whose rest is missing, and how long that may take. Escape and one
+    /// letter are a key with Alt. What is longer comes from the terminal itself.
+    fn split(&self) -> Option<(Instant, Duration)> {
+        let wait = if self.kept.len() > 2 { LATE } else { SPLIT };
+        self.split_at.map(|at| (at, wait))
+    }
+
     /// What waited for its rest was a key, such as Escape. The client has got that already,
     /// unless it was kept.
     fn give_up(&mut self) -> HostInput {
-        let bytes = std::mem::take(&mut self.kept);
-        let whole = self.joiner.give_up();
+        let mut bytes = std::mem::take(&mut self.kept);
+        let mut whole = self.joiner.give_up();
+        if let Some(below) = self.below.as_ref().filter(|_| !self.passed_half) {
+            whole = below.sort(&whole, true);
+            bytes.clone_from(&whole);
+        }
+        self.passed_half = false;
         self.filter(bytes, whole)
     }
 }
@@ -122,6 +152,11 @@ impl InputCounts {
 impl InputProgress {
     fn counts(&self) -> std::sync::MutexGuard<'_, InputCounts> {
         self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// From here on, what the session asks gets its keys and clicks before the client does.
+    pub(super) fn share(&self, below: crate::below::Rows) {
+        self.counts().below = Some(below);
     }
 
     /// Counts a read and queues it in one step, so that the worker can't give up on half a
@@ -215,11 +250,11 @@ impl HostInputQueue {
     /// The next read, or the key that half a sequence turned out to be.
     pub(super) fn next(&self) -> Option<HostInput> {
         loop {
-            let split = self.progress.counts().split_at;
-            let Some(split) = split else {
+            let split = self.progress.counts().split();
+            let Some((split, wait)) = split else {
                 return self.receiver.recv().ok();
             };
-            let left = SPLIT.saturating_sub(split.elapsed());
+            let left = wait.saturating_sub(split.elapsed());
             let next = self.receiver.recv_timeout(left).ok();
             if let Some(input) = next.or_else(|| self.progress.give_up(split)) {
                 return Some(input);
@@ -695,6 +730,139 @@ mod tests {
 
     fn router() -> InputRouter {
         InputRouter::new(Arc::new(Mutex::new(Box::new(io::sink()))))
+    }
+
+    use crate::below::{Rows, tests as below};
+    use proptest::prelude::*;
+    use vapor_proto::home::Given;
+
+    /// What the client gets of these reads, which come one by one and then stop.
+    fn client_gets(rows: &Rows, reads: &[&[u8]]) -> Vec<u8> {
+        let (sender, receiver) = mpsc::channel();
+        let progress = InputProgress::default();
+        progress.share(rows.clone());
+        for read in reads {
+            assert!(progress.queue(read, &sender));
+        }
+        let split = progress.counts().split_at;
+        let last = split.and_then(|split| progress.give_up(split));
+        let inputs = receiver.try_iter().chain(last);
+        inputs.flat_map(|input| input.bytes).collect()
+    }
+
+    #[test]
+    fn an_answer_to_a_question_below_is_no_typing_in_the_client() {
+        let rows = below::folders();
+        let mut requests = rows.requests().unwrap();
+        let router = router();
+        router.input.share(rows.clone());
+        let (typed, menu) = (router.typing(), router.selection());
+        let (col, row) = rows.find("The archive");
+        for click in ["M", "m"] {
+            router.forward(format!("\x1b[<0;{col};{row}{click}").as_bytes());
+        }
+        let given = below::answered(requests.try_recv().ok());
+        assert_eq!(given, Some(Given::One("1".into())));
+
+        rows.ask(vec![below::question("next", &["Yes", "No"])]);
+        router.forward(b"\x11");
+        router.forward("both, thanks é".as_bytes());
+        rows.wait(below::PAUSE);
+        router.forward(b"\r");
+        let given = below::answered(requests.try_recv().ok());
+        assert_eq!(given, Some(Given::Text("both, thanks é".into())));
+        assert!(!rows.here());
+
+        assert!(typed.current() && menu.current());
+        assert_eq!(router.input_generation(), typed.generation);
+        assert_eq!((router.enters(), router.has_draft()), (0, false));
+        assert_eq!(router.last_typed_ms(), None);
+
+        // Back in the client, a key is one again.
+        router.forward(b"x");
+        assert!(!typed.current() && router.has_draft());
+    }
+
+    #[test]
+    fn a_question_that_comes_in_the_middle_of_a_key_leaves_it_whole() {
+        let rows = below::asking(Vec::new());
+        let progress = InputProgress::default();
+        progress.share(rows.clone());
+        let mut got = progress.observe(b"\x1b[1;").bytes;
+        rows.ask(vec![below::question("q", &["Yes", "No"])]);
+        for read in [&b"5"[..], b"C", b"\x1b", b"[A"] {
+            got.extend(progress.observe(read).bytes);
+        }
+        assert_eq!(got, b"\x1b[1;5C\x1b[A");
+    }
+
+    #[test]
+    fn half_an_answer_of_the_terminal_waits_for_its_rest_while_somebody_answers() {
+        let rows = below::asking(Vec::new());
+        let progress = InputProgress::default();
+        progress.share(rows.clone());
+        // Without a question the client gets each half at once.
+        assert_eq!(progress.observe(b"\x1b[24;").bytes, b"\x1b[24;");
+        assert_eq!(progress.counts().split().unwrap().1, SPLIT);
+        rows.ask(vec![below::question("q", &["Yes", "No"])]);
+        assert_eq!(progress.observe(b"1R").bytes, b"1R");
+        progress.observe(b"\x11both");
+        for (half, rest, wait) in [
+            (&b"\x1b[24;"[..], &b"1R"[..], LATE),
+            (b"\x1b]11;rgb:ff", b"/ff/ff\x07", LATE),
+            (b"\x1b[", b"24;1R", SPLIT),
+        ] {
+            assert_eq!(progress.observe(half).bytes, b"", "{half:?}");
+            assert_eq!(progress.counts().split().unwrap().1, wait, "{half:?}");
+            assert_eq!(progress.observe(rest).bytes, [half, rest].concat());
+        }
+        // It never came.
+        progress.observe(b"\x1b[24;");
+        let split = progress.counts().split().unwrap().0;
+        assert_eq!(progress.give_up(split).unwrap().bytes, b"\x1b[24;");
+        assert!(rows.here());
+        rows.find("both");
+    }
+
+    #[test]
+    fn a_question_below_takes_clicks_while_the_client_draws_for_another_size() {
+        let rows = below::folders();
+        let mut requests = rows.requests().unwrap();
+        let router = router();
+        router.input.share(rows.clone());
+        assert!(router.input.hold_pointer(0));
+        let (col, row) = rows.find("The archive");
+        let click = format!("\x1b[<0;3;4M\x1b[<0;3;4m\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m");
+        assert_eq!(router.input.observe(click.as_bytes()).bytes, b"");
+        assert!(requests.try_recv().is_ok());
+    }
+
+    proptest! {
+        #[test]
+        fn the_reads_never_change_who_gets_a_key(
+            picks in prop::collection::vec(
+                prop_oneof![
+                    4 => prop::sample::select(below::PARTS),
+                    1 => Just(&b"\x11"[..]),
+                ],
+                0..12,
+            ),
+            lens in prop::collection::vec(1..9usize, 1..6),
+        ) {
+            let stream = picks.concat();
+            let mut reads = Vec::new();
+            let mut rest = &stream[..];
+            for &len in lens.iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (read, next) = rest.split_at(len.min(rest.len()));
+                reads.push(read);
+                rest = next;
+            }
+            let whole = client_gets(&below::folders(), &[&stream]);
+            prop_assert_eq!(client_gets(&below::folders(), &reads), whole);
+        }
     }
 
     // [sessions.by-hand] The wall clock can advance during sleep while

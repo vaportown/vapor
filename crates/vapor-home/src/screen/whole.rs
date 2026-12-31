@@ -355,14 +355,14 @@ fn a_tap_does_what_enter_does_wherever_the_highlight_goes() {
 
 #[test]
 fn a_terminal_shows_the_frame_and_nothing_that_someone_wrote_can_change_that() {
-    walk(48, ways());
+    walk(16, ways());
 }
 
 /// Now and then the few days above miss something, and somebody else finds it.
 #[test]
 #[ignore = "It takes too long in a debug build. The speed test's build runs it."]
 fn a_terminal_shows_the_frame_on_thousands_of_days() {
-    walk(1_500, ways());
+    walk(1_600, ways());
 }
 
 /// It once kept a row about a session that the new day no longer had.

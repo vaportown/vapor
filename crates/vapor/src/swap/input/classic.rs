@@ -297,12 +297,23 @@ impl Draft {
     }
 }
 
-/// Reject an intervening menu even if the same read ends at the expected editor.
 impl InputProgress {
+    /// A question took or returned rows. Keep the draft for this panel, but a
+    /// shortcut needs a fresh offer after the redraw.
+    pub(in crate::swap) fn panel_rows(&self, old: TermSize, rows: u16) {
+        let mut counts = self.counts();
+        let draft = &mut counts.panel;
+        if draft.size == (usize::from(old.rows), usize::from(old.cols)) {
+            draft.size.0 = usize::from(rows);
+            draft.shortcut = None;
+        }
+    }
+
     pub(in crate::swap) fn watches_panel(&self) -> bool {
         self.counts().panel.watches()
     }
 
+    /// Reject an intervening menu even if the same read ends at the expected editor.
     pub(in crate::swap) fn absorb_panel(
         &self,
         client: &mut LivePty,
@@ -454,6 +465,36 @@ mod tests {
             panel: Some(panel),
             ..Default::default()
         }
+    }
+
+    // [queue.person-answers] [queue.unsure] A panel and a question below it can both hold words.
+    #[test]
+    fn a_question_below_a_panel_gets_only_its_own_words() {
+        use crate::below::tests as below;
+        use vapor_proto::home::Given;
+
+        let rows = below::folders();
+        let mut requests = rows.requests().unwrap();
+        let mut input = InputCounts {
+            panel: at(Panel::Aside),
+            below: Some(rows.clone()),
+            ..Default::default()
+        };
+        for part in [b"draft\x11".as_slice(), b"\x1b[20", b"0~answer\x1b[201~"] {
+            assert!(input.take(part).bytes.is_empty());
+        }
+        rows.wait(below::PAUSE);
+        assert!(input.take(b"\r").bytes.is_empty());
+        let given = below::answered(requests.try_recv().ok());
+        assert_eq!(given, Some(Given::Text("answer".into())));
+        assert_eq!(input.panel.text, b"draft");
+        assert!(!rows.here());
+
+        // The next Escape closes the panel and returns its draft to the editor.
+        rows.wait(below::PAUSE);
+        assert!(input.take(b"\x1b").bytes.is_empty());
+        assert_eq!(input.give_up().bytes, b"\x1b");
+        assert!(input.panel.returning.is_some());
     }
 
     #[test]

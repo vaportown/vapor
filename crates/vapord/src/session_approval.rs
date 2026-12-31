@@ -59,6 +59,20 @@ impl Sessions {
         }
     }
 
+    /// [queue.first] `task` has a question that its wrapper can show below the client. A wrapper
+    /// that shows none has no other request open, so this ends its poll, or its next one.
+    pub(crate) fn wake_question(&self, task: &str) {
+        let Ok(mut sessions) = self.0.lock() else {
+            return;
+        };
+        for live in sessions.values_mut() {
+            if live.subject.task_id == task {
+                live.asks = true;
+                live.wake.send_replace(());
+            }
+        }
+    }
+
     /// After a restart Claude can reach the daemon just before its wrapper's
     /// first poll. Wait for that poll before spending a judgment. Older wrappers
     /// that never poll keep the original checks after a short wait.
@@ -144,6 +158,8 @@ struct Presence {
     offered: u32,
     applied: Option<u32>,
     seen: Instant,
+    /// A question that no poll has ended for yet.
+    asks: bool,
     wake: watch::Sender<()>,
     input: Option<input::Offer>,
     prompt: watch::Sender<bool>,
@@ -400,6 +416,7 @@ fn synchronize(
                 offered: 0,
                 applied: None,
                 seen: now,
+                asks: false,
                 wake: watch::channel(()).0,
                 input: None,
                 prompt: watch::channel(false).0,
@@ -427,7 +444,8 @@ fn synchronize(
             }
             live.offered = revision;
             let status = live.status(revision, enabled);
-            let watch = (new_request && status.applied).then(|| live.wake.subscribe());
+            let asks = std::mem::take(&mut live.asks);
+            let watch = (new_request && status.applied && !asks).then(|| live.wake.subscribe());
             Ok((status, watch))
         })
         .ok_or(Error::NOT_FOUND)?

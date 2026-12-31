@@ -845,6 +845,23 @@ impl Stack {
     }
 }
 
+/// One part by itself, from the first row on, as it stands below a session. Its pinned rows stay
+/// in view.
+pub(crate) fn alone(
+    which: Which,
+    lines: Vec<Line>,
+    margins: Margins,
+    rows: u16,
+    scroll: &mut Scroll,
+) -> Frame {
+    let list = lines.into_iter().map(|line| (which, line)).collect();
+    let Viewport { list, thumb, pages } = view(list, rows.into(), true, scroll);
+    let mut frame = Frame::empty(margins.end());
+    frame.pages = pages;
+    frame.fill(Region::Main, margins, 0, list, thumb);
+    frame
+}
+
 /// The rows of the list that are in view, and which of them have the line at the edge.
 struct Viewport {
     list: Vec<(Placed, Cut)>,

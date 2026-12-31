@@ -807,6 +807,7 @@ fn open_session(id: &str) -> Did {
     Did::And(Then::Ask(HomeRequest::Open {
         session: id.into(),
         from: None,
+        need: None,
     }))
 }
 

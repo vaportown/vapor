@@ -232,7 +232,7 @@ impl Screen {
             }
             "link.copy" => {
                 let text = address.as_str().to_owned();
-                self.copied(crate::cursor::Cut::quote(text));
+                self.selection.copies(crate::cursor::Cut::quote(text));
             }
             _ => {}
         }

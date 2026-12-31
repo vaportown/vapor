@@ -914,6 +914,7 @@ fn requests_say_which_block_asks_and_only_the_newest_search_counts() {
     let open = HomeRequest::Open {
         session: "s".into(),
         from: None,
+        need: None,
     };
     stage.parts[PROMPT].answer(Did::And(Then::Ask(open)));
     stage.press(Code::Tab, 1_000);
@@ -959,6 +960,7 @@ fn a_reply_says_what_it_answers() {
         let open = HomeRequest::Open {
             session: session.into(),
             from: None,
+            need: None,
         };
         stage.parts[PROMPT].answer(Did::And(Then::Ask(open)));
         stage.press(Code::Tab, 1_000);

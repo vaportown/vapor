@@ -126,6 +126,9 @@ impl Seen {
 #[derive(Debug, Default)]
 pub struct Targets {
     rows: Vec<Seen>,
+    /// The row of the terminal that the frame begins in. The rows below a session end where the
+    /// terminal ends, so all of them move when their number changes.
+    pub(crate) top: u16,
     pending: bool,
     /// The row that Enter is about.
     target: usize,
@@ -156,7 +159,8 @@ impl Targets {
     /// Returns what it knew about the frame before this one.
     pub(crate) fn prepare(&mut self, frame: &Frame, by_daemon: bool) -> Self {
         let target = frame.target().unwrap_or(0);
-        let place = |row: &Row| (row.margins.from, row.y);
+        let top = self.top;
+        let place = |row: &Row| (row.margins.from, top + row.y);
         let (x, y) = frame.rows.get(target).map_or((0, 0), place);
         let before: HashMap<_, _> = self.rows.iter().map(|s| ((s.item(), s.nth), s)).collect();
         let mut counts = HashMap::new();
@@ -203,6 +207,7 @@ impl Targets {
         }
         let next = Self {
             rows,
+            top,
             pending: true,
             target,
             whole: frame.whole,
@@ -260,6 +265,12 @@ impl Targets {
     pub fn steady(&self, ms: u64) -> bool {
         let mut item = self.item(self.target);
         item.all(|s| s.came.is_none_or(|came| came.held(ms))) && self.has_read(self.target, ms)
+    }
+
+    /// The terminal has had the row that Enter is about.
+    pub(crate) fn is_out(&self) -> bool {
+        let row = self.rows.get(self.target);
+        row.is_some_and(|row| !matches!(row.since, Since::Pending))
     }
 
     /// Someone who answers the item of this row can have read all of its words. When some of

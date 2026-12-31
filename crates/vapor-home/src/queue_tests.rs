@@ -888,6 +888,7 @@ fn a_tap_takes_the_highlight_to_what_it_hit() {
     let open = ask(HomeRequest::Open {
         session: "login-session".into(),
         from: None,
+        need: Some("login".into()),
     });
     assert_eq!(tap(&mut queue, &home, "Open"), open);
 }
@@ -2632,6 +2633,87 @@ fn a_late_refusal_never_replaces_another_finished_answer() {
         press(&mut queue, &now, &[Code::Esc]);
     }
     assert!(draw(&queue, &now, WIDE).is_empty());
+}
+
+// [queue.answer-once] [queue.person-answers]
+#[test]
+fn words_that_went_out_twice_wait_for_both_replies() {
+    for taken in [false, true] {
+        let mut now = home([name()]);
+        let mut queue = entered(&now);
+        queue.paste("Pages", &now, &cx(WIDE));
+        let mut later = cx(WIDE);
+        let mut sent = Vec::new();
+        for again in [false, true] {
+            if again {
+                // The daemon has said nothing for so long that the question is back.
+                later.now += HIDE;
+                queue.enter(From::Above, &now, &later);
+            }
+            let did = press_in(&mut queue, &now, &[Code::Enter], &later);
+            let Did::And(Then::Ask(to)) = did else {
+                panic!("no answer went out");
+            };
+            sent.push(to);
+        }
+        now.needs.clear();
+        queue.changed(&now, &later);
+        let lost = HomeReply::Refused {
+            why: Refusal::Failed,
+            say: "Vapor didn't reply.".into(),
+        };
+        let second = if taken { HomeReply::Done } else { lost.clone() };
+        for (to, reply) in sent.iter().zip([lost, second]) {
+            assert!(!drawn(queue.lines(&now, &later)).contains("Pages"));
+            queue.reply_to(to, reply, &now, &later);
+        }
+        let shown = drawn(queue.lines(&now, &later));
+        assert_eq!(
+            shown.matches("Pages").count(),
+            usize::from(!taken),
+            "{shown}"
+        );
+    }
+}
+
+// [queue.answer-once] [queue.person-answers]
+#[test]
+fn words_that_somebody_wrote_on_stay_when_the_daemon_has_only_the_first_ones() {
+    for refused_first in [false, true] {
+        let mut now = home([name()]);
+        let mut queue = entered(&now);
+        let mut later = cx(WIDE);
+        let mut sent = Vec::new();
+        for words in ["Pages", " and tabs"] {
+            if !sent.is_empty() {
+                // The daemon has said nothing for so long that the question is back.
+                later.now += HIDE;
+                queue.enter(From::Above, &now, &later);
+            }
+            queue.paste(words, &now, &later);
+            let did = press_in(&mut queue, &now, &[Code::Enter], &later);
+            let Did::And(Then::Ask(to)) = did else {
+                panic!("no answer went out");
+            };
+            sent.push(to);
+        }
+        now.needs.clear();
+        queue.changed(&now, &later);
+        // It takes one answer to a question, and its two replies come in any order.
+        let refused = HomeReply::Refused {
+            why: Refusal::Gone,
+            say: "Already answered.".into(),
+        };
+        let mut replies = vec![(&sent[0], HomeReply::Done), (&sent[1], refused)];
+        if refused_first {
+            replies.reverse();
+        }
+        for (to, reply) in replies {
+            queue.reply_to(to, reply, &now, &later);
+        }
+        let shown = drawn(queue.lines(&now, &later));
+        assert_eq!(shown.matches("Pages and tabs").count(), 1, "{shown}");
+    }
 }
 
 // [queue.person-answers] [queue.changed]
@@ -4595,6 +4677,7 @@ fn a_dialog_and_a_result_are_not_two_questions() {
         let open = ask(HomeRequest::Open {
             session: "dialog-session".into(),
             from: None,
+            need: Some("dialog".into()),
         });
         assert_eq!(
             press_in(&mut queue, &home, &[Code::Enter], &cx(width)),
@@ -4703,8 +4786,41 @@ fn a_workers_question_opens_the_session_that_asked() {
     let open = ask(HomeRequest::Open {
         session: "store-session".into(),
         from: None,
+        need: Some("store".into()),
     });
     assert_eq!(tap(&mut queue, &home, "Open"), open);
+}
+
+// [sessions.open]
+#[test]
+fn an_ended_session_without_a_conversation_starts_again_from_its_question() {
+    let mut home = sample::busy();
+    let choice = home.choices.default.clone();
+    home.needs = vec![store()];
+    let all = FromDaemon::Event(HomeEvent::All(Box::new(home)));
+    let mut screen = at_the_queue((80, 30), all);
+    let (col, row) = place(screen.frame(), "Open").unwrap();
+    screen.input(Input::Tap { col, row }, 3_000);
+    let opens = screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(number, HomeRequest::Open { need, .. }) => Some((number, need)),
+            _ => None,
+        });
+    let (number, need) = opens.unwrap();
+    assert_eq!(need.as_deref(), Some("store"));
+    let prompt = "Add rate limits".into();
+    let draft = HomeReply::Draft { prompt, choice };
+    screen.daemon(FromDaemon::Reply(number, draft), 4_000);
+    screen.frame();
+    screen.input(pressed(Code::Enter), 5_000);
+    // It keeps the permissions of the session that ended.
+    let sent = asked(&mut screen);
+    assert!(
+        matches!(&sent[..], [HomeRequest::Start { from: Some(id), .. }] if id == "store-session"),
+        "{sent:?}"
+    );
 }
 
 #[test]

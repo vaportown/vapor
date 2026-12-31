@@ -10,6 +10,10 @@
 //!
 //! Anywhere else, a press changes nothing. The click counts when the button goes up, so a drag can
 //! select the words, and whoever slides off a button has changed their mind.
+//!
+//! [`Selection`] has the rules for one field, wherever it stands. The question below a session has
+//! the same ones, see [`crate::queue::below`]. This screen adds which part has the field, what is
+//! selected in text to read, and what waits while somebody works with the text.
 
 use super::reading::{self, Reading};
 use super::*;
@@ -29,8 +33,10 @@ const GRIP: u64 = 5_000;
 /// This long after a highlight went away by itself, Ctrl+C and Esc still mean it.
 const LOST: u64 = 2_000;
 
+type Cell = (u16, u16);
+
 #[derive(Debug, Default)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     /// What any field cut or copied last. Ctrl+Y puts it into each of them.
     cut: cursor::Cut,
     /// What went to the clipboard last, for when it comes back as a paste.
@@ -50,6 +56,8 @@ pub(super) struct Selection {
     reading: Option<Reading>,
     /// What was selected until its highlight went away by itself, and since when nobody sees it.
     lost: Option<(Option<u64>, String)>,
+    /// What the terminal has to put on the clipboard now.
+    copied: Option<String>,
     /// When the words about a selection were tapped last.
     tapped: Option<u64>,
 }
@@ -66,9 +74,9 @@ pub(super) enum On {
 
 /// The left button went down.
 #[derive(Debug, Clone, Copy)]
-struct Press {
+pub(crate) struct Press {
     at: u64,
-    cell: (u16, u16),
+    cell: Cell,
     clicks: u8,
     down: bool,
     on: On,
@@ -77,15 +85,37 @@ struct Press {
     /// The pointer went on, so this is not a click.
     drags: bool,
     /// The cell that the last step selected up to.
-    to: Option<(u16, u16)>,
+    to: Option<Cell>,
     /// How many rows further down the text stands since the part took the click, which can close
     /// a list. The pointer goes on from the letter that it was on.
     moved: i32,
     /// Where the pointer rests beyond the text, and when the next rows come.
-    pull: Option<((u16, u16), u64)>,
+    pull: Option<(Cell, u64)>,
 }
 
 impl Press {
+    /// One click, with the button up.
+    fn new(on: On, cell: Cell, at: u64) -> Self {
+        Self {
+            at,
+            cell,
+            clicks: 1,
+            down: false,
+            on,
+            acts: true,
+            drags: false,
+            to: None,
+            moved: 0,
+            pull: None,
+        }
+    }
+
+    /// Whether a pointer in this cell of a field drags. It may slip a little during a click.
+    fn leaves(&self, cell: Cell, arrived: u64) -> bool {
+        let across = self.cell.0.abs_diff(cell.0);
+        self.cell.1 != cell.1 || across > 1 || across == 1 && arrived >= self.at + SLIP
+    }
+
     /// It selects something: as a drag, or as one of the quick clicks in a text to read.
     fn selects(&self) -> bool {
         self.drags || self.on == On::Words && self.clicks > 1
@@ -107,6 +137,39 @@ struct Waiting {
     reading: Option<Reading>,
 }
 
+/// One row of a field in a frame.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextRow {
+    y: u16,
+    /// The cell where its text can begin.
+    start: u16,
+    /// The first letter on it.
+    letter: usize,
+}
+
+/// The rows of the field with the text cursor.
+pub(crate) fn text_rows(frame: &Frame) -> Vec<TextRow> {
+    let typed = frame.rows.iter().find(|row| row.cursor.is_some());
+    let same = |row: &&Row| typed.is_some_and(|typed| row.item() == typed.item());
+    let rows = frame.rows.iter().filter(same);
+    let rows = rows.filter_map(|row| {
+        Some(TextRow {
+            y: row.y,
+            start: row.start,
+            letter: Field::row_of(row.tap.as_ref()?)?,
+        })
+    });
+    rows.collect()
+}
+
+/// Whether this can bring back what was cut or copied. The field needs it first.
+pub(crate) fn puts_back(input: &Input) -> bool {
+    match input {
+        Input::Key(key) => key.ctrl && key.code == Code::Char('y'),
+        input => matches!(input, Input::Paste(_) | Input::PasteStopped(_)),
+    }
+}
+
 impl Selection {
     /// The terminal has taken the frame. From now on, everybody can see which highlight is gone.
     pub(super) fn shown(&mut self, ms: u64) {
@@ -125,12 +188,12 @@ impl Selection {
         self.waiting.as_ref().and(self.press).map(|press| press.on)
     }
 
-    fn is_down(&self) -> bool {
+    pub(crate) fn is_down(&self) -> bool {
         self.press.is_some_and(|press| press.down)
     }
 
     /// The button is down, and what it selects is highlighted already.
-    pub(super) fn is_growing(&self) -> bool {
+    pub(crate) fn is_growing(&self) -> bool {
         self.press
             .is_some_and(|press| press.down && press.selects())
     }
@@ -197,6 +260,242 @@ impl Selection {
         }
         again
     }
+
+    /// What the terminal has to put on the clipboard since the last look.
+    pub(crate) fn copied(&mut self) -> Option<String> {
+        self.copied.take()
+    }
+
+    /// Somebody goes on, so nobody has to read what the last copy or cut took. Says whether that
+    /// stood there.
+    pub(crate) fn moves_on(&mut self) -> bool {
+        self.taken.take().is_some()
+    }
+
+    /// The press right before this one, if both can be a double click. The next one begins anew.
+    pub(crate) fn last_press(&mut self, cell: Cell, arrived: u64) -> Option<Press> {
+        self.press.take().filter(|last| {
+            let near = last.cell.1 == cell.1 && last.cell.0.abs_diff(cell.0) <= 1;
+            // A drag was no click.
+            near && !last.drags && arrived < last.at + HOLD
+        })
+    }
+
+    /// One more press in the field that the `last` one held takes the word there, and then the
+    /// line. False without a field.
+    pub(crate) fn grab(&mut self, last: Press, arrived: u64, field: Option<&mut Field>) -> bool {
+        let Some(field) = field else {
+            return false;
+        };
+        let clicks = last.clicks.saturating_add(1);
+        // Empty space has no word.
+        field.grab(if self.beside {
+            Grain::Letter
+        } else {
+            Grain::of_clicks(clicks)
+        });
+        self.press = Some(Press {
+            at: arrived,
+            clicks,
+            down: true,
+            ..last
+        });
+        true
+    }
+
+    /// A press has put the cursor into a field, and this is the frame since. A drag goes on from
+    /// there.
+    pub(crate) fn hold(&mut self, cell: Cell, arrived: u64, frame: &Frame) {
+        let typed = frame.rows.iter().find(|row| row.cursor.is_some());
+        let moved = typed.map_or(0, |typed| i32::from(typed.y) - i32::from(cell.1));
+        self.press = Some(Press {
+            down: true,
+            moved: if self.beside { 0 } else { moved },
+            ..Press::new(On::Field, cell, arrived)
+        });
+    }
+
+    /// The pointer is here with its button down in a field. Says whether that is a drag.
+    pub(crate) fn drags(&mut self, cell: Cell, arrived: u64) -> bool {
+        let Some(press) = self.press.as_mut().filter(|press| press.down) else {
+            return false;
+        };
+        press.drags |= press.leaves(cell, arrived);
+        press.drags
+    }
+
+    /// The button went up. When somebody `saw` that at the place of the press, it was a click,
+    /// which opens a folded paste in a field. Says whether it did.
+    pub(crate) fn lift(&mut self, saw: bool, field: Option<&mut Field>) -> bool {
+        let Some(press) = self.press.as_mut().filter(|press| press.down) else {
+            return false;
+        };
+        (press.down, press.pull) = (false, None);
+        let click = saw && !press.drags;
+        let opened = field.is_some_and(|field| field.release(click));
+        if opened {
+            // Other letters stand here now, so the next click begins anew.
+            self.press = None;
+        }
+        opened
+    }
+
+    /// Every row can stand elsewhere now, so nothing goes on from the last press.
+    pub(crate) fn end(&mut self, field: Option<&mut Field>) {
+        self.lift(false, field);
+        self.press = None;
+    }
+
+    /// The pointer rests at this cell beyond the text, and it is time for the next rows.
+    pub(crate) fn pulls(&mut self, ms: u64) -> Option<Cell> {
+        let (cell, _) = self.press.as_mut()?.pull.take_if(|(_, due)| ms >= *due)?;
+        Some(cell)
+    }
+
+    /// Selects up to this cell of a field. Beyond the rows in view, the next ones come. Says
+    /// whether anything else is selected now.
+    pub(crate) fn reach(
+        &mut self,
+        cell: Cell,
+        ms: u64,
+        rows: &[TextRow],
+        field: Option<&mut Field>,
+    ) -> bool {
+        let (Some(press), Some(first), Some(last)) = (self.press, rows.first(), rows.last()) else {
+            return false;
+        };
+        let y = i32::from(cell.1) + press.moved;
+        let (to, times) = match rows.iter().rfind(|row| i32::from(row.y) <= y) {
+            None => (Reach::Above, i32::from(first.y) - y),
+            Some(_) if y > i32::from(last.y) => (Reach::Below, y - i32::from(last.y)),
+            Some(row) => (Reach::Row(row.letter), 1),
+        };
+        let inside = matches!(to, Reach::Row(_));
+        let col = cell.0.saturating_sub(first.start);
+        // However much the pointer moves out there, the rows come at their own pace.
+        if !inside
+            && let Some((_, due)) = press.pull
+            && ms < due
+        {
+            self.press = Some(Press {
+                pull: Some((cell, due)),
+                ..press
+            });
+            return false;
+        }
+        let Some(field) = field else {
+            return false;
+        };
+        let mut changed = false;
+        for _ in 0..times.min(MOST as i32) {
+            changed |= field.drag(to, col);
+        }
+        self.press = Some(Press {
+            pull: (changed && !inside).then_some((cell, ms + PACE)),
+            ..press
+        });
+        changed
+    }
+
+    /// This is on the clipboard then, and within reach of Ctrl+Y.
+    pub(super) fn copies(&mut self, cut: cursor::Cut) {
+        self.taken = Some((format!("Copied {}", amount(cut.text())), false));
+        self.copied = Some(cut.text().to_owned());
+        (self.clip, self.cut) = (cut.clone(), cut);
+    }
+
+    /// Copying, and Esc on a selection, are the same in every field, so no part has keys for
+    /// them. False when the key is about something else.
+    pub(crate) fn key(&mut self, key: Key, field: Option<&mut Field>) -> bool {
+        // Cmd+C leaves the selection. Ctrl+C ends it, and pressed again it does what it always
+        // does.
+        let stays = key.code == Code::Copy;
+        let copies = stays || key.code == Code::Char('c') && key.ctrl && !key.alt;
+        if !copies && key != Key::plain(Code::Esc) {
+            return false;
+        }
+        let Some((field, cut)) = field.and_then(|field| {
+            let cut = field.copy()?;
+            Some((field, cut))
+        }) else {
+            return stays;
+        };
+        if !stays {
+            field.let_go();
+        }
+        if copies {
+            self.copies(cut);
+        }
+        true
+    }
+
+    /// Keeps what the field has cut since the last look. Says whether that goes on the clipboard.
+    pub(crate) fn note_cut(&mut self, field: Option<&mut Field>) -> bool {
+        let Some((cut, clip)) = field.and_then(Field::take_cut) else {
+            return false;
+        };
+        let copies = clip.is_some();
+        if let Some(clip) = clip {
+            self.taken = Some((format!("Cut {}", amount(cut.text())), true));
+            self.copied = Some(clip.text().to_owned());
+            self.clip = clip;
+        }
+        self.cut = cut;
+        copies
+    }
+
+    /// Gives a part what was cut or copied last, see [`puts_back`].
+    pub(crate) fn lend(&self, part: &mut dyn Part) {
+        part.lend(&self.cut, &self.clip);
+    }
+
+    /// The words about this field or a text to read, and their keys. They stand there while
+    /// something is selected and right after it was copied or cut.
+    pub(crate) fn foot(&self, field: Option<&Field>) -> Option<Foot> {
+        let reads = self.reads();
+        let says = Token::new(Tone::Text, self.says(field)?);
+        // Copying and cutting stay where a finger is the only way to them. The names of their
+        // keys go before the folder does.
+        let key = |words, short| Token::new(Tone::Dim, words).or(20, short);
+        let copy = key("Ctrl+C copy", "⌃C copy").or(55, "copy").tap(COPY);
+        let drop = Token::new(Tone::Dim, "Esc deselect").or(10, "").tap(DROP);
+        let (says, keys) = match (field.and_then(Field::selected), &self.taken) {
+            (Some(text), _) => {
+                let cut = key("Ctrl+X cut", "⌃X cut").or(55, "cut").tap(CUT);
+                (says.or(50, amount(text)), vec![copy, cut, drop])
+            }
+            // As long as the highlight shows, Esc is about that.
+            (_, Some(_)) if reads => (says, vec![drop]),
+            _ if reads => (says, vec![copy, drop]),
+            (_, Some((_, true))) => {
+                let back = key("Ctrl+Y put back", "⌃Y put back").tap(BACK);
+                (says, vec![back])
+            }
+            (_, Some(_)) => (says, Vec::new()),
+            _ => (says.or(20, "⌃A again: all").or(60, "").tap(ALL), Vec::new()),
+        };
+        Some(Foot {
+            left: vec![says],
+            right: keys,
+        })
+    }
+
+    /// A tap on one of those words does what this key does. None for any other tap.
+    pub(crate) fn key_of(&mut self, tap: &str, arrived: u64) -> Option<Key> {
+        let key = Key {
+            ctrl: tap == BACK,
+            ..Key::plain(match tap {
+                COPY => Code::Copy,
+                CUT => Code::Cut,
+                DROP => Code::Esc,
+                BACK => Code::Char('y'),
+                ALL => Code::All,
+                _ => return None,
+            })
+        };
+        self.tapped = Some(arrived);
+        Some(key)
+    }
 }
 
 /// How much text that is, in words. Each frame says it, and a paste can have megabytes.
@@ -255,11 +554,7 @@ impl Screen {
                         self.selection.lost = lost;
                     }
                 }
-                let puts_back = match &input {
-                    Input::Key(key) => key.ctrl && key.code == Code::Char('y'),
-                    input => matches!(input, Input::Paste(_) | Input::PasteStopped(_)),
-                };
-                if puts_back {
+                if puts_back(&input) {
                     self.lend();
                 }
                 let click = matches!(input, Input::Tap { .. });
@@ -275,14 +570,9 @@ impl Screen {
                 }
             }
         }
-        if let Some((cut, clip)) = self.field().and_then(Field::take_cut) {
-            if let Some(clip) = clip {
-                self.selection.taken = Some((format!("Cut {}", amount(cut.text())), true));
-                self.effects.push(Effect::Copy(clip.text().to_owned()));
-                self.selection.clip = clip;
-            }
-            self.selection.cut = cut;
-        }
+        self.with_field(Selection::note_cut);
+        self.effects
+            .extend(self.selection.copied().map(Effect::Copy));
     }
 
     /// The text field of each part and of the open reply.
@@ -302,13 +592,12 @@ impl Screen {
         }
     }
 
-    /// Each row of that field in the frame: its place, and the first letter on it.
-    fn text_rows(&self) -> Vec<(&Row, usize)> {
-        let typed = self.frame.rows.iter().find(|row| row.cursor.is_some());
-        let same = |row: &&Row| typed.is_some_and(|typed| row.item() == typed.item());
-        let rows = self.frame.rows.iter().filter(same);
-        rows.filter_map(|row| Some((row, Field::row_of(row.tap.as_ref()?)?)))
-            .collect()
+    /// What the selection does with that field.
+    fn with_field<T>(&mut self, does: impl FnOnce(&mut Selection, Option<&mut Field>) -> T) -> T {
+        let mut selection = std::mem::take(&mut self.selection);
+        let done = does(&mut selection, self.field());
+        self.selection = selection;
+        done
     }
 
     /// The highlight goes elsewhere, where nobody sees what is selected here.
@@ -340,11 +629,7 @@ impl Screen {
         }
         self.selection.lost = None;
         let waiting = self.waiting_at(cell, arrived);
-        let last = self.selection.press.take().filter(|last| {
-            let near = last.cell.1 == cell.1 && last.cell.0.abs_diff(cell.0) <= 1;
-            // A drag was no click.
-            near && !last.drags && arrived < last.at + HOLD
-        });
+        let last = self.selection.last_press(cell, arrived);
         let Some(mut waiting) = waiting else {
             return self.press_field(cell, last, ms, arrived);
         };
@@ -361,16 +646,11 @@ impl Screen {
             _ => 1,
         };
         self.selection.press = Some(Press {
-            at: arrived,
-            cell,
             clicks,
             down: true,
-            on,
             acts,
-            drags: false,
             to: (clicks > 1).then_some(cell),
-            moved: 0,
-            pull: None,
+            ..Press::new(on, cell, arrived)
         });
         self.selection.waiting = Some(waiting);
         self.ms = ms;
@@ -390,22 +670,7 @@ impl Screen {
         self.selection.taken = None;
         if let Some(last) = last.filter(|last| last.on == On::Field) {
             self.busy(ms, arrived);
-            let clicks = last.clicks.saturating_add(1);
-            // Empty space has no word.
-            let beside = self.selection.beside;
-            if let Some(field) = self.field() {
-                field.grab(if beside {
-                    Grain::Letter
-                } else {
-                    Grain::of_clicks(clicks)
-                });
-                self.selection.press = Some(Press {
-                    at: arrived,
-                    clicks,
-                    down: true,
-                    drags: false,
-                    ..last
-                });
+            if self.with_field(|own, field| own.grab(last, arrived, field)) {
                 self.keep_still();
                 self.stale = true;
                 return;
@@ -415,26 +680,12 @@ impl Screen {
         let (col, row) = cell;
         let tap = Input::Tap { col, row };
         self.take(tap, ms, arrived, &mut Vec::new().drain(..).peekable());
-        let held = self.field().is_some_and(|field| field.is_held());
-        if held {
+        if self.field().is_some_and(|field| field.is_held()) {
             self.catch_up();
-        }
-        let typed = self.frame.rows.iter().find(|row| row.cursor.is_some());
-        let moved = typed.map_or(0, |typed| i32::from(typed.y) - i32::from(row));
-        self.selection.press = Some(Press {
-            at: arrived,
-            cell,
-            clicks: 1,
-            down: held,
-            on: if held { On::Field } else { On::Button },
-            acts: true,
-            drags: false,
-            to: None,
-            moved: if self.selection.beside { 0 } else { moved },
-            pull: None,
-        });
-        if held {
+            self.selection.hold(cell, arrived, &self.frame);
             self.keep_still();
+        } else {
+            self.selection.press = Some(Press::new(On::Button, cell, arrived));
         }
     }
 
@@ -503,9 +754,9 @@ impl Screen {
         let Some(press) = press.filter(|press| press.down && press.on != On::Button) else {
             return;
         };
-        let (across, down) = (press.cell.0.abs_diff(cell.0), press.cell.1.abs_diff(cell.1));
-        let late = arrived >= press.at + SLIP;
         let begins = if press.on == On::Words {
+            let (across, down) = (press.cell.0.abs_diff(cell.0), press.cell.1.abs_diff(cell.1));
+            let late = arrived >= press.at + SLIP;
             // A click that slips has to open the row and must not copy a few letters of it. The
             // next row can begin right beside the pointer.
             let opens = matches!(&self.selection.waiting, Some(w) if w.target.is_some());
@@ -513,7 +764,7 @@ impl Screen {
             let slips = opens && near && across <= 1;
             down > 1 || across > 3 || late && !slips && (down > 0 || across > 0)
         } else {
-            down > 0 || across > 1 || late && across > 0
+            press.leaves(cell, arrived)
         };
         let goes_on = press.selects();
         if !begins && !goes_on {
@@ -599,7 +850,7 @@ impl Screen {
             let lost = || Some(self.selection.lost.as_ref()?.1.clone()).filter(|t| !t.is_empty());
             match self.selection.read().or_else(lost) {
                 None => self.stop_reading(),
-                Some(text) if saw => self.copied(cursor::Cut::quote(text)),
+                Some(text) if saw => self.selection.copies(cursor::Cut::quote(text)),
                 // Meanwhile, somebody may have copied something else.
                 Some(_) => {}
             }
@@ -641,19 +892,11 @@ impl Screen {
         self.stale |= self.field().is_some_and(|field| field.release(true));
     }
 
-    /// In a field, a click opens a folded paste.
     fn let_up(&mut self, saw: bool) {
-        let Some(press) = self.selection.press.as_mut().filter(|press| press.down) else {
-            return;
-        };
-        (press.down, press.pull) = (false, None);
-        let click = saw && !press.drags;
-        if self.field().is_some_and(|field| field.release(click)) {
-            // Other letters stand here now, so the next click begins anew.
-            self.selection.press = None;
-            self.stale = true;
+        if self.selection.is_down() {
+            self.stale |= self.with_field(|own, field| own.lift(saw, field));
+            self.keep_still();
         }
-        self.keep_still();
     }
 
     /// Every row can stand elsewhere now, so nothing goes on from the last press.
@@ -738,13 +981,6 @@ impl Screen {
         }
     }
 
-    /// This is on the clipboard then, and within reach of Ctrl+Y.
-    pub(super) fn copied(&mut self, cut: cursor::Cut) {
-        self.selection.taken = Some((format!("Copied {}", amount(cut.text())), false));
-        self.effects.push(Effect::Copy(cut.text().to_owned()));
-        (self.selection.clip, self.selection.cut) = (cut.clone(), cut);
-    }
-
     /// Copying, and Esc on what is selected of a text to read, come before the keys of a page.
     /// While somebody dictates, Esc and Ctrl+C are about the voice.
     fn reading_key(&mut self, key: Key, ms: u64, arrived: u64) -> bool {
@@ -762,7 +998,7 @@ impl Screen {
         self.selection.taken = None;
         let lost = lost.map(|(_, text)| text).filter(|text| !text.is_empty());
         if copies && let Some(text) = self.selection.read().or(lost) {
-            self.copied(cursor::Cut::quote(text));
+            self.selection.copies(cursor::Cut::quote(text));
         }
         if !stays {
             self.end_press();
@@ -772,91 +1008,33 @@ impl Screen {
         true
     }
 
-    /// Selects up to this cell. Beyond the rows in view, the next ones come.
-    fn reach(&mut self, cell: (u16, u16)) {
-        let Some(press) = self.selection.press else {
-            return;
-        };
-        let rows = self.text_rows();
-        let y = i32::from(cell.1) + press.moved;
-        let above = |(row, _): &&(&Row, usize)| i32::from(row.y) <= y;
-        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
-            return;
-        };
-        let (to, times) = match rows.iter().rfind(above) {
-            None => (Reach::Above, i32::from(first.0.y) - y),
-            Some(_) if y > i32::from(last.0.y) => (Reach::Below, y - i32::from(last.0.y)),
-            Some((_, letter)) => (Reach::Row(*letter), 1),
-        };
-        let inside = matches!(to, Reach::Row(_));
-        let col = cell.0.saturating_sub(first.0.start);
-        // However much the pointer moves out there, the rows come at their own pace.
-        if !inside
-            && let Some((_, due)) = press.pull
-            && self.ms < due
-        {
-            self.selection.press = Some(Press {
-                pull: Some((cell, due)),
-                ..press
-            });
-            return;
-        }
-        let Some(field) = self.field() else {
-            return;
-        };
-        let mut changed = false;
-        for _ in 0..times.min(MOST as i32) {
-            changed |= field.drag(to, col);
-        }
-        self.stale |= changed;
-        self.selection.press = Some(Press {
-            pull: (changed && !inside).then_some((cell, self.ms + PACE)),
-            ..press
-        });
+    fn reach(&mut self, cell: Cell) {
+        let (ms, rows) = (self.ms, text_rows(&self.frame));
+        self.stale |= self.with_field(|own, field| own.reach(cell, ms, &rows, field));
     }
 
-    /// The pointer rests beyond the text, and it is time for the next rows.
     pub(super) fn pull(&mut self) {
-        if let Some(press) = &mut self.selection.press
-            && let Some((cell, _)) = press.pull.take_if(|(_, due)| self.ms >= *due)
-        {
+        if let Some(cell) = self.selection.pulls(self.ms) {
             self.catch_up();
             self.keep_still();
             self.follow(cell);
         }
     }
 
-    /// Copying, and Esc on a selection, are the same in every field, so no part has keys for
-    /// them. While somebody dictates, Esc and Ctrl+C are about the voice.
+    /// While somebody dictates, Esc and Ctrl+C are about the voice.
     pub(super) fn selection_key(&mut self, input: &Input) -> bool {
         let Input::Key(key) = input else {
             return false;
         };
-        // Cmd+C leaves the selection. Ctrl+C ends it, and pressed again it does what it always
-        // does.
-        let stays = key.code == Code::Copy;
-        let copies = stays || key.code == Code::Char('c') && key.ctrl && !key.alt;
-        if !copies && *key != Key::plain(Code::Esc) {
-            return false;
+        if self.speaks() || !self.field().is_some_and(|field| field.selected().is_some()) {
+            return self.selection.key(*key, None);
         }
-        if self.speaks() {
-            return stays;
+        let took = self.with_field(|own, field| own.key(*key, field));
+        if took {
+            self.still_until = self.ms + HOLD;
+            (self.touched, self.quitting) = (true, false);
         }
-        let Some((field, cut)) = self.field().and_then(|field| {
-            let cut = field.copy()?;
-            Some((field, cut))
-        }) else {
-            return stays;
-        };
-        if !stays {
-            field.let_go();
-        }
-        if copies {
-            self.copied(cut);
-        }
-        self.still_until = self.ms + HOLD;
-        (self.touched, self.quitting) = (true, false);
-        true
+        took
     }
 
     /// Somebody dictates, so the row below the text is about that.
@@ -885,32 +1063,7 @@ impl Screen {
             true => self.parts[self.focus as usize].field(),
             false => None,
         };
-        let field = field.as_deref();
-        let says = Token::new(Tone::Text, self.selection.says(field)?);
-        // Copying and cutting stay where a finger is the only way to them. The names of their
-        // keys go before the folder does.
-        let key = |words, short| Token::new(Tone::Dim, words).or(20, short);
-        let copy = key("Ctrl+C copy", "⌃C copy").or(55, "copy").tap(COPY);
-        let drop = Token::new(Tone::Dim, "Esc deselect").or(10, "").tap(DROP);
-        let (says, keys) = match (field.and_then(Field::selected), &self.selection.taken) {
-            (Some(text), _) => {
-                let cut = key("Ctrl+X cut", "⌃X cut").or(55, "cut").tap(CUT);
-                (says.or(50, amount(text)), vec![copy, cut, drop])
-            }
-            // As long as the highlight shows, Esc is about that.
-            (_, Some(_)) if reads => (says, vec![drop]),
-            _ if reads => (says, vec![copy, drop]),
-            (_, Some((_, true))) => {
-                let back = key("Ctrl+Y put back", "⌃Y put back").tap(BACK);
-                (says, vec![back])
-            }
-            (_, Some(_)) => (says, Vec::new()),
-            _ => (says.or(20, "⌃A again: all").or(60, "").tap(ALL), Vec::new()),
-        };
-        Some(Foot {
-            left: vec![says],
-            right: keys,
-        })
+        self.selection.foot(field.as_deref())
     }
 
     /// The same beside the buttons of a reply, where there is less room.
@@ -929,22 +1082,13 @@ impl Screen {
 
     /// A tap on the words about a selection does what their key does. False for another tap.
     pub(super) fn selection_tap(&mut self, tap: &str, arrived: u64) -> bool {
-        let key = Key {
-            ctrl: tap == BACK,
-            ..Key::plain(match tap {
-                COPY => Code::Copy,
-                CUT => Code::Cut,
-                DROP => Code::Esc,
-                BACK => Code::Char('y'),
-                ALL => Code::All,
-                _ => return false,
-            })
+        let Some(key) = self.selection.key_of(tap, arrived) else {
+            return false;
         };
-        self.selection.tapped = Some(arrived);
         // Whoever taps a word that went away meanwhile must not close anything with Esc.
         let ours = self.reading_key(key, self.ms, arrived) || self.selection_key(&Input::Key(key));
         if !ours && key.code != Code::Esc {
-            if tap == BACK {
+            if puts_back(&Input::Key(key)) {
                 self.lend();
             }
             if self.replies.open() {
@@ -961,14 +1105,10 @@ impl Screen {
     /// Gives every field what was cut. Outside of a field, Ctrl+Y and a paste go to the prompt,
     /// too.
     fn lend(&mut self) {
-        let own = &mut self.selection;
-        let (cut, clip) = (std::mem::take(&mut own.cut), std::mem::take(&mut own.clip));
-        self.parts
-            .iter_mut()
-            .for_each(|part| part.lend(&cut, &clip));
+        let own = &self.selection;
+        self.parts.iter_mut().for_each(|part| own.lend(&mut **part));
         if let Some(field) = self.replies.field() {
-            field.lend(&cut, &clip);
+            field.lend(&own.cut, &own.clip);
         }
-        (self.selection.cut, self.selection.clip) = (cut, clip);
     }
 }

@@ -398,7 +398,7 @@ fn every_word_stays(acts: Vec<(Does, &str)>) -> Result<(), TestCaseError> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(96))]
+    #![proptest_config(ProptestConfig::with_cases(32))]
     #[test]
     fn no_word_gets_lost(acts in walk()) {
         every_word_stays(acts)?;
@@ -406,7 +406,7 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2_000))]
+    #![proptest_config(ProptestConfig::with_cases(2_100))]
     /// Now and then the few walks above miss something, and somebody else finds it.
     #[test]
     #[ignore = "It takes too long in a debug build. The speed test's build runs it."]

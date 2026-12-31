@@ -7,6 +7,8 @@
 //! off survive a restart. For a permission prompt in a session's pane, [`menus`] adds the whole
 //! request and the two answers that Vapor can press.
 
+mod below;
+pub(crate) use below::{act as act_below, open, read as read_below};
 mod held;
 pub(crate) mod lost;
 mod menus;
@@ -72,6 +74,7 @@ pub(crate) struct Menus {
     live: menus::Menus,
     questions: questions::Questions,
     native: native::Calls,
+    below: below::Below,
     pub(crate) held: held::Held,
     last: vapor_store::locks::Mutex<Vec<NotificationRow>>,
 }
@@ -151,15 +154,7 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
     if rows.iter().any(|row| waits(&row.content)) && super::usage::all_empty(state) {
         rows.retain(|row| !waits(&row.content));
     }
-    let priority = |row: &NotificationRow| {
-        (
-            row.life.snoozed_until,
-            !stops_an_agent(&row.content),
-            row.life.opened,
-        )
-    };
-    // Keep ties in the same order across reads, even when the clock stands still.
-    rows.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.id.cmp(&b.id)));
+    in_order(&mut rows);
     // Only login items need the local display names. Read them once for the queue.
     let logins = std::cell::LazyCell::new(|| {
         state
@@ -179,8 +174,24 @@ pub(crate) fn read(state: &DaemonState) -> Vec<Need> {
             need(state, db.as_ref(), row, login)
         })
         .collect();
-    state.notifications().menus.native.append(state, &mut needs);
+    state
+        .notifications()
+        .menus
+        .native
+        .append(state, None, &mut needs);
     needs
+}
+
+fn in_order(rows: &mut [NotificationRow]) {
+    let priority = |row: &NotificationRow| {
+        (
+            row.life.snoozed_until,
+            !stops_an_agent(&row.content),
+            row.life.opened,
+        )
+    };
+    // Keep ties in the same order across reads, even when the clock stands still.
+    rows.sort_unstable_by(|a, b| priority(a).cmp(&priority(b)).then_with(|| a.id.cmp(&b.id)));
 }
 
 /// [queue.first] Two missions can both have a w1. Use the titles from
@@ -703,7 +714,11 @@ pub(crate) fn idle_source(
         return None;
     }
     let task = state.get_task(n.session.as_deref()?)?;
-    if task.host_id.as_ref() != Some(state.host_id()) || actions::ended(&task).is_some() {
+    if task.host_id.as_ref() != Some(state.host_id())
+        || actions::ended(&task).is_some()
+        // The person can answer it where they are.
+        || state.notifications().menus.below.shows(&task.id, id)
+    {
         return None;
     }
     task.rex_block

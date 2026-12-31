@@ -11,7 +11,8 @@ use vapor_proto::home::Room;
 pub(super) type Cell = (u16, u16);
 
 /// Each place where a person writes, with the text cursor in an empty field. A new one belongs
-/// in this list.
+/// in this list. The rows below a session are no [`Screen`] and have a test of their own,
+/// `own_words_are_selected_copied_and_cut_as_in_every_field`.
 fn fields() -> Vec<(&'static str, Screen)> {
     let find = Key {
         ctrl: true,

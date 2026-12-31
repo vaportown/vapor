@@ -786,6 +786,7 @@ fn paid_draft_from_closed_explains_where_to_review_it() {
     let open = HomeRequest::Open {
         session: "old".into(),
         from: None,
+        need: None,
     };
     let draft = HomeReply::Draft {
         prompt: WORK.into(),

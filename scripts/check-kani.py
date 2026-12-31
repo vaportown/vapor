@@ -18,6 +18,7 @@ REPORT_HARNESS = "terminal_input::short_reports_cannot_hide_submit_or_cancel"
 PREFIX_HARNESS = "terminal_input::prefix_stability_across_chunk_boundaries"
 REFUSAL_HARNESS = "typed_input::kani_proofs::proof_refusal_blocks_all_unicode_control_layout_and_tag_chars"
 CHECK_HARNESS = "typed_input::kani_proofs::proof_check_blocks_control_escape_layout_and_tag_bytes"
+DOCK_HARNESS = "dock::kani_proofs::proof_a_region_ends_above_the_last_rows"
 # Keep these expectations independent of source discovery. Moving a harness to
 # another file cannot turn off verification. Renaming one requires review.
 EXPECTED = {
@@ -45,6 +46,11 @@ EXPECTED = {
         "matched bang control keyword",
         "matched five-byte control keyword",
         "rejected non-keyword prefix",
+    ),
+    DOCK_HARNESS: (
+        "a control with other marks", "a region that no terminal takes",
+        "a region of the client's own", "a region cut at the last rows",
+        "a number too large to count",
     ),
     "question::question_position_is_nonzero_and_bounded": ("accepted the last two-digit number",),
     "screen::kani_proofs::proof_arbitrary_byte_feed_invariants": (
@@ -121,6 +127,10 @@ CHECK_ASSERTIONS = {
     "!(0x2066..=0x206F).contains(&cp)",
     "!(0xFFF9..=0xFFFB).contains(&cp)",
     "!(0xE0000..=0xE007F).contains(&cp)",
+}
+
+DOCK_ASSERTIONS = {
+    "1 <= top && top < bottom", "bottom <= last", "bottom == last || bottom == end",
 }
 
 
@@ -232,6 +242,8 @@ def check(report, status, selected=tuple(EXPECTED)):
             required = {(name, f"assertion failed: {expr}") for expr in REFUSAL_ASSERTIONS}
         elif name == CHECK_HARNESS:
             required = {(name, f"assertion failed: {expr}") for expr in CHECK_ASSERTIONS}
+        elif name == DOCK_HARNESS:
+            required = {(name, f"assertion failed: {expr}") for expr in DOCK_ASSERTIONS}
         elif name in APPROVAL_ASSERTIONS:
             required = {(name, f"assertion failed: {expr}") for expr in APPROVAL_ASSERTIONS[name]}
             if name == "approval::kani_proofs::proof_active_subcommand_rejects_comments_quotes_and_missing_bytes":

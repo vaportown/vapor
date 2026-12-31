@@ -410,7 +410,9 @@ impl LivePty {
                         PromptWait::Incomplete
                     });
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => host_out
+                    .flush()
+                    .map_err(|e| format!("failed to write host output: {e}"))?,
             }
         }
     }

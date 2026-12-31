@@ -49,6 +49,8 @@ If the person requests another scheduler, use it and verify that its worker can 
 
 Prefer `vapor ask` for decisions in a wrapped session. Give every choice its own `--choice`. Use the client’s permission prompt for permissions.
 
+The question stands under **Needs you** and in the last rows of your session’s pane. There, the person presses Ctrl+Q or clicks the question to answer it. An answer in either place closes it in both. They can see the question and its choices, so leave both out of your message. The person can keep questions out of the pane with `vapor settings session-questions off`.
+
 Vapor can show client questions in **Needs you**. Claude Code and Antigravity can send questions through a launch hook. In OpenCode, allow the question tool once, then pick an answer or write your own. Codex can show a count while it works. Choose **Show question** to read it. **Expand question** asks Codex to redraw a clipped question in a larger view. **Close history search** and **Back to choices** return to the options. **Clear draft to cursor** removes text up to the cursor on the current line. Each step waits for a separate answer. If Vapor cannot verify a control, it shows the available text and waits. A possible question in a completed reply is a reading aid. It sends nothing.
 
 Vapor checks possible questions on this machine. Choose Local question hints during setup or in Settings (F4 on Home). In Settings, R opens Review setup and L opens Local models. The command is `vapor settings question-hints on` or `vapor settings question-hints off`. With hints on, Vapor sends one candidate line from a question preview to Muse Glimmer 1.5 or the person's chosen local model in Ollama. Leave downloads, setup, and settings changes to the person outside a session (`vapor local setup`). Hints start off unless the daemon has `VAPOR_QUESTION_MODEL=muse-glimmer-1.5`. A saved choice takes precedence. It skips the request when another model is loaded, the model is absent, or a check is in progress. A model can highlight text. Only the person can answer.
@@ -59,7 +61,7 @@ Vapor checks possible questions on this machine. Choose Local question hints dur
 - Put the question first, in one short sentence, and its background after it. The list under **Needs you** shows only the start of a long text.
 - Use `--no-wait` to return at once. Add `--expires-at <UTC timestamp>` to keep the question open after the session ends until the person answers or the deadline passes.
 - Use Markdown for replies and summaries. Give links descriptive labels and put commands and paths in backticks. Say what you did, and what went wrong, in your last message. Put a long report into a Markdown file in the project, and name the file there.
-- The person answers under **Needs you**. `vapor notification ls` lists what your session has waiting there. The open Vapor screen tells Rex when a request arrives, so leave the tab badge to Rex.
+- `vapor notification ls` lists what your session has waiting. The open Vapor screen tells Rex when a request arrives, so leave the tab badge to Rex.
 - Outside a mission, `vapor ask --permission "<one action and its target>?"` asks for permission to do that once. Only **Allow once** exits 0. Stop on any other result. The command changes nothing by itself.
 
 Interrupt only for what blocks your work: a sign-in, a decision, or an approval. Keep working where you can while you wait, and ask your questions together.
@@ -165,7 +167,7 @@ A monitor follows the session across login and client switches. A timer wakes th
 - Retry with the same `--key` to get the active monitor in this session. If you change the target or settings, Vapor keeps the active monitor, warns on stderr, and exits successfully. Only `--json` prints the active record on stdout for this conflict. Choose a different key to watch both. You can reuse the key after the monitor finishes.
 - `vapor monitor ls`, `vapor monitor show <id>`, `vapor monitor done <id>`, and `vapor monitor rm <id>` inspect, complete, or cancel monitors for this session. Starting a new conversation in place cancels monitors from the earlier conversation, while switching logins or harnesses in place keeps them active.
 
-On macOS, Vapor can show a new question or permission in Needs you after six seconds without input in the foreground Rex session that asked. The screen must already be open. Only the person can choose an answer. The person can turn the switch off with `vapor settings focus-needs off`.
+On macOS, Vapor can show a new question or permission in Needs you after six seconds without input in the foreground Rex session that asked, unless that session’s pane shows it. The screen must already be open. Only the person can choose an answer. The person can turn the switch off with `vapor settings focus-needs off`.
 
 ## Follow an upgrade test
 

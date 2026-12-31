@@ -19,18 +19,18 @@ use vapor_proto::{
 use vapor_store::missions::NewMission;
 use vapor_store::notifications::{Write, fresh_id};
 
-const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+pub(super) const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
 /// The parent of everything, which no session started.
-const OUTSIDE: Peer = Peer::Process(1);
+pub(super) const OUTSIDE: Peer = Peer::Process(1);
 
-fn state() -> DaemonState {
+pub(super) fn state() -> DaemonState {
     let state = DaemonState::new(Default::default(), None, None);
     state.set_local_token("person".into());
     state
 }
 
 /// This process.
-fn wrapper() -> Peer {
+pub(super) fn wrapper() -> Peer {
     Peer::Process(std::process::id())
 }
 
@@ -76,7 +76,7 @@ fn prompts(state: &DaemonState, session: &str, words: Option<&str>) {
 }
 
 /// What a program declares with `vapor ask`.
-fn content(title: &str, session: Option<&str>, request: &str) -> Content {
+pub(super) fn content(title: &str, session: Option<&str>, request: &str) -> Content {
     Content {
         need: Asks::Question,
         origin: Origin {
@@ -97,11 +97,17 @@ fn content(title: &str, session: Option<&str>, request: &str) -> Content {
 }
 
 /// Opens a record as `vapor ask` does.
-fn ask(state: &DaemonState, title: &str, session: Option<&str>, at: u64, request: &str) -> String {
+pub(super) fn ask(
+    state: &DaemonState,
+    title: &str,
+    session: Option<&str>,
+    at: u64,
+    request: &str,
+) -> String {
     open(state, content(title, session, request), at)
 }
 
-fn open(state: &DaemonState, content: Content, at: u64) -> String {
+pub(super) fn open(state: &DaemonState, content: Content, at: u64) -> String {
     let id = fresh_id().unwrap();
     let w = Write {
         host: &state.host_id().0,
@@ -118,13 +124,13 @@ fn open(state: &DaemonState, content: Content, at: u64) -> String {
     id
 }
 
-const TEXT: &str = r#"{"answer": {"kind": "text"}, "answer_path": "mailbox",
+pub(super) const TEXT: &str = r#"{"answer": {"kind": "text"}, "answer_path": "mailbox",
     "actions": [{"id": "reply", "label": "Reply"}, {"id": "dismiss", "label": "Dismiss"}]}"#;
-const CHOICE: &str = r#"{"answer": {"kind": "choice", "options": ["Redis", "Postgres"]},
+pub(super) const CHOICE: &str = r#"{"answer": {"kind": "choice", "options": ["Redis", "Postgres"]},
     "answer_path": "mailbox",
     "actions": [{"id": "choose", "label": "Choose"}, {"id": "dismiss", "label": "Dismiss"}]}"#;
 
-async fn post(
+pub(super) async fn post(
     state: &DaemonState,
     peer: Peer,
     token: &str,
@@ -159,7 +165,7 @@ fn shows(menu: Option<(u64, &str)>, took: Option<(u64, bool)>) -> Report {
 }
 
 /// Waits until the feed would show what `done` looks for.
-async fn until(state: &DaemonState, done: impl Fn(&[Need]) -> bool) -> Vec<Need> {
+pub(super) async fn until(state: &DaemonState, done: impl Fn(&[Need]) -> bool) -> Vec<Need> {
     let mut wake = state.home_signal().subscribe();
     loop {
         wake.borrow_and_update();
@@ -1466,7 +1472,7 @@ fn client_question(state: &DaemonState) {
     );
 }
 
-fn client_prompt(
+pub(super) fn client_prompt(
     state: &DaemonState,
     session: &str,
     kind: AttentionKind,

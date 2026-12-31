@@ -25,6 +25,7 @@ class Screen:
         self.style = self.plain = (None, None, False, False, False)  # fg, bg, bold, dim, inverse
         self.clear()
         self.x = self.y = 0
+        self.top, self.bottom, self.saved = 0, rows - 1, (0, 0, self.plain)  # the rows that scroll, and the cursor of `ESC 7`
         self.show, self.shape, self.alt, self.title = True, 0, False, ""
         self.sync, self.images, self.placed, self.odd = False, {}, {}, {}
         self.modes, self.rest = set(), ""
@@ -41,6 +42,7 @@ class Screen:
             for y, row in enumerate(old[:rows]):
                 self.grid[y][:min(cols, len(row))] = row[:cols]
             self.x, self.y = min(self.x, cols), min(self.y, rows - 1)
+            self.top, self.bottom = 0, rows - 1
         if xp and yp:
             self.cw, self.ch = xp / cols, yp / rows
 
@@ -73,8 +75,7 @@ class Screen:
                     self.string(m.group(1), m.group(2))
                     i = m.end()
                 else:
-                    if s[i + 1] not in "=>78c\\(":
-                        self.miss("ESC", s[i:i + 2])
+                    self.escape(s[i + 1])
                     i += 3 if s[i + 1] == "(" else 2
                 continue
             i += 1
@@ -94,11 +95,22 @@ class Screen:
                 self.put(c)
         return ended
 
+    def escape(self, c):
+        if c == "7":
+            self.saved = self.x, self.y, self.style
+        elif c == "8":
+            self.x, self.y, self.style = self.saved
+            self.x, self.y = min(self.x, self.cols), min(self.y, self.rows - 1)
+        elif c == "D":
+            self.down()
+        elif c not in "=>c\\(":
+            self.miss("ESC", c)
+
     def down(self):
-        if self.y + 1 >= self.rows:
-            self.grid.append([(" ", self.plain)] * self.cols)
-            self.grid.pop(0)
-        else:
+        if self.y == self.bottom:
+            self.grid.insert(self.bottom + 1, [(" ", self.plain)] * self.cols)
+            self.grid.pop(self.top)
+        elif self.y + 1 < self.rows:
             self.y += 1
 
     def put(self, c):
@@ -166,8 +178,13 @@ class Screen:
             self.sgr(args)
         elif not mark and end in "ABCD":
             dx, dy = {"A": (0, -one), "B": (0, one), "C": (one, 0), "D": (-one, 0)}[end]
+            first, last = self.top if self.y >= self.top else 0, self.bottom if self.y <= self.bottom else self.rows - 1
             self.x = max(0, min(self.cols - 1, self.x + dx))
-            self.y = max(0, min(self.rows - 1, self.y + dy))
+            self.y = max(first, min(last, self.y + dy))
+        elif not mark and not middle and end == "r":
+            top, bottom = n[0] or 1, min((n[1] if len(n) > 1 else 0) or self.rows, self.rows)
+            if top < bottom:
+                self.top, self.bottom, self.x, self.y = top - 1, bottom - 1, 0, 0
         elif not mark and end == "G":
             self.x = min(self.cols, one) - 1
         elif middle == " " and end == "q":

@@ -4,6 +4,7 @@
 //! Canonical wire and domain types shared across Vapor crates (`vapor-core`,
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
 
+pub mod below;
 pub mod chapters;
 pub mod connection;
 pub mod dispatch;

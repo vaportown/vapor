@@ -398,6 +398,87 @@ fn the_person_closes_the_classic_panel_to_edit_their_words() {
     }
 }
 
+// [queue.changed] [queue.person-answers] A question borrows rows from the same editor.
+#[test]
+fn a_panel_draft_survives_the_rows_a_question_takes_and_gives_back() {
+    use crate::below::tests as below;
+    use vapor_proto::home::Given;
+
+    let (mut client, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&client.writer));
+    let rows = below::asking(Vec::new());
+    let mut requests = rows.requests().unwrap();
+    router.input.share(rows.clone());
+    let mut host = dock::Docked::new(io::sink(), rows.clone());
+    let runner = PtySessionRunner::new(
+        RunnerConfig::new(ProviderKind::Claude, "/"),
+        LocalPoolStore::in_memory(),
+    );
+    let whole = TermSize {
+        rows: 24,
+        cols: 100,
+    };
+    let mut notice = renewal::SwitchNotice::new();
+    let mut sync = |client: &LivePty| {
+        router
+            .classic_panel(
+                client,
+                &ScreenView::read(client),
+                &mut notice,
+                &mut io::sink(),
+            )
+            .unwrap();
+    };
+    let panel = after_turn(100, ASIDE);
+    client.draw(panel.as_bytes());
+    let fit = host
+        .fit(whole, &client.screen, false, Instant::now())
+        .unwrap();
+    assert_eq!(fit.size, whole);
+    runner.client_resized(whole, fit, &router.input);
+    sync(&client);
+    let mut redraw = |client: &mut LivePty, whole| {
+        let fit = host
+            .fit(whole, &client.screen, false, Instant::now())
+            .unwrap();
+        assert!(runner.client_resized(whole, fit, &router.input));
+        client.resize(fit.size);
+        client.draw(panel.as_bytes());
+        sync(client);
+        fit.size.rows
+    };
+
+    // A change to the terminal itself must invalidate the draft.
+    router.forward(b"first");
+    assert!(router.has_draft());
+    let whole = TermSize { rows: 25, ..whole };
+    assert_eq!(redraw(&mut client, whole), whole.rows);
+    assert!(!router.has_draft());
+
+    router.forward(b"unfinished");
+    assert!(router.has_draft());
+    rows.ask(vec![below::question("q", &["Yes", "No"])]);
+    for open in [true, false] {
+        assert_eq!(redraw(&mut client, whole) < whole.rows, open);
+        assert!(router.has_draft(), "question open: {open}");
+        if open {
+            router.forward(b"\x11answer");
+            rows.wait(below::PAUSE);
+            router.forward(b"\r");
+            let given = below::answered(requests.try_recv().ok());
+            assert_eq!(given, Some(Given::Text("answer".into())));
+            rows.ask(Vec::new());
+        }
+    }
+    assert!(written.text().is_empty());
+    rows.wait(below::PAUSE);
+    router.forward(b"\x1b");
+    client.draw(vapor_vt::samples::CLAUDE_IDLE.as_bytes());
+    sync(&client);
+    assert_eq!(written.text(), "\x1bunfinished");
+    assert_eq!(router.enters(), 0);
+}
+
 // [queue.changed] Esc can reach the panel before the next word, and a mouse
 // report can arrive while the editor is redrawing.
 #[test]

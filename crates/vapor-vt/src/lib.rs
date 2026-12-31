@@ -12,6 +12,7 @@ mod claude_question;
 mod claude_screen;
 mod codex_screen;
 mod dialog;
+mod dock;
 pub mod folder_question;
 mod imports_question;
 mod menu_end;
@@ -53,6 +54,7 @@ pub use codex_screen::{
     codex_recap_card_lines, codex_reply_ambiguous, codex_working_session,
 };
 pub use dialog::{ClientDialog, ClientPrompts, client_dialog_lines, client_prompts};
+pub use dock::{Dock, give_back, rows_below_cursor};
 pub use folder_question::{
     FolderQuestion, FolderStep, read_folder_question, read_folder_question_lines,
     trust_can_be_declined,

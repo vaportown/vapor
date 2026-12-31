@@ -2149,6 +2149,10 @@ pub enum HomeRequest {
         /// The Rex block that shows this screen, so Rex switches the right window.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
+        /// The question of this session that the person came to answer. It stands below the
+        /// client ([`crate::below`]), and what they type there goes to it first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        need: Option<String>,
     },
     /// Close the idle session's pane without switching to Rex. [sessions.open]
     ArchivePane {

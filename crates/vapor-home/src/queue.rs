@@ -9,6 +9,8 @@
 //! stand above its answers stands beside them. Where that isn't possible, it is read by itself,
 //! page by page. The answers stay above the request and count once every row was in view.
 
+pub mod below;
+
 use crate::controls::ChoiceRows;
 use crate::cursor::{Field, Typed};
 use crate::dictation::{Dictation, End, Taps};
@@ -97,7 +99,7 @@ pub struct Queue {
     from: String,
     /// An open field or a refused answer stays with its old title. More than one
     /// answer can come back while the person is still reading the first.
-    finished: VecDeque<(String, Field)>,
+    finished: VecDeque<Left>,
     sent: Vec<Sent>,
     /// Items that the person put off here, in this order, and their versions.
     later: Vec<(String, String)>,
@@ -116,6 +118,11 @@ pub struct Queue {
     misheard: bool,
     /// An answer that goes out by itself, because Enter was pressed before its last words came.
     wish: Option<HomeRequest>,
+    /// The items stand below the session that asks. Nothing else has a use for the keys there.
+    below: bool,
+    /// There, words whose question is gone wait behind what the session still asks. Whoever is
+    /// at them keeps them in front.
+    behind: bool,
 }
 
 /// The place in an answer survives even if the next program cannot read the old feed.
@@ -137,10 +144,44 @@ struct Sent {
     until: Secs,
     /// It opens the window where the person goes on, and the item stays.
     opens: bool,
+    /// A question that comes back before the reply can be answered again.
+    given: Given,
+    /// What stood in the field when the answer went out. Below a session, the question can come
+    /// back before the reply, and then somebody writes on.
+    words: String,
+    /// The daemon has taken it.
+    taken: bool,
     /// If the question disappears before the reply, keep the original field
     /// here. The outgoing text can also contain labels of ticked choices.
-    awaiting_text_reply: bool,
     field: Option<Field>,
+}
+
+impl Sent {
+    fn awaits_text(&self) -> bool {
+        !self.taken && matches!(self.given, Given::Text(_))
+    }
+
+    /// Whether these words went out as this answer.
+    fn gave(&self, version: &(String, String), words: &str) -> bool {
+        matches!(self.given, Given::Text(_)) && self.version == *version && self.words == words
+    }
+}
+
+/// What somebody wrote for a question that is gone.
+#[derive(Debug)]
+struct Left {
+    /// The old title.
+    from: String,
+    field: Field,
+    /// The version of the question. Below its session, it can come back.
+    of: Option<(String, String)>,
+}
+
+impl Left {
+    fn new(from: String, field: Field, of: (String, String)) -> Self {
+        let of = Some(of);
+        Self { from, field, of }
+    }
 }
 
 /// What the person can do with an item.
@@ -150,6 +191,8 @@ enum Choice {
     ShowAll(usize),
     /// All the text fits, but answering takes a separate action.
     ShowActions,
+    /// The same below a session.
+    ShowAnswers,
     /// The answer at this place.
     Answer(usize),
     /// An answer in their own words.
@@ -223,6 +266,13 @@ pub(crate) fn is(need: &Need, version: &(String, String)) -> bool {
 
 pub(crate) fn version(need: &Need) -> (String, String) {
     (need.id.clone(), need.seen.clone())
+}
+
+/// Whether what somebody wrote stays when its question goes away. The words for a client's own
+/// question go with it. Below the session they stay, because the rest of them would go to the
+/// client or to the next question. Nothing there is ever saved.
+fn keeps(below: bool, version: &(String, String)) -> bool {
+    below || !version.1.starts_with("question-")
 }
 
 // [queue.unsure] A poll can end before the client renews it for the same question.
@@ -401,6 +451,8 @@ fn label(choice: Choice, need: &Need, ticked: &[usize]) -> String {
         }
         Choice::ShowAll(rows) => return format!("Show all ({rows} lines)"),
         Choice::ShowActions => "Show actions",
+        Choice::ShowAnswers if need.reply == Reply::Text => "Answer",
+        Choice::ShowAnswers => "Show answers",
         Choice::Write => "Other…",
         Choice::Send => "Send",
         Choice::Later => "Later",
@@ -1022,14 +1074,16 @@ impl Queue {
         Some(self.written.entry(at).or_default())
     }
 
-    /// A late refusal waits its turn behind the field that has the cursor.
-    fn finished(&self) -> Option<&(String, Field)> {
-        self.finished.front().filter(|_| !self.writing)
+    /// A late refusal waits its turn behind the field that has the cursor, and below a session
+    /// behind the question that stands there.
+    fn finished(&self) -> Option<&Left> {
+        let front = self.finished.front();
+        front.filter(|_| !self.writing && !self.behind)
     }
 
     fn finished_field(&mut self) -> Option<&mut Field> {
         self.finished()?;
-        self.finished.front_mut().map(|(_, field)| field)
+        self.finished.front_mut().map(|left| &mut left.field)
     }
 
     /// The empty rows under "All clear", while it stands.
@@ -1109,12 +1163,16 @@ impl Queue {
             let in_preview = |(width, rows)| whole(need, home, &beside(width, rows, cx)).2;
             if long > START + 1 && cx.beside.is_some_and(in_preview) {
                 shown.cut = true;
-            } else if long > SHORT || shown.height(home, cx) > cx.rows.into() {
-                shown.cut = self.spare == 0 || long > self.inline_rows();
+            } else if long > SHORT && !self.below || shown.height(home, cx) > cx.rows.into() {
+                shown.cut = long > self.inline_rows() || self.spare == 0 && !self.below;
                 shown.choices = choices(need, Some(long), home, cx);
                 if !shown.cut {
                     // More room must never turn Enter on a report into Archive.
-                    shown.choices[0] = Choice::ShowActions;
+                    shown.choices[0] = if self.below {
+                        Choice::ShowAnswers
+                    } else {
+                        Choice::ShowActions
+                    };
                 }
             }
         }
@@ -1145,6 +1203,10 @@ impl Queue {
             false if thumbs(cx) || cx.rows < LOW => 0,
             false => 2,
         };
+        if self.below {
+            // The line above these rows says what the first of them asks.
+            return at..count.min(at + 1 + few);
+        }
         // A large pane keeps rows for the queue, also while nothing stands on them.
         let free = cx.room.map_or(0, |room| {
             (usize::from(room) + self.spare).saturating_sub(rows)
@@ -1263,6 +1325,11 @@ impl Queue {
         }
         let version = version(need);
         self.refused.remove(&version);
+        let words = self
+            .written
+            .get(&version)
+            .map_or("", Field::text)
+            .to_owned();
         let rows = match self.open || self.page.is_some() {
             true => 0,
             false => self.full(shown, true, home, cx).len(),
@@ -1272,7 +1339,9 @@ impl Queue {
             from: need.from.clone(),
             until: cx.now + HIDE,
             opens,
-            awaiting_text_reply: matches!(given, Given::Text(_)),
+            given: given.clone(),
+            words,
+            taken: false,
             field: None,
         });
         if !opens {
@@ -1296,7 +1365,7 @@ impl Queue {
             return Did::And(Then::Say(self.first(shown, cx).1.into()));
         };
         match choice {
-            Choice::ShowAll(_) | Choice::ShowActions => {
+            Choice::ShowAll(_) | Choice::ShowActions | Choice::ShowAnswers => {
                 let all = Shown {
                     need,
                     text: shown.text.clone(),
@@ -1338,6 +1407,7 @@ impl Queue {
                     return ask(HomeRequest::Open {
                         session: session.clone(),
                         from: None,
+                        need: Some(need.id.clone()),
                     });
                 }
                 if let Some(id) = &need.mission {
@@ -1373,7 +1443,8 @@ impl Queue {
     /// The item goes behind all the others.
     fn put_off(&mut self, need: &Need, home: &Home, cx: &Cx) -> Then {
         let count = self.items(home, cx).len();
-        if count < 2 {
+        // Below a session, an item that waits by itself still gives back its rows.
+        if count < 2 && !self.below {
             return Then::Say("Nothing else needs you.".into());
         }
         self.later.retain(|(id, _)| *id != need.id);
@@ -1599,7 +1670,7 @@ impl Part for Queue {
             ));
             return lines;
         }
-        if let Some((from, field)) = self.finished() {
+        if let Some(Left { from, field, .. }) = self.finished() {
             let close = |key: &str, piece| Line {
                 tap: Some(Tap(CLOSE_FINISHED.into())),
                 ..Line::new(key, vec![piece])
@@ -1746,21 +1817,30 @@ impl Part for Queue {
         let (does, enter) = match shown.choice() {
             Some(Choice::ShowAll(rows)) => (format!("{rows} lines"), "↵ show all"),
             Some(Choice::ShowActions) => (format!("{all} lines"), "↵ show actions"),
+            Some(Choice::ShowAnswers) => (String::new(), "↵ show answers"),
             Some(Choice::Answer(n)) => {
                 let answer = &answers(need)[n];
-                let covers = answer.covers.iter().map(|covers| format!(": {covers}"));
+                let does = match &answer.covers {
+                    // The answer itself stands in the row below, in full.
+                    covers if self.below => covers.clone().unwrap_or_default(),
+                    Some(covers) => format!("{}: {covers}", answer.label),
+                    None => answer.label.clone(),
+                };
                 let enter = match answer.opens {
                     true => "↵ open",
                     false if ticks(need, n) => "↵ choose",
                     false => "↵ send",
                 };
-                (answer.label.clone() + &covers.collect::<String>(), enter)
+                (does, enter)
             }
             Some(Choice::Write) if self.writing => ("Your own words".into(), "↵ send · Esc back"),
             Some(Choice::Write) => ("Your own words".into(), "↵ write"),
             Some(Choice::Send) => {
                 let ticked = self.ticks(need).iter().map(|n| words(need, *n));
                 (ticked.collect::<Vec<_>>().join(", "), "↵ send")
+            }
+            Some(Choice::Later) if self.below && items.len() < 2 => {
+                ("One row until you answer".into(), "↵ later")
             }
             Some(Choice::Later) => ("Behind the others".into(), "↵ later"),
             Some(Choice::Read) => ("Latest message".into(), "↵ read"),
@@ -1769,10 +1849,9 @@ impl Part for Queue {
             None => ("Choose an answer".into(), self.first(&shown, cx).0),
         };
         let least = does.width().min(TITLE);
-        let mut left = vec![
-            dim(called(need)).or(1, ""),
-            Token::title(Tone::Text, does, least),
-        ];
+        let kind = (!self.below).then(|| dim(called(need)).or(1, ""));
+        let mut left: Vec<_> = kind.into_iter().collect();
+        left.push(Token::title(Tone::Text, does, least));
         left.extend(login(need, home).map(|login| dim(&login.name).or(2, "")));
         let [speak, cancel, send] = KEYS.map(|(name, _)| name.to_owned());
         let right = match self.voice.now().filter(|_| self.hears(need)) {
@@ -2352,7 +2431,10 @@ impl Part for Queue {
         let last: Vec<_> = needs.iter().rev().take_while(here).map(version).collect();
         self.later
             .retain(|v| !last.contains(v) && needs.iter().any(|n| is(n, v)));
-        self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        // Below a session, they can outlive their question.
+        if !self.below {
+            self.ticked.retain(|v, _| needs.iter().any(|n| is(n, v)));
+        }
         let is_of = |need: &Need, rows: &str| {
             let width = rows.strip_prefix(&key(need));
             width.is_some_and(|width| width.starts_with(' '))
@@ -2379,32 +2461,85 @@ impl Part for Queue {
             if self.spoken.as_ref() == Some(at) {
                 self.voice.stop(&mut field);
             }
-            if !at.1.starts_with("question-") {
-                self.finished
-                    .push_front((std::mem::take(&mut self.from), field));
+            // Without any words, a field below a session would only stand in the way.
+            let nothing = self.below && field.is_empty();
+            // A question that takes only words has its field open when nobody is there, too.
+            let went = |sent: &Sent| sent.gave(at, field.text());
+            if self.below && self.sent.iter().any(went) {
+                // The daemon's word decides about them.
+                self.written.insert(at.clone(), field);
+            } else if keeps(self.below, at) && !nothing {
+                let from = std::mem::take(&mut self.from);
+                self.finished.push_front(Left::new(from, field, at.clone()));
+                // Whoever was writing is at these words, whatever else is asked.
+                self.behind = false;
             }
         }
+        // What stood in the field when an answer went out, and whether the daemon has it.
+        let answered = self.sent.iter().map(|sent| {
+            let has = self.below && sent.taken && matches!(sent.given, Given::Text(_));
+            (sent.version.clone(), sent.words.clone(), has)
+        });
+        let answered: Vec<_> = answered.collect();
+        // Those words are done, also when another answer followed them.
+        let has = |v: &(String, String), field: &Field| {
+            let mut answered = answered.iter();
+            answered.any(|(of, words, has)| *has && of == v && field.text() == words)
+        };
+        // While the daemon says nothing, somebody can answer again. The words wait for each of
+        // these answers.
+        let mut held = Vec::new();
         self.sent.retain_mut(|sent| {
             if needs.iter().any(|n| is(n, &sent.version)) {
                 return true;
             }
-            if sent.awaiting_text_reply && sent.field.is_none() {
-                sent.field = self.written.remove(&sent.version);
+            // Below a session, words that somebody began beside a chosen answer wait for the
+            // daemon's word, too.
+            let waits = sent.awaits_text() || self.below && !sent.taken;
+            if waits && sent.field.is_none() {
+                let field = self.written.remove(&sent.version);
+                // Without any words, it would only hide its question once that is back.
+                let hides = |field: &Field| self.below && field.is_empty();
+                sent.field = field.filter(|field| !hides(field) && !has(&sent.version, field));
             }
-            sent.field.is_some()
+            if sent.field.is_some() {
+                held.push(sent.version.clone());
+            }
+            sent.field.is_some() || waits && held.contains(&sent.version)
         });
         self.refused.retain(|v, from| {
             if needs.iter().any(|n| is(n, v)) {
                 return true;
             }
             if let Some(field) = self.written.remove(v)
-                && !v.1.starts_with("question-")
+                && keeps(self.below, v)
                 && !field.is_empty()
+                && !has(v, &field)
             {
-                self.finished.push_back((std::mem::take(from), field));
+                let left = Left::new(std::mem::take(from), field, v.clone());
+                self.finished.push_back(left);
             }
             false
         });
+        // Below a session, the client has the keys most of the time. Whoever left a begun answer
+        // there comes back to it, also without its question.
+        if self.below {
+            // What went out as an answer is done. What they wrote after that isn't.
+            let done = |v: &(String, String), field: &Field| {
+                let mut answered = answered.iter();
+                answered.any(|(of, words, _)| of == v && field.text() == words)
+            };
+            let gone = self.written.iter().filter(|(v, field)| {
+                !needs.iter().any(|need| is(need, v)) && !field.is_empty() && !done(v, field)
+            });
+            let mut gone: Vec<_> = gone.map(|(v, _)| v.clone()).collect();
+            gone.sort();
+            for version in gone {
+                let field = self.written.remove(&version).unwrap_or_default();
+                let left = Left::new("Question".into(), field, version);
+                self.finished.push_back(left);
+            }
+        }
         self.written.retain(|v, _| needs.iter().any(|n| is(n, v)));
         if self.finished().is_some() {
             return;
@@ -2438,7 +2573,8 @@ impl Part for Queue {
         let sent = match to {
             HomeRequest::Answer { need, seen, given } => self.sent.iter().position(|sent| {
                 (&sent.version.0, &sent.version.1) == (need, seen)
-                    && sent.awaiting_text_reply == matches!(given, Given::Text(_))
+                    && !sent.taken
+                    && sent.given == *given
             }),
             _ => None,
         };
@@ -2448,27 +2584,49 @@ impl Part for Queue {
                     self.sent.remove(index);
                     return Did::And(Then::Say(GOES_ON.into()));
                 }
-                if self.sent[index].field.is_some() {
-                    self.sent.remove(index);
-                } else {
-                    self.sent[index].awaiting_text_reply = false;
+                let sent = &mut self.sent[index];
+                sent.taken = true;
+                if let Some(field) = sent.field.take() {
+                    let sent = self.sent.remove(index);
+                    // Somebody can have written on after the answer went out.
+                    let more = !field.is_empty() && field.text() != sent.words;
+                    if keeps(self.below, &sent.version) && more {
+                        let left = Left::new(sent.from, field, sent.version);
+                        self.finished.push_back(left);
+                    }
                 }
             }
             return Did::Done;
         };
         self.clear = None;
+        // Below its session, the sign in front of the words says enough.
+        let says = |from: &str| {
+            if self.below {
+                say.clone()
+            } else {
+                format!("{from}: {say}")
+            }
+        };
         // A refusal belongs to the version we sent, even if its ID has been reused.
         let say = if let Some(index) = sent {
-            let sent = self.sent.remove(index);
-            let message = format!("{}: {say}", sent.from);
-            if sent.awaiting_text_reply {
-                // [queue.changed] Enter can cross a poll renewal. Keep a
-                // private draft only while this exact form is in the feed.
-                let private = sent.version.1.starts_with("question-");
-                let ended = why == Refusal::Gone || (why == Refusal::Changed && !private);
+            let message = says(&self.sent[index].from);
+            let mut sent = self.sent.remove(index);
+            // The words of a question that is gone go on to the next answer that is on its way.
+            let gone = !home.needs.iter().any(|n| is(n, &sent.version));
+            let next = self.sent.iter_mut().find(|next| {
+                gone && !next.taken && next.field.is_none() && next.version == sent.version
+            });
+            if let Some(next) = next {
+                next.field = sent.field.take();
+            }
+            if sent.awaits_text() {
+                // [queue.changed] Enter can cross a poll renewal. Keep a client's draft
+                // with the same form. Below a session, wait until the question goes.
+                let keep = keeps(self.below, &sent.version);
+                let ended =
+                    !self.below && (why == Refusal::Gone || why == Refusal::Changed && keep);
                 // A field already taken out of the list stays with the old question.
-                if !ended && sent.field.is_none() && home.needs.iter().any(|n| is(n, &sent.version))
-                {
+                if !ended && sent.field.is_none() && !gone {
                     self.refused.insert(sent.version, sent.from);
                 } else if let Some(field) =
                     sent.field.or_else(|| self.written.remove(&sent.version))
@@ -2476,18 +2634,24 @@ impl Part for Queue {
                     if self.at.as_ref() == Some(&sent.version) {
                         self.writing = false;
                     }
-                    if !private {
-                        self.finished.push_back((sent.from, field));
+                    if keep {
+                        let left = Left::new(sent.from, field, sent.version);
+                        self.finished.push_back(left);
                     }
                 }
+            } else if let Some(field) = sent.field.filter(|field| !field.is_empty()) {
+                // Its question is gone, and nobody took the answer that somebody chose there.
+                let left = Left::new(sent.from, field, sent.version);
+                self.finished.push_back(left);
             }
             message
         } else if let HomeRequest::Later { need } = to {
-            self.later.retain(|(id, _)| id != need);
-            match home.needs.iter().find(|n| n.id == *need) {
-                Some(n) => format!("{}: {say}", n.from),
+            let message = match home.needs.iter().find(|n| n.id == *need) {
+                Some(n) => says(&n.from),
                 None => say,
-            }
+            };
+            self.later.retain(|(id, _)| id != need);
+            message
         } else {
             say
         };
@@ -2521,7 +2685,7 @@ impl Part for Queue {
         let finished: Vec<_> = self
             .finished
             .iter()
-            .map(|(title, field)| (title, field.save()))
+            .map(|left| (&left.from, left.field.save()))
             .collect();
         let ticked: Vec<_> = self
             .ticked
@@ -2550,7 +2714,11 @@ impl Part for Queue {
                 for (title, saved) in fields {
                     let mut field = Field::default();
                     field.restore(saved);
-                    self.finished.push_back((title, field));
+                    self.finished.push_back(Left {
+                        from: title,
+                        field,
+                        of: None,
+                    });
                 }
             }
             if let Ok(ticked) = serde_json::from_value::<Vec<((String, String), Vec<usize>)>>(

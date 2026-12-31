@@ -30,6 +30,7 @@ pub const ALL: [Setting; Setting::ALL.len()] = [
     Setting::SwitchLogins,
     Setting::OtherClients,
     Setting::FocusNeeds,
+    Setting::SessionQuestions,
     Setting::Shepherd,
     Setting::QuestionHints,
     Setting::CloseFinished,

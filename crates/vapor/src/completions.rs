@@ -133,6 +133,7 @@ const SETTING_NAMES: &[&str] = &[
     "other-clients",
     "renew-sign-ins",
     "focus-needs",
+    "session-questions",
     "shepherd",
     "question-hints",
     "close-finished",

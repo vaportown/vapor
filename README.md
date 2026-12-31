@@ -188,7 +188,7 @@ To allow switches between logins of the same client while keeping a session from
 
 On an API or cloud connection, you answer permission requests yourself.
 
-With **Approve routine permissions** on, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read a request in full and with certainty, open the pane to answer it. For questions an agent sends with `vapor ask`, you can [answer from another terminal](docs/notifications.md).
+With **Approve routine permissions** on, the client's own review, a fixed rule, or a model on one of your logins can allow a request once. Requests involving money, secrets, or large deletions stay with you. Other requests that Vapor can't approve wait on the screen too. If Vapor can't read a request in full and with certainty, open the pane to answer it. When an agent asks with `vapor ask`, the question appears in the last rows of its pane. Press Ctrl+Q to answer there, use **Needs you**, or [answer from another terminal](docs/notifications.md).
 
 A session in plan mode or a read-only sandbox stays there on every login and client. Vapor leaves its requests to you until you switch the mode.
 

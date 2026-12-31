@@ -1835,7 +1835,8 @@ fn only_an_open_login_shows_the_month_and_tapping_a_limit_opens_its_session() {
             part.tap(line.tap.as_ref().unwrap(), &home, &pane),
             Did::And(Then::Ask(HomeRequest::Open {
                 session: "work-3".into(),
-                from: None
+                from: None,
+                need: None,
             }))
         );
         part.tap(&login, &home, &pane);
@@ -2731,6 +2732,7 @@ fn the_settings_take_the_place_of_the_logins() {
  [✓] Switch logins at usage limits
    [✓] Also switch to another client
  [✓] Focus Needs you when idle
+ [✓] Questions below their session
  [✓] Run Vapor Shepherd
  [ ] Local question hints
      Send question lines to local Ollama.
@@ -2994,7 +2996,7 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
         (lines.len(), blank)
     };
     // One after the shortcuts, one under the words above the switches, and one between them.
-    let (all, close, short) = ((44, 13), (32, 1), (25, 1));
+    let (all, close, short) = ((47, 14), (34, 1), (26, 1));
     let alone = |rows, width| Cx {
         rows,
         room: None,
@@ -3003,19 +3005,19 @@ fn settings_have_space_between_them_for_a_thumb_or_where_there_is_room() {
     let low = |rows| alone(rows, 48);
     for (pane, shown) in [
         (low(60), all),
-        (low(44), all),
-        (low(43), close),
-        (low(32), close),
-        (low(31), short),
+        (low(47), all),
+        (low(46), close),
+        (low(34), close),
+        (low(33), short),
         // Beside other parts, all of the sentences show. The others give way first.
-        (tall(48, 44), all),
-        (tall(48, 43), close),
+        (tall(48, 47), all),
+        (tall(48, 46), close),
         (tall(48, 5), close),
     ] {
         assert_eq!(rows(&pane), shown, "{pane:?}");
     }
     // On a phone, each shortcut has space above it, too.
-    assert_eq!(rows(&alone(20, 37)).1, 15);
+    assert_eq!(rows(&alone(20, 37)).1, 16);
 }
 
 #[test]
@@ -3134,7 +3136,8 @@ fn a_second_tap_folds_a_login_and_a_tap_on_a_pill_does_what_it_says() {
         open,
         HomeRequest::Open {
             session,
-            from: None
+            from: None,
+            need: None,
         }
     );
 }

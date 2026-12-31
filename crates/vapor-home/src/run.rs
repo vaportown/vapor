@@ -116,13 +116,7 @@ impl Options {
     pub fn from_env() -> Self {
         let var = |name: &str| std::env::var(name).unwrap_or_default();
         let (term, program) = (var("TERM"), var("TERM_PROGRAM"));
-        let depth = if !var("NO_COLOR").is_empty() || term == "dumb" {
-            Depth::None
-        } else if program == "rex" || matches!(var("COLORTERM").as_str(), "truecolor" | "24bit") {
-            Depth::Full
-        } else {
-            Depth::Few
-        };
+        let depth = Depth::from_env();
         // A program between this one and the terminal shows the question as a title, and the
         // Mac's own terminal prints it.
         let deaf = ["TMUX", "STY"].iter().any(|name| !var(name).is_empty());

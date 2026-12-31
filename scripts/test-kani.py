@@ -40,6 +40,8 @@ def sample(unreachable=False, selected=names):
             checks = [(name, "assertion failed: " + expr) for expr in sorted(runner["REFUSAL_ASSERTIONS"])]
         elif name == runner["CHECK_HARNESS"]:
             checks = [(name, "assertion failed: " + expr) for expr in sorted(runner["CHECK_ASSERTIONS"])]
+        elif name == runner["DOCK_HARNESS"]:
+            checks = [(name, "assertion failed: " + expr) for expr in sorted(runner["DOCK_ASSERTIONS"])]
         elif name in runner["APPROVAL_ASSERTIONS"]:
             checks = [(name, "assertion failed: " + expr)
                       for expr in runner["APPROVAL_ASSERTIONS"][name]]
@@ -122,6 +124,16 @@ class ResultTests(unittest.TestCase):
                     self.assertIn(text, good)
                     with self.assertRaises(ValueError):
                         check(good.replace(text, "unrelated", 1), 0)
+
+    def test_the_last_rows_need_their_assertions_and_witnesses(self):
+        name = runner["DOCK_HARNESS"]
+        good = sample(selected=[name])
+        check(good, 0, [name])
+        for text in (*runner["DOCK_ASSERTIONS"], *runner["EXPECTED"][name]):
+            with self.subTest(text=text):
+                self.assertIn(text, good)
+                with self.assertRaises(ValueError):
+                    check(good.replace(text, "unrelated", 1), 0, [name])
 
     def test_numbered_question_bounds_are_required(self):
         name = "question::question_position_is_nonzero_and_bounded"

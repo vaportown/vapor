@@ -1065,6 +1065,7 @@ fn home_observations_hide_request_and_reply_content_and_skip_live_queries() {
     let request = HomeRequest::Open {
         session: "private".into(),
         from: Some("private".into()),
+        need: None,
     };
     for (why, expected) in [
         (Refusal::Failed, ResultCode::Error),

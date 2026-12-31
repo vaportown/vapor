@@ -89,6 +89,7 @@ impl Screen {
                     HomeRequest::Open {
                         session,
                         from: None,
+                        need: None,
                     }
                 };
                 done.note.clear();
