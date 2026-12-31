@@ -1602,6 +1602,63 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
     }
 }
 
+// [sessions.reopen] [sessions.options] The replacement can show its welcome
+// screen until the person closes it, without ever saving its own conversation.
+#[tokio::test]
+async fn reopening_an_unconfirmed_handoff_uses_the_client_that_saved_the_conversation() {
+    use ProviderKind::{Claude, Codex};
+    for (saved, choice, replacement, model) in [
+        (Claude, Family::Opus, Codex, "gpt-6.3-astra"),
+        (Codex, Family::Astra, Claude, "opus"),
+    ] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut task = working(&state);
+        task.state = TaskState::Exited;
+        task.provider = replacement;
+        task.account_id = Some(AccountId(format!("{}:a", replacement.as_str())));
+        let login = format!("{}:a", saved.as_str());
+        let native = json!({"provider":saved, "id":CONVERSATION, "account_id":login});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), native);
+        let chosen = Started::new(choice, Some(Effort::Max));
+        task.facets.insert(Started::FACET.into(), chosen.kept_up());
+        task.facets.insert(
+            OPTIONS.into(),
+            json!(Options {
+                model: Some(model.into()),
+                effort: Some("max".into()),
+                permissions: "off".into(),
+                ..Options::default()
+            }),
+        );
+        state.hold_tasks().upsert(task);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+
+        assert_eq!(resume(&state, "one").await.unwrap().as_deref(), Some("one"));
+        let task = state.get_task("one").unwrap();
+        let asked = rex.lock().unwrap().clone();
+        let [pane] = opens(&asked)[..] else {
+            panic!("{asked:?}")
+        };
+        let command = pane["command"].as_array().unwrap();
+        assert!(
+            command.ends_with(&[json!(saved.as_str()), json!("--task"), json!("one")]),
+            "{command:?}"
+        );
+        assert_eq!(task.provider, saved);
+        assert_eq!(task.account_id, Some(AccountId(login.clone())));
+        assert_eq!(Started::of(&task), Some(chosen));
+        let resume = &task.facets[RESUME_FACET];
+        assert_eq!(resume["id"], CONVERSATION);
+        assert_eq!(resume["account_id"], login);
+        assert!(resume.get("prompt").is_none());
+        assert!(resume["options"]["model"].is_null());
+        assert_eq!(resume["options"]["effort"], "max");
+        assert_eq!(resume["options"]["permissions"], "off");
+    }
+}
+
 #[tokio::test]
 async fn a_closed_session_comes_back_with_its_conversation() {
     let fake = FakeRex::new();

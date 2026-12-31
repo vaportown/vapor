@@ -1433,6 +1433,117 @@ fn a_silent_client_gets_no_second_paste_before_or_after_the_deadline() {
     check_late_paste(PasteResponse::Silent);
 }
 
+// [limit.other-client] The replacement can stay on its welcome screen without creating
+// a conversation. A blank prompt tells the person nothing about the missing handoff.
+#[test]
+fn a_blank_codex_after_the_handoff_deadline_says_whether_vapor_pressed_enter() {
+    let rule = "─".repeat(164);
+    let welcome = format!(
+        "\x1b[?1049h\x1b[2J\x1b[H  >_ OpenAI Codex (v0.180.0)\r\n     ~/work\r\n\
+         \r\n⚠ Heads up, you have less than 10% of your weekly limit left. Run /status for a breakdown.\r\n\
+         \x1b[42;3HLocal  ⌃x b cycle\r\n  ⚠ weekly limit: 9% left · resets at 8:39 PM on 5 Jan · /status\r\n\
+         {rule}\r\n› Ask Codex to do anything\r\n{rule}\r\n  GPT-6.3 Astra max · ~/work\r\n  \
+         ← for agents · ? for shortcuts     ⚠ 7 warnings · f2 to view\x1b[45;3H"
+    );
+    let small = format!("\x1b[?1049h{}", vapor_vt::samples::CODEX_IDLE);
+    for (cols, pasted, entered) in [
+        (40, false, false),
+        (60, true, false),
+        (80, true, true),
+        (164, false, false),
+        (164, true, false),
+        (164, true, true),
+    ] {
+        let welcome = if cols == 164 { &welcome } else { &small };
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.screen = VtScreen::new(48, cols, SCREEN_SCROLLBACK);
+        pty.draw(welcome.as_bytes());
+        assert!(ScreenView::read(&pty).at_empty_prompt);
+        let now = Instant::now();
+        let text = "Read the previous conversation.";
+        let id = "handoff-0123456789abcdef";
+        let mut keep = keeper::Keeper::handoff(text, Some(id), 0, now);
+        keep.wrote(pasted.then_some(pty.last_change), entered, now);
+        pty.keeper = Some(Box::new(keep));
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut reader = FailureReader::new(&pty, "/work");
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let mut tick = |pty: &mut LivePty, seconds| {
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(pty),
+                now + keeper::DEADLINE + Duration::from_secs(seconds),
+            )
+            .unwrap()
+        };
+        assert!(tick(&mut pty, 0) == keeper::Update::Notice);
+        let mut host = Vec::new();
+        pty.show_saved_handoff(&mut host, &config.handoff_dir, id)
+            .unwrap();
+        assert!(
+            host.is_empty(),
+            "the recovery notice must survive on the alternate screen"
+        );
+        let status = pty.supervision_status(&ScreenView::read(&pty)).unwrap();
+        let (kind, words) = status.attention.unwrap();
+        assert_eq!(kind, AttentionKind::Error);
+        assert!(words.contains("Handoff timed out"), "{words}");
+        assert!(words.contains(&format!("/handoffs/{id}.json")), "{words}");
+        assert!(words.contains("recap"), "{words}");
+        assert_eq!(words.contains("last turn"), entered, "{words}");
+        assert_eq!(words.contains("pressed Enter"), entered, "{words}");
+        assert_eq!(
+            words.contains("didn't press Enter"),
+            pasted && !entered,
+            "{words}"
+        );
+        assert_eq!(words.contains("didn't paste"), !pasted, "{words}");
+        assert!(!words.contains(text));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut shown = VtScreen::new(48, cols, SCREEN_SCROLLBACK);
+        shown.feed(welcome.as_bytes());
+        let cursor = shown.cursor();
+        let original = shown.visible_lines();
+        let mut show = |pty: &LivePty, host: &mut Vec<u8>| {
+            pty.show_handoff_notice(&ScreenView::read(pty), &mut notice, host)
+                .unwrap();
+        };
+        show(&pty, &mut host);
+        shown.feed(&host);
+        let expected = if cols == 164 { id } else { "Open Needs you." };
+        assert!(
+            shown
+                .visible_lines()
+                .iter()
+                .any(|line| line.contains(expected)),
+            "{cols}: {words}"
+        );
+        assert_eq!(shown.cursor(), cursor);
+        assert_eq!(pty.screen.visible_lines(), original);
+        host.clear();
+        assert!(tick(&mut pty, 1) == keeper::Update::Waiting);
+        show(&pty, &mut host);
+        assert!(host.is_empty(), "a stable pane shouldn't redraw");
+        let draft =
+            vapor_vt::samples::CODEX_IDLE.replace("Ask Codex to do anything", "My own draft");
+        pty.draw(draft.as_bytes());
+        tick(&mut pty, 2);
+        show(&pty, &mut host);
+        assert!(!notice.is_shown());
+        assert!(
+            pty.screen
+                .visible_lines()
+                .iter()
+                .any(|line| line.contains("My own draft"))
+        );
+        assert!(written.text().is_empty());
+    }
+}
+
 #[test]
 fn a_redraw_or_record_growth_allows_one_replacement_paste() {
     check_late_paste(PasteResponse::Welcome);
@@ -1619,7 +1730,7 @@ fn check_late_paste(response: PasteResponse) {
 
 #[test]
 fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
-    for visible in [false, true] {
+    for (visible, late) in [(false, false), (true, false), (false, true)] {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("rollout.jsonl");
         let (mut pty, _tx, written, _) = idle_handoff_client();
@@ -1638,29 +1749,44 @@ fn a_logged_request_alone_ends_delivery_even_with_a_stale_draft() {
         reader.child_pid = Some(42);
         reader.probed_output = Some(pty.last_change);
         reader.tree_path = Some(log.clone());
-        let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
-        fs::write(&log, format!("{user}\n")).unwrap();
         let now = Instant::now();
         let mut keep = keeper::Keeper::new(keeper::Kind::Handoff, text, 0, now);
         keep.wrote(Some(pty.last_change), true, now);
         pty.keeper = Some(Box::new(keep));
         let router = InputRouter::new(Arc::clone(&pty.writer));
         let config = RunnerConfig::new(pty.provider, "/work");
-        let result = pty
-            .keep_prompt(
+        let mut tick = |pty: &mut LivePty, elapsed| {
+            pty.keep_prompt(
                 &mut io::sink(),
                 router.typing(),
                 &config,
                 &mut reader,
-                &ScreenView::read(&pty),
-                now + Duration::from_secs(88),
+                &ScreenView::read(pty),
+                now + elapsed,
             )
-            .unwrap();
+            .unwrap()
+        };
+        let result = if late {
+            fs::write(&log, "{\"type\":\"session_meta\"}\n").unwrap();
+            assert!(tick(&mut pty, keeper::DEADLINE) == keeper::Update::Notice);
+            assert!(pty.blocked_handoff.is_some());
+            // Codex 0.180 can record the request without a user_message event.
+            let user = serde_json::json!({"type":"response_item","payload":{
+                "type":"message","role":"user","content":[{"type":"input_text","text":text}]
+            }});
+            fs::write(&log, format!("{user}\n")).unwrap();
+            tick(&mut pty, keeper::DEADLINE + Duration::from_secs(1))
+        } else {
+            let user = serde_json::json!({"type":"event_msg","payload":{"type":"user_message","message":text}});
+            fs::write(&log, format!("{user}\n")).unwrap();
+            tick(&mut pty, Duration::from_secs(88))
+        };
         assert!(matches!(
             result,
             keeper::Update::Accepted(keeper::Kind::Handoff)
         ));
         assert!(pty.keeper.is_none());
+        assert!(pty.blocked_handoff.is_none());
         assert!(written.text().is_empty());
     }
 }

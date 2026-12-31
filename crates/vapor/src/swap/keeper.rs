@@ -22,6 +22,7 @@ pub(super) enum Kind {
 
 pub(super) struct Keeper {
     pub(super) kind: Kind,
+    handoff_id: Option<String>,
     pub(super) rest: VecDeque<QueuedPrompt>,
     queued: Option<QueuedPrompt>,
     checked: Option<(stage::TranscriptRevision, bool)>,
@@ -77,6 +78,7 @@ impl Keeper {
     pub(super) fn new(kind: Kind, text: &str, generation: u64, now: Instant) -> Self {
         Self {
             kind,
+            handoff_id: None,
             queued: None,
             checked: None,
             line: typed_input::join_lines(text),
@@ -98,6 +100,14 @@ impl Keeper {
         }
     }
 
+    /// A click can end automatic continuation while delivery still waits.
+    /// Keep the file with the text it belongs to. A native resume has no file.
+    pub(super) fn handoff(text: &str, id: Option<&str>, generation: u64, now: Instant) -> Self {
+        let mut keep = Self::new(Kind::Handoff, text, generation, now);
+        keep.handoff_id = id.map(str::to_owned);
+        keep
+    }
+
     /// For a message that a further switch has to hand on until it has been sent.
     pub(super) fn message(prompt: QueuedPrompt, generation: u64, now: Instant) -> Self {
         let mut keep = Self::new(Kind::Queued, &prompt.text, generation, now);
@@ -109,6 +119,42 @@ impl Keeper {
     /// touch it. It waits for an empty editor.
     pub(super) fn unsent(&self) -> bool {
         self.kind == Kind::Queued && self.pasted_on.is_none()
+    }
+
+    fn handoff_timed_out(&self) -> bool {
+        self.kind == Kind::Handoff && self.expired
+    }
+
+    fn timeout_notice(&self, dir: &Path) -> String {
+        if self.unsent() {
+            return "A message waits here. Vapor types it once the editor is empty.".into();
+        }
+        if self.kind != Kind::Handoff {
+            return "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing.".into();
+        }
+        let detail = if self.entered {
+            "Handoff timed out. Vapor pressed Enter. Check the last turn and draft."
+        } else if self.pasted_on.is_some() {
+            "Handoff timed out. Vapor didn't press Enter. Check the draft."
+        } else {
+            "Handoff timed out. Vapor didn't paste the text."
+        };
+        let Some(id) = &self.handoff_id else {
+            return detail.into();
+        };
+        let path = stage::handoff_json_path(dir, id);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let file = home
+            .as_ref()
+            .and_then(|home| path.strip_prefix(home).ok())
+            .map(|relative| Path::new("~").join(relative))
+            .unwrap_or(path);
+        let file = label(&file.to_string_lossy());
+        if self.pasted_on.is_some() {
+            format!("{detail} If missing, ask for a recap of {file}")
+        } else {
+            format!("{detail} Ask for a recap of {file}")
+        }
     }
 
     pub(super) fn settle(&mut self, delay: Duration) {
@@ -319,6 +365,65 @@ pub(super) enum Update {
 }
 
 impl LivePty {
+    pub(super) fn show_saved_handoff(
+        &self,
+        host: &mut impl Write,
+        dir: &Path,
+        id: &str,
+    ) -> Result<(), String> {
+        // Timeouts already name the file in Needs you and on the idle screen.
+        if self
+            .keeper
+            .as_deref()
+            .is_some_and(Keeper::handoff_timed_out)
+        {
+            return Ok(());
+        }
+        let path = stage::handoff_json_path(dir, id);
+        writeln!(
+            host,
+            "\r\n[vapor] Resume from the handoff file at {}\r",
+            path.to_string_lossy().escape_debug()
+        )
+        .and_then(|()| self.paint_screen(host))
+        .map_err(|e| format!("failed to show the saved handoff: {e}"))
+    }
+
+    /// On the alternate screen a line followed by paint_screen disappears. Use
+    /// a blank row on the host, leaving the editor and the child's input alone.
+    pub(super) fn show_handoff_notice(
+        &self,
+        view: &ScreenView,
+        notice: &mut renewal::SwitchNotice,
+        host: &mut impl Write,
+    ) -> io::Result<()> {
+        use vapor_home::view::CellWidth;
+        if let Some(blocked) = &self.blocked_handoff
+            && self
+                .keeper
+                .as_deref()
+                .is_some_and(Keeper::handoff_timed_out)
+            && view.at_empty_prompt
+            && !view.asks()
+            && !view.agent_focus
+            && view.approval.is_none()
+            && !view.recap_card
+            && !self.reserved()
+            && !self.looks.on()
+            && self.screen.frame_complete()
+            && self.screen.drawn_since_resize()
+        {
+            let text = if blocked.message.width() + 3 <= self.screen.cols() {
+                &blocked.message
+            } else {
+                "Handoff timed out. Open Needs you."
+            };
+            notice.show(host, &self.screen, self.looks.on(), text)
+        } else {
+            notice.clear(host, &self.screen)
+        }
+    }
+
     pub(super) fn keep_prompt(
         &mut self,
         host: &mut impl Write,
@@ -407,15 +512,10 @@ impl LivePty {
         let grew = pending.record_grew(&receipt);
         if now >= pending.expires && !pending.expired {
             pending.expired = true;
-            let notice = if unsent {
-                "A message waits here. Vapor types it once the editor is empty."
-            } else {
-                "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing."
-            };
             self.blocked_handoff = Some(BlockedHandoff {
                 since: Instant::now(),
                 kind: AttentionKind::Error,
-                message: notice.into(),
+                message: pending.timeout_notice(&config.handoff_dir),
             });
             self.keeper = Some(pending);
             return Ok(Update::Notice);

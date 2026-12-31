@@ -1354,6 +1354,18 @@ pub(crate) fn conversation(task: &TaskRecord) -> Option<(&str, &str)> {
     (!id.is_empty()).then_some((id, account))
 }
 
+/// A switch can commit before the new client saves its first turn. Until
+/// then only the previous client can open the recorded conversation.
+fn subscription_provider(task: &TaskRecord) -> Option<ProviderKind> {
+    // Connections pin their source. OpenCode uses a subscription provider's
+    // name for its wrapper, and the login identifies the actual client.
+    if task.uses_connection() || super::sessions::client(task) == Client::OpenCode {
+        return None;
+    }
+    let known = task.facets.get(NATIVE_SESSION_FACET)?;
+    Some(ProviderKind::deserialize(&known["provider"]).unwrap_or(task.provider))
+}
+
 /// Opens a new pane that continues a session's conversation, and sends `prompt` first. A
 /// session without a conversation starts again, with `prompt` or else with the one that it had.
 /// It changes nothing when the session's pane is open, or when the same `key` opened it before.
@@ -1521,10 +1533,7 @@ async fn logins_here(state: &DaemonState) -> Vec<AccountRecord> {
 /// from before the copy. One that no other session has comes first. If another session has them
 /// all, it goes on with this conversation.
 async fn went_on(state: &DaemonState, task: &TaskRecord) -> Option<String> {
-    if task.uses_connection() {
-        return None;
-    }
-    let claude = task.provider == ProviderKind::Claude;
+    let claude = subscription_provider(task) == Some(ProviderKind::Claude);
     let (id, login) = conversation(task).filter(|_| claude)?;
     let (id, login, session) = (id.to_owned(), login.to_owned(), task.id.clone());
     let (logins, state) = (logins_here(state).await, state.clone());
@@ -1669,7 +1678,21 @@ fn open_again(task: &mut TaskRecord, key: &str, prompt: Option<String>) {
     let managed = prompt.is_some() && matches!(mission_of(task), Some((_, Role::Worker)));
     // A checkpoint can know about changes made inside the client. A normal close
     // has only the wrapper's registration, or the last resume from an older wrapper.
-    let options = saved_options(task).cloned();
+    let mut options = saved_options(task).cloned();
+    if let Some(provider) = subscription_provider(task)
+        && provider != task.provider
+        && let Some((_, login)) = conversation(task)
+    {
+        task.account_id = Some(vapor_proto::AccountId(login.to_owned()));
+        task.provider = provider;
+        task.tier = None;
+        task.model = None;
+        // The replacement's model name won't work here. Keep the person's
+        // choice, effort, and restrictions, including unfamiliar options.
+        if let Some(Value::Object(saved)) = &mut options {
+            saved.remove("model");
+        }
+    }
     if let Some(options) = &options {
         task.facets.insert(OPTIONS.into(), options.clone());
     }

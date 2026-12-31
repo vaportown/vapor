@@ -4464,6 +4464,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         active.heartbeat = Some(Arc::clone(&heartbeat.shared));
         let mut reserve_notice = renewal::ReserveNotice::default();
         let mut panel_notice = renewal::SwitchNotice::new();
+        let mut handoff_notice = renewal::SwitchNotice::new();
         let mut pending_pty: Option<LivePty> = None;
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status = None;
@@ -4704,6 +4705,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 router.asks.store(view.asks(), Ordering::Relaxed);
                 router.set_side_question(view.side_question);
                 router.classic_panel(&active, &view, &mut panel_notice, &mut host_out)?;
+                active
+                    .show_handoff_notice(&view, &mut handoff_notice, &mut host_out)
+                    .map_err(|e| format!("failed to show the handoff notice: {e}"))?;
             }
             let output = pending_output.take().map_or_else(
                 || {
@@ -4722,6 +4726,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let before_selection = router.selection();
             match output {
                 Ok(PtyEvent::Output(chunk)) => {
+                    // The client draws changes against its own screen, without the notice.
+                    if handoff_notice.is_shown() {
+                        handoff_notice
+                            .clear(&mut host_out, &active.screen)
+                            .map_err(|e| format!("failed to clear the handoff notice: {e}"))?;
+                    }
                     if limit_turns.observe_screen(
                         before_typing,
                         &view,
@@ -7005,17 +7015,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         tracker.set_hold(None);
                         if let Some(blocked) = &active.blocked_handoff {
                             if let Some(pending) = &pending_handoff {
-                                let path = stage::handoff_json_path(
+                                active.show_saved_handoff(
+                                    &mut host_out,
                                     &self.config.handoff_dir,
                                     &pending.bundle.handoff_id,
-                                );
-                                writeln!(
-                                    &mut host_out,
-                                    "\r\n[vapor] Resume from the handoff file at {}\r",
-                                    path.to_string_lossy().escape_debug()
-                                )
-                                .and_then(|()| active.paint_screen(&mut host_out))
-                                .map_err(|e| format!("failed to show the saved handoff: {e}"))?;
+                                )?;
                             }
                             emit_osc_force(
                                 &mut host_out,
@@ -9257,8 +9261,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             if let Some(prompt) = prompts.next() {
                                 let (typed_at, now) = (evidence.input_at_detection, Instant::now());
                                 let mut keep = if prompt.id.starts_with("continuation:") {
-                                    let kind = keeper::Kind::Handoff;
-                                    keeper::Keeper::new(kind, &prompt.text, typed_at, now)
+                                    let id =
+                                        staged.as_ref().map(|bundle| bundle.handoff_id.as_str());
+                                    keeper::Keeper::handoff(&prompt.text, id, typed_at, now)
                                 } else {
                                     keeper::Keeper::message(prompt.clone(), typed_at, now)
                                 };
@@ -9313,17 +9318,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     active.keeper = Some(Box::new(keep));
                                 }
                                 if stopped && let Some(bundle) = &staged {
-                                    let dir = &self.config.handoff_dir;
-                                    let path = stage::handoff_json_path(dir, &bundle.handoff_id);
-                                    writeln!(
+                                    active.show_saved_handoff(
                                         host_out,
-                                        "\r\n[vapor] Resume from the handoff file at {}\r",
-                                        path.to_string_lossy().escape_debug()
-                                    )
-                                    .and_then(|()| active.paint_screen(host_out))
-                                    .map_err(|e| {
-                                        format!("failed to show the saved handoff: {e}")
-                                    })?;
+                                        &self.config.handoff_dir,
+                                        &bundle.handoff_id,
+                                    )?;
                                 }
                             }
 
