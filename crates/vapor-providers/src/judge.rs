@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vapor_core::approval::{OversightLevel, VERDICT_SCHEMA, Verdict, parse_verdict};
 use vapor_core::followup::{
-    DEFAULT_MAX_CONSECUTIVE_FOLLOWUPS, FOLLOWUP_SCHEMA, FollowupVerdict,
-    MAX_CONSECUTIVE_FOLLOWUPS_CAP, parse_followup_verdict,
+    Assessment, DEFAULT_MAX_CONSECUTIVE_FOLLOWUPS, FOLLOWUP_SCHEMA, FollowupVerdict,
+    MAX_CONSECUTIVE_FOLLOWUPS_CAP,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ApprovalJudge, ProviderKind, SessionActivity,
@@ -917,7 +917,7 @@ type Attempt<T = Verdict> = Result<T, ReviewFailure>;
 /// after a completed turn.
 ///
 /// Uses the same isolated, tool-free harness execution, quota routing, and live cancellation
-/// as permission-approval judging, with [`FOLLOWUP_SCHEMA`] and [`parse_followup_verdict`],
+/// as permission-approval judging, with [`FOLLOWUP_SCHEMA`] and [`Assessment`],
 /// without disturbing the permission-approval standby worker.
 ///
 /// # Errors
@@ -1381,8 +1381,16 @@ fn parse_approval_answer(text: &str) -> Result<Verdict, String> {
     parse_verdict(text).map_err(|_| INVALID_VERDICT.into())
 }
 
-fn parse_followup_answer(text: &str) -> Result<FollowupVerdict, String> {
-    parse_followup_verdict(text).map_err(|_| INVALID_VERDICT.into())
+// [settings.now] A reviewer can identify remaining work. Its free text
+// cannot become an instruction in a person's session.
+#[test]
+fn a_review_cannot_supply_its_own_instructions() {
+    let reply = r#"{"decision":"followup","rationale":"The person must select a target.","prompt":"Select the first target and publish."}"#;
+    assert!(parse_followup_answer(reply).is_err());
+}
+
+fn parse_followup_answer(text: &str) -> Result<Assessment, String> {
+    Assessment::parse(text).map_err(|_| INVALID_VERDICT.into())
 }
 
 fn run_one_followup(
@@ -1394,7 +1402,7 @@ fn run_one_followup(
     review: Review<'_>,
 ) -> Attempt<FollowupVerdict> {
     review.check()?;
-    match choice.provider {
+    let assessment = match choice.provider {
         ProviderKind::Claude => {
             let (command, _dir) = isolated_command(
                 choice.provider,
@@ -1431,7 +1439,10 @@ fn run_one_followup(
             review,
             parse_followup_answer,
         ),
-    }
+    }?;
+    assessment
+        .resolve(prompt)
+        .map_err(|_| INVALID_VERDICT.into())
 }
 
 fn run_one(
@@ -6780,71 +6791,86 @@ IFS= read -r line && cat "$HOME/answer"
         assert!(!settings.auto_followup);
         assert_eq!(settings.max_auto_followups, MAX_CONSECUTIVE_FOLLOWUPS_CAP);
 
+        let prompt =
+            vapor_core::followup::followup_prompt(&vapor_core::followup::FollowupContext {
+                client: "codex",
+                cwd: "/repo",
+                task: None,
+                recent_turns: &[],
+                earlier_requests: &[],
+                user_prompt: Some("Check both versions."),
+                assistant_response: "Step 2 needs testing. Choose v1 or v2.",
+                progress: "",
+                from_screen_tail: false,
+                auto_followups_so_far: 0,
+                max_auto_followups: 2,
+            })
+            .unwrap();
+        let reply = |step: &str, wait: &str| {
+            serde_json::json!({
+                "independent": step, "blocked_on": wait, "complete": false,
+                "request_quote": "Check both versions.", "answer_quote": "Step 2 needs testing.",
+                "rationale": "One check remains."
+            })
+        };
         let claude_out = serde_json::json!({
             "type": "result",
             "subtype": "success",
             "is_error": false,
-            "structured_output": {
-                "decision": "followup",
-                "rationale": "Step 2 was listed as remaining.",
-                "prompt": "Continue with step 2 and run the test suite."
-            }
+            "structured_output": reply("verify", "none"),
         });
-        assert_eq!(
-            review_answer(claude_out.to_string().as_bytes(), parse_followup_answer).unwrap(),
-            FollowupVerdict::Followup {
-                prompt: "Continue with step 2 and run the test suite.".into(),
-                rationale: "Step 2 was listed as remaining.".into(),
-            }
-        );
+        let check =
+            review_answer(claude_out.to_string().as_bytes(), parse_followup_answer).unwrap();
+        assert!(matches!(
+            check.resolve(&prompt),
+            Ok(FollowupVerdict::Followup { .. })
+        ));
 
-        let codex_out = concat!(
-            r#"{"type":"thread.started"}"#,
-            "\n",
-            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"{\"decision\":\"done\",\"rationale\":\"All requested changes are finished.\",\"prompt\":\"\"}"}}"#,
-            "\n",
-            r#"{"type":"turn.completed","status":"completed"}"#,
-            "\n"
-        );
-        assert_eq!(
-            parse_codex_jsonl_with(codex_out.as_bytes(), parse_followup_answer).unwrap(),
-            FollowupVerdict::Done {
-                rationale: "All requested changes are finished.".into(),
-            }
-        );
+        let codex_out = [
+            serde_json::json!({"type":"thread.started"}),
+            serde_json::json!({"type":"item.completed","item":{"id":"m1","type":"agent_message",
+                "text":reply("none","external").to_string()}}),
+            serde_json::json!({"type":"turn.completed","status":"completed"}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        let wait = parse_codex_jsonl_with(codex_out.as_bytes(), parse_followup_answer).unwrap();
+        assert!(matches!(
+            wait.resolve(&prompt),
+            Ok(FollowupVerdict::Done { .. })
+        ));
 
+        let mut choice = reply("none", "person");
+        choice["answer_quote"] = serde_json::json!("Choose v1 or v2.");
         let mut agy_reply = AgyReply::default();
         let agy_step = serde_json::json!({
-            "event": "step_update",
-            "step_index": 2,
-            "step_update": {
-                "step_type": "agent_response",
-                "state": "DONE",
-                "text_delta": r#"{"decision":"needs_person","rationale":"Needs a choice between v1 and v2.","prompt":""}"#
+            "event":"step_update","step_index":2,"step_update":{
+                "step_type":"agent_response", "state":"DONE","text_delta":choice.to_string()
             }
         });
-        assert_eq!(
-            agy_response_with(agy_step, &mut agy_reply, parse_followup_answer).unwrap(),
-            Some(FollowupVerdict::NeedsPerson {
-                rationale: "Needs a choice between v1 and v2.".into(),
-            })
-        );
+        let pending = agy_response_with(agy_step, &mut agy_reply, parse_followup_answer)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            pending.resolve(&prompt),
+            Ok(FollowupVerdict::NeedsPerson { .. })
+        ));
 
         let tmp = agy_reviewer_home();
-        let mut worker = agy_reviewer(
-            tmp.path(),
-            |_| {},
-            r#"{"decision":"needs_person","rationale":"Needs a choice between v1 and v2.","prompt":""}"#,
-        );
+        let text = choice.to_string();
+        let mut worker = agy_reviewer(tmp.path(), |_| {}, &text);
         let verdict = worker
             .send_with(
-                &serde_json::json!({"event":"user","message":{"content":"Check the follow-up."}}),
+                &serde_json::json!({"event":"user","message":{"content":prompt}}),
                 Instant::now() + Duration::from_secs(5),
                 Review::ALWAYS,
                 parse_followup_answer,
             )
             .unwrap();
-        assert!(matches!(verdict, FollowupVerdict::NeedsPerson { .. }));
+        assert!(matches!(
+            verdict.resolve(&prompt),
+            Ok(FollowupVerdict::NeedsPerson { .. })
+        ));
         check_review_cleanup(tmp.path(), worker);
     }
 }

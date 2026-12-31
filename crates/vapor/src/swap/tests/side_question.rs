@@ -356,6 +356,121 @@ fn a_classic_panel_never_takes_a_message_or_its_enter() {
     }
 }
 
+// [queue.changed] A matching echo can sit behind a panel that takes Enter.
+#[test]
+fn a_classic_panel_blocks_enter_even_over_a_matching_draft() {
+    for panel in [ASIDE, MODEL, SETTINGS] {
+        let (mut client, _reader, written, pace) = idle_handoff_client();
+        let session = SessionId("test".into());
+        let approver = Approver::new(crate::approvals::ApprovalMode::Off, session.clone(), pace);
+        let tracker = StatusTracker::new(session, Instant::now(), pace);
+        let frame = after_turn(100, panel).replace("❯ ", "❯ continue");
+        client.draw(frame.as_bytes());
+        let view = ScreenView::read(&client);
+        assert_eq!(
+            vapor_vt::prompt_echo(
+                vapor_vt::ProviderKind::ClaudeCode,
+                &client.screen,
+                "continue"
+            ),
+            Some(vapor_vt::PromptEcho::Complete),
+        );
+        assert!(client.delivery_refusal(true, false).is_some(), "{panel}");
+        assert!(!view.inbox_open(&tracker, &approver));
+        assert!(!view.allows_review(false));
+        for key in [b"\r".as_slice(), b"another message"] {
+            assert!(!client.send_turn_if(key, || true).unwrap());
+        }
+        assert_eq!(written.text(), "");
+        // Closing a panel belongs to the person. It must leave their draft intact.
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        router
+            .classic_panel(&client, &view, &mut notice, &mut io::sink())
+            .unwrap();
+        router.forward(b"\x1b");
+        client.draw(
+            vapor_vt::samples::CLAUDE_IDLE
+                .replace("❯ ", "❯ continue")
+                .as_bytes(),
+        );
+        let back = ScreenView::read(&client);
+        router
+            .classic_panel(&client, &back, &mut notice, &mut io::sink())
+            .unwrap();
+        assert_eq!(written.text(), "\x1b");
+        assert!(shows_draft(
+            vapor_vt::ProviderKind::ClaudeCode,
+            &client.screen
+        ));
+        assert!(client.delivery_refusal(false, false).is_some());
+        assert!(client.delivery_refusal(true, false).is_none());
+    }
+}
+
+// [queue.changed] A redraw cannot split one paste between the client and Vapor.
+#[test]
+fn an_open_paste_keeps_the_editor_until_its_end_marker_across_a_panel() {
+    for (before, after) in [
+        (None, Some(after_turn(100, MODEL))),
+        (Some(after_turn(100, MODEL)), None),
+        (Some(panel("")), Some(after_turn(100, ASIDE))),
+    ] {
+        let (mut client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        let mut notice = renewal::SwitchNotice::new();
+        let mut sync = |frame: &str| {
+            client.draw(frame.as_bytes());
+            let view = ScreenView::read(&client);
+            router.set_side_question(view.side_question);
+            router
+                .classic_panel(&client, &view, &mut notice, &mut io::sink())
+                .unwrap();
+        };
+        let marker = router.input.observe(b"\x1b[200~");
+        if let Some(before) = before {
+            sync(&before);
+        }
+        router.forward_observed(marker);
+        if let Some(after) = after {
+            sync(&after);
+        }
+        router.forward(b"first\rsecond");
+        sync(&panel(""));
+        router.forward(b"\x1b[201~");
+        assert_eq!(written.text(), "\x1b[200~first\rsecond\x1b[201~");
+        assert_eq!(router.enters(), 0);
+        sync(vapor_vt::samples::CLAUDE_IDLE);
+        router.forward(b"\x15");
+        assert!(!router.has_draft());
+    }
+}
+
+// [queue.unsure] A side question keeps its shortcuts out of the pasted words.
+#[test]
+fn a_split_paste_cannot_close_a_side_question_or_start_a_turn() {
+    let start = b"\x1b[200~";
+    let end = b"\x1b[201~";
+    for split in 1..start.len() {
+        let (client, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&client.writer));
+        router.forward_observed(router.input.observe(&start[..split]));
+        router.set_side_question(true);
+        router.forward_observed(router.input.observe(&start[split..]));
+        assert!(router.has_draft());
+        router.forward(b"\x1b[201x");
+        router.forward(b"\r");
+        router.forward(b"/clear\r");
+        router.forward_observed(router.input.observe(&end[..split]));
+        assert!(router.has_draft());
+        router.forward_observed(router.input.observe(&end[split..]));
+        assert!(!router.has_draft());
+        assert_eq!(router.enters(), 0);
+        assert_eq!(router.conversation_resets(ProviderKind::Claude), 0);
+        assert_eq!(written.text(), "\x1b[200~\x1b[201x\r/clear\r\x1b[201~");
+    }
+}
+
 // [queue.changed] Enter typed with a draft can't select the model or send the draft.
 #[test]
 fn the_person_closes_the_classic_panel_to_edit_their_words() {

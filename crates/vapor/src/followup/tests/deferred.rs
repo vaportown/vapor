@@ -39,6 +39,38 @@ fn original() -> TurnSnapshot {
     sample_turn("source", 11_000, Some(REQUEST), ANSWER)
 }
 
+// [settings.now] Inbox receipts can outlast the client's short history.
+#[test]
+fn inbox_during_a_continuation_preserves_the_bound_request() {
+    let mut af = AutoFollowup::new(true, 5, 10_000, fast_pace());
+    let mut f = base_frame(Instant::now(), 12_000);
+    let line = "Vapor follow-up: Verify the cleanup.";
+    af.sent_request = Some(
+        request::Request::capture(&original())
+            .unwrap()
+            .submitted(line.into(), 11_200),
+    );
+    af.turn_seen = true;
+    let answer = sample_turn(
+        "step",
+        11_500,
+        Some(line),
+        "The cleanup needs another check.",
+    );
+    let message = sibling();
+    interrupt(&mut af, &mut f, &answer, &message);
+    let ack = sample_turn("sibling", 13_000, Some(&message.text), "No conflicts.");
+    f.seen.now_ms = 14_000;
+    interrupt(&mut af, &mut f, &ack, &merge());
+    let latest = sample_turn("merge", 15_000, Some(MERGED), "Merged.");
+    let (prompt, _) = judge(&mut af, &mut f, &latest);
+    let data: serde_json::Value =
+        serde_json::from_str(prompt.split_once("\nDATA:\n").unwrap().1).unwrap();
+    assert_eq!(data["earlier_requests"], serde_json::json!([REQUEST]));
+    assert_eq!(data["user_prompt"], line);
+    assert_eq!(data["progress"], "No conflicts.\n\nMerged.");
+}
+
 pub(super) fn step(
     af: &mut AutoFollowup,
     frame: &mut FollowupFrame,
@@ -179,11 +211,23 @@ fn a_merge_keeps_the_unfinished_repairs_and_the_original_question() {
     assert_eq!(data["assistant_response"], reply);
     assert_eq!(data["progress"], ack);
     assert!(af.take_answer().is_none());
-    send(&tx, "Repair both cases of lost edits and test each one.");
-    assert!(matches!(
-        step(&mut af, &mut frame, &latest),
-        FollowupAction::Paste { .. }
-    ));
+    let review = vapor_core::followup::Assessment::parse(
+        &serde_json::json!({
+            "independent":"repair", "blocked_on":"none", "complete":false,
+            "request_quote":"the preview loses edits",
+            "answer_quote":"The field clears on focus.",
+            "rationale":"Two editor defects remain."
+        })
+        .to_string(),
+    )
+    .unwrap();
+    tx.send(Ok((review.resolve(&prompt).unwrap(), sample_judge())))
+        .unwrap();
+    let FollowupAction::Paste { line, .. } = step(&mut af, &mut frame, &latest) else {
+        panic!("the verified defects should resume");
+    };
+    assert!(line.starts_with(vapor_core::followup::FOLLOWUP_PREFIX));
+    assert!(!line.contains("Two editor defects") && !line.contains("merged"));
     frame.seen.at_empty_prompt = false;
     assert_eq!(step(&mut af, &mut frame, &latest), FollowupAction::Enter);
     assert_eq!(af.consecutive_sent(), 1);
@@ -288,6 +332,29 @@ fn a_failed_join_never_turns_a_message_into_a_request() {
             assert!(af.take_answer().is_none(), "{case}");
         }
     }
+}
+
+#[test]
+fn retained_choices_survive_a_merge_without_displacing_a_later_correction() {
+    let mut af = AutoFollowup::new(true, 2, 10_000, fast_pace());
+    af.turn_seen = true;
+    let mut f = base_frame(Instant::now(), 12_000);
+    let form = |text: &str| PublicTurn {
+        role: "user".into(),
+        text: format!(
+            "<send_user_message_question_reply>{text}</send_user_message_question_reply>"
+        ),
+    };
+    let mut source = original();
+    let prior = form("Local");
+    let retained = form(&"B".repeat(3100));
+    source.recent_turns = vec![prior.clone(), retained.clone()];
+    interrupt(&mut af, &mut f, &source, &merge());
+    let mut latest = sample_turn("reply", 13_000, Some(MERGED), "Merge confirmed.");
+    latest.recent_turns = vec![retained.clone(), prior.clone()];
+    let (prompt, _) = judge(&mut af, &mut f, &latest);
+    assert_eq!(prompt.matches(&retained.text).count(), 1);
+    assert_eq!(prompt.matches(&prior.text).count(), 2);
 }
 
 #[test]

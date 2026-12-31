@@ -36,6 +36,10 @@ pub struct Completion {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Answer {
+    /// Opaque per-message identity for refinements to a suggestion. Older
+    /// wrappers and clients without a stable answer ID omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<[u8; 16]>,
     pub items: Vec<Followup>,
 }
 

@@ -1068,6 +1068,45 @@ mod tests {
         (ep, seen)
     }
 
+    // [work.request] An older daemon rejects an unfamiliar field before
+    // it can save any item. Keep both the condition and the same scope.
+    #[tokio::test]
+    async fn a_followup_can_reach_a_daemon_without_source_ids() {
+        for status in [204, 401, 403, 409, 422, 500] {
+            let (ep, seen) = mock(Arc::new(move |req| {
+                (
+                    if req.body.get("source").is_some() {
+                        status
+                    } else {
+                        204
+                    },
+                    Value::Null,
+                )
+            }))
+            .await;
+            let mut answer = vapor_core::obligations::extract(
+                "Plan the release.",
+                "Next steps:\n- Deploy only after approval.",
+            )
+            .unwrap();
+            answer.source = Some([7; 16]);
+            let result = super::super::post_followups(&ep, "wrapper", &answer)
+                .await
+                .unwrap();
+            assert_eq!(result.status, if status == 422 { 204 } else { status });
+            let log = seen.lock().unwrap();
+            assert_eq!(log.len(), if status == 422 { 2 } else { 1 });
+            assert!(log[0].body.get("source").is_some());
+            for request in log.iter() {
+                assert_eq!(request.bearer.as_deref(), Some("wrapper"));
+                assert_eq!(request.body["items"], serde_json::json!(answer.items));
+            }
+            if status == 422 {
+                assert!(log[1].body.get("source").is_none());
+            }
+        }
+    }
+
     #[must_use]
     struct TokenFile {
         _dir: tempfile::TempDir,

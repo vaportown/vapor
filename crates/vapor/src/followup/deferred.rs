@@ -77,9 +77,8 @@ impl Deferred {
         let source = &self.source;
         turn.user_prompt.clone_from(&source.user_prompt);
         turn.earlier_requests.clone_from(&source.earlier_requests);
-        let choices = turn.recent_turns.split_off(history_len);
-        turn.recent_turns.clone_from(&source.recent_turns);
-        turn.recent_turns.extend(choices);
+        turn.recent_turns.drain(..history_len);
+        request::restore_history(&source.recent_turns, &mut turn.recent_turns);
         // Do not use a delimiter that an answer can supply itself.
         let reply = std::mem::replace(
             &mut turn.assistant_response,
@@ -93,12 +92,12 @@ impl Deferred {
     }
 }
 
-/// A completed answer need only be inspected once, including when an inbox
-/// message interrupts the judge. Keep the ID and derived items on this host.
+/// A client can append to the same message. Remember the answer that
+/// produced the suggestions, without keeping the conversation text.
 #[derive(Default)]
 pub(super) struct Answers {
     pub(super) enabled: bool,
-    seen: VecDeque<String>,
+    seen: VecDeque<[u8; 32]>,
     next: Option<Answer>,
 }
 
@@ -165,11 +164,7 @@ impl AutoFollowup {
 
     // [work.request]
     pub(super) fn observe_answer(&mut self, turn: &TurnSnapshot) {
-        if !self.answers.enabled
-            || !self.verified(turn)
-            || self.answers.seen.contains(&turn.id)
-            || self.progress_only(turn)
-        {
+        if !self.answers.enabled || !self.verified(turn) || self.progress_only(turn) {
             return;
         }
         let Some(prompt) = turn.user_prompt.as_deref() else {
@@ -184,23 +179,40 @@ impl AutoFollowup {
             .chain(turn.earlier_requests.iter().rev().map(String::as_str))
             .find(person)
             .or_else(|| {
-                (prompt.starts_with(vapor_core::followup::FOLLOWUP_PREFIX)
-                    || prompt.starts_with(vapor_providers::interrupted::CONTINUE_PROMPT))
-                .then(|| {
-                    turn.recent_turns
-                        .iter()
-                        .rev()
-                        .filter(|t| t.role == "user")
-                        .map(|t| t.text.as_str())
-                        .find(person)
-                })?
+                if prompt.starts_with(vapor_core::followup::FOLLOWUP_PREFIX) {
+                    return self.sent_request.as_ref()?.request_for_work(turn);
+                }
+                prompt
+                    .starts_with(vapor_providers::interrupted::CONTINUE_PROMPT)
+                    .then(|| {
+                        turn.recent_turns
+                            .iter()
+                            .rev()
+                            .filter(|t| t.role == "user")
+                            .map(|t| t.text.as_str())
+                            .find(person)
+                    })?
             });
         let Some(request) = request else { return };
+        let mut hash = Sha256::new();
+        for part in [turn.id.as_str(), request, turn.assistant_response.trim()] {
+            hash.update(part.len().to_le_bytes());
+            hash.update(part.as_bytes());
+        }
+        let revision = hash.finalize().into();
+        if self.answers.seen.contains(&revision) {
+            return;
+        }
         if self.answers.seen.len() >= MAX_REMEMBERED_TURNS {
             self.answers.seen.pop_front();
         }
-        self.answers.seen.push_back(turn.id.clone());
+        self.answers.seen.push_back(revision);
         self.answers.next = vapor_core::obligations::extract(request, &turn.assistant_response);
+        if let Some(answer) = &mut self.answers.next {
+            let mut key = [0; 16];
+            key.copy_from_slice(&Sha256::digest(turn.id.as_bytes())[..16]);
+            answer.source = Some(key);
+        }
     }
 
     pub(super) fn verified(&self, turn: &TurnSnapshot) -> bool {
@@ -215,6 +227,7 @@ impl AutoFollowup {
     /// The editor belongs to the inbox. Drop the verdict immediately, but
     /// keep the digest so only the same answer can wait for this message.
     pub(crate) fn yield_to_message(&mut self, message: &InboxMessage) {
+        self.revisions.retire();
         self.finished.cancel();
         if !Deferred::accepts(message) || self.recap.is_some() {
             self.deferred = None;
@@ -342,6 +355,11 @@ impl AutoFollowup {
                 > vapor_core::followup::MAX_REVIEW_CHARS
         {
             return false;
+        }
+        // Once the inbox takes the editor, later receipts have their own
+        // identity. Bind any preceding automatic request before that happens.
+        if let Some(sent) = &mut self.sent_request {
+            sent.include(&mut turn);
         }
         self.remember_progress(&message.text);
         self.deferred = Some(Box::new(Deferred {

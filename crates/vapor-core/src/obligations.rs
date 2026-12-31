@@ -109,16 +109,124 @@ fn defects(label: &str) -> bool {
         .any(|ending| label.ends_with(ending))
 }
 
+fn is_heading(line: &str) -> bool {
+    line.trim_start_matches('#').starts_with(' ')
+        || line.trim_end_matches(['*', '_']).ends_with(':')
+}
+
+// A soft wrap can leave a condition at the left margin. Consume the
+// whole item even when part of it cannot be displayed. Only a list
+// item can continue with enough indentation to look like a code block.
+fn block<'a>(
+    first: &'a str,
+    lines: &mut std::iter::Peekable<std::str::Lines<'a>>,
+    in_list: bool,
+) -> Option<String> {
+    const LIMIT: usize = 4096;
+    let mut body = valid_text(first, LIMIT).then(|| first.to_owned());
+    let mut last = first;
+    while let Some(next) = lines.next_if(|line| {
+        let next = line.trim();
+        if next.is_empty()
+            || is_heading(next)
+            || next.starts_with(['>', '|', '"', '“'])
+            || next.starts_with("```")
+            || next.starts_with("~~~")
+            || bullet(next).is_some()
+        {
+            return false;
+        }
+        if line.starts_with("    ") || line.starts_with('\t') {
+            return in_list;
+        }
+        in_list && line.starts_with("  ")
+            || !is_heading(last)
+                && !last
+                    .trim_end_matches(['*', '_'])
+                    .ends_with(['.', '?', '!', '。', '？', '؟'])
+    }) {
+        last = next.trim();
+        if let Some(text) = &mut body {
+            if text.len() + 1 + last.len() > LIMIT || !valid_text(last, LIMIT) {
+                body = None;
+            } else {
+                text.push(' ');
+                text.push_str(last);
+            }
+        }
+    }
+    body
+}
+
+// In mixed lists, a status can follow a label or a subject. A status
+// inside a negation ("the export is not fixed") leaves a defect open.
+fn resolved(lower: &str) -> bool {
+    let mut prior = "";
+    for word in lower.split_whitespace() {
+        let status = word.trim_end_matches(['.', ',', ':']);
+        if matches!(
+            status,
+            "fixed" | "resolved" | "completed" | "finished" | "done" | "complete"
+        ) && (matches!(prior, "is" | "are" | "was" | "were" | "been" | "already")
+            || status != "complete" && (prior.is_empty() || prior.ends_with(':')))
+        {
+            return true;
+        }
+        prior = word;
+    }
+    false
+}
+
+fn waiting<'a>(text: &'a str, lower: &str) -> Option<&'a str> {
+    for cue in [
+        "blocked on ",
+        "blocked by ",
+        "waiting for ",
+        "waiting on ",
+        "wait for ",
+    ] {
+        if let Some(at) = lower.find(cue)
+            && (at == 0 || lower[..at].ends_with(' '))
+        {
+            return Some(text[at + cue.len()..].trim());
+        }
+    }
+    [
+        "is pending",
+        "remains blocked",
+        "needs approval",
+        "needs access",
+        "need permission",
+        "requires approval",
+    ]
+    .iter()
+    .any(|term| lower.contains(term))
+    .then_some(text)
+}
+
 fn candidate(text: &str, list: List) -> Option<Followup> {
     let unchecked = text.starts_with("[ ] ");
     let text = text.strip_prefix("[ ] ").unwrap_or(text).trim();
     let lower = text.to_ascii_lowercase();
+    // A condition can report completion of a prerequisite. Only the text
+    // before that condition describes the status of the step.
+    let end = [" if ", " once ", " after ", " until ", " when "]
+        .into_iter()
+        .filter_map(|term| lower.find(term))
+        .min()
+        .map_or(lower.len(), |i| {
+            lower[..i].strip_suffix(" only").map_or(i, str::len)
+        });
+    let status = &lower[..end];
     let unfixed = [" still unfixed", " remains unfixed", " remain unfixed"]
         .iter()
         .any(|s| lower.contains(s));
     if text.is_empty()
         || text.ends_with(['?', '？', '؟'])
-        || lower.contains(" if you ") && !unfixed
+        || text.starts_with(['>', '|', '"', '“'])
+        || text.starts_with("[command]")
+        || resolved(status)
+        || lower.contains(" if you ") && !unfixed && list == List::Prose
         || lower.contains("you still need") && lower.contains(" if ")
         || [
             "[x]",
@@ -137,23 +245,20 @@ fn candidate(text: &str, list: List) -> Option<Followup> {
             "i can ",
             "consider ",
             "vapor:",
-            "completed ",
-            "finished ",
             "removed ",
         ]
         .iter()
         .any(|p| lower.starts_with(p))
+        || list != List::Defects
+            && [" cannot ", " can’t ", " can't ", " not "]
+                .iter()
+                .any(|p| lower.contains(p))
         || [
-            " cannot ",
-            " can’t ",
-            " can't ",
-            " not ",
             " optional",
             " no longer ",
             " was blocked ",
             " were blocked ",
             " was waiting ",
-            " have been completed",
             " can skip ",
         ]
         .iter()
@@ -162,26 +267,24 @@ fn candidate(text: &str, list: List) -> Option<Followup> {
         return None;
     }
 
+    let blocker = waiting(text, &lower);
+    // A defect's trigger belongs with its symptom. "Release hangs when
+    // offline" describes a defect even though "Release" can begin a step.
+    let (action, wait) = if list != List::Defects && end < text.len() {
+        (text[..end].trim(), Some(text[end..].trim()))
+    } else {
+        (text, blocker)
+    };
     let explicit = [
         "still need",
         "remains to ",
         "remains open",
-        "is pending",
         "ready to run ",
-        "remains blocked",
         "left to do",
         "needs to be ",
         "can be closed",
         "can be removed",
         "can be deleted",
-        "needs approval",
-        "needs access",
-        "need permission",
-        "blocked on ",
-        "blocked by ",
-        "waiting for ",
-        "waiting on ",
-        "requires approval",
         "i'll ",
         "i’ll ",
         "i will ",
@@ -196,45 +299,15 @@ fn candidate(text: &str, list: List) -> Option<Followup> {
         open publish push release remove rename replay request rerun resolve restart retry review run \
         send set ship test update validate verify wait write";
     let actionable =
-        list != List::Prose && ACTIONS.split_ascii_whitespace().any(|word| verb == word);
-    if !(explicit || unchecked || actionable || unfixed || list == List::Defects) {
+        list == List::Steps && ACTIONS.split_ascii_whitespace().any(|word| verb == word);
+    if !(explicit
+        || unchecked
+        || actionable
+        || unfixed
+        || list == List::Defects
+        || blocker.is_some())
+    {
         return None;
-    }
-    let mut action = text;
-    let mut wait = None;
-    for prefix in ["blocked on ", "blocked by ", "waiting for ", "waiting on "] {
-        if lower.starts_with(prefix) {
-            wait = Some(text[prefix.len()..].trim());
-            break;
-        }
-    }
-    if wait.is_none() {
-        // "Text disappears after a refresh" describes a trigger. Keep
-        // it with the symptom.
-        let steps = list != List::Defects || actionable;
-        let position = [" if you ", " blocked on ", " blocked by "]
-            .into_iter()
-            .chain(
-                [" once ", " after ", " until ", " when "]
-                    .into_iter()
-                    .filter(|_| steps),
-            )
-            .filter_map(|term| lower.find(term))
-            .min();
-        if let Some(i) = position {
-            action = text[..i].trim();
-            wait = Some(text[i..].trim());
-        } else if [
-            "needs approval",
-            "needs access",
-            "need permission",
-            "requires approval",
-        ]
-        .iter()
-        .any(|term| lower.contains(term))
-        {
-            wait = Some(text);
-        }
     }
     if action.contains("[redacted]") {
         return None;
@@ -284,31 +357,14 @@ pub fn extract(request: &str, response: &str) -> Option<Answer> {
             || trimmed.starts_with(['>', '|', '"', '“', '`'])
             || raw.starts_with("    ")
             || raw.starts_with('\t')
-            || !valid_text(trimmed, 4096)
         {
             continue;
         }
         let entry = bullet(trimmed);
-        let mut line = entry.unwrap_or(trimmed).trim().to_owned();
-        // Markdown wraps a bullet with indentation. Never drop the wrapped
-        // condition and present a partial action as ready.
-        if entry.is_some() {
-            while let Some(next) = lines.next_if(|s| {
-                s.starts_with("  ")
-                    && !s.trim().is_empty()
-                    && bullet(s.trim()).is_none()
-                    && !s.trim().starts_with(['>', '`', '~', '|'])
-            }) {
-                if line.len() <= 4096 {
-                    line.push(' ');
-                    line.push_str(next.trim());
-                }
-            }
-            if !valid_text(&line, 4096) {
-                continue;
-            }
-        }
-        let line = display(&line);
+        let Some(item) = block(entry.unwrap_or(trimmed).trim(), &mut lines, entry.is_some()) else {
+            continue;
+        };
+        let line = display(&item);
         let text = line
             .trim_start_matches('#')
             .strip_prefix(' ')
@@ -316,16 +372,19 @@ pub fn extract(request: &str, response: &str) -> Option<Answer> {
             .trim();
         let (label, tail) = text.split_once(':').unwrap_or((text, ""));
         let label = label.trim().to_ascii_lowercase();
-        let heading = section(&label);
-        if entry.is_none() && tail.trim().is_empty() && defects(&label.replace('’', "'")) {
-            list = List::Defects;
-            continue;
-        } else if heading {
-            list = List::Steps;
+        let heading = if entry.is_none() && defects(&label.replace('’', "'")) {
+            Some(List::Defects)
+        } else if section(&label) {
+            Some(List::Steps)
+        } else {
+            None
+        };
+        if let Some(kind) = heading {
+            list = kind;
         } else if entry.is_none() {
             list = List::Prose;
         }
-        let body = if heading { tail.trim() } else { text };
+        let body = if heading.is_some() { tail.trim() } else { text };
         if let Some(item) = candidate(body, list)
             && !items.contains(&item)
         {
@@ -335,7 +394,10 @@ pub fn extract(request: &str, response: &str) -> Option<Answer> {
             }
         }
     }
-    let answer = Answer { items };
+    let answer = Answer {
+        source: None,
+        items,
+    };
     valid(&answer).then_some(answer)
 }
 
@@ -343,6 +405,149 @@ pub fn extract(request: &str, response: &str) -> Option<Answer> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    // [work.request] A defect describes a trigger even when its name is a verb.
+    #[test]
+    fn a_mixed_defect_list_keeps_negative_symptoms_and_drops_repairs() {
+        let reply = "## Unfixed bugs\n\
+            - Search does not retain text.\n\
+            - Release hangs when offline.\n\
+            - Import was fixed.\n\
+            - **Preview:** Resolved.\n\
+            - Tabs cannot reopen after a restart.\n\
+            - [x] Drafts went missing.\n\
+            - Do not publish.\n\n\
+            ## Next steps\n\
+            - Release is complete.\n\
+            - Release the patch when testing finishes.";
+        let answer = extract("Repair the editor.", reply).unwrap();
+        assert_eq!(
+            answer
+                .items
+                .iter()
+                .map(|i| (i.action.as_str(), i.wait.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("Search does not retain text.", None),
+                ("Release hangs when offline.", None),
+                ("Tabs cannot reopen after a restart.", None),
+                ("Release the patch", Some("when testing finishes.")),
+            ]
+        );
+    }
+
+    // [work.request] [sessions.open]
+    #[test]
+    fn an_inline_defect_survives_an_earlier_claim_of_completion() {
+        let request = "Fix the editor.";
+        let reply =
+            "All requested work is complete.\n**Unfixed bugs:** Search loses text after a refresh.";
+        let answer = extract(request, reply).unwrap();
+        assert_eq!(answer.items[0].action, "Search loses text after a refresh.");
+        assert_eq!(answer.items[0].wait, None);
+        assert!(crate::completion::candidate(request, reply, true).is_none());
+    }
+
+    // [work.request] A soft break can fall on either side of a condition.
+    #[test]
+    fn wrapping_cannot_change_which_steps_are_ready() {
+        let original = "Deploy the preview only after both reviewers approve.";
+        for (at, _) in original.match_indices(' ') {
+            for indent in ["", " ", "  ", "    "] {
+                let wrapped = format!("{}\n{indent}{}", &original[..at], &original[at + 1..]);
+                let reply = format!("Next steps:\n- {wrapped}\n- Check the tests.");
+                let answer = extract("Ship.", &reply).unwrap();
+                assert_eq!(answer.items.len(), 2, "{reply}");
+                assert_eq!(answer.items[0].action, "Deploy the preview", "{reply}");
+                assert_eq!(
+                    answer.items[0].wait.as_deref(),
+                    Some("only after both reviewers approve."),
+                    "{reply}"
+                );
+                assert_eq!(answer.items[1].wait, None);
+            }
+        }
+    }
+
+    // [work.request] An indented line belongs to the item, even after a period.
+    #[test]
+    fn a_second_sentence_in_a_bullet_can_block_the_first() {
+        let reply = "Next steps:\n- Deploy the preview.\n  Only after review.\n- Test locally.";
+        let answer = extract("Ship.", reply).unwrap();
+        assert_eq!(answer.items.len(), 2);
+        assert_eq!(answer.items[0].action, "Deploy the preview.");
+        assert_eq!(answer.items[0].wait.as_deref(), Some("Only after review."));
+        assert_eq!(answer.items[1].wait, None);
+    }
+
+    // [work.request]
+    #[test]
+    fn waiting_is_not_a_ready_step() {
+        for text in [
+            "I’m waiting for CI.",
+            "The build is blocked on CI.",
+            "Waiting on CI.",
+        ] {
+            let answer = extract("Ship.", text).unwrap();
+            assert_eq!(answer.items[0].action, text);
+            assert_eq!(answer.items[0].wait.as_deref(), Some("CI."));
+        }
+        let answer = extract(
+            "Ship.",
+            "Next steps:\n- Wait for review.\n- Verify locally.",
+        )
+        .unwrap();
+        assert_eq!(answer.items[0].wait.as_deref(), Some("review."));
+        assert_eq!(answer.items[1].wait, None);
+    }
+
+    // [work.request] Completion of a prerequisite says nothing about the action.
+    #[test]
+    fn a_status_in_a_condition_does_not_resolve_the_action() {
+        for prefix in ["Next step: ", "Next steps:\n- "] {
+            for wait in ["when the build is complete.", "if you approve the release."] {
+                let reply = format!("{prefix}Deploy the preview\n{wait}");
+                let answer = extract("Ship.", &reply).unwrap();
+                assert_eq!(answer.items[0].action, "Deploy the preview");
+                assert_eq!(answer.items[0].wait.as_deref(), Some(wait));
+            }
+        }
+    }
+
+    // [work.request] List markers do not turn quoted output into symptoms.
+    #[test]
+    fn a_defect_heading_does_not_admit_code_or_quotes() {
+        let reply = "Unfixed bugs:\n- > An example.\n- `sample command`\n- Search fails.";
+        let answer = extract("Fix search.", reply).unwrap();
+        assert_eq!(answer.items.len(), 1);
+        assert_eq!(answer.items[0].action, "Search fails.");
+    }
+
+    // [work.request] An unreadable condition invalidates its own step.
+    #[test]
+    fn a_broken_wrap_cannot_leave_a_standalone_action() {
+        for tail in ["\u{202e}review".to_owned(), "例 ".repeat(3000)] {
+            let reply = format!("Next steps:\n- Deploy the preview\nafter {tail}\n- Test locally.");
+            let answer = extract("Ship.", &reply).unwrap();
+            assert_eq!(answer.items.len(), 1);
+            assert_eq!(answer.items[0].action, "Test locally.");
+        }
+    }
+
+    // [work.request] Preserve the next section even after an oversized paragraph.
+    #[test]
+    fn a_new_heading_ends_a_block_but_an_issue_number_does_not() {
+        let reply = format!(
+            "{}\nUnfixed bugs:\n- Search cannot retain text.\n\
+             Next steps:\n- #42 can be closed\nafter #43 merges.",
+            "notes ".repeat(4000)
+        );
+        let answer = extract("Repair search.", &reply).unwrap();
+        assert_eq!(answer.items.len(), 2);
+        assert_eq!(answer.items[0].action, "Search cannot retain text.");
+        assert_eq!(answer.items[1].action, "#42 can be closed");
+        assert_eq!(answer.items[1].wait.as_deref(), Some("after #43 merges."));
+    }
 
     // [work.request]
     #[test]

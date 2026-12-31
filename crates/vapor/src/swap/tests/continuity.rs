@@ -4040,3 +4040,20 @@ fn a_queued_paid_menu_cancels_the_handoff_before_the_first_enter() {
     assert!(offers_paid_usage(&pty.screen));
     assert_eq!(host, vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes());
 }
+
+// [settings.now] An empty prompt can appear before its transcript.
+#[test]
+fn a_missing_transcript_cannot_authorize_a_step() {
+    assert!(matches!(
+        TurnRead::from(CompletedTurnRead::NoTranscript),
+        TurnRead::None
+    ));
+    assert!(matches!(
+        TurnRead::from(CompletedTurnRead::NotCompleted),
+        TurnRead::None
+    ));
+    assert!(matches!(
+        TurnRead::from(CompletedTurnRead::Pending),
+        TurnRead::Pending
+    ));
+}
