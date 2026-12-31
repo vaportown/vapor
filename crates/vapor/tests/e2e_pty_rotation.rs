@@ -12787,8 +12787,10 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
                 frame_file(&dir, "refusal", samples::CODEX_USAGE_LIMIT)
             ),
             RolloutLimit::FailedExit | RolloutLimit::LookExit | RolloutLimit::MessageExit | RolloutLimit::MissingExit | RolloutLimit::CleanExit => {
+                // The old client has no output after its refusal. If the PTY
+                // echoes LOOK before EOF, that extra read cancels the switch.
                 format!(
-                    "cat '{}'\nIFS= read -r ack < retired.fifo || exit 8\nexit {}",
+                    "stty -echo || exit 2\ncat '{}'\nIFS= read -r ack < retired.fifo || exit 8\nexit {}",
                     frame_file(&dir, "limit", samples::CODEX_USAGE_LIMIT),
                     if case == RolloutLimit::CleanExit { 0 } else { 3 }
                 )

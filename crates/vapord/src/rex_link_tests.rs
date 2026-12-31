@@ -461,6 +461,50 @@ async fn sweep_panes_remembers_an_unanswered_open_and_forgets_absent_blocks() {
     assert!(marks.session_panes.contains_key("b-2"));
 }
 
+// [missions.recover] [sessions.rex-untouched]
+#[tokio::test]
+async fn sweep_panes_collects_a_superseded_worker_after_a_lost_reply_and_restart() {
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let _rex = fake.serve(groups(), willing);
+    until(&state, Rex::Connected).await;
+    state.rex_link().now().marks.missions = Made::is("s-1");
+    // The first layout may arrive after the opening. The task can already
+    // point at another block by the time the daemon sees the failed attempt.
+    for (block, group) in [
+        ("late", "s-1"),
+        ("b-2", "s-2"),
+        ("b-2", "s-1"), // A second report after a move cannot claim its new group.
+        ("b-3", "s-2"),
+    ] {
+        let msg = json!({"session_pane":{"block":block,"group":group}});
+        heard(
+            &state,
+            serde_json::from_value(msg).unwrap(),
+            &mut Ended::default(),
+        );
+    }
+    state.sweep_panes(DaemonState::now_secs()).await;
+    let later = fake.after_restart();
+    let state = later.daemon();
+    let mut layout = groups();
+    layout[0]["tabs"][0] = tab("retry", "late");
+    layout[0]["tabs"]
+        .as_array_mut()
+        .unwrap()
+        .push(tab("manual", "untracked"));
+    // A label alone cannot establish which group Vapor made.
+    layout[1]["name"] = "❖ Missions".into();
+    let rex = later.serve(layout, willing);
+    until(&state, Rex::Connected).await;
+    state.sweep_panes(DaemonState::now_secs()).await;
+    let asked = list(&rex);
+    assert_eq!(runs(&asked), ["close"]);
+    assert_eq!(asked[0]["block"], "late");
+    assert_eq!(asked[0]["group"], "s-1");
+    assert_eq!(asked[0]["ended_only"], true);
+}
+
 // [sessions.rex-untouched]
 #[tokio::test]
 async fn vapor_makes_one_group_and_finds_it_again_by_its_id() {
