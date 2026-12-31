@@ -28,8 +28,8 @@ use vapor_core::naming::title_from_intent;
 use vapor_core::secrets::redact_secrets;
 use vapor_proto::TaskState;
 use vapor_proto::home::{
-    Choice, Family, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need, Refusal,
-    Role, Secs, Session, SessionState, Target,
+    Choice, Family, Home, HomeReply, LogKind, LogLine, Mission, MissionAct, MissionState, Need,
+    Refusal, Role, Secs, Session, SessionState, Target,
 };
 use vapor_proto::missions::{
     self as wire, Act, Author, Entry, EntryKind, Limit, MissionRecord, Shown, Status, StopPolicy,
@@ -269,10 +269,7 @@ fn on_the_screen(
         _ => (BRIEF, LINES),
     };
     let state = session_state(sessions);
-    let open = manager.workers.iter().filter(|w| {
-        w.holds_place()
-            && (!matches!(w.stage, Stage::Opening { .. }) || worker_state(w, state).is_some())
-    });
+    let open = open_workers(&manager, state);
     let waiting = manager.workers.iter().filter_map(|worker| {
         let why = waits(worker, mission, &manager, state)?;
         // Its session gets the same title.
@@ -296,7 +293,7 @@ fn on_the_screen(
             .collect(),
         next_check: mission.check_at,
         chat: mission.chat.clone(),
-        workers: open.filter_map(|w| w.session.clone()).collect(),
+        workers: open,
         waiting: waiting.take(LINES).collect(),
         log: listed.log.iter().rev().take(lines).map(line).collect(),
         updated: mission.updated,
@@ -334,6 +331,17 @@ fn on_the_screen(
             }),
     };
     (row, manager.findings)
+}
+
+fn open_workers(
+    manager: &Manager,
+    state: impl Fn(&str) -> Option<SessionState> + Copy,
+) -> Vec<String> {
+    let open = manager.workers.iter().filter(|w| {
+        w.holds_place()
+            && (!matches!(w.stage, Stage::Opening { .. }) || worker_state(w, state).is_some())
+    });
+    open.filter_map(|w| w.session.clone()).collect()
 }
 
 fn has_open_request(mission: &MissionRecord, needs: &[Need]) -> bool {
@@ -392,20 +400,23 @@ fn waits(
     }
 }
 
-/// Keep the shared Home preview small. Only a reader on the Log tab needs
-/// a page of original entries, including the brief as it was written then.
-/// The cursor is an entry number in this mission, never an offset from now.
-pub(super) fn complete(
-    db: &VaporStore,
+/// Home uses a title for each waiting assignment. An open reader gets the
+/// actual briefs, including all waiting workers, only from the same team.
+fn fill_briefs(
+    listed: &Listed,
     row: &mut Mission,
-    log_through: Option<u64>,
-    missions: &[Mission],
-) -> Option<vapor_proto::below::LogPage> {
-    let count = if log_through == Some(0) { LINES } else { 0 };
-    let listed = db.list_missions(Some(&row.id), count).ok()?.pop()?;
-    let m = listed.mission;
-    if m.updated != row.updated || m.title != row.title || m.id != row.id {
-        return None;
+    home: &Home,
+    mut give: impl FnMut(&str, &str),
+) -> bool {
+    let (m, manager) = for_display(listed, &home.sessions, &home.needs);
+    let state = session_state(&home.sessions);
+    if m.updated != row.updated
+        || m.title != row.title
+        || m.id != row.id
+        || m.chat != row.chat
+        || open_workers(&manager, state) != row.workers
+    {
+        return false;
     }
     let brief = if m.status == Status::Archived {
         WORDS
@@ -414,11 +425,42 @@ pub(super) fn complete(
     };
     // Several edits can land in a second. Check the preview itself too.
     if row.brief == start_of(&m.brief, brief) {
-        row.brief = m.brief;
+        row.brief.clone_from(&m.brief);
     }
     if row.status == start_of(&m.status_line, WORDS) {
-        row.status = m.status_line;
+        row.status.clone_from(&m.status_line);
     }
+    row.waiting.clear();
+    for worker in &manager.workers {
+        if let Some(why) = waits(worker, &m, &manager, state) {
+            let brief = redact_secrets(&worker.brief);
+            row.waiting.push(format!("{} {why}\n{brief}", worker.name));
+        } else if worker.holds_place()
+            && let Some(session) = &worker.session
+            && row.workers.contains(session)
+        {
+            give(session, &redact_secrets(&worker.brief));
+        }
+    }
+    true
+}
+
+/// Keep the shared Home preview small. Only a reader on the Log tab needs
+/// a page of original entries, including the brief as it was written then.
+/// The cursor is an entry number in this mission, never an offset from now.
+pub(super) fn complete(
+    db: &VaporStore,
+    row: &mut Mission,
+    log_through: Option<u64>,
+    home: &Home,
+    give: impl FnMut(&str, &str),
+) -> Option<vapor_proto::below::LogPage> {
+    let count = if log_through == Some(0) { LINES } else { 0 };
+    let listed = db.list_missions(Some(&row.id), count).ok()?.pop()?;
+    if !fill_briefs(&listed, row, home, give) {
+        return None;
+    }
+    let m = listed.mission;
     let through = log_through?;
     let entries = if through == 0 {
         listed.log
@@ -430,7 +472,7 @@ pub(super) fn complete(
     let newest = entries.last()?.seq;
     let next = newest.saturating_add(LINES as u64);
     let title = |id: &str| {
-        missions
+        home.missions
             .iter()
             .find(|m| m.id == id)
             .map_or_else(|| "another mission".into(), |m| m.title.clone())

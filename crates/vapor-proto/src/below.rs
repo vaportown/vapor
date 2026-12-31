@@ -62,6 +62,9 @@ pub struct Details {
     pub mission: Option<Mission>,
     /// Present when the mission log holds complete entries for this page.
     pub log: Option<LogPage>,
+    /// Only a worker's own expanded pane gets its full assignment here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
     pub members: Vec<Member>,
     pub work: Vec<work::Card>,
     pub work_unavailable: bool,
@@ -85,7 +88,10 @@ pub struct Limit {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
+    pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignment: Option<String>,
     pub client: Client,
     pub state: SessionState,
     pub chat: bool,

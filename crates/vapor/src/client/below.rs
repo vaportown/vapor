@@ -47,17 +47,8 @@ impl VaporClient {
             return;
         }
         let instance = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let hints = async {
-            let mut told = rows.told();
-            while told.wait_for(|t| t.room).await.is_ok() {
-                sleep(Duration::from_secs(3)).await;
-                if told.borrow().shows.is_empty() {
-                    rows.hint();
-                }
-            }
-        };
         tokio::join!(
-            hints,
+            opencode_hints(&rows),
             watch(
                 self.clone(),
                 endpoint.clone(),
@@ -66,6 +57,20 @@ impl VaporClient {
                 rows.clone()
             )
         );
+    }
+}
+
+async fn opencode_hints(rows: &Rows) {
+    let mut told = rows.told();
+    while told.wait_for(|t| t.questions_fit).await.is_ok() {
+        sleep(Duration::from_secs(3)).await;
+        let check = {
+            let state = told.borrow();
+            state.questions_fit && state.shows.is_empty()
+        };
+        if check {
+            rows.hint();
+        }
     }
 }
 
@@ -112,7 +117,7 @@ impl Wrapper<'_> {
         let mut have = None;
         let mut retry = AGAIN;
         loop {
-            if told.wait_for(|t| t.room).await.is_err() {
+            if told.wait_for(|t| t.details_fit).await.is_err() {
                 return;
             }
             let Told {
@@ -131,7 +136,7 @@ impl Wrapper<'_> {
             let reply = tokio::select! {
                 biased;
                 change = async {
-                    told.wait_for(|t| !t.room || t.expanded != expanded || t.log_through != log_through).await.map(|t| t.room)
+                    told.wait_for(|t| !t.details_fit || t.expanded != expanded || t.log_through != log_through).await.map(|t| t.details_fit)
                 } => {
                     if !matches!(change, Ok(true)) { rows.details(None); }
                     have = None;
@@ -357,6 +362,28 @@ mod tests {
             let asked = timeout(Duration::from_secs(600), self.0.recv()).await;
             assert!(asked.is_err(), "{:?}", asked.unwrap().map(|a| a.body));
         }
+    }
+
+    // [queue.person-answers] At 20 columns a question still fits even
+    // though a session reader does not. A later question needs a hint.
+    #[tokio::test(start_paused = true)]
+    async fn opencode_checks_for_new_questions_in_a_narrow_split() {
+        let rows = Rows::default();
+        let mut told = rows.told();
+        let own = rows.clone();
+        let task = tokio::spawn(async move { opencode_hints(&own).await });
+        let mut changed = async |n| {
+            timeout(Duration::from_secs(5), told.wait_for(|t| t.hint > n))
+                .await
+                .is_ok()
+        };
+        assert!(!changed(0).await);
+        rows.resize(20, 8);
+        assert!(changed(0).await);
+        rows.resize(20, 7);
+        assert!(!changed(1).await);
+        assert!(!told.borrow().details_fit);
+        task.abort();
     }
 
     // [sessions.live] Size gates the long poll. A disconnected

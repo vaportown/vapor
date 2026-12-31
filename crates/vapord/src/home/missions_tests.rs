@@ -1963,14 +1963,67 @@ async fn expanding_a_mission_restores_the_ends_of_the_brief_and_log() {
     let mut row = read(&state, &[], &[]).remove(0);
     assert_ne!(row.brief, brief);
     assert_ne!(row.log[0].text, words);
-    assert!(complete(&db, &mut row, None, &[]).is_none());
+    assert!(complete(&db, &mut row, None, &Home::empty(), |_, _| {}).is_none());
     assert_eq!(row.brief, brief);
     assert_ne!(row.log[0].text, words);
     let mut row = read(&state, &[], &[]).remove(0);
-    let page = complete(&db, &mut row, Some(0), &[]).unwrap();
+    let page = complete(&db, &mut row, Some(0), &Home::empty(), |_, _| {}).unwrap();
     assert_eq!((page.older, page.newer), (None, None));
     assert_eq!(row.log[0].text, words);
     assert_eq!(row.log[1].text, brief);
+}
+
+// [sessions.live] Use the full assignments from this mission. A manager
+// can replace a worker before the next Home reading, even in the same second.
+#[tokio::test]
+async fn only_the_same_team_can_supply_the_full_worker_briefs() {
+    let (_home, state) = state();
+    let id = new_mission(&state, "reader-team").await;
+    let db = state.vapor_store().unwrap();
+    let mut listed = db.list_missions(Some(&id), 0).unwrap().remove(0);
+    let worker = |n, stage: Stage| -> Hired {
+        serde_json::from_value(json!({
+            "name": format!("w{n}"), "session": format!("session-{n}"),
+            "stage": stage, "model": "sol",
+            "brief": format!("Run the suite.\nRead the last report for job {n}."),
+        }))
+        .unwrap()
+    };
+    let mut manager = Manager {
+        workers: std::iter::once(worker(1, Stage::Open))
+            .chain((2..=LINES + 2).map(|n| worker(n, Stage::Queued)))
+            .collect(),
+        ..Manager::default()
+    };
+    listed.manager = manager.json();
+    let (row, _) = on_the_screen(&listed, &[], &[], str::to_string);
+    assert_eq!(row.waiting.len(), LINES);
+    let mut whole = row.clone();
+    let home = vapor_proto::home::Home::empty();
+    let mut found = Vec::new();
+    assert!(fill_briefs(&listed, &mut whole, &home, |session, brief| {
+        found.push((session.to_owned(), brief.to_owned()));
+    }));
+    assert_eq!(
+        found,
+        [("session-1".into(), manager.workers[0].brief.clone())]
+    );
+    assert_eq!(whole.waiting.len(), LINES + 1);
+    assert!(
+        whole
+            .waiting
+            .last()
+            .unwrap()
+            .ends_with(&manager.workers.last().unwrap().brief)
+    );
+
+    manager.workers[0].session = Some("replacement".into());
+    listed.manager = manager.json();
+    let mut stale = row.clone();
+    assert!(!fill_briefs(&listed, &mut stale, &home, |_, _| panic!(
+        "wrong team"
+    )));
+    assert_eq!(stale, row);
 }
 
 // [sessions.live] Read every entry, even with a write between pages.
@@ -1978,6 +2031,13 @@ async fn expanding_a_mission_restores_the_ends_of_the_brief_and_log() {
 async fn older_log_pages_keep_the_boundary_the_person_already_read() {
     let (_home, state) = state();
     let id = new_mission(&state, "older-entries").await;
+    // In addition to the brief, a mission can start with a note that its
+    // chat couldn't open. Keep both entries when checking the oldest page.
+    let expected: Vec<_> = log(&state, &id)
+        .into_iter()
+        .map(|entry| entry.text)
+        .chain((1..=2 * LINES).map(|i| format!("Report {i}")))
+        .collect();
     let db = state.vapor_store().unwrap();
     let now = DaemonState::now_secs();
     let add = |i| {
@@ -1999,7 +2059,7 @@ async fn older_log_pages_keep_the_boundary_the_person_already_read() {
     }
     let read_page = |through| {
         let mut row = read(&state, &[], &[]).remove(0);
-        let page = complete(&db, &mut row, Some(through), &[]).unwrap();
+        let page = complete(&db, &mut row, Some(through), &Home::empty(), |_, _| {}).unwrap();
         assert_eq!(page.through, through);
         assert!(row.log.len() <= LINES);
         (page, row.log)
@@ -2012,10 +2072,8 @@ async fn older_log_pages_keep_the_boundary_the_person_already_read() {
     let (first, initial) = read_page(middle.older.unwrap());
     entries.extend(initial);
     assert!(first.older.is_none());
-    assert_eq!(entries.len(), 2 * LINES + 1);
-    for (i, line) in entries.iter().rev().skip(1).enumerate() {
-        assert_eq!(line.text, format!("Report {}", i + 1));
-    }
+    let actual: Vec<_> = entries.iter().rev().map(|line| &line.text).collect();
+    assert_eq!(actual, expected.iter().collect::<Vec<_>>());
     let (_, newer) = read_page(first.newer.unwrap());
     assert_eq!(&newer, &entries[LINES..2 * LINES]);
 }

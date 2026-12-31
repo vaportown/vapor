@@ -150,7 +150,15 @@ fn whole(state: &DaemonState, data: &mut Details, log_through: Option<u64>, home
     }
     let Ok(db) = state.vapor_store() else { return };
     if let Some(m) = &mut data.mission {
-        data.log = super::missions::complete(&db, m, log_through, &home.missions);
+        data.log = super::missions::complete(&db, m, log_through, home, |id, brief| {
+            // Use only assignments whose sessions Home associated with
+            // this mission in both directions. Names need not be unique.
+            if id == data.session.id && data.session.role == Some(Role::Worker) {
+                data.assignment = Some(brief.to_owned());
+            } else if let Some(member) = data.members.iter_mut().find(|s| !s.chat && s.id == id) {
+                member.assignment = Some(brief.to_owned());
+            }
+        });
     }
     for card in &mut data.views {
         if let Ok(view) = db.view(&card.subject)
@@ -224,7 +232,9 @@ pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> 
                     && member.mission.as_ref() == Some(&m.id)
                     && member.role == Some(role))
                 .then(|| Member {
+                    id: member.id.clone(),
                     title: member.title.clone(),
+                    assignment: None,
                     client: member.client,
                     state: member.state,
                     chat,
@@ -258,6 +268,7 @@ pub(super) fn project(home: &Home, id: &str, expanded: bool) -> Option<Details> 
         earlier,
         mission: mission.cloned(),
         log: None,
+        assignment: None,
         members,
         work,
         work_unavailable,

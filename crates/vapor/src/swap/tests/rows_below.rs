@@ -35,7 +35,11 @@ async fn a_direct_client_keeps_its_draft_and_recovers_the_terminal() {
              printf '\\033[2J\\033[H'\n\
              awaits '[ \"$(stty size)\" = \"22 80\" ]'\nprintf 'ready-%s' \"$(stty size)\"\n\
              awaits '[ \"$(stty size)\" = \"8 80\" ]'\nprintf 'open-%s' \"$(stty size)\"\n\
-             awaits '[ \"$(stty size)\" = \"22 80\" ]'\nprintf 'back-%s' \"$(stty size)\"\n\
+             awaits '[ \"$(stty size)\" = \"7 80\" ]'\n\
+             trap 'echo >drawn' WINCH\nprintf 'split-%s' \"$(stty size)\"\n\
+             awaits '[ -f drawn ]'\n[ -f drawn ] || exit 5\n\
+             awaits '[ \"$(stty size)\" = \"7 80\" ]'\nprintf 'paint-%s' \"$(stty size)\"\n\
+             awaits '[ \"$(stty size)\" = \"20 80\" ]'\nprintf 'back-%s' \"$(stty size)\"\n\
              result=$(dd bs=1 count=5 2>/dev/null)\nprintf 'last-%s' \"$result\"\n\
              [ \"$result\" = draft ] || exit 4\nexit 23\n"
             ));
@@ -100,14 +104,30 @@ async fn a_direct_client_keeps_its_draft_and_recovers_the_terminal() {
                 panic!("Missing {word} in {}", String::from_utf8_lossy(&output));
             }
         }
+        output.len()
     };
     see("ready-22 80");
     see("F6 Details");
     writer.write_all(b"dr\x1b[17~").unwrap();
     see("open-8 80");
-    see("Esc close");
+    let whole = see("Esc close");
+    // At both 23 and 22 rows the reader leaves the client seven.
+    // The second resize can still have erased its picture.
+    let resize = |rows| {
+        pty.master
+            .resize(PtySize {
+                rows,
+                cols: 80,
+                ..PtySize::default()
+            })
+            .unwrap();
+    };
+    resize(23);
+    let split = see("split-7 80");
+    resize(22);
+    see("paint-7 80");
     writer.write_all(b"discard\r\x1b[17~").unwrap();
-    see("back-22 80");
+    see("back-20 80");
     writer.write_all(b"aft").unwrap();
     see("last-draft");
     let status = child.wait().unwrap();
@@ -115,7 +135,11 @@ async fn a_direct_client_keeps_its_draft_and_recovers_the_terminal() {
     output.extend(receive.try_iter().flatten());
     assert!(status.success(), "{}", String::from_utf8_lossy(&output));
     let mut screen = VtScreen::new(24, 80, 0);
-    screen.feed(&output);
+    screen.feed(&output[..whole]);
+    screen.resize(23, 80);
+    screen.feed(&output[whole..split]);
+    screen.resize(22, 80);
+    screen.feed(&output[split..]);
     let text = screen.visible_lines().join("\n");
     assert!(!text.contains("F6 Details"), "{text}");
 }

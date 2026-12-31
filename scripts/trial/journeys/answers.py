@@ -252,9 +252,10 @@ ASKED = "What should the settings page be called?"
 OPTIONS = ["Settings", "Preferences", "Options"]
 
 
-def said(home, count=1):
+def said(home, count=1, within=15):
     """What `vapor ask` printed in the sessions, once `count` of them have heard an answer."""
-    got = until(lambda: len(home.calls("program ended")) >= count and home.calls("program ended"), "no session got an answer")
+    got = until(lambda: len(home.calls("program ended")) >= count and home.calls("program ended"),
+                lambda: f"no session got an answer, last rows: {' '.join(home.app.text().split())[-340:]}", within)
     home.check(len(got) == count, f"{count} answers were given, and the sessions got {got}")
     return [r["text"] for r in got]
 
@@ -356,8 +357,10 @@ def beside_the_work(home):
     home.start_daemon()
     home.front("short please", "Esc back", picture="after-the-restart")
     home.check(not home.calls("program ended"), f"the session got {home.calls('program ended')} before the person sent it")
+    # A resize gives every question a fresh reading interval. A local restart can be faster than that.
+    time.sleep(0.5)
     home.app.key("enter")
-    got = said(home)[0]
+    got = said(home, within=30)[0]
     home.check(all(words in got for words in ("Prefs, not", "the old name", "and short please")), f"the session got {got}")
     text = home.front("It has a name.", "Keep the old links", picture="goes-on")
     home.check("Esc back" not in text and "Ctrl+Q" not in text, f"the question still stands there: {text[-300:]}")

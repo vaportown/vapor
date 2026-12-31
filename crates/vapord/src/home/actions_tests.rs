@@ -1391,6 +1391,34 @@ async fn opening_a_session_jumps_to_its_pane() {
 }
 
 #[tokio::test]
+async fn a_new_sessions_first_open_waits_for_its_pane_in_the_layout() {
+    let fake = FakeRex::new();
+    let state = daemon(&fake).await;
+    let mut task = working(&state);
+    task.facets.insert(ONE_CLIENT.into(), true.into());
+    state.hold_tasks().upsert(task);
+    let mut before = groups();
+    before[0]["tabs"].as_array_mut().unwrap().pop();
+    let rex = fake.serve(before, |_| Some(json!({"done": {"shown": true}})));
+    until(&state, Rex::Connected).await;
+    let opening = open(&state, "one".into(), None);
+    tokio::pin!(opening);
+    tokio::select! {
+        biased;
+        result = &mut opening => panic!("opened without a layout: {result:?}"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert!(rex.lock().unwrap().is_empty());
+    fake.say(&json!({"layout": {"groups": groups()}}).to_string());
+    assert_eq!(opening.await.unwrap(), HomeReply::Done);
+    let asked = rex.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0]["run"], "focus");
+    assert_eq!(asked[0]["block"], "b-2");
+    assert_eq!(asked[0]["show"], true);
+}
+
+#[tokio::test]
 async fn a_reopen_without_a_seen_pane_never_claims_a_jump() {
     for replied in [false, true] {
         let fake = FakeRex::new();

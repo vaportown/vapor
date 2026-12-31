@@ -700,6 +700,7 @@ pub(crate) fn details() -> Details {
         earlier: 0,
         mission: None,
         log: None,
+        assignment: None,
         members: vec![],
         work: vec![],
         work_unavailable: false,

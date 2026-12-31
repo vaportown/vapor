@@ -324,6 +324,7 @@ fn details() -> Details {
         earlier: 0,
         mission: None,
         log: None,
+        assignment: None,
         members: vec![],
         work: vec![],
         work_unavailable: false,
@@ -475,6 +476,46 @@ fn a_chat_opens_its_mission_and_a_worker_opens_its_assignment() {
         pane.types(F6);
         assert_eq!(pane.stands(), (false, 3));
     }
+}
+
+// [sessions.live] A title is only a preview of the manager's assignment.
+#[test]
+fn a_worker_can_read_its_whole_assignment_and_the_other_workers() {
+    use vapor_proto::{below::Member, home::Role};
+
+    let mut data = details();
+    let mut mission = crate::sample::busy().missions.remove(0);
+    mission.waiting = vec!["w3 waits for w2\nCheck the untested build.".into()];
+    data.session.mission = Some(mission.id.clone());
+    data.session.role = Some(Role::Worker);
+    data.mission = Some(mission);
+    data.assignment = Some("Compare every build.\n".repeat(40) + "Include the slowest target.");
+    data.members.push(Member {
+        id: "other".into(),
+        title: "Review the results".into(),
+        client: Client::Codex,
+        state: data.session.state,
+        chat: false,
+        assignment: Some("List each failure.\nMention the skipped job.".into()),
+    });
+    let mut pane = Pane::new(40, 24, vec![]);
+    pane.below.details(Some(data), pane.ms);
+    pane.below.shown(pane.ms);
+    pane.wait();
+    pane.types(F6);
+    assert!(pane.text().contains("ASSIGNMENT"), "{}", pane.text());
+    pane.types("\x1b[F");
+    assert!(
+        pane.text().contains("Include the slowest target."),
+        "{}",
+        pane.text()
+    );
+    pane.types(RIGHT);
+    pane.types(RIGHT);
+    let text = pane.text();
+    assert!(text.contains("Mention the skipped job."), "{text}");
+    assert!(text.contains("Check the untested build."), "{text}");
+    assert!(!text.contains("Include the slowest target."), "{text}");
 }
 
 // [sessions.live]
@@ -750,7 +791,16 @@ fn summaries_wrap_and_cannot_send_terminal_commands() {
     let mut p = Pane::new(40, 24, vec![ask]);
     p.types(CTRL_Q);
     let first = p.text().lines().next().unwrap().to_owned();
-    assert!(first.contains("23 h") && first.contains("F6"), "{first}");
+    assert!(
+        first.contains("23 h") && first.contains("F6 expand"),
+        "{first}"
+    );
+    p.types(F6);
+    let first = p.text().lines().next().unwrap().to_owned();
+    assert!(
+        first.contains("23 h") && first.contains("F6 fold"),
+        "{first}"
+    );
 }
 
 fn permission() -> Need {
@@ -1980,6 +2030,28 @@ fn enter_waits_for_answers_that_another_window_size_brings() {
     pane.wait();
     let first = answer("long", Given::One("0".into()));
     assert_eq!(pane.below.input(enter(), pane.ms), Some(first));
+}
+
+// [queue.person-answers] A fast daemon restart can finish before the
+// reading interval for a resized question. It must keep the draft.
+#[test]
+fn an_answer_survives_a_resize_and_a_new_copy_of_the_same_question() {
+    let mut pane = Pane::new(104, 39, vec![store()]);
+    pane.below.details(Some(details()), pane.ms);
+    pane.types(CTRL_Q);
+    pane.types("Use a table");
+    pane.cols = 80;
+    pane.below.resize(pane.cols, 24, pane.ms);
+    pane.below.shown(pane.ms);
+    pane.below.details(None, pane.ms);
+    pane.set(vec![store()]);
+    pane.below.details(Some(details()), pane.ms);
+    assert!(pane.types("\r").is_empty());
+    assert!(pane.text().contains("Use a table"), "{}", pane.text());
+    assert_eq!(
+        pane.types("\r"),
+        [answer("store", Given::Text("Use a table".into()))]
+    );
 }
 
 // [queue.person-answers]

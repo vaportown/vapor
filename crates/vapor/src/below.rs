@@ -52,8 +52,9 @@ pub(crate) struct Told {
     pub(crate) hint: u64,
     /// The questions that stand in the terminal.
     pub(crate) shows: Vec<String>,
-    /// There is a terminal big enough for a reader.
-    pub(crate) room: bool,
+    /// Questions fit in narrower splits than the session reader.
+    pub(crate) questions_fit: bool,
+    pub(crate) details_fit: bool,
     pub(crate) expanded: bool,
     pub(crate) log_through: Option<u64>,
 }
@@ -169,10 +170,14 @@ impl Rows {
         if state.size != (cols, rows) {
             state.size = (cols, rows);
             state.card.resize(cols, rows, ms);
-            let room = state.card.room_for_details();
-            self.0
-                .told
-                .send_if_modified(|told| std::mem::replace(&mut told.room, room) != room);
+            let questions = state.card.room_for_questions();
+            let details = state.card.room_for_details();
+            self.0.told.send_if_modified(|t| {
+                let changed = (t.questions_fit, t.details_fit) != (questions, details);
+                t.questions_fit = questions;
+                t.details_fit = details;
+                changed
+            });
             state.open(ms);
             state.version += 1;
         }

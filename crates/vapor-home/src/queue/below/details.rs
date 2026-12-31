@@ -579,6 +579,11 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     "Worker"
                 };
                 add(&mut lines, Tone::Text, &format!("{role} · {}", m.title));
+                if let Some(brief) = &data.assignment {
+                    lines.push(Line::heading("assignment", "Assignment"));
+                    add(&mut lines, Tone::Text, brief);
+                    lines.push(Line::blank());
+                }
             }
             if let Some(repo) = &s.repository {
                 add(&mut lines, Tone::Dim, repo);
@@ -660,6 +665,10 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     &format!("{who} · {} · {state}", member.client.name()),
                 );
                 add(&mut lines, Tone::Text, &member.title);
+                if let Some(brief) = &member.assignment {
+                    add(&mut lines, Tone::Text, brief);
+                }
+                lines.push(Line::blank());
             }
             if let Some(m) = &data.mission {
                 for text in &m.waiting {

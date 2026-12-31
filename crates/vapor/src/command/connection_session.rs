@@ -493,6 +493,7 @@ fn connection_details(selection: &Selection, folder: &str) -> vapor_proto::below
         earlier: 0,
         mission: None,
         log: None,
+        assignment: None,
         members: vec![],
         work: vec![],
         work_unavailable: false,

@@ -4,14 +4,14 @@
 """Missions: from a brief to the archive, with a manager of one client and a worker of another."""
 import json, re, sqlite3, time
 
-from home import choice, comes, until
+from home import Miss, choice, comes, until
 from journeys import journey
 from rex import TERMINAL
 
 
 @journey("missions.chat", "sessions.live", "queue.person-answers", limit=210, new=True)
 def read_an_edit(home):
-    """Read the mission itself, then inspect a proposed rename below the independent session asking for permission."""
+    """Read an assignment in both panes, then inspect a rename in the independent session asking for permission."""
     home.login("claude")
     home.begin()
     home.screen()
@@ -19,17 +19,36 @@ def read_an_edit(home):
     topic = "Compare the nightly builds"
     first = topic + ". " + "Measure startup and record the cold run. " * 7 + "Include the last target."
     brief = first + "\nOnly publish a report after the closing review."
-    home.set("manager", [{"when": topic, "status": "Waiting for the next build.", "next_check": 3600, "done": False, "actions": []}])
+    worker = "Compare the parser"
+    assignment = worker + " on all targets. " + "Read every startup report. " * 5 + "Include the skipped job."
+    start = {"do": "start", "client": "claude", "model": "opus", "effort": None, "brief": assignment}
+    home.set("manager", [{"when": topic, "status": "Comparing startup times.", "next_check": 3600, "done": False, "actions": [start]}])
     chat, task = "You are the chat of a Vapor mission", "Suggest a clearer title"
-    home.plan(**{chat: [["say", "I can see the nightly builds."]], task: [["work", 900]]})
+    home.plan(**{chat: [["say", "I can see the nightly builds."]], task: [["work", 900]], worker: [["work", 900]]})
     mission = json.loads(home.vapor("mission", "create", brief, "--json"))["id"]
     home.act(do="open", session=mission)
     home.client(chat, 90)
     home.front("Mission chat", "F6 Details", picture="chat-summary")
     home.app.key("f6")
     home.front("BRIEF", "Include the last target.", "after the closing review.", "Esc close", picture="whole-brief")
+    # Ask for the first check while the person reads. The manager may already have started it.
+    try:
+        home.act(do="mission", id=mission, act="check_now")
+    except Miss as miss:
+        if "A check is already running" not in str(miss):
+            raise
+    hired = home.client(worker, 90)
+    home.front("BRIEF", "Workers")
+    home.app.key("tab")
+    home.front("Include the skipped job.", "Esc close", picture="others-assignment")
     home.app.key("esc")
     home.front("Mission chat", "F6 Details")
+    home.act(do="open", session=hired["task"])
+    home.front("Worker ·", "F6 Details")
+    home.app.key("f6")
+    home.front("ASSIGNMENT", "Include the skipped job.", "Esc close", picture="own-assignment")
+    home.app.key("esc")
+    home.front("Worker ·", "F6 Details")
 
     session = home.start_session(task, "opus")
     home.client(task)

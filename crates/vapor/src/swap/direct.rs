@@ -6,7 +6,11 @@
 //! input routing as the switching clients. Nothing here interprets a
 //! client's output as a prompt, switches it, or sends it automatic input.
 
-use super::{HostInputQueue, RawModeGuard, TermSize, VtScreen, dock::Docked, host_tty};
+use super::{
+    HostInputQueue, REDRAW_NUDGE_GAP, RawModeGuard, TermSize, VtScreen,
+    dock::{Docked, Fit},
+    host_tty,
+};
 use crate::below::Rows;
 use std::{
     io::{self, Read, Write},
@@ -59,7 +63,10 @@ impl Child {
             let input = HostInputQueue::read_from(rows.clone(), move |send| reader.run(send));
             let relay = Relay {
                 terminal,
-                size,
+                window: Window {
+                    size,
+                    restore: None,
+                },
                 screen,
                 dock,
                 rows,
@@ -114,9 +121,40 @@ fn launch(command: Command) -> io::Result<tokio::process::Child> {
         .spawn()
 }
 
+/// The space the client owns. During a repaint the PTY itself is
+/// briefly one row shorter, just as in LivePty::force_redraw.
+struct Window {
+    size: TermSize,
+    restore: Option<Instant>,
+}
+
+impl Window {
+    fn follow(&mut self, fit: Fit, now: Instant) -> Option<TermSize> {
+        if fit.size != self.size {
+            self.restore = None;
+            self.size = fit.size;
+            return Some(fit.size);
+        }
+        // A terminal resize can move the picture without changing the
+        // client's share. Setting the same size sends no SIGWINCH.
+        if fit.moved && self.size.rows > 1 {
+            self.restore = Some(now + REDRAW_NUDGE_GAP);
+            return Some(TermSize {
+                rows: self.size.rows - 1,
+                ..self.size
+            });
+        }
+        if self.restore.is_some_and(|at| now >= at) {
+            self.restore = None;
+            return Some(self.size);
+        }
+        None
+    }
+}
+
 struct Relay {
     terminal: Terminal,
-    size: TermSize,
+    window: Window,
     screen: VtScreen,
     dock: Docked<host_tty::Output>,
     rows: Rows,
@@ -132,12 +170,11 @@ impl Relay {
     fn pump(&mut self) -> io::Result<()> {
         self.output()?;
         if let Some(whole) = host_tty::current_size().filter(|s| s.rows > 0 && s.cols > 0) {
-            let fit = self.dock.fit(whole, &self.screen, false, Instant::now())?;
-            if fit.size != self.size || fit.moved {
-                self.size = fit.size;
-                self.screen
-                    .resize(self.size.rows.into(), self.size.cols.into());
-                if let Err(error) = self.terminal.resize(self.size.rows, self.size.cols)
+            let now = Instant::now();
+            let fit = self.dock.fit(whole, &self.screen, false, now)?;
+            if let Some(size) = self.window.follow(fit, now) {
+                self.screen.resize(size.rows.into(), size.cols.into());
+                if let Err(error) = self.terminal.resize(size.rows, size.cols)
                     && !Terminal::hung_up(&error)
                 {
                     return Err(error);
@@ -201,5 +238,46 @@ impl Drop for Relay {
     fn drop(&mut self) {
         self.gate.stop_if(|| true);
         let _ = self.dock.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // [sessions.live]
+    #[test]
+    fn a_moved_picture_gets_two_sizes_unless_a_real_resize_arrives() {
+        let size = TermSize { rows: 7, cols: 80 };
+        let mut window = Window {
+            size,
+            restore: None,
+        };
+        let now = Instant::now();
+        let due = now + REDRAW_NUDGE_GAP;
+        let moved = Fit { size, moved: true };
+        let still = Fit { size, moved: false };
+        let short = TermSize { rows: 6, ..size };
+        assert_eq!(window.follow(moved, now), Some(short));
+        assert_eq!(window.follow(still, now), None);
+        assert_eq!(window.follow(still, due), Some(size));
+        assert_eq!(window.follow(still, due), None);
+
+        let later = Fit {
+            size: TermSize { rows: 10, ..size },
+            ..moved
+        };
+        assert_eq!(window.follow(moved, due), Some(short));
+        assert_eq!(window.follow(later, due), Some(later.size));
+        assert_eq!(
+            window.follow(
+                Fit {
+                    moved: false,
+                    ..later
+                },
+                due + REDRAW_NUDGE_GAP
+            ),
+            None
+        );
     }
 }

@@ -182,6 +182,10 @@ impl Below {
         true
     }
 
+    pub const fn room_for_questions(&self) -> bool {
+        self.rows >= LOWEST
+    }
+
     pub const fn room_for_details(&self) -> bool {
         details::fits(self.cols, self.rows)
     }
@@ -733,7 +737,7 @@ impl Below {
         let items = self.queue.items(&self.home, &under(&cx));
         let clear = items.is_empty() && self.queue.finished().is_none();
         let waits = self.next.is_some();
-        if self.rows < LOWEST || clear && self.said.is_none() && !waits {
+        if !self.room_for_questions() || clear && self.said.is_none() && !waits {
             return Vec::new();
         }
         let field = self.queue.field();
@@ -855,13 +859,20 @@ impl Below {
             } else {
                 "F6 expand"
             };
-            right.push(Token::new(Tone::Text, name).or(3, "F6").tap(EXPAND));
+            let short = cx.width <= 42;
+            // The choices already say what Enter will do. Keep the
+            // expansion label longer in a split, except while typing.
+            let (fold, enter) = if short && !self.queue.writing {
+                (6, 3)
+            } else {
+                (3, 6)
+            };
+            right.push(Token::new(Tone::Text, name).or(fold, "F6").tap(EXPAND));
             let arrows = self.queue.arrows(&self.home, cx);
             right.extend(arrows.iter().map(|arrows| dim(arrows).or(2, "")));
-            let short = cx.width <= 42;
             right.extend(foot.right.into_iter().map(|token| {
                 if short {
-                    token.gap(" ").until(6)
+                    token.gap(" ").until(enter)
                 } else {
                     token
                 }

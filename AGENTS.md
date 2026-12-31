@@ -67,7 +67,8 @@ python3 -B scripts/trial/run.py --bins "$BINS" --out /tmp/vapor-reset-trial --re
 
 On the same kind of guest, check the summary and question rows with Claude Code, Codex, and
 Antigravity stand-ins. The trial keeps a draft while reading, turns the summary off and back on,
-and expands and answers a question. It also checks two pending questions and a daemon restart.
+and expands and answers a question. It also checks two pending questions, a daemon restart,
+a mission edit, and the full assignment in both the mission chat and the worker’s pane.
 Include Claude Code’s classic screen.
 
 ```sh
