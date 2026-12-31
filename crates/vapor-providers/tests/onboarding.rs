@@ -350,6 +350,85 @@ fn missing_native_payer_id_holds_only_the_ambiguous_login() {
     }
 }
 
+// [usage.actions] A login without a folder can predate the first import by years.
+#[test]
+fn importing_the_default_claude_login_keeps_its_browser_profile() {
+    use vapor_providers::onboarding::{EnrollmentScan, Reconcile};
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let own = home.join(".claude");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"Dev@example.org"}}"#,
+    )
+    .unwrap();
+    let saved = AccountRecord {
+        id: AccountId("claude:dev-example".into()),
+        label: "dev@example.org (local)".into(),
+        provider: ProviderKind::Claude,
+        config_dir: None,
+        readiness: AccountReadiness::Held {
+            reason: "Review".into(),
+        },
+        ..local()
+    };
+    let mut ledger = PoolLedger::new();
+    ledger.upsert_account(saved.clone());
+    let scan = |ledger: &PoolLedger| EnrollmentScan::new(ledger).discover(home);
+    for _ in 0..2 {
+        let applied = scan(&ledger).apply(&mut ledger, 0);
+        assert!(
+            applied.response.imported.is_empty(),
+            "{:?}",
+            applied.response
+        );
+        assert_eq!(
+            applied.response.inventory[0].account_id.as_ref(),
+            Some(&saved.id)
+        );
+        assert_eq!(ledger.accounts().count(), 1);
+        assert_eq!(ledger.get_account(&saved.id), Some(&saved));
+    }
+    let pending = scan(&ledger);
+    ledger.remove_account(&saved.id, false).unwrap();
+    assert!(pending.apply(&mut ledger, 0).changed.is_empty());
+    assert_eq!(ledger.accounts().count(), 0);
+
+    // A refresh on a particular computer must use the host that did the scan.
+    let host = vapor_providers::host_identity::load_or_create_host_id(home).unwrap();
+    let pinned = AccountRecord {
+        pinned_host: Some(host.clone()),
+        ..saved.clone()
+    };
+    let mut paired = PoolLedger::new();
+    paired.upsert_account(pinned.clone());
+    for (computer, here) in [(host, true), (vapor_proto::HostId("laptop".into()), false)] {
+        let scope = Reconcile::Enrolled;
+        let inventory = EnrollmentScan::for_host(&paired, computer).discover_for(home, scope);
+        let result = inventory.apply_for(&mut paired, scope, 0).response;
+        assert!(result.imported.is_empty());
+        assert_eq!(
+            result
+                .inventory
+                .iter()
+                .any(|r| r.account_id.as_ref() == Some(&pinned.id)),
+            here
+        );
+        assert_eq!(paired.get_account(&pinned.id), Some(&pinned));
+    }
+
+    // Two addresses can produce the same slug. A different login still needs its own ID.
+    ledger.upsert_account(AccountRecord {
+        label: "dev@example.net (local)".into(),
+        ..saved
+    });
+    let added = scan(&ledger).apply(&mut ledger, 0).response.imported;
+    assert_eq!(added.len(), 1);
+    assert_eq!(added[0].id.0, "claude:dev-example-2");
+    assert_eq!(added[0].config_dir.as_deref(), own.to_str());
+}
+
 #[cfg(unix)]
 #[test]
 fn native_claude_discovery_distinguishes_signed_out_from_unavailable() {
@@ -1490,9 +1569,16 @@ fn a_second_automatic_slot_gets_its_own_profile_and_waits_for_activation() {
     let mut second = account.clone();
     let installation = vapor_proto::HostId("this-installation".into());
     second.pinned_host = Some(installation.clone());
-    let _ = vapor_providers::onboarding::prepare_add(&mut ledger, &mut account, None);
+    vapor_providers::onboarding::prepare_add(&mut ledger, &mut account, None, None, None).unwrap();
     ledger.upsert_account(account.clone());
-    let _ = vapor_providers::onboarding::prepare_add(&mut ledger, &mut second, Some(&installation));
+    vapor_providers::onboarding::prepare_add(
+        &mut ledger,
+        &mut second,
+        Some(&installation),
+        None,
+        None,
+    )
+    .unwrap();
     assert_eq!(second.id.0, "agy:dev-example-2");
     let slot = ExclusiveSlotMeta::from_record(&second).unwrap();
     assert_eq!(slot.state, ExclusiveSlotState::Parked);
@@ -1528,8 +1614,14 @@ fn adding_a_parked_slot_preserves_the_single_local_legacy_owner() {
             last_switch_error: None,
         }
         .apply_to_record(&mut named);
-        let _ =
-            vapor_providers::onboarding::prepare_add(&mut ledger, &mut named, Some(&installation));
+        vapor_providers::onboarding::prepare_add(
+            &mut ledger,
+            &mut named,
+            Some(&installation),
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             ExclusiveSlotMeta::from_record(&named).unwrap().state,
             ExclusiveSlotState::Parked

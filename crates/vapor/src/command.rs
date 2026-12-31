@@ -1694,13 +1694,27 @@ https://vapor.town/docs/grid#host
             let name = label
                 .or_else(|| email.clone())
                 .expect("validated label or email");
+            let address = email.as_deref().unwrap_or(&name);
+            let claude =
+                (provider == ProviderKind::Claude && automatic && host.is_none()).then(|| {
+                    let inferred_folder = if config_dir.is_none() {
+                        vapor_os::paths::local_client_home()
+                            .and_then(|home| {
+                                vapor_providers::claude_auth::folder_for_address(address, &home)
+                            })
+                            .and_then(|folder| folder.into_os_string().into_string().ok())
+                    } else {
+                        None
+                    };
+                    vapor_proto::ClaudeAdd {
+                        address: address.trim().to_owned(),
+                        inferred_folder,
+                    }
+                });
             let resolved_id = match id {
                 Some(explicit) => AccountId(explicit),
-                None => vapor_providers::import::default_harness_id(
-                    provider,
-                    email.as_deref().unwrap_or(&name),
-                )
-                .ok_or("Pass a valid email or specify --id.")?,
+                None => vapor_providers::import::default_harness_id(provider, address)
+                    .ok_or("Pass a valid email or specify --id.")?,
             };
             let mut record = AccountRecord {
                 facets: Default::default(),
@@ -1754,7 +1768,11 @@ https://vapor.town/docs/grid#host
                 }
                 .apply_to_record(&mut record);
             }
-            let (stored, added) = client.add_from_command(&record, automatic, relabel).await?;
+            let login = vapor_proto::AddLogin {
+                account: record,
+                claude,
+            };
+            let (stored, added) = client.add_from_command(login, automatic, relabel).await?;
             let action = if added {
                 "Added harness"
             } else {

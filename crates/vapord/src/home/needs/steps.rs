@@ -9,11 +9,12 @@
 use super::{Need, NeedKind, No, Refusal, Reply, changed, pause_key, say, wire};
 use crate::claude_login::{self, RENEW_ACTION, default_browser, renew_now};
 use crate::home::usage::{act, items};
+use crate::resets::sign_in;
 use crate::slot_switch;
 use crate::state::{DaemonState, Raised};
 use vapor_notify::Need as Asks;
 use vapor_proto::home::{Answer, Given, HomeReply, LoginAct};
-use vapor_proto::{AccountId, TaskRecord};
+use vapor_proto::{AccountId, ProviderKind, TaskRecord};
 use vapor_store::notifications::NotificationRow;
 
 /// Opens the window where the step waits.
@@ -29,6 +30,8 @@ enum Step<'a> {
     Browser(&'a str),
     /// Vapor renews the sign-in of this Claude login in Vapor Browser.
     Renew(&'a str),
+    /// The person signs in to claude.ai to check this login's free resets.
+    ClaudePage(&'a str),
     /// A turn ended because this login's sign-in did.
     SignIn(&'a str),
     /// Antigravity's place on this machine goes to this login.
@@ -43,6 +46,7 @@ fn of(row: &NotificationRow) -> Option<Step<'_>> {
     let login = |prefix| row.key.strip_prefix(prefix);
     let renew = login(claude_login::KEY_PREFIX).map(Step::Renew);
     renew
+        .or_else(|| sign_in::offered(row).map(Step::ClaudePage))
         .or_else(|| login(items::SIGN_IN).map(Step::SignIn))
         .or_else(|| login(slot_switch::KEY_PREFIX).map(Step::Switch))
 }
@@ -88,6 +92,7 @@ pub(super) fn offer(
             }
         }
         Step::SignIn(_) => mark(&mut answers),
+        Step::ClaudePage(_) => answers.insert(0, opens(OPEN, sign_in::LABEL)),
         Step::Switch(_) => answers.insert(0, opens(OPEN, "Sign in")),
     }
     need.reply = wire::Reply::One { answers };
@@ -121,6 +126,19 @@ pub(super) async fn start(
         (Step::Renew(id), RENEW_ACTION) => {
             renew_now(state, &login(id), default_browser());
             Ok(HomeReply::Done)
+        }
+        (Step::ClaudePage(id), OPEN) => {
+            let id = login(id);
+            if !state.account(&id).await.is_some_and(|row| {
+                row.provider == ProviderKind::Claude
+                    && crate::trail::local_enrollment(&row, state.host_id())
+            }) {
+                Err(changed())
+            } else if sign_in::open(state, &id).await {
+                Ok(HomeReply::Done)
+            } else {
+                Err(No::new(Refusal::Failed, sign_in::instructions(&id)))
+            }
         }
         (Step::Renew(id), SIGN_IN) | (Step::SignIn(id), RENEW_ACTION) => {
             act(state, id.into(), LoginAct::SignIn).await

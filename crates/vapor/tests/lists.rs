@@ -72,7 +72,7 @@ fn known(path: &str) -> Value {
     }
 }
 
-fn harness_add(home: &std::path::Path, daemon: String) -> Command {
+fn add_by_email(home: &std::path::Path, daemon: String) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_vapor"));
     cmd.env_clear()
         .env("HOME", home)
@@ -80,8 +80,13 @@ fn harness_add(home: &std::path::Path, daemon: String) -> Command {
         .env("VAPOR_AUTH_TOKEN", "fixture")
         .current_dir(home)
         .args(["harness", "add", "--provider", "claude"])
-        .args(["--email", "dev@example.org", "--config-dir"])
-        .arg(home);
+        .args(["--email", "dev@example.org"]);
+    cmd
+}
+
+fn harness_add(home: &std::path::Path, daemon: String) -> Command {
+    let mut cmd = add_by_email(home, daemon);
+    cmd.arg("--config-dir").arg(home);
     cmd
 }
 
@@ -124,6 +129,209 @@ fn adding_the_same_login_offline_changes_only_an_explicit_label() {
     assert_eq!(pool.snapshot().unwrap().accounts.len(), 1);
 }
 
+// [usage.actions] The same local login can be added by address or by folder.
+#[test]
+fn adding_a_verified_default_claude_login_reuses_its_id_in_either_order() {
+    for explicit_first in [true, false] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let own = home.join(".claude");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"Dev@example.org"}}"#,
+        )
+        .unwrap();
+        let add = |folder: Option<&std::path::Path>| {
+            let mut cmd = add_by_email(home, format!("unix://{}/absent.sock", home.display()));
+            if let Some(path) = folder {
+                cmd.arg("--config-dir").arg(path);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let path = own.as_path();
+        assert!(add(explicit_first.then_some(path)).contains("Added harness"));
+        let again = add((!explicit_first).then_some(path));
+        assert!(
+            again.contains("already has login `claude:dev-example`"),
+            "{again}"
+        );
+        let pool = client::LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+        let rows = pool.snapshot().unwrap().accounts;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].config_dir.as_deref(), path.to_str());
+        // Another folder can hold a different organization for the same address.
+        let work = home.join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(
+            work.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"dev@example.org"}}"#,
+        )
+        .unwrap();
+        assert!(add(Some(&work)).contains("Added harness"));
+        let out = add_by_email(home, format!("unix://{}/absent.sock", home.display()))
+            .env("CLAUDE_CONFIG_DIR", &work)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .contains("claude:dev-example-2")
+        );
+        assert_eq!(pool.snapshot().unwrap().accounts.len(), 2);
+    }
+}
+
+// [usage.actions] A prior import may have chosen the other macOS keychain login.
+#[test]
+fn adding_a_verified_default_claude_login_prefers_the_recorded_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let own = home.join(".claude");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"dev@example.org"}}"#,
+    )
+    .unwrap();
+    let add = || add_by_email(home, format!("unix://{}/absent.sock", home.display()));
+    for (id, folder) in [("claude:old", false), ("claude:current", true)] {
+        let mut cmd = add();
+        cmd.args(["--id", id]);
+        if folder {
+            cmd.arg("--config-dir").arg(&own);
+        }
+        assert!(cmd.output().unwrap().status.success());
+    }
+    let state = home.join(".local/state/vapor");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("claude-login-place"), "named").unwrap();
+    let out = add().output().unwrap();
+    assert!(out.status.success());
+    let words = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        words.contains("already has login `claude:current`"),
+        "{words}"
+    );
+    let pool = client::LocalPoolStore::open(home.join(".config/vapor/pool.json")).unwrap();
+    assert_eq!(pool.snapshot().unwrap().accounts.len(), 2);
+}
+
+// [usage.actions] A new display name must not hide the address used to find an old profile.
+#[cfg(unix)]
+#[test]
+fn a_claude_label_survives_an_offline_rename_and_import() {
+    for explicit in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let saved = stand_in::Home(home.into());
+        saved.furnish("127.0.0.1:1".parse().unwrap());
+        let daemon = format!("unix://{}/absent.sock", home.display());
+        let add = || add_by_email(home, daemon.clone());
+        let old = add()
+            .args(["--id", "claude:old", "--label", "dev@example.org (local)"])
+            .output()
+            .unwrap();
+        assert!(old.status.success());
+        let own = home.join(".claude");
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(own.join("own-login"), "dev@example.org/team").unwrap();
+        std::fs::write(
+            home.join(".claude.json"),
+            r#"{"oauthAccount":{"emailAddress":"Dev@example.org"}}"#,
+        )
+        .unwrap();
+        let expected = [("claude:old".into(), "Work".into(), Some(".claude".into()))];
+        for _ in 0..2 {
+            let mut cmd = add();
+            if explicit {
+                cmd.arg("--config-dir").arg(&own);
+            }
+            let out = cmd.args(["--label", "Work"]).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(saved.logins(), expected);
+        }
+        let import = Command::new(env!("CARGO_BIN_EXE_vapor"))
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("VAPOR_CLAUDE_BIN", home.join("bin/claude"))
+            .env("VAPOR_DAEMON_URL", daemon)
+            .current_dir(home)
+            .args(["harness", "import"])
+            .output()
+            .unwrap();
+        assert!(import.status.success(), "{import:?}");
+        assert_eq!(saved.logins(), expected);
+    }
+}
+
+// [usage.actions] The two macOS login locations may hold different accounts.
+#[test]
+fn a_claude_label_cannot_rename_the_other_login_by_inference() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path();
+    let add = || add_by_email(home, format!("unix://{}/absent.sock", home.display()));
+    let own = home.join(".claude");
+    std::fs::create_dir(&own).unwrap();
+    let settings = r#"{"oauthAccount":{"emailAddress":"dev@example.org"}}"#;
+    std::fs::write(home.join(".claude.json"), settings).unwrap();
+    let saved = stand_in::Home(home.into());
+    for (old, label) in [
+        ("dev@example.org", "other@example.org"),
+        ("dev@example.org (local)", "Work"),
+        ("Personal", "Work"),
+    ] {
+        let first = add()
+            .args(["--id", "claude:old", "--label", old])
+            .output()
+            .unwrap();
+        assert!(first.status.success());
+        let other = add()
+            .args(["--id", "claude:other", "--label", label])
+            .arg("--config-dir")
+            .arg(&own)
+            .output()
+            .unwrap();
+        assert!(other.status.success());
+        let before = saved.logins();
+        assert_eq!(before.len(), 2);
+        for args in [&["--label", "Home"][..], &[]] {
+            let out = add().args(args).output().unwrap();
+            assert!(!out.status.success(), "{old} / {label} {out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("--id"));
+            assert_eq!(saved.logins(), before);
+        }
+        let explicit = add().arg("--config-dir").arg(&own).output().unwrap();
+        assert!(explicit.status.success());
+        assert!(String::from_utf8_lossy(&explicit.stdout).contains("claude:other"));
+        assert_eq!(saved.logins(), before);
+    }
+    // The old login provides no evidence about an independent, named folder.
+    let separate = home.join("separate");
+    std::fs::create_dir(&separate).unwrap();
+    std::fs::write(separate.join(".claude.json"), settings).unwrap();
+    let separate_add = || {
+        add()
+            .env("CLAUDE_CONFIG_DIR", &separate)
+            .args(["--label", "Studio"])
+            .output()
+            .unwrap()
+    };
+    assert!(separate_add().status.success());
+    let before = saved.logins();
+    assert_eq!(before.len(), 3);
+    assert!(separate_add().status.success());
+    assert_eq!(saved.logins(), before);
+}
+
 // [usage.actions] An old command must leave the local login alone without a daemon.
 #[test]
 fn a_session_cannot_leave_an_indefinite_or_timed_hold_in_the_pool_file() {
@@ -162,15 +370,18 @@ fn harness_add_reports_the_daemons_result_and_prints_the_saved_id_safely() {
     for (status, words) in [
         (201, "Added harness"),
         (200, "already"),
+        (404, "vapor daemon restart"),
         (405, "vapor daemon restart"),
     ] {
         let at = stand_in::serve(move |asked| {
             assert_eq!(
                 asked.what,
-                "POST /v1/accounts/add?allocate=true&relabel=true"
+                "POST /v1/accounts/add/claude?allocate=true&relabel=true"
             );
             let mut row: Value = serde_json::from_slice(&asked.body).unwrap();
             assert_eq!(row["label"], "Work");
+            assert_eq!(row["claude"]["address"], "dev@example.org");
+            assert!(row["claude"]["inferred_folder"].is_null());
             row["id"] = "claude:saved\nname".into();
             asked.answer(status, &row.to_string());
         });

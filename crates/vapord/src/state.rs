@@ -146,7 +146,11 @@ fn local_host_id() -> HostId {
 }
 
 pub(crate) enum LoginEdit {
-    Save { allocate: bool, relabel: bool },
+    Save {
+        allocate: bool,
+        relabel: bool,
+        claude: Option<vapor_proto::ClaudeAdd>,
+    },
     Details,
 }
 
@@ -2568,6 +2572,7 @@ impl DaemonState {
             LoginEdit::Save {
                 allocate,
                 relabel: !allocate,
+                claude: None,
             },
         )
         .await
@@ -2600,22 +2605,39 @@ impl DaemonState {
             let mut live = self.inner.ledger.clone().write_owned().await;
             let mut next = writing.as_ref().map(|_| live.clone());
             let ledger = next.as_mut().unwrap_or(&mut live);
-            let (allocate, relabel) = match edit {
-                LoginEdit::Save { allocate, relabel } => (allocate, relabel),
+            let (allocate, relabel, claude) = match edit {
+                LoginEdit::Save {
+                    allocate,
+                    relabel,
+                    claude,
+                } => (allocate, relabel, claude),
                 LoginEdit::Details => {
                     vapor_providers::onboarding::keep_login_status(ledger, &mut account)?;
-                    (false, true)
+                    (false, true, None)
                 }
             };
             let known = !allocate && ledger.get_account(&account.id).is_some();
             let label = (allocate && relabel).then(|| account.label.clone());
-            let (addition, mut added) = self.prepare_login(ledger, &mut account, allocate).await?;
+            let (addition, mut added) = self
+                .prepare_login(ledger, &mut account, allocate, claude.as_ref())
+                .await?;
             let promoted = match addition {
                 Addition::Existing(mut saved) => {
+                    // A folderless Claude login matches only with proof from
+                    // the client's settings. Make it usable without a restart.
+                    let found = account.config_dir.filter(|_| {
+                        saved.provider == ProviderKind::Claude
+                            && saved.config_dir.as_deref().is_none_or(str::is_empty)
+                    });
                     if label.as_ref().is_none_or(|name| *name == saved.label) {
+                        if let Some(folder) = found {
+                            self.remember_claude_folder(&mut saved, folder);
+                            live.upsert_account(saved.clone());
+                        }
                         only_shown(&mut saved);
                         return Ok((saved, false));
                     }
+                    saved.config_dir = found.or(saved.config_dir);
                     account = saved;
                     added = false;
                     None
@@ -2707,8 +2729,13 @@ impl DaemonState {
         let (response, changed) = self
             .reconcile_local_accounts(home_dir, vapor_providers::onboarding::Reconcile::Import)
             .await?;
+        // A sign-in since startup can prove which folder an older login uses.
+        // Resolve it after import, when an explicitly registered folder has priority.
+        let found =
+            self.clients_home().as_deref() == Some(home_dir) && self.find_claude_folder().await;
         self.invalidate_native_login().await;
         if (changed
+            || found
             || response
                 .inventory
                 .iter()
@@ -2741,9 +2768,7 @@ impl DaemonState {
             .map_err(io::Error::other)?;
         let applied = {
             let mut ledger = self.inner.ledger.write().await;
-            let mut applied = discovered.reconcile(&mut ledger, scope, Self::now_secs(), |row| {
-                crate::trail::local_enrollment(row, self.host_id())
-            });
+            let mut applied = discovered.apply_for(&mut ledger, scope, Self::now_secs());
             // Only new registrations can claim the slot. A provider
             // observation on an existing row must keep the switch intact.
             for row in &mut applied.response.imported {
