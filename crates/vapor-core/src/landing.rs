@@ -75,7 +75,7 @@ pub const RERUN_CONFLICT: &str =
     "checks passed after a failure, but the branch has merge conflicts";
 pub const FAILED_WATCH: &str = "This watch cannot request a merge for that commit and base. Review any new commit or base before requesting a merge.";
 /// [land.commit] Use the same conditions before and after checks complete.
-pub const WATCH_NEXT: &str = "Check the requested stopping point. If it includes a merge, confirm permission and review of the current commit and base before running `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID.";
+pub const WATCH_NEXT: &str = "Resume the original request. Check project rules and `vapor land preference <url>`. For a requested merge, verify permission and review of this commit and base, mark eligible drafts ready, then run `vapor land --merge <url> --head <commit> --base <branch>` with the full URL and commit ID.";
 /// Some results needed to confirm a recovery are missing.
 pub const RERUN_INCOMPLETE: &str = "earlier failure · results incomplete";
 
@@ -279,6 +279,8 @@ pub enum Observation {
 pub enum NotifyKind {
     /// A watch reached passing checks without a merge request.
     ChecksPassed,
+    /// A hold or draft prevents a merge after checks pass.
+    Prerequisite,
     /// A check failed on the head commit.
     Failed,
     /// Checks finished again on a commit that this watch cannot merge.
@@ -305,6 +307,7 @@ impl NotifyKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ChecksPassed => "checks_passed",
+            Self::Prerequisite => "prerequisite",
             Self::Failed => "failed",
             Self::Rerun => "rerun",
             Self::Merged => MERGED_KEY,
@@ -373,6 +376,9 @@ pub enum Line<'a> {
     ChecksPassed {
         sha: &'a str,
     },
+    Prerequisite {
+        sha: &'a str,
+    },
     /// A check failed on commit `sha`.
     Failed {
         sha: &'a str,
@@ -420,6 +426,9 @@ impl<'a> Line<'a> {
         match key.split_once('/') {
             Some((kind, sha)) if kind == NotifyKind::ChecksPassed.as_str() => {
                 Some(Self::ChecksPassed { sha })
+            }
+            Some((kind, sha)) if kind == NotifyKind::Prerequisite.as_str() => {
+                Some(Self::Prerequisite { sha })
             }
             Some((kind, sha)) if kind == failed => Some(Self::Failed { sha }),
             Some(("rerun", rest)) => rest.split_once('/').map(|(sha, _)| Self::Rerun { sha }),
@@ -518,7 +527,7 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
         LandingNow::Unreadable => keys
             .iter()
             .map(|key| match Line::parse(key) {
-                Some(Line::ChecksPassed { .. }) => LineFate::Wait,
+                Some(Line::ChecksPassed { .. } | Line::Prerequisite { .. }) => LineFate::Wait,
                 _ => LineFate::Type,
             })
             .collect(),
@@ -559,6 +568,10 @@ pub fn judge_lines(keys: &[&str], now: LandingNow<'_>) -> Vec<LineFate> {
                             }
                             watching
                         }
+                        Some(Line::Prerequisite { sha }) if on_head(sha) => {
+                            return state.prerequisite_fate();
+                        }
+                        Some(Line::Prerequisite { .. }) => false,
                         Some(Line::Failed { sha }) if on_head(sha) && merged => {
                             if state.merged_with_failure() {
                                 kept = Some(at);
@@ -1026,6 +1039,7 @@ impl LandingState {
                         Some(
                             Line::Failed { sha: s }
                                 | Line::ChecksPassed { sha: s }
+                                | Line::Prerequisite { sha: s }
                                 | Line::MergeFailed { sha: s, .. }
                                 | Line::Conflicting { sha: s }
                                 | Line::WorkflowAction { sha: s }
@@ -1476,9 +1490,37 @@ impl LandingState {
         if self.watch_ready() {
             let kind = NotifyKind::ChecksPassed;
             self.notify(self.head_notice(kind), kind, out);
+        } else if self.prerequisite_fate() == LineFate::Type {
+            let kind = NotifyKind::Prerequisite;
+            self.notify(self.head_notice(kind), kind, out);
         } else if wait == MERGE_MISSING {
             let kind = NotifyKind::MergeFailed;
             self.notify(self.head_notice(kind), kind, out);
+        }
+    }
+
+    // [land.commit] A review or action can hide the hold. Keep the one
+    // queued notice until a poll shows what happened to the prerequisite.
+    fn prerequisite_fate(&self) -> LineFate {
+        if self.phase != LandingPhase::Checking || self.merge_attempts != 0 {
+            return LineFate::Stale;
+        }
+        let detail = self.detail.split("; ").next().unwrap_or_default();
+        if detail == HELD || (self.merge && detail == DRAFT) {
+            return if self.errors == 0 && self.required_ready {
+                LineFate::Type
+            } else {
+                LineFate::Wait
+            };
+        }
+        if detail == WORKFLOW_ACTION
+            || self.asks_for_action()
+            || detail == ReviewBlock::Required.detail()
+            || detail == ReviewBlock::ChangesRequested.detail()
+        {
+            LineFate::Wait
+        } else {
+            LineFate::Stale
         }
     }
 
@@ -1825,8 +1867,9 @@ pub fn step(state: &mut LandingState, seen: Observation, now: u64) -> Vec<Effect
 /// Seconds until the next poll, or `None` when the landing is over.
 ///
 /// A head commit is polled every 20 s for its first 5 minutes, every 30 s until
-/// 20 minutes, and every 60 s after. Merged PRs and held workflows poll every 120 s. Forge
-/// errors in a row double a 30 s wait up to 10 minutes.
+/// 20 minutes, and every 60 s after. A checks-only watch on a draft or held change
+/// then polls every 5 minutes once all jobs pass or skip. Merged PRs and held
+/// workflows poll every 120 s. Forge errors double a 30 s wait up to 10 minutes.
 #[must_use]
 pub fn next_poll_secs(state: &LandingState, now: u64) -> Option<u64> {
     if state.phase.is_final() {
@@ -1841,6 +1884,19 @@ pub fn next_poll_secs(state: &LandingState, now: u64) -> Option<u64> {
     Some(match now.saturating_sub(state.sha_since) {
         0..300 => 20,
         300..1200 => 30,
+        _ if state.phase == LandingPhase::Checking
+            && !state.merge
+            && !state.merge_queued
+            && state.merge_attempts == 0
+            && state.required_ready
+            && state.checks_total == state.checks_passed
+            && matches!(state.detail.split("; ").next(), Some(HELD | DRAFT)) =>
+        {
+            // Keep the watch's deadline and the minimum poll interval.
+            MAX_AGE_SECS
+                .saturating_sub(now.saturating_sub(state.created))
+                .clamp(20, 300)
+        }
         _ => 60,
     })
 }
@@ -2075,20 +2131,27 @@ pub fn verify_step(
                     return Err(format!("the message {key} is not of its kind"));
                 }
                 let fits = match kind {
-                    NotifyKind::ChecksPassed => {
+                    NotifyKind::ChecksPassed | NotifyKind::Prerequisite => {
                         after.phase == Checking
-                            && !after.merge
+                            && after.merge_attempts == 0
                             && after.required_ready
                             && !failing
                             && !held
                             && !asks
                             && !conflicts
                             && poll.is_some_and(|(pr, _)| {
+                                let hold =
+                                    pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL));
+                                let eligible = if *kind == NotifyKind::Prerequisite {
+                                    hold || (pr.draft && after.merge)
+                                } else {
+                                    !hold && !after.merge
+                                };
                                 pr.state == PrState::Open
                                     && !pr.auto_merge
                                     && !pr.in_merge_queue
                                     && pr.review.is_none()
-                                    && !pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL))
+                                    && eligible
                             })
                     }
                     NotifyKind::Failed => after.phase == Failed && failing,
@@ -3344,28 +3407,79 @@ mod tests {
             labels: vec!["HOLD".into()],
             ..pr.clone()
         };
-        let review = PrView {
-            review: Some(ReviewBlock::Required),
-            ..pr.clone()
+        let blocker = format!("prerequisite/{A}");
+        let fate = |s: &LandingState| judge_lines(&[&blocker], LandingNow::Stored(s))[0];
+        let pending = poll(held.clone(), &[check("build", Bucket::Pending)], &["build"]);
+        assert!(go(&mut s, pending.clone(), 1_005).is_empty());
+        assert_eq!(
+            go(&mut s, pass(held.clone()), 1_010),
+            [notify(&blocker, NotifyKind::Prerequisite)]
+        );
+        assert_eq!(fate(&s), LineFate::Type);
+        assert_eq!(
+            judge_lines(&[&blocker], LandingNow::Unreadable),
+            [LineFate::Wait]
+        );
+        let mut s: LandingState =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(go(&mut s, Observation::ForgeError, 1_011).is_empty());
+        assert_eq!(fate(&s), LineFate::Wait);
+        assert!(go(&mut s, pending, 1_013).is_empty());
+        assert_eq!(fate(&s), LineFate::Wait);
+        assert!(go(&mut s, pass(held.clone()), 1_015).is_empty());
+        assert_eq!(fate(&s), LineFate::Type);
+        // An idle reader can return while a review or action hides the hold.
+        for reason in [ReviewBlock::Required, ReviewBlock::ChangesRequested] {
+            let review = PrView {
+                review: Some(reason),
+                ..held.clone()
+            };
+            assert!(go(&mut s, pass(review), 1_020).is_empty());
+            assert_eq!(fate(&s), LineFate::Wait);
+        }
+        let workflow = PrView {
+            action_required: Some(true),
+            ..held.clone()
         };
-        assert!(go(&mut s, pass(held.clone()), 1_010).is_empty());
-        assert!(go(&mut s, pass(review), 1_020).is_empty());
+        go(&mut s, pass(workflow), 1_021);
+        assert_eq!(fate(&s), LineFate::Wait);
+        let asks = [check("build", Bucket::ActionRequired)];
+        go(&mut s, poll(held.clone(), &asks, &["build"]), 1_022);
+        assert_eq!(fate(&s), LineFate::Wait);
+        assert!(go(&mut s, pass(held.clone()), 1_025).is_empty());
+        assert_eq!(fate(&s), LineFate::Type);
         let key = format!("checks_passed/{A}");
         assert_eq!(
             go(&mut s, pass(pr.clone()), 1_030),
             [notify(&key, NotifyKind::ChecksPassed)]
         );
         let waiting = |s: &LandingState| judge_lines(&[&key], LandingNow::Stored(s))[0];
+        assert_eq!(fate(&s), LineFate::Stale);
         assert_eq!(waiting(&s), LineFate::Type);
         assert_eq!(
             judge_lines(&[&key], LandingNow::Unreadable),
             [LineFate::Wait]
         );
         assert_eq!(judge_lines(&[&key], LandingNow::Gone), [LineFate::Stale]);
-        assert!(go(&mut s, pass(held), 1_040).is_empty());
+        assert!(go(&mut s, pass(held.clone()), 1_040).is_empty());
         assert_eq!(waiting(&s), LineFate::Wait);
         assert!(go(&mut s, pass(pr), 1_050).is_empty());
         assert_eq!(waiting(&s), LineFate::Type);
+        let moved = PrView {
+            base_ref: "other".into(),
+            ..held
+        };
+        let new_key = format!("{blocker}/base/1");
+        assert_eq!(
+            go(&mut s, pass(moved), 1_060),
+            [notify(&new_key, NotifyKind::Prerequisite)]
+        );
+        assert_eq!(
+            judge_lines(&[&new_key], LandingNow::Stored(&s)),
+            [LineFate::Type]
+        );
+        assert_eq!(fate(&s), LineFate::Stale);
+        assert_eq!(waiting(&s), LineFate::Stale);
     }
 
     // [land.commit] [sessions.open]
@@ -3432,7 +3546,11 @@ mod tests {
             labels: vec!["hold".into()],
             ..open(A)
         };
-        assert!(go(&mut s, poll(held, &passing, &["build"]), 1_060).is_empty());
+        let key = format!("prerequisite/{A}");
+        assert_eq!(
+            go(&mut s, poll(held, &passing, &["build"]), 1_060),
+            [notify(&key, NotifyKind::Prerequisite)]
+        );
         assert_eq!(s.detail, "held by the hold label");
         // The daemon turns merging on: the next poll queues it.
         s.merge = true;
@@ -3446,7 +3564,10 @@ mod tests {
             draft: true,
             ..open(A)
         };
-        assert!(go(&mut s, poll(draft, &passing, &["build"]), 1_010).is_empty());
+        assert_eq!(
+            go(&mut s, poll(draft, &passing, &["build"]), 1_010),
+            [notify(&key, NotifyKind::Prerequisite)]
+        );
         assert_eq!(s.detail, "draft");
         for label in ["hold", "Hold"] {
             let held = PrView {
@@ -3458,6 +3579,10 @@ mod tests {
                 (s.phase, s.detail.as_str()),
                 (Checking, "held by the hold label")
             );
+            assert_eq!(
+                judge_lines(&[&key], LandingNow::Stored(&s)),
+                [LineFate::Type]
+            );
         }
         // A label that only contains the word does not hold.
         let other = PrView {
@@ -3467,6 +3592,10 @@ mod tests {
         assert_eq!(
             go(&mut s, poll(other, &passing, &["build"]), 1_050),
             [queue(A)]
+        );
+        assert_eq!(
+            judge_lines(&[&key], LandingNow::Stored(&s)),
+            [LineFate::Stale]
         );
 
         // A merge the forge already holds is not queued again.
@@ -4042,6 +4171,48 @@ mod tests {
         assert!(go(&mut s, poll(open(A), &pending, &["build"]), 0).is_empty());
         go(&mut s, poll(open(B), &pending, &["build"]), 9_000);
         assert_eq!(next_poll_secs(&s, 9_000), Some(20));
+    }
+
+    // [land.commit] A blocked watch can spend a day on one green commit.
+    #[test]
+    fn only_a_settled_checks_only_draft_or_hold_polls_every_five_minutes() {
+        let day = |state: &LandingState| {
+            let mut now = state.created;
+            let mut polls = 0;
+            while now - state.created < MAX_AGE_SECS {
+                now += next_poll_secs(state, now).unwrap();
+                polls += 1;
+            }
+            polls
+        };
+        for draft in [true, false] {
+            let pr = PrView {
+                draft,
+                labels: if draft { vec![] } else { vec!["hold".into()] },
+                ..open(A)
+            };
+            let mut s = new();
+            s.merge = false;
+            let passing = [check("build", Bucket::Pass)];
+            go(&mut s, poll(pr.clone(), &passing, &["build"]), 1_000);
+            assert_eq!(day(&s), 329);
+            assert_eq!(next_poll_secs(&s, 2_199), Some(30));
+            assert_eq!(next_poll_secs(&s, 2_200), Some(300));
+            assert_eq!(next_poll_secs(&s, 900 + MAX_AGE_SECS), Some(100));
+            s.merge = true;
+            assert_eq!(day(&s), 1_465);
+            s.merge = false;
+            let mut withdrawn = s.clone();
+            withdrawn.merge_attempts = 1;
+            assert_eq!(next_poll_secs(&withdrawn, 2_200), Some(60));
+            let pending = [
+                check("build", Bucket::Pass),
+                check("extra", Bucket::Pending),
+            ];
+            go(&mut s, poll(pr, &pending, &["build"]), 2_200);
+            assert!(s.required_ready);
+            assert_eq!(next_poll_secs(&s, 2_200), Some(60));
+        }
     }
 
     #[test]

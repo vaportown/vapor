@@ -312,7 +312,9 @@ impl VaporStore {
                   OR EXISTS (SELECT 1 FROM pr_revivals WHERE host=?1 AND acked_at_secs IS NULL
                     AND json_extract(packet_json,'$.origin_session') IN (?2,?3))",
                 &[host.into(),id.into(),wrapper.into(),self.device_hex16().into(),merge.map(str::to_owned).into()])?;
-        Ok(pending.is_empty())
+        // A pending sender warning has no inbox row until its first offer.
+        Ok(pending.is_empty()
+            && crate::peers::first_unclaimed(conn, wrapper, crate::now_ms() / 1000, 0)?.is_none())
     }
 
     pub fn work_fence(&self, work: &Record, fence: &Fence) -> Result<(), String> {

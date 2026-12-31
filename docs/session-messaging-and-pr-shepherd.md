@@ -87,6 +87,8 @@ vapor msg status "$MESSAGE_ID"
 
 Only the sender can check that ID. Delivery and resolution appear separately. For example, the recipient can receive the question before the merge, while the reply is still queued. After the merge, the question shows `delivered`, the resolution shows `merged`, and the reply shows `resolved`. Vapor keeps these receipts with inbox messages for about seven days.
 
+Send a question with `--mode main --expect-reply` to get one notice if the recipient hasn't claimed it after 30 minutes. Questions queued before this feature wait without a notice. A pending notice keeps the sender open when you use “Close finished sessions”. The notice waits for a free prompt and gives ordinary messages priority. If delivery of that notice is interrupted, Vapor skips the retry. The original question stays queued, so check its status before sending anything else.
+
 Up to six consecutive main messages from sessions can share a prompt. Vapor keeps each sender and reply command. When the full text won't fit, the prompt gives the recipient a `vapor msg read` command. Until the recipient opens it, the sender sees `notified`. Reading again shows the messages that still matter.
 
 Resetting either conversation closes the reply address. If the sender resets first, the recipient can still read a pending request without the reply command. Resetting the recipient's conversation closes access to earlier batches.

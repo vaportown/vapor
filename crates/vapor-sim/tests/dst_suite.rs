@@ -232,6 +232,7 @@ fn dst_landing_seeds_keep_invariants_under_faults() {
     // Lines the sessions typed, and lines they were sent and never typed.
     let mut typed = 0;
     let mut untyped = 0;
+    let mut prerequisites_typed = 0;
     let mut kinds = std::collections::BTreeMap::new();
     // The seeds are independent, so they run on several threads, as in
     // dst_100_seeds_fast; one thread was the longest test in this binary.
@@ -285,8 +286,19 @@ fn dst_landing_seeds_keep_invariants_under_faults() {
             *kinds.entry(*kind).or_insert(0usize) += 1;
         }
         typed += report.typed.len();
+        prerequisites_typed += report
+            .typed
+            .iter()
+            .filter(|key| report.inbox[*key] == NotifyKind::Prerequisite)
+            .count();
         untyped += report.inbox.len() - report.typed.len();
     }
+    // [land.commit] Some sessions read the notice while blocked. Others return after the blocker ends.
+    let prerequisites = kinds.get(&NotifyKind::Prerequisite).copied().unwrap_or(0);
+    assert!(
+        prerequisites_typed > 0 && prerequisites_typed < prerequisites,
+        "{prerequisites_typed} of {prerequisites} prerequisite notices typed"
+    );
     assert!(
         typed > 100 && untyped > 20,
         "{typed} lines typed, {untyped} settled untyped"

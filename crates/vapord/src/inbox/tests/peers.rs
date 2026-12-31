@@ -13,6 +13,70 @@ const UNTIL: &str = "/v1/sessions/editor/messages/until";
 const STATUS: &str = "/v1/messages/status";
 const READ: &str = "/v1/messages/read";
 
+// [sessions.open]
+#[tokio::test]
+async fn unclaimed_question_warns_only_its_sender_at_a_free_prompt() {
+    use vapor_proto::SessionDeliveryState::{ActivelyWorking, HumanActive};
+
+    let p = Peers::new().await;
+    let (editor, wrapper) = p.state.resolve_live_session("editor").unwrap();
+    let id = "msg/question/7";
+    let db = p.state.vapor_store().unwrap();
+    let resolved = "msg/covered/1";
+    for (key, until) in [(resolved, Some(Condition::Merged(URL.into()))), (id, None)] {
+        db.inbox_put_peer(
+            &InboxPut {
+                id: key,
+                session: &editor,
+                wrapper_session: &wrapper,
+                text: "Private request",
+                source: "msg",
+            },
+            &InboxMessageMeta {
+                from_session: Some("author".into()),
+                correlation_id: key.split('/').nth(1).map(str::to_owned),
+                expects_reply: true,
+                ..Default::default()
+            },
+            until.as_ref(),
+            DaemonState::now_secs() - 30 * 60,
+        )
+        .unwrap();
+    }
+    p.merge();
+    let status = p.post(&p.author, STATUS, json!({"id":resolved})).await;
+    assert_eq!(status["delivery"], "resolved");
+    for state in [HumanActive, ActivelyWorking] {
+        assert!(
+            p.state
+                .claim_session_message("author", state, true)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(p.next("other", true).await.is_none());
+    let news = p
+        .post(
+            &p.other,
+            "/v1/sessions/author/messages",
+            json!({"text":"Update"}),
+        )
+        .await;
+    let first = p.next("author", true).await.unwrap();
+    assert_eq!(news["id"], first.id);
+    assert!(p.next("author", true).await.is_none());
+    p.settle("author", &first);
+    let notice = p.next("author", true).await.expect("warn the sender");
+    assert!(notice.text.contains("vapor msg status msg/question/7"));
+    assert!(!notice.text.contains("Private") && !notice.text.contains("editor"));
+    assert!(!notice.expects_reply && notice.from_session.is_none());
+    p.settle("author", &notice);
+    assert!(p.next("author", true).await.is_none());
+    let original = p.next("editor", true).await.unwrap();
+    assert_eq!(original.id, id);
+    assert!(original.expects_reply && !original.offered_before);
+}
+
 struct Peers {
     state: DaemonState,
     router: Router,
@@ -395,7 +459,7 @@ async fn invalid_targets_and_spoofed_senders_leave_the_inbox_empty() {
         json!({"message":{"text":"Test"},"until":{"merged":"#42"}}),
         json!({"message":{"text":"Test"},"until":{"merged":"https://github.com/o/r/pull/4294967296"}}),
         json!({"message":{"text":"Test"},"until":{"merged":URL,"work":1}}),
-        json!({"message":{"text":"Test","from_session":"other"},"until":{"merged":URL}}),
+        json!({"message":{"text":"Test","from_session":"other","expects_reply":true,"delivery_mode":"main_turn"},"until":{"merged":URL}}),
     ] {
         let req = post_guarded(UNTIL, &body.to_string(), &f.author);
         assert!(call(&f.router, req).await.0.is_client_error());
