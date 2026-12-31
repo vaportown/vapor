@@ -170,7 +170,7 @@ NoAccountAvailable ==
        >>
 
 \* Action: replacement_admitted
-\* Replacement child accepted the handoff prompt; verify original before stopping it.
+\* Replacement reached its editor. Verify both clients before stopping the original.
 ReplacementAdmitted ==
     /\ phase \in {"staging_replacement", "awaiting_admission"}
     /\ pending_lease # NoLease

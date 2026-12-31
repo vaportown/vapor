@@ -152,6 +152,8 @@ const RESUMED_REST_STEPS: u32 = 20;
 /// How a prompt typed into a client fared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptDelivery {
+    /// The hidden replacement has drawn the handoff. Enter waits for the switch.
+    Drafted,
     /// The editor emptied after this many presses of Enter.
     Sent {
         enters: u32,
@@ -220,7 +222,7 @@ impl BlockedHandoff {
 impl PromptDelivery {
     fn blocked(self, label: &str, paid_menu: bool) -> Option<BlockedHandoff> {
         let (kind, message) = match self {
-            Self::Sent { .. } => return None,
+            Self::Sent { .. } | Self::Drafted => return None,
             Self::Paused { typed } => {
                 let next = if typed {
                     "Check the draft before you send it."
@@ -245,7 +247,7 @@ impl PromptDelivery {
                 return Some(BlockedHandoff {
                     since: Instant::now(),
                     kind: AttentionKind::Error,
-                    message: format!("Continued on {label}: {refused}. Continue in the terminal"),
+                    message: format!("On {label}, {refused}. Continue in the terminal"),
                 });
             }
             Self::Limited { reason, .. } => {
@@ -274,7 +276,7 @@ impl PromptDelivery {
         Some(BlockedHandoff {
             since: Instant::now(),
             kind,
-            message: format!("Continued on {label}: {message}"),
+            message: format!("On {label}, {message}"),
         })
     }
 }
@@ -2623,16 +2625,21 @@ impl LivePty {
             && !self.screen_erased()
     }
 
+    fn ready_for_swap_editor(&self) -> bool {
+        if let Some(draft) = &self.keeper {
+            return draft.draft_is_current(self);
+        }
+        ScreenView::read(self).at_empty_prompt && self.delivery_refusal(false, false).is_none()
+    }
+
     fn ready_for_swap_frame(&self) -> bool {
-        let ready =
-            ScreenView::read(self).at_empty_prompt && self.delivery_refusal(false, false).is_none();
         // Codex can split a full erase and its repaint across reads.
         // Only an entirely blank intermediate grid may bridge the two.
         let erased = self.provider == ProviderKind::Codex
             && self.screen.drawn_since_resize()
             && self.native_activity() == SessionActivity::Idle
             && self.screen_erased();
-        ready || erased
+        self.ready_for_swap_editor() || erased
     }
 
     /// Recheck the private replacement before the last look at the original.
@@ -2648,9 +2655,9 @@ impl LivePty {
         if self.progress_seq != expected_progress {
             return Ok(SwapReadiness::NotReady);
         }
-        let ready = |pty: &Self| {
-            ScreenView::read(pty).at_empty_prompt && pty.delivery_refusal(false, false).is_none()
-        };
+        if self.keeper.is_some() && self.handoff_allowed(&mut io::sink(), true)? != Allowed::Yes {
+            return Ok(SwapReadiness::NotReady);
+        }
         // A native question or activity followed by idle in the same
         // read is still a change since admission.
         let drained = self.drain_while(&mut io::sink(), true, |pty| {
@@ -2663,7 +2670,7 @@ impl LivePty {
         if !self.screen.frame_complete() && !self.eof_seen {
             return Ok(SwapReadiness::Settling);
         }
-        if ready(self) {
+        if self.ready_for_swap_editor() {
             Ok(SwapReadiness::Ready)
         } else {
             Ok(SwapReadiness::NotReady)
@@ -4321,12 +4328,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         }
     }
 
-    fn continued_on(&self, previous: ProviderKind, login: &AccountRecord) -> String {
+    fn switched_to(&self, previous: ProviderKind, login: &AccountRecord) -> String {
         let mut banner = if previous == login.provider {
-            login_banner("Continued on", login)
+            login_banner("Switched to", login)
         } else {
             let client = crate::onboarding::logins::name(login.provider);
-            login_banner(&format!("Continued in {client},"), login)
+            login_banner(&format!("Opened {client},"), login)
         };
         if let Some(less) = self
             .kept
@@ -8171,7 +8178,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
         // The banner goes onto the primary screen so it lands in host scrollback;
         // restoring Child B's modes afterward re-enters alternate screen (if Child
         // B uses it) before painting Child B's frame.
-        let banner_line = self.continued_on(previous, &active.account);
+        let banner_line = self.switched_to(previous, &active.account);
         host_out
             .write_all(banner_line.as_bytes())
             .map_err(|e| format!("failed to write swap banner: {e}"))?;
@@ -8338,12 +8345,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                     || matches!(delivered, SwitchDelivery::Changed)
                                     || is_limit_state(ScreenView::read(active).classification)
                                         .is_some()) => {}
+                        // The attached client already reported its status. A generic
+                        // epoch update would hide the pending handoff or turn Idle into Working.
+                        RotationEffect::EmitOsc7501 {
+                            status: OscStatus::Working,
+                            ..
+                        } if outcome == WalkOutcome::Committed => {}
                         RotationEffect::EmitOsc7501 { status, message } => {
                             if status == OscStatus::Working
-                                && !matches!(
-                                    outcome,
-                                    WalkOutcome::Withdrawn | WalkOutcome::Committed
-                                )
+                                && outcome != WalkOutcome::Withdrawn
                                 && emitted_switching_osc.is_none()
                             {
                                 emit_osc_force(
@@ -9086,22 +9096,30 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                             Some(replacement_ready),
                                             Some(replacement_current),
                                         );
+                                        let (reason, miss) = if rep.paste_screen.is_some() {
+                                            (
+                                                vapor_proto::SwitchAttemptReason::HandoffFailed,
+                                                SwitchMiss::DraftNotShown,
+                                            )
+                                        } else {
+                                            (
+                                                vapor_proto::SwitchAttemptReason::DidNotStart,
+                                                SwitchMiss::DidNotStart,
+                                            )
+                                        };
                                         self.emit_switch_attempt_rejected(diag.apply(
                                             make_attempt(
                                                 attempt_seq,
                                                 rep.account.id.clone(),
                                                 rep.provider,
                                                 vapor_proto::SwitchAttemptStage::PreCommit,
-                                                vapor_proto::SwitchAttemptReason::DidNotStart,
+                                                reason,
                                                 None,
                                                 attempt_started.map_or(0, elapsed_ms),
                                                 attempt_same_conversation,
                                             ),
                                         ));
-                                        self.note_miss(
-                                            rep.account.label.clone(),
-                                            SwitchMiss::DidNotStart,
-                                        );
+                                        self.note_miss(rep.account.label.clone(), miss);
                                     }
                                     let (next, _) =
                                         rotation.step(RotationInput::ReplacementTimedOut {
@@ -9112,6 +9130,43 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 }
                                 Decision::Report(report) => report,
                             };
+                            // Codex can draw an empty welcome screen before its editor takes
+                            // input. Keep the original until the private client shows the
+                            // actual draft. Release the input lock first, then run the full
+                            // check again: a key, a new turn or changed settings can veto it.
+                            if report.can_continue()
+                                && active.provider != ProviderKind::Codex
+                                && !active.skip_handoff
+                                && !goes_on
+                                && let Some(rep) = pending_pty.as_mut()
+                                && rep.provider == ProviderKind::Codex
+                                && rep.modes.bracketed_paste
+                                && rep.keeper.is_none()
+                                && let Some(bundle) = &staged
+                                && !bundle.continuation_prompt.is_empty()
+                            {
+                                drop(report);
+                                let generation = evidence.input_at_detection;
+                                let line = &bundle.continuation_prompt;
+                                // A dead replacement loses this attempt, never the original.
+                                if rep
+                                    .prepare_handoff(line, &self.config.pace, || {
+                                        !router.input_current(generation)
+                                    })
+                                    .unwrap_or(false)
+                                {
+                                    rep.keeper = Some(Box::new(keeper::Keeper::handoff(
+                                        line,
+                                        Some(&bundle.handoff_id),
+                                        generation,
+                                        Instant::now(),
+                                    )));
+                                } else {
+                                    rep_compromised = true;
+                                }
+                                queue.push_front(RotationEffect::CheckOriginalBeforeStop);
+                                continue;
+                            }
                             last_falls_back = false;
                             let (next, _) = rotation.step(report.input(now_secs()));
                             if next.iter().any(|effect| {
@@ -9250,17 +9305,24 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 Some(_) => ProgramStatus::Working,
                                 None => ProgramStatus::Idle,
                             };
-                            emit_osc_force(
-                                host_out,
-                                status,
-                                &format!("Continued on {}", active.account.label),
-                                last_osc_status,
-                            )?;
+                            let headline = if prompts
+                                .peek()
+                                .is_some_and(|p| p.id.starts_with("continuation:"))
+                            {
+                                format!("Checking handoff to {}", active.account.label)
+                            } else {
+                                format!("Switched to {}", active.account.label)
+                            };
+                            emit_osc_force(host_out, status, &headline, last_osc_status)?;
                             switching_osc_active = false;
 
                             if let Some(prompt) = prompts.next() {
                                 let (typed_at, now) = (evidence.input_at_detection, Instant::now());
-                                let mut keep = if prompt.id.starts_with("continuation:") {
+                                let prepared = active.keeper.take();
+                                let drafted = prepared.is_some();
+                                let mut keep = if let Some(draft) = prepared {
+                                    *draft
+                                } else if prompt.id.starts_with("continuation:") {
                                     let id =
                                         staged.as_ref().map(|bundle| bundle.handoff_id.as_str());
                                     keeper::Keeper::handoff(&prompt.text, id, typed_at, now)
@@ -9269,13 +9331,19 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                                 };
                                 keep.rest = prompts.collect();
                                 let enters = active.enters_written.get();
-                                let delivery = active.deliver_prompt(
-                                    &prompt.text,
-                                    host_out,
-                                    &self.config.pace,
-                                    self.config.answer_status_query,
-                                    || !router.input_current(evidence.input_at_detection),
-                                )?;
+                                let delivery = if drafted {
+                                    // The normal keeper checks the echo and input again
+                                    // before pressing Enter. Never paste the draft twice.
+                                    PromptDelivery::Drafted
+                                } else {
+                                    active.deliver_prompt(
+                                        &prompt.text,
+                                        host_out,
+                                        &self.config.pace,
+                                        self.config.answer_status_query,
+                                        || !router.input_current(evidence.input_at_detection),
+                                    )?
+                                };
                                 let entered = active.enters_written.get() != enters;
                                 keep.wrote(active.paste_screen.take(), entered, Instant::now());
                                 let paid = active.screen.frame_complete()
@@ -12900,6 +12968,8 @@ enum SwitchMiss {
     CodexRefused(String),
     /// A prompt did not become available. The client may need the person.
     DidNotStart,
+    /// The private Codex editor did not retain the handoff.
+    DraftNotShown,
     /// It waits for an answer that only the person gives. The command opens this login.
     Asks(StartQuestion, String),
     /// The pool did not say which login has room, so this names none.
@@ -12923,6 +12993,10 @@ fn codex_refusal(misses: &[(String, SwitchMiss)]) -> Option<&str> {
         SwitchMiss::CodexRefused(reason) => Some(reason.as_str()),
         _ => None,
     })
+}
+
+fn draft_not_shown(misses: &[(String, SwitchMiss)]) -> bool {
+    misses.iter().any(|(_, m)| *m == SwitchMiss::DraftNotShown)
 }
 
 /// Which logins had room and a client that came to no prompt, in words.
@@ -12969,6 +13043,8 @@ fn rotation_wait_notice(
         });
         if changed {
             sentences.push("The conversation changed during the switch.".into());
+        } else if draft_not_shown(misses) {
+            sentences.push(vapor_proto::HANDOFF_NOT_SHOWN.into());
         } else if at_once && failed {
             sentences.push("A replacement failed to start.".into());
         } else if let Some(question) = asks {
@@ -13064,10 +13140,15 @@ fn rotation_failed_headline(
         text.push_str(&outcomes.join(", and "));
         text.push('.');
     } else if refusal.is_none()
+        && !draft_not_shown(misses)
         && let Some(nobody) = nobody(waits, misses)
     {
         text.push(' ');
         text.push_str(nobody);
+    }
+    if draft_not_shown(misses) {
+        text.push(' ');
+        text.push_str(vapor_proto::HANDOFF_NOT_SHOWN);
     }
     if let Some(says) = &waits.says {
         text.push(' ');
@@ -14237,8 +14318,8 @@ mod tests {
         let name = "A\u{1b}[2J\u{202e}\r\nB";
         let account = codex_account("codex:a\u{7}", name, Path::new("/tmp"), true);
         assert_eq!(
-            login_banner("Continued on", &account),
-            "\r\n── Continued on A [2J   B ──\r\n"
+            login_banner("Switched to", &account),
+            "\r\n── Switched to A [2J   B ──\r\n"
         );
     }
 
@@ -22318,13 +22399,13 @@ printf 'KEYS:%s,%s,%s:\r\n' "${ANTHROPIC_API_KEY-none}" "${ANTHROPIC_AUTH_TOKEN-
         };
         replied(&runner, &b, "claude-opus-5-6", "max");
         assert_eq!(launch(&a), ["claude-opus-5-5", "high"]);
-        let notice = runner.continued_on(b.0.provider, &a.0);
+        let notice = runner.switched_to(b.0.provider, &a.0);
         assert!(notice.contains("claude-opus-5-5") && notice.contains("high"));
         replied(&runner, &a, "claude-opus-5-5", "high");
         assert_eq!(launch(&b), ["claude-opus-5-6", "max"]);
         assert_eq!(
-            runner.continued_on(a.0.provider, &b.0),
-            login_banner("Continued on", &b.0)
+            runner.switched_to(a.0.provider, &b.0),
+            login_banner("Switched to", &b.0)
         );
     }
 
@@ -23552,7 +23633,7 @@ esac
             .find("\x1b[?1049l")
             .expect("swap must reset Child A's private and keyboard modes");
         let banner_at = output
-            .find("── Continued on Codex B ──")
+            .find("── Switched to Codex B ──")
             .expect("swap banner must follow mode reset");
         assert!(reset_at < banner_at);
         // Child A did not push keyboard flags. Leave the caller's stack alone.
@@ -24011,6 +24092,14 @@ esac
             rotation_wait_notice(wait, &late, false, Some(wait.at_most)),
             "\r\n[vapor] home did not reach its prompt. Vapor keeps trying.\r\n"
         );
+        let lost = tried(&[("codex", SwitchMiss::DraftNotShown)]);
+        assert!(
+            rotation_wait_notice(wait, &lost, false, Some(wait.at_most))
+                .contains(vapor_proto::HANDOFF_NOT_SHOWN)
+        );
+        let headline = rotation_failed_headline("Claude weekly limit", None, &lost, wait);
+        assert!(headline.contains("original login"));
+        assert!(headline.contains(vapor_proto::HANDOFF_NOT_SHOWN));
         let refused = tried(&[("", SwitchMiss::NoAnswer)]);
         assert_eq!(
             rotation_wait_notice(wait, &refused, false, Some(StartupRetry::QUICK)),

@@ -159,7 +159,7 @@ fn refresh_connection(task: &mut TaskRecord, account: &AccountId, native: Option
 
 /// Either the registration or the handoff can arrive first. Clear the
 /// previous login's question and tier only once.
-fn continued_on(task: &mut TaskRecord, account: &AccountId) {
+fn switched_to(task: &mut TaskRecord, account: &AccountId) {
     if task.account_id.as_ref() == Some(account) {
         return;
     }
@@ -169,14 +169,14 @@ fn continued_on(task: &mut TaskRecord, account: &AccountId) {
     if !matches!(task.state, TaskState::Exited | TaskState::Failed) {
         task.state = TaskState::Working;
         task.attention = None;
-        task.headline = format!("Continued on {}", account.0);
+        task.headline = format!("Switched to {}", account.0);
     }
 }
 
 /// [queue.changed] A replacement wrapper can register on the same login
 /// before the daemon notices the old process exited. Its prompt ended too.
 fn register_again(task: &mut TaskRecord, account: &AccountId, pid: Option<u32>) {
-    continued_on(task, account);
+    switched_to(task, account);
     if task.pid != pid
         && task.attention.is_some()
         && matches!(task.state, TaskState::Working | TaskState::Waiting)
@@ -982,7 +982,7 @@ impl TaskStore {
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
                 let before = state_of(task);
-                continued_on(task, &receipt.to_account);
+                switched_to(task, &receipt.to_account);
                 task.provider = receipt.to_provider;
                 record_update(task, before, receipt.committed_at_secs.max(now_secs));
                 self.dirty.insert(task.id.clone());
@@ -1262,7 +1262,7 @@ mod tests {
             .expect("attached again");
         assert_eq!(again.pid, Some(1234));
         assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
-        assert_eq!(again.headline, "Continued on claude:b");
+        assert_eq!(again.headline, "Switched to claude:b");
     }
 
     fn this_host() -> HostId {
@@ -1522,7 +1522,7 @@ mod tests {
         assert_eq!(again.tier, Some(ModelTier::Frontier));
         assert_eq!(again.updated_at_secs, switched.updated_at_secs);
         assert_eq!(again.pid, Some(4321));
-        assert_eq!(again.headline, "Continued on claude:b");
+        assert_eq!(again.headline, "Switched to claude:b");
         assert_eq!(store.list().len(), 1);
 
         let asked = store

@@ -320,7 +320,7 @@ pub struct PublicTurn {
     pub text: String,
 }
 
-/// Durable receipt emitted once an in-place swap commits.
+/// Records the change of login. Delivery and the first answer are tracked separately.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffReceipt {
     pub session_id: SessionId,
@@ -888,6 +888,14 @@ pub struct TaskAttention {
 
 /// What a session at its limit says last when it stays there until the person acts.
 pub const KEPT_BY_TEXT: &str = "Vapor keeps this login, because you typed in the session.";
+
+/// An older wrapper used this for both queued messages and handoffs.
+pub const DELIVERY_TIMEOUT: &str = "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing.";
+/// Only a failed handoff has this prefix. The rest can name a private file.
+pub const HANDOFF_TIMEOUT: &str = "Handoff timed out.";
+/// A failed draft check kept the session on its original login.
+pub const HANDOFF_NOT_SHOWN: &str =
+    "Codex didn't confirm the handoff draft. The session stayed on its original login.";
 
 impl TaskAttention {
     /// Whether the session waits for usage and then goes on by itself.

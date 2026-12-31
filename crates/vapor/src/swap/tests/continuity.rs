@@ -521,6 +521,94 @@ fn the_echo_cannot_join_or_split_words_inside_a_row() {
     }
 }
 
+// [limit.other-client] [limit.safe]
+#[test]
+fn the_private_codex_editor_never_gets_enter_or_an_unbracketed_line() {
+    for case in ["silent", "input", "disabled", "changed", "shown"] {
+        let (mut pty, tx, written, pace) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        pty.modes.bracketed_paste = true;
+        pty.draw(vapor_vt::samples::CODEX_IDLE.as_bytes());
+        let line = "Check the guide";
+        if case == "disabled" {
+            tx.send(PtyEvent::Output(b"\x1b[?2004l".to_vec())).unwrap();
+        }
+        let sent = std::cell::Cell::new(false);
+        let ready = pty
+            .prepare_handoff(line, &pace, || {
+                if written.text().is_empty() {
+                    return false;
+                }
+                if !sent.replace(true) && case != "silent" {
+                    // A 164-column welcome redraw can break a PTY read
+                    // between "Ask Cod" and the rest of the placeholder.
+                    if case == "shown" {
+                        for part in [
+                            "\x1b[2J\x1b[H› Ask Cod",
+                            "ex to do anything\r\n\r\n  GPT-6.3 Astra max · ~/work\r\n",
+                        ] {
+                            tx.send(PtyEvent::Output(part.as_bytes().to_vec())).unwrap();
+                        }
+                    }
+                    let draft = if case == "changed" {
+                        "Check the budget"
+                    } else {
+                        line
+                    };
+                    tx.send(PtyEvent::Output(
+                        format!("\x1b[2J\x1b[H>_ OpenAI Codex\r\n\r\n\r\n› {draft}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n")
+                            .into_bytes(),
+                    ))
+                    .unwrap();
+                    if case == "changed" {
+                        // A restored echo must not erase a real conflict.
+                        tx.send(PtyEvent::Output(
+                            format!(
+                                "\x1b[2J\x1b[H› {line}\r\n\r\n  GPT-6.2-Astra high · ~/work\r\n"
+                            )
+                            .into_bytes(),
+                        ))
+                        .unwrap();
+                    }
+                }
+                case == "input"
+            })
+            .unwrap();
+        assert_eq!(ready, case == "shown", "{case}");
+        let paste = if case == "disabled" {
+            ""
+        } else {
+            "\x1b[200~Check the guide\x1b[201~"
+        };
+        assert_eq!(written.text(), paste, "{case}");
+        if ready {
+            pty.keeper = Some(Box::new(keeper::Keeper::handoff(
+                line,
+                None,
+                0,
+                Instant::now(),
+            )));
+            // A later logo update can already be waiting. Drain it before
+            // checking for unread output at the routing lock.
+            tx.send(PtyEvent::Output(b"\x1b7\x1b[2;2H.\x1b8".to_vec()))
+                .unwrap();
+            assert!(pty.ready_for_swap().unwrap());
+            pty.skip_handoff = true;
+            assert!(!pty.ready_for_swap().unwrap(), "handoffs turned off");
+            pty.skip_handoff = false;
+            tx.send(PtyEvent::Output(
+                vapor_vt::samples::CODEX_IDLE.as_bytes().to_vec(),
+            ))
+            .unwrap();
+            assert!(
+                !pty.ready_for_swap().unwrap(),
+                "draft disappeared before commit"
+            );
+        }
+        assert_eq!(pty.enters_written.get(), 0, "{case}");
+    }
+}
+
 #[test]
 fn a_welcome_redraw_can_enable_or_disable_bracketed_paste_before_the_handoff() {
     for enabled in [false, true] {

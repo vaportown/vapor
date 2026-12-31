@@ -1694,7 +1694,7 @@ exec perl -e '
 
         // 3. In-place continuation banner was written to the host output.
         assert!(
-            captured.contains("── Continued on Account B ──"),
+            captured.contains("── Switched to Account B ──"),
             "expected continuation banner in output:\n{captured}"
         );
 
@@ -4505,7 +4505,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
             format!("{prompt}\nfirst task\nsecond task\n")
         );
         assert!(
-            captured.contains("── Continued on Account C ──"),
+            captured.contains("── Switched to Account C ──"),
             "captured:\n{captured}"
         );
         assert!(
@@ -5311,7 +5311,7 @@ print "\033[2J\033[HRECEIVED_HANDOFF: $handoff\r\n";
         );
         // The replacement's own screen was drawn over the old client's limit menu.
         let swap_at = captured
-            .find("── Continued on Account B ──")
+            .find("── Switched to Account B ──")
             .expect("continuation banner");
         assert!(
             captured[swap_at..].contains("\x1b[2J\x1b[?7l\x1b[1;1H⏺ Done.\x1b[K"),
@@ -5628,7 +5628,7 @@ perl -0777 -MIO::Select -e '
             sink,
         );
         assert!(
-            captured.contains("── Continued in Antigravity, Account B ──"),
+            captured.contains("── Opened Antigravity, Account B ──"),
             "{captured}"
         );
         assert!(captured.contains("HANDOFF_ACCEPTED"), "{captured}");
@@ -5947,7 +5947,7 @@ perl -0777 -MIO::Select -e '
         let ack = signal_fifo(&dir.join("hold.fifo"));
         let terminal = RedrawOnSwap {
             screen: host_out.clone(),
-            banner: "Continued on Account B",
+            banner: "Switched to Account B",
             start: redraw,
             focus: None,
             colour: None,
@@ -11636,6 +11636,140 @@ perl -0777 -e '
         );
     }
 
+    // [limit.other-client] An empty Codex welcome screen can survive the paste.
+    // The first editor never gets Enter. Only the one that shows the draft gets
+    // the session, and no client starts a turn while Claude still has the keys.
+    fn real_pty_codex_must_show_the_bracketed_handoff_before_the_switch() {
+        check_private_handoff(true);
+    }
+
+    // [limit.safe] [limit.other-client]
+    fn real_pty_without_a_confirmed_codex_draft_keeps_claude_and_its_input() {
+        check_private_handoff(false);
+    }
+
+    fn check_private_handoff(another_login: bool) {
+        let dir = unique_temp_dir("handoff-before-switch");
+        let store = LocalPoolStore::in_memory();
+        for (id, provider) in [
+            ("claude:a", ProviderKind::Claude),
+            ("codex:b", ProviderKind::Codex),
+            ("codex:c", ProviderKind::Codex),
+        ] {
+            if id == "codex:c" && !another_login {
+                continue;
+            }
+            let profile = dir.join(id);
+            fs::create_dir_all(&profile).unwrap();
+            let mut login = make_claude_account(id, id, &profile);
+            login.provider = provider;
+            store.upsert_account(login).unwrap();
+        }
+        let limit = frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU);
+        let idle = frame_file(&dir, "idle", samples::CODEX_IDLE);
+        let original = dir.join("original");
+        write_executable_script(
+            &original,
+            &format!(
+                "#!/bin/sh\n{WATCHDOG}\nstty -echo\ncat '{limit}'\n\
+             IFS= read -r answer && test \"$answer\" = stay || exit 3\n"
+            ),
+        );
+        let replacement = dir.join("codex");
+        write_executable_script(
+            &replacement,
+            &format!(
+                r#"#!/bin/sh
+{WATCHDOG}
+stty raw -echo min 0 time 40
+exec perl -0777 -e '
+    use strict;
+    $| = 1;
+    my $idle = <>;
+    print "\e[?2004h$idle";
+    my $bytes = "";
+    until ($bytes =~ /\e\[201~/) {{
+        sysread(STDIN, my $chunk, 65536) or exit 3;
+        $bytes .= $chunk;
+    }}
+    exit 4 unless $bytes =~ /^\e\[200~(You are continuing [^\r\e]+)\e\[201~\z/;
+    my $line = $1;
+    if (!-e "first") {{
+        open my $f, ">", "first" or die; close $f;
+        # The editor redraws but the handoff never appears.
+        print "\e[2J\e[H>_ OpenAI Codex (v0.180.0)\r\n$idle";
+        if (sysread(STDIN, my $key, 1)) {{
+            open my $err, ">", "unexpected-key" or die;
+        }}
+        exit 5;
+    }}
+    $line =~ s/(.{{64}})/$1\r\n  /g;
+    print "\e[2J\e[H› $line\r\n\r\n  GPT-6.3 Astra max · ~/work\r\n";
+    sysread(STDIN, my $key, 65536) or exit 6;
+    exit 7 unless $key eq "\r" && -e "committed";
+    print "\e[2J\e[H\e]7501;state=working:app=codex\a";
+' '{idle}'
+"#
+            ),
+        );
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("codex-draft".into());
+        config.handoff_dir = dir.join("handoffs");
+        config.pace = fast_pace();
+        config.pace.enter_delay = ANSWER_STEP;
+        let (tx, rx) = mpsc::channel();
+        let committed = dir.join("committed");
+        let screen = SharedBuf::default();
+        let (input, keys) = mpsc::channel();
+        let host = TypeAtNotice {
+            host: screen.clone(),
+            cues: [(vapor_proto::HANDOFF_NOT_SHOWN, b"stay\r".as_slice())].into(),
+            tx: input,
+            signal: None,
+        };
+        let outcome = PtySessionRunner::new(config, store)
+            .with_handoff_callback(move |_| fs::write(&committed, "committed").unwrap())
+            .with_spawn_customizer(move |account, mut spec| {
+                tx.send(account.id.clone()).unwrap();
+                let file = if account.provider == ProviderKind::Claude {
+                    &original
+                } else {
+                    &replacement
+                };
+                spec.program = file.to_string_lossy().into_owned();
+                spec
+            })
+            .run_with_writer(host, Some(keys))
+            .unwrap();
+        let tried = rx.try_iter().collect::<Vec<_>>();
+        assert!(dir.join("first").is_file());
+        assert!(!dir.join("unexpected-key").exists());
+        let output = screen.as_string();
+        assert_eq!(outcome.exit_code, 0, "{output}");
+        if !another_login {
+            assert_eq!(tried.len(), 2, "{tried:?}");
+            assert_eq!(outcome.active_account_id, tried[0]);
+            assert!(outcome.handoff_receipts.is_empty());
+            assert!(output.contains(vapor_proto::HANDOFF_NOT_SHOWN), "{output}");
+            assert!(!output.contains("Opened Codex"));
+            return;
+        }
+        assert_eq!(tried.len(), 3, "{tried:?}");
+        assert_ne!(tried[1], tried[2]);
+        let working = vapor_vt::ProgramStatus::Working;
+        let pending = format!("Checking handoff to {}", tried[2].0);
+        assert!(
+            output.contains(&vapor_vt::encode_osc_7501(working, &pending)),
+            "{output}"
+        );
+        assert!(!output.contains(&vapor_vt::encode_osc_7501(working, "Swapped to epoch 1")));
+        let [commit] = outcome.handoff_receipts.as_slice() else {
+            panic!("{:?}", outcome.handoff_receipts)
+        };
+        assert_eq!(commit.from_account, tried[0]);
+        assert_eq!(commit.to_account, tried[2]);
+    }
+
     // [limit.other-client]
     /// When no Claude harness has room, a Codex harness takes the session: its client gets
     /// the handoff, and none of the Claude client's options or model.
@@ -11779,7 +11913,7 @@ perl -0777 -e '
 
     fn check_cross_provider(pin_initial_provider: bool, startup: CodexStartup, begins: Begins) {
         // [limit.other-client] Both clients can use the same address.
-        const BANNER: &str = "── Continued in Codex, demo@example.com ──";
+        const BANNER: &str = "── Opened Codex, demo@example.com ──";
         let dir = unique_temp_dir("cross-provider");
         let start = dir.join("redraw");
         let store = LocalPoolStore::in_memory();
@@ -11855,17 +11989,14 @@ perl -0777 -e '
                 CodexStartup::Animated => {
                     // Admit the editor with its logo already in place. Otherwise a
                     // separate idle frame can admit the client just before it clears
-                    // the screen and draws only the heading. Start moving the dots
-                    // when the switch commits, before either input wait begins.
+                    // the screen and draws only the heading. The animation is
+                    // already running while the private client takes the draft.
                     let animation = r#"perl -0777 -e '
                         $| = 1; alarm 6;
                         my $in = ""; vec($in, 0, 1) = 1;
                         my $tick = 0; my $bytes = ""; my $draft = 0;
                         print "\e[?2026h\e[?2004h\e[2J\e[H>_ OpenAI Codex (v0.178.0)\r\n  ⣀⣤⣶⣿\r\n\r\n";
                         print "› Ask Codex to do anything\r\n\r\n  GPT-6.3-Astra persistent · ~/work\r\n  ← for agents · ? for shortcuts\e[4;3H\e[?2026l";
-                        until (-e $ARGV[0]) { select undef, undef, undef, 0.005 }
-                        open my $ack, ">", "$ARGV[0].drawn" or die;
-                        close $ack;
                         while (1) {
                             my $read = $in;
                             if (!select($read, undef, undef, 0.01)) {
@@ -11886,7 +12017,7 @@ perl -0777 -e '
                             }
                         }
                     '"#;
-                    format!("{animation} '{}' || exit $?", start.display())
+                    format!("{animation} || exit $?")
                 }
                 CodexStartup::GrowingEcho | CodexStartup::Reports => {
                     // As in AfterPaste, start the reader before showing idle. If
@@ -12076,7 +12207,7 @@ printf '{{"pid":%s,"cwd":"{cwd}","sessionId":"{BRANCH}","status":"idle"}}\n' "$$
             colour: (startup == CodexStartup::Reports).then_some(tx),
             start: matches!(
                 startup,
-                CodexStartup::BeforePaste | CodexStartup::SlowEditor | CodexStartup::Animated
+                CodexStartup::BeforePaste | CodexStartup::SlowEditor
             )
             .then_some(start),
         };
@@ -17723,7 +17854,7 @@ exit(-e 'known' ? 0 : 57);
             if limits != 1 {
                 wrong.push(format!("the limit was reported {limits} times"));
             }
-            if screen.matches("── Continued on Account B").count() != 1 {
+            if screen.matches("── Switched to Account B").count() != 1 {
                 wrong.push("the pane doesn't say once where it went on".into());
             }
             (!wrong.is_empty()).then(|| {
@@ -19509,6 +19640,8 @@ exec perl -e '
         real_pty_codex_welcome_waits_for_a_wrapped_handoff_after_a_short_first_echo,
         real_pty_codex_welcome_forwards_focus_and_colour_replies_during_the_handoff,
         real_pty_codex_animated_logo_allows_one_paste_and_enter,
+        real_pty_codex_must_show_the_bracketed_handoff_before_the_switch,
+        real_pty_without_a_confirmed_codex_draft_keeps_claude_and_its_input,
         real_pty_codex_welcome_recovers_a_slow_editor_before_typing_once,
         real_pty_codex_welcome_without_the_draft_gets_no_enter,
         real_pty_codex_paste_count_matching_the_handoff_gets_its_enter,

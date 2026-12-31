@@ -125,22 +125,32 @@ impl Keeper {
         self.kind == Kind::Handoff && self.expired
     }
 
+    pub(super) fn draft_is_current(&self, client: &LivePty) -> bool {
+        self.kind == Kind::Handoff
+            && !self.entered
+            && client.screen.frame_complete()
+            && client.screen.drawn_since_resize()
+            && client.delivery_refusal(true, false).is_none()
+            && client.shows_prompt(&self.line)
+    }
+
     fn timeout_notice(&self, dir: &Path) -> String {
         if self.unsent() {
             return "A message waits here. Vapor types it once the editor is empty.".into();
         }
         if self.kind != Kind::Handoff {
-            return "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing.".into();
+            return vapor_proto::DELIVERY_TIMEOUT.into();
         }
-        let detail = if self.entered {
-            "Handoff timed out. Vapor pressed Enter. Check the last turn and draft."
+        let action = if self.entered {
+            "Vapor pressed Enter. Check the last turn and draft."
         } else if self.pasted_on.is_some() {
-            "Handoff timed out. Vapor didn't press Enter. Check the draft."
+            "Vapor didn't press Enter. Check the draft."
         } else {
-            "Handoff timed out. Vapor didn't paste the text."
+            "Vapor didn't paste the text."
         };
+        let detail = format!("{} {action}", vapor_proto::HANDOFF_TIMEOUT);
         let Some(id) = &self.handoff_id else {
-            return detail.into();
+            return detail;
         };
         let path = stage::handoff_json_path(dir, id);
         let home = std::env::var_os("HOME").map(PathBuf::from);
