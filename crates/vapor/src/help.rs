@@ -204,8 +204,8 @@ USAGE:
       Check disk space before a job. Use sizes such as 512MiB or 2GiB.
   vapor shepherd watch --reserve <size> --recover <size> [--dir <folder>] [--json]
       Watch one folder for low disk space. Choose a recovery threshold above the reserve.
-  vapor shepherd reclaim [--dry-run] [--dir <checkout>] [--idle 7d] [--json]
-      Preview build caches. Run `vapor shepherd reclaim --help` to apply or schedule cleanup.
+  vapor shepherd reclaim [--worktrees] [--dry-run] [--dir <checkout>] [--idle 7d] [--json]
+      Preview build caches or merged session worktrees. Run `vapor shepherd reclaim --help` to apply or schedule cleanup.
   vapor shepherd status [--json]          See your watch and its last reading
   vapor shepherd pause [--json]           Stop and forget the watch
   vapor shepherd mission [--enable]       Preview a health check or start it every two hours

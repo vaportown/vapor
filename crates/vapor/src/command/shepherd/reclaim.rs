@@ -34,6 +34,7 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
     let mut below = None;
     let mut plan = None;
     let mut json = false;
+    let mut worktrees = false;
     while let Some(flag) = args.next() {
         let mut value = || {
             args.next()
@@ -42,6 +43,7 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
         };
         match flag.as_str() {
             "-h" | "--help" => return Ok(Action::Help),
+            "--worktrees" if !worktrees => worktrees = true,
             "--json" if !json => json = true,
             "--dir" if folder.is_none() => folder = Some(value()?),
             "--idle" if days.is_none() => {
@@ -70,6 +72,12 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
         }
     }
     let mode = mode.as_deref().unwrap_or("--dry-run");
+    if worktrees && matches!(mode, "--status" | "--pause") {
+        return Err(INVALID.into());
+    }
+    if mode == "--schedule" && worktrees && below.is_none() {
+        below = Some(u64::MAX);
+    }
     if (mode == "--schedule") != below.is_some() {
         return Err("Use --schedule and --below together.".into());
     }
@@ -81,6 +89,7 @@ pub(super) fn parse(mut args: impl Iterator<Item = String>) -> Result<Action, St
         Ok(Project {
             directory: directory(folder.as_deref().unwrap_or("."), false)?,
             idle_days: days.unwrap_or(DEFAULT_DAYS),
+            worktrees,
         })
     };
     let action = match mode {
@@ -122,28 +131,44 @@ fn describe(run: &Run, lines: &mut Vec<String>) {
     if let Some(why) = &run.reason {
         lines.push(label(why));
     }
-    for cache in &run.caches {
-        let verb = match cache.outcome {
+    for (name, outcome, estimated_bytes, reason) in run
+        .caches
+        .iter()
+        .map(|c| (label(&c.relative), &c.outcome, c.estimated_bytes, &c.reason))
+        .chain(run.worktrees.iter().map(|w| {
+            (
+                describe_tree(&w.worktree),
+                &w.outcome,
+                w.estimated_bytes,
+                &w.reason,
+            )
+        }))
+    {
+        let verb = match outcome {
             Outcome::Skipped => "Skipped",
             Outcome::Eligible => "Eligible",
             Outcome::Removing => "Removal unconfirmed",
             Outcome::Removed => "Removed",
             Outcome::Stopped => "Stopped",
         };
-        let estimate = cache
-            .estimated_bytes
+        let estimate = estimated_bytes
             .map(|n| format!(" (estimated {})", amount(n)))
             .unwrap_or_default();
-        let reason = cache
-            .reason
+        let reason = reason
             .as_ref()
             .map(|s| format!("  {}", label(s)))
             .unwrap_or_default();
-        lines.push(format!(
-            "{verb}  {}{estimate}{reason}",
-            label(&cache.relative)
-        ));
+        lines.push(format!("{verb}  {name}{estimate}{reason}"));
     }
+}
+
+fn describe_tree(tree: &vapor_proto::reclaim::Worktree) -> String {
+    format!(
+        "{}  {}  {}",
+        label(&tree.directory),
+        label(&tree.branch),
+        label(&tree.head)
+    )
 }
 
 fn text(report: &Report) -> String {
@@ -156,33 +181,52 @@ fn text(report: &Report) -> String {
                 let idle = format!("--idle {}d", run.project.idle_days);
                 let id = label(id);
                 lines.push("From this checkout, use the same idle period and plan ID.".into());
-                if run.caches.iter().any(|c| c.outcome == Outcome::Eligible) {
-                    lines.push(format!("Remove eligible caches once with `vapor shepherd reclaim {idle} --apply {id}`."));
+                if run.project.worktrees {
+                    let command = format!("vapor shepherd reclaim --worktrees {idle}");
+                    if run.outcomes().any(|o| *o == Outcome::Eligible) {
+                        lines.push(format!(
+                            "Remove eligible worktrees once with `{command} --apply {id}`."
+                        ));
+                    }
+                    lines.push("An hourly schedule covers only these copies, including those waiting for the idle period.".into());
+                    lines.extend(
+                        run.worktrees
+                            .iter()
+                            .filter(|w| w.can_schedule)
+                            .map(|w| describe_tree(&w.worktree)),
+                    );
+                    lines.push(format!("Use `{command} --schedule {id}` to remove them when eligible. Add `--below <size>` to require low disk space."));
+                    lines.push("Shepherd keeps branches and session history. Recreate the directory before reopening a session there.".into());
+                } else {
+                    if run.caches.iter().any(|c| c.outcome == Outcome::Eligible) {
+                        lines.push(format!("Remove eligible caches once with `vapor shepherd reclaim {idle} --apply {id}`."));
+                    }
+                    let paths = run
+                        .caches
+                        .iter()
+                        .filter(|c| c.can_schedule)
+                        .map(|c| label(&c.relative))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(format!(
+                        "An hourly schedule covers {paths}, including future builds."
+                    ));
+                    lines.push(format!("To schedule removal below your free-space threshold, use `vapor shepherd reclaim {idle} --schedule {id} --below <size>`."));
                 }
-                let paths = run
-                    .caches
-                    .iter()
-                    .filter(|c| c.can_schedule)
-                    .map(|c| label(&c.relative))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                lines.push(format!(
-                    "An hourly schedule covers {paths}, including future builds."
-                ));
-                lines.push(format!("To schedule removal below your free-space threshold, use `vapor shepherd reclaim {idle} --schedule {id} --below <size>`."));
             }
         }
         Report::Apply { run } => describe(run, &mut lines),
         Report::Status {
             schedules,
             last_apply,
+            worktree_history,
         } => {
             if schedules.is_empty() {
                 lines.push("Scheduled cleanup is off.".into());
             }
             for s in schedules {
                 let next = if s.suspended() {
-                    "Removal unconfirmed or stopped. Inspect the cache, pause, and preview again."
+                    "Removal unconfirmed or stopped. Inspect the folder, pause, and preview again."
                         .into()
                 } else {
                     format!(
@@ -190,18 +234,33 @@ fn text(report: &Report) -> String {
                         vapor_os::time::rfc3339(s.next_check_secs)
                     )
                 };
+                let threshold = if s.project.worktrees && s.below_bytes == u64::MAX {
+                    String::new()
+                } else {
+                    format!(" below {}", amount(s.below_bytes))
+                };
                 lines.push(format!(
-                    "{} · hourly below {} · idle for {}d · {next}",
+                    "{} · hourly{threshold} · idle for {}d · {next}",
                     label(&s.project.directory),
-                    amount(s.below_bytes),
                     s.project.idle_days
                 ));
-                lines.push(format!("  {}", label(&s.caches.join(", "))));
+                if s.project.worktrees {
+                    lines.extend(s.worktrees.iter().map(describe_tree));
+                } else {
+                    lines.push(format!("  {}", label(&s.caches.join(", "))));
+                }
                 if let Some(run) = &s.last {
                     describe(run, &mut lines);
                 }
             }
+            if !worktree_history.is_empty() {
+                lines.push("Recent worktree removals and attempts".into());
+                for run in worktree_history {
+                    describe(run, &mut lines);
+                }
+            }
             if let Some(run) = last_apply
+                && !run.project.worktrees
                 && !schedules.iter().any(|s| s.last.as_ref() == Some(run))
             {
                 lines.push("Last removal attempt".into());
@@ -248,13 +307,12 @@ pub(super) async fn run(action: Request, json: bool) -> Result<i32, String> {
     let exit = match (&action, report.as_ref()) {
         (Request::Preview { project }, Report::Preview { run, .. }) if *project == run.project => 0,
         (Request::Apply { project, .. }, Report::Apply { run }) if *project == run.project => {
-            if run.caches.iter().any(|c| c.outcome == Outcome::Stopped) {
+            if run.outcomes().any(|o| *o == Outcome::Stopped) {
                 1
-            } else if run.caches.iter().any(|c| c.outcome == Outcome::Removed)
+            } else if run.outcomes().any(|o| *o == Outcome::Removed)
                 && run
-                    .caches
-                    .iter()
-                    .all(|c| matches!(c.outcome, Outcome::Removed | Outcome::Skipped))
+                    .outcomes()
+                    .all(|o| matches!(o, Outcome::Removed | Outcome::Skipped))
             {
                 0
             } else {
@@ -272,7 +330,11 @@ pub(super) async fn run(action: Request, json: bool) -> Result<i32, String> {
         ) if schedules.iter().any(|s| {
             s.project == *project
                 && s.below_bytes == *below_bytes
-                && !s.caches.is_empty()
+                && if project.worktrees {
+                    !s.worktrees.is_empty()
+                } else {
+                    !s.caches.is_empty()
+                }
                 && !s.suspended()
         }) =>
         {
@@ -301,6 +363,37 @@ pub(super) async fn run(action: Request, json: bool) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [shepherd.disk]
+    #[test]
+    fn worktrees_require_a_separate_preview_and_schedule() {
+        let parse = |args: &str| parse(args.split_whitespace().map(str::to_owned));
+        let id = "a".repeat(64);
+        let Ok(Action::Reclaim {
+            action: Request::Preview { project },
+            ..
+        }) = parse("--worktrees")
+        else {
+            panic!("expected a worktree preview");
+        };
+        assert_eq!(project.idle_days, 7);
+        assert_eq!(serde_json::to_value(project).unwrap()["worktrees"], true);
+        assert!(parse(&format!("--worktrees --schedule {id}")).is_ok());
+        assert!(
+            parse(&format!(
+                "--worktrees --idle 2d --below 20GiB --schedule {id}"
+            ))
+            .is_ok()
+        );
+        for bad in [
+            "--worktrees --worktrees",
+            "--worktrees --status",
+            "--worktrees --pause",
+            "--worktrees --below 1GiB",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 
     // [shepherd.disk]
     #[test]
