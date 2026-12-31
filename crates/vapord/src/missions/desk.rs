@@ -1540,8 +1540,13 @@ impl Desk {
             if worker.is_some_and(needed) || self.state.count_tasks(inside) > 0 {
                 continue;
             }
-            let session = worker.and_then(|worker| worker.session.as_deref());
-            let source = session.and_then(|id| self.merge_source(&db, id));
+            let known = worker.and_then(|w| w.session.as_deref());
+            let task = match worker {
+                Some(_) => known.and_then(|id| self.state.get_task(id)),
+                None => self.retired_worker(&managed.mission, manager.hired, &kept),
+            };
+            let session = known.or_else(|| task.as_ref().map(|t| t.id.as_str()));
+            let source = task.as_ref().and_then(|t| self.merge_source(&db, t));
             let folder = Path::new(&managed.mission.folder);
             let result = source
                 .as_ref()
@@ -1577,16 +1582,54 @@ impl Desk {
         }
     }
 
+    /// The manager forgets older ended workers. Recover the original session
+    /// only when one local record identifies this worker and its exact copy.
+    fn retired_worker(
+        &self,
+        mission: &MissionRecord,
+        hired: u32,
+        kept: &git::Kept,
+    ) -> Option<TaskRecord> {
+        use vapor_proto::missions::{FACET, facet_in, short_name};
+
+        let n = kept.worker.strip_prefix('w')?.parse::<u32>().ok()?;
+        if n == 0 || n > hired || kept.worker != format!("w{n}") {
+            return None;
+        }
+        let task = self.state.with_tasks(|tasks| {
+            // A worker can have another session after a retry. Never pick
+            // one of several possible landing histories.
+            let mut records = tasks
+                .records()
+                .filter(|t| short_name(&mission.id, &t.id) == Some(kept.worker.as_str()));
+            let task = records.next()?;
+            (records.next().is_none()
+                && task.id == format!("{}-{}", mission.id, kept.worker)
+                && task.host_id.as_ref() == Some(self.state.host_id())
+                && matches!(task.state, TaskState::Exited | TaskState::Failed)
+                && task.facets.get(FACET)
+                    == Some(&facet_in(&mission.id, Role::Worker, Some(&mission.folder))))
+            .then(|| task.clone())
+        })??;
+        let at = Path::new(&task.cwd);
+        // The main checkout and every worker share a repository. Resolve
+        // the nearest .git as well, so a link or ".." cannot name a sibling.
+        let root = kept.at.canonicalize().ok()?;
+        (at.starts_with(&kept.at)
+            && git::dot_git(at).ok()?? == root.join(".git")
+            && git::can_read(Path::new(&mission.folder), at))
+        .then_some(task)
+    }
+
     /// An unreadable landing must never look like a session without one.
-    fn merge_source(&self, db: &VaporStore, session: &str) -> Option<git::Merge> {
-        let task = self.state.get_task(session)?;
+    fn merge_source(&self, db: &VaporStore, task: &TaskRecord) -> Option<git::Merge> {
         if !task.facets.contains_key(vapor_proto::LANDING_FACET) {
             return Some(git::Merge::Local);
         }
         let landing = task.landing()?;
         let host = &self.state.host_id().0;
         let row = db.landing_for_pr(host, &landing.repo, landing.pr).ok()??;
-        crate::landing::merged_head(&row, session, &landing).map(git::Merge::GitHub)
+        crate::landing::merged_head(&row, &task.id, &landing).map(git::Merge::GitHub)
     }
 }
 
