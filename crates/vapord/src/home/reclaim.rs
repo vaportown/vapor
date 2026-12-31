@@ -318,13 +318,17 @@ fn record(
     current: &mut Settings,
     index: Option<usize>,
     run: &Run,
+    was_suspended: bool,
 ) -> Check<()> {
     let mut next = current.clone();
-    if run.automatic {
+    // A one-time manual removal can also leave the automatic scanner
+    // looking at an unfinished operation. Only clear our own suspension.
+    if run.project.worktrees && index.is_none() {
         let mut policy = next.policy();
-        policy.suspended = run
-            .outcomes()
-            .any(|o| matches!(o, Outcome::Removing | Outcome::Stopped));
+        policy.suspended = was_suspended
+            || run
+                .outcomes()
+                .any(|o| matches!(o, Outcome::Removing | Outcome::Stopped));
         next.automatic = Some(policy);
     }
     if let Some(i) = index {
@@ -395,6 +399,7 @@ fn apply(
         checkout,
         mut ready,
     } = plan;
+    let was_suspended = current.policy().suspended;
     let below = index.map(|i| current.jobs[i].schedule.below_bytes);
     if below.is_some() {
         // Avoid a burst of I/O. Take at most one item per schedule each hour.
@@ -411,7 +416,7 @@ fn apply(
     for (target, i, candidate) in ready {
         alive()?;
         result(&mut run, i, Outcome::Removing, None);
-        record(state, &mut current, index, &run)?;
+        record(state, &mut current, index, &run, was_suspended)?;
         let check = |threshold: Option<u64>| {
             alive()?;
             let free = checkout.verify(&run.project)?;
@@ -443,7 +448,7 @@ fn apply(
             Err(why) => result(&mut run, i, Outcome::Stopped, Some(why)),
         }
         run.after_bytes = checkout.verify(&run.project).ok();
-        record(state, &mut current, index, &run)?;
+        record(state, &mut current, index, &run, was_suspended)?;
         if removed.is_err() {
             break;
         }
@@ -452,7 +457,7 @@ fn apply(
         .outcomes()
         .all(|o| !matches!(o, Outcome::Removed | Outcome::Stopped))
     {
-        record(state, &mut current, index, &run)?;
+        record(state, &mut current, index, &run, was_suspended)?;
     }
     Ok(run)
 }
@@ -514,7 +519,7 @@ fn scheduled(
         Err(why) => {
             let mut run = empty(project, now);
             run.reason = Some(why.into());
-            record(state, &mut current, Some(index), &run)
+            record(state, &mut current, Some(index), &run, false)
         }
     }
 }

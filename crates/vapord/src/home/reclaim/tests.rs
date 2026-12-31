@@ -351,7 +351,7 @@ fn an_interrupted_removal_survives_restart_and_is_never_replayed() {
     let mut current = settings(&state).unwrap();
     let mut run = fixture_plan().run;
     run.caches[0].outcome = Outcome::Removing;
-    record(&state, &mut current, Some(0), &run).unwrap();
+    record(&state, &mut current, Some(0), &run, false).unwrap();
     drop(state);
     let state = daemon(home.path());
     let current = settings(&state).unwrap();
@@ -360,6 +360,82 @@ fn an_interrupted_removal_survives_restart_and_is_never_replayed() {
     assert_eq!(settings(&state).unwrap(), current);
     pause(&state, None).unwrap();
     assert_eq!(settings(&state).unwrap().last_apply, Some(run));
+}
+
+#[test]
+fn interrupted_manual_worktree_cleanup_blocks_automatic_retries() {
+    use vapor_proto::reclaim::{Worktree, WorktreeResult};
+    let home = tempfile::tempdir().unwrap();
+    let state = daemon(home.path());
+    change(&state, None, false, false).unwrap();
+    let mut current = settings(&state).unwrap();
+    let mut project = fixture_plan().run.project;
+    project.worktrees = true;
+    let mut run = empty(project, 1);
+    run.worktrees.push(WorktreeResult {
+        worktree: Worktree {
+            directory: "/copy".into(),
+            branch: "topic".into(),
+            head: "a".repeat(40),
+            fingerprint: "test".into(),
+        },
+        outcome: Outcome::Removing,
+        can_schedule: false,
+        reason: None,
+        estimated_bytes: None,
+    });
+    record(&state, &mut current, None, &run, false).unwrap();
+    drop(state);
+    let state = daemon(home.path());
+    let mut current = settings(&state).unwrap();
+    assert!(current.policy().suspended);
+    // A separate successful manual run cannot acknowledge the interruption.
+    run.checked_at_secs += 1;
+    run.worktrees[0].outcome = Outcome::Removed;
+    record(&state, &mut current, None, &run, true).unwrap();
+    assert!(current.policy().suspended);
+    change(&state, None, false, false).unwrap();
+    assert!(!settings(&state).unwrap().policy().suspended);
+}
+
+#[tokio::test]
+async fn interrupted_scans_advance_past_the_first_copy_in_each_batch() {
+    use crate::home::sessions::tests::task;
+    use vapor_proto::TaskState;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let state = daemon(&root);
+    crate::home::missions::set_shepherd(&state, true)
+        .await
+        .unwrap();
+    for i in 0..32 {
+        let name = format!("copy-{i}");
+        let path = root.join(&name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(".git"), "unavailable").unwrap();
+        let mut owner = task(&name);
+        owner.host_id = Some(state.host_id().clone());
+        owner.state = TaskState::Exited;
+        owner.created_at_secs = 1;
+        owner.updated_at_secs = 2;
+        owner.cwd = path.to_str().unwrap().to_owned();
+        state.hold_tasks().upsert(owner);
+    }
+    for i in 1..=2 {
+        let current = settings(&state).unwrap();
+        let stop = || {
+            if settings(&state)?.automatic != current.automatic {
+                Err(STOPPED)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(
+            scheduled(&state, current.clone(), (8 * 24 + i) * HOUR, &stop),
+            Err(STOPPED)
+        );
+        assert_eq!(settings(&state).unwrap().scan_start, i as usize);
+    }
 }
 
 #[test]
@@ -682,6 +758,7 @@ async fn shepherd_finds_merged_session_worktrees_on_its_own() {
             let mut owner = task(name);
             owner.state = TaskState::Exited;
             owner.host_id = Some(state.host_id().clone());
+            owner.created_at_secs = ended - 1;
             owner.updated_at_secs = ended;
             owner.cwd = path.join("src").to_str().unwrap().to_owned();
             state.hold_tasks().upsert(owner);
@@ -724,6 +801,7 @@ async fn shepherd_finds_merged_session_worktrees_on_its_own() {
     // An old session at the same path does not own this replacement.
     let mut owner = state.get_task("first").unwrap();
     owner.updated_at_secs = DaemonState::now_secs() - 60;
+    owner.created_at_secs = owner.updated_at_secs - 60;
     state.hold_tasks().upsert(owner.clone());
     tick(&state, later + 2 * HOUR);
     assert!(first.is_dir());
@@ -732,6 +810,7 @@ async fn shepherd_finds_merged_session_worktrees_on_its_own() {
     // Another session really did use the replacement. Exclusions, an
     // explicit schedule, and a global pause must all win over discovery.
     owner.updated_at_secs = DaemonState::now_secs() + 2;
+    owner.created_at_secs = owner.updated_at_secs - 1;
     state.hold_tasks().upsert(owner);
     let dir = main.to_str().unwrap();
     let control = |directory: Option<&str>, paused| {
@@ -793,4 +872,58 @@ async fn shepherd_finds_merged_session_worktrees_on_its_own() {
     change(&state, None, false, false).unwrap();
     tick(&state, later + 10 * HOUR);
     assert!(first.is_dir());
+}
+
+// [shepherd.disk] A late exit receipt says nothing about the checkout at
+// startup. Resolving a redirected folder today does not prove past use.
+#[tokio::test]
+#[ignore = "starts Git processes and checks visible open files"]
+async fn automatic_cleanup_requires_the_original_checkout_at_session_start() {
+    use crate::home::sessions::tests::task;
+    use vapor_proto::TaskState;
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let main = root.join("main");
+    fs::create_dir(&main).unwrap();
+    git(&main, &["init", "-q", "-b", "main"]);
+    git(&main, &["commit", "--allow-empty", "-qm", "start"]);
+    let replacement = root.join("replacement");
+    let other = root.join("other");
+    for path in [&replacement, &other] {
+        git(&main, &["worktree", "add", "-q", path.to_str().unwrap()]);
+    }
+    let alias = root.join("old");
+    vapor_os::update::symlink(&other, &alias).unwrap();
+    let state = daemon(&root);
+    crate::home::missions::set_shepherd(&state, true)
+        .await
+        .unwrap();
+    let now = DaemonState::now_secs();
+    let owner = |name: &str, path: &Path, started| {
+        let mut task = task(name);
+        task.state = TaskState::Exited;
+        task.host_id = Some(state.host_id().clone());
+        task.created_at_secs = started;
+        task.updated_at_secs = now + 5;
+        task.cwd = path.to_str().unwrap().to_owned();
+        state.hold_tasks().upsert(task);
+    };
+    owner("lost", &replacement, now - 60);
+    owner("redirected", &alias, now + 2);
+    let tick = |hour: u64| {
+        scheduled(
+            &state,
+            settings(&state).unwrap(),
+            now + (8 * 24 + hour) * HOUR,
+            &|| Ok(()),
+        )
+        .unwrap();
+    };
+    tick(0);
+    tick(1);
+    assert_eq!((replacement.exists(), other.exists()), (true, true));
+    assert!(settings(&state).unwrap().worktree_history.is_empty());
+    owner("current", &replacement, now + 2);
+    tick(2);
+    assert!(!replacement.exists() && other.exists());
 }

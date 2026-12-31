@@ -92,6 +92,7 @@ fn parse_list(main: &Checkout, list: &str) -> Check<BTreeMap<String, Worktree>> 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Owner {
     id: String,
+    direct_start: Option<u64>,
     updated: u64,
     ended: bool,
 }
@@ -108,6 +109,7 @@ fn sessions(state: &DaemonState) -> Check<BTreeMap<PathBuf, Vec<Owner>>> {
                         PathBuf::from(&t.cwd),
                         Owner {
                             id: t.id.clone(),
+                            direct_start: (t.created_at_secs > 0).then_some(t.created_at_secs),
                             updated: t.updated_at_secs,
                             ended: t.host_id.as_ref() == Some(state.host_id())
                                 && t.state == TaskState::Exited
@@ -123,12 +125,22 @@ fn sessions(state: &DaemonState) -> Check<BTreeMap<PathBuf, Vec<Owner>>> {
         .ok_or(UNKNOWN)?;
     let mut result = BTreeMap::<PathBuf, Vec<Owner>>::new();
     let mut roots = BTreeMap::new();
-    for (cwd, owner) in rows {
+    for (cwd, mut owner) in rows {
         if cwd.is_absolute() {
-            let dot = roots
-                .entry(cwd.clone())
-                .or_insert_with(|| vapor_os::paths::dot_git(&cwd).ok().flatten());
+            let (dot, direct) = roots.entry(cwd.clone()).or_insert_with(|| {
+                let dot = vapor_os::paths::dot_git(&cwd).ok().flatten();
+                let direct = dot.is_some()
+                    && cwd
+                        .canonicalize()
+                        .is_ok_and(|p| p.as_os_str() == cwd.as_os_str());
+                (dot, direct)
+            });
             if let Some(root) = dot.as_deref().and_then(Path::parent) {
+                // Aliases can veto removal, but a link may have been
+                // redirected since the session used it.
+                if !*direct || !cwd.starts_with(root) {
+                    owner.direct_start = None;
+                }
                 result.entry(root.into()).or_default().push(owner);
             }
         }
@@ -409,6 +421,7 @@ pub(super) fn automatic(
         .into_iter()
         .filter(|(at, owners)| {
             owners.iter().all(|o| o.ended && o.updated <= cutoff)
+                && owners.iter().any(|o| o.direct_start.is_some())
                 && at
                     .join(".git")
                     .symlink_metadata()
@@ -418,9 +431,9 @@ pub(super) fn automatic(
     let count = copies.len().min(MAX_COPIES);
     let mut next = current.clone();
     let start = current.scan_start % copies.len().max(1);
-    // If they all fit, rotate the first path too. A slow first mount
-    // could otherwise consume the entire deadline on every pass.
-    next.scan_start = start + if copies.len() > MAX_COPIES { count } else { 1 };
+    // A timeout at the beginning of each batch must not strand all the
+    // paths behind it. Skip a full batch only after inspecting it.
+    next.scan_start = start + 1;
     policy.next_check_secs = now.saturating_add(HOUR);
     next.automatic = Some(policy);
     alive()?;
@@ -430,6 +443,12 @@ pub(super) fn automatic(
         if let Ok(plan) = automatic_plan(state, &next, at, owners, now, cutoff) {
             return super::apply(state, next, None, plan, alive).map(drop);
         }
+    }
+    if copies.len() > count {
+        alive()?;
+        let mut advanced = next.clone();
+        advanced.scan_start = start + count;
+        super::save(state, &next, &advanced)?;
     }
     Ok(())
 }
@@ -470,13 +489,17 @@ fn automatic_plan(
         .ok_or(UNKNOWN)?;
     let (candidate, evidence, old) = inspect(state, &checkout, &mut tree, owners, cutoff)?;
     require(old, WAIT)?;
-    // A session records a path. A new checkout can reuse that path and
-    // even the same branch. Both Git pointers must predate the last exit.
-    let last = owners.iter().map(|o| o.updated).max().ok_or(UNKNOWN)?;
+    // A restart can record an exit after a new checkout reused this
+    // path. Both Git pointers must predate the same session's start.
+    // Commits made during that session can update HEAD.
     require(
-        candidate.unchanged_by(c".git", last)
-            && evidence.metadata.unchanged_by(c"gitdir", last)
-            && evidence.metadata.unchanged_by(c"HEAD", last),
+        owners.iter().any(|owner| {
+            owner.direct_start.is_some_and(|start| {
+                candidate.unchanged_by(c".git", start)
+                    && evidence.metadata.unchanged_by(c"gitdir", start)
+                    && evidence.metadata.unchanged_by(c"HEAD", owner.updated)
+            })
+        }),
         CHANGED,
     )?;
     let mut run = super::empty(project, now);

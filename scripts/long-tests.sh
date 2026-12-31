@@ -34,6 +34,7 @@ VAPORD_LONG_RUN=(
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path
   command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon
+  home::reclaim::tests::automatic_cleanup_requires_the_original_checkout_at_session_start
   home::reclaim::tests::reviewed_worktrees_age_after_merge_and_survive_reuse_or_interruption
   home::reclaim::tests::schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement
   home::reclaim::tests::shepherd_finds_merged_session_worktrees_on_its_own

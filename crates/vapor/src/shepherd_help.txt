@@ -83,7 +83,8 @@ With no remotes, it uses main or master only when the primary checkout is
 on that branch. It skips the main checkout, mission copies, locked or
 detached worktrees, and copies with pending work, changes, extra files,
 or uncertain checks. Even ignored build output keeps the copy. Automatic
-checks also keep a replacement that appeared after the session ended.
+checks require the original session path and a checkout that was in place
+when that session started.
 
 For a manual pass or custom schedule, preview from the main checkout.
 
