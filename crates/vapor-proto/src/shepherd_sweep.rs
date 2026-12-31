@@ -142,6 +142,7 @@ pub enum SweepKind {
     StalledWaiting,
     StalledWorking,
     StalledLimit,
+    StalledHandoff,
     OrphanedWorktree,
     OrphanedPr,
     StalledLanding,
@@ -165,6 +166,7 @@ impl SweepKind {
             Self::StalledWaiting => "stalled_waiting",
             Self::StalledWorking => "stalled_working",
             Self::StalledLimit => "stalled_limit",
+            Self::StalledHandoff => "stalled_handoff",
             Self::OrphanedWorktree => "orphaned_worktree",
             Self::OrphanedPr => "orphaned_pr",
             Self::StalledLanding => "stalled_landing",
@@ -252,6 +254,7 @@ pub enum SweepReason {
     UnresolvedLimit {
         age_secs: u64,
     },
+    HandoffUnconfirmed,
     // [work.request] Leave the request text and its owner out of the report.
     Work {
         work: u64,
@@ -295,6 +298,7 @@ enum SweepReasonCode {
     WaitingTooLong,
     WorkingWithoutUpdate,
     UnresolvedLimit,
+    HandoffUnconfirmed,
     Work,
     Upgrade,
     MissionWorkerNoReport,
@@ -450,6 +454,7 @@ impl Serialize for SweepReason {
                 w.code = Some(SweepReasonCode::UnresolvedLimit);
                 w.age_secs = Some(*age_secs);
             }
+            Self::HandoffUnconfirmed => w.code = Some(SweepReasonCode::HandoffUnconfirmed),
             Self::Work { work, age_secs } => {
                 w.code = Some(SweepReasonCode::Work);
                 w.work = Some(*work);
@@ -549,6 +554,7 @@ impl<'de> Deserialize<'de> for SweepReason {
             SweepReasonCode::UnresolvedLimit => Self::UnresolvedLimit {
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
             },
+            SweepReasonCode::HandoffUnconfirmed => Self::HandoffUnconfirmed,
             SweepReasonCode::Work => Self::Work {
                 work: w.work.ok_or_else(|| req("work"))?,
                 age_secs: w.age_secs.ok_or_else(|| req("age_secs"))?,
@@ -868,6 +874,7 @@ mod tests {
             SweepReason::WaitingTooLong { age_secs: 1800 },
             SweepReason::WorkingWithoutUpdate { age_secs: 7200 },
             SweepReason::UnresolvedLimit { age_secs: 1800 },
+            SweepReason::HandoffUnconfirmed,
             SweepReason::Work {
                 work: 9,
                 age_secs: 900,

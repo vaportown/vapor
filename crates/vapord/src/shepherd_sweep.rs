@@ -307,6 +307,7 @@ fn collect_with(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let switching = crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins);
     let mut limit_history = None;
     let mut work = WorkFacts::default();
     // Snapshot SQLite facts (open notifications, landings, PRs, revivals, missions).
@@ -527,9 +528,7 @@ fn collect_with(
                     (BTreeSet::new(), false)
                 }
             };
-            if crate::settings::is_on(state, vapor_proto::settings::Setting::SwitchLogins) {
-                limit_history = Some(db);
-            }
+            limit_history = Some(db);
             (
                 notifs,
                 landings,
@@ -739,14 +738,44 @@ fn collect_with(
                     .as_ref()
                     .is_some_and(|s| notifs.contains(&s.0))
         });
+        let waiting = task
+            .attention
+            .as_ref()
+            .filter(|_| task.state == TaskState::Waiting);
+        let mut handoff_unconfirmed = waiting.is_some_and(|a| match a.kind {
+            vapor_proto::AttentionKind::Error => {
+                a.message.starts_with(vapor_proto::HANDOFF_TIMEOUT)
+            }
+            vapor_proto::AttentionKind::Limit => a.message.contains(vapor_proto::HANDOFF_NOT_SHOWN),
+            _ => false,
+        });
+        // Older wrappers also used this error for ordinary messages. Require
+        // an unanswered move on this exact wrapper, login and client.
+        let legacy = waiting.filter(|a| {
+            a.kind == vapor_proto::AttentionKind::Error
+                && a.message == vapor_proto::DELIVERY_TIMEOUT
+        });
+        let idle = switching && task.state == TaskState::Idle && task.attention.is_none();
         let unresolved_limit_at_secs = if in_scope
-            && task.state == TaskState::Idle
-            && task.attention.is_none()
+            && (idle || legacy.is_some())
             && let (Some(db), Some(session), Some(account)) =
                 (&limit_history, &task.session_id, &task.account_id)
         {
-            match db.unresolved_session_limit(session, account, task.provider) {
-                Ok(at) => at.filter(|&seen| seen >= task.created_at_secs),
+            let last = if legacy.is_some() {
+                db.unanswered_switch(session, account, task.provider)
+            } else {
+                db.unresolved_session_limit(session, account, task.provider)
+            };
+            match last {
+                Ok(at) => {
+                    let at = at.filter(|&seen| seen >= task.created_at_secs);
+                    if let Some(error) = legacy {
+                        handoff_unconfirmed = at.is_some_and(|moved| moved <= error.since_secs);
+                        None
+                    } else {
+                        at
+                    }
+                }
                 Err(_) => {
                     limit_history = None;
                     unknowns.push(SweepUnknown {
@@ -785,6 +814,7 @@ fn collect_with(
             updated_at_secs: task.updated_at_secs,
             state_since_secs: crate::tasks::state_since(task),
             unresolved_limit_at_secs,
+            handoff_unconfirmed,
             native_conversation,
             resumed_from,
             earlier_conversations,
@@ -1573,6 +1603,122 @@ mod tests {
                 .findings
                 .is_empty()
         );
+    }
+
+    // [shepherd.disk] [limit.other-client] The old wrapper used the same error
+    // for a lost handoff and a queued message. Only the former changed clients.
+    #[test]
+    fn sweep_finds_a_handoff_that_timed_out_after_a_switch() {
+        use vapor_proto::{
+            AccountId, AttentionKind, HandoffReceipt, LimitProgress, PoolEvent, SessionActivity,
+            SwapEpoch, TaskAttention,
+        };
+
+        let dir = crate::TempDir::new("sweep-handoff");
+        let state = test_daemon(&dir);
+        let mut waiting = task(&state, "moved", &dir, TaskState::Waiting);
+        let session = waiting.session_id.clone().unwrap();
+        let from = AccountId("claude:first".into());
+        let to = AccountId("codex:second".into());
+        let now = DaemonState::now_secs();
+        let switched = now - 605;
+        let seen = switched - 3;
+        waiting.created_at_secs = seen - 100;
+        waiting.updated_at_secs = now - 5;
+        waiting.pid = None;
+        waiting.account_id = Some(to.clone());
+        waiting.attention = Some(TaskAttention {
+            kind: AttentionKind::Error,
+            message: "Vapor couldn't confirm delivery after ten minutes. Check the last turn and the draft before continuing.".into(),
+            since_secs: now - 5,
+        });
+        state.hold_tasks().upsert(waiting.clone());
+        let request = SessionSweepRequest::default();
+        let sweep = || collect_and_evaluate(&state, &request);
+        assert!(sweep().findings.is_empty());
+        let db = state.vapor_store().unwrap();
+        let mut progress = LimitProgress {
+            seen_at_secs: seen,
+            from_account: Some(from.clone()),
+            provider: Some(ProviderKind::Claude),
+            ..Default::default()
+        };
+        db.observe_session_limit(
+            &PoolEvent::LimitHit {
+                session_id: session.clone(),
+                account_id: from.clone(),
+                provider: ProviderKind::Claude,
+                reason: "weekly limit".into(),
+                resolved_by_reset: false,
+            },
+            Some(&progress),
+            seen,
+        )
+        .unwrap();
+        db.observe_session_limit(
+            &PoolEvent::HandoffCommitted(HandoffReceipt {
+                session_id: session.clone(),
+                swap_epoch: SwapEpoch(1),
+                from_account: from,
+                to_account: to,
+                to_provider: ProviderKind::Codex,
+                committed_at_secs: switched,
+                reason: None,
+            }),
+            Some(&progress),
+            switched,
+        )
+        .unwrap();
+        db.expire_session_limits(now).unwrap();
+        let before = db.session_limits(None, seen, now).unwrap();
+        let report = sweep();
+        let [item] = report.findings.as_slice() else {
+            panic!("{report:?}");
+        };
+        assert_eq!(item.kind.as_str(), "stalled_handoff");
+        assert_eq!(item.severity, SweepSeverity::High);
+        assert_eq!(item.session_id.as_deref(), Some("moved"));
+        assert!(item.next_step.contains("draft"));
+        assert_eq!(db.session_limits(None, seen, now).unwrap(), before);
+        progress.first_answer_at_secs = Some(now);
+        db.observe_session_limit(
+            &PoolEvent::SessionStatus {
+                session_id: session,
+                activity: SessionActivity::Idle,
+                attention: None,
+                detail: None,
+            },
+            Some(&progress),
+            now,
+        )
+        .unwrap();
+        assert!(
+            sweep().findings.is_empty(),
+            "a late answer settles the move"
+        );
+
+        // A new wrapper can tell a handoff from other messages directly.
+        waiting.attention.as_mut().unwrap().message =
+            "Handoff timed out. Vapor didn't press Enter. Check the draft. If missing, ask for a recap of /private/data.json".into();
+        waiting.session_id = Some(SessionId("vapor-new".into()));
+        state.hold_tasks().upsert(waiting.clone());
+        let report = sweep();
+        assert_eq!(report.findings[0].kind.as_str(), "stalled_handoff");
+        assert!(
+            !serde_json::to_string(&report)
+                .unwrap()
+                .contains("/private/data.json")
+        );
+        // The original stays at its limit when no private draft can be verified.
+        let attention = waiting.attention.as_mut().unwrap();
+        attention.kind = AttentionKind::Limit;
+        attention.message = format!("Weekly limit. {}", vapor_proto::HANDOFF_NOT_SHOWN);
+        state.hold_tasks().upsert(waiting.clone());
+        assert_eq!(sweep().findings[0].kind.as_str(), "stalled_handoff");
+        waiting.state = TaskState::Idle;
+        waiting.attention = None;
+        state.hold_tasks().upsert(waiting);
+        assert!(sweep().findings.is_empty());
     }
 
     // [shepherd.disk] [limit.switch] A cancelled switch can leave the original

@@ -77,6 +77,8 @@ pub struct SessionFact {
     pub state_since_secs: u64,
     /// Last usage limit on this login without a switch, wait, reset, answer, or user input.
     pub unresolved_limit_at_secs: Option<u64>,
+    /// A replacement lost the draft or the handoff went unanswered through its deadline.
+    pub handoff_unconfirmed: bool,
     pub native_conversation: Option<String>,
     pub resumed_from: Option<String>,
     pub earlier_conversations: Vec<String>,
@@ -836,7 +838,14 @@ pub fn evaluate_session_sweep(input: &SweepInput) -> SessionSweepReport {
                 let working_stall = input.stale_after_secs.saturating_mul(4);
                 let idle_or_waiting_stale =
                     input.stale_after_secs > 0 && state_age >= input.stale_after_secs;
-                if s.state == TaskState::Waiting && idle_or_waiting_stale {
+                if s.state == TaskState::Waiting && s.handoff_unconfirmed && !s.is_shepherd_session
+                {
+                    // A visible error doesn't mean the new client got the conversation.
+                    // Don't wait through another reminder window or hide it behind a PR.
+                    kind = Some(SweepKind::StalledHandoff);
+                    severity = SweepSeverity::High;
+                    reasons.push(SweepReason::HandoffUnconfirmed);
+                } else if s.state == TaskState::Waiting && idle_or_waiting_stale {
                     kind = Some(SweepKind::StalledWaiting);
                     if s.has_open_notification == Some(false) {
                         severity = SweepSeverity::High;
@@ -1448,6 +1457,9 @@ fn sanitize_worktree(wt: &WorktreeEvidence) -> WorktreeEvidence {
 // Keep names and paths in the evidence. A worker reading the report must
 // never receive a command assembled from a session, repository, or folder.
 fn session_next_step(s: &SessionFact, kind: SweepKind) -> &'static str {
+    if kind == SweepKind::StalledHandoff {
+        return "Check the last turn and draft in Rex. Report the missing handoff. Leave retries to Vapor and the person.";
+    }
     if s.mission_id.is_some() {
         return "Check the mission log and worker under Missions.";
     }
@@ -1660,6 +1672,7 @@ mod tests {
             updated_at_secs: 99_500,
             state_since_secs: 99_500,
             unresolved_limit_at_secs: None,
+            handoff_unconfirmed: false,
             native_conversation: Some(format!("conv-{id}")),
             resumed_from: None,
             earlier_conversations: Vec::new(),
@@ -2002,6 +2015,36 @@ mod tests {
         assert!(evaluate_session_sweep(&input).findings.is_empty());
         input.sessions[0].state = TaskState::Idle;
         input.sessions[0].is_shepherd_session = true;
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+    }
+
+    // [shepherd.disk] An existing notification usually postpones a reminder.
+    // A handoff that ran out of time needs attention on the very next sweep.
+    #[test]
+    fn needs_you_does_not_hide_a_timed_out_handoff() {
+        let mut input = base_input();
+        let mut waiting = session("handoff", TaskState::Waiting);
+        waiting.state_since_secs = input.now_secs;
+        waiting.has_open_notification = Some(true);
+        input.sessions.push(waiting);
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].handoff_unconfirmed = true;
+        for notification in [Some(true), Some(false), None] {
+            input.sessions[0].has_open_notification = notification;
+            let report = evaluate_session_sweep(&input);
+            assert_eq!(report.summary.active_healthy, 0);
+            assert_eq!(report.findings.len(), 1);
+            assert_eq!(report.findings[0].kind, SweepKind::StalledHandoff);
+            assert_eq!(report.findings[0].severity, SweepSeverity::High);
+            assert_eq!(
+                report.findings[0].reasons,
+                [SweepReason::HandoffUnconfirmed]
+            );
+        }
+        input.sessions[0].is_shepherd_session = true;
+        assert!(evaluate_session_sweep(&input).findings.is_empty());
+        input.sessions[0].is_shepherd_session = false;
+        input.sessions[0].state = TaskState::Working;
         assert!(evaluate_session_sweep(&input).findings.is_empty());
     }
 

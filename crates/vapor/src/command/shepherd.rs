@@ -464,6 +464,7 @@ fn format_reason(reason: &SweepReason) -> String {
         SweepReason::UnresolvedLimit { age_secs } => {
             format!("idle after a usage limit {age_secs}s ago with no recorded switch or reply")
         }
+        SweepReason::HandoffUnconfirmed => "handoff delivery unconfirmed".into(),
         SweepReason::Work { work, age_secs } | SweepReason::Upgrade { work, age_secs } => {
             format!("work {work} · {age_secs}s")
         }
