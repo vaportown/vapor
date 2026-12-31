@@ -377,7 +377,8 @@ final class DesktopTests: XCTestCase {
     }
 
     func testDesktopLaunchAcceptsOnlyASingleLiteralWindowRequest() throws {
-        XCTAssertEqual(VaporLaunch(arguments: []), .rex)
+        XCTAssertEqual(VaporLaunch(arguments: []), .window)
+        XCTAssertEqual(VaporLaunch(arguments: ["/Applications/Vapor.app/Contents/MacOS/Vapor"]), .window)
         XCTAssertEqual(VaporLaunch(arguments: ["--window"]), .window)
         XCTAssertEqual(VaporLaunch(arguments: ["--menu-bar-only", "--window"]), .menuBar)
         let window = try XCTUnwrap(URL(string: "vapor://window"))
@@ -390,6 +391,53 @@ final class DesktopTests: XCTestCase {
         }
     }
 
+    func testVaporHasADockIconAndReopensItsWindowEvenDuringStartup() throws {
+        let app = NSApplication.shared
+        XCTAssertEqual(VaporAppDelegate().launch.activationPolicy, .regular)
+        XCTAssertEqual(VaporLaunch.window.atLaunch(login: true, afterUpdate: false).activationPolicy, .accessory)
+        XCTAssertEqual(VaporLaunch.window.atLaunch(login: false, afterUpdate: true).activationPolicy, .accessory)
+        XCTAssertEqual(VaporAppDelegate(openRexOnLaunch: true).launch, .rex)
+        for visible in [true, false] {
+            let delegate = VaporAppDelegate(arguments: ["--menu-bar-only"])
+            XCTAssertEqual(delegate.launch.activationPolicy, .accessory)
+            XCTAssertFalse(delegate.applicationShouldHandleReopen(app, hasVisibleWindows: visible))
+            XCTAssertEqual(delegate.launch, .window)
+            XCTAssertEqual(delegate.launch.activationPolicy, .regular)
+        }
+        let delegate = VaporAppDelegate()
+        delegate.application(app, open: [try XCTUnwrap(URL(string: "vapor://window?text=invalid"))])
+        XCTAssertEqual(delegate.launch, .menuBar)
+        delegate.application(app, open: [try XCTUnwrap(URL(string: "vapor://window"))])
+        XCTAssertEqual(delegate.launch, .window)
+    }
+
+    func testMenuBarOpensTheWindowAndKeepsCompactAndOptionsClicks() {
+        XCTAssertEqual(StatusBarController.clickAction(type: .leftMouseUp, modifiers: []), .window)
+        XCTAssertEqual(StatusBarController.clickAction(type: nil, modifiers: []), .window)
+        XCTAssertEqual(StatusBarController.clickAction(type: .leftMouseUp, modifiers: .option), .compact)
+        XCTAssertEqual(StatusBarController.clickAction(type: .leftMouseUp, modifiers: .control), .options)
+        XCTAssertEqual(StatusBarController.clickAction(type: .rightMouseUp, modifiers: .option), .options)
+    }
+
+    // [screen.select] The same commands reach the first responder in any window.
+    func testMainMenuRoutesEditsToTheResponderAndReopenToVapor() throws {
+        _ = NSApplication.shared
+        let delegate = VaporAppDelegate(arguments: ["--menu-bar-only"])
+        let menus = VaporMainMenu(delegate: delegate)
+        let edit = try XCTUnwrap(menus.main.item(withTitle: "Edit")?.submenu)
+        let commands = edit.items.filter { !$0.isSeparatorItem }
+        XCTAssertEqual(commands.map(\.keyEquivalent), ["z", "z", "x", "c", "v", "a"])
+        XCTAssertEqual(commands.map { $0.action.map(NSStringFromSelector) },
+                       ["undo:", "redo:", "cut:", "copy:", "paste:", "selectAll:"])
+        for item in commands {
+            XCTAssertNil(item.target)
+            XCTAssertEqual(item.keyEquivalentModifierMask, item.title == "Redo" ? [.command, .shift] : .command)
+        }
+        let reopen = try XCTUnwrap(menus.window.item(withTitle: "Show Vapor"))
+        XCTAssertTrue(reopen.target === delegate)
+        XCTAssertEqual(reopen.action, #selector(VaporAppDelegate.showVaporWindow(_:)))
+    }
+
     private func key(_ characters: String, code: UInt16, in view: NSView,
                      modifiers: NSEvent.ModifierFlags = .command, withoutCommand: String? = nil,
                      isARepeat: Bool = false) throws -> NSEvent {
@@ -400,7 +448,87 @@ final class DesktopTests: XCTestCase {
                                       isARepeat: isARepeat, keyCode: code))
     }
 
-    // The program edits its text with these keys. The window has no Edit menu to take them first.
+    // [screen.select] The first responder must accept the same actions as a native text field.
+    func testEditActionsReachTheFocusedTerminal() throws {
+        let (canvas, engine, window) = try hiddenCanvas()
+        let board = NSPasteboard.withUniqueName()
+        defer { canvas.detach(); engine.close(); board.releaseGlobally() }
+        canvas.pasteboard = board
+        window.makeFirstResponder(canvas)
+        engine.writeVT(Data("\u{1b}[?2004h".utf8))
+        var sent = [Data]()
+        canvas.onWriteInput = { sent.append($0) }
+        let text = "First line\nSecond café"
+        board.setString(text, forType: .string)
+        for (name, bytes) in [
+            ("selectAll:", "[97;9u"), ("copy:", "[99;9u"), ("cut:", "[120;9u"),
+            ("paste:", "[200~" + text + "\u{1b}[201~"), ("undo:", "[122;9u"), ("redo:", "[122;10u")
+        ] {
+            sent.removeAll()
+            let action = NSSelectorFromString(name)
+            XCTAssertTrue(window.firstResponder?.tryToPerform(action, with: nil) == true, name)
+            XCTAssertEqual(sent, [Data(("\u{1b}" + bytes).utf8)], name)
+        }
+
+        sent.removeAll()
+        board.clearContents()
+        board.setData(Data([1, 2]), forType: .png)
+        _ = canvas.tryToPerform(#selector(NSText.paste(_:)), with: nil)
+        XCTAssertTrue(sent.isEmpty)
+        board.clearContents()
+        board.setString("unrelated", forType: .string)
+        window.makeFirstResponder(nil)
+        _ = canvas.tryToPerform(#selector(NSText.paste(_:)), with: nil)
+        _ = canvas.tryToPerform(#selector(NSText.selectAll(_:)), with: nil)
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    // [screen.select] Right-clicking an input must not move its cursor or clear its selection.
+    func testEditMenuIsAvailableInTheCanvasWithoutSendingAMousePress() throws {
+        let (canvas, engine, window) = try hiddenCanvas()
+        let board = NSPasteboard.withUniqueName()
+        defer { canvas.detach(); engine.close(); board.releaseGlobally() }
+        canvas.pasteboard = board
+        var sent = [Data]()
+        canvas.onWriteInput = { sent.append($0) }
+        let edit = try XCTUnwrap(canvas.menu(for: try mouse(.rightMouseDown, in: canvas)))
+        XCTAssertTrue(window.firstResponder === canvas)
+        XCTAssertTrue(sent.isEmpty)
+        let paste = try XCTUnwrap(edit.item(withTitle: "Paste"))
+        let select = try XCTUnwrap(edit.item(withTitle: "Select All"))
+        XCTAssertFalse(canvas.validateMenuItem(paste))
+        board.setString("keep", forType: .string)
+        XCTAssertTrue(canvas.validateMenuItem(paste))
+        XCTAssertTrue(canvas.validateMenuItem(select))
+        canvas.setMarkedText("か", selectedRange: NSRange(location: 1, length: 0),
+                             replacementRange: NSRange(location: NSNotFound, length: 0))
+        for item in [paste, select] {
+            XCTAssertFalse(canvas.validateMenuItem(item))
+            _ = canvas.tryToPerform(try XCTUnwrap(item.action), with: item)
+        }
+        XCTAssertTrue(canvas.hasMarkedText())
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    // [screen.select] Adding menu actions must not apply a Command key twice.
+    func testEditActionsDeliveredDirectlyToTheFirstResponder() throws {
+        let (canvas, engine, window) = try hiddenCanvas()
+        let original = NSApp.mainMenu
+        defer { NSApp.mainMenu = original }
+        NSApp.mainMenu = VaporMainMenu(delegate: VaporAppDelegate()).main
+        let board = NSPasteboard.withUniqueName()
+        defer { canvas.detach(); engine.close(); board.releaseGlobally() }
+        canvas.pasteboard = board
+        board.setString("New draft", forType: .string)
+        window.makeFirstResponder(canvas)
+        var sent = [String]()
+        canvas.onWriteInput = { sent.append(String(decoding: $0, as: UTF8.self)) }
+        canvas.keyDown(with: try key("a", code: 0x00, in: canvas))
+        canvas.keyDown(with: try key("v", code: 0x09, in: canvas))
+        XCTAssertEqual(sent, ["\u{1b}[97;9u", "New draft"])
+    }
+
+    // The program edits its text with these keys.
     func testCommandEditingKeysReachTheProgram() throws {
         let (canvas, engine, window) = try hiddenCanvas()
         defer { canvas.detach(); engine.close() }
@@ -592,12 +720,44 @@ final class DesktopTests: XCTestCase {
         terminal.mouseDragged(with: try mouse(.leftMouseDragged, in: terminal, first + 5, CGFloat(row)))
         terminal.mouseUp(with: try mouse(.leftMouseUp, in: terminal, first + 5, CGFloat(row)))
         awaitText("6 letters", in: engine)
-        XCTAssertTrue(terminal.performKeyEquivalent(with: try key("c", code: 0x08, in: terminal)))
+        XCTAssertTrue(compact.performKeyEquivalent(with: try key("c", code: 0x08, in: terminal)))
         let deadline = Date().addingTimeInterval(5)
         while pasteboard.string(forType: .string) == nil, Date() < deadline {
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
         XCTAssertEqual(pasteboard.string(forType: .string), "upload")
+
+        // Paste over the selection, then continue editing the same draft in the full window.
+        pasteboard.clearContents()
+        pasteboard.setString("export", forType: .string)
+        XCTAssertTrue(compact.performKeyEquivalent(with: try key("v", code: 0x09, in: terminal)))
+        awaitText("Review the export test", in: engine)
+        host.showWindow()
+        let desktop = try XCTUnwrap(host.window)
+        XCTAssertTrue(desktop.firstResponder === terminal)
+        XCTAssertTrue(desktop.performKeyEquivalent(with: try key("a", code: 0x00, in: terminal)))
+        pasteboard.clearContents()
+        pasteboard.setString("Proofread café\nCheck the index", forType: .string)
+        XCTAssertTrue(terminal.tryToPerform(#selector(NSText.paste(_:)), with: nil))
+        awaitText("Proofread café", in: engine)
+        awaitText("Check the index", in: engine)
+        XCTAssertFalse(engine.plainTextLines().contains { $0.contains("Review the export test") })
+
+        // Select the last word with Shift+Left. Opening the menu must preserve that range.
+        for _ in 0..<5 {
+            terminal.keyDown(with: try key("\u{f702}", code: 0x7b, in: terminal, modifiers: [.function, .numericPad, .shift]))
+        }
+        awaitText("5 letters", in: engine)
+        pasteboard.clearContents()
+        pasteboard.setString("guide", forType: .string)
+        for (command, expected) in [("Paste", "Check the guide"), ("Undo", "Check the index"), ("Redo", "Check the guide")] {
+            let menu = try XCTUnwrap(terminal.menu(for: try mouse(.rightMouseDown, in: terminal)))
+            let item = try XCTUnwrap(menu.item(withTitle: command))
+            XCTAssertTrue(terminal.validateMenuItem(item))
+            XCTAssertTrue(terminal.tryToPerform(try XCTUnwrap(item.action), with: item))
+            awaitText(expected, in: engine)
+        }
+        XCTAssertTrue(owner.engine === engine)
     }
 
     // [screen.select] [screen.tap] Words to read, a double click, and a button that is slid off.
@@ -1018,7 +1178,9 @@ final class DesktopTests: XCTestCase {
         let host = VaporPresentation(screen: owner, presentPopover: { panel in
             if !unavailable { compact.contentView = panel.contentViewController?.view }
         }, presentWindow: { window in XCTAssertFalse(window.isVisible) })
+        XCTAssertFalse(host.hasShownScreen)
         host.showPopover()
+        XCTAssertTrue(host.hasShownScreen)
         let original = try XCTUnwrap(host.popover)
         let terminal = owner.terminalView
         let engine = try XCTUnwrap(owner.engine)
@@ -1120,6 +1282,7 @@ final class DesktopTests: XCTestCase {
         let idle = try XCTUnwrap(owner.idleTeardownWorkItem)
         idle.perform()
         XCTAssertFalse(owner.isTerminalRunning)
+        XCTAssertTrue(host.hasShownScreen, "Reopening after idle must not repeat setup")
         host.showWindow()
         XCTAssertTrue(owner.isTerminalRunning)
         host.close()

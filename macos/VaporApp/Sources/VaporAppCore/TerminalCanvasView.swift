@@ -65,7 +65,7 @@ final class TerminalRedraw {
 ///
 /// Renders 24-bit color, bold/italic/faint/underline/strikethrough styles, Kitty graphics
 /// placements across all three z-layers, cursor shapes, mouse tracking, and IME keyboard input.
-public final class TerminalCanvasView: NSView, NSTextInputClient {
+public final class TerminalCanvasView: NSView, NSTextInputClient, NSMenuItemValidation {
     public struct CellMetrics: Equatable {
         public let widthPt: CGFloat
         public let rawAdvancePt: CGFloat
@@ -110,7 +110,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
     private var trackingArea: NSTrackingArea?
 
     private var scrollAccumulatorY: CGFloat = 0
-    private var pressedMouseButtons: Set<Int> = []
     private var drawnFrame: UInt64?
     /// The latest event of a left press, set until the program has the release.
     private var drag: NSEvent?
@@ -770,9 +769,9 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     /// The program holds the text, so it gets the Command keys that select, copy, and edit it.
     private func sendEditingKey(_ event: NSEvent, mods: NSEvent.ModifierFlags) -> Bool {
-        guard let engine, !hasMarkedText(), mods == .command || mods == [.command, .shift] else { return false }
+        guard mods == .command || mods == [.command, .shift] else { return false }
         let key = macOSKeyCodeToGhosttyKey(event.keyCode)
-        var letter: UInt32 = 0
+        var letter: Unicode.Scalar?
         switch key {
         case GHOSTTY_KEY_ARROW_UP, GHOSTTY_KEY_ARROW_DOWN, GHOSTTY_KEY_ARROW_LEFT, GHOSTTY_KEY_ARROW_RIGHT:
             break
@@ -781,22 +780,44 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         default:
             let typed = event.characters?.lowercased() ?? ""
             guard typed == "z" || (mods == .command && ["a", "c", "x"].contains(typed)) else { return false }
-            letter = typed.unicodeScalars.first?.value ?? 0
+            letter = typed.unicodeScalars.first
         }
+        return sendEdit(key, letter, mods: mods, repeated: event.isARepeat)
+    }
+
+    private var canEdit: Bool {
+        window?.firstResponder === self && engine != nil && !hasMarkedText()
+    }
+
+    @discardableResult
+    private func sendEdit(_ key: GhosttyKey, _ letter: Unicode.Scalar?,
+                          mods: NSEvent.ModifierFlags = .command, repeated: Bool = false) -> Bool {
+        guard canEdit, let engine else { return false }
         // `mods` has no Caps Lock, which would make each of these another key to the program.
         let bytes = engine.encodeKey(
-            action: event.isARepeat ? GHOSTTY_KEY_ACTION_REPEAT : GHOSTTY_KEY_ACTION_PRESS,
+            action: repeated ? GHOSTTY_KEY_ACTION_REPEAT : GHOSTTY_KEY_ACTION_PRESS,
             key: key,
             mods: ghosttyModsFrom(mods),
-            unshiftedCodepoint: letter
+            unshiftedCodepoint: letter?.value ?? 0
         )
         guard !bytes.isEmpty else { return false }
         onWriteInput?(bytes)
         return true
     }
 
+    @objc func undo(_ sender: Any?) { sendEdit(GHOSTTY_KEY_Z, "z") }
+    @objc func redo(_ sender: Any?) { sendEdit(GHOSTTY_KEY_Z, "z", mods: [.command, .shift]) }
+    @objc func cut(_ sender: Any?) { sendEdit(GHOSTTY_KEY_X, "x") }
+    @objc func copy(_ sender: Any?) { sendEdit(GHOSTTY_KEY_C, "c") }
+    @objc func paste(_ sender: Any?) { pasteFromClipboard() }
+    public override func selectAll(_ sender: Any?) { sendEdit(GHOSTTY_KEY_A, "a") }
+
+    public func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        canEdit && (item.action != #selector(paste(_:)) || pasteboard.availableType(from: [.string]) != nil)
+    }
+
     public func pasteFromClipboard() {
-        guard let text = pasteboard.string(forType: .string), !text.isEmpty,
+        guard canEdit, let text = pasteboard.string(forType: .string), !text.isEmpty,
               let encoded = engine?.encodePaste(text), !encoded.isEmpty
         else {
             return
@@ -1016,7 +1037,6 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
 
     private func resetPointer() {
         drawnFrame = nil
-        pressedMouseButtons.removeAll()
         scrollAccumulatorY = 0
     }
 
@@ -1096,15 +1116,10 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
         sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_MOTION, button: nil)
     }
 
-    public override func rightMouseDown(with event: NSEvent) {
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        // Opening the menu must leave the program's selection in place.
         window?.makeFirstResponder(self)
-        pressedMouseButtons.insert(1)
-        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_PRESS, button: GHOSTTY_MOUSE_BUTTON_RIGHT)
-    }
-
-    public override func rightMouseUp(with event: NSEvent) {
-        pressedMouseButtons.remove(1)
-        sendMouseEvent(event, action: GHOSTTY_MOUSE_ACTION_RELEASE, button: GHOSTTY_MOUSE_BUTTON_RIGHT)
+        return VaporMainMenu.edit()
     }
 
     public override func scrollWheel(with event: NSEvent) {
@@ -1138,7 +1153,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
                     mods: mods,
                     positionPx: posPx,
                     paddingPx: padPx,
-                    anyButtonPressed: !pressedMouseButtons.isEmpty
+                    anyButtonPressed: drag != nil
                 )
             )
         }
@@ -1157,7 +1172,7 @@ public final class TerminalCanvasView: NSView, NSTextInputClient {
             mods: ghosttyModsFrom(event.modifierFlags),
             positionPx: posPx,
             paddingPx: padPx,
-            anyButtonPressed: drag != nil || !pressedMouseButtons.isEmpty
+            anyButtonPressed: drag != nil
         )
         if !bytes.isEmpty {
             onWriteInput?(bytes)

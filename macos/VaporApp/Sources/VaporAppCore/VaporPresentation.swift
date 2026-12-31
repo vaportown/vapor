@@ -3,6 +3,16 @@
 
 import AppKit
 
+extension NSWindow {
+    /// Login and update launches stay in the menu bar until the person opens a window.
+    func presentVaporWindow() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        NSApp.activate()
+        if isMiniaturized { deminiaturize(nil) }
+        makeKeyAndOrderFront(nil)
+    }
+}
+
 /// Each host has its own identity. A late dismissal can only close the host it came from.
 @MainActor
 final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
@@ -10,16 +20,14 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
     private let presentPopover: @MainActor (NSPopover) -> Void
     private let presentWindow: @MainActor (NSWindow) -> Void
     private var savedFrame: NSRect?
+    private(set) var hasShownScreen = false
     private(set) var popover: NSPopover?
     private(set) var window: NSWindow?
 
     init(
         screen: VaporPopoverController,
         presentPopover: @escaping @MainActor (NSPopover) -> Void,
-        presentWindow: @escaping @MainActor (NSWindow) -> Void = { window in
-            NSApp.activate()
-            window.makeKeyAndOrderFront(nil)
-        }
+        presentWindow: @escaping @MainActor (NSWindow) -> Void = { $0.presentVaporWindow() }
     ) {
         self.screen = screen
         self.presentPopover = presentPopover
@@ -115,6 +123,7 @@ final class VaporPresentation: NSObject, NSPopoverDelegate, NSWindowDelegate {
     }
 
     private func attach(to container: NSView, desktop: NSWindow?) {
+        hasShownScreen = true
         // A transfer keeps focus in Vapor. Do not send a terminal blur and focus pair.
         screen.terminalView.movingBetweenHosts = screen.view.window != nil
         defer { screen.terminalView.movingBetweenHosts = false }

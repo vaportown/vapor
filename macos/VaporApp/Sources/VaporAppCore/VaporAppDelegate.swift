@@ -11,15 +11,15 @@ enum VaporLaunch {
     case menuBar, window, rex
 
     init(arguments: [String]) {
-        if arguments.contains("--menu-bar-only") {
-            self = .menuBar
-        } else {
-            self = arguments.contains("--window") ? .window : .rex
-        }
+        self = arguments.contains("--menu-bar-only") ? .menuBar : .window
     }
 
-    func isInteractive(login: Bool, afterUpdate: Bool) -> Bool {
-        self != .menuBar && !login && !afterUpdate
+    func atLaunch(login: Bool, afterUpdate: Bool) -> VaporLaunch {
+        login || afterUpdate ? .menuBar : self
+    }
+
+    var activationPolicy: NSApplication.ActivationPolicy {
+        self == .menuBar ? .accessory : .regular
     }
 
     // Accept a single presentation request. Never forward URL data to the terminal.
@@ -42,7 +42,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
     private var feedWatcher: HomeFeedWatcher?
     private var deferredFeed: (HomeFeedState, DaemonConnectionState)?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
-    private var launch: VaporLaunch
+    private(set) var launch: VaporLaunch
     private var updates: SPUStandardUpdaterController?
     private let pendingUpdate = IdleUpdate()
     private var updateTimer: Timer?
@@ -52,8 +52,13 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
     }
     private let bundled = FileManager.default.isExecutableFile(atPath: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/vapord").path)
 
-    public convenience init(openRexOnLaunch: Bool = true) {
-        self.init(arguments: openRexOnLaunch ? [] : ["--menu-bar-only"])
+    public override convenience init() {
+        self.init(arguments: [])
+    }
+
+    public convenience init(openRexOnLaunch: Bool) {
+        self.init(arguments: [])
+        launch = openRexOnLaunch ? .rex : .menuBar
     }
 
     public init(arguments: [String]) {
@@ -62,17 +67,22 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
     }
 
     public func application(_ application: NSApplication, open urls: [URL]) {
-        let show = VaporLaunch.opensWindow(urls)
-        if statusBarController != nil {
-            if show { showScreen(.window) }
-        } else {
-            // Launch Services can send the opening event before didFinishLaunching.
-            launch = show ? .window : .menuBar
+        if VaporLaunch.opensWindow(urls) {
+            showVaporWindow(nil)
+        } else if statusBarController == nil {
+            launch = .menuBar
         }
     }
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        // Capture the launch event before any alert or asynchronous consent check.
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
+        launch = launch.atLaunch(login: launchedAsLoginItem(), afterUpdate: pendingUpdate.consumeRelaunch(build: build))
+        let interactive = launch != .menuBar
+        NSApp.setActivationPolicy(launch.activationPolicy)
+        let menus = VaporMainMenu(delegate: self)
+        NSApp.mainMenu = menus.main
+        NSApp.windowsMenu = menus.window
 
         // A LaunchAgent must never point into a disk image or App Translocation.
         if bundled, Self.temporaryLocation(Bundle.main.bundleURL) {
@@ -85,23 +95,18 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
             NSApp.terminate(nil)
             return
         }
-        // Read the Apple event while handling launch, before the asynchronous consent check.
-        let login = launchedAsLoginItem()
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        let afterUpdate = pendingUpdate.consumeRelaunch(build: build)
-        let interactive = launch.isInteractive(login: login, afterUpdate: afterUpdate)
         guard bundled else {
-            finishLaunch(interactive: interactive)
+            finishLaunch()
             return
         }
         Task {
             await telemetry.start(interactive: interactive)
             telemetry.record(.launch)
-            finishLaunch(interactive: interactive)
+            finishLaunch()
         }
     }
 
-    private func finishLaunch(interactive: Bool) {
+    private func finishLaunch() {
         let deliverer: NotificationDelivering
         if let macDeliverer = MacUserNotificationDeliverer(onActivateTarget: { [weak self] target in
             self?.openTargetInRex(target, fallbackToPopoverOnFailure: true)
@@ -136,6 +141,7 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
         self.missionChecksController = missionChecks
 
         let statusBar = StatusBarController(daemonClient: daemonClient)
+        statusBar.onRequestWindow = { [weak self] in self?.showVaporWindow(nil) }
         statusBar.onRequestOpenInRex = { [weak self] in
             self?.openTargetInRex(nil, fallbackToPopoverOnFailure: true)
         }
@@ -182,19 +188,21 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
 
         installMemoryPressureMonitor()
 
-        switch launch {
-        case .window:
-            showScreen(.window)
-        case .rex where interactive:
-            showScreen(.rex)
-        default:
-            break
-        }
+        if launch != .menuBar { showScreen(launch) }
     }
 
     public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showScreen(.rex)
+        showVaporWindow(nil)
         return false
+    }
+
+    @objc func showVaporWindow(_ sender: Any?) {
+        // A Dock click or a URL can arrive while startup is waiting for consent.
+        guard statusBarController != nil else {
+            launch = .window
+            return
+        }
+        showScreen(.window)
     }
 
     // spec[impl update.apps.own-channel]
@@ -208,11 +216,18 @@ public final class VaporAppDelegate: NSObject, NSApplicationDelegate, SPUUpdater
             (try? url.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
     }
 
-    private func showScreen(_ requested: VaporLaunch) {
+    private var needsSetup: Bool {
+        guard bundled else { return false }
+        if setup.inProgress { return true }
+        // Choosing Later lasts until quit, even if the person closes the window.
+        if statusBarController?.hasShownScreen == true { return false }
         let plist = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/town.vapor.vapord.plist")
-        if bundled && (setup.busy || RexInstaller.installedURL() == nil ||
-            !FileManager.default.fileExists(atPath: plist.path)) {
+        return RexInstaller.installedURL() == nil || !FileManager.default.fileExists(atPath: plist.path)
+    }
+
+    private func showScreen(_ requested: VaporLaunch) {
+        if needsSetup {
             setup.show()
         } else if requested == .window {
             statusBarController?.showWindow()

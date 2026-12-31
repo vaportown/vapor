@@ -9,7 +9,9 @@ import Foundation
 public final class StatusBarController: NSObject {
     private let statusItem: NSStatusItem
     private let presentation: VaporPresentation
+    private let clickHelp = "Click to open the window. Option-click for the small view. Right-click for options."
     public let popoverController: VaporPopoverController
+    var onRequestWindow: (() -> Void)?
 
     public var onRequestOpenInRex: (() -> Void)? {
         didSet { popoverController.onRequestOpenInRex = onRequestOpenInRex }
@@ -48,6 +50,7 @@ public final class StatusBarController: NSObject {
     }
 
     var isScreenInFront: Bool { presentation.isFrontmost }
+    var hasShownScreen: Bool { presentation.hasShownScreen }
 
     private func configureStatusButton() {
         guard let button = statusItem.button else { return }
@@ -57,6 +60,7 @@ public final class StatusBarController: NSObject {
         button.action = #selector(handleStatusItemClick(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.setAccessibilityLabel("Vapor")
+        button.setAccessibilityHelp(clickHelp)
     }
 
     public func updateBadge(_ badge: BadgeState) {
@@ -66,16 +70,18 @@ public final class StatusBarController: NSObject {
         let showDot = badge.blockingCount == 0 && badge.reviewCount > 0
         button.image = VaporIcons.menuBarTemplateImage(showAttentionDot: showDot)
 
+        let summary: String
         if badge.blockingCount > 0 {
             button.title = " \(badge.blockingCount)"
-            button.toolTip = "Vapor: \(badge.blockingCount) waiting for you"
+            summary = "Vapor: \(badge.blockingCount) waiting for you"
         } else if badge.reviewCount > 0 {
             button.title = ""
-            button.toolTip = "Vapor: \(badge.reviewCount) ready for review"
+            summary = "Vapor: \(badge.reviewCount) ready for review"
         } else {
             button.title = ""
-            button.toolTip = "Vapor"
+            summary = "Vapor"
         }
+        button.toolTip = summary + "\n" + clickHelp
     }
 
     public func showPopover() {
@@ -108,20 +114,26 @@ public final class StatusBarController: NSObject {
     }
 
     @objc private func handleStatusItemClick(_ sender: NSStatusBarButton) {
-        guard let event = NSApp.currentEvent else {
-            togglePopover()
-            return
-        }
-        let isRightClick = event.type == .rightMouseUp ||
-            (event.type == .leftMouseUp && event.modifierFlags.contains(.control))
-        if isRightClick {
+        let event = NSApp.currentEvent
+        switch Self.clickAction(type: event?.type, modifiers: event?.modifierFlags ?? []) {
+        case .options:
             closePopover()
             let menu = popoverController.buildContextMenu()
             statusItem.menu = menu
             sender.performClick(nil)
             statusItem.menu = nil
-        } else {
+        case .compact:
             togglePopover()
+        case .window:
+            if let onRequestWindow { onRequestWindow() } else { showWindow() }
         }
+    }
+
+    enum ClickAction { case window, compact, options }
+
+    static func clickAction(type: NSEvent.EventType?, modifiers: NSEvent.ModifierFlags) -> ClickAction {
+        if type == .rightMouseUp || (type == .leftMouseUp && modifiers.contains(.control)) { return .options }
+        if type == .leftMouseUp && modifiers.contains(.option) { return .compact }
+        return .window
     }
 }

@@ -41,8 +41,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
 
     func show() {
         if let panel {
-            panel.makeKeyAndOrderFront(nil)
-            NSApp.activate()
+            panel.presentVaporWindow()
             return
         }
         if let installed = locate() {
@@ -64,8 +63,7 @@ final class MacSetup: NSObject, ObservableObject, NSWindowDelegate {
             panel = window
             record(.setupShown)
         }
-        panel?.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        panel?.presentVaporWindow()
     }
 
     func start() {
