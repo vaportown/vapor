@@ -115,7 +115,12 @@ example : ∀ (s : PoolState) (req : AcquireRequest) (now : Nat) (policy : Routi
             mayServe s req reserve now own = false)) ∧
       ∀ other ∈ s.accounts, mayServe s req reserve now other = true →
         (other.provider = req.provider ↔ acc.provider = req.provider) →
-        rankLe (accountRankKey acc now) (accountRankKey other now) :=
+        let first (a : AccountEntry) :=
+          req.provider == .Antigravity && a.provider == .Antigravity && a.agyDefault &&
+            !s.leases.any (fun l => l.sessionId == req.sessionId && decide (now < l.expiresAtSecs))
+        (first other = true → first acc = true) ∧
+        (first acc = first other →
+          rankLe (accountRankKey acc now) (accountRankKey other now)) :=
   @VaporProofs.acquirePool_spec
 example : ∀ (s : PoolState) (req : AcquireRequest) (now : Nat) (policy : RoutingPolicy)
     (reserve : Bool), (acquirePool s req now policy reserve).2 = none →

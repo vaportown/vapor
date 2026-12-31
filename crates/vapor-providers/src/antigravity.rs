@@ -27,25 +27,9 @@ use vapor_proto::{
 pub fn native_owner<'a>(
     local: impl Iterator<Item = &'a AccountRecord>,
 ) -> Option<&'a AccountRecord> {
-    use vapor_proto::{EXCLUSIVE_SLOT_FACET, ExclusiveSlotMeta, ExclusiveSlotState};
-    let mut legacy = None;
-    let mut count = 0;
-    let mut owner = None;
-    for row in local.filter(|a| a.provider == ProviderKind::Antigravity) {
-        count += 1;
-        // Import can add a legacy row alongside a named active slot.
-        // Only a missing facet is legacy. A malformed facet vetoes the reading.
-        if !row.facets.contains_key(EXCLUSIVE_SLOT_FACET) {
-            legacy = Some(row);
-            continue;
-        }
-        match ExclusiveSlotMeta::from_record(row)?.state {
-            ExclusiveSlotState::Parked => {}
-            ExclusiveSlotState::Active if owner.is_none() => owner = Some(row),
-            ExclusiveSlotState::Active | ExclusiveSlotState::Switching => return None,
-        }
-    }
-    owner.or(if count == 1 { legacy } else { None })
+    vapor_core::exclusive_slot::active_member(
+        local.filter(|a| a.provider == ProviderKind::Antigravity),
+    )
 }
 
 /// An origin identifies the installation. Consult affinity only after choosing
@@ -72,7 +56,7 @@ pub fn slot_admission(
     local: bool,
     installation: impl FnOnce() -> Option<vapor_proto::HostId>,
 ) -> vapor_core::lease::SlotAdmission {
-    use vapor_core::lease::SlotAdmission::{ByPin, Owner, Unavailable};
+    use vapor_core::lease::SlotAdmission::{ByPin, Local, Owner, Unavailable};
     if req.provider != ProviderKind::Antigravity && !req.allow_cross_provider {
         return ByPin;
     }
@@ -97,6 +81,15 @@ pub fn slot_admission(
                     a.host_id.as_ref().or(a.pinned_host.as_ref()) == Some(&req.host_id)
                 }))
             };
+        if local
+            && placement_here
+            && let Some(installation) = host
+        {
+            return Local {
+                owner: candidate.map(|row| row.id.clone()),
+                installation,
+            };
+        }
         candidate.filter(|a| {
             (local && placement_here)
                 || a.pinned_host.as_ref().is_none_or(|pin| pin == &req.host_id)
@@ -863,13 +856,17 @@ impl ProviderAdapter for AntigravityAdapter {
             ("AGY_CLI_HIDE_ACCOUNT_INFO".to_string(), "true".to_string()),
         ];
 
-        Ok(SpawnSpec {
+        let mut spec = SpawnSpec {
             program: resolve_agy_bin_with(|key| std::env::var(key).ok()),
             argv,
             env,
             cwd: cwd.to_string(),
             initial_prompt_via_queue: true,
-        })
+        };
+        if account.has_agy_profile() {
+            crate::agy_profile::launch(account, &mut spec)?;
+        }
+        Ok(spec)
     }
 
     fn build_handoff(
@@ -921,6 +918,78 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: provider != ProviderKind::Antigravity,
         }
+    }
+
+    // [usage.actions]
+    #[test]
+    fn private_profiles_can_run_beside_the_native_login_only_on_their_installation() {
+        use vapor_proto::{AcquireLeaseRequest, EXCLUSIVE_SLOT_FACET, HostId, ModelTier};
+        let here = HostId("here".into());
+        let away = HostId("away".into());
+        let provider = ProviderKind::Antigravity;
+        let shared = sample_account("native", provider);
+        let mut profile = sample_account("private", provider);
+        profile.host_id = Some(here.clone());
+        profile.pinned_host = Some(here.clone());
+        profile.config_dir = Some("/profiles/private".into());
+        profile
+            .facets
+            .insert(EXCLUSIVE_SLOT_FACET.into(), json!({"state":"parked"}));
+        profile.facets.insert(
+            vapor_proto::AGY_PROFILE.into(),
+            json!({"email":"z@example.com","version":"1.6.7"}),
+        );
+        let req = AcquireLeaseRequest {
+            session_id: SessionId("new".into()),
+            host_id: HostId("local".into()),
+            provider,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: true,
+            allow_cross_provider: false,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let admitted = |row: &AccountRecord, req: &AcquireLeaseRequest, local, installation| {
+            let mut ledger = vapor_core::PoolLedger::new();
+            ledger.upsert_account(shared.clone());
+            ledger.upsert_account(row.clone());
+            let slot = slot_admission(&ledger, req, local, || installation);
+            assert!(slot.eligible(&shared, req, 100));
+            slot.eligible(row, req, 100)
+        };
+        assert_eq!(native_owner([&shared, &profile].into_iter()), Some(&shared));
+        for id in [
+            here.clone(),
+            HostId(crate::host_identity::local_hostname()),
+            req.host_id.clone(),
+        ] {
+            let local = AcquireLeaseRequest {
+                host_id: id,
+                ..req.clone()
+            };
+            assert!(admitted(&profile, &local, true, Some(here.clone())));
+        }
+        assert!(!admitted(&profile, &req, true, None));
+        assert!(!admitted(&profile, &req, false, Some(here.clone())));
+        let foreign = AcquireLeaseRequest {
+            host_id: away.clone(),
+            ..req.clone()
+        };
+        assert!(!admitted(&profile, &foreign, true, Some(here.clone())));
+        for bad in [None, Some(away)] {
+            let mut changed = profile.clone();
+            changed.host_id = bad.clone();
+            assert!(!admitted(&changed, &req, true, Some(here.clone())));
+            changed = profile.clone();
+            changed.pinned_host = bad;
+            assert!(!admitted(&changed, &req, true, Some(here.clone())));
+        }
+        profile
+            .facets
+            .insert(vapor_proto::AGY_PROFILE.into(), json!(null));
+        assert_eq!(native_owner([&shared, &profile].into_iter()), Some(&shared));
+        assert!(!admitted(&profile, &req, true, Some(here)));
     }
 
     #[test]
