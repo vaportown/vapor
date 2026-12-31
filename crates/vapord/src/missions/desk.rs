@@ -1551,7 +1551,9 @@ impl Desk {
             let result = source
                 .as_ref()
                 .ok_or(git::Keep::Unverified)
-                .and_then(|source| git::tidy(folder, &kept, source));
+                .and_then(|source| {
+                    git::tidy_if_idle(folder, &kept, source, || self.copy_is_idle(&kept.at))
+                });
             let Err(why) = result else { continue };
             let mut key = format!("kept/{}/{}", kept.worker, session.unwrap_or_default());
             let reason = match (why, source) {
@@ -1580,6 +1582,28 @@ impl Desk {
             };
             let _ = db.add_to_mission(&kept.mission, &entry, now);
         }
+    }
+
+    /// A session can enter the checkout through a link. Resolve its folder
+    /// outside the task table lock, and leave the copy alone on a failed read.
+    fn copy_is_idle(&self, at: &Path) -> bool {
+        let Ok(root) = at.canonicalize() else {
+            return false;
+        };
+        let active = self.state.with_tasks(|tasks| {
+            tasks
+                .records()
+                .filter(|t| !matches!(t.state, TaskState::Exited | TaskState::Failed))
+                .map(|t| PathBuf::from(&t.cwd))
+                .collect::<HashSet<_>>()
+        });
+        active.is_some_and(|folders| {
+            folders.iter().all(|folder| {
+                folder.is_absolute()
+                    && !folder.starts_with(at)
+                    && folder.canonicalize().is_ok_and(|p| !p.starts_with(&root))
+            })
+        })
     }
 
     /// The manager forgets older ended workers. Recover the original session

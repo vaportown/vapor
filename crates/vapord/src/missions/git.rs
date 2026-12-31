@@ -207,7 +207,12 @@ fn merged_locally(folder: &Path, tip: &str) -> bool {
 }
 
 /// Identical files on another branch can hide unmerged history.
-pub(super) fn tidy(folder: &Path, kept: &Kept, source: &Merge) -> Result<(), Keep> {
+pub(super) fn tidy_if_idle(
+    folder: &Path,
+    kept: &Kept,
+    source: &Merge,
+    idle: impl Fn() -> bool,
+) -> Result<(), Keep> {
     let at = &kept.at;
     let place = at.to_str().ok_or(Keep::Unverified)?;
     let name = format!("refs/heads/{}", branch(&kept.mission, &kept.worker));
@@ -224,7 +229,7 @@ pub(super) fn tidy(folder: &Path, kept: &Kept, source: &Merge) -> Result<(), Kee
                 Merge::GitHub(head) => head == tip,
             }
     };
-    if !on_tip() || !unlocked(folder, at) {
+    if !on_tip() || !unlocked(folder, at) || !idle() {
         return Err(Keep::Unverified);
     }
     clean(at)?;
@@ -233,7 +238,7 @@ pub(super) fn tidy(folder: &Path, kept: &Kept, source: &Merge) -> Result<(), Kee
         return Err(Keep::Unverified);
     }
     let after = listing(at, STATUS).ok_or(Keep::Unverified)?;
-    if !after.is_empty() {
+    if !after.is_empty() || !idle() {
         return Err(Keep::Unverified);
     }
     git(folder, &["worktree", "remove", place], CHECKOUT).map_err(|_| Keep::Unverified)?;
@@ -566,6 +571,10 @@ mod tests {
         copy_with_check(state, folder, mission, worker, |_, _| Ok(()))
     }
 
+    fn tidy(folder: &Path, kept: &Kept, source: &Merge) -> Result<(), Keep> {
+        tidy_if_idle(folder, kept, source, || true)
+    }
+
     // [shepherd.disk]
     #[test]
     #[ignore = "waits for Git subprocesses (scripts/long-tests.sh)"]
@@ -727,6 +736,10 @@ mod tests {
         commit(&app, "Keep working");
         // A watch for a different commit still blocks cleanup.
         tidy(&app, its, &Merge::GitHub(base)).unwrap_err();
+        // Another session enters after the cache check.
+        let idle = std::cell::Cell::new(true);
+        tidy_if_idle(&app, its, &Merge::Local, || idle.replace(false)).unwrap_err();
+        assert!(!idle.get());
         assert!(worker.folder.exists());
         tidy(&app, its, &Merge::Local).unwrap();
         assert!(!worker.folder.exists());

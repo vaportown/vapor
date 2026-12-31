@@ -4169,6 +4169,20 @@ fn tidy_rechecks_a_merged_copy_after_the_manager_forgets_the_worker() {
     bed.desk.tidy(bed.now());
     assert!(copy.exists(), "several possible sessions");
     assert!(state.hold_tasks().remove(&format!("{session}-2")));
+    let alias = bed.home.path().join("alias");
+    std::os::unix::fs::symlink(&copy, &alias).unwrap();
+    let mut visitor = task.clone();
+    visitor.id = "visitor".into();
+    visitor.facets.clear();
+    visitor.cwd = alias.to_string_lossy().into();
+    visitor.state = TaskState::Working;
+    bed.stand
+        .tokio
+        .block_on(state.add_session(visitor))
+        .unwrap();
+    bed.desk.tidy(bed.now());
+    assert!(copy.exists(), "another session uses a link to the checkout");
+    bed.stand.change("visitor", |t| t.state = TaskState::Exited);
     let output = copy.join(".test");
     std::fs::create_dir(&output).unwrap();
     let report = output.join("only-report");
