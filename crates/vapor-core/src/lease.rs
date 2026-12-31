@@ -13,7 +13,7 @@ use vapor_proto::{
 
 use crate::contracts::{Renewal, RoutingPolicy};
 use crate::ranking::{
-    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, admits, kept_apart,
+    LIMIT_SEEN, METER_LIMIT, account_limit, account_limit_until, admits, kept_apart_where,
     leaves_reserve, lifts_at, operator_hold, rank_key, timed_hold,
 };
 
@@ -140,29 +140,50 @@ pub enum SlotAdmission {
     ByPin,
     Unavailable,
     Owner(AccountId),
+    /// The local listener verified the requested host. Its private profiles
+    /// can run even when nobody owns the shared login.
+    Local {
+        owner: Option<AccountId>,
+        installation: vapor_proto::HostId,
+    },
 }
 
 impl SlotAdmission {
+    /// Older wrappers always launch Antigravity on the shared login. Only a
+    /// resolved owner can serve one, including when it reopens a session.
+    #[must_use]
+    pub fn without_profiles(self) -> Self {
+        match self {
+            Self::Owner(id)
+            | Self::Local {
+                owner: Some(id), ..
+            } => Self::Owner(id),
+            _ => Self::Unavailable,
+        }
+    }
+
     /// A meter refresh can lift a limit, but cannot grant a different host's login.
     pub fn eligible(&self, acc: &AccountRecord, req: &AcquireLeaseRequest, now_secs: u64) -> bool {
         acc.readiness == AccountReadiness::Ready
             && !account_limit(acc, now_secs)
-            && self.admits(acc, req)
+            && self.admits(acc, req, req.has_queued_images)
     }
 
     /// Whether `acc` could run the session if it had room.
-    fn admits(&self, acc: &AccountRecord, req: &AcquireLeaseRequest) -> bool {
-        let host = match (self, acc.provider) {
-            (SlotAdmission::Unavailable, vapor_proto::ProviderKind::Antigravity) => return false,
-            (SlotAdmission::Owner(owner), vapor_proto::ProviderKind::Antigravity) => {
-                if owner != &acc.id {
-                    return false;
-                }
+    fn admits(&self, acc: &AccountRecord, req: &AcquireLeaseRequest, images: bool) -> bool {
+        let host = match self {
+            _ if acc.provider != vapor_proto::ProviderKind::Antigravity => &req.host_id,
+            Self::ByPin => &req.host_id,
+            Self::Local { installation, .. } if acc.has_agy_profile() => installation,
+            Self::Owner(owner)
+            | Self::Local {
+                owner: Some(owner), ..
+            } if owner == &acc.id && !acc.has_agy_profile() => {
                 acc.pinned_host.as_ref().unwrap_or(&req.host_id)
             }
-            _ => &req.host_id,
+            _ => return false,
         };
-        admits(acc, host, &req.exclude_accounts, req.has_queued_images)
+        admits(acc, host, &req.exclude_accounts, images)
     }
 }
 
@@ -655,9 +676,9 @@ impl PoolLedger {
         self.acquire_with_selection(req, now_secs, policy, LeaseSelection::default())
     }
 
-    /// Leases the account that resets soonest among those that can run the session. Another
-    /// provider's account is used only when the request allows it and this provider has none.
-    /// The lease keeps the tier that the session asked for.
+    /// A new Antigravity session prefers its eligible default. Within each group the account
+    /// that resets soonest goes first. Another provider's account is used only when the
+    /// request allows it and this provider has none. The lease keeps the requested tier.
     pub fn acquire_with_selection(
         &mut self,
         req: &AcquireLeaseRequest,
@@ -667,8 +688,9 @@ impl PoolLedger {
     ) -> Option<Lease> {
         let other_providers = policy.allow_cross_provider && req.allow_cross_provider;
         self.expire_limits(now_secs);
+        let starting_agy = self.starting_agy(req, now_secs);
         let chosen = {
-            let kept_apart = self.kept_apart(req, now_secs);
+            let kept_apart = self.kept_apart_for_slot(req, now_secs, selection.slot);
             self.accounts()
                 .filter(|acc| acc.provider == req.provider || other_providers)
                 .filter(|acc| selection.slot.eligible(acc, req, now_secs) && !kept_apart(acc))
@@ -677,11 +699,28 @@ impl PoolLedger {
                         .reserve
                         .is_none_or(|holders| leaves_reserve(acc, holders, now_secs))
                 })
-                .min_by_key(|acc| (acc.provider != req.provider, rank_key(acc, now_secs)))?
+                .min_by_key(|acc| {
+                    (
+                        acc.provider != req.provider,
+                        starting_agy && !acc.agy_default(),
+                        rank_key(acc, now_secs),
+                    )
+                })?
                 .id
                 .clone()
         };
         self.grant(req, chosen, now_secs)
+    }
+
+    fn session_lease(&self, req: &AcquireLeaseRequest, now_secs: u64) -> Option<&Lease> {
+        self.leases()
+            .find(|lease| lease.session_id == req.session_id && lease.expires_at_secs > now_secs)
+    }
+
+    /// Only a new Antigravity session can inherit the default.
+    pub fn starting_agy(&self, req: &AcquireLeaseRequest, now_secs: u64) -> bool {
+        req.provider == vapor_proto::ProviderKind::Antigravity
+            && self.session_lease(req, now_secs).is_none()
     }
 
     /// Whether the person keeps a login apart from the session that asks. Its live lease says
@@ -692,12 +731,22 @@ impl PoolLedger {
         req: &AcquireLeaseRequest,
         now_secs: u64,
     ) -> impl Fn(&AccountRecord) -> bool + use<'_> {
-        let mut leases = self.leases.values();
-        let own = leases
-            .find(|lease| lease.session_id == req.session_id && lease.expires_at_secs > now_secs)
+        self.kept_apart_for_slot(req, now_secs, &SlotAdmission::ByPin)
+    }
+
+    /// Resolve local host aliases before deciding that a separate login is the only choice.
+    pub fn kept_apart_for_slot(
+        &self,
+        req: &AcquireLeaseRequest,
+        now_secs: u64,
+        slot: &SlotAdmission,
+    ) -> impl Fn(&AccountRecord) -> bool + use<'_> {
+        let own = self
+            .session_lease(req, now_secs)
             .and_then(|lease| self.get_account(&lease.account_id));
-        let (host, exclude) = (&req.host_id, &req.exclude_accounts);
-        kept_apart(self.accounts(), own, req.provider, host, exclude)
+        kept_apart_where(self.accounts(), own, req.provider, &|login| {
+            slot.admits(login, req, false)
+        })
     }
 
     /// Leases a login of the request's own client although it has no room, the one that gets
@@ -710,9 +759,11 @@ impl PoolLedger {
     ) -> Option<Lease> {
         self.expire_limits(now_secs);
         let (_, first) = {
-            let kept_apart = self.kept_apart(req, now_secs);
+            let kept_apart = self.kept_apart_for_slot(req, now_secs, slot);
             self.accounts()
-                .filter(|acc| acc.provider == req.provider && slot.admits(acc, req))
+                .filter(|acc| {
+                    acc.provider == req.provider && slot.admits(acc, req, req.has_queued_images)
+                })
                 .filter(|acc| !operator_hold(&acc.readiness) && !kept_apart(acc))
                 .filter_map(|acc| {
                     let refused = match acc.readiness {
@@ -944,6 +995,178 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    fn private_agy(host: &HostId) -> AccountRecord {
+        let mut private = make_account("z", ProviderKind::Antigravity);
+        private.host_id = Some(host.clone());
+        private.pinned_host = private.host_id.clone();
+        private.config_dir = Some("/profiles/z".into());
+        private.facets.insert(
+            vapor_proto::AGY_PROFILE.into(),
+            serde_json::json!({"email":"z@example.com","version":"1.6.7"}),
+        );
+        private
+    }
+
+    // [usage.actions]
+    #[test]
+    fn private_profiles_honor_the_default_only_for_eligible_starts() {
+        use ProviderKind::Antigravity;
+        let mut req = make_req("new", Antigravity, ModelTier::Standard);
+        let shared = make_account("a", Antigravity);
+        let mut private = private_agy(&req.host_id);
+        private
+            .facets
+            .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(shared.clone());
+        ledger.upsert_account(private.clone());
+        let local = SlotAdmission::Local {
+            owner: Some(shared.id.clone()),
+            installation: req.host_id.clone(),
+        };
+        let alias = AcquireLeaseRequest {
+            host_id: HostId("local".into()),
+            ..req.clone()
+        };
+        assert!(local.eligible(&private, &alias, 100));
+        assert!(local.eligible(&shared, &alias, 100));
+        assert!(!SlotAdmission::ByPin.eligible(&private, &alias, 100));
+        let alone = SlotAdmission::Local {
+            owner: None,
+            installation: req.host_id.clone(),
+        };
+        assert!(alone.eligible(&private, &alias, 100));
+        assert!(!alone.eligible(&shared, &alias, 100));
+        assert!(!SlotAdmission::Owner(private.id.clone()).eligible(&private, &req, 100));
+        let policy = RoutingPolicy::default();
+        let take = |pool: &mut PoolLedger, req: &AcquireLeaseRequest| {
+            pool.acquire(req, 100, &policy).map(|l| l.account_id)
+        };
+        assert_eq!(take(&mut ledger, &req), Some(private.id.clone()));
+        req.session_id = SessionId("named".into());
+        req.exclude_accounts.push(private.id.clone());
+        assert_eq!(take(&mut ledger, &req), Some(shared.id.clone()));
+        req.exclude_accounts.clear();
+        // Renewing the placement of that session doesn't apply the new-session preference.
+        assert_eq!(take(&mut ledger, &req), Some(shared.id.clone()));
+        req.session_id = SessionId("fallback".into());
+        private.readiness = AccountReadiness::Limited {
+            reason: METER_LIMIT.into(),
+            resets_at_secs: Some(150),
+        };
+        ledger.upsert_account(private.clone());
+        assert_eq!(take(&mut ledger, &req), Some(shared.id.clone()));
+        private.readiness = AccountReadiness::Ready;
+        private
+            .facets
+            .insert(vapor_proto::AGY_PROFILE.into(), serde_json::Value::Null);
+        ledger.upsert_account(private);
+        req.exclude_accounts.push(shared.id);
+        assert!(take(&mut ledger, &req).is_none());
+        assert!(
+            ledger
+                .acquire_at_limit(&req, 100, &SlotAdmission::ByPin)
+                .is_none()
+        );
+        ledger.verify_invariants().unwrap();
+    }
+
+    // [usage.actions]
+    #[test]
+    fn private_profiles_count_as_choices_when_a_host_alias_opens_a_session() {
+        let provider = ProviderKind::Antigravity;
+        let mut req = make_req("new", provider, ModelTier::Standard);
+        let installation = HostId("installation".into());
+        req.host_id = HostId("local".into());
+        let private = private_agy(&installation);
+        let mut shared = make_account("a", provider);
+        shared.set_sharing(vapor_proto::Sharing::Separate);
+        shared
+            .facets
+            .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(private.clone());
+        ledger.upsert_account(shared.clone());
+        let local = SlotAdmission::Local {
+            owner: Some(shared.id.clone()),
+            installation,
+        };
+        assert!(!ledger.kept_apart(&req, 100)(&shared));
+        assert!(ledger.kept_apart_for_slot(&req, 100, &local)(&shared));
+        let take = |pool: &mut PoolLedger, req: &AcquireLeaseRequest| {
+            pool.acquire_with_selection(
+                req,
+                100,
+                &RoutingPolicy::default(),
+                LeaseSelection {
+                    slot: &local,
+                    reserve: None,
+                },
+            )
+            .map(|l| l.account_id)
+        };
+        assert_eq!(take(&mut ledger, &req), Some(private.id.clone()));
+        req.session_id = SessionId("at-limit".into());
+        assert_eq!(
+            ledger
+                .acquire_at_limit(&req, 100, &local)
+                .unwrap()
+                .account_id,
+            private.id
+        );
+        req.session_id = SessionId("named".into());
+        req.exclude_accounts.push(private.id);
+        assert_eq!(take(&mut ledger, &req), Some(shared.id));
+    }
+
+    // [usage.actions]
+    #[test]
+    fn private_profiles_never_reach_a_wrapper_that_uses_only_the_shared_login() {
+        use ProviderKind::Antigravity;
+        let mut req = make_req("open", Antigravity, ModelTier::Standard);
+        let shared = make_account("native", Antigravity);
+        let private = private_agy(&req.host_id);
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(private.clone());
+        ledger.upsert_account(shared.clone());
+        let policy = RoutingPolicy::default();
+        req.exclude_accounts.push(shared.id.clone());
+        let old = SlotAdmission::Local {
+            owner: Some(shared.id.clone()),
+            installation: req.host_id.clone(),
+        }
+        .without_profiles();
+        let owned = ledger.acquire(&req, 100, &policy).unwrap();
+        let selection = LeaseSelection {
+            slot: &old,
+            reserve: None,
+        };
+        assert!(
+            ledger
+                .acquire_with_selection(&req, 101, &policy, selection)
+                .is_none()
+        );
+        assert!(ledger.acquire_at_limit(&req, 101, &old).is_none());
+        assert_eq!(ledger.leases().collect::<Vec<_>>(), vec![&owned]);
+        assert!(
+            !SlotAdmission::ByPin
+                .without_profiles()
+                .eligible(&private, &req, 101)
+        );
+        req.exclude_accounts.clear();
+        let missing = SlotAdmission::Local {
+            owner: None,
+            installation: req.host_id.clone(),
+        }
+        .without_profiles();
+        assert!(!missing.eligible(&private, &req, 101));
+        assert!(!missing.eligible(&shared, &req, 101));
+        assert!(old.eligible(&shared, &req, 101));
+        let codex = make_account("codex", ProviderKind::Codex);
+        assert!(old.without_profiles().eligible(&codex, &req, 101));
+        ledger.verify_invariants().unwrap();
     }
 
     #[test]

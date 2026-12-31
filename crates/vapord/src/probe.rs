@@ -321,7 +321,11 @@ pub(crate) async fn probe_observations(
         let bin = match account.provider {
             ProviderKind::Claude => claude_bin,
             ProviderKind::Codex => codex_bin,
-            ProviderKind::Antigravity if Some(&account.id) == agy_owner => agy_bin,
+            ProviderKind::Antigravity
+                if account.has_agy_profile() || Some(&account.id) == agy_owner =>
+            {
+                agy_bin
+            }
             ProviderKind::Antigravity => continue,
         }
         .to_owned();
@@ -332,6 +336,7 @@ pub(crate) async fn probe_observations(
                 .count()
                 == 1
         });
+        let private_home = account.has_agy_profile().then(|| home_dir.to_owned());
         let local_claude =
             vapor_providers::claude_auth::enrolled_profile(&account, home_dir).is_some();
         // A harness enrolled with no directory answers for the client's default profile.
@@ -579,7 +584,48 @@ pub(crate) async fn probe_observations(
                         (r.usage, identity)
                     })
                 }
-                ProviderKind::Antigravity => probe_antigravity_usage(&bin, now_secs)
+                ProviderKind::Antigravity if account.has_agy_profile() => {
+                    // A cached meter could come from a previous shared sign-in.
+                    fallback = None;
+                    let answer = if let Some(home) = private_home
+                        && unique_profile
+                        && account.agy_profile().is_some()
+                    {
+                        let read = probe_private_agy(&home, &bin, &account, now_secs);
+                        timeout_at(end, read)
+                            .await
+                            .unwrap_or(Err(PrivateError::Unverified))
+                    } else {
+                        Err(PrivateError::Unverified)
+                    };
+                    match answer {
+                        Ok(meter) => Some(meter),
+                        Err(PrivateError::Meter(why)) => {
+                            failed(&why);
+                            None
+                        }
+                        Err(why) => {
+                            use vapor_proto::AccountReadiness::{Ready, SignedOut};
+                            let next = if matches!(why, PrivateError::SignedOut) {
+                                failed("Sign in to this Antigravity login again");
+                                SignedOut
+                            } else {
+                                failed(AGY_UNVERIFIED);
+                                unverified_agy()
+                            };
+                            let previous = vapor_core::lease::provider_readiness(&account);
+                            if *previous != Ready
+                                && !(*previous == unverified_agy() && next == SignedOut)
+                            {
+                                return None;
+                            }
+                            account.readiness = next;
+                            account.usage = None;
+                            return Some((idx, Observation::without_meter(account)));
+                        }
+                    }
+                }
+                ProviderKind::Antigravity => probe_antigravity_usage(Command::new(&bin), now_secs)
                     .await
                     .map_err(|why| failed(&why))
                     .ok(),
@@ -950,11 +996,56 @@ async fn probe_codex_usage_native(
     .map_err(|_| UNREADABLE.to_owned())?
 }
 
+const AGY_UNVERIFIED: &str = "Vapor couldn't verify the private Antigravity login";
+
+pub(crate) fn unverified_agy() -> vapor_proto::AccountReadiness {
+    vapor_proto::AccountReadiness::Limited {
+        reason: AGY_UNVERIFIED.into(),
+        resets_at_secs: None,
+    }
+}
+
+enum PrivateError {
+    SignedOut,
+    Unverified,
+    Meter(String),
+}
+
+/// A different person can sign in while Antigravity reads the limits.
+/// Keep the meter only if the address matches on both sides of the call.
+async fn probe_private_agy(
+    home: &Path,
+    bin: &str,
+    row: &AccountRecord,
+    now_secs: u64,
+) -> Result<(UsageSnapshot, Option<Identity>), PrivateError> {
+    let verified = async || {
+        let (home, bin, row) = (home.to_owned(), bin.to_owned(), row.clone());
+        crate::blocking::run(move || {
+            vapor_providers::agy_profile::verified_command_in(
+                &home,
+                &row,
+                &bin,
+                NATIVE_PROBE_TIMEOUT,
+            )
+        })
+        .await
+        .map_err(|_| PrivateError::Unverified)?
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::PermissionDenied => PrivateError::SignedOut,
+            _ => PrivateError::Unverified,
+        })
+    };
+    let command = verified().await?;
+    let answer = probe_antigravity_usage(command.into(), now_secs).await;
+    verified().await?;
+    answer.map_err(PrivateError::Meter)
+}
+
 async fn probe_antigravity_usage(
-    agy_bin: &str,
+    mut cmd: Command,
     now_secs: u64,
 ) -> Result<(UsageSnapshot, Option<Identity>), String> {
-    let mut cmd = Command::new(agy_bin);
     cmd.args(["usage", "--json"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
         .stdin(Stdio::null())
@@ -1449,6 +1540,69 @@ mod tests {
         }
     }
 
+    // [usage.actions]
+    #[test]
+    fn private_agy_meter_stays_with_its_login_even_when_the_shared_login_changes() {
+        use crate::agy_login::{CachedLogin, Check, assign_meter};
+        use vapor_proto::{AGY_PROFILE, EXCLUSIVE_SLOT_FACET};
+        let mut shared = sample_account("agy:shared", "shared", ProviderKind::Antigravity);
+        shared.facets.insert(
+            EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({
+                "state": "active", "email": "shared@example.org"
+            }),
+        );
+        let mut private = sample_account("agy:private", "private", ProviderKind::Antigravity);
+        private.config_dir = Some("/example/private/.gemini/antigravity-cli".into());
+        private.facets.insert(
+            AGY_PROFILE.into(),
+            serde_json::json!({
+                "email": "private@example.org", "version": "1.6.7"
+            }),
+        );
+        let mut ledger = vapor_core::PoolLedger::new();
+        ledger.upsert_account(shared.clone());
+        ledger.upsert_account(private.clone());
+        let check = Check {
+            generation: 0,
+            previous: shared.id.clone(),
+            owner: Some(shared.id.clone()),
+            reading: CachedLogin::new(&shared, None, None),
+        };
+        let meter = |mut row: AccountRecord, at: u64| {
+            row.usage = Some(UsageSnapshot {
+                observed_at_secs: at,
+                ..Default::default()
+            });
+            let mut reading = Observation::without_meter(row);
+            reading.native = true;
+            reading
+        };
+        for owner in [None, Some(&check)] {
+            let mut readings = vec![meter(private.clone(), 20), meter(shared.clone(), 30)];
+            assign_meter(owner, &ledger, &mut readings);
+            let seen: Vec<_> = readings
+                .iter()
+                .map(|r| {
+                    (
+                        &r.account.id,
+                        r.account.usage.as_ref().unwrap().observed_at_secs,
+                    )
+                })
+                .collect();
+            let mut expected = vec![(&private.id, 20)];
+            if owner.is_some() {
+                expected.push((&shared.id, 30));
+            }
+            assert_eq!(seen, expected);
+        }
+        let mut fallback = meter(private, 40);
+        fallback.native = false;
+        let mut readings = vec![fallback];
+        assign_meter(Some(&check), &ledger, &mut readings);
+        assert!(readings.is_empty());
+    }
+
     #[tokio::test]
     async fn probes_claude_and_codex_from_vapor_usage_json() {
         let home = unique_temp_dir("capacity");
@@ -1809,6 +1963,116 @@ echo '{"status":"ERROR","buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]
         }
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    // [usage.actions]
+    #[tokio::test]
+    #[ignore = "after the timed run: queries a stand-in for Antigravity (scripts/long-tests.sh)"]
+    async fn private_agy_meters_confirm_the_login_before_and_after_the_reading() {
+        use crate::state::DaemonState;
+        use vapor_proto::{AGY_PROFILE, EXCLUSIVE_SLOT_FACET};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.as_path();
+        let state = DaemonState::new(Default::default(), None, None)
+            .with_home_dir(home.to_owned())
+            .with_host_id(HostId("test-installation".into()));
+        let config = vapor_providers::agy_profile::create(home).unwrap();
+        let profile = config.parent().unwrap().parent().unwrap();
+        let mut private = sample_account("agy:private", "private", ProviderKind::Antigravity);
+        private.host_id = Some(state.host_id().clone());
+        private.pinned_host = private.host_id.clone();
+        private.config_dir = Some(config.to_str().unwrap().into());
+        private.facets.insert(
+            AGY_PROFILE.into(),
+            serde_json::json!({
+                "email": "private@example.org", "version": "1.6.7"
+            }),
+        );
+        private.facets.insert(
+            EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"parked"}),
+        );
+        let mut shared = sample_account("agy:local", "shared", ProviderKind::Antigravity);
+        {
+            let mut pool = state.ledger().write().await;
+            pool.upsert_account(private.clone());
+            pool.upsert_account(shared.clone());
+        }
+        let script = home.join("agy");
+        vapor_test_support::write_ready_script(
+            &script,
+            r#"#!/bin/sh
+case "$*" in
+  'usage --json')
+    echo '{"buckets":[{"id":"gemini-5h","remaining_fraction":0.25}]}'
+    exit 0 ;;
+esac
+case "$HOME" in "${0%/*}"/.config/vapor/profiles/agy/*) ;; *) exit 1 ;; esac
+test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 || exit 1
+test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true || exit 1
+test -f "$HOME/address" || exit 1
+case "$*" in
+  '--version') if test -e "$HOME/unsupported"; then echo unknown; else echo 1.6.7; fi ;;
+  '--no-server login --status') echo "Signed in as $(cat "$HOME/address")" ;;
+  '--no-server usage --json')
+    echo usage >> "$HOME/calls"
+    if test -e "$HOME/change"; then echo other@example.org > "$HOME/address"; fi
+    echo '{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}' ;;
+  *) exit 1 ;;
+esac
+"#,
+            0o700,
+        );
+        let address = profile.join("address");
+        let calls = profile.join("calls");
+        fs::write(&address, "private@example.org").unwrap();
+        let probe = async || {
+            state
+                .probe_local_usage_with_home_and_bins(
+                    home,
+                    script.to_str().unwrap(),
+                    "missing",
+                    "missing",
+                )
+                .await
+                .unwrap();
+            let ledger = state.ledger().read().await;
+            let row = ledger.get_account(&private.id).unwrap();
+            let used = row
+                .usage
+                .as_ref()
+                .and_then(|u| u.five_hour.as_ref())
+                .map(|w| w.used);
+            (row.readiness.clone(), used)
+        };
+        let ready = (AccountReadiness::Ready, Some(BasisPoints(2_500)));
+        assert_eq!(probe().await, ready);
+        let global = state.account(&shared.id).await.unwrap();
+        assert_eq!(
+            global.usage.unwrap().five_hour.unwrap().used,
+            BasisPoints(7_500)
+        );
+
+        // A switch of the shared slot doesn't stop the private meter. A sign-in
+        // in the private folder while the meter runs invalidates its answer.
+        shared.facets.insert(
+            EXCLUSIVE_SLOT_FACET.into(),
+            serde_json::json!({"state":"switching"}),
+        );
+        state.ledger().write().await.upsert_account(shared);
+        fs::write(profile.join("unsupported"), "").unwrap();
+        assert_eq!(probe().await, (unverified_agy(), ready.1));
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "usage\n");
+        fs::remove_file(profile.join("unsupported")).unwrap();
+        fs::write(profile.join("change"), "").unwrap();
+        assert_eq!(probe().await, (AccountReadiness::SignedOut, None));
+        fs::remove_file(profile.join("change")).unwrap();
+        assert_eq!(probe().await, (AccountReadiness::SignedOut, None));
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "usage\nusage\n");
+        fs::write(&address, "private@example.org").unwrap();
+        assert_eq!(probe().await, ready);
+        assert_eq!(fs::read_to_string(calls).unwrap(), "usage\nusage\nusage\n");
     }
 
     /// Waits for a fixture process to create `path`. It polls on a timer rather than

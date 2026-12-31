@@ -87,7 +87,7 @@ static CODEX: Places = Places {
     ],
 };
 
-/// Every login of Antigravity uses the files in `~/.gemini`.
+/// The shared login uses `~/.gemini`. A private Antigravity login keeps its own files.
 static ANTIGRAVITY: Places = Places {
     always: &[],
     others: &[],

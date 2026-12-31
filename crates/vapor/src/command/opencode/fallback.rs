@@ -15,7 +15,7 @@ use vapor_home::openrouter::launch::Selection;
 use vapor_os::secrets::openrouter::Login;
 use vapor_proto::{AccountId, AccountRecord, HandoffBundle, HostId, ProviderKind};
 use vapor_providers::{
-    at_limit, host_identity, mission_routing, opencode::routing::MISTRAL_FLASH, stage,
+    at_limit, host_identity, model_cache, opencode::routing::MISTRAL_FLASH, stage,
 };
 
 const CHANGED: &str = "Check the subscriptions and paid fallback settings again.";
@@ -60,14 +60,14 @@ impl Ready {
     }
 }
 
-/// Use the same local catalogs as Home, including the active Antigravity login.
+/// Use the same local catalogs as Home, including private Antigravity logins.
 pub(crate) fn exhausted(
     accounts: &[AccountRecord],
     here: Option<&HostId>,
     origin: Option<&AccountId>,
     now: u64,
 ) -> bool {
-    let local = mission_routing::local_catalogs(accounts, here, &host_identity::local_hostname());
+    let local = model_cache::local_catalogs(accounts, here, &host_identity::local_hostname());
     origin.is_none_or(|id| {
         local
             .iter()
@@ -211,4 +211,63 @@ pub(super) async fn prepare_with(
         home: home.to_owned(),
         _handoff: handoff,
     })
+}
+
+// [limit.other-client] A private login can recover between preparing a
+// fallback and sending the first request that would charge the person.
+#[test]
+fn paid_fallback_checks_private_antigravity_before_spending() {
+    use vapor_proto::{
+        AGY_PROFILE, AccountReadiness, AgyProfile, BasisPoints, QuotaWindow, UsageSnapshot,
+    };
+
+    let now = 100;
+    let here = HostId("installation".into());
+    let full = |name: &str, provider| AccountRecord {
+        id: AccountId(name.into()),
+        provider,
+        label: name.into(),
+        config_dir: Some(format!("/profiles/{name}")),
+        host_id: Some(here.clone()),
+        pinned_host: Some(here.clone()),
+        readiness: AccountReadiness::Ready,
+        usage: Some(UsageSnapshot {
+            observed_at_secs: now,
+            weekly: Some(QuotaWindow {
+                used: BasisPoints::FULL,
+                resets_at_secs: Some(now + 86_400),
+                window_secs: 604_800,
+            }),
+            ..Default::default()
+        }),
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: false,
+        facets: Default::default(),
+    };
+    let mut rows = vec![
+        full("claude:a", ProviderKind::Claude),
+        full("codex:b", ProviderKind::Codex),
+        full("agy:c", ProviderKind::Antigravity),
+    ];
+    let check = |rows: &[AccountRecord]| exhausted(rows, Some(&here), Some(&rows[0].id), now);
+    assert!(check(&rows));
+    let mut profile = full("agy:d", ProviderKind::Antigravity);
+    profile.facets.insert(
+        AGY_PROFILE.into(),
+        serde_json::json!({"email":"private@example.org","version":AgyProfile::VERSION}),
+    );
+    rows.push(profile);
+    assert!(exhausted(&rows, Some(&here), Some(&rows[3].id), now));
+    rows[3]
+        .usage
+        .as_mut()
+        .unwrap()
+        .weekly
+        .as_mut()
+        .unwrap()
+        .used = BasisPoints(500);
+    assert!(!check(&rows));
+    rows[3].usage = None;
+    assert!(!check(&rows));
 }

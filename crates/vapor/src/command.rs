@@ -1664,7 +1664,7 @@ https://vapor.town/docs/grid#host
             }
             println!("{}", harness_table_header());
             for acc in &snap.accounts {
-                let state = format_readiness(&acc.readiness);
+                let state = harness_state(acc);
                 let note = harness_notes(acc, snap.generated_at_secs);
                 let row = format!(
                     "{:<24} {:<12} {:<20} {:<10} {:<8} {}{note}",
@@ -1740,9 +1740,7 @@ https://vapor.town/docs/grid#host
                                 && (target_host.is_none()
                                     || acc.pinned_host.as_ref() == target_host
                                     || acc.host_id.as_ref() == target_host)
-                                && vapor_proto::ExclusiveSlotMeta::from_record(acc).is_none_or(
-                                    |m| m.state == vapor_proto::ExclusiveSlotState::Active,
-                                )
+                                && uses_shared_sign_in(acc)
                         })
                     });
                 let state = if has_active_peer {
@@ -1778,8 +1776,18 @@ https://vapor.town/docs/grid#host
             } else {
                 "Vapor already has login"
             };
+            let note = if provider == ProviderKind::Antigravity {
+                let mut note = format!(" · {}", harness_state(&stored));
+                for word in antigravity_notes(&stored) {
+                    note.push_str(" · ");
+                    note.push_str(word);
+                }
+                note
+            } else {
+                String::new()
+            };
             println!(
-                "{action} `{}` ({}, label: {})",
+                "{action} `{}` ({}, label: {}){note}",
                 crate::shared::label(&stored.id.0),
                 stored.provider.as_str(),
                 crate::shared::label(&stored.label)
@@ -1977,7 +1985,7 @@ https://vapor.town/docs/grid#host
             let ready_count = snap
                 .accounts
                 .iter()
-                .filter(|a| matches!(a.readiness, AccountReadiness::Ready))
+                .filter(|a| harness_state(a) == "ready")
                 .count();
             println!("Pool mode:      {mode}");
             println!(
@@ -3319,8 +3327,26 @@ fn harness_table_header() -> String {
     )
 }
 
+fn uses_shared_sign_in(account: &AccountRecord) -> bool {
+    vapor_proto::home::AntigravityLogin::from_record(account)
+        .is_some_and(|login| login.slot == Some(vapor_proto::ExclusiveSlotState::Active))
+}
+
+fn harness_state(account: &AccountRecord) -> &'static str {
+    crate::shared::login_blocker(account).unwrap_or_else(|| format_readiness(&account.readiness))
+}
+
+fn antigravity_notes(account: &AccountRecord) -> impl Iterator<Item = &'static str> {
+    [
+        account.has_agy_profile().then_some("private"),
+        account.agy_default().then_some("default"),
+    ]
+    .into_iter()
+    .flatten()
+}
+
 fn harness_notes(account: &AccountRecord, now: u64) -> String {
-    let mut notes = Vec::new();
+    let mut notes: Vec<_> = antigravity_notes(account).map(str::to_owned).collect();
     if let Some(email) = account.login_email() {
         notes.extend(account.login_plan().map(str::to_owned));
         let label = account.label.trim();
@@ -5198,6 +5224,42 @@ mod tests {
         row.active_sessions = 1;
         row.readiness = AccountReadiness::Ready;
         assert_eq!(sign_in_note(&row, 1_000), None);
+    }
+
+    // [usage.actions]
+    #[test]
+    fn antigravity_profiles_do_not_occupy_the_shared_sign_in() {
+        use vapor_proto::{AGY_DEFAULT, AGY_PROFILE, EXCLUSIVE_SLOT_FACET};
+        let mut row: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"agy:work", "provider":"antigravity", "label":"work@example.com", "readiness":"ready",
+            "active_sessions":0, "active_frontier_sessions":0, "supports_images":false
+        }))
+        .unwrap();
+        assert!(uses_shared_sign_in(&row));
+        assert_eq!(harness_state(&row), "ready");
+        for (state, shown) in [("switching", "switching"), ("parked", "standby")] {
+            row.facets.insert(
+                EXCLUSIVE_SLOT_FACET.into(),
+                serde_json::json!({"state":state}),
+            );
+            assert!(!uses_shared_sign_in(&row));
+            assert_eq!(harness_state(&row), shown);
+        }
+        // An earlier version sees a private login as parked, even when it is ready.
+        row.config_dir = Some("/profiles/work".into());
+        row.facets.insert(
+            AGY_PROFILE.into(),
+            serde_json::json!({
+                "email":"work@example.com","version":vapor_proto::AgyProfile::VERSION
+            }),
+        );
+        row.facets.insert(AGY_DEFAULT.into(), true.into());
+        assert!(!uses_shared_sign_in(&row));
+        assert_eq!(harness_state(&row), "ready");
+        assert_eq!(harness_notes(&row, 10), "  (private · default)");
+        row.facets.insert(AGY_PROFILE.into(), false.into());
+        assert!(!uses_shared_sign_in(&row));
+        assert_eq!(harness_state(&row), "signed_out");
     }
 
     #[test]

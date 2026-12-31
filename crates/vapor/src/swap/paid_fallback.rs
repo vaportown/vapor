@@ -70,7 +70,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             || ranking::per_token(account)
             || !paid_fallback::exhausted(
                 &pool.accounts,
-                Some(&self.config.host_id),
+                Some(pool.host(&self.config)),
                 Some(&account.id),
                 now_secs(),
             )

@@ -31,7 +31,7 @@ use vapor_proto::missions::mission_of;
 use vapor_proto::settings::{Quality, Setting};
 use vapor_proto::{AccountId, AccountRecord};
 use vapor_providers::at_limit::describe;
-use vapor_providers::mission_routing::local_catalogs;
+use vapor_providers::model_cache::local_catalogs;
 use vapor_providers::model_cache::{self, Lists, Offer};
 use vapor_providers::opencode::routing::reviewed_by_id;
 use vapor_store::locks::{Mutex, MutexGuard};

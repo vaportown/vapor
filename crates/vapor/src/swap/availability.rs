@@ -112,6 +112,7 @@ impl Refusal {
 #[derive(Default)]
 pub(super) struct Snapshot {
     pub(super) accounts: Vec<AccountRecord>,
+    installation: Option<HostId>,
     pub(super) at: u64,
     same_client: bool,
     own_only: bool,
@@ -130,6 +131,7 @@ pub(super) fn apart<'a>(
     logins: &'a [AccountRecord],
     own: Option<&'a AccountRecord>,
     config: &RunnerConfig,
+    host: &HostId,
 ) -> impl Iterator<Item = &'a AccountId> {
     // The person can separate a login while a session runs there.
     let latest = |own: &'a AccountRecord| {
@@ -137,7 +139,7 @@ pub(super) fn apart<'a>(
         same.unwrap_or(own)
     };
     let own = own.map(latest);
-    let is_apart = ranking::kept_apart(logins, own, config.provider, &config.host_id, &[]);
+    let is_apart = ranking::kept_apart(logins, own, config.provider, host, &[]);
     let apart = logins.iter().filter(move |login| is_apart(login));
     apart.map(|login| &login.id)
 }
@@ -148,6 +150,10 @@ pub(super) fn reserved(login: &AccountRecord) -> bool {
 }
 
 impl Snapshot {
+    pub(super) fn host<'a>(&'a self, config: &'a RunnerConfig) -> &'a HostId {
+        self.installation.as_ref().unwrap_or(&config.host_id)
+    }
+
     fn read(
         transport: &impl PoolTransport,
         pool: Option<&Path>,
@@ -161,7 +167,9 @@ impl Snapshot {
             .and_then(|home| host_identity::load_host_id(&home));
         let name = host_identity::local_hostname();
         for login in &mut accounts {
-            if host_identity::local_enrollment(login, installation.as_ref(), &name) {
+            if !login.has_agy_profile()
+                && host_identity::local_enrollment(login, installation.as_ref(), &name)
+            {
                 login.pinned_host = None;
             }
         }
@@ -181,6 +189,7 @@ impl Snapshot {
                 .map(|p| p.subscription_order())
                 .unwrap_or_default(),
             accounts,
+            installation,
             at,
             same_client,
             ..Self::default()
@@ -223,7 +232,7 @@ impl Snapshot {
     ) -> bool {
         let could = |other: &&AccountRecord| {
             let pin = other.pinned_host.as_ref();
-            pin.is_none_or(|pin| pin == &config.host_id)
+            pin.is_none_or(|pin| pin == self.host(config))
                 && (other.provider == config.provider
                     || config.allow_cross_provider && !self.same_client)
                 && count(other)
@@ -311,7 +320,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             let pin = login.pinned_host.as_ref();
             login.provider == own.provider
                 && login.takes_session_from(Some(own))
-                && pin.is_none_or(|pin| pin == &self.config.host_id)
+                && pin.is_none_or(|pin| pin == now.host(&self.config))
                 && !tried.contains(&login.id)
                 && !ranking::per_token(login)
                 && !matches!(login.readiness, Held { .. } | SignedOut)
@@ -409,7 +418,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 && before.person_only(&self.config, login, |_| true)
                 && before.allows_switch(&self.config, login.provider != active.provider)
                 && login.takes_session_from(Some(active))
-                && ranking::is_account_eligible(login, &self.config.host_id, &[], images, now)
+                && ranking::is_account_eligible(login, before.host(&self.config), &[], images, now)
         });
         let paid = paid.map(left_to_the_person);
         let says: Vec<_> = says.into_iter().chain(paid).collect();
@@ -1753,7 +1762,7 @@ mod tests {
         use SwitchMiss::{
             Asks, Changed, CodexRefused, DidNotStart, Limited, NoAnswer, StartupFailed,
         };
-        let asks = Asks(StartQuestion::Hooks, "codex".into());
+        let asks = Asks(StartQuestion::Hooks, Some("codex".into()));
         let pace = Pace::default();
         let misses = |kinds: &[SwitchMiss]| -> Vec<_> {
             let named = kinds.iter().map(|kind| ("b".into(), kind.clone()));

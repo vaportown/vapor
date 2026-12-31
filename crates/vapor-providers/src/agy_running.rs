@@ -3,7 +3,7 @@
 
 //! The model that an Antigravity conversation last ran with.
 //!
-//! Antigravity has one choice of a model for all its sessions, and `/model` in any of them
+//! Antigravity keeps one model for all sessions in a home, and `/model` in any of them
 //! changes it. A client that opens a conversation again runs that choice. The conversation's own
 //! record names the model of each answer, in the word that `--model` takes.
 

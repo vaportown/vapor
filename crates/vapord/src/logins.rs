@@ -174,6 +174,18 @@ mod tests {
             );
             assert_eq!(ask(Some("person"), terminal).await, 200, "{method} {path}");
         };
+        let profile = vapor_proto::AgySignIn::ROUTE.strip_prefix("/v1/").unwrap();
+        let preflight = vapor_proto::AgySignIn::CHECK.strip_prefix("/v1/").unwrap();
+        check("POST", preflight, json!({}), false).await;
+        // [usage.actions] A session cannot enroll a folder or set a default,
+        // even with a payload naming an actual local login.
+        let command = json!({"email": "work@example.org", "id":"agy:work", "prefer":true});
+        for (token, peer) in [(Some(&*agents), inside), (Some("person"), inside)] {
+            assert_eq!(
+                send("POST", profile, token, peer, command.clone()).await,
+                403
+            );
+        }
         check("POST", "accounts", login.clone(), true).await;
         assert!(
             !state.has_read_logins(),

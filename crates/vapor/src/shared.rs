@@ -216,12 +216,31 @@ pub(crate) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8
     answer.map_err(|_| "The host could not complete the view request.".into())
 }
 
+/// [usage.actions] A cached meter can outlast a change in the shared sign-in.
+pub(crate) fn login_blocker(account: &AccountRecord) -> Option<&'static str> {
+    use vapor_proto::ExclusiveSlotState;
+    if account.readiness == AccountReadiness::SignedOut {
+        return Some("signed_out");
+    }
+    if vapor_core::ranking::operator_hold(&account.readiness) {
+        return Some("paused");
+    }
+    let login = vapor_proto::home::AntigravityLogin::from_record(account)?;
+    match login.slot {
+        None if account.agy_profile().is_none() => Some("signed_out"),
+        Some(ExclusiveSlotState::Parked) => Some("standby"),
+        Some(ExclusiveSlotState::Switching) => Some("switching"),
+        _ => None,
+    }
+}
+
 /// What the tightest limit of a login leaves, or why no session can use it.
 pub(crate) fn account_room(account: &AccountRecord, now: u64) -> String {
-    use vapor_core::ranking::{left_at, operator_hold};
+    use vapor_core::ranking::left_at;
+    if let Some(why) = login_blocker(account) {
+        return why.replace('_', " ");
+    }
     match &account.readiness {
-        AccountReadiness::SignedOut => "signed out".into(),
-        held if operator_hold(held) => "paused".into(),
         AccountReadiness::Ready => left_at(account, now).map_or_else(
             || "usage unknown".into(),
             |left| format!("{}% left", left / 100),
@@ -313,6 +332,20 @@ mod tests {
         let ready = login(AccountReadiness::Ready, usage.clone());
         assert_eq!(account_room(&ready, 10), "75% left");
         assert_eq!(account_room(&ready, 30), "90% left");
+        // [usage.actions] A cached meter cannot make a standby login ready.
+        let mut agy = ready.clone();
+        agy.provider = vapor_proto::ProviderKind::Antigravity;
+        for (state, shown) in [
+            ("parked", "standby"),
+            ("switching", "switching"),
+            ("active", "75% left"),
+        ] {
+            agy.facets.insert(
+                vapor_proto::EXCLUSIVE_SLOT_FACET.into(),
+                serde_json::json!({"state": state}),
+            );
+            assert_eq!(account_room(&agy, 10), shown);
+        }
         let unread = login(AccountReadiness::Ready, Value::Null);
         assert_eq!(account_room(&unread, 10), "usage unknown");
         let full = AccountReadiness::Limited {
@@ -373,7 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_a_daemon_restart_a_session_writes_with_its_wrappers_new_token() {
-        use crate::client::session_access::{LINK_ENV, Prepared};
+        use crate::client::session_access::{LINK_DIR_ENV, LINK_ENV, Prepared, apply_link_folder};
         const CHILD: &str = "VAPOR_TEST_RESTARTED_SESSION";
         const TEST: &str =
             "shared::tests::after_a_daemon_restart_a_session_writes_with_its_wrappers_new_token";
@@ -395,17 +428,34 @@ mod tests {
                 std::sync::Arc::new(move || Some(new.clone())),
             )
             .unwrap();
-        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .env(LINK_ENV, marker.as_str())
-            .env(crate::swap::SESSION_ID_ENV, "session")
-            .env("VAPOR_SESSION_TOKEN", fixture("a"))
-            .env_remove("VAPOR_SESSION_CREDENTIAL")
-            .status()
-            .await
-            .unwrap();
-        assert!(status.success());
+        // [usage.actions] The wrapper keeps the session link in its own home
+        // when Antigravity starts with a private home.
+        let root = tempfile::tempdir().unwrap();
+        let private = root
+            .path()
+            .join(".config/vapor/profiles/agy")
+            .join("a".repeat(32));
+        std::fs::create_dir_all(&private).unwrap();
+        for private_home in [false, true] {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env(LINK_ENV, marker.as_str())
+                .env(crate::swap::SESSION_ID_ENV, "session")
+                .env("VAPOR_SESSION_TOKEN", fixture("a"))
+                .env_remove("VAPOR_SESSION_CREDENTIAL")
+                .env_remove(LINK_DIR_ENV);
+            if private_home {
+                child.env("HOME", &private).env_remove("XDG_STATE_HOME");
+                let mut launch = portable_pty::CommandBuilder::new("agy");
+                apply_link_folder(&mut launch, true);
+                if let Some(folder) = launch.get_env(LINK_DIR_ENV) {
+                    child.env(LINK_DIR_ENV, folder);
+                }
+            }
+            assert!(child.status().await.unwrap().success());
+        }
     }
 
     #[test]

@@ -262,6 +262,7 @@ impl Bench {
             to_claim: 0,
             claim_by: None,
             claims_itself: false,
+            antigravity: None,
             sign_in_expires: None,
             uses: None,
             by_name: false,

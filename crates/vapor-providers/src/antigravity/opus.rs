@@ -85,16 +85,35 @@ impl<'a> OpusAllowance<'a> {
     }
 
     /// Pick from the active client's catalog without changing its preferred model.
-    pub fn advertised_model(&self, program: &str, cwd: &str, home: Option<&str>) -> Option<String> {
-        let mut command = Command::new(program);
+    pub fn advertised_model(
+        &self,
+        account: &vapor_proto::AccountRecord,
+        program: &str,
+        cwd: &str,
+        home: Option<&str>,
+    ) -> Option<String> {
+        let mut command = if account.has_agy_profile() {
+            let local = vapor_os::paths::local_client_home()?;
+            crate::agy_profile::local_config(&local, account).ok()?;
+            crate::agy_profile::verified_command_in(
+                &local,
+                account,
+                program,
+                Duration::from_secs(2),
+            )
+            .ok()?
+        } else {
+            let mut command = Command::new(program);
+            if let Some(home) = home {
+                command.env("HOME", home);
+            }
+            command
+        };
         command
             .current_dir(cwd)
             .arg("models")
             .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
             .env("AGY_CLI_HIDE_ACCOUNT_INFO", "true");
-        if let Some(home) = home {
-            command.env("HOME", home);
-        }
         let catalog = capture(&mut command, None, Instant::now() + Duration::from_secs(2)).ok()?;
         select(self.0, &catalog)
     }
