@@ -8,11 +8,14 @@
 pub mod verification;
 pub use verification::{check_fence, pin_checks, require_checks};
 
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
 use vapor_os::time::{parse_rfc3339_to_unix_secs, rfc3339};
-use vapor_proto::field::{Action, Board, Draft, Kind, Query, chapter_id, valid_id};
+use vapor_proto::field::{
+    Action, Board, BoardProject, Draft, Kind, ProjectSource, Query, chapter_id, valid_id,
+};
 
 /// A Git project spans worktrees. Other folders stay separate.
 pub fn project(folder: &str) -> Option<String> {
@@ -24,6 +27,13 @@ pub fn project(folder: &str) -> Option<String> {
         Some(repo) => Some(format!("git:{}", repo.to_str()?)),
         None => Some(format!("dir:{}", folder.canonicalize().ok()?.to_str()?)),
     }
+}
+
+/// Compare the project keys used by storage without printing a private path.
+pub fn board_project(key: &str, source: ProjectSource) -> BoardProject {
+    let mut id = format!("{:x}", Sha256::digest(key.as_bytes()));
+    id.truncate(12);
+    BoardProject { id, source }
 }
 
 /// Apply the same privacy checks before either command stores a record.
@@ -196,6 +206,13 @@ pub fn parse(args: &[String]) -> Result<(Action, bool), String> {
 
 pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String {
     let mut out = String::from("Vapor Field");
+    if let Some(project) = &board.project {
+        let source = match project.source {
+            ProjectSource::SessionStart => "session start",
+            ProjectSource::CurrentFolder => "current folder",
+        };
+        let _ = write!(out, " · project {} ({source})", project.id);
+    }
     if suggest {
         if board.entries.is_empty() {
             return format!("{out}\nNo related decision found. Try {command} find with a keyword.");
@@ -295,6 +312,28 @@ pub fn render(board: &Board, page: u32, suggest: bool, command: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // [field.project]
+    #[test]
+    fn a_board_identifies_the_project_even_when_there_are_no_matches() {
+        let mut answer = serde_json::json!({
+            "entries": [], "chapters": [], "more": false,
+            "project": {"id": "1030abcd5678", "source": "session_start"}
+        });
+        let board = |v: &serde_json::Value| serde_json::from_value::<Board>(v.clone()).unwrap();
+        for suggest in [false, true] {
+            let text = render(&board(&answer), 0, suggest, "vapor field");
+            assert!(text.starts_with("Vapor Field · project 1030abcd5678 (session start)\n"));
+        }
+        answer["project"]["source"] = "current_folder".into();
+        assert!(
+            render(&board(&answer), 0, false, "vapor-field")
+                .starts_with("Vapor Field · project 1030abcd5678 (current folder)\n")
+        );
+        // A reply from an earlier daemon does not identify the board.
+        answer.as_object_mut().unwrap().remove("project");
+        assert!(render(&board(&answer), 0, false, "vapor field").starts_with("Vapor Field\n"));
+    }
 
     // [field.project] [work.request]
     #[test]

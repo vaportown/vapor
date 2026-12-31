@@ -45,7 +45,12 @@ fn open_the_same_database_before_and_after_starting_vapor() {
             .output()
             .unwrap()
     };
-    assert!(board(run(&[])).entries.is_empty());
+    // [field.project] A new board has an identity before its first write.
+    let first = run(&[]);
+    let empty: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(empty["project"]["source"], "current_folder");
+    assert_eq!(empty["project"]["id"].as_str().unwrap().len(), 12);
+    assert!(board(first).entries.is_empty());
     let path = "src/upload.rs";
     let task = ["work", "upload", "Test the limit.", "--file", path];
     let managed = Command::new(env!("CARGO_BIN_EXE_vapor-field"))
@@ -64,7 +69,10 @@ fn open_the_same_database_before_and_after_starting_vapor() {
     let claim = |name| run(&[&["--as", name][..], &task].concat());
     assert!(!claim("local:ada").status.success());
     assert!(!claim("Ada").status.success());
-    let ada = board(claim("ada")).entries.remove(0);
+    let reserved = claim("ada");
+    let reply: serde_json::Value = serde_json::from_slice(&reserved.stdout).unwrap();
+    assert_eq!(reply["project"], empty["project"]);
+    let ada = board(reserved).entries.remove(0);
     assert_eq!(ada.session.as_deref(), Some("local:ada"));
     let declined = claim("ben");
     assert!(!declined.status.success());
