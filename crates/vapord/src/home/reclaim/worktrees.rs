@@ -137,6 +137,31 @@ fn sessions(state: &DaemonState) -> Check<BTreeMap<PathBuf, Vec<Owner>>> {
     Ok(result)
 }
 
+// Sweep can suggest a likely base by name. Removal needs the recorded
+// remote default, or the primary checkout's own branch in a local repo.
+fn merge_target(root: &Path) -> Check<String> {
+    const BASE: &str = "Shepherd couldn't verify the default branch for this checkout.";
+    let remotes = git(root, &["remote"])?;
+    let target = if remotes.is_empty() {
+        let head = git(root, &["symbolic-ref", "--no-recurse", "HEAD"]).map_err(|_| BASE)?;
+        require(
+            matches!(head.as_str(), "refs/heads/main\n" | "refs/heads/master\n"),
+            BASE,
+        )?;
+        head
+    } else {
+        require(remotes.lines().any(|r| r == "origin"), BASE)?;
+        let head = git(
+            root,
+            &["symbolic-ref", "--no-recurse", "refs/remotes/origin/HEAD"],
+        )
+        .map_err(|_| BASE)?;
+        require(head.starts_with("refs/remotes/origin/"), BASE)?;
+        head
+    };
+    Ok(target.strip_suffix('\n').ok_or(BASE)?.to_owned())
+}
+
 // Local commit dates can predate the merge. Require the base to contain
 // the tip both today and in its own reflog at the idle cutoff. Git warns
 // when it substitutes its oldest entry for missing history.
@@ -191,9 +216,15 @@ fn merged(
             BUSY,
         )?;
     }
-    let base = detect_base_ref(&main.root, deadline())
-        .map_err(|_| MERGE)?
-        .ok_or(MERGE)?;
+    let base = if landed {
+        // The saved landing proves the exact commit independently. Use the
+        // sweep's likely base only as a reason to keep a default branch.
+        detect_base_ref(&main.root, deadline())
+            .map_err(|_| MERGE)?
+            .ok_or(MERGE)?
+    } else {
+        merge_target(&main.root)?
+    };
     require(
         base != format!("refs/heads/{}", tree.branch)
             && base != format!("refs/remotes/origin/{}", tree.branch),
@@ -208,6 +239,10 @@ fn merged(
             .is_ok()
         };
         require(ancestor(&base), MERGE)?;
+        require(
+            git(&main.root, &["reflog", "exists", &base]).is_ok(),
+            "Shepherd needs the default branch's local reflog to verify the merge date.",
+        )?;
         let at = format!("{base}@{{{}}}", vapor_os::time::rfc3339(cutoff));
         old &= ancestor(&at);
     }

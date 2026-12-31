@@ -420,7 +420,39 @@ fn reviewed_worktrees_age_after_merge_and_survive_reuse_or_interruption() {
     assert!(preview(later).run.worktrees.is_empty());
     state.hold_tasks().upsert(owner.clone());
     assert!(preview(later).id("host").unwrap().is_none());
+    // Another local branch named main is not the owning checkout.
+    git(&main, &["branch", "-m", "master"]);
+    git(&main, &["branch", "main", "test-topic"]);
+    assert!(preview(later).id("host").unwrap().is_none());
     git(&main, &["merge", "--ff-only", "test-topic"]);
+    assert_eq!(preview(later).ready.len(), 1);
+    // A local merge cannot stand in for an unknown remote default.
+    git(&main, &["remote", "add", "origin", "../remote.git"]);
+    git(
+        &main,
+        &["update-ref", "refs/remotes/origin/main", "test-topic"],
+    );
+    assert!(preview(later).id("host").unwrap().is_none());
+    git(
+        &main,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+    assert_eq!(preview(later).ready.len(), 1);
+    fs::remove_file(main.join(".git/logs/refs/remotes/origin/main")).unwrap();
+    let missing = preview(later);
+    assert!(missing.id("host").unwrap().is_none());
+    assert!(
+        missing.run.worktrees[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("reflog")
+    );
+    git(&main, &["remote", "remove", "origin"]);
     let reviewed = preview(now);
     assert_eq!(reviewed.run.worktrees.len(), 1);
     assert!(reviewed.run.worktrees[0].can_schedule, "{:?}", reviewed.run);
