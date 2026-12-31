@@ -396,7 +396,7 @@ fn importing_the_default_claude_login_keeps_its_browser_profile() {
     assert_eq!(ledger.accounts().count(), 0);
 
     // A refresh on a particular computer must use the host that did the scan.
-    let host = vapor_proto::HostId("desktop".into());
+    let host = vapor_providers::host_identity::load_or_create_host_id(home).unwrap();
     let pinned = AccountRecord {
         pinned_host: Some(host.clone()),
         ..saved.clone()
