@@ -4460,6 +4460,77 @@ fn clicking_empty_space_preserves_guards_and_focuses_other_open_inputs() {
     );
 }
 
+// [screen.foot] [screen.tap] [screen.widths]
+#[test]
+fn home_footer_has_one_way_to_open_settings_with_or_without_the_login_rows() {
+    use vapor_proto::home::WakeSupport;
+    for (cols, rows) in [(156, 54), (80, 42), (60, 32), (40, 24)] {
+        let mut home = sample::quiet();
+        home.wake.support = WakeSupport::Display;
+        let mut screen = opened(home, true, cols, rows);
+        press(&mut screen, Code::Char('x'), 1_000);
+        let shown = text(&mut screen);
+        assert_eq!(shown.matches("Settings").count(), 1, "{cols}\n{shown}");
+        assert!(shown.contains("F4 Settings"), "{cols}\n{shown}");
+        let tap = tap_words(screen.frame(), "Settings").unwrap();
+        screen.input(tap, 2_000);
+        assert!(text(&mut screen).contains("Review setup"), "{cols}");
+        press(&mut screen, Code::Esc, 3_000);
+        press(&mut screen, Code::Esc, 4_000);
+        press(&mut screen, Code::F4, 5_000);
+        assert!(text(&mut screen).contains("Review setup"), "{cols}");
+        assert_eq!(draft(&screen), "x");
+    }
+}
+
+// [screen.foot] [screen.guard]
+#[test]
+fn moving_settings_to_the_footer_restarts_the_tap_guard() {
+    let mut home = sample::quiet();
+    let mut screen = opened(home.clone(), true, 156, 54);
+    let full = text(&mut screen);
+    assert!(full.contains("Add a login…    F4 Settings"), "{full}");
+    screen.settle(1_000);
+    screen.resize(80, 24);
+    let small = text(&mut screen);
+    assert!(!small.contains("Add a login"), "{small}");
+    let tap = tap_words(screen.frame(), "F4 Settings").unwrap();
+    screen.input(tap.clone(), 1_100);
+    assert_eq!(screen.focus, Which::Prompt);
+    screen.input(tap, 1_800);
+    assert!(text(&mut screen).contains("Review setup"));
+    home.version += 1;
+    home.settings.rows.clear();
+    screen.daemon(all(home), 2_500);
+    screen.resize(156, 54);
+    let shown = text(&mut screen);
+    assert!(!shown.contains("Settings"), "{shown}");
+    press(&mut screen, Code::F4, 3_200);
+    assert!(!text(&mut screen).contains("Review setup"));
+}
+
+// [screen.foot] [prompt.choice] [prompt.models]
+#[test]
+fn home_footer_keeps_the_model_with_the_prompt_and_out_of_usage() {
+    let mut screen = opened(sample::quiet(), true, 156, 54);
+    for (ms, key) in [(1_000, Code::Tab), (2_000, Code::Down)] {
+        press(&mut screen, key, ms);
+    }
+    let picker = text(&mut screen);
+    assert!(picker.contains("gpt-6.3-astra persistent"), "{picker}");
+    for (ms, key) in [(3_000, Code::Enter), (4_000, Code::Char('x'))] {
+        press(&mut screen, key, ms);
+        let shown = text(&mut screen);
+        assert!(shown.contains("Astra 6.3 · persistent"), "{shown}");
+        assert!(shown.contains("Add a login"), "{shown}");
+        let last = shown.lines().last().unwrap().trim();
+        assert!(last.ends_with("start"), "{last}");
+        for repeated in ["astra", "persistent", "coa", "models", "effort"] {
+            assert!(!last.contains(repeated), "{last}");
+        }
+    }
+}
+
 // [screen.foot] [settings.first-run] [settings.now]
 #[test]
 fn the_footer_reopens_setup_without_overwriting_the_prompt_or_settings() {

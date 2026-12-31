@@ -417,6 +417,8 @@ fn a_drag_takes_the_labels_on_its_way_and_no_blank_one() {
 fn the_words_of_the_last_row_are_text_too() {
     for (cols, rows) in [(80, 48), (164, 48), (240, 43)] {
         let screen = &mut opened(sample::busy(), true, cols, rows);
+        // The model picker puts the full release in the last row.
+        press(screen, Code::Tab, 1_000);
         let frame = screen.frame();
         let last = frame.rows.iter().max_by_key(|row| row.y).unwrap();
         let words = last.spots.iter().find_map(|spot| match &spot.what {

@@ -1513,7 +1513,8 @@ impl Screen {
                     room,
                     !self.replies.open()
                         && !crate::picker::restricted(&self.home)
-                        && !self.home.settings.rows.is_empty(),
+                        && !self.home.settings.rows.is_empty()
+                        && self.home_control(controls::SETTINGS).is_none(),
                 )
             } else {
                 None
@@ -2247,6 +2248,21 @@ impl Screen {
         self.pressed.is_some_and(|at| arrived < at + HOLD)
     }
 
+    /// Find the visible target, including Settings when it fits beside Add a login.
+    fn home_control(&self, action: &str) -> Option<(u16, u16)> {
+        self.frame
+            .rows
+            .iter()
+            .filter(|row| row.form == Form::Rule || row.which == Which::Usage)
+            .find_map(|row| {
+                let spot = row
+                    .spots
+                    .iter()
+                    .find(|s| s.tap.as_ref().is_some_and(|tap| tap.0 == action))?;
+                Some((spot.x, row.y))
+            })
+    }
+
     fn key(&mut self, key: Key, arrived: u64) {
         if key == Key::plain(Code::F4) || key.code == Code::F12 && !key.alt && !key.ctrl {
             let action = if key.code == Code::F4 {
@@ -2257,19 +2273,7 @@ impl Screen {
                 controls::AWAKE
             };
             // Use the same visible control, target, and guard as a tap.
-            if let Some((col, row)) = self
-                .frame
-                .rows
-                .iter()
-                .filter(|row| row.form == Form::Rule)
-                .find_map(|row| {
-                    let spot = row
-                        .spots
-                        .iter()
-                        .find(|s| s.tap.as_ref().is_some_and(|tap| tap.0 == action))?;
-                    Some((spot.x, row.y))
-                })
-            {
+            if let Some((col, row)) = self.home_control(action) {
                 self.tap(col, row, arrived);
             }
             return;
@@ -2737,7 +2741,8 @@ impl Screen {
         if hit.which == Which::Prompt && row.key.starts_with("connection/") && !settled {
             return;
         }
-        if row.form == Form::Rule && hit.tap.0 == controls::SETTINGS {
+        if hit.tap.0 == controls::SETTINGS && (row.form == Form::Rule || row.which == Which::Usage)
+        {
             if settled && !again && self.connected() {
                 self.done(Which::Prompt, Did::And(Then::Tap(Which::Usage, hit.tap)));
             }
