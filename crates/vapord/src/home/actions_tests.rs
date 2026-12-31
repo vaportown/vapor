@@ -1602,6 +1602,144 @@ async fn manual_sessions_keep_their_options_without_a_rex_checkpoint() {
     }
 }
 
+// [sessions.reopen] A wrapper can register the replacement before or after
+// the switch receipt. Neither registration path should lose the conversation.
+#[tokio::test]
+async fn a_blank_replacement_keeps_the_original_conversation_through_close_and_resume() {
+    use vapor_proto::{
+        AdoptSessionRequest, AttachTaskRequest, HandoffReceipt, SessionId, SwapEpoch,
+    };
+    for attach in [false, true] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut request = AdoptSessionRequest {
+            session_id: SessionId("wrapper".into()),
+            pid: 0,
+            host_id: None,
+            provider: ProviderKind::Claude,
+            account_id: AccountId("claude:a".into()),
+            cwd: "/".into(),
+            rex_block: None,
+            rex_session: None,
+            native_session_id: Some(CONVERSATION.into()),
+        };
+        let original = state.adopt_session(request.clone()).await.unwrap();
+        let id = &original.id;
+        request.account_id = AccountId("codex:a".into());
+        request.provider = ProviderKind::Codex;
+        request.native_session_id = None;
+        let moved = PoolEvent::HandoffCommitted(HandoffReceipt {
+            session_id: request.session_id.clone(),
+            swap_epoch: SwapEpoch(1),
+            from_account: original.account_id.unwrap(),
+            to_account: request.account_id.clone(),
+            to_provider: request.provider,
+            committed_at_secs: 100,
+            reason: None,
+        });
+        let register = || async {
+            if attach {
+                let req = AttachTaskRequest {
+                    session_id: request.session_id.clone(),
+                    pid: 0,
+                    host_id: None,
+                    account_id: request.account_id.clone(),
+                    native_session_id: None,
+                    rex_block: None,
+                };
+                state.attach_task(id, req).await.unwrap().unwrap()
+            } else {
+                state.adopt_session(request.clone()).await.unwrap()
+            }
+        };
+        if attach {
+            register().await;
+        }
+        state.hold_tasks().apply_pool_event(&moved, 100).unwrap();
+        let active = register().await;
+        assert_eq!(active.provider, ProviderKind::Codex);
+        assert_eq!(active.account_id.as_ref(), Some(&request.account_id));
+        let closed = if attach {
+            state.hold_tasks().session_ended(id, 0, 102).unwrap()
+        } else {
+            state
+                .hold_tasks()
+                .session_lost(&request.session_id, 102)
+                .unwrap()
+        };
+        assert!(!crate::tasks::leaves_nothing(&closed));
+        let _rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+        assert_eq!(
+            resume(&state, id).await.unwrap().as_deref(),
+            Some(id.as_str())
+        );
+        let task = state.get_task(id).unwrap();
+        assert_eq!(task.provider, ProviderKind::Claude);
+        let resume = &task.facets[RESUME_FACET];
+        assert_eq!(resume["id"], CONVERSATION);
+        assert_eq!(resume["account_id"], "claude:a");
+        assert!(resume.get("prompt").is_none());
+    }
+}
+
+// [sessions.reopen] [sessions.options] The replacement can show its welcome
+// screen until the person closes it, without ever saving its own conversation.
+#[tokio::test]
+async fn reopening_an_unconfirmed_handoff_uses_the_client_that_saved_the_conversation() {
+    use ProviderKind::{Claude, Codex};
+    for (saved, choice, replacement, model) in [
+        (Claude, Family::Opus, Codex, "gpt-6.3-astra"),
+        (Codex, Family::Astra, Claude, "opus"),
+    ] {
+        let fake = FakeRex::new();
+        let state = daemon(&fake).await;
+        let mut task = working(&state);
+        task.state = TaskState::Exited;
+        task.provider = replacement;
+        task.account_id = Some(AccountId(format!("{}:a", replacement.as_str())));
+        let login = format!("{}:a", saved.as_str());
+        let native = json!({"provider":saved, "id":CONVERSATION, "account_id":login});
+        task.facets.insert(NATIVE_SESSION_FACET.into(), native);
+        let chosen = Started::new(choice, Some(Effort::Max));
+        task.facets.insert(Started::FACET.into(), chosen.kept_up());
+        task.facets.insert(
+            OPTIONS.into(),
+            json!(Options {
+                model: Some(model.into()),
+                effort: Some("max".into()),
+                permissions: "off".into(),
+                ..Options::default()
+            }),
+        );
+        state.hold_tasks().upsert(task);
+        let rex = fake.serve(groups(), willing);
+        until(&state, Rex::Connected).await;
+
+        assert_eq!(resume(&state, "one").await.unwrap().as_deref(), Some("one"));
+        let task = state.get_task("one").unwrap();
+        let asked = rex.lock().unwrap().clone();
+        let [pane] = opens(&asked)[..] else {
+            panic!("{asked:?}")
+        };
+        let command = pane["command"].as_array().unwrap();
+        assert!(
+            command.ends_with(&[json!(saved.as_str()), json!("--task"), json!("one")]),
+            "{command:?}"
+        );
+        assert_eq!(task.provider, saved);
+        assert_eq!(task.account_id, Some(AccountId(login.clone())));
+        assert_eq!(Started::of(&task), Some(chosen));
+        let resume = &task.facets[RESUME_FACET];
+        assert_eq!(resume["id"], CONVERSATION);
+        assert_eq!(resume["account_id"], login);
+        assert!(resume.get("prompt").is_none());
+        assert!(resume["options"]["model"].is_null());
+        assert_eq!(resume["options"]["effort"], "max");
+        assert_eq!(resume["options"]["permissions"], "off");
+    }
+}
+
 #[tokio::test]
 async fn a_closed_session_comes_back_with_its_conversation() {
     let fake = FakeRex::new();
