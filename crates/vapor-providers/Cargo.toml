@@ -6,6 +6,9 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[features]
+timing-test-support = []
+
 [dependencies]
 libc = { workspace = true }
 vapor-proto = { workspace = true }

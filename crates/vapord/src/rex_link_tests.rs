@@ -163,6 +163,18 @@ pub(crate) fn willing(ask: &Value) -> Option<Value> {
     })
 }
 
+pub(crate) fn notice_opening(state: &DaemonState, ask: &Value, block: &str) {
+    let notice = json!({
+        "session_pane": {"block": block, "group": ask["group"]},
+        "opening_key": ask["key"],
+    });
+    heard(
+        state,
+        serde_json::from_value(notice).unwrap(),
+        &mut Ended::default(),
+    );
+}
+
 pub(crate) fn runs(asked: &[Value]) -> Vec<&str> {
     asked.iter().filter_map(|ask| ask["run"].as_str()).collect()
 }
@@ -406,13 +418,49 @@ async fn an_opening_that_nobody_wants_any_more_is_never_sent() {
     let state = fake.daemon();
     let rex = fake.serve(groups(), willing);
     until(&state, Rex::Connected).await;
-    let opened = open_if(&state, new_pane("one"), |_| {}).await.unwrap();
+    let opened = open_if(&state, new_pane("one"), None, |_| {})
+        .await
+        .unwrap();
     assert_eq!(opened, Opened::Unsure);
     assert_eq!(runs(&list(&rex)), ["group"]);
     // Once it went out, its answer names the pane, whatever happens in the meantime.
-    let opened = open_if(&state, new_pane("one"), |send| send()).await;
+    let opened = open_if(&state, new_pane("one"), None, |send| send()).await;
     let (group, block) = ("made-Sessions".into(), "b-new".into());
     assert_eq!(opened.unwrap(), Opened::Pane { group, block });
+}
+
+#[tokio::test]
+async fn worker_timing_keeps_the_pane_notice_when_the_reply_is_lost() {
+    vapor_providers::mission_receipts::timing::start();
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let home = state.effective_home_dir();
+    let observer = state.clone();
+    let _rex = fake.serve(groups(), move |ask| {
+        if ask["run"] != "open" {
+            return willing(ask);
+        }
+        notice_opening(&observer, ask, "late-pane");
+        None
+    });
+    until(&state, Rex::Connected).await;
+    let mut requested = new_pane("worker/first");
+    requested.group = OurGroup::Missions;
+    let opening = crate::home::actions::session_id(&requested.key);
+    let trace = LaunchTrace::for_opening(&home, &opening);
+    trace.prepare();
+    let observed = open_if(&state, requested, Some(&trace), |send| send()).await;
+    assert_eq!(observed.unwrap(), Opened::Unsure);
+    vapor_providers::mission_receipts::timing::test_support::drain();
+
+    let digest = format!("{:x}", Sha256::digest(opening));
+    let timing_dir = home.join(".local/state/vapor/starts/.timing");
+    let exists = |stage| timing_dir.join(format!("{digest}.{stage}")).is_file();
+    assert!(exists("rex-dispatched"));
+    assert!(exists("rex-pane"));
+    assert!(exists("rex-no-reply"));
+    assert!(!exists("rex-reply"));
+    assert!(!exists("wrapper-entered"));
 }
 
 // [sessions.by-hand] [missions.start-once] A typed command may leave no

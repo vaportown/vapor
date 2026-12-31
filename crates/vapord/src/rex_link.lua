@@ -388,7 +388,10 @@ end
 local function opened(group, made, ask)
   local pane = { group = group, block = made.block_ids[1] }
   -- Remember the block even if disowning it or returning the reply fails.
-  if ask.closes == "never" then say({ session_pane = pane }) end
+  if ask.closes == "never" then
+    local opening_key = ask.kind == "Missions" and ask.key or nil
+    say({ session_pane = pane, opening_key = opening_key })
+  end
   rex.call("session.disown_block", { session_id = group, block_ids = made.block_ids })
   return pane
 end

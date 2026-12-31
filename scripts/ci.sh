@@ -15,7 +15,8 @@ packages() { # part
   case "$1" in
     core) echo --package={vapor-core,vapor-proto,vapor-vt} ;;
     programs) echo --package={vapor,vapor-runtime,vapor-os,vapord,vapor-store} "${plain[@]}" ;;
-    rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-core,vapor-proto,vapor-vt} ;;
+    # vapord enables the timing test helpers in a workspace test. Keep them here too.
+    rest) echo --workspace --exclude={vapor,vapor-runtime,vapor-os,vapord,vapor-store,vapor-core,vapor-proto,vapor-vt} --features=vapor-providers/timing-test-support ;;
     all) echo --workspace ;;
     *) echo "Unknown part $1. Choose core, programs, or rest." >&2; return 2 ;;
   esac

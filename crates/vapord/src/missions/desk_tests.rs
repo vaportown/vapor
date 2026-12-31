@@ -2436,10 +2436,15 @@ async fn settling_a_mission_closes_the_unclaimed_pane_only() {
 }
 
 #[tokio::test]
-async fn a_pane_that_opens_into_a_pause_starts_nothing_and_closes() {
+async fn a_pane_that_opens_into_a_pause_is_fenced_while_timing_storage_stalls() {
     use crate::home::actions::{self, tests::with_logins};
-    use crate::rex_link::tests::{FakeRex, groups, tab, until, willing};
+    use crate::rex_link::tests::{FakeRex, groups, notice_opening, tab, until, willing};
+    use sha2::{Digest, Sha256};
     use vapor_proto::home::Rex;
+    use vapor_providers::mission_receipts::timing::{
+        Trace,
+        test_support::{drain, stall},
+    };
     use vapor_store::sqlite_ffi::SqliteConn;
 
     let (fake, data) = (FakeRex::new(), tempfile::tempdir().unwrap());
@@ -2464,9 +2469,11 @@ async fn a_pane_that_opens_into_a_pause_starts_nothing_and_closes() {
     assert_eq!(changed, Ok(1));
 
     let (host, mission) = (state.host_id().0.clone(), id.clone());
+    let observer = state.clone();
     let rex = fake.serve(groups(), move |ask| {
         let mut reply = willing(ask)?;
         if ask["run"] == "open" {
+            notice_opening(&observer, ask, "b-new");
             // The person pauses while Rex opens the pane.
             let pause = MissionAct::Pause;
             db.set_mission(&host, &mission, pause, T0).unwrap();
@@ -2482,15 +2489,57 @@ async fn a_pane_that_opens_into_a_pause_starts_nothing_and_closes() {
         mission: Some((id.clone(), Role::Worker)),
         ..chat(&id, &key)
     };
-    actions::begin(&state, new).await.unwrap();
+    let stalled = stall();
+    let home = state.effective_home_dir();
+    let other = "other-worker";
+    Trace::for_opening(&home, other).prepare();
+    let claimed = mission_receipts::hold(&home, other, other, 1)
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), actions::begin(&state, new))
+        .await
+        .expect("the reply and permission recheck must not wait for the writer")
+        .unwrap();
     let block = state.get_task(&key).unwrap().rex_block;
     assert_eq!(block.as_deref(), Some("b-new"));
-    let home = state.effective_home_dir();
+    assert!(
+        mission_receipts::fenced(&home, &key),
+        "the permission recheck fenced the opening"
+    );
     assert!(
         !mission_receipts::claim(&home, &key, 1),
         "it works in a paused mission"
     );
     assert_eq!(actions::settle(&state, &key).await, Settled::Never);
+    claimed.unlock().unwrap();
+    let timing = home.join(".local/state/vapor/starts/.timing");
+    let digest = format!("{:x}", Sha256::digest(&key));
+    let other_digest = format!("{:x}", Sha256::digest(other));
+    let markers = [
+        ("prepared", &digest),
+        ("rex-dispatched", &digest),
+        ("rex-pane", &digest),
+        ("rex-reply", &digest),
+        ("fenced", &digest),
+        ("claim-denied", &digest),
+        ("prepared", &other_digest),
+        ("claimed", &other_digest),
+    ]
+    .map(|(stage, digest)| (stage, timing.join(format!("{digest}.{stage}"))));
+    let early: Vec<_> = markers
+        .iter()
+        .filter_map(|(stage, marker)| marker.try_exists().unwrap().then_some(*stage))
+        .collect();
+    assert!(
+        early.is_empty(),
+        "timing markers published while the writer was paused: {early:?}"
+    );
+
+    drop(stalled);
+    drain();
+    for (stage, marker) in markers {
+        assert!(marker.is_file(), "missing {stage} marker after resuming");
+    }
     let asked = rex.lock().unwrap();
     let closed = asked.iter().filter(|ask| ask["run"] == "close");
     let closed: Vec<_> = closed.map(|ask| &ask["block"]).collect();

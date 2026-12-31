@@ -1811,7 +1811,7 @@ impl DaemonState {
             .await?;
         let state = self.clone();
         let id = id.to_owned();
-        let updated = crate::blocking::run(move || -> io::Result<Option<TaskRecord>> {
+        let (updated, timing_opening) = crate::blocking::run(move || -> io::Result<_> {
             let home = state.effective_home_dir();
             let holds = vapor_providers::mission_receipts::holds(&home, &id, req.pid);
             let wrapper = crate::connections::wrapper(&state, &id);
@@ -1860,16 +1860,31 @@ impl DaemonState {
                 .is_some_and(|task| state.registration_changed_needs(task, prior.as_ref()));
             drop(store);
             drop(report);
+            let timing_opening = if local_wrapper
+                && holds
+                && let Some(task) = &attached
+                && matches!(
+                    vapor_proto::missions::mission_of(task),
+                    Some((_, vapor_proto::home::Role::Worker))
+                ) {
+                Some(crate::home::actions::opening_id(task))
+            } else {
+                None
+            };
             if invalidated {
                 crate::notifications_v2::refresh_session(&state, &id);
             }
-            Ok(attached)
+            Ok((attached, timing_opening))
         })
         .await
         .map_err(io::Error::other)??;
 
         if let Some(ref task) = updated {
             self.persist_tasks().await?;
+            if let Some(opening) = timing_opening {
+                use vapor_providers::mission_receipts::timing::{Stage, Trace};
+                Trace::for_opening(&self.effective_home_dir(), &opening).record(Stage::Registered);
+            }
             self.publish_if_present(task.clone());
             self.inner.runtime.panes.wake.notify_one();
         }
