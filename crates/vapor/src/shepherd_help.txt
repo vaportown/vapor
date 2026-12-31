@@ -6,6 +6,7 @@ Check disk space, preview cleanup, or look for unfinished work.
                          [--dir <checkout>] [--idle 7d] [--json]
   vapor shepherd reclaim --worktrees [--dry-run | --apply PLAN | --schedule PLAN [--below <size>]]
                                      [--dir <main-checkout>] [--idle 7d] [--json]
+  vapor shepherd reclaim --worktrees (--pause | --resume) [--dir <main-checkout>] [--json]
   vapor shepherd reclaim --status [--json]
   vapor shepherd reclaim --pause [--dir <checkout>] [--json]
   vapor shepherd status [--json]
@@ -34,7 +35,7 @@ below the reserve. Two readings at or above --recover close it. Dismiss
 hides it for this incident. Run pause to stop and forget the watch.
 The watch never deletes files.
 
-Disk cleanup starts off. In your own terminal at a Git checkout root, run
+Build cache cleanup starts off. In your terminal at a Git checkout root, run
 vapor shepherd reclaim --dry-run. Review each path, the estimated size,
 and the reasons for skips. Use --idle 1d to 365d (default 7d). Run again
 with --apply PLAN and the same folder and idle period to delete eligible
@@ -59,36 +60,51 @@ on this computer, including future builds. Pick your own threshold. The
 daemon removes at most one eligible cache per checkout per hour when
 free space falls below it. A schedule starts with the next hour.
 Use --status for schedules and recent results. Use --pause --dir . to
-stop schedules here, or --pause alone for all. These commands leave the
-disk watch and health checks alone.
+stop schedules and automatic cleanup here, or --pause alone for all.
+These commands leave the disk watch and health checks alone.
 
-From the main checkout, preview worktrees used by ended sessions.
+With Shepherd on, Vapor automatically removes merged worktrees used by
+ended sessions. No preview or confirmation is needed. Every hour, the
+daemon checks up to 16 linked copies on this computer and removes at most
+one. It waits seven days after the latest session activity, verified merge,
+or checkout change. Check the result in your own terminal.
+
+  vapor shepherd reclaim --status
+  vapor shepherd reclaim --worktrees --pause
+  vapor shepherd reclaim --worktrees --resume
+
+Add --dir . in a main checkout to exclude it or remove its exclusion.
+A global resume keeps those exclusions. Pausing automatic checks leaves
+custom schedules alone. To keep a copy, use git worktree lock PATH.
+
+Shepherd checks for the exact commit in a saved landing or in the default
+branch and its local reflog. For the branch check, Shepherd uses origin/HEAD.
+With no remotes, it uses main or master only when the primary checkout is
+on that branch. It skips the main checkout, mission copies, locked or
+detached worktrees, and copies with pending work, changes, extra files,
+or uncertain checks. Even ignored build output keeps the copy. Automatic
+checks require the original session path and a checkout that was in place
+when that session started.
+
+For a manual pass or custom schedule, preview from the main checkout.
 
   vapor shepherd reclaim --worktrees --dry-run
 
-Review the paths, branches, commits, and estimated sizes. Each preview
-covers up to 16 linked copies with sessions that exited in those folders.
-The default wait is seven days after the last session, merge, or change.
-Use --idle 1d to 365d to change it. Shepherd checks for the exact commit
-in a saved landing or in the default branch and its local reflog. For the
-branch check, Shepherd uses origin/HEAD. With no remotes, it uses main or
-master only when the primary checkout is on that branch.
-It skips the main checkout, mission copies, locked or detached worktrees,
-and copies with pending work, changes, extra files, or uncertain checks.
-Even ignored build output keeps the copy. Estimates can include shared blocks.
-
-Use --worktrees --apply PLAN for one pass. Use --worktrees --schedule PLAN
-to remove at most one reviewed copy per hour after the wait. Add --below
-10GiB to require low space. Repeat the same --idle and --dir options.
-A schedule covers only the reviewed copies. A changed copy needs a new
-preview. Cache schedules never remove worktrees.
+Review paths, branches, commits, and estimated sizes. Estimates can include
+shared blocks. Use --worktrees --apply PLAN for one pass. A custom schedule
+with --worktrees --schedule PLAN replaces automatic cleanup here. It covers
+only the listed copies, at most one per hour. Use --idle 1d to 365d for
+a different wait and repeat the same --idle and --dir options. Add --below
+10GiB to the schedule to require low space. A changed copy needs a new plan.
+Automatic cleanup stays paused here after a custom schedule ends. Resume
+it with --worktrees --resume --dir . in the main checkout.
 
 Shepherd keeps the branch and session history. Before reopening a session
 in a removed folder, recreate it with git worktree add PATH BRANCH.
 Find the last 16 worktree removal attempts in vapor shepherd reclaim --status.
 
-A stopped or unconfirmed removal suspends that schedule. Pause it and
-preview again before scheduling. Stop builds and inspect the sibling folder
+An interrupted removal suspends automatic cleanup or the affected schedule.
+Before resuming or scheduling again, stop builds and inspect the sibling folder
 named .vapor-reclaim- followed by the folder name. Restore it only if the
 original path is absent. Shepherd never replaces a new folder on recovery.
 

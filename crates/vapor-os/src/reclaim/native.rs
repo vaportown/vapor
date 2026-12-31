@@ -513,6 +513,17 @@ fn inspect_with(
 }
 
 impl Candidate {
+    /// Was this regular file already in the snapshot's state by the given
+    /// time? Moving or replacing a Git pointer changes its inode timestamps.
+    pub fn unchanged_by(&self, name: &CStr, seconds: u64) -> bool {
+        self.tree.children.get(name).is_some_and(|entry| {
+            let stamp = &entry.stamp;
+            let (sec, nanos) = stamp.modified.max(stamp.changed);
+            !stamp.directory()
+                && u64::try_from(sec).is_ok_and(|s| s + u64::from(nanos != 0) <= seconds)
+        })
+    }
+
     /// Latest worktree modification or metadata change, rounded up.
     pub fn latest_secs(&self) -> u64 {
         self.scan.latest

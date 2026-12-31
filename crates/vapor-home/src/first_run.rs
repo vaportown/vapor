@@ -1941,7 +1941,7 @@ impl Page<'_> {
         // make a person scroll to confirm a list that would otherwise fit.
         let height = usize::from(self.cx.rows);
         let command = "vapor shepherd reclaim --dry-run";
-        self.words(Tone::Dim, "Preview optional disk cleanup in a Git checkout");
+        self.words(Tone::Dim, "Preview build caches in a Git checkout");
         self.words(Tone::Dim, command);
         self.gap();
         let room = height.saturating_sub(self.lines.len() + 2);
@@ -1949,7 +1949,7 @@ impl Page<'_> {
         if rows.lines.len() < height && rows.lines.len() + self.lines.len() >= height {
             self.lines.clear();
             // A 54 by 24 terminal has one spare row above the switches.
-            let hint = format!("Preview cleanup {command}");
+            let hint = format!("Preview caches {command}");
             if rows.lines.len() + 1 < height && hint.width() <= usize::from(self.cx.width) {
                 self.words(Tone::Dim, &hint);
             }

@@ -34,8 +34,10 @@ VAPORD_LONG_RUN=(
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
   command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path
   command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon
+  home::reclaim::tests::automatic_cleanup_requires_the_original_checkout_at_session_start
   home::reclaim::tests::reviewed_worktrees_age_after_merge_and_survive_reuse_or_interruption
   home::reclaim::tests::schedule_binds_the_reviewed_paths_and_stops_after_a_pause_or_replacement
+  home::reclaim::tests::shepherd_finds_merged_session_worktrees_on_its_own
   home::reclaim::tests::squash_merge_needs_the_ended_sessions_exact_head_and_age
   home::reclaim::tests::test_output_needs_a_dedicated_ignored_cache_with_its_own_tag
   missions::desk::tests::a_failed_git_probe_never_starts_a_worker_in_the_original_folder

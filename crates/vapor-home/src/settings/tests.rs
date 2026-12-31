@@ -164,8 +164,7 @@ fn closing_finished_sessions_explains_where_to_read_the_reply() {
 fn a_sentence_stands_beside_its_name_or_under_it() {
     let settings = with(|settings| set(settings, Setting::ContinueTurns, false, None));
     let list = List::of(&Setting::FIRST_RUN, &settings, &Chosen::default());
-    // Each has one row, except for the two that nobody may miss: what goes through without the
-    // person, and who reads their text at what price.
+    // Approvals, worktree removal, and summary terms have a second row.
     let beside = "\
 Default effort for new sessions    Best uses up your limits sooner.
 (•) Best                           Opus max, Astra persistent, Neon xhigh.
@@ -178,6 +177,7 @@ Vapor does these without asking.
 [ ] Continue incomplete turns      After errors, limits, or missed work.
 [✓] Switch logins at usage limits  The conversation can go to any client.
 [✓] Run Vapor Shepherd             Checks health and GitHub PRs every 2h.
+                                   Removes merged worktrees after 7 days.
 [ ] Local question hints           Send question lines to local Ollama.
 [✓] Summarize sessions             Session text goes to Claude, Codex, or
                                    Antigravity, at most 20 cents a day.";
@@ -203,12 +203,13 @@ Vapor does these without asking.
     The conversation can go to any client.
 [✓] Run Vapor Shepherd
     Checks health and GitHub PRs every 2h.
+    Removes merged worktrees after 7 days.
 [ ] Local question hints
     Send question lines to local Ollama.
 [✓] Summarize sessions
     Session text goes to Claude, Codex, or
     Antigravity, at most 20 cents a day.";
-    assert_eq!(text(&rows(&list, 50, 22).lines), under);
+    assert_eq!(text(&rows(&list, 50, 23).lines), under);
     // On a phone, everything to press has space under it.
     let phone = "\
 Default effort for new sessions
@@ -273,7 +274,11 @@ fn a_sentence_has_one_row_from_eighty_columns_on_and_none_ends_with_a_word_alone
                     assert!(last.trim().contains(' '), "{last} at {width}");
                     let most = match item.what {
                         What::Switch(Setting::CloseFinished) => 3,
-                        What::Switch(Setting::ApprovePermissions | Setting::SummarizeSessions) => 2,
+                        What::Switch(
+                            Setting::ApprovePermissions
+                            | Setting::Shepherd
+                            | Setting::SummarizeSessions,
+                        ) => 2,
                         _ => 1,
                     };
                     assert!(width < 75 || own.len() == most, "{last} at {width}");
@@ -306,6 +311,10 @@ fn shepherd_pr_access_is_visible_in_compact_settings_and_setup() {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(
+                    shown.contains("Removes merged worktrees after 7 days."),
+                    "{shown} at {width}"
+                );
                 let row = item(menu, What::Switch(setting)).foot(view.short, &cx(width));
                 let action = foot(row, width);
                 assert!(
@@ -335,19 +344,19 @@ fn under_the_names_the_list_uses_the_room_there_is() {
     let list = all(&settings);
     let blanks = |rows: &Rows| rows.lines.iter().filter(|line| is_blank(line)).count();
     for (room, used, blank, short) in [
-        (60, 49, 14, false),
-        (49, 49, 14, false),
-        (48, 36, 1, false),
-        (36, 36, 1, false),
-        (35, 27, 1, true),
-        (4, 27, 1, true),
+        (60, 50, 14, false),
+        (50, 50, 14, false),
+        (49, 37, 1, false),
+        (37, 37, 1, false),
+        (36, 28, 1, true),
+        (4, 28, 1, true),
     ] {
         let rows = rows(&list, 50, room);
         let shown = (rows.lines.len(), blanks(&rows), rows.short);
         assert_eq!(shown, (used, blank, short), "{room}");
     }
     // When `may` is false, every first-run sentence stays visible.
-    for (room, used) in [(29, 29), (28, 22), (22, 22), (4, 22)] {
+    for (room, used) in [(30, 30), (29, 23), (23, 23), (4, 23)] {
         let rows = setup.rows(&cx(50), room, false);
         assert_eq!((rows.lines.len(), rows.short), (used, false), "{room}");
     }
@@ -369,6 +378,7 @@ Vapor does these without asking.
 [✓] Focus Needs you when idle
 [✓] Questions below their session
 [✓] Run Vapor Shepherd
+    Removes merged worktrees after 7 days.
 [ ] Local question hints
     Send question lines to local Ollama.
 [ ] Close finished sessions
@@ -410,6 +420,7 @@ fn the_last_row_says_what_the_list_leaves_out_and_what_enter_does() {
     for setting in ALL {
         let item = item(&list, What::Switch(setting));
         let says = match item.more.as_str() {
+            more if setting == Setting::Shepherd => halves(more).1,
             "" => setting.label(),
             more => more,
         };
@@ -955,6 +966,9 @@ proptest! {
                 whole.push(item.says.clone());
             } else if item.what == What::Switch(Setting::Shepherd) && (first || !item.on) {
                 whole.push("GitHub PRs every 2h.".into());
+            }
+            if item.what == What::Switch(Setting::Shepherd) && !item.must {
+                whole.push("Removes merged worktrees after 7 days.".into());
             }
             let notice = matches!(
                 item.what,

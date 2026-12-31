@@ -44,6 +44,10 @@ mod unsupported {
             match *self {}
         }
 
+        pub fn unchanged_by(&self, _: &std::ffi::CStr, _: u64) -> bool {
+            match *self {}
+        }
+
         pub fn latest_secs(&self) -> u64 {
             match *self {}
         }
