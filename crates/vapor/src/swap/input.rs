@@ -337,6 +337,9 @@ fn closes_side_question(key: &[u8]) -> bool {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TurnKeys {
     pub(super) drafted: bool,
+    // A second field can retain the text even after Ctrl+U on the
+    // current line. Count draft starts without retaining the text.
+    drafts: u64,
     in_paste: bool,
     /// Single-line ASCII draft buffer for recognizing `/new` and `/clear` submits.
     line: [u8; 16],
@@ -350,6 +353,13 @@ pub(super) struct TurnKeys {
 }
 
 impl TurnKeys {
+    fn start_draft(&mut self) {
+        if !self.drafted {
+            self.drafts += 1;
+            self.drafted = true;
+        }
+    }
+
     fn clear_line(&mut self) {
         self.line_len = 0;
         self.line_dirty = false;
@@ -436,7 +446,7 @@ impl TurnKeys {
                 // Escape to interrupt a turn, and then `/new` or `/clear`, can arrive
                 // together.
                 [0x1b, b'/'] => {
-                    self.drafted = true;
+                    self.start_draft();
                     self.push_line_byte(b'/');
                 }
                 [0x1b, ..] => self.line_dirty |= self.line_len > 0,
@@ -453,7 +463,7 @@ impl TurnKeys {
     fn read_text(&mut self, b: u8, at_limit: bool, out: &mut TurnKeysRead) {
         match b {
             b'\r' | b'\n' if self.in_paste => {
-                self.drafted = true;
+                self.start_draft();
                 self.line_dirty = true;
             }
             b'\r' | b'\n' => {
@@ -478,11 +488,11 @@ impl TurnKeys {
                 }
             }
             0x20..=0x7e => {
-                self.drafted = true;
+                self.start_draft();
                 self.push_line_byte(b);
             }
             0x80..=0xff | b'\t' => {
-                self.drafted = true;
+                self.start_draft();
                 self.line_dirty = true;
             }
             _ => self.line_dirty |= self.line_len > 0,
@@ -582,21 +592,31 @@ impl InputRouter {
 
     /// A bracketed paste belongs to the person from the first marker. The body
     /// can arrive after any quiet interval, while the editor looks empty.
-    fn input_free(&self, check_text: bool) -> bool {
-        self.keys
-            .lock()
-            .is_ok_and(|keys| !(keys.in_paste || check_text && keys.drafted))
-            && !self.input.counts().panel.holding()
+    fn input_free(&self, check_text: bool) -> Option<u64> {
+        let drafts = {
+            let keys = self.keys.lock().ok()?;
+            if keys.in_paste || check_text && keys.drafted {
+                return None;
+            }
+            keys.drafts
+        };
+        (!self.input.counts().panel.holding()).then_some(drafts)
+    }
+
+    /// Two empty lines can have a whole edit between them, even in one read.
+    pub(super) fn empty_draft_generation(&self) -> Option<u64> {
+        self.input_free(true)
     }
 
     pub(super) fn has_draft(&self) -> bool {
-        !self.input_free(true)
+        self.empty_draft_generation().is_none()
     }
 
     /// Antigravity leaves its live editor under the refusal. It can take
     /// text before painting it. Other clients can take keys for the picker.
     pub(super) fn can_leave_limit(&self, provider: ProviderKind) -> bool {
         self.input_free(provider == ProviderKind::Antigravity)
+            .is_some()
     }
 
     /// A read after which nothing else comes for a while.

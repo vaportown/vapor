@@ -181,7 +181,9 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<Question>
     let (column, _) = *question.first()?;
     let question: Vec<_> = question.into_iter().map(|(_, row)| row).collect();
     let mut original = joined(&question, &joints(&question, room(column)));
-    if tabbed || boxes || editing {
+    // The client can change the case of a shortcut. A change in the
+    // placeholder itself can be the person's saved write-in.
+    if tabbed || boxes || editing || write_in != [WRITE_IN] {
         return Some(Question::preview(
             Kind::Claude,
             original,
@@ -214,7 +216,7 @@ pub(crate) fn read(lines: &[String], columns: Option<usize>) -> Option<Question>
     let body: Vec<_> = panel.iter().map(|row| row.replacen('❯', " ", 1)).collect();
     Some(Question {
         original,
-        claude_choices_at: Some(prompt_end),
+        choices_at: Some(prompt_end),
         control: Control::Choices { labels, selected },
         kind: Kind::Claude,
         pending: None,

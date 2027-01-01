@@ -493,7 +493,29 @@ fn pills(
     ticked: &[usize],
     cx: &Cx,
 ) -> Vec<Line> {
-    let apart = |gap| spread(need, choices, on, ticked, gap, cx);
+    let mut buttons: Vec<_> = choices
+        .iter()
+        .map(|&choice| (choice, label(choice, need, ticked)))
+        .collect();
+    // [queue.person-answers] A client can offer "Now" and "Later".
+    // Number all its answers on a collision, since another answer
+    // could already say "2. Later". Keep the original tap targets.
+    if matches!(need.kind, NeedKind::Question | NeedKind::CheckSession)
+        && buttons.iter().any(|(choice, command)| {
+            !matches!(choice, Choice::Answer(_))
+                && buttons.iter().any(|(choice, answer)| {
+                    matches!(choice, Choice::Answer(_))
+                        && answer.split_whitespace().eq(command.split_whitespace())
+                })
+        })
+    {
+        for (choice, words) in &mut buttons {
+            if let Choice::Answer(n) = *choice {
+                *words = format!("{}. {words}", n + 1);
+            }
+        }
+    }
+    let apart = |gap| spread(need, &buttons, on, gap, cx);
     let (rows, closer) = (apart("  "), apart(" "));
     if closer.len() < rows.len() {
         closer
@@ -506,21 +528,19 @@ fn pills(
 /// for the thumb. An answer is never cut, and one that takes several rows has them to itself.
 fn spread(
     need: &Need,
-    choices: &[Choice],
+    buttons: &[(Choice, String)],
     on: Option<usize>,
-    ticked: &[usize],
     gap: &str,
     cx: &Cx,
 ) -> Vec<Line> {
     // The space before the first word and the one after the last stand in the margins.
     let width = usize::from(cx.width) + 2;
     let (mut rows, mut row, mut used) = (Vec::new(), Line::default(), 0);
-    for (n, choice) in choices.iter().copied().enumerate() {
+    for (n, &(choice, ref words)) in buttons.iter().enumerate() {
         if choice == Choice::Write && need.reply == Reply::Text {
             continue;
         }
-        let words = label(choice, need, ticked);
-        let parts = wrap(&words, width - 2, 2);
+        let parts = wrap(words, width - 2, 2);
         for (part, words) in parts.iter().enumerate() {
             let pill = pill(choice, need, words, on == Some(n));
             if used > 0 && (parts.len() > 1 || used + gap.len() + pill.width() > width) {

@@ -2452,6 +2452,71 @@ fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
 /// Nothing was answered.
 const NONE: [&str; 0] = [];
 
+// [queue.person-answers] An answer called Later belongs to the client.
+// The Later beside it belongs to Vapor. Only one can send an answer.
+#[test]
+fn an_answer_named_after_a_button_has_its_own_label_and_tap() {
+    for client in Client::ALL {
+        let mut item = need(
+            "form",
+            "Release",
+            "When should we start?",
+            Reply::One {
+                answers: answers(&[
+                    ("a", "Later"),
+                    ("b", "Open"),
+                    ("c", "Other…"),
+                    ("d", "1. Later"),
+                    ("other", "Write an answer…"),
+                ]),
+            },
+        );
+        item.client = Some(client);
+        item.seen = "question-1".into();
+        for cols in [40, 60, 80, 120] {
+            for (label, id) in [
+                ("1. Later", Some("a")),
+                ("2. Open", Some("b")),
+                ("3. Other…", Some("c")),
+                ("4. 1. Later", Some("d")),
+                ("Later", None),
+                ("Open", None),
+                ("Other…", None),
+            ] {
+                let mut screen = at_the_queue((cols, 26), feed([item.clone()]));
+                let page = screen.frame();
+                let (col, row) = place(page, label)
+                    .unwrap_or_else(|| panic!("{client:?} {cols} {label} {:?}", on_screen(page)));
+                screen.input(Input::Tap { col, row }, 3_000);
+                screen.frame();
+                let requests = asked(&mut screen);
+                let sent: Vec<_> = requests
+                    .iter()
+                    .filter(|r| matches!(r, HomeRequest::Answer { .. }))
+                    .collect();
+                if let Some(id) = id {
+                    assert_eq!(
+                        sent,
+                        [&HomeRequest::Answer {
+                            need: "form".into(),
+                            seen: "question-1".into(),
+                            given: Given::One(id.into()),
+                        }]
+                    );
+                } else {
+                    assert!(sent.is_empty(), "{label}");
+                    assert_eq!(
+                        requests
+                            .iter()
+                            .any(|r| matches!(r, HomeRequest::Open { .. })),
+                        label == "Open"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // [queue.first] [queue.changed] Check the selected item as the wrapper
 // replaces a count or the first page, including on the narrow screen.
 #[test]

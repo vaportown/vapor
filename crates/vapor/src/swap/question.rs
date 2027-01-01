@@ -45,11 +45,18 @@ enum Phase {
     Unconfirmed,
 }
 
+struct WriteIn {
+    client: Instant,
+    // None once we cannot rule out a saved edit.
+    empty: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct Questions {
     next: u64,
     live: Option<Offered>,
     freeform: Option<Instant>,
+    write_in: Option<WriteIn>,
 }
 
 /// Render and execute the same ordered set of actions. A scroll cannot
@@ -224,6 +231,39 @@ impl Questions {
             || (panel.control == Control::Recover(Recovery::Expand) && panel.body.is_empty())
     }
 
+    // [queue.unsure] Leaving a write-in can put the pointer on a
+    // named choice while keeping a draft identical to the hint.
+    // Claude Code sends both. Codex appends the next paste.
+    fn protect_write_in(&mut self, client: Instant, router: &InputRouter, panel: &mut Question) {
+        if panel.kind == Kind::Async && panel.choice_prompt().is_none() {
+            // A verified text-only page has a separate editor. An
+            // untouched menu can stop tracking keys while it is away.
+            // A possible edit stays private across a round trip.
+            if panel.control == Control::Text {
+                self.write_in.take_if(|field| {
+                    field.empty.is_some() && field.empty == router.empty_draft_generation()
+                });
+            }
+            return;
+        }
+        if !matches!(panel.kind, Kind::Claude | Kind::Async) {
+            return;
+        }
+        let empty = router.empty_draft_generation();
+        let field = self.write_in.get_or_insert(WriteIn { client, empty });
+        if field.empty != empty || panel.kind == Kind::Claude && panel.control == Control::Preview {
+            field.empty = None;
+        }
+        if field.empty.is_none()
+            && matches!(panel.control, Control::Choices { .. })
+            && let Some(prompt) = panel.choice_prompt()
+        {
+            panel.original.truncate(prompt.len());
+            panel.body.clone_from(&panel.original);
+            panel.control = Control::Preview;
+        }
+    }
+
     pub(super) fn observe(
         &mut self,
         link: &Link,
@@ -231,14 +271,19 @@ impl Questions {
         view: &ScreenView,
         local: MenuSelection<'_>,
     ) {
-        if self.freeform.is_some()
-            && view.at_empty_prompt
+        self.write_in.take_if(|field| field.client != pty.started);
+        if (self.freeform.is_some() || self.write_in.is_some())
+            && (view.at_empty_prompt || at_work(view.classification))
             && !view.working_question
+            && !view.person_question()
             && pty.screen.frame_complete()
             && pty.screen.drawn_since_resize()
             && pty.output_current()
         {
-            self.freeform = None;
+            if view.at_empty_prompt {
+                self.freeform = None;
+            }
+            self.write_in = None;
         }
         if self.live.is_none() && !view.person_question() && !view.working_question {
             return;
@@ -304,6 +349,9 @@ impl Questions {
             }
         });
         let mut current = current.filter(|q| self.permits(pty.started, q));
+        if let Some(panel) = &mut current {
+            self.protect_write_in(pty.started, local.router, panel);
+        }
         let Some(live) = self.live.as_mut() else {
             if let Some(panel) = current {
                 self.show(link, owner, panel);
@@ -627,7 +675,7 @@ impl Offered {
             // That change alone doesn't confirm a key.
             if current.control == Control::Preview {
                 return old
-                    .claude_choice_prompt()
+                    .choice_prompt()
                     .is_some_and(|prompt| prompt != current.original);
             }
             return old.body != current.body;

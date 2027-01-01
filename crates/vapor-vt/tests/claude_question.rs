@@ -237,6 +237,12 @@ fn editing_and_reviewing_show_only_the_public_prompt() {
 // [queue.unsure] [queue.person-answers]
 #[test]
 fn the_text_field_is_no_answer_and_keeps_its_draft_to_itself() {
+    for typed in ["Type  something else", "type SOMETHING else"] {
+        let near = read(&QUESTION.replace("Type something else", typed)).unwrap();
+        assert!(near.control == Control::Preview);
+        assert_eq!(near.original, "Which parser should stay?");
+        assert!(!near.body.contains(typed));
+    }
     // The client answers with the draft too, whichever choice the pointer is on.
     for draft in [
         "a private note",
@@ -611,7 +617,7 @@ proptest! {
             format!("{} {}", paragraphs.join(" "), all.join(" "))
         );
         let prompt = paragraphs.join("\n\n");
-        prop_assert_eq!(shown.claude_choice_prompt(), Some(prompt.as_str()));
+        prop_assert_eq!(shown.choice_prompt(), Some(prompt.as_str()));
         let start = format!("{prompt}\n\n");
         prop_assert!(shown.original.starts_with(&start), "{}", shown.original);
     }

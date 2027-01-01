@@ -800,6 +800,99 @@ fn numbered_drafts_are_never_options_or_part_of_the_preview() {
     }
 }
 
+// [queue.unsure] The first and last lines of a paste can both look
+// like empty editors. Neither makes the intervening rows public.
+#[test]
+fn only_the_final_row_can_mark_an_empty_codex_editor() {
+    let answer = "› Type your answer (optional)";
+    let notes = "› Add notes";
+    for (choices, marker, hint) in [
+        ("", answer, "enter to submit answer | esc to interrupt"),
+        (
+            "  › 1. Desktop\n    2. Phone\n",
+            notes,
+            "tab or esc to clear notes | enter to submit answer",
+        ),
+    ] {
+        let top = format!("  Question 1/1 (1 unanswered)\n  Which target?\n\n{choices}");
+        let end = format!("\n  ────────────\n\n  {hint}");
+        let empty = format!("{top}  {marker}{end}");
+        assert!(matches!(
+            read(&empty).unwrap().control,
+            Control::Text | Control::Notes { .. }
+        ));
+        for first in [answer, notes] {
+            for margin in ["  ", "    "] {
+                let form = format!("{top}  {first}\n    Private draft\n{margin}{marker}{end}");
+                assert!(read(&form).is_none(), "{form:?}");
+                for cols in [40, 60, 80, 120] {
+                    let mut screen = VtScreen::new(24, cols, 0);
+                    screen.feed(form.replace('\n', "\r\n").as_bytes());
+                    let live = vapor_vt::question::read_live_question(
+                        ProviderKind::Codex,
+                        &screen,
+                        &screen.visible_lines(),
+                    );
+                    assert!(live.is_none(), "{form:?} at {cols}");
+                }
+            }
+        }
+    }
+    // A clipped list can lose its selected row. A numbered paste
+    // followed by an indented placeholder cannot supply it.
+    let clipped = "  Question 1/1 (1 unanswered)\n  Which target?\n    1. Desktop\n  › 2. Private draft\n    › Add notes\n  tab or esc to clear notes | enter to submit answer";
+    assert!(read(clipped).is_none());
+}
+
+// [queue.unsure] Codex keeps the pointer bold even when the person
+// types the exact words of the hint. Only the empty hint is dim.
+#[test]
+fn typing_the_placeholder_retires_the_empty_editor() {
+    for (choices, hint, keys) in [
+        (
+            "",
+            "Type your answer (optional)",
+            "enter to submit answer | esc to interrupt",
+        ),
+        (
+            "  › 1. Desktop\r\n    2. Phone\r\n",
+            "Add notes",
+            "tab or esc to clear notes | enter to submit answer",
+        ),
+    ] {
+        for cols in [40, 60, 80, 120] {
+            let mut screen = VtScreen::new(24, cols, 0);
+            let read = |screen: &VtScreen| {
+                vapor_vt::question::read_live_question(
+                    ProviderKind::Codex,
+                    screen,
+                    &screen.visible_lines(),
+                )
+                .unwrap()
+            };
+            let keys = keys.replace(" | ", "\r\n  ");
+            let form = format!(
+                "  Question 1/1 (1 unanswered)\r\n  Which target?\r\n{choices}  \x1b[1m›\x1b[22m \x1b[2m{hint}\x1b[22m\r\n  ────────────\r\n  {keys}"
+            );
+            screen.feed(form.as_bytes());
+            let empty = read(&screen);
+            assert!(matches!(
+                empty.control,
+                Control::Text | Control::Notes { .. }
+            ));
+            let row = 3 + choices.lines().count();
+            for ink in ["\x1b[2m", ""] {
+                let last = hint.chars().last().unwrap();
+                screen.feed(format!("\x1b[{row};5H{ink}{hint}\x1b[22m\x08{last}").as_bytes());
+                let draft = read(&screen);
+                assert!(draft.control == Control::Preview);
+                assert!(draft.original.contains("Which target?"));
+                assert!(!draft.original.contains(hint) && !draft.body.contains(hint));
+            }
+        }
+    }
+}
+
 #[test]
 fn an_async_preview_keeps_history_and_numbered_continuations_private() {
     let panel=read("1 of 2\nprivate previous conversation\n\nSecond\n\n› 1. Yes\n  2. Other\nenter submit ⌃] skip ⇧→ main prompt").unwrap();

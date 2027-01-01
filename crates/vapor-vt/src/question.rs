@@ -16,9 +16,9 @@ pub(crate) const MAX_BYTES: usize = 16_384;
 pub struct Question {
     /// Includes descriptions and navigation hints. No editor content.
     pub original: String,
-    // Claude Code's prompt can itself contain several paragraphs.
-    // Remember the boundary before appending labels and descriptions.
-    pub(crate) claude_choices_at: Option<usize>,
+    // A prompt can contain paragraphs. Keep the boundary before
+    // appending labels, descriptions, and a write-in field.
+    pub(crate) choices_at: Option<usize>,
     pub control: Control,
     pub kind: Kind,
     /// Known number of pending Codex questions, independent of the cursor.
@@ -38,7 +38,7 @@ impl Question {
     pub(crate) fn preview(kind: Kind, original: String, body: String) -> Self {
         Self {
             original,
-            claude_choices_at: None,
+            choices_at: None,
             body,
             kind,
             control: Control::Preview,
@@ -49,10 +49,10 @@ impl Question {
         }
     }
 
-    /// The same words remain when Claude Code opens the write-in editor.
+    /// The public prompt above a menu with a write-in field.
     #[must_use]
-    pub fn claude_choice_prompt(&self) -> Option<&str> {
-        self.original.get(..self.claude_choices_at?)
+    pub fn choice_prompt(&self) -> Option<&str> {
+        self.original.get(..self.choices_at?)
     }
 
     /// [queue.unsure] Keep the editor boundary through a resize, even
@@ -629,7 +629,7 @@ fn expansion(region: &[String], narrow: bool) -> Option<Question> {
 
 fn request_space(private: Vec<String>) -> Question {
     Question {
-        claude_choices_at: None,
+        choices_at: None,
         original: "Request a larger view to separate the Codex question from the editor.".into(),
         control: Control::Recover(Recovery::Expand),
         kind: Kind::Async,
@@ -772,7 +772,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         })
     {
         return Some(Question {
-            claude_choices_at: None,
+            choices_at: None,
             original: "Codex has a draft answer. Clear the line before writing a new answer."
                 .into(),
             control: Control::Recover(Recovery::ClearLine),
@@ -844,8 +844,8 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     // [queue.unsure] A numbered draft followed by "tab to add notes"
     // can imitate a menu. Its continuation sits under the editor text.
     // The client's own shortcut begins at the counter's left margin.
+    let margin = |s: &str| s.find(strip_box_frame(s));
     if kind == Kind::Request {
-        let margin = |s: &str| s.find(strip_box_frame(s));
         let left = margin(&region[0]);
         if margin(&visible[stop]) != left {
             return None;
@@ -862,20 +862,26 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         }
     }
     let content = &region[..stop - start];
-    if editor {
+    // Bind the placeholder to this one row. A paste may include the
+    // words of either placeholder, even at both ends of the draft.
+    let placeholder = if editor {
         let last = content
             .iter()
-            .rev()
-            .find(|s| !s.trim().is_empty() && !is_decorative(s))?;
+            .rposition(|s| !s.trim().is_empty() && !is_decorative(s))?;
         let empty = if notes {
             "› Add notes"
         } else {
             "› Type your answer (optional)"
         };
-        if strip_box_frame(last) != empty {
+        // Continuations are indented. An echo check may restore the
+        // empty editor without its original left padding.
+        if strip_box_frame(&content[last]) != empty || margin(&content[last]) > margin(&region[0]) {
             return None;
         }
-    }
+        Some(last)
+    } else {
+        None
+    };
     let request = if kind == Kind::Request {
         Some(request_header(content)?)
     } else {
@@ -893,10 +899,10 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         && request.as_ref().is_none_or(|header| header.active)
         && (kind != Kind::Async || !navigation || pending.is_some());
     let mut first = None;
-    let mut notes_visible = false;
     let mut original: Vec<&str> = Vec::new();
     let mut body = Vec::new();
     let mut has_prompt = false;
+    let mut choices_at = None;
     let mut last_option: Option<usize> = None;
     let mut selected_row = None;
     let mut column = None;
@@ -939,9 +945,20 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         if literal.contains("reverse-i-search:") || literal.ends_with('…') {
             valid = false;
         }
-        if (kind == Kind::Request && pointed && literal == "Type your answer (optional)")
-            || (kind == Kind::Async && row == "Type your answer")
-        {
+        if placeholder == Some(index) {
+            text = !notes;
+            // A person can type the exact hint. Codex dims only the
+            // empty one, after the pointer. Keep the question visible
+            // without copying or submitting a possible draft.
+            if let Some(screen) = screen {
+                let row = bottom - visible.len() + start + index;
+                let col = text_width(line.split_once('›')?.0) + 1;
+                if row >= screen.rows() || !screen.dim_from(row, col) {
+                    valid = false;
+                    continue;
+                }
+            }
+        } else if kind == Kind::Async && row == "Type your answer" {
             text = true;
         } else if let Some((n, label)) = option(literal) {
             if editor && !notes && pointed {
@@ -966,6 +983,12 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 valid = false;
             }
             if kind == Kind::Async {
+                if labels.is_empty() {
+                    // Each row before the last contributes one newline.
+                    choices_at = original.iter().rposition(|s| !s.is_empty()).map(|last| {
+                        last + original[..=last].iter().map(|s| s.len()).sum::<usize>()
+                    });
+                }
                 // Only a following option proves the preceding label
                 // isn't a write-in field. Keep wrapped actions distinct.
                 if !ambiguous_rows
@@ -999,8 +1022,6 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
                 }
             }
             labels.push(action);
-        } else if pointed && literal == "Add notes" && notes && !notes_visible {
-            notes_visible = true;
         } else if pointed {
             // A partially typed answer belongs only to the person at the keyboard.
             return None;
@@ -1130,7 +1151,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
         }
     } else if notes {
         match selected {
-            Some(selected) if notes_visible && !text => Control::Notes { selected },
+            Some(selected) if placeholder.is_some() => Control::Notes { selected },
             _ => Control::Preview,
         }
     } else if text && labels.is_empty() {
@@ -1162,7 +1183,7 @@ fn complete(lines: &[String], screen: Option<&crate::VtScreen>) -> Option<Questi
     let body = body.join("\n");
     original.extend_from_slice(&end[index..]);
     Some(Question {
-        claude_choices_at: None,
+        choices_at,
         original: original.join("\n"),
         private: private_rows,
         kind,
@@ -1276,7 +1297,7 @@ pub fn codex_prompt(text: &str) -> &str {
 // announcement. A conflicting one must replace even a same-size queue.
 fn queued_panel(lines: &[String], count: u32) -> Question {
     let mut panel = Question {
-        claude_choices_at: None,
+        choices_at: None,
         original: queue_label(count),
         body: String::new(),
         private: Vec::new(),
@@ -1411,6 +1432,7 @@ fn read_inner(
                 q.original =
                     "Codex has a question in a split view. Waiting for one active editor.".into();
                 q.body.clear();
+                q.choices_at = None;
                 q.private.clear();
             }
             return Some(q);

@@ -127,6 +127,125 @@ fn answered(next: &str) -> (Option<bool>, bool) {
     })
 }
 
+// [queue.changed] A text-only question has its own editor. An answer
+// typed there cannot fill in Other on the next page. A saved write-in
+// can survive a visit to that editor, though.
+#[test]
+fn a_text_answer_in_codex_does_not_edit_the_next_menu() {
+    let (mut pty, _reader, written, _) = idle_handoff_client();
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let (link, mut questions) = (Link::default(), Questions::default());
+    pty.provider = ProviderKind::Codex;
+    pty.resize(TermSize { rows: 24, cols: 80 });
+    let text = frame(
+        "• Queued follow-up inputs\n\n  1 of 2\n  Which name?\n\n  \x1b[2mType your answer\x1b[22m\n\n  enter submit ⌃] skip ⇧→ main prompt ⇧← next question",
+    );
+    let menu = frame(
+        "• Queued follow-up inputs\n\n  Which target?\n\n  \x1b[1m› 1. Desktop\x1b[22m\n    2. Phone\n    3. Other\n\n  enter submit ⌃] skip ⇧→ main prompt",
+    );
+    let mut observe = |draw: &str| {
+        pty.draw(draw.as_bytes());
+        let view = ScreenView::read(&pty);
+        for _ in 0..2 {
+            questions.observe(&link, &mut pty, &view, router.selection());
+        }
+        link.shown().0.unwrap()
+    };
+    let pick = Value::Choice(2);
+    for name in ["Alpha", "Beta"] {
+        let first = observe(&text);
+        assert!(first.accepts(&Value::Text(name.into())));
+        router.forward(format!("{name}\r").as_bytes());
+        let last = observe(&menu);
+        assert_ne!(last.id, first.id);
+        assert!(last.accepts(&pick), "{name}");
+    }
+    router.forward(b"\x1b[B\x1b[BOther\x1b[A\x1b[A\x15");
+    assert!(!observe(&menu).accepts(&pick));
+    assert!(observe(&text).accepts(&Value::Text("Gamma".into())));
+    router.forward(b"Gamma\r");
+    assert!(!observe(&menu).accepts(&pick));
+    assert_eq!(
+        written.text(),
+        "Alpha\rBeta\r\x1b[B\x1b[BOther\x1b[A\x1b[A\x15Gamma\r"
+    );
+}
+
+// [queue.unsure] Claude Code sends the write-in with a named answer.
+// Codex appends the next paste to it. After Up either draft can look
+// exactly like the empty hint.
+#[test]
+fn a_write_in_cannot_reenable_buttons_by_copying_the_hint() {
+    let codex = "• Queued follow-up inputs\n\n  Which parser should stay?\n\n  › 1. Old\n    2. New\n    3. Other\n\n  enter submit ⌃] skip ⇧→ main prompt";
+    for (client, ask, hint, idle) in [
+        (ProviderKind::Codex, codex, "Other", samples::CODEX_IDLE),
+        (
+            ProviderKind::Claude,
+            ASK,
+            "Type something else",
+            samples::CLAUDE_IDLE,
+        ),
+    ] {
+        let (mut pty, _reader, written, _) = idle_handoff_client();
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let (link, mut questions) = (Link::default(), Questions::default());
+        pty.provider = client;
+        pty.resize(TermSize { rows: 24, cols: 80 });
+        let menu = frame(ask);
+        let mut observe = |draw: &str| {
+            pty.draw(draw.as_bytes());
+            let view = ScreenView::read(&pty);
+            for _ in 0..2 {
+                questions.observe(&link, &mut pty, &view, router.selection());
+            }
+            link.shown().0
+        };
+        let pick = Value::Choice(1);
+        let first = observe(&menu).unwrap();
+        assert!(first.accepts(&pick));
+        // The whole edit can arrive between two observations of the menu.
+        router.forward(format!("\x1b[B\x1b[B{hint}\x1b[A\x1b[A").as_bytes());
+        let edited = observe(&menu).unwrap();
+        assert_ne!(edited.id, first.id);
+        assert_eq!(edited.original, "Which parser should stay?");
+        assert!(!edited.accepts(&pick));
+        let before = written.0.lock().unwrap().len();
+        for id in [first.id, edited.id] {
+            link.receive(Answer {
+                id,
+                value: pick.clone(),
+                issued_ms: continuous_millis().unwrap(),
+            });
+            assert_eq!(observe(&menu).unwrap().id, edited.id);
+        }
+        assert_eq!(written.0.lock().unwrap().len(), before);
+        // Ctrl+U on a different option does not clear the hidden field.
+        router.forward(b"\x15");
+        assert!(!observe(&menu).unwrap().accepts(&pick));
+        assert!(observe(idle).is_none());
+        assert!(observe(&menu).unwrap().accepts(&pick));
+        // Navigation alone still allows an answer. The edit, the
+        // return to the first row, and Ctrl+U can share one read.
+        router.forward(b"\x1b[B\x1b[A");
+        assert!(observe(&menu).unwrap().accepts(&pick));
+        let edit = format!("\x1b[B\x1b[B\x1b[200~{hint}\x1b[201~\x1b[A\x1b[A");
+        for together in [true, false] {
+            if together {
+                router.forward(format!("{edit}\x15").as_bytes());
+            } else {
+                router.forward(edit.as_bytes());
+                router.forward(b"\x15");
+            }
+            assert!(!router.has_draft());
+            let saved = observe(&menu).unwrap();
+            assert!(!saved.accepts(&pick), "{client:?}, one read: {together}");
+            assert_eq!(saved.original, "Which parser should stay?");
+            assert!(observe(idle).is_none());
+            assert!(observe(&menu).unwrap().accepts(&pick));
+        }
+    }
+}
+
 // [queue.answer-once] Claude Code shows one dialog at a time. Another one confirms the answer, even
 // if Home can't answer that one.
 #[test]

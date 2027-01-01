@@ -126,7 +126,7 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
                 "  › 1. Desktop\r\n    2. Phone\r\n\r\n"
                 "  tab to add notes | enter to submit answer | esc to interrupt")
     text = ("\x1b[?2004h\x1b[2J\x1b[H  Question 1/1 (1 unanswered)\r\n  Which name?\r\n"
-            "  › Type your answer (optional)\r\n  enter to submit answer | esc to interrupt")
+            "  › {}\r\n  enter to submit answer | esc to interrupt")
     queued = "\x1b[?2004h\x1b[2J\x1b[H• Queued follow-up inputs\r\n\r\n"
     submit = "  enter submit   ⌃] skip   ⇧→ main prompt"
     (home / "collapsed").write_text(
@@ -160,8 +160,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-", dir="/tmp") as temporary:
     (home / "remaining").write_text(queued + "  Which target?\r\n\r\n  \x1b[1m› 1. Desktop\x1b[22m\r\n"
                                    "    2. Phone\r\n    3. Other\r\n\r\n" + submit)
     (home / "last_echo").write_text(last.replace("Type your answer", "Alpha"))
-    (home / "text").write_text(text)
-    (home / "echo").write_text(text.replace("Type your answer (optional)", "Alpha"))
+    (home / "text").write_text(text.format("\x1b[2mType your answer (optional)\x1b[22m"))
+    (home / "echo").write_text(text.format("Alpha"))
     (home / "replacement").write_text(question.replace("Which target?", "Which format?").replace(
         "Desktop", "PDF").replace("Phone", "HTML"))
     (home / "first").write_text(question)
