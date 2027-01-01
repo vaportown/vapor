@@ -26,6 +26,205 @@ fn visible(screen: &mut Screen, which: Which, prefix: &str) -> usize {
         .len()
 }
 
+// [screen.rows] [sessions.live] The last card has a title and a one-line update.
+#[test]
+fn the_tall_sessions_grid_gives_unused_rows_back_to_missions() {
+    let mut screen = opened(sample::busy(), true, 300, 95);
+    screen.frame();
+    let id = screen
+        .home
+        .sessions
+        .iter()
+        .find(|s| s.title == "Check the backup job")
+        .unwrap()
+        .id
+        .clone();
+    let outside = screen.tiles.wall.find(&id).unwrap();
+    assert_eq!(outside.rows, 2);
+    assert!(outside.is_tall());
+    assert_eq!(
+        screen.missions.area.start as usize,
+        screen.tiles.body.start as usize + screen.tiles.wall.rows
+    );
+    let before = screen.missions.area.start;
+    super::updates::say(&mut screen, &id, "Found a missing archive.", 2_000);
+    assert!(text(&mut screen).contains("Found a missing archive."));
+    assert!(screen.missions.area.start > before);
+}
+
+// [screen.rows] [screen.tap] [screen.widths] The shorter neighbor used to end
+// its background and its hit area a row before the next pair of cards.
+#[test]
+fn grids_meet_the_heading_and_cover_each_shelf() {
+    let mut home = sample::packed();
+    home.sessions.truncate(4);
+    home.missions.truncate(4);
+    for (i, s) in home.sessions.iter_mut().enumerate() {
+        s.title = format!("Check {i}");
+        s.summary = if i == 1 {
+            "Check the new release on Linux and retry the Mac build."
+        } else {
+            "Ready."
+        }
+        .into();
+        s.folder = "/repo".into();
+        s.repository = Some("repo".into());
+    }
+    for (width, height) in [(80, 48), (158, 48), (219, 48), (245, 80)] {
+        let mut screen = opened(home.clone(), true, width, height);
+        screen.frame();
+        for which in [Which::Sessions, Which::Missions] {
+            let grid = screen.grid(which);
+            let (a, b, next) = (
+                &grid.wall.places[0],
+                &grid.wall.places[1],
+                &grid.wall.places[2],
+            );
+            let frame = &screen.frame;
+            let head = frame
+                .rows
+                .iter()
+                .filter(|r| r.which == which && r.region == Region::Tiles && r.key == HEAD)
+                .map(|r| r.y)
+                .max()
+                .unwrap();
+            assert_eq!(grid.body.start, head + 1, "{width} {which:?}");
+            assert_eq!(a.top + a.rows, next.top);
+            let edge = |key: &str| {
+                frame
+                    .rows
+                    .iter()
+                    .find(|r| r.which == which && r.region == Region::Tiles && r.key == key)
+                    .unwrap()
+                    .margins
+            };
+            let left = edge(&a.key);
+            let right = edge(&b.key);
+            assert_eq!(left.end(), right.from);
+            for y in grid.body.start..grid.body.start + a.rows as u16 {
+                for (x, key) in [
+                    (left.from, &a.key),
+                    (left.end() - 1, &a.key),
+                    (right.from, &b.key),
+                ] {
+                    let hit = targets::hit(frame, x, y)
+                        .unwrap_or_else(|| panic!("{width} ({x}, {y}) {key}"));
+                    assert_eq!(&frame.rows[hit.row].key, key);
+                }
+            }
+            if which == Which::Sessions {
+                for (bg, fg) in [(18, 235), (250, 22)] {
+                    let theme = Theme {
+                        colors: Some(Colors {
+                            ink: Rgb([fg; 3]),
+                            paper: Rgb([bg; 3]),
+                        }),
+                        ..Theme::default()
+                    };
+                    let runs = Canvas::new(frame, height, &theme).grid.runs();
+                    let paper = |x, y| {
+                        runs.iter()
+                            .find(|run| run.y == y && (run.x..run.x + run.width).contains(&x))
+                            .unwrap()
+                            .look
+                            .paper
+                    };
+                    let ground = paper(left.left, grid.body.start);
+                    assert!(ground.is_some());
+                    for y in grid.body.start..grid.body.start + a.rows as u16 {
+                        for x in [left.from, left.end() - 1, right.from, right.end() - 1] {
+                            assert_eq!(paper(x, y), ground, "{width} ({x}, {y})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// [screen.rows] Long lists use the same space as short lists, including
+// after a wheel scroll moves the first visible card outside the first page.
+#[test]
+fn short_cards_meet_even_in_a_long_scrolling_grid() {
+    let mut home = sample::many(400);
+    for s in &mut home.sessions {
+        s.title = "Build".into();
+        s.state = SessionState::Done;
+        s.turn_end = None;
+        s.summary = "Tests passed.".into();
+    }
+    home.needs.clear();
+    home.live.clear();
+    home.recent.clear();
+    let mut screen = opened(home, true, 158, 42);
+    for i in [0, 180, 330, 22] {
+        screen.frame();
+        let place = &screen.tiles.wall.places[i];
+        let key = place.key.clone();
+        screen.tiles.scroll.offset = place.top;
+        screen.tiles.scroll.free = true;
+        screen.stale = true;
+        screen.frame();
+        let grid = &screen.tiles;
+        let start = grid.scroll.offset;
+        assert_eq!(grid.wall.find(&key).unwrap().top, start);
+        let end = start + grid.body.len();
+        for p in grid
+            .wall
+            .places
+            .iter()
+            .filter(|p| (start..end).contains(&p.top))
+        {
+            assert_eq!(p.rows, 2, "{p:?}");
+        }
+    }
+    // Removing the first card in view must not make the next frame
+    // measure the end of the list instead of the rows on screen.
+    let mut next = screen.home.clone();
+    let first = screen.tiles.wall.places[22].key.clone();
+    next.sessions.retain(|s| s.id != first);
+    next.version += 1;
+    screen.daemon(all(next), 1200);
+    let shown = screen.frame().clone();
+    screen.stale = true;
+    assert!(screen.frame() == &shown);
+}
+
+// [screen.rows] A full-width tile paints under the scroll indicator.
+#[test]
+fn scrolling_session_cards_keep_their_scroll_indicator() {
+    let mut home = sample::many(85);
+    for s in &mut home.sessions {
+        s.state = SessionState::Working;
+    }
+    let mut screen = opened(home, true, 158, 37);
+    screen.frame();
+    let tiles = screen.grid(Which::Sessions);
+    let frame = &screen.frame;
+    let (x, rows) = frame
+        .thumbs
+        .iter()
+        .find(|(x, rows)| *x == 157 && tiles.body.contains(&rows.start))
+        .unwrap();
+    let theme = Theme {
+        colors: Some(Colors {
+            ink: Rgb([235; 3]),
+            paper: Rgb([18; 3]),
+        }),
+        ..Theme::default()
+    };
+    let runs = Canvas::new(frame, 37, &theme).grid.runs();
+    let at = |x, y| {
+        runs.iter()
+            .find(|r| r.y == y && (r.x..r.x + r.width).contains(&x))
+            .unwrap()
+    };
+    for y in rows.clone() {
+        assert!(at(*x, y).text.ends_with('▕'), "at {x} {y}");
+        assert_eq!(at(*x, y).look.paper, at(*x - 1, y).look.paper);
+    }
+}
+
 fn target(screen: &mut Screen, tap: &str) -> (u16, u16) {
     screen
         .frame()
@@ -121,6 +320,51 @@ fn a_mission_opens_here_before_its_chat_and_keeps_its_place() {
         tap(&mut screen, "action open m0", 5000);
         assert!(screen.effects().iter().any(|e| matches!(e,
             Effect::Ask(_, HomeRequest::Open { session, .. }) if session == "m0")));
+    }
+}
+
+// [missions.list] [queue.changed] [screen.tap] The request stays with its draft.
+#[test]
+fn mission_review_selects_the_displayed_request_without_answering() {
+    for cols in [40, 60, 80, 158, 219] {
+        let mut home = sample::busy();
+        let m = &mut home.missions[0];
+        m.state = vapor_proto::home::MissionState::NeedsYou;
+        m.status = "The staging build passed.".into();
+        let question = &mut home.needs[1];
+        question.mission = Some(m.id.clone());
+        question.text = "Publish this build?".into();
+        let version = queue::key(question);
+        let mut screen = opened(home, true, cols, 48);
+        screen.input(Input::Paste("Keep this draft".into()), 500);
+        if cols == 40 {
+            tap(&mut screen, "missions", 1000);
+        }
+        tap(&mut screen, "mission m0", 2000);
+        assert!(
+            text(&mut screen).contains("The staging build passed."),
+            "{cols}"
+        );
+        screen.effects();
+        if cols == 80 {
+            control(&mut screen, 'g', 3000);
+        } else {
+            tap(&mut screen, &format!("review {version}"), 3000);
+        }
+        let shown = text(&mut screen);
+        assert_eq!(screen.focus, Which::Queue, "{cols}\n{shown}");
+        let frame = screen.frame();
+        assert!(
+            frame.rows[frame.target().unwrap()]
+                .key
+                .starts_with(&version),
+            "{cols}"
+        );
+        assert_eq!(draft(&screen), "Keep this draft");
+        assert!(!screen.effects().iter().any(|e| matches!(
+            e,
+            Effect::Ask(_, HomeRequest::Answer { .. } | HomeRequest::Mission { .. })
+        )));
     }
 }
 
@@ -356,7 +600,7 @@ fn page_keys_read_the_selected_mission_even_in_the_full_list() {
 // When the delayed request drops that update, keep the next title in view.
 #[test]
 fn dropping_a_live_row_above_the_view_preserves_the_scrolled_card() {
-    use vapor_proto::home::{Live, Now};
+    use vapor_proto::home::{Live, Now, PullState};
     let mut home = sample::busy();
     home.needs.clear();
     home.missions.clear();
@@ -367,10 +611,17 @@ fn dropping_a_live_row_above_the_view_preserves_the_scrolled_card() {
             let mut session = home.sessions[0].clone();
             session.id = format!("row-{i}");
             session.title = format!("Title {i}");
+            session.state = SessionState::Done;
             session.summary = "One line".into();
             home.live.push(Now {
                 id: session.id.clone(),
-                live: vec![Live::Doing("Working".into())],
+                live: vec![Live::Pull {
+                    repo: None,
+                    number: 81,
+                    state: PullState::Ready,
+                    passed: 2,
+                    checks: 2,
+                }],
             });
             session
         })

@@ -951,9 +951,14 @@ impl Lane {
             if turn.starts_chapter {
                 opening = (turn.revision, turn.started_at_secs);
             }
-            if is_written(&turn.short_turn) {
-                lane.newest = (turn.started_at_secs, std::mem::take(&mut turn.short_turn));
-            }
+            // [sessions.chapters] An unavailable turn also retires the
+            // preceding result, even if it came from another conversation.
+            let summary = if is_written(&turn.short_turn) {
+                std::mem::take(&mut turn.short_turn)
+            } else {
+                String::new()
+            };
+            lane.newest = (turn.started_at_secs, summary);
             // Only the last turn of a chapter has its title and summary.
             if turns.peek().is_some_and(|next| !next.starts_chapter) {
                 continue;
@@ -994,16 +999,22 @@ impl Story {
         all
     }
 
+    fn latest(&self) -> Option<&(Secs, String)> {
+        self.0
+            .iter()
+            .map(|lane| &lane.newest)
+            .max_by_key(|(at, _)| *at)
+    }
+
     /// The newest turn, in one line.
     fn newest(&self) -> &str {
-        let newest = self.0.iter().max_by_key(|lane| lane.newest.0);
-        newest.map_or("", |lane| &lane.newest.1)
+        self.latest().map_or("", |(_, line)| line)
     }
 
     fn fill(&self, session: &mut Session, chapters: &mut Vec<Chapter>) {
-        let newest = self.newest();
-        if !newest.is_empty() {
-            session.summary = newest.to_owned();
+        if let Some((at, line)) = self.latest().filter(|(_, line)| !line.is_empty()) {
+            session.summary.clone_from(line);
+            session.summary_at = Some(*at);
         }
         chapters.extend(self.numbered(&session.id));
     }
@@ -1300,6 +1311,7 @@ fn session(task: &TaskRecord, panes: &Panes) -> Session {
         launch,
         cut_off: crate::tasks::cut_off(task),
         turn_end: turn_end(task).filter(|_| state == SessionState::Done),
+        summary_at: None,
         uses_current_settings: state == SessionState::Closed && actions::missing_options(task),
         archive_revision: None,
         folder: task.cwd.clone(),
@@ -1626,6 +1638,7 @@ fn mark_landings(state: &DaemonState, sessions: &mut [Session]) {
             row.turn_end = Some(TurnEnd::Landing);
             row.archive_revision = None;
             row.summary = lines.join(" · ");
+            row.summary_at = None;
         }
     }
 }

@@ -871,7 +871,18 @@ impl Screen {
                     "speak" => Key::plain(Code::F2),
                     "send" => Key::plain(Code::Enter),
                     "steer" => ctrl('s'),
-                    "question" => ctrl('g'),
+                    tap if tap.starts_with("review ") => {
+                        let Some(need) = reader.request(&self.home) else {
+                            return true;
+                        };
+                        if tap != format!("review {}", queue::key(need))
+                            || self.away.is_some()
+                            || self.missed
+                        {
+                            return true;
+                        }
+                        ctrl('g')
+                    }
                     "check" => ctrl('l'),
                     "cancel" => ctrl('x'),
                     "new" => ctrl('n'),
