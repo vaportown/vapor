@@ -682,6 +682,22 @@ def native(binary, reviewing=False):
     def make_narrow(app):
         home = app.home
         assert home.page_strip.get_visible()
+        # A restored query must enable the toolbar on this first frame.
+        # A receipt does not guarantee a second frame.
+        current = home.packet
+        home.editor.grab_focus()
+        home.receive({**current, "overview": {**home.view, "query": "Upload"}})
+        assert home.find.get_text() == "Upload" and home.page_strip.get_sensitive()
+        home.receive(current)
+        assert home.find.get_text() == "" and home.page_strip.get_sensitive()
+        home.preedit(None, "あ")
+        assert not home.page_strip.get_sensitive()
+        home.refresh()
+        assert not home.page_strip.get_sensitive() and not home.destination.get_sensitive()
+        home.preedit(None, "")
+        home.finish_edit()
+        assert home.page_strip.get_sensitive() and home.destination.get_sensitive()
+        assert not home.waiting and not home.queue and home.view["draft"]["text"] == snippet
         assert home.page_strip.get_width() >= home.page_bar.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
         assert home.panes.get_position() == 333
         minimum = app.window.measure(Gtk.Orientation.HORIZONTAL, -1).minimum

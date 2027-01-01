@@ -1111,12 +1111,19 @@ class Overview:
             needed = low
         self.compose.set_size_request(-1, max(1, min(cap, max(low, needed))))
 
+    def sync_choice_buttons(self):
+        if self.view:
+            self.page_strip.set_sensitive(self.current_results() and self.view["connected"])
+            enabled = self.view["draft"]["editable"] and self.view["connected"]
+            self.destination.set_sensitive(self.choosing(self.destination) or (enabled and not self.unsaved()))
+
     def preedit(self, _, marked):
         self.marked = bool(marked)
         self.fit_key = None
         self.hint.set_visible(False)
         if not self.marked:
             self.changed()
+        self.sync_choice_buttons()
 
     def changed(self, *_):
         self.fit_key = None
@@ -1130,6 +1137,9 @@ class Overview:
             return False
         text = text_of(self.editor.get_buffer())
         if self.previous == text:
+            # Cancelling composition sends no edit and gets no Home reply.
+            self.sync_choice_buttons()
+            self.fit_prompt()
             return False
         if len(text.encode()) > 1 << 20:
             self.refuse()
@@ -1642,7 +1652,6 @@ class Overview:
                 base -= self.home.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
             direct = self.width >= base + width + 18
         self.page_strip.set_visible(direct)
-        self.page_strip.set_sensitive(self.current_results() and self.view["connected"])
         self.home.set_visible(fallback and not direct)
 
     def visit_page(self, button, number):
@@ -2003,10 +2012,7 @@ class Overview:
             panel = view.get("review")
             if self.picker and (self.refused or self.choice_version != self.choice_source()):
                 self.picker.get_child().expire()
-            self.review_panel(panel)
-            self.flow()
             self.render_rows()
-            self.render_reader()
             draft = view["draft"]
             route = "  ·  ".join(x for x in (draft["model"], draft["folder"]) if x)
             n = len(self.rows)
@@ -2035,6 +2041,15 @@ class Overview:
             self.filter.update_property([Gtk.AccessibleProperty.LABEL], [label])
             self.filter.set_tooltip_text(label + " (Ctrl Shift F)")
             self.find.set_property("placeholder-text", "Search these sessions" if self.list_filter else "Find sessions")
+            # The toolbar needs the current filter width and the query
+            # that Home restored on return from the terminal.
+            self.find.set_sensitive(not self.refused)
+            if (not self.find.get_focus_child() and not self.find.has_focus()
+                    and not self.waiting and not self.queue and self.find.get_text() != view["query"]):
+                self.find.set_text(view["query"])
+            self.review_panel(panel)
+            self.flow()
+            self.render_reader()
             self.filter.set_sensitive(not self.refused and not self.review_key and not self.replying())
             if view.get("waiting"):
                 count += " · Searching history…"
@@ -2052,10 +2067,6 @@ class Overview:
                 message = "Unsaved. Copy the draft before restoring."
             self.info.set_text(message)
             self.info.set_tooltip_text(message)
-            self.find.set_sensitive(not self.refused)
-            if (not self.find.get_focus_child() and not self.find.has_focus()
-                    and not self.waiting and not self.queue and self.find.get_text() != view["query"]):
-                self.find.set_text(view["query"])
             available = not self.switching() and not self.refused
             self.editor.set_editable(not panel and draft["editable"] and available)
             self.hint.set_text("Write a reply…" if replying else "Describe a new task…")
@@ -2083,7 +2094,7 @@ class Overview:
             self.review.set_label("Restore saved draft" if self.refused else label)
             self.go.set_sensitive(self.choosing(self.go) or (bool(controls.get("choices")) and not self.refused))
             self.home.set_sensitive(self.go.get_sensitive())
-            self.destination.set_sensitive(self.choosing(self.destination) or (enabled and not self.unsaved()))
+            self.sync_choice_buttons()
             self.resume.set_sensitive(not self.refused)
             if not (self.editing() or self.marked or self.refused or self.commit_source is not None):
                 buffer = self.editor.get_buffer()
