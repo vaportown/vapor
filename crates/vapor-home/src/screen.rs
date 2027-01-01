@@ -2140,6 +2140,17 @@ impl Screen {
             Input::Wheel { by, col, row } => {
                 self.still_until = ms + HOLD;
                 let region = self.columns.region(col);
+                if region == Region::Main
+                    && self
+                        .frame
+                        .at(col, row)
+                        .is_some_and(|at| self.frame.rows[at].review.is_some())
+                {
+                    let cx = self.cx(Which::Queue);
+                    if self.parts[Which::Queue as usize].scroll_request(by, &self.home, &cx) {
+                        return;
+                    }
+                }
                 if region == Region::Side && self.side.feed.showing() {
                     self.side.feed.scroll(by.into());
                     return;

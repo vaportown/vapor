@@ -292,6 +292,9 @@ pub struct Line {
     /// An answer is about the words on this row. Enter and taps on its item wait until the
     /// words have been on screen for a moment.
     pub asks: bool,
+    /// A line of a request that scrolls inside one item. Its place in the
+    /// request can change while the item's title and actions stay put.
+    pub review: Option<String>,
     /// The words that an answer is about go on in the preview, such as after "23 more lines".
     /// Enter and the answers of this item count once the preview has shown all of them for a
     /// moment. Before that, a tap on an answer counts as a tap on its row.
@@ -823,6 +826,11 @@ pub trait Part {
 
     /// Extra rows for the selected request after measuring the lists in their usual places.
     fn set_spare_rows(&mut self, _rows: usize) {}
+
+    /// Scroll the text under the pointer without moving the surrounding list.
+    fn scroll_request(&mut self, _by: i16, _home: &Home, _cx: &Cx) -> bool {
+        false
+    }
 
     /// The heading above these rows, or none when there is nothing to say. A part can have a
     /// heading and no rows, such as sessions in a very low pane. The heading has the highlight

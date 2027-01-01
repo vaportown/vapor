@@ -387,8 +387,8 @@ def long_request(binary):
     journey(
         [binary, "--exact", "the_program_in_the_terminal", "--nocapture"],
         [
-            ("Show all", lambda app: app.send(b"\x1b[B")),
-            ("↵ show all", lambda app: app.send(b"\r"), 600),
+            ("Allow once", lambda app: app.send(b"\x1b[B")),
+            ("↵ read", lambda app: app.send(b"\r"), 600),
             ("▸   Read this line.", lambda app: app.send(b"\x1b[A")),
             ("▸   Allow once", lambda app: app.send(b"\x1b[B")),
             ("▸   Read this line.", lambda app: app.send(b"\x03")),

@@ -1351,9 +1351,9 @@ final class DesktopTests: XCTestCase {
     func testUpReachesTheAnswersAboveALongRequest() throws {
         try withHiddenScreen("long-request") { canvas, engine in
             let arrows: NSEvent.ModifierFlags = [.function, .numericPad]
-            awaitText("Show all", in: engine)
+            awaitText("Allow once", in: engine)
             canvas.keyDown(with: try key("\u{f701}", code: 0x7d, in: canvas, modifiers: arrows))
-            awaitText("↵ show all", in: engine)
+            awaitText("↵ read", in: engine)
             // Give the newly focused row its 400 ms before pressing Return.
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
             canvas.keyDown(with: try key("\r", code: 36, in: canvas, modifiers: []))

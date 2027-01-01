@@ -248,9 +248,19 @@ impl Pages {
         self.first == self.last
     }
 
+    pub fn range(self) -> std::ops::Range<usize> {
+        self.first..self.first + self.visible
+    }
+
+    pub fn shifted(self, by: i16) -> usize {
+        self.first
+            .saturating_add_signed(isize::from(by))
+            .min(self.last)
+    }
+
     pub fn new(total: usize, visible: usize, first: usize) -> Option<Self> {
         (visible > 0 && total > visible).then(|| Self {
-            first,
+            first: first.min(total - visible),
             visible,
             last: total - visible,
         })
@@ -284,14 +294,28 @@ impl Pages {
         Some(Line::new(PAGES, buttons))
     }
 
-    pub fn go(self, scroll: &mut Scroll, action: &str) {
+    pub fn turn(self, down: bool) -> usize {
         let step = self.visible.saturating_sub(1).max(1);
-        let offset = match action {
+        if down {
+            self.first.saturating_add(step).min(self.last)
+        } else {
+            self.first.saturating_sub(step)
+        }
+    }
+
+    pub fn destination(self, action: &str) -> Option<usize> {
+        Some(match action {
             "Top" => 0,
-            "Prev" => self.first.saturating_sub(step),
-            "Next" => self.first.saturating_add(step).min(self.last),
+            "Prev" => self.turn(false),
+            "Next" => self.turn(true),
             "End" => self.last,
-            _ => return,
+            _ => return None,
+        })
+    }
+
+    pub fn go(self, scroll: &mut Scroll, action: &str) {
+        let Some(offset) = self.destination(action) else {
+            return;
         };
         *scroll = Scroll {
             offset,

@@ -926,7 +926,7 @@ impl Below {
         // button itself is never a choice of the underlying request.
         if matches!(
             self.queue.on,
-            Some(Choice::ShowAll(_) | Choice::ShowAnswers | Choice::ShowActions)
+            Some(Choice::ShowAll(_) | Choice::ShowAnswers)
         ) {
             self.queue.on = None;
         }

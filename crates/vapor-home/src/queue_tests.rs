@@ -273,7 +273,7 @@ fn wrapped_choices_reflow_after_a_resize_and_stay_with_their_request() {
 
 // [screen.rows] [queue.show-all]
 #[test]
-fn wrapped_choices_above_a_hidden_editor_keep_its_draft() {
+fn wrapped_choices_keep_the_editor_and_its_draft_while_scrolling() {
     let narrow = cx(30);
     for mut request in [name(), store()] {
         let text_only = request.reply == Reply::Text;
@@ -284,32 +284,34 @@ fn wrapped_choices_above_a_hidden_editor_keep_its_draft() {
             press(&mut queue, &home, &[Code::Right, Code::Right, Code::Enter]);
         }
         assert_eq!(queue.paste("My draft", &home, &cx(WIDE)), Did::Done);
-        let shown = draw(&queue, &home, narrow.width);
-        assert!(shown.contains("[Show all"), "{shown}");
-        assert_eq!(
-            press_in(&mut queue, &home, &[Code::Down], &narrow),
-            Did::Done
-        );
-        assert_eq!(queue.on, Some(Choice::Open), "{shown}");
-        assert_eq!(press_in(&mut queue, &home, &[Code::Up], &narrow), Did::Done);
-        assert!(matches!(queue.on, Some(Choice::ShowAll(_))));
+        for key in [Code::PageDown, Code::PageUp] {
+            let shown = draw(&queue, &home, narrow.width);
+            assert!(
+                shown.contains("My draft") && shown.contains("Next"),
+                "{shown}"
+            );
+            assert_eq!(press_in(&mut queue, &home, &[key], &narrow), Did::Done);
+            assert!(queue.page.is_none());
+        }
         assert_eq!(
             press_in(&mut queue, &home, &[Code::Enter], &narrow),
-            Did::Done
+            say("Read these rows first.")
         );
-        assert_eq!(queue.on, Some(Choice::Write));
-        assert!(draw(&queue, &home, narrow.width).contains("My draft"));
+        assert!(draw(&queue, &home, WIDE).contains("My draft"));
     }
 }
 
 // [screen.rows] [queue.show-all]
 #[test]
-fn wrapped_choices_wait_for_the_reader_and_leave_its_review_guard_intact() {
+fn wrapped_choices_are_available_inline_and_keep_the_reader_guard() {
     let mut request = branches();
     request.text = "Read this line.\n".repeat(45);
     let home = home([request]);
     let pane = cx(46);
     let mut queue = entered(&home);
+    let shown = draw(&queue, &home, pane.width);
+    assert!(shown.contains("Apply these changes") && shown.contains("Keep the current branch"));
+    assert!(foot(&queue, &home, pane.width).contains("←↓→ choose · ↵ read"));
     press_in(&mut queue, &home, &[Code::Enter], &pane);
     press_in(&mut queue, &home, &[Code::Down], &pane);
     assert!(matches!(queue.page, Some(PageFocus::Row(0..45, _))));
@@ -503,7 +505,11 @@ fn read(queue: &mut Queue, home: &Home, cx: &Cx) {
     let rows = lines.iter().filter(|line| line.key == at.key);
     for (nth, line) in rows.enumerate() {
         if line.asks {
-            queue.was_in_view(&line.key, nth);
+            if let Some(key) = &line.review {
+                queue.was_in_view(key, 0);
+            } else {
+                queue.was_in_view(&line.key, nth);
+            }
         }
     }
 }
@@ -966,7 +972,10 @@ fn a_long_request_is_read_to_its_end_before_enter_can_answer() {
    Run ./scripts/rotate-keys.sh --env staging --dry-run
    + line 0
    + line 1
-   [Show all (61 lines)]   Later    Open
+   + line 2
+   + line 3
+    Top  Prev  Next  End  1-5/61
+    Allow once    Reject    Later    Open
  ? Add rate limits · Which store should hold the counters? |Cdx · 4m";
     assert_eq!(draw(&queue, &home, WIDE), start);
 
@@ -1660,7 +1669,7 @@ fn a_long_request_stands_beside_its_answers() {
         } else {
             assert_eq!(fits, 0);
             assert!(whole.contains("\n    Later    Open"));
-            assert!(list.ends_with(" host-2\n   [Show all (12 lines)]   Later    Open"));
+            assert!(list.ends_with(" host-4\n    Top  Prev  Next  End  1-5/12\n    Allow once    Reject    Later    Open"), "{list}");
         }
         assert!(
             whole.contains(last) && whole.find("Later") < whole.find(last),
@@ -1915,7 +1924,11 @@ fn a_risky_request_has_no_answer_one_key_away() {
     let mut long = home;
     long.needs[0].text = "./step\n".repeat(30);
     let mut queue = entered(&long);
-    assert!(draw(&queue, &long, WIDE).contains("[Show all (30 lines)]"));
+    let shown = draw(&queue, &long, WIDE);
+    assert!(
+        shown.contains("Allow once") && !shown.contains('['),
+        "{shown}"
+    );
     press(&mut queue, &long, &[Code::Enter]);
     for _ in 0..3 {
         read(&mut queue, &long, &cx(WIDE));
@@ -2389,6 +2402,213 @@ fn answered(screen: &mut Screen, input: Input, ms: u64) -> Vec<String> {
 
 /// Nothing was answered.
 const NONE: [&str; 0] = [];
+
+// [queue.first] [screen.tap] A long question that fits should take one click.
+#[test]
+fn inline_answers_are_available_before_focusing_the_only_request() {
+    let question = Need {
+        text: "Which store should hold the counters?\n\nCompare both stores.\nFirst region\nSecond region\nThird region\nFourth region\nEnd of comparison.".into(),
+        ..store()
+    };
+    for cols in [40, 60, 80, 120] {
+        let mut screen = Screen::new(screen::parts(), None, None);
+        screen.resize(cols, 40);
+        screen.clock(NOW, 0);
+        screen.daemon(feed([question.clone()]), 1_000);
+        let frame = screen.frame();
+        assert!(in_queue(frame, "End of comparison.").is_some(), "{cols}");
+        assert!(in_queue(frame, "Show actions").is_none(), "{cols}");
+        assert!(in_queue(frame, "Show all").is_none(), "{cols}");
+        assert!(spots(frame).any(|spot| {
+            spot.tap.is_some()
+                && matches!(&spot.what, What::Words(words, Tone::Title) if words.as_str().trim() == "Postgres")
+        }), "answer on the first frame at {cols}");
+        let (col, row) = place(frame, "Postgres").expect("answer in the first frame");
+        screen.input(Input::Tap { col, row }, 2_000);
+        assert!(asked(&mut screen).contains(&HomeRequest::Answer {
+            need: "store".into(),
+            seen: "1".into(),
+            given: Given::One("1".into()),
+        }));
+    }
+}
+
+// [queue.show-all] [queue.first] [screen.tap]
+#[test]
+fn inline_scroll_keeps_the_actions_and_next_request_in_place() {
+    let long = Need {
+        text: "Review changes".into(),
+        detail: Some((0..80).map(|n| format!("File {n:02}\n")).collect()),
+        ..keys()
+    };
+    for cols in [40, 60, 80, 120] {
+        let mut screen = at_the_queue((cols, 36), feed([long.clone(), store()]));
+        let frame = screen.frame();
+        assert!(in_queue(frame, "Show all").is_none(), "{cols}");
+        let allow = place(frame, "Allow once").expect("visible action");
+        let next = in_queue(frame, "Add rate limits");
+        if cols >= 60 {
+            assert!(next.is_some(), "{cols}");
+        }
+        let (col, row) = in_queue(frame, "File 00").unwrap();
+        let wheel = Input::Wheel { by: 2, col, row };
+        assert_eq!(answered(&mut screen, wheel, 3_000), NONE);
+        let frame = screen.frame();
+        assert!(in_queue(frame, "File 00").is_none(), "{cols}");
+        assert!(in_queue(frame, "File 01").is_some(), "{cols}");
+        assert_eq!(place(frame, "Allow once"), Some(allow));
+        assert_eq!(in_queue(frame, "Add rate limits"), next);
+        assert_eq!(answered(&mut screen, pressed(Code::PageDown), 3_500), NONE);
+        assert!(in_queue(screen.frame(), "File 01").is_none());
+        assert_eq!(place(screen.frame(), "Allow once"), Some(allow));
+        let (col, row) = place(screen.frame(), "End").unwrap();
+        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 4_000), NONE);
+        assert!(in_queue(screen.frame(), "File 79").is_some());
+        let (col, row) = allow;
+        assert_eq!(answered(&mut screen, Input::Tap { col, row }, 4_500), NONE);
+        assert!(place(screen.frame(), "Read these rows first.").is_some());
+    }
+}
+
+// [queue.show-all] [queue.person-answers] [queue.answer-once]
+#[test]
+fn inline_pages_reach_every_line_and_send_only_the_chosen_answer() {
+    let long = Need {
+        text: (0..24).map(|n| format!("Step {n:02}\n")).collect(),
+        care: true,
+        ..keys()
+    };
+    for (cols, rows) in [(34, 15), (40, 20), (60, 24), (80, 30), (120, 36)] {
+        for taps in [false, true] {
+            let mut screen = at_the_queue((cols, rows), feed([long.clone()]));
+            let mut ms = 3_000;
+            let mut seen = HashSet::new();
+            let allow = place(screen.frame(), "Allow once").expect("answer in the list");
+            for _ in 0..24 {
+                let frame = screen.frame();
+                assert_eq!(place(frame, "Allow once"), Some(allow), "{cols}");
+                assert_eq!(lit(frame), None, "{cols}");
+                seen.extend((0..24).filter(|n| in_queue(frame, &format!("Step {n:02}")).is_some()));
+                if seen.contains(&23) {
+                    break;
+                }
+                let next = if taps {
+                    let (col, row) = place(frame, "Next").expect("page control");
+                    Input::Tap { col, row }
+                } else {
+                    pressed(Code::PageDown)
+                };
+                assert_eq!(answered(&mut screen, next, ms), NONE);
+                ms += 500;
+            }
+            assert_eq!(seen.len(), 24, "{cols} taps={taps} {seen:?}");
+            let send = if taps {
+                let (col, row) = allow;
+                Input::Tap { col, row }
+            } else {
+                assert_eq!(answered(&mut screen, pressed(Code::Right), ms), NONE);
+                ms += 500;
+                assert_eq!(lit(screen.frame()).as_deref(), Some("Allow once"));
+                pressed(Code::Enter)
+            };
+            assert_eq!(
+                answered(&mut screen, send.clone(), ms),
+                ["keys"],
+                "{cols} taps={taps}"
+            );
+            assert_eq!(answered(&mut screen, send, ms + 5), NONE);
+        }
+    }
+}
+
+// [queue.show-all] [queue.changed] [screen.guard]
+#[test]
+fn inline_scroll_leaves_focus_alone_and_resets_for_new_words_or_width() {
+    let long = Need {
+        text: (0..50).map(|n| format!("Part {n:02}\n")).collect(),
+        ..keys()
+    };
+    let mut screen = Screen::new(screen::parts(), None, None);
+    screen.resize(80, 30);
+    screen.clock(NOW, 0);
+    screen.daemon(feed([long.clone()]), 1_000);
+    let (col, row) = in_queue(screen.frame(), "Part 00").unwrap();
+    let wheel = Input::Wheel {
+        by: i16::MAX,
+        col,
+        row,
+    };
+    assert_eq!(answered(&mut screen, wheel, 1_500), NONE);
+    let frame = screen.frame();
+    assert!(in_queue(frame, "Part 49").is_some());
+    assert_eq!(frame.rows[frame.target().unwrap()].which, Which::Prompt);
+    screen.resize(40, 30);
+    let (col, row) = in_queue(screen.frame(), "Part 00").unwrap();
+    assert_eq!(
+        answered(&mut screen, Input::Wheel { by: 5, col, row }, 2_000),
+        NONE
+    );
+    assert!(in_queue(screen.frame(), "Part 05").is_some());
+    let (col, row) = place(screen.frame(), "Allow once").unwrap();
+    let replacement = Need {
+        seen: "2".into(),
+        ..long
+    };
+    screen.daemon(feed([replacement]), 2_500);
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 2_500), NONE);
+    assert!(in_queue(screen.frame(), "Part 00").is_some());
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
+    assert!(place(screen.frame(), "Read these rows first.").is_some());
+}
+
+// [queue.first] [queue.changed] [queue.person-answers]
+#[test]
+fn the_remaining_question_keeps_its_place_and_draft_when_the_list_shrinks() {
+    let question = Need {
+        text: (0..48).map(|n| format!("Option {n:02}\n")).collect(),
+        ..store()
+    };
+    let mut screen = at_the_queue((80, 30), feed([keys(), question.clone()]));
+    let (col, row) = in_queue(screen.frame(), "Add rate limits").unwrap();
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_000), NONE);
+    let (col, row) = place(screen.frame(), "Other…").unwrap();
+    assert_eq!(answered(&mut screen, Input::Tap { col, row }, 3_500), NONE);
+    assert_eq!(
+        answered(&mut screen, Input::Paste("SQLite".into()), 4_000),
+        NONE
+    );
+    assert_eq!(answered(&mut screen, pressed(Code::PageDown), 4_500), NONE);
+    assert!(in_queue(screen.frame(), "Option 00").is_none());
+    screen.daemon(feed([question]), 5_000);
+    let frame = screen.frame();
+    assert!(in_queue(frame, "Option 00").is_none());
+    assert!(in_queue(frame, "SQLite").is_some());
+    assert!(place(frame, "Postgres").is_some());
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 5_500), NONE);
+    assert!(place(screen.frame(), "Read these rows first.").is_some());
+    assert!(in_queue(screen.frame(), "SQLite").is_some());
+}
+
+// [screen.guard] [queue.show-all] Matching words on a new page need their own time on screen.
+#[test]
+fn repeated_lines_do_not_let_fast_paging_answer_an_unseen_request() {
+    let long = Need {
+        text: "Check the next file.\n".repeat(30),
+        ..keys()
+    };
+    let mut screen = at_the_queue((60, 24), feed([long]));
+    assert_eq!(answered(&mut screen, pressed(Code::Right), 3_000), NONE);
+    for step in 0..30 {
+        assert_eq!(
+            answered(&mut screen, pressed(Code::PageDown), 3_500 + step),
+            NONE
+        );
+    }
+    assert!(in_queue(screen.frame(), "30/30").is_some());
+    assert_eq!(answered(&mut screen, pressed(Code::Enter), 4_000), NONE);
+    assert!(place(screen.frame(), "Read these rows first.").is_some());
+    assert!(in_queue(screen.frame(), "30/30").is_none());
+}
 
 // [screen.rows] [screen.widths] [queue.person-answers]
 #[test]
@@ -3271,7 +3491,7 @@ fn an_answer_waits_until_every_row_was_in_view_for_a_moment() {
     };
     for taps in [false, true] {
         let mut screen = at_the_queue((80, 30), feed([long.clone()]));
-        // "Show all"
+        // Enter opens the larger reader.
         assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
         let page = on_screen(screen.frame());
         assert!(page.contains(&steps[0]) && !page.contains(&steps[79]));
@@ -3776,8 +3996,12 @@ fn a_low_pane_shows_that_the_voice_is_on() {
         Act::Resize(34, 9),
         Act::Feed(vec![(0, 0), (2, 1)]),
         key(Code::Down),
+        // Cross the two rows of answers to reach the next question.
+        key(Code::Down),
         key(Code::Down),
         Act::Wait(400),
+        key(Code::F2),
+        Act::Hear(LISTENS),
         Act::Tap(0),
     ];
     assert_eq!(follow((80, 24), &taps), Ok(Vec::new()));
@@ -4342,15 +4566,10 @@ fn an_answer_goes_out_once_its_request_was_read_and_no_sooner() {
         Act::Hear(OVER),
     ];
     assert_eq!(follow((80, 24), &ended), once);
-    // The answers take the place of a request that the person has read.
+    // The low pane fits the request and both rows of actions without blank padding.
     let low = [
         Act::Resize(38, 9),
         Act::Feed(vec![(0, 0)]),
-        Act::Wait(400),
-        Act::Tap(3),
-        Act::Wait(400),
-        Act::Tap(3),
-        key(Code::Right),
         Act::Wait(400),
         Act::Tap(0),
     ];
@@ -4500,24 +4719,16 @@ fn spoken_words_wait_until_the_rest_of_the_request_was_in_view() {
         rows: 6,
         ..cx(WIDE)
     };
-    let last = queue.foot(&home, &low);
-    let last = fit::line(last.left, last.right, WIDE).text();
-    assert!(last.ends_with("↵ show all"), "{last}");
-    assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), Did::Done);
-    assert!(queue.open());
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &low),
+        say("Read these rows first.")
+    );
     assert_eq!(hear(&mut queue, &home, &voice, &[WORDS, OVER]), None);
-
-    let ends = |queue: &Queue| {
-        let shown = queue.shown(&home.needs[0], &home, &under(&low));
-        queue.can_choose(&shown, &under(&low))
-    };
-    for _ in 0..9 {
+    assert!(!queue.open());
+    for _ in 0..5 {
         read(&mut queue, &home, &low);
-        if !ends(&queue) {
-            press_in(&mut queue, &home, &[Code::Down], &low);
-        }
+        press_in(&mut queue, &home, &[Code::PageDown], &low);
     }
-    assert!(ends(&queue));
     let sent = Did::And(Then::Ask(said(&home.needs[0], "Settings and themes.")));
     assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &low), sent);
 }
@@ -4614,7 +4825,7 @@ fn a_finished_mission_distinguishes_a_later_idle_chat_from_the_result() {
         )));
     }
     // [missions.stop] A later chat does not replace the verdict when
-    // current findings leave the dated explanation below Show all.
+    // current findings push the dated explanation out of view.
     home.needs[0].detail = Some("Current findings · 1 open · 1 P1 pending".into());
     for cols in [40, 80, 122] {
         let all = FromDaemon::Event(HomeEvent::All(Box::new(home.clone())));
@@ -4865,12 +5076,12 @@ fn the_selected_request_uses_spare_rows_above_usage() {
         let frame = screen.frame();
         assert!(in_queue(frame, "Report line 8").is_some(), "{cols}");
         assert!(in_queue(frame, "Open mission").is_some(), "{cols}");
-        assert!(in_queue(frame, "Show actions").is_some(), "{cols}");
-        assert!(in_queue(frame, "Archive").is_none(), "{cols}");
+        assert!(in_queue(frame, "Show actions").is_none(), "{cols}");
+        assert!(in_queue(frame, "Archive").is_some(), "{cols}");
+        assert_eq!(lit(frame), None, "{cols}");
         assert!(place(frame, "Usage").is_some(), "{cols}");
         assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
         assert!(in_queue(screen.frame(), "Archive").is_some(), "{cols}");
-        assert_eq!(answered(&mut screen, pressed(Code::Esc), 3_500), NONE);
         let mut changed = home.clone();
         changed.version += 1;
         changed.needs[0].seen = "2".into();
@@ -4918,7 +5129,7 @@ fn a_long_request_reaches_usage_and_keeps_the_reader_for_overflow() {
     for rows in [76, 48, 62] {
         screen.resize(150, rows);
         let frame = screen.frame();
-        let (_, last) = in_queue(frame, "Show all").unwrap();
+        let (_, last) = in_queue(frame, "Allow once").unwrap();
         let (_, usage) = place(frame, "Usage").unwrap();
         assert!(
             usage > last && usage - last <= 3,
@@ -4926,7 +5137,7 @@ fn a_long_request_reaches_usage_and_keeps_the_reader_for_overflow() {
         );
         assert!(in_queue(frame, "Step 10").is_some());
         assert!(in_queue(frame, "Step 100").is_none());
-        assert!(in_queue(frame, "Allow once").is_none());
+        assert!(in_queue(frame, "Next").is_some());
     }
     assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
     assert!(in_queue(screen.frame(), "Allow once").is_some());
@@ -4936,7 +5147,7 @@ fn a_long_request_reaches_usage_and_keeps_the_reader_for_overflow() {
 
 // [queue.show-all] [screen.widths]
 #[test]
-fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
+fn the_whole_mission_result_fits_in_the_preview_or_reader() {
     use crate::layout::Region;
 
     let checks: String = (1..=6)
@@ -4948,8 +5159,10 @@ fn the_whole_mission_result_fits_in_the_preview_or_show_all() {
         let region = if cols >= 219 {
             Region::Side
         } else {
-            assert!(on_screen(screen.frame()).contains("Show"), "{cols}");
-            assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+            assert!(in_queue(screen.frame(), "Archive").is_some(), "{cols}");
+            if in_queue(screen.frame(), "Next").is_some() {
+                assert_eq!(answered(&mut screen, pressed(Code::Enter), 3_000), NONE);
+            }
             Region::Main
         };
         let frame = screen.frame();
