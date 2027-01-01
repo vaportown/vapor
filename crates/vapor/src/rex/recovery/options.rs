@@ -3,6 +3,7 @@
 
 //! Save the client's model and permission choices without saving an argv.
 
+use crate::approvals::ApprovalMode;
 use crate::swap::RunnerConfig;
 use crate::swap::running::Kept;
 use vapor_proto::AccountId;
@@ -10,6 +11,36 @@ use vapor_proto::ProviderKind::{self, Antigravity, Claude, Codex, Grok};
 use vapor_providers::model_cache;
 use vapor_providers::rex_recovery::Options;
 use vapor_providers::trail::{model_id, uuid};
+
+/// A checkpoint can restore a session without the person. Save it only when
+/// every launch choice can be restored.
+pub(super) fn capture(
+    config: &RunnerConfig,
+    kind: ProviderKind,
+    login: &AccountId,
+    used: Option<&Kept>,
+) -> Option<Options> {
+    let (options, all) = known(config, kind, login, used);
+    all.then_some(options)
+}
+
+/// Start with the explicit limit. A temporary file setting can change before
+/// reopen. Apply any tighter client restrictions after this step. [settings.now]
+fn saved_permissions(config: &RunnerConfig) -> String {
+    let Some((reader, _)) = &config.settings else {
+        return config.approvals.mode.as_str().into();
+    };
+    let mode = match (reader.limit, reader.permissions.fixed) {
+        (ApprovalMode::Auto, Some(ApprovalMode::Auto)) => "fixed-auto",
+        (ApprovalMode::Review, Some(ApprovalMode::Review)) => "fixed-review",
+        (limit, _) => limit.as_str(),
+    };
+    if reader.permissions.no_copy {
+        format!("no-copy:{mode}")
+    } else {
+        mode.to_owned()
+    }
+}
 
 /// The options that a session can be opened with again, and whether these are all of them.
 pub(super) fn known(
@@ -24,7 +55,7 @@ pub(super) fn known(
         sandbox: None,
         approval: None,
         mode: None,
-        permissions: config.approvals.mode.as_str().into(),
+        permissions: saved_permissions(config),
         native_review: config.native_auto_review,
         launch_questions: config.auto_approve_folder,
         retries: config.auto_continue,
