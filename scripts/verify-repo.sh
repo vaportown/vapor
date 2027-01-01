@@ -16,6 +16,7 @@ python3 -IB scripts/check-test-hygiene.py
 python3 -IB scripts/test-check-test-scripts.py
 git ls-files -z -- 'crates/*.rs' | xargs -0 python3 -IB scripts/check-test-scripts.py .
 python3 -IB scripts/test-check-metrics.py
+bash scripts/test-static-perf.sh
 python3 -IB scripts/test-release-manifest.py
 python3 -IB scripts/test-release-package.py
 python3 -IB scripts/test-sign-mac-archive.py

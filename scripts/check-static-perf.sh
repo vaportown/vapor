@@ -16,14 +16,23 @@ echo "Runner CPU: ${CPU_MODEL:-unknown} ($(getconf _NPROCESSORS_ONLN) logical CP
 
 # A failure doesn't stop the rest, so one run shows them all.
 failed=0
-# The tests that draw thousands of days at random are for CI, where a new find is a bug to fix. In a
-# tag's build it would only stop a release whose commit passed them before.
-walks=()
-if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then walks=(--skip thousands_of); fi
-# With one thread nothing runs beside a measurement. All threads share the lock of musl's allocator.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" \
-  -p vapor-home --features desktop --no-fail-fast -- --ignored --nocapture --test-threads=1 ${walks[@]+"${walks[@]}"} |
+# [screen.fast] Give each measurement the runner to itself.
+home=(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET"
+  -p vapor-home --features desktop --no-fail-fast -- --ignored --nocapture --test-threads=1)
+"${home[@]}" --skip thousands_of |
   python3 -IB "$ROOT_DIR/scripts/check-metrics.py" home_first_frame_ms_p95 home_key_to_frame_ms_p95 || failed=1
+
+# A tag's commit passed these randomized tests before release. On other builds, split
+# the days from all other walks. Separate processes avoid musl's shared allocator lock.
+if [[ "${GITHUB_REF_TYPE:-}" != tag ]]; then
+  days_log=$(mktemp)
+  trap 'rm -f "$days_log"' EXIT
+  "${home[@]}" thousands_of_days > "$days_log" 2>&1 &
+  days=$!
+  "${home[@]}" thousands_of --skip thousands_of_days || failed=1
+  wait "$days" || failed=1
+  cat "$days_log"
+fi
 
 for features in "" test-template; do
   cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --release --locked --target "$TARGET" -p vapor-store \
