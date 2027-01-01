@@ -5538,6 +5538,9 @@ mod tests {
         assert!(guide.contains("`vapor work`") && guide.contains("vapor work show"));
         assert!(guide.contains("vapor ask \"<question>\""));
         assert!(guide.contains("vapor msg send"));
+        assert!(guide.contains("vapor sessions input snapshot --stdin"));
+        assert!(!guide.contains("accepted session view"));
+        assert!(!guide.contains("accepted mission view"));
         assert!(guide.contains("vapor --version"));
         assert!(guide.contains("https://github.com/vaportown/vapor/blob/main/CHANGELOG.md"));
         assert!(guide.contains("vapor bug --json"));

@@ -469,6 +469,20 @@ fn an_unreadable_scratch_argument_is_a_usage_error_without_the_argument() {
 }
 
 #[tokio::test]
+async fn session_snapshot_names_the_session_command_when_refusing_another_host() {
+    let programs = programs();
+    let ran = run(programs.path(), "sessions input snapshot --stdin".into()).await;
+    assert_ne!(ran.exit(), Some(0));
+    assert!(ran.touched_nothing());
+    assert!(
+        ran.complained()
+            .contains("This session command runs on the default local Vapor host"),
+        "{}",
+        ran.complained()
+    );
+}
+
+#[tokio::test]
 async fn retired_view_commands_stop_before_reading_or_writing_session_data() {
     let commands = [
         "layout preview checks",

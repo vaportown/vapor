@@ -195,13 +195,8 @@ pub(crate) fn terminal_safe(text: &str) -> String {
         .collect()
 }
 
-pub(crate) async fn person_view_request(path: &str, body: &Value) -> Result<Vec<u8>, String> {
-    let bytes = serde_json::to_vec(body).map_err(|_| "Invalid view request")?;
-    person_view_bytes(path, &bytes).await
-}
-
-pub(crate) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let home = crate::client::local_person_home("View management")?;
+pub(crate) async fn person_session_request(path: &str, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let home = crate::client::local_person_home("This session command")?;
     let client = VaporClient::new(DEFAULT_DAEMON_URL, None)?;
     let answer = client
         .actor_response(
@@ -213,7 +208,7 @@ pub(crate) async fn person_view_bytes(path: &str, bytes: &[u8]) -> Result<Vec<u8
             Box::new(|| write_token(None, None, Some(&home))),
         )
         .await;
-    answer.map_err(|_| "The host could not complete the view request.".into())
+    answer.map_err(|_| "The host could not complete the session request.".into())
 }
 
 /// [usage.actions] A cached meter can outlast a change in the shared sign-in.
