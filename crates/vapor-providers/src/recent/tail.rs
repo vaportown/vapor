@@ -25,11 +25,7 @@ pub(super) const LINE: u64 = 4 << 20;
 const MARK: u64 = 256;
 /// Rows with what a client sent to its model and got back are most of a record. Others say what
 /// happened, so these are passed over by their first bytes, before the parsing that takes long.
-const HEAVY: [&str; 3] = [
-    r#""type":"api-request"#,
-    r#""type":"response_item""#,
-    r#""type":"compacted""#,
-];
+const HEAVY: [&str; 2] = [r#""type":"api-request"#, r#""type":"compacted""#];
 
 /// Puts what a row says on the shelf.
 pub(super) type Take = fn(&mut Shelf, &Value);
@@ -93,7 +89,7 @@ impl Tail {
             // The screen has to hear of a look that finds nothing older, too.
             shelf.changed |= !shelf.entries.is_empty();
             shelf.entries.clear();
-            shelf.answered = false;
+            shelf.clear_reply();
             shelf.calls = Calls::default();
             shelf.output.clear();
             (shelf.list, shelf.tasks) = Default::default();
@@ -179,7 +175,7 @@ pub(super) fn rows_with(
     while input.read_until(b'\n', &mut line)? > 0 {
         let text = String::from_utf8_lossy(&line);
         if words.iter().any(|word| text.contains(word))
-            && !heavy(&line)
+            && !heavy(&line, false)
             && let Ok(row) = serde_json::from_slice(&line)
         {
             each(&row);
@@ -189,19 +185,30 @@ pub(super) fn rows_with(
     Ok(())
 }
 
-fn heavy(line: &[u8]) -> bool {
+fn heavy(line: &[u8], after_answer: bool) -> bool {
     let head = String::from_utf8_lossy(&line[..line.len().min(100)]);
+    if !after_answer && head.contains(r#""type":"response_item""#) {
+        return true;
+    }
     HEAVY.iter().any(|kind| head.contains(kind))
 }
 
 fn row(line: &[u8], shelf: &mut Shelf, take: Take) {
-    if heavy(line) {
+    if heavy(line, shelf.answered) {
         return;
     }
     let Ok(row) = serde_json::from_slice::<Value>(line) else {
-        shelf.answered = false;
+        shelf.clear_reply();
         return;
     };
+    // A newer Codex request may have only a response item. It can end
+    // the preview of the last answer without contributing any words.
+    if row["type"] == "response_item" {
+        if shelf.answered {
+            take(shelf, &row);
+        }
+        return;
+    }
     let time = row["timestamp"].as_str().or(row["created_at"].as_str());
     if let Some(time) = time.and_then(parse_rfc3339_to_unix_secs) {
         shelf.now = time;

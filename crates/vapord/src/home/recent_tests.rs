@@ -249,7 +249,7 @@ async fn a_pane_uses_only_the_current_answer_for_its_summary() {
     let say = || {
         bed.append(
             &format!(".claude/projects/-work-api/{TALK}.jsonl"),
-            &json!({"type":"assistant","message":{"role":"assistant","content":[
+            &json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[
                 {"type":"text","text":"Checked the release."}
             ]}}),
         );
@@ -293,6 +293,7 @@ async fn a_pane_uses_only_the_current_answer_for_its_summary() {
     bed.asks_codex(OTHER, "What changed?");
     for (phase, expected) in [
         ("commentary", None),
+        ("proposed_plan", None),
         ("final_answer", Some("The release passed.")),
     ] {
         let item = json!({"type":"AgentMessage","phase":phase,

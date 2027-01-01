@@ -323,6 +323,7 @@ struct Shelf {
     /// Whether the newest turn has an answer, including turns whose
     /// opening words stay out of the list.
     answered: bool,
+    claude_reply: claude::Reply,
     calls: Calls,
     told: Told,
     /// The agent's own list of steps, and the commands that it left in the background.
@@ -379,6 +380,11 @@ fn read_in_full(kind: MomentKind) -> bool {
 }
 
 impl Shelf {
+    fn clear_reply(&mut self) {
+        self.answered = false;
+        self.claude_reply = claude::Reply::default();
+    }
+
     fn add(&mut self, call: &str, kind: MomentKind, text: &str) -> &mut Entry {
         self.changed = true;
         let most = if self.reading != Reading::Preview && read_in_full(kind) {

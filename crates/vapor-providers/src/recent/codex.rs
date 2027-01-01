@@ -9,8 +9,28 @@ use crate::questions::available;
 use serde_json::Value;
 use vapor_proto::home::{LineKind, MomentKind};
 
+fn final_phase(item: &Value) -> bool {
+    item["phase"].is_null() || item["phase"] == "final_answer"
+}
+
 pub(super) fn take(shelf: &mut Shelf, row: &Value) {
     let event = &row["payload"];
+    if shelf.answered {
+        // A client can write the same answer in several formats. A
+        // later start, error or new request still ends that turn.
+        let duplicate = (row["type"] == "event_msg" && event["type"] == "agent_message"
+            || row["type"] == "response_item" && event["role"] == "assistant")
+            && final_phase(event);
+        if !available(event)
+            || matches!(
+                event["type"].as_str(),
+                Some("error" | "turn_failed" | "task_failed")
+            )
+            || (!duplicate && crate::interrupted::codex_turn_activity(row))
+        {
+            shelf.answered = false;
+        }
+    }
     if row["type"] == "event_msg" && event["type"] == "item_completed" {
         let done = &event["item"];
         if let Some(what) = did(done) {
@@ -18,6 +38,9 @@ pub(super) fn take(shelf: &mut Shelf, row: &Value) {
             shelf.calls.did(what, took.unwrap_or_default(), shelf.now);
         }
         item(shelf, done);
+        if shelf.answered && !available(event) {
+            shelf.answered = false;
+        }
     }
 }
 
@@ -112,7 +135,7 @@ fn item(shelf: &mut Shelf, item: &Value) {
                 recent_answer(content)
             };
             shelf.words(kind, &words.unwrap_or_default());
-            shelf.answered &= available(item);
+            shelf.answered &= available(item) && final_phase(item);
         }
         "Reasoning" => {
             // Only the public summary on a completed item. The provider may
