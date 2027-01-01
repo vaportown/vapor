@@ -22,6 +22,8 @@ unsafe extern "C" {
     fn vapor_style_v1(width: u32, zoom: u16, compact: u8, sizes: *mut u16, len: usize) -> u8;
     fn vapor_correspond_v1(flags: u8) -> u8;
     fn vapor_read_v1(seen: u32, top: u32, bottom: u32, height: u32, since: u64, now: u64) -> u64;
+    fn vapor_sections_v1(filter: u8, rows: *mut u8, len: usize, counts: *mut u32, n: usize) -> u8;
+    fn vapor_focus_v1(by_key: u8, here: u64, first: u64, last: u64, count: u64) -> u64;
     fn vapor_notice_v1(
         op: u8,
         flags: u8,
@@ -162,6 +164,58 @@ pub fn paint(cells: &mut [u8]) -> Option<(&[u8], bool)> {
     }
     let ink = cells.get(..end)?;
     ink.iter().all(|&n| n <= 1).then_some((ink, erase))
+}
+
+/// Replace each section tag with a visibility bit. Counts include hidden
+/// matches so a filter never shadows the other available sections.
+pub fn sections(filter: u8, rows: &mut [u8]) -> Option<[u32; 7]> {
+    let mut counts = [0u32; 7];
+    // SAFETY: The two disjoint, initialized slices are borrowed only for this call.
+    let result = unsafe {
+        (
+            vapor_sections_v1(
+                filter,
+                rows.as_mut_ptr(),
+                rows.len(),
+                counts.as_mut_ptr(),
+                counts.len(),
+            ),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    (result == (1, 0)
+        && counts[0] as usize == rows.len()
+        && counts[1..].iter().map(|&n| u64::from(n)).sum::<u64>() == rows.len() as u64
+        && rows.iter().all(|&v| v <= 1)
+        && counts
+            .get(usize::from(filter))
+            .is_some_and(|&n| n as usize == rows.iter().filter(|&&v| v != 0).count()))
+    .then_some(counts)
+}
+
+pub(crate) fn focus(
+    by_key: bool,
+    here: Option<usize>,
+    first: Option<usize>,
+    last: usize,
+    count: usize,
+) -> Option<usize> {
+    let pos = |n: Option<usize>| n.map_or(0, |n| (n as u64).saturating_add(1));
+    // SAFETY: All inputs and the result are scalar indices, with no retained state.
+    let (n, trap) = unsafe {
+        (
+            vapor_focus_v1(
+                u8::from(by_key),
+                pos(here),
+                pos(first),
+                last as u64,
+                count as u64,
+            ),
+            vaporpolicy_rt_last_trap_code(),
+        )
+    };
+    let index = usize::try_from(n.checked_sub(1)?).ok()?;
+    (trap == 0 && index < count.max(1)).then_some(index)
 }
 
 /// Scalar boundary used by vapor-notify. The caller owns the operation
@@ -402,7 +456,7 @@ impl Reader<'_> {
             6 => self.passages.get(at)?.1,
             7 => "Overview",
             8 => "Offline. This is the last saved view.",
-            9 => "No matching sessions. Try fewer words.",
+            9 => "No matching sessions. Try a shorter search or choose All.",
             10 => "No sessions yet. Write a prompt below to get started.",
             11 => "Usage",
             12 => self.usage,

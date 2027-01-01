@@ -1,9 +1,10 @@
 # Check the shared rules
 
-Use [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) to build the same rules as the release packages. Run these commands from the repository root. Fetching the pinned verification package needs a network connection. The builds and checks that follow can run offline.
+Use [Blood 0.0.29](https://github.com/anomalyco/blood/releases/tag/v0.0.29) to build the same rules as the release packages. Run these commands from the repository root. Fetching the pinned dependencies needs a network connection. The builds and checks that follow can run offline.
 
 ```sh
-(cd blood/policy && blood pkg fetch)
+(cd blood && blood pkg fetch)
+(cd blood && blood --frozen test surfaces --engine native)
 python3 -IB scripts/check-blood.py
 cargo test --locked -p vapor-core --features blood --lib
 cargo test --locked -p vapor-home --features desktop --lib
@@ -16,13 +17,15 @@ cargo test --locked -p vapord --features vapor-notify/blood --test daemon_api no
 
 The default Rust build needs no Blood compiler. The `blood` feature links one static library with a private runtime prefix. The build checks the generated C declarations against [the Rust adapter](../crates/vapor-core/src/blood.rs). Release builders check the compiler archive against the digest in [setup-blood.sh](../scripts/setup-blood.sh).
 
+[The headless tests](surfaces/surface_tests.blood) draw two synthetic sessions with Blood UI and TUI. They send pointer events through both renderers, switch hosts, and replay a late click. They check the same controls and filters that Home calls. The test package alone needs the terminal and window libraries. Check the native text controls and clipboard separately with [the desktop tests](../AGENTS.md#replay-the-native-desktop-journey).
+
 ## Who owns each decision
 
 Home records when a target actually appeared. Blood decides whether it has remained in place for 400 ms. A missing timestamp or a failed call leaves the control unavailable.
 
 The daemon measures free space, identifies the watch, drops a streak on a gap, and persists an incident. Blood determines whether to open the warning, recover, or keep the current state. If that call fails, Rust evaluates the same samples. The host measures and writes once.
 
-The terminal and both desktop windows share one Home. Blood chooses the available pages and actions, sets type sizes, prepares the reader, and applies text replacements at grapheme boundaries. Home owns draft revisions, undo, and delivery. The window supplies native text input, selection, focus, and visible bounds. A control becomes available only for the view that displayed it. Scrolling past a gap leaves the skipped part unread.
+The terminal and both desktop windows share one Home. A status filter keeps the existing search order and counts all matches before it hides any rows. If the highlighted row disappears, the terminal prefers the first session after typing and keeps the old position after a background update. The window clears a hidden selection so it cannot receive a reply. Blood chooses the available pages and actions, sets type sizes, prepares the reader, and applies text replacements at grapheme boundaries. Home owns draft revisions, undo, and delivery. The window supplies native text input, selection, focus, and visible bounds. A control becomes available only for the view that displayed it. Scrolling past a gap leaves the skipped part unread.
 
 The search adapter supplies normalized Unicode scalars and the original byte positions. Blood ranks the results and finds the text to highlight. The terminal, the desktop, and the daemon use the same query implementation. The Rust reference covers builds without Blood and checks the results in tests.
 

@@ -124,6 +124,21 @@ impl Link for StandIn {
     }
 
     fn ask(&self, _number: u64, _request: HomeRequest, _into: Sender<FromDaemon>) {
+        // [sessions.search] The native search field waits for history to finish ranking.
+        // Leave the timing fixture alone. It counts terminal frames for each key.
+        #[cfg(feature = "desktop")]
+        if self.role == "history" && matches!(_request, HomeRequest::FindClosed { .. }) {
+            _into
+                .send(FromDaemon::Reply(
+                    _number,
+                    vapor_proto::home::HomeReply::Found {
+                        sessions: Vec::new(),
+                        chapters: Vec::new(),
+                    },
+                ))
+                .unwrap();
+            return;
+        }
         #[cfg(feature = "desktop")]
         if matches!(self.role.as_str(), "review" | "reply" | "queue" | "steer") {
             use vapor_proto::home::{Given, HomeReply, SessionInput};

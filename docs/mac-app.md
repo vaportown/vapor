@@ -58,7 +58,11 @@ Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window ed
 
 ## Read and edit in the overview
 
-Press Command+F to find a session by its title or by words from its history. Select a result to read the latest answer. Press Command+K to choose **Activity**, **Needs you**, **Missions**, **Usage and connections**, **Settings**, or **Keyboard shortcuts**. Clear the search to return to your place in the list.
+Press Command+F to find a session by its title or by words from its history. Press Return in the search field to read the first result. Press Option+Command+F to see match counts by status. Choose **Needs you** to see only sessions waiting for you. **All** keeps the search and clears the status filter.
+
+Select part of a reply, command, or path in the reader and press Option+Command+C to copy its whole text block. Command+C copies only your selection. Both keep the original line breaks.
+
+Press Command+K to choose **Activity**, **Needs you**, **Missions**, **Usage and connections**, **Settings**, or **Keyboard shortcuts**. Clear the search and the status filter to return to your place in the list.
 
 Drag the divider to resize the sidebar. Double-click the divider to reset it. Control+Command+S hides or shows the sidebar. In a narrow window, choose **Sessions** to return to the list.
 

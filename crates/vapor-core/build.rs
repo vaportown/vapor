@@ -15,6 +15,10 @@ fn build_policy() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let header = out.join("vapor_policy.h");
     println!("cargo:rerun-if-changed={}", source.display());
+    let workspace = source.parent().expect("policy workspace");
+    for file in ["workspace.blood", "package.lock", "surfaces/package.blood"] {
+        println!("cargo:rerun-if-changed={}", workspace.join(file).display());
+    }
     println!("cargo:rerun-if-env-changed=BLOOD");
     let compiler = env::var_os("BLOOD").unwrap_or_else(|| "blood".into());
     let status = Command::new(compiler)
@@ -53,6 +57,8 @@ fn build_policy() {
         "extern uint64_t vapor_search_v1(const uint64_t *query_ptr, size_t query_len, const uint32_t *lines_ptr, size_t lines_len, uint64_t *hits_ptr, size_t hits_len);",
         "extern uint8_t vapor_correspond_v1(uint8_t flags);",
         "extern uint64_t vapor_read_v1(uint32_t seen, uint32_t top, uint32_t bottom, uint32_t height, uint64_t since, uint64_t now);",
+        "extern uint8_t vapor_sections_v1(uint8_t filter, uint8_t *rows_ptr, size_t rows_len, uint32_t *counts_ptr, size_t counts_len);",
+        "extern uint64_t vapor_focus_v1(uint8_t by_key, uint64_t here, uint64_t first, uint64_t last, uint64_t count);",
         "extern uint8_t vapor_notice_v1(uint8_t op, uint8_t flags, uint64_t now, uint64_t updated, uint64_t until, uint64_t expires, uint64_t arg);",
         "extern uint8_t vapor_join_v1(uint8_t flags, uint64_t start, uint64_t added, uint64_t next, uint64_t removed);",
         "extern uint32_t vapor_paint_v1(uint8_t *cells_ptr, size_t cells_len);",
