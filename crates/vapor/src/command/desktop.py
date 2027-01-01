@@ -688,6 +688,9 @@ class Overview:
         if self.view is not None and window.get_mapped():
             if window.get_width() and self.width != window.get_width():
                 self.metrics()
+            elif self.last_split:
+                # A squeeze and return between ticks needs no new Home frame.
+                self.layout_split(self.last_split)
             self.fit_prompt()
         return True
 

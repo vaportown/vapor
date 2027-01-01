@@ -598,13 +598,20 @@ def native(binary, reviewing=False):
         home.layout_split(376)
         assert panes.get_position() == 333
 
-        # A short squeeze can also stay in the two-pane layout.
+        # The window can return to its original width before the resize
+        # timer sees any change. No new Home frame will arrive.
+        home.app.window = SimpleNamespace(get_mapped=lambda: True, get_width=panes.get_width)
+        home.app.closing = False
+        home.width = panes.get_width()
+        home.view = {}
+        home.fit_prompt = lambda: None
+        requests = []
+        home.metrics = lambda: requests.append("resize")
         panes.set_position(760)
         panes.allocate(940, 200, -1, None)
-        home.layout_split(376)
         assert panes.get_position() < 760 and home.preferred_split == 760
         panes.allocate(1104, 200, -1, None)
-        home.layout_split(376)
+        assert home.resized() and not requests
         assert panes.get_position() == 760
         panes.allocate(940, 200, -1, None)
         panes.set_position(panes.props.min_position)
