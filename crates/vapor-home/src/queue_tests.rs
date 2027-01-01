@@ -6045,6 +6045,226 @@ fn client_question() -> Need {
     }
 }
 
+fn unfinished() -> Need {
+    Need {
+        reply: Reply::One {
+            answers: answers(&[
+                ("pick-1", "Small"),
+                ("pick-2", "Large"),
+                ("edit-draft", "Edit draft…"),
+            ]),
+        },
+        ..client_question()
+    }
+}
+
+// [queue.first] [queue.person-answers] The first Enter opens the terminal
+// draft. Only Enter in the field or Send can submit the visible words.
+#[test]
+fn edit_draft_opens_the_current_answer_with_a_key_or_tap() {
+    let q = unfinished();
+    let home = home([q.clone()]);
+    let request = HomeRequest::ReadAnswer {
+        need: q.id.clone(),
+        seen: q.seen.clone(),
+    };
+    for width in [30, 40, 60, 72, 80, 120] {
+        let cx = cx(width);
+        for mouse in [false, true] {
+            let mut queue = entered(&home);
+            read(&mut queue, &home, &cx);
+            let before = draw(&queue, &home, width);
+            assert!(
+                before.contains("Small")
+                    && before.contains("Large")
+                    && before.contains("[Edit draft…]"),
+                "{before}"
+            );
+            let start = if mouse {
+                let lines = queue.lines(&home, &cx);
+                tap_in(&mut queue, &home, &lines, "Edit draft…", &cx)
+            } else {
+                press_in(&mut queue, &home, &[Code::Enter], &cx)
+            };
+            assert_eq!(start, ask(request.clone()));
+            assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &cx), Did::Done);
+            assert!(!queue.writing && queue.sent.is_empty());
+            let answer = HomeReply::AnswerDraft {
+                text: vapor_proto::home::AnswerDraft("North".into()),
+            };
+            queue.reply_to(&request, answer.clone(), &home, &cx);
+            assert!(queue.writing && draw(&queue, &home, width).contains("North"));
+            press_in(&mut queue, &home, &[Code::Char('2'), Code::Esc], &cx);
+            assert!(!queue.writing && queue.sent.is_empty());
+            queue.reply_to(&request, answer, &home, &cx);
+            queue.changed(&home, &cx);
+            assert!(!queue.save().to_string().contains("North"));
+            assert_eq!(press_in(&mut queue, &home, &[Code::Enter], &cx), Did::Done);
+            assert!(queue.writing && draw(&queue, &home, width).contains("North2"));
+            let send = if mouse {
+                let rows = queue.lines(&home, &cx);
+                assert_eq!(
+                    tap_in(&mut queue, &home, &rows, "Edit draft…", &cx),
+                    Did::Done
+                );
+                assert!(queue.sent.is_empty());
+                tap_in(&mut queue, &home, &rows, "Send", &cx)
+            } else {
+                press_in(&mut queue, &home, &[Code::Enter], &cx)
+            };
+            assert_eq!(send, ask(said(&q, "North2")));
+        }
+    }
+}
+
+// [queue.first] Even a long menu can open its draft without sending.
+#[test]
+fn reading_a_long_question_can_start_at_the_draft() {
+    let q = Need {
+        text: wrapped_question().text,
+        ..unfinished()
+    };
+    let home = home([q.clone()]);
+    for width in [40, 60, 72, 80, 120] {
+        let mut queue = entered(&home);
+        let cx = cx(width);
+        assert_eq!(
+            press_in(&mut queue, &home, &[Code::Enter], &cx),
+            ask(HomeRequest::ReadAnswer {
+                need: q.id.clone(),
+                seen: q.seen.clone()
+            }),
+            "{width}"
+        );
+        assert!(queue.sent.is_empty());
+    }
+}
+
+// [screen.tap] [queue.first] A tap usually holds the row under the
+// finger. The last line of a long draft needs the cursor in view.
+#[test]
+fn tapping_edit_draft_shows_the_last_line_on_a_short_phone_screen() {
+    let mut question = wrapped_question();
+    question.from = "Pick a size for the next image".into();
+    question.reply = Reply::One {
+        answers: answers(&[
+            ("pick-1", "Use the original size"),
+            ("pick-2", "Fit to the window"),
+            ("edit-draft", "Edit draft…"),
+        ]),
+    };
+    let mut screen = at_the_queue((40, 24), feed([question]));
+    let edit = |screen: &mut Screen, ms| {
+        let (col, row) = place(screen.frame(), "Edit draft…").unwrap();
+        screen.input(Input::Tap { col, row }, ms);
+    };
+    edit(&mut screen, 3_000);
+    let number = screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(n, HomeRequest::ReadAnswer { .. }) => Some(n),
+            _ => None,
+        })
+        .unwrap();
+    let text = "Use the size of the first image and keep the margins flexible for a narrow window and a larger display";
+    let reply = HomeReply::AnswerDraft {
+        text: vapor_proto::home::AnswerDraft(text.into()),
+    };
+    screen.daemon(FromDaemon::Reply(number, reply), 3_100);
+    let visible = |screen: &mut Screen, end| {
+        let frame = screen.frame();
+        assert!(
+            frame
+                .rows
+                .iter()
+                .any(|row| row.which == Which::Queue && row.cursor.is_some())
+        );
+        assert!(in_queue(frame, end).is_some());
+    };
+    visible(&mut screen, "display");
+    assert_eq!(
+        answered(&mut screen, Input::Paste(" too".into()), 4_000),
+        NONE
+    );
+    assert_eq!(answered(&mut screen, pressed(Code::Esc), 5_000), NONE);
+    edit(&mut screen, 6_000);
+    visible(&mut screen, "display too");
+    assert!(asked(&mut screen).is_empty());
+}
+
+// [queue.changed] A late response must not move the cursor back to a
+// question or put a draft on another revision of the same queue item.
+#[test]
+fn a_late_draft_cannot_take_focus_or_replace_a_choice() {
+    let q = unfinished();
+    let first = home([q.clone()]);
+    let request = HomeRequest::ReadAnswer {
+        need: q.id.clone(),
+        seen: q.seen.clone(),
+    };
+    let cx = cx(WIDE);
+    for replaced in [true, false] {
+        let mut queue = entered(&first);
+        read(&mut queue, &first, &cx);
+        assert_eq!(
+            press_in(&mut queue, &first, &[Code::Enter], &cx),
+            ask(request.clone())
+        );
+        let mut next = q.clone();
+        if replaced {
+            next.seen = "question-2".into();
+        } else {
+            press_in(&mut queue, &first, &[Code::Left], &cx);
+        }
+        let next = home([next]);
+        queue.changed(&next, &cx);
+        let reply = HomeReply::AnswerDraft {
+            text: vapor_proto::home::AnswerDraft("North".into()),
+        };
+        queue.reply_to(&request, reply, &next, &cx);
+        assert!(queue.written.is_empty() && !queue.writing);
+        if !replaced {
+            assert_eq!(
+                press_in(&mut queue, &next, &[Code::Enter], &cx),
+                ask(HomeRequest::Answer {
+                    need: q.id.clone(),
+                    seen: q.seen.clone(),
+                    given: Given::One("pick-2".into()),
+                })
+            );
+        }
+    }
+}
+
+// [queue.changed] Escape during the read cancels this screen's edit.
+#[test]
+fn escape_can_cancel_an_unfinished_draft_read() {
+    let q = unfinished();
+    let home = home([q.clone()]);
+    let cx = cx(WIDE);
+    let mut queue = entered(&home);
+    read(&mut queue, &home, &cx);
+    let request = HomeRequest::ReadAnswer {
+        need: q.id,
+        seen: q.seen,
+    };
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &cx),
+        ask(request.clone())
+    );
+    assert_eq!(press_in(&mut queue, &home, &[Code::Esc], &cx), Did::Done);
+    let reply = HomeReply::AnswerDraft {
+        text: vapor_proto::home::AnswerDraft("North".into()),
+    };
+    queue.reply_to(&request, reply, &home, &cx);
+    assert!(queue.written.is_empty() && !queue.writing);
+    assert_eq!(
+        press_in(&mut queue, &home, &[Code::Enter], &cx),
+        ask(request)
+    );
+}
+
 fn suspended(need: &Need) -> Need {
     Need {
         kind: NeedKind::CheckSession,

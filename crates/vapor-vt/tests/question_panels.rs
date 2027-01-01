@@ -647,6 +647,105 @@ fn expanded_forms_hide_history_and_free_text_at_wide_sizes() {
     assert!(!q.original.contains("reverse-i-search"));
 }
 
+// [queue.first] [queue.unsure] Only an intact menu with a client-drawn
+// pointer can keep its named buttons beside a private write-in.
+#[test]
+fn a_live_write_in_does_not_reduce_a_complete_menu_to_navigation() {
+    use vapor_vt::question::read_live_question;
+    let text = "  1 of 3\r\n  Which size?\r\n\r\n    1. Small\r\n    2. Large\r\n  \x1b[1m› 3. \x1b[mprivate\r\n       continuation\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt   ⇧← next question";
+    for split in 0..=text.len() {
+        let mut screen = VtScreen::new(24, 80, 0);
+        let (first, rest) = text.as_bytes().split_at(split);
+        screen.feed(first);
+        screen.feed(rest);
+        let q = read_live_question(ProviderKind::Codex, &screen, &screen.visible_lines()).unwrap();
+        assert!(q.drawn_choice);
+        assert!(
+            matches!(&q.control, Control::Draft { labels, selected: 3, .. } if labels == &["Small", "Large"])
+        );
+        for public in [&q.original, &q.body] {
+            assert!(public.contains("Small") && public.contains("Large"));
+            assert!(!public.contains("private") && !public.contains("continuation"));
+        }
+    }
+}
+
+// [queue.changed] Leaving the editor can shorten the last row. Only
+// Codex's exact summary of the draft can accompany a named selection.
+#[test]
+fn a_named_choice_can_leave_a_draft_longer_than_its_label() {
+    let menu = |selected, text: &str| {
+        let (first, last) = if selected {
+            ("    ", "  \x1b[1m›\x1b[m ")
+        } else {
+            ("  \x1b[1m›\x1b[m ", "    ")
+        };
+        let raw = format!(
+            "  Size?\r\n\r\n{first}1. Small\r\n{last}2. {text}\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt"
+        );
+        let mut screen = VtScreen::new(24, 240, 0);
+        screen.feed(raw.as_bytes());
+        vapor_vt::question::read_live_question(
+            ProviderKind::Codex,
+            &screen,
+            &screen.visible_lines(),
+        )
+        .unwrap()
+    };
+    let prefix = format!("{}e\u{301}", "a".repeat(124));
+    let long = menu(true, &format!("{prefix}longer"));
+    let summary = menu(false, &format!("{prefix}..."));
+    assert!(summary.same_write_in(&long));
+    assert!(!long.same_write_in(&summary));
+    assert!(summary.write_in().is_none());
+    assert!(!summary.same_write_in(&menu(true, &format!("{prefix}abc"))));
+    assert!(!menu(false, &format!("{prefix}..")).same_write_in(&long));
+    assert!(!menu(false, &format!("{}...", "a".repeat(125))).same_write_in(&long));
+    let before = menu(true, &format!("a second line\r\n       {prefix}longer"));
+    let shortened = format!("a second line\r\n       {}...", "a".repeat(111));
+    assert!(menu(false, &shortened).same_write_in(&before));
+}
+
+// [queue.unsure] A saved label, a clipped line, and a paste marker
+// cannot supply the contents of a text field.
+#[test]
+fn only_an_active_unclipped_editor_can_supply_a_write_in() {
+    use vapor_vt::question::read_live_question;
+    let menu = "  Which size?\r\n\r\n    1. Small\r\n    2. Large\r\n  \x1b[1m› 3. \x1b[mNorth\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt";
+    let active = |s: &str, col| {
+        let mut screen = VtScreen::new(24, 80, 0);
+        screen.feed(format!("{s}\x1b[5;{col}H").as_bytes());
+        read_live_question(ProviderKind::Codex, &screen, &screen.visible_lines())
+    };
+    let offered = active(menu, 13).unwrap();
+    assert_eq!(offered.write_in(), Some("North"));
+    assert!(!offered.original.contains("North") && !offered.body.contains("North"));
+    let cleared = |s: &str, col| {
+        let mut screen = VtScreen::new(24, 80, 0);
+        screen.feed(format!("{s}\x1b[5;{col}H").as_bytes());
+        let lines = screen.visible_lines();
+        read_live_question(ProviderKind::Codex, &screen, &lines)
+            .is_some_and(|next| offered.cleared_write_in(&next, &screen, &lines))
+    };
+    let empty = menu.replace("North", "\x1b[2mOther\x1b[m");
+    assert!(cleared(&empty, 8));
+    assert!(!cleared(&empty, 9));
+    assert!(!cleared(&empty.replace("size", "shape"), 8));
+    assert!(!cleared(&empty.replace("Small", "Medium"), 8));
+    assert!(!cleared(&menu.replace("North", "Other"), 8));
+    for (changed, col) in [
+        (menu.to_owned(), 12),
+        (menu.replace("North", "North…"), 14),
+        (menu.replace("North", "[Pasted Content 2000 chars]"), 35),
+        (menu.replace("North", "North\r\n       line"), 13),
+        (menu.replace("North", "Other"), 13),
+        (menu.replace("    2. Large", "    3. Large"), 13),
+        (menu.replace("enter", "f8"), 13),
+    ] {
+        assert!(active(&changed, col).is_none_or(|q| q.write_in().is_none()));
+    }
+}
+
 // [queue.unsure] The first row alone can be identical for two labels.
 #[test]
 fn wrapped_actions_can_be_told_apart() {
@@ -667,6 +766,34 @@ fn wrapped_actions_can_be_told_apart() {
 }
 
 proptest::proptest! {
+    // [queue.changed] A change to the private row invalidates an arrow
+    // regardless of which packet holds the pointer or the last letter.
+    #[test]
+    fn moving_the_pointer_does_not_change_a_live_draft(
+        value in "[a-z]{1,48}", split in 0usize..200,
+    ) {
+        let parse = |pointed: bool, answer: &str| {
+            let (first, last) = if pointed { ("    ", "  \x1b[1m›\x1b[m ") }
+                else { ("  \x1b[1m›\x1b[m ", "    ") };
+            let raw = format!("  Size?\r\n\r\n{first}1. Small\r\n{last}2. private-{answer}\r\n\r\n  \x1b[1menter\x1b[m submit   ⌃] skip   ⇧→ main prompt");
+            let (left, right) = raw.as_bytes().split_at(split.min(raw.len()));
+            let mut screen = VtScreen::new(24, 80, 0);
+            screen.feed(left);
+            screen.feed(right);
+            vapor_vt::question::read_live_question(ProviderKind::Codex, &screen, &screen.visible_lines()).unwrap()
+        };
+        let before = parse(true, &value);
+        let moved = parse(false, &value);
+        let changed = parse(false, &format!("{value}z"));
+        proptest::prop_assert!(before.same_write_in(&moved));
+        proptest::prop_assert!(!before.same_write_in(&changed));
+        for panel in [before, moved, changed] {
+            proptest::prop_assert!(!panel.original.contains("private-") && !panel.body.contains("private-"));
+            let named_only = matches!(&panel.control, Control::Draft{ labels, .. } if labels == &["Small"]);
+            proptest::prop_assert!(named_only);
+        }
+    }
+
     #[test]
     fn changing_a_hidden_draft_changes_the_revision_without_publishing_it(
         value in "[a-z]{1,72}", extra in "[a-z]{1,50}", rows in 0usize..7

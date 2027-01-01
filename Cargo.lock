@@ -1745,6 +1745,7 @@ name = "vapor-vt"
 version = "0.8.27"
 dependencies = [
  "proptest",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

@@ -180,17 +180,28 @@ async fn act(
         )
             .into_response();
     }
-    if let HomeRequest::Input { action } = request {
+    if matches!(
+        &request,
+        HomeRequest::ReadAnswer { .. } | HomeRequest::Input { .. }
+    ) {
         if peer.is_none() {
             return axum::http::StatusCode::FORBIDDEN.into_response();
         }
-        let reply = crate::session_approval::input::for_screen(state.clone(), action).await;
+        let result = match request {
+            HomeRequest::ReadAnswer { need, seen } => {
+                reply(&state, needs::read_answer(&state, need, seen).await)
+            }
+            HomeRequest::Input { action } => {
+                crate::session_approval::input::for_screen(state.clone(), action).await
+            }
+            _ => unreachable!(),
+        };
         if let Some(refused) = crate::http::local_person_refusal(&state, &guard, &headers, peer) {
             return refused;
         }
         return (
             [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(reply),
+            Json(result),
         )
             .into_response();
     }
@@ -237,6 +248,7 @@ pub(crate) async fn carry_out(state: &DaemonState, request: HomeRequest) -> Home
     let result = match request {
         // These actions also require the originating connection, checked in act.
         HomeRequest::Input { .. }
+        | HomeRequest::ReadAnswer { .. }
         | HomeRequest::StartOpenRouter { .. }
         | HomeRequest::ChangeDefault {
             edit: DefaultEdit::PaidFallback { .. } | DefaultEdit::WeeklyAllowance { .. },

@@ -17,6 +17,16 @@ pub struct Report {
     pub instance: String,
     pub form: Option<Form>,
     pub took: Option<Took>,
+    /// A one-time reply to ReadDraft for this form. Never part of a poll renewal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<Draft>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub issued_ms: u64,
+    pub text: String,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +41,9 @@ pub enum Input {
     Choices(Vec<String>),
     /// Named choices only. The write-in slot is a distinct control.
     WithOther(Vec<String>),
+    /// These choices stay available while the person edits the last row.
+    /// The draft itself stays in the client until the person requests it.
+    WithDraft(Vec<String>),
     Text,
     Reveal,
     Preview,
@@ -40,6 +53,7 @@ pub enum Input {
 pub enum Value {
     Choice(usize),
     Text(String),
+    ReadDraft,
     Reveal,
 }
 
@@ -62,13 +76,17 @@ fn valid(s: &str, lines: bool) -> bool {
                 || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
         })
 }
+pub fn valid_text(text: &str) -> bool {
+    text.len() <= 4000 && text.trim() == text && valid(text, false)
+}
+
 impl Form {
     pub fn valid(&self) -> bool {
         self.id > 0
             && self.original.len() <= 16_384
             && valid(&self.original, true)
             && match &self.input {
-                Input::Choices(labels) | Input::WithOther(labels) => {
+                Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft(labels) => {
                     (1..=32).contains(&labels.len())
                         && labels.iter().all(|s| s.len() <= 1024 && valid(s, false))
                 }
@@ -77,12 +95,13 @@ impl Form {
     }
     pub fn accepts(&self, value: &Value) -> bool {
         match (&self.input, value) {
-            (Input::Choices(labels) | Input::WithOther(labels), Value::Choice(i)) => {
-                (1..=labels.len()).contains(i)
-            }
-            (Input::Reveal, Value::Reveal) => true,
-            (Input::Text | Input::WithOther(_), Value::Text(s)) => {
-                s.len() <= 4000 && s.trim() == s && valid(s, false)
+            (
+                Input::Choices(labels) | Input::WithOther(labels) | Input::WithDraft(labels),
+                Value::Choice(i),
+            ) => (1..=labels.len()).contains(i),
+            (Input::Reveal, Value::Reveal) | (Input::WithDraft(_), Value::ReadDraft) => true,
+            (Input::Text | Input::WithOther(_) | Input::WithDraft(_), Value::Text(s)) => {
+                valid_text(s)
             }
             _ => false,
         }

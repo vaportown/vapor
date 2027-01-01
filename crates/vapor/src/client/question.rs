@@ -9,7 +9,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use vapor_notify::{
     menu::Took,
-    question::{Answer, Form, PATH, Reply, Report},
+    question::{Answer, Draft, Form, PATH, Reply, Report},
 };
 
 impl VaporClient {
@@ -43,6 +43,7 @@ struct Exchange {
     form: Option<Form>,
     answer: Option<Answer>,
     took: Option<Took>,
+    draft: Option<Draft>,
 }
 
 #[derive(Clone, Default)]
@@ -74,7 +75,29 @@ impl Link {
                 });
             s.form = form;
             s.answer = None;
+            s.draft = None;
         });
+    }
+
+    /// [queue.person-answers] Return the requested text once. Keep the
+    /// same form open for the person's eventual answer.
+    pub(crate) fn return_draft(&self, form: Form, draft: Draft) {
+        self.0.send_modify(|s| {
+            s.form = Some(form);
+            s.draft = Some(draft);
+        });
+    }
+
+    fn take_draft(&self, form: Option<&Form>) -> Option<Draft> {
+        let form = form?;
+        let mut draft = None;
+        self.0.send_if_modified(|s| {
+            if s.form.as_ref() == Some(form) {
+                draft = s.draft.take();
+            }
+            false
+        });
+        draft
     }
 
     pub(crate) fn take(&self) -> Option<Answer> {
@@ -137,6 +160,33 @@ fn withdrawing_an_unanswered_question_names_the_exact_form() {
     assert_eq!(exchange.form.as_ref().unwrap().id, 2);
 }
 
+// [queue.person-answers] [queue.changed] A renewal must never repeat
+// a reply, even when a withdrawal or replacement interrupts it.
+#[test]
+fn a_question_only_returns_the_requested_draft_once() {
+    let link = Link::default();
+    let form = Form {
+        id: 7,
+        original: "Which size?".into(),
+        input: vapor_notify::question::Input::WithDraft(vec!["Small".into()]),
+    };
+    let next = Form {
+        id: 8,
+        ..form.clone()
+    };
+    let draft = Draft {
+        issued_ms: 5,
+        text: "North".into(),
+    };
+    link.return_draft(form.clone(), draft.clone());
+    assert!(link.take_draft(Some(&next)).is_none());
+    assert!(link.take_draft(Some(&form)) == Some(draft.clone()));
+    assert!(link.take_draft(Some(&form)).is_none());
+    link.return_draft(form, draft);
+    link.publish(Some(next.clone()), None);
+    assert!(link.take_draft(Some(&next)).is_none());
+}
+
 pub(super) fn watch(
     client: VaporClient,
     endpoint: DaemonEndpoint,
@@ -170,6 +220,7 @@ pub(super) fn watch(
             let report = Report {
                 session_id: session.clone(),
                 instance: instance.clone(),
+                draft: link.take_draft(form.as_ref()),
                 form,
                 took,
             };
