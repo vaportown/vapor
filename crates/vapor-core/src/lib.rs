@@ -38,6 +38,7 @@ pub mod secrets;
 pub mod shepherd;
 pub mod shepherd_sweep;
 pub mod strength;
+pub mod turn;
 pub mod typed_input;
 pub mod usage_outlook;
 pub mod verification;

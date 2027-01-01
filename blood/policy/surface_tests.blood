@@ -1,0 +1,30 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[screen.select] an interrupted paste starts a separate undo step" {
+    assert join_edits(0, 4, 1, 5, 0) == 1
+    assert join_edits(1, 4, 1, 5, 0) == 2
+    assert join_edits(9, 4, 1, 5, 0) == 1
+    assert join_edits(25, 4, 1, 5, 0) == 2
+    assert join_edits(5, 9, 0, 5, 4) == 3
+    assert join_edits(5, 9, 0, 5, 3) == 1
+    assert join_edits(1, std.u64.MAX, 2, 1, 0) == 1
+    assert join_edits(32, 0, 0, 0, 0) == 0
+}
+
+test "[screen.fast] equal rows write nothing and changed graphemes redraw their tails" {
+    let plain: Vec<u8> = [6,6,6,0,0]
+    assert paint_row(mut plain[..]) == 4
+    assert plain[0] == 0 && plain[1] == 0 && plain[2] == 0
+    let emoji: Vec<u8> = [6,15,6,0,0]
+    assert paint_row(mut emoji[..]) == 0x20004u32
+    assert emoji[0] == 0 && emoji[1] == 1 && emoji[2] == 1
+    let removed: Vec<u8> = [2,5,4]
+    assert paint_row(mut removed[..]) == 0x20002u32
+    let old: Vec<u8> = [4,4,4]
+    assert paint_row(mut old[..]) == 0x20001u32
+    let bad: Vec<u8> = [255]
+    assert paint_row(mut bad[..]) == 0
+}
