@@ -254,6 +254,7 @@ fn markdown_in_history_activity_and_the_summary_leaves_prompts_and_commands_alon
             session: "s0".into(),
             seq: 214,
             more: false,
+            superseded: false,
             moments: notes,
         });
         for (page, words) in [
@@ -661,6 +662,7 @@ fn session_detail_scrolls_through_the_answer_and_keeps_the_composer_on_resize() 
         session: "s0".into(),
         seq: 999,
         more: false,
+        superseded: false,
         moments: vec![
             moment(MomentKind::Asked, "Which command?".into()),
             moment(
@@ -739,6 +741,117 @@ fn session_detail_voice_finishes_in_the_editor() {
         matches!(&sent[..], [(_,SessionInput::Send{input})] if input.text=="Try this."),
         "{sent:?}"
     );
+}
+
+// [sessions.live] [sessions.open] A digest often arrives after the answer.
+#[test]
+fn latest_starts_with_the_summary_even_when_the_answer_arrived_first() {
+    for cols in [40, 60, 80, 120, 219] {
+        let mut home = sample::busy();
+        home.sessions.truncate(1);
+        home.needs.clear();
+        home.live.clear();
+        let s = &mut home.sessions[0];
+        s.state = SessionState::Done;
+        s.summary.clear();
+        home.chapters = vec![vapor_proto::home::Chapter {
+            session: s.id.clone(),
+            number: 1,
+            title: "Check retries".into(),
+            summary: "Retries pass on Linux.".into(),
+            at: sample::NOW,
+        }];
+        home.recent = vec![serde_json::from_value(serde_json::json!({
+            "session":"s0", "seq":10,
+            "moments":[
+                {"kind":"asked","at":sample::NOW,"text":"Check retries."},
+                {"kind":"said","at":sample::NOW,"text":"Full answer.\n\nDetailed evidence follows."}
+            ]
+        })).unwrap()];
+        let mut screen = opened(home, true, cols, 24);
+        screen.frame();
+        screen.read_session("s0".into());
+        assert!(text(&mut screen).contains("Full answer."));
+        let mut session = screen.home.sessions[0].clone();
+        session.summary = "**Retries pass** on Linux.".into();
+        screen.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version: screen.home.version + 1,
+                sessions: vec![session],
+                ..HomeChange::default()
+            }))),
+            1400,
+        );
+        let shown = text(&mut screen);
+        let result = shown
+            .find("Retries pass on Linux.")
+            .expect("the late summary");
+        assert!(
+            result < shown.find("Full answer.").unwrap(),
+            "{cols}\n{shown}"
+        );
+        assert!(
+            shown.contains("Detailed evidence follows."),
+            "{cols}\n{shown}"
+        );
+        press(&mut screen, Code::Tab, 1800);
+        // The grid can remain visible next to the reader at wide sizes.
+        let history: String = screen
+            .frame()
+            .rows
+            .iter()
+            .filter(|r| r.which == Which::Sessions && r.key == "content")
+            .flat_map(|r| &r.spots)
+            .filter_map(|spot| match &spot.what {
+                What::Words(words, _) => Some(words.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(history.contains("Check retries"), "{history}");
+        assert_eq!(
+            history.matches("Retries pass on Linux.").count(),
+            1,
+            "{history}"
+        );
+    }
+}
+
+// [sessions.open] [screen.tap] [queue.answer-once]
+#[test]
+fn a_pending_session_has_a_review_action_beside_the_question() {
+    for cols in [40, 60, 80, 120, 219] {
+        let mut home = sample::busy();
+        home.needs[0].text = "Promote this build?".into();
+        let id = home.needs[0].session.clone().unwrap();
+        let need = queue::key(&home.needs[0]);
+        let mut screen = opened(home, true, cols, 24);
+        screen.frame();
+        screen.read_session(id);
+        let shown = text(&mut screen);
+        let (col, row) = screen.frame().rows.iter()
+            .filter(|row| row.y < 8 && row.which == Which::Sessions)
+            .find_map(|row| {
+                row.spots.iter().find_map(|spot| {
+                    matches!(&spot.what, What::Words(words, _) if words.as_str().contains("Review request"))
+                        .then_some((spot.x, row.y))
+                })
+            })
+            .unwrap_or_else(|| panic!("{cols}\n{shown}"));
+        assert!(
+            shown
+                .lines()
+                .nth(usize::from(row))
+                .unwrap()
+                .contains("PERMISSION"),
+            "{shown}"
+        );
+        screen.effects();
+        screen.input(Input::Tap { col, row }, 2000);
+        assert!(answered(&screen.effects()).is_empty());
+        assert_eq!(screen.focus, Which::Queue);
+        let frame = screen.frame();
+        assert!(frame.rows[frame.target().unwrap()].key.starts_with(&need));
+    }
 }
 
 // [sessions.open] [queue.answer-once]
@@ -1198,6 +1311,7 @@ fn session_column_shows_the_first_answer_on_arrival() {
                 session: "s0".into(),
                 seq: 23,
                 more: false,
+                superseded: false,
                 moments: vec![
                     serde_json::from_value(serde_json::json!({
                         "kind":MomentKind::Said,"text":"The fixture passed","at":sample::NOW
@@ -1235,6 +1349,7 @@ fn session_column_a_quick_return_retains_the_end_until_the_preview_request() {
         session: "s0".into(),
         seq: 27,
         more: false,
+        superseded: false,
         moments: vec![
             serde_json::from_value(serde_json::json!({
                 "kind":MomentKind::Said,"text":words,"at":sample::NOW
@@ -1304,6 +1419,7 @@ pub(super) fn finished_with(cols: u16, answer: &str) -> Screen {
         session: "s0".into(),
         seq: 91,
         more: false,
+        superseded: false,
         moments: vec![
             serde_json::from_value(serde_json::json!({
                 "kind":MomentKind::Said,"text":answer, "at":sample::NOW
@@ -1321,6 +1437,34 @@ pub(super) fn finished_with(cols: u16, answer: &str) -> Screen {
     );
     screen.frame();
     screen
+}
+
+// [sessions.open] [screen.widths]
+#[test]
+fn finished_readers_show_the_distinct_summary_only_with_the_verified_answer() {
+    for cols in [40, 60, 80, 120] {
+        let mut s = finished_with(cols, "All checks passed.\n\nBuild 17 ran on Linux.");
+        let initial = text(&mut s);
+        assert!(
+            initial
+                .find("Short preview")
+                .is_some_and(|at| at < initial.find("All checks passed.").unwrap()),
+            "{cols}\n{initial}"
+        );
+        let mut session = s.home.sessions[0].clone();
+        session.summary = "**All checks passed.**".into();
+        s.daemon(
+            FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+                version: s.home.version + 1,
+                sessions: vec![session],
+                ..HomeChange::default()
+            }))),
+            2200,
+        );
+        let shown = text(&mut s);
+        assert_eq!(shown.matches("All checks passed.").count(), 1, "{shown}");
+        assert!(!shown.contains("Short preview"), "{shown}");
+    }
 }
 
 // [sessions.open] [screen.widths]
@@ -1550,6 +1694,7 @@ fn returning_to_a_missing_answer_offers_reopening_without_reusing_a_preview() {
         session: "s0".into(),
         seq: 92,
         more: false,
+        superseded: false,
         moments: Vec::new(),
     };
     screen.daemon(
@@ -1602,6 +1747,7 @@ fn a_result_arrives_above_the_same_answer_and_leaves_on_reset() {
             session: "s0".into(),
             seq: 999,
             more: false,
+            superseded: false,
             moments: vec![
                 serde_json::from_value(serde_json::json!({
                     "kind": MomentKind::Said, "text": "Waiting for checks.", "at": sample::NOW
@@ -1943,6 +2089,7 @@ fn session_work_follows_its_owner_without_replacing_a_reply() {
         session: "s0".into(),
         seq: 999,
         more: false,
+        superseded: false,
         moments: vec![
             serde_json::from_value(serde_json::json!({
                 "kind":MomentKind::Said,"text":"Answer here","at":sample::NOW
@@ -2058,6 +2205,7 @@ fn opencode_latest_follows_a_finished_session_and_an_interrupted_turn() {
             session: "s0".into(),
             seq: 1,
             more: false,
+            superseded: false,
             moments: Vec::new(),
         };
         for (ask, kind, reply) in [
@@ -2113,6 +2261,81 @@ fn opencode_latest_follows_a_finished_session_and_an_interrupted_turn() {
             assert!(saved.session("s0").unwrap().summary.is_empty());
         }
     }
+}
+
+// [sessions.live] [screen.fast] A short card can borrow the final reply
+// without opening the reader, requesting a draft, or writing it to disk.
+#[test]
+fn idle_sessions_borrow_missing_summaries_only_while_visible() {
+    let mut home = sample::packed();
+    home.missions.clear();
+    home.sessions.truncate(4);
+    for (i, session) in home.sessions.iter_mut().enumerate() {
+        session.client = Client::Codex;
+        session.summary.clear();
+        session.state = if i == 2 {
+            SessionState::Working
+        } else {
+            SessionState::Done
+        };
+    }
+    home.sessions[1].summary = "Saved result.".into();
+    home.sessions[3].cut_off = true;
+    let mut screen = opened(home, true, 158, 40);
+    screen.frame();
+    screen.settle(1_000);
+    let looks = screen
+        .effects()
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Ask(
+                _,
+                HomeRequest::Look {
+                    sessions,
+                    detail: false,
+                    ..
+                },
+            ) => Some(sessions),
+            _ => None,
+        });
+    assert_eq!(looks.unwrap(), ["s0"]);
+    let preview = serde_json::from_value(serde_json::json!({
+        "session":"s0", "seq":1,
+        "moments":[{"kind":"said","at":sample::NOW,"text":"**Build passed.**\n\nMore detail."}]
+    }))
+    .unwrap();
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            recent: vec![preview],
+            ..HomeChange::default()
+        }))),
+        2_000,
+    );
+    let shown = text(&mut screen);
+    assert!(
+        shown.contains("Build passed.") && !shown.contains("More detail."),
+        "{shown}"
+    );
+    // A filtered next request changes no visible words. Move the old answer
+    // to history without offering it as a summary of that next turn.
+    let mut stale = serde_json::to_value(screen.home.recent("s0").unwrap()).unwrap();
+    stale["superseded"] = true.into();
+    stale["seq"] = 2.into();
+    screen.daemon(
+        FromDaemon::Event(HomeEvent::Change(Box::new(HomeChange {
+            version: screen.home.version + 1,
+            recent: vec![serde_json::from_value(stale).unwrap()],
+            ..HomeChange::default()
+        }))),
+        3_000,
+    );
+    assert!(!text(&mut screen).contains("Build passed."));
+    let latest = crate::tiles::Latest::new(&screen.home.sessions[0], &screen.home);
+    assert!(latest.previous && latest.answer.is_some());
+    let saved = screen.save(None).home.unwrap();
+    assert!(saved.recent.is_empty());
+    assert!(saved.sessions[0].summary.is_empty());
 }
 
 // [sessions.live] A visible row needs the latest turn even before it is opened.

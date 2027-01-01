@@ -241,6 +241,87 @@ fn asks(did: Did) -> (String, MissionAct) {
     }
 }
 
+// [missions.list] [missions.stop] A question on a paused mission also needs an answer.
+#[test]
+fn compact_mission_cards_lead_with_the_open_question() {
+    let mut home = home();
+    let mut need = crate::sample::busy().needs.remove(0);
+    need.kind = NeedKind::Question;
+    need.text = "Publish the package?".into();
+    need.mission = Some("ship".into());
+    home.needs = vec![need];
+    home.missions[3].status = "The build passed.".into();
+    for state in [MissionState::NeedsYou, MissionState::Paused] {
+        home.missions[3].state = state;
+        let m = &home.missions[3];
+        let draw = |rows| {
+            text(&card(
+                m,
+                &home,
+                &Cx {
+                    rows,
+                    tiles: true,
+                    ..cx(60)
+                },
+            ))
+        };
+        assert!(draw(2).contains("Publish the package?"));
+        assert!(draw(4).contains("The build passed."));
+    }
+    home.needs.clear();
+    let lines = card(&home.missions[3], &home, &cx(60));
+    assert!(text(&lines).contains("The build passed."));
+}
+
+// [missions.list] [queue.changed] Show the decision in the same place as its context.
+#[test]
+fn mission_detail_opens_with_the_current_report_and_its_request() {
+    let mut home = home();
+    let m = &mut home.missions[3];
+    m.status = "**Linux passed.** The Mac build needs review.".into();
+    m.brief = "Run all checks and collect the results.".into();
+    m.state = MissionState::NeedsYou;
+    let mut need = crate::sample::busy().needs.remove(0);
+    need.kind = NeedKind::Question;
+    need.text = "Retry the build?".into();
+    need.mission = Some(m.id.clone());
+    home.needs = vec![need];
+    for width in [34, 40, 60, 80] {
+        let pane = Cx {
+            tiles: true,
+            ..cx(width)
+        };
+        let mut part = Missions::default();
+        part.tap(&Tap("mission ship".into()), &home, &pane);
+        let rows = part.preview("ship", &home, &pane);
+        let initial = text(&rows[..rows.len().min(7)]);
+        assert!(
+            initial.contains("Linux passed.") && initial.contains("Retry the build?"),
+            "{width}\n{initial}"
+        );
+        assert!(initial.contains("Review request"), "{width}\n{initial}");
+        let all = text(&rows);
+        assert_eq!(all.matches("Linux passed.").count(), 1);
+        assert!(all.contains("Run all checks"));
+        assert!(all.contains("Open chat") && all.contains("Pause"));
+        let action = rows
+            .iter()
+            .flat_map(|line| line.left.iter().chain(&line.right))
+            .find_map(|p| match p {
+                Piece::Text { text, tap, .. } if text.contains("Review request") => tap.clone(),
+                _ => None,
+            })
+            .unwrap();
+        let mut changed = home.clone();
+        changed.needs[0].seen.push_str("-again");
+        assert!(matches!(part.tap(&action, &changed, &pane), Did::Done));
+        assert!(
+            matches!(part.tap(&action, &home, &pane), Did::And(Then::Tap(Which::Queue, t)) if t == queue::item(&home.needs[0]))
+        );
+        assert!(part.inspected().is_none());
+    }
+}
+
 // [missions.list] [missions.fuel] [screen.tap] [screen.widths]
 #[test]
 fn mission_cards_use_two_title_and_two_summary_lines_before_clipping() {
@@ -1234,6 +1315,7 @@ fn ran(lines: usize) -> Recent {
             removed: None,
         }],
         more: false,
+        superseded: false,
     }
 }
 
@@ -1261,35 +1343,37 @@ fn the_preview_tells_the_whole_story() {
     let shown = text(&lines);
     let rows: Vec<_> = shown.lines().collect();
     assert_eq!(above("ship", &home, 72), " ● Ship 0.8  working");
+    assert!(rows[0].contains("Latest") && rows[0].contains("next check in 20m"));
     assert_eq!(
-        rows[..10],
-        [
-            "   /src/vapor   next check in 20m   any model",
-            "   118 fuel in 7 days   12,690 in all",
-            "   One fuel is one US cent at API prices.",
-            "",
-            "   Ship the new version.",
-            "   More.",
-            "",
-            "   The parser is merged. One worker is fixing two screen tests.",
-            "",
-            " ● Fix the two failing screen tests  2m",
-        ]
+        rows[1].trim(),
+        "The parser is merged. One worker is fixing two screen tests."
     );
-    let worker = home.session("ship-w1").unwrap();
-    let small = beside(72, WORKER.0);
-    let worker = tiles::preview(worker, home.recent("ship-w1"), &[], &home, &small);
-    assert_eq!(text(&lines[9..][..worker.len()]), text(&worker));
-    assert!(shown.contains("cargo test screen"), "{shown}");
-    assert_eq!(
-        rows[29..],
-        [
-            "",
-            "",
-            "    5:56pm  Manager   Started w1 for the screen tests.",
-            "    3:58pm  Worker 0  The build",
-            "                      failed.",
-        ]
+    let mut before = 0;
+    for part in [
+        "Workers",
+        "Fix the two failing screen tests",
+        "cargo test screen",
+        "Brief",
+        "Ship the new version.",
+        "More.",
+        "Activity",
+        "Started w1 for the screen tests.",
+        "The build",
+        "failed.",
+        "Details",
+        "/src/vapor",
+        "118 fuel in 7 days",
+        "One fuel is one US cent",
+    ] {
+        let start = shown
+            .find(part)
+            .unwrap_or_else(|| panic!("{part}\n{shown}"));
+        assert!(start > before, "{part}\n{shown}");
+        before = start;
+    }
+    assert!(
+        rows.len() < 20 && !shown.contains("screen test 1 passed"),
+        "{shown}"
     );
     assert!(lines.iter().all(|line| line.key == "ship"));
     assert_eq!(part.preview("missions", &home, &beside(72, 60)), []);
@@ -1309,7 +1393,7 @@ fn a_worker_that_waits_stands_between_the_others_and_the_log() {
         let row = |words: &str| rows.iter().position(|row| row.contains(words));
         let waits = row("○ w2 waits for w1: Add the tests").unwrap();
         assert!(row("● Fix the two failing screen tests").unwrap() < waits);
-        assert_eq!(row("Started w1 for the screen tests."), Some(waits + 1));
+        assert!(row("Started w1 for the screen tests.").unwrap() > waits);
     }
 }
 
@@ -1403,24 +1487,20 @@ fn a_long_title_is_whole_in_the_preview() {
     let mut home = home();
     home.missions[3].title = "Move billing to its own service without a minute of rest".into();
     let shown = text(&Missions::default().preview("ship", &home, &beside(48, 60)));
-    let rows: Vec<_> = shown.lines().take(3).collect();
     assert_eq!(
         above("ship", &home, 48),
         " ● Move billing to its own service w…  working"
     );
-    assert_eq!(
-        rows,
-        [
-            "   Move billing to its own service without a",
-            "   minute of rest",
-            "   /src/vapor   next check in 20m   any model",
-        ]
+    assert!(
+        shown.contains("Move billing to its own service without a\n   minute of rest"),
+        "{shown}"
     );
+    assert!(shown.find("The parser").unwrap() < shown.find("Move billing").unwrap());
     // Where the heading has all of it, nobody needs to read it twice.
     home.missions[3].title = "Move billing to its own service".into();
     let below = |home: &Home, width| {
         let shown = text(&Missions::default().preview("ship", home, &beside(width, 60)));
-        shown.starts_with("   Move billing to its own service\n")
+        shown.contains("   Move billing to its own service\n")
     };
     assert_eq!(
         above("ship", &home, 45),

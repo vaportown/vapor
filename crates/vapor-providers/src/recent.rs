@@ -156,9 +156,10 @@ impl Record {
         }
     }
 
-    /// Reads what is new, and says whether a moment came or changed. While there are few, a
-    /// `deep` look goes back to older ones. What the client does now is always near the end.
+    /// Reports a change to the visible moments or the last reply's status.
+    /// A `deep` look also goes back to older moments.
     pub fn read(&mut self, deep: bool) -> io::Result<bool> {
+        let superseded = self.reply_superseded();
         let read = self.tail.read(&mut self.shelf, self.take, deep);
         self.shelf.trim();
         // A task can finish before its launch row, or wake up again without
@@ -172,7 +173,9 @@ impl Record {
                 self.shelf.changed = true;
             }
         }
-        read.map(|()| std::mem::take(&mut self.shelf.changed))
+        read.map(|()| {
+            std::mem::take(&mut self.shelf.changed) || superseded != self.reply_superseded()
+        })
     }
 
     /// What the person asked first. A copy begins with what they asked in another conversation,
@@ -263,14 +266,19 @@ impl Record {
         self.tail.more()
     }
 
-    /// [sessions.live] A filtered request still starts a turn. The last
-    /// visible words alone cannot tell a pane whether it has an answer.
+    /// [sessions.live] The last visible words can predate a filtered request.
+    /// Only describe a reply here. Tool activity has its own state.
+    pub fn reply_superseded(&self) -> bool {
+        self.shelf.entries.back().is_some_and(|entry| {
+            entry.moment.kind == MomentKind::Said
+                && (entry.moment.open || !self.shelf.answered || !self.tail.complete())
+        })
+    }
+
+    /// [sessions.live] The complete answer to the current request, if available.
     pub fn last_reply(&self) -> Option<Moment> {
-        if !self.shelf.answered || !self.tail.complete() {
-            return None;
-        }
         let entry = self.shelf.entries.back()?;
-        if entry.moment.kind != MomentKind::Said || entry.moment.open {
+        if entry.moment.kind != MomentKind::Said || self.reply_superseded() {
             return None;
         }
         let mut reply = entry.moment.clone();

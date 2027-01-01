@@ -1773,8 +1773,8 @@ fn right_on_a_mission_keeps_the_request_and_the_logins_in_a_tall_pane() {
 
 // [screen.widths]
 #[test]
-fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
-    for (cols, rows, top) in [(360, 93, 4), (219, 60, 4), (219, 24, 2)] {
+fn one_heading_spans_the_tiles_and_search_takes_space_only_while_open() {
+    for (cols, rows, heading) in [(360, 93, 3), (219, 60, 3), (219, 24, 1)] {
         let mut screen = opened(sample::busy(), true, cols, rows);
         for finds in [false, true] {
             if finds {
@@ -1784,14 +1784,19 @@ fn one_heading_stands_above_all_tiles_and_a_search_moves_none_of_them() {
                 };
                 screen.input(Input::Key(find), 1_000);
             }
+            let top = heading + u16::from(finds && heading == 1);
             let rows = screen.frame().rows.iter();
             let rows = rows.filter(|row| row.region == Region::Tiles);
             let (above, tiles): (Vec<&Row>, Vec<&Row>) = rows.partition(|row| row.y < top);
             let from = tiles.iter().map(|row| row.margins.across().start).min();
             let end = tiles.iter().map(|row| row.margins.across().end).max();
             let above = above.into_iter();
-            let (head, field): (Vec<&Row>, Vec<&Row>) = above.partition(|row| row.y + 1 < top);
-            assert_eq!(head.len(), usize::from(top - 1), "{cols} columns");
+            let (head, field): (Vec<&Row>, Vec<&Row>) = above.partition(|row| row.key == HEAD);
+            assert_eq!(
+                head.len(),
+                usize::from(top) - usize::from(finds),
+                "{cols} columns"
+            );
             for row in &head {
                 assert_eq!(row.margins.across(), from.unwrap()..end.unwrap());
             }

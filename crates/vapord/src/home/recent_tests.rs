@@ -237,6 +237,34 @@ async fn the_feed_closes_a_command_even_when_it_prints_nothing() {
     assert_eq!(screen.home.recent("a").unwrap().moments.last(), Some(&step));
 }
 
+// [sessions.live] Retire a summary even when the client hides the next prompt.
+#[tokio::test(start_paused = true)]
+async fn a_hidden_request_retires_only_the_tiles_summary() {
+    let bed = Bed::new().await;
+    let say = |text: &str| {
+        bed.append(
+            &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+            &json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn",
+                "content":[{"type":"text","text":text}]}}),
+        );
+    };
+    say("Tests passed.");
+    let mut screen = Screen::open(&bed, None).await;
+    bed.look(None, &["a"]);
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", "Tests passed."]);
+    bed.asks(TALK, "Vapor: Session messages are waiting.");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a"), ["One", "Tests passed."]);
+    let preview = |s: &Screen| serde_json::to_value(s.home.recent("a").unwrap()).unwrap();
+    assert_eq!(preview(&screen)["superseded"], true);
+    assert!(!screen.next().await);
+    say("Build failed.");
+    assert!(screen.next().await);
+    assert_eq!(screen.words("a").last(), Some(&"Build failed."));
+    assert!(preview(&screen).get("superseded").is_none());
+}
+
 // [sessions.live] A pane missing a generated summary can use its own
 // saved answer. A new request, command, or login must hide that answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

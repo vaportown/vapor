@@ -508,6 +508,9 @@ def native(binary, reviewing=False):
     assert host["reader_block"](paragraphs, 4, 8) == command
     assert host["reader_block"](paragraphs, 1, 5) is None
     assert host["reader_block"](paragraphs, 3, 3) is None
+    # An inline button takes one buffer position and never enters a copied block.
+    assert host["reader_block"](paragraphs, 3, 4, [{"paragraph": 0}]) is None
+    assert host["reader_block"](paragraphs, 4, 4 + len(command), [{"paragraph": 0}]) == command
     def match(text, query, *args):
         buffer = Gtk.TextBuffer()
         buffer.set_text(text)
@@ -893,6 +896,36 @@ def native(binary, reviewing=False):
         assert home.find.get_text() == "flaky"
         picker.field.emit("activate")
 
+    def open_mission_detail(app):
+        home = app.home
+        assert all("Fix the resize test" not in p["text"] for p in home.view["reader"])
+        details = next(button for button in home.reader_buttons if button.get_label() == "Details")
+        assert details.get_parent() == home.reader and details.get_focusable()
+        home.follow(None, "retired", home.packet["frame"], 0)
+        home.follow(None, home.packet["epoch"], home.packet["frame"], len(home.reader_buttons))
+        assert not any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
+        details.emit("clicked")
+
+    def close_mission_detail(app):
+        home = app.home
+        assert home.view["draft"]["text"] == snippet and home.view["query"] == "flaky"
+        buf = home.reader.get_buffer()
+        match, _ = host["reader_match"](buf, "Fix the resize test")
+        buf.select_range(*(buf.get_iter_at_offset(i) for i in match))
+        assert home.selected_block().startswith("Fix the resize test")
+        # An unrelated edit produces another frame of the same page. A
+        # detached button must not act on that frame or drop the selection.
+        source = home.packet
+        stale = home.reader_buttons[0]
+        home.packet = {**source, "frame": source["frame"] + 1}
+        home.render_reader()
+        stale.emit("clicked")
+        assert not any(i and i["op"] == "follow" for i in [home.waiting, *home.queue])
+        assert home.reader.get_buffer() == buf and home.selected_block().startswith("Fix the resize test")
+        home.packet = source
+        home.render_reader()
+        next(b for b in home.reader_buttons if b.get_label() == "All missions").emit("clicked")
+
     def open_worker(app):
         home = app.home
         # A v1 Home without the newer fields still offers its workers.
@@ -1168,7 +1201,9 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.view["controls"]["page"] == 5, use_link(3)),
             (lambda app, _: len(app.home.view.get("requests", [])) == 4, choose_request),
             (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), open_missions),
-            (lambda app, _: app.home.view.get("workers"), open_worker),
+            (lambda app, _: app.home.view.get("workers"), open_mission_detail),
+            (lambda app, _: app.home.view.get("mission") == "m0", close_mission_detail),
+            (lambda app, _: not app.home.view.get("mission"), open_worker),
             (lambda app, _: app.home.view.get("worker"), back_to_missions),
             (lambda app, _: app.home.view.get("workers") and not app.home.view.get("worker"),
              lambda app: app.home.browse(None, app.home.packet["frame"], 1)),

@@ -428,6 +428,7 @@ impl Eyes {
                 seq: self.next_seq(),
                 moments: Vec::new(),
                 more: false,
+                superseded: false,
             })
             .collect()
     }
@@ -853,6 +854,7 @@ impl Seen {
                 session: session.to_owned(),
                 seq: 0,
                 more: false,
+                superseded: false,
                 moments,
             });
         }
@@ -866,6 +868,7 @@ impl Seen {
                 seq: 0,
                 moments: vec![],
                 more: false,
+                superseded: false,
             });
         }
         let record = self.record.as_mut()?;
@@ -891,6 +894,7 @@ impl Seen {
                 session: session.to_owned(),
                 seq: 0,
                 more: false,
+                superseded: false,
                 moments: last.into_iter().collect(),
             });
         }
@@ -898,6 +902,7 @@ impl Seen {
             session: session.to_owned(),
             seq: 0,
             more: !moments.is_empty() && self.record.as_ref().is_some_and(Record::more),
+            superseded: self.record.as_ref().is_some_and(Record::reply_superseded),
             moments,
         })
     }

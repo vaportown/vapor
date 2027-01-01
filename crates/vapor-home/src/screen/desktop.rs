@@ -5,11 +5,13 @@
 //! Screen knows the current draft, ordered sessions, and live connection.
 //! The host can request a route. It cannot supply a key, answer or command.
 mod pages;
+mod reader;
 mod review;
 use super::{InView, Screen, Since, Which};
 use crate::find::{Excerpt, Marked};
 use crate::run::{DESKTOP_PROTOCOL as VERSION, Event};
 use crate::sessions::DesktopList;
+use crate::{missions, queue, tiles};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -22,7 +24,7 @@ use vapor_core::{
     find::{At, Text},
     presentation,
 };
-use vapor_proto::home::{Home, LineKind, MomentKind, Session, SessionSection};
+use vapor_proto::home::{Home, LineKind, MomentKind, Session, SessionSection, SessionState};
 
 const MAX_PACKET: usize = 8 << 20;
 
@@ -57,6 +59,10 @@ enum Intent {
         reader: Option<String>,
     },
     Request {
+        frame: u64,
+        index: usize,
+    },
+    Follow {
         frame: u64,
         index: usize,
     },
@@ -280,7 +286,7 @@ fn section(session: &Session) -> u8 {
     }
 }
 
-fn row(session: &Session, list: &DesktopList<'_>) -> Row {
+fn row(session: &Session, list: &DesktopList<'_>, home: &Home, cx: &crate::view::Cx) -> Row {
     let status = SECTIONS[usize::from(section(session))];
     let mut marks = Vec::new();
     let mut excerpt = None;
@@ -297,6 +303,15 @@ fn row(session: &Session, list: &DesktopList<'_>) -> Row {
             }),
         };
         excerpt = words.map(|part| part.excerpt(true));
+    }
+    if excerpt.is_none() && session.state != SessionState::Working {
+        let message = tiles::doing(session, home, cx);
+        if !message.is_empty() && message != session.title {
+            excerpt = Some(Excerpt {
+                text: crate::view::cut(&message, 140),
+                ranges: Vec::new(),
+            });
+        }
     }
     Row {
         marks,
@@ -321,14 +336,20 @@ fn reading(home: &Home, id: &str, latest: bool) -> Vec<Passage> {
     let Some(recent) = home.recent.iter().find(|r| r.session == id) else {
         return vec![];
     };
-    let mut items = recent.moments.as_slice();
-    if latest
-        && let Some(at) = items
-            .iter()
-            .rposition(|m| m.kind == MomentKind::Said && !m.text.trim().is_empty())
-    {
-        items = &items[at..=at];
-    }
+    let items = if latest && let Some(session) = home.session(id) {
+        let focus = tiles::Latest::new(session, home);
+        let current = if focus.previous {
+            focus.ask
+        } else {
+            focus.answer
+        };
+        focus
+            .update
+            .or(current)
+            .map_or(&[][..], std::slice::from_ref)
+    } else {
+        recent.moments.as_slice()
+    };
     items
         .iter()
         .map(|m| {
@@ -367,6 +388,7 @@ struct Overview {
     requests: Vec<pages::RequestChoice>,
     workers: Vec<pages::WorkerChoice>,
     worker: Option<pages::Worker>,
+    mission: Option<String>,
     conversation: super::detail::Conversation,
     style: [u16; 8],
     composer: [u16; 2],
@@ -380,6 +402,7 @@ struct Overview {
     selected: Option<String>,
     total: usize,
     reader: Vec<presentation::Paragraph>,
+    links: Vec<reader::Link>,
     destinations: Vec<crate::prompt::destinations::Destination>,
     launch: bool,
     question: bool,
@@ -420,6 +443,7 @@ struct State {
     filter: u8,
     page: u8,
     worker: Option<pages::Worker>,
+    mission: Option<String>,
     frame: u64,
     revision: u64,
     last_ack: u64,
@@ -511,12 +535,13 @@ impl Screen {
                 count: counts[usize::from(index)],
             })
             .collect();
+        let cx = self.cx(Which::Sessions);
         let rows: Vec<_> = list
             .rows
             .iter()
             .zip(shown)
             .filter(|(_, keep)| *keep != 0)
-            .map(|(s, _)| row(s, &list))
+            .map(|(s, _)| row(s, &list, home, &cx))
             .collect();
         let selected = state
             .selected
@@ -556,56 +581,50 @@ impl Screen {
             .as_ref()
             .filter(|w| workers.iter().any(|item| &item.worker == *w))
             .cloned();
-        let mut reader = if let Some(active) = &worker {
-            active.reader(home, connected)?
+        let mission = state
+            .mission
+            .as_deref()
+            .filter(|_| controls.page == 4 && worker.is_none())
+            .and_then(|id| {
+                home.missions
+                    .iter()
+                    .find(|m| m.id == id && pages::mission_status(m, self.now).is_some())
+            });
+        let selected_session = selected
+            .as_ref()
+            .filter(|_| controls.session())
+            .and_then(|id| list.rows.iter().copied().find(|s| s.id == *id));
+        let mut doc = if let Some(active) = &worker {
+            let member = home.session(&active.session)?;
+            self.session_document(member, Some(active), false, connected)?
+        } else if controls.page == 4 {
+            self.mission_document(mission, connected)
+        } else if let Some(active) = selected_session {
+            self.session_document(active, None, controls.page == 2, connected)?
         } else if controls.page >= 3 {
-            self.desktop_page(controls.page, connected, &mut requests)?
-        } else {
-            let active = rows
-                .iter()
-                .find(|row| controls.session() && Some(&row.id) == selected.as_ref());
-            let mut passages = active
-                .map(|row| reading(home, &row.id, controls.page == 1))
-                .unwrap_or_default();
-            if controls.page == 2
-                && let Some(text) = active
-                    .and_then(|row| crate::fuel::session(&home.fuel, &row.id))
-                    .and_then(crate::fuel::summary)
-            {
-                passages.push(Passage {
-                    label: "Recent fuel use",
-                    text,
-                    code: false,
-                });
+            reader::Document {
+                rows: self.desktop_page(controls.page, connected, &mut requests)?,
+                ..Default::default()
             }
-            let texts: Vec<_> = passages
-                .iter()
-                .map(|p| (p.label, p.text.as_str(), p.code))
-                .collect();
-            let subtitle = active
-                .map(|row| format!("{}  ·  {}", row.client, row.status))
-                .unwrap_or_default();
+        } else {
             let needs: Vec<_> = home
                 .needs
                 .iter()
                 .map(|n| (n.from.as_str(), n.text.as_str()))
                 .collect();
-            let mission_lines: Vec<_> = home
-                .missions
-                .iter()
+            let mission_lines: Vec<_> = missions::in_order(home, false)
+                .into_iter()
                 .filter_map(|m| {
-                    let title = pages::mission_title(m, self.now)?;
-                    let summary = if m.status.is_empty() {
-                        &m.brief
-                    } else {
-                        &m.status
-                    };
-                    Some((title, summary.as_str()))
+                    let status = pages::mission_status(m, self.now)?;
+                    let title = format!("{}  ·  {status}", m.title);
+                    let summary = missions::request(m, home)
+                        .map_or_else(|| missions::list_status(m), |n| n.text.clone());
+                    Some((m, title, crate::view::cut(&summary, 160)))
                 })
                 .collect();
             let missions: Vec<_> = mission_lines
                 .iter()
-                .map(|(title, summary)| (title.as_str(), *summary))
+                .map(|(_, title, summary)| (title.as_str(), summary.as_str()))
                 .collect();
             // On a split view the full balances have their own native row.
             // Narrow readers keep selectable, wrapping text instead.
@@ -633,16 +652,10 @@ impl Screen {
                     .collect::<Vec<_>>()
                     .join("     ")
             };
-            presentation::Reader {
-                selection: active.map(|row| {
-                    [
-                        row.title.as_str(),
-                        subtitle.as_str(),
-                        row.folder.as_str(),
-                        row.summary.as_str(),
-                    ]
-                }),
-                passages: &texts,
+            let mut doc = reader::Document::default();
+            doc.rows = presentation::Reader {
+                selection: None,
+                passages: &[],
                 connected,
                 empty: rows.is_empty(),
                 filtered: filter != 0 || !list.query.is_empty(),
@@ -650,8 +663,20 @@ impl Screen {
                 missions: &missions,
                 needs: &needs,
             }
-            .paragraphs()?
+            .paragraphs_with_items(|paragraph, item| {
+                use presentation::ReaderItem;
+                match item {
+                    ReaderItem::Mission(at) => doc.mission_link(paragraph, mission_lines[at].0),
+                    ReaderItem::Request(at) => doc.request_link(paragraph, &home.needs[at]),
+                }
+            })?;
+            doc
         };
+        doc.available(
+            self,
+            connected && draft.reply.is_none() && state.review.is_none(),
+        );
+        let mut reader = doc.rows;
         let review = state
             .review
             .as_ref()
@@ -677,6 +702,8 @@ impl Screen {
             requests,
             workers,
             worker,
+            mission: mission.map(|m| m.id.clone()),
+            links: doc.links,
             balances,
             destinations,
             controls,
@@ -701,10 +728,24 @@ impl Screen {
 
     fn watch_desktop(&mut self, mut rows: Vec<String>, reader: Option<String>) {
         rows.sort_unstable();
+        let detail = reader.is_some();
+        // Only the first session gets a full transcript. Keep the short
+        // excerpts in the visible sidebar when a reader opens beside it.
+        let mut sessions: Vec<_> = reader.iter().cloned().collect();
+        rows.retain(|id| {
+            if reader.as_ref() == Some(id) {
+                return false;
+            }
+            if self.home.session(id).is_some_and(tiles::needs_excerpt) {
+                sessions.push(id.clone());
+                return false;
+            }
+            true
+        });
         self.watch(InView {
             drafts: self.replies.protected_sessions(),
-            detail: reader.is_some(),
-            sessions: reader.into_iter().collect(),
+            detail,
+            sessions,
             rows,
         });
     }
@@ -821,6 +862,7 @@ impl State {
                 intent,
                 Intent::Browse { .. }
                     | Intent::Request { .. }
+                    | Intent::Follow { .. }
                     | Intent::Worker { .. }
                     | Intent::Pick { .. }
                     | Intent::Read { .. }
@@ -873,6 +915,49 @@ impl State {
                 screen.last_key = screen.ms;
                 screen.stale = true;
             }
+            // [queue.changed] Navigation only. Check the displayed frame
+            // including the private revision, then resolve the queue order.
+            Intent::Follow { frame, index } => {
+                use reader::Target;
+                let view = self.check_frame(screen, frame)?;
+                if !view.connected {
+                    return Err("stale");
+                }
+                let link = view.links.get(index).ok_or("missing")?;
+                match &link.to {
+                    Target::Request(version) => {
+                        if !view.controls.choices.iter().any(|item| item.page == 3) {
+                            return Err("section");
+                        }
+                        let cx = screen.cx(Which::Queue);
+                        let queue = &mut screen.parts[Which::Queue as usize];
+                        let inbox = queue.desktop_inbox(&screen.home, &cx);
+                        let at = inbox
+                            .items
+                            .iter()
+                            .position(|n| queue::is(n, version))
+                            .ok_or("stale")?;
+                        if !queue.desktop_request(&screen.home, &cx, at) {
+                            return Err("stale");
+                        }
+                        self.worker = None;
+                        self.mission = None;
+                        self.page = 3;
+                        screen.last_key = screen.ms;
+                        screen.stale = true;
+                    }
+                    Target::Missions => self.mission = None,
+                    Target::Mission(id) => {
+                        if !view.controls.choices.iter().any(|item| item.page == 4) {
+                            return Err("section");
+                        }
+                        self.mission = Some(id.clone());
+                        self.worker = None;
+                        self.page = 4;
+                    }
+                    Target::Worker(worker) => self.worker = Some(worker.clone()),
+                }
+            }
             Intent::Request { frame, index } => {
                 let view = self.check_frame(screen, frame)?;
                 if !view.connected || view.controls.page != 3 || index >= view.requests.len() {
@@ -898,6 +983,7 @@ impl State {
                     return Err("section");
                 }
                 self.worker = None;
+                self.mission = None;
                 self.page = page;
             }
             Intent::Pick {
@@ -1185,12 +1271,14 @@ impl State {
             if let Some(view) = &next {
                 self.page = view.controls.page;
                 self.worker.clone_from(&view.worker);
+                self.mission.clone_from(&view.mission);
                 self.selected.clone_from(&view.selected);
                 if !view.connected
                     || view.review.is_some()
                     || self.view.as_ref().is_none_or(|v| {
                         v.controls.page != view.controls.page
                             || v.worker != view.worker
+                            || v.mission != view.mission
                             || v.selected != view.selected
                             || v.filter != view.filter
                             || v.query != view.query
@@ -1357,13 +1445,218 @@ mod tests {
     }
 
     fn page_text(screen: &Screen, section: u8, connected: bool) -> String {
-        screen
-            .desktop_page(section, connected, &mut Vec::new())
-            .unwrap()
+        let paragraphs = if section == 4 {
+            let active = crate::missions::in_order(&screen.home, false);
+            screen
+                .mission_document(active.first().copied(), connected)
+                .rows
+        } else {
+            screen
+                .desktop_page(section, connected, &mut Vec::new())
+                .unwrap()
+        };
+        paragraphs
             .into_iter()
             .map(|p| p.text)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    // [screen.widths] [sessions.open] [queue.changed] A link can only select
+    // the request displayed by this reader. It cannot submit either draft.
+    #[test]
+    fn the_selected_reader_leads_with_the_result_and_links_only_its_own_request() {
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "Keep this draft");
+        let need = &screen.home.needs[1];
+        let id = need.session.clone().unwrap();
+        let prompt = need.text.clone();
+        let s = screen
+            .home
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .unwrap();
+        s.summary = "**Linux passed.**".into();
+        s.folder = "/repo/build".into();
+        state.update(&mut screen);
+        state
+            .handle(
+                &mut screen,
+                Intent::Read {
+                    frame: state.frame,
+                    session: Some(id),
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        let words = |text: &str| {
+            view.reader
+                .iter()
+                .position(|p| p.text.contains(text))
+                .unwrap()
+        };
+        assert!(words("Linux passed.") < words("/repo/build"));
+        assert!(words(&prompt) < words("/repo/build"));
+        let data = serde_json::to_value(view).unwrap();
+        assert_eq!(data["links"][0]["label"], "Review request");
+        assert_eq!(data["links"][0].as_object().unwrap().len(), 2);
+        let go = |frame| {
+            serde_json::from_value(serde_json::json!({"op":"follow","frame":frame,"index":0}))
+                .unwrap()
+        };
+        let stale = state.frame;
+        screen.home.needs[1].seen.push('x');
+        assert!(state.handle(&mut screen, go(stale)).is_err());
+        state.update(&mut screen);
+        assert_ne!(state.frame, stale);
+        screen.effects();
+        state.handle(&mut screen, go(state.frame)).unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.controls.page, 3);
+        let choice = view.requests.iter().find(|n| n.selected).unwrap();
+        assert_eq!(choice.version, crate::queue::version(&screen.home.needs[1]));
+        assert_eq!(view.draft.text, "Keep this draft");
+        assert!(view.review.is_none());
+        assert!(
+            !screen
+                .effects()
+                .iter()
+                .any(|e| matches!(e, Effect::Ask(_, HomeRequest::Answer { .. })))
+        );
+    }
+
+    // [sessions.open] A finished result has exactly one answer. A stale
+    // preview or an unreadable record cannot supply its summary.
+    #[test]
+    fn native_finished_results_wait_for_the_pinned_answer() {
+        let (mut screen, _) = open();
+        let mut s = screen.home.sessions[0].clone();
+        s.state = SessionState::Done;
+        s.place = vapor_proto::home::Place::Nowhere;
+        s.summary = "Ready to ship.".into();
+        screen.home.needs.clear();
+        screen.home.recent.clear();
+        let read = |screen: &Screen| {
+            screen
+                .session_document(&s, None, false, true)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(!read(&screen).contains(&s.summary));
+        screen.home.recent.push(
+            serde_json::from_value(serde_json::json!({
+                "session": s.id, "seq":1, "more":true,
+                "moments":[{"at":sample::NOW,"kind":"said","text":"Unverified result."}]
+            }))
+            .unwrap(),
+        );
+        let shown = read(&screen);
+        assert!(
+            !shown.contains(&s.summary) && !shown.contains("Unverified"),
+            "{shown}"
+        );
+        let r = &mut screen.home.recent[0];
+        r.more = false;
+        r.moments[0].text = "Both jobs passed.".into();
+        let shown = read(&screen);
+        assert!(shown.find(&s.summary).unwrap() < shown.find("Both jobs passed.").unwrap());
+    }
+
+    // [missions.list] [queue.changed] Identical text must not redirect a link.
+    #[test]
+    fn overview_links_follow_the_item_that_supplied_the_heading() {
+        let (mut screen, mut state) = open();
+        for m in &mut screen.home.missions {
+            m.title = "Same heading".into();
+        }
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        let go = |index| Intent::Follow {
+            frame: state.frame,
+            index,
+        };
+        let items = crate::missions::in_order(&screen.home, false);
+        let name = items[1].id.clone();
+        let target = reader::Target::Mission(name.clone());
+        let index = view
+            .links
+            .iter()
+            .position(|link| link.to == target)
+            .unwrap();
+        let request = reader::Target::Request(queue::version(&screen.home.needs[0]));
+        assert!(view.links.iter().any(|link| link.to == request));
+        state.handle(&mut screen, go(index)).unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.controls.page, 4);
+        assert_eq!(view.mission.as_ref(), Some(&name));
+    }
+
+    // [missions.list] [queue.changed] [screen.guard]
+    #[test]
+    fn mission_summaries_open_individually_and_keep_the_question_close() {
+        let (mut screen, mut state) = open();
+        let home = &mut screen.home;
+        let m = &mut home.missions[1];
+        m.status = "**Build 17 passed.**".into();
+        m.brief = "Run the shipping tests.".into();
+        m.folder = "/repo/shipping".into();
+        m.state = vapor_proto::home::MissionState::NeedsYou;
+        home.needs[1].mission = Some(m.id.clone());
+        home.needs[1].text = "Release build 17?".into();
+        state.page = 4;
+        state.update(&mut screen);
+        let list = state.view.as_ref().unwrap();
+        let has = |view: &Overview, word: &str| view.reader.iter().any(|p| p.text.contains(word));
+        assert!(has(list, "Build 17 passed.") && has(list, "Release build 17?"));
+        assert!(!has(list, "/repo/shipping"));
+        let action = |state: &State, label: &str| {
+            let view = serde_json::to_value(state.view.as_ref().unwrap()).unwrap();
+            let index = view["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|link| link["label"] == label)
+                .unwrap();
+            serde_json::from_value(
+                serde_json::json!({"op":"follow","frame":state.frame,"index":index}),
+            )
+            .unwrap()
+        };
+        state
+            .handle(&mut screen, action(&state, "Details"))
+            .unwrap();
+        state.update(&mut screen);
+        let detail = state.view.as_ref().unwrap();
+        assert!(has(detail, "Run the shipping tests.") && has(detail, "/repo/shipping"));
+        assert!(!has(detail, &screen.home.missions[0].title));
+        assert!(
+            detail
+                .reader
+                .iter()
+                .take(5)
+                .any(|p| p.text.contains("Release build 17?"))
+        );
+        state
+            .handle(&mut screen, action(&state, "Review request"))
+            .unwrap();
+        state.update(&mut screen);
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|r| r.selected && r.label.contains("Release build 17?"))
+        );
     }
 
     // [missions.wait] [sessions.count]
@@ -1392,7 +1685,10 @@ mod tests {
                 .find(|c| c.worker.session == screen.home.sessions[0].id)
                 .unwrap();
             assert!(choice.label.ends_with("Waiting for usage"));
-            let reader = choice.worker.reader(&screen.home, true).unwrap();
+            let reader = screen
+                .session_document(&screen.home.sessions[0], Some(&choice.worker), false, true)
+                .unwrap()
+                .rows;
             assert!(reader[1].text.ends_with("Waiting for usage"));
             assert_eq!(screen.home.sessions[0].section(), SessionSection::Working);
             for online in [false, true] {
@@ -1962,6 +2258,33 @@ mod tests {
         }
     }
 
+    // [sessions.live] [screen.fast]
+    #[test]
+    fn opening_a_reader_keeps_visible_excerpts_and_releases_hidden_ones() {
+        let (mut screen, _) = open();
+        let ids: Vec<_> = screen
+            .home
+            .sessions
+            .iter_mut()
+            .take(3)
+            .map(|s| {
+                s.state = SessionState::Done;
+                s.cut_off = false;
+                s.turn_end = None;
+                s.summary.clear();
+                s.id.clone()
+            })
+            .collect();
+        let reader = Some(ids[1].clone());
+        screen.watch_desktop(ids[..2].to_vec(), reader.clone());
+        let look = &screen.look.wanted;
+        assert_eq!(look.selected(), reader.as_deref());
+        assert_eq!(look.sessions, [ids[1].clone(), ids[0].clone()]);
+        assert!(look.rows.is_empty());
+        screen.watch_desktop(ids[1..].to_vec(), reader);
+        assert_eq!(screen.look.wanted.sessions, ids[1..]);
+    }
+
     // [screen.fast] [sessions.open]
     #[test]
     fn only_a_current_viewport_can_request_the_reader_and_a_gap_retires_it() {
@@ -2177,7 +2500,7 @@ mod tests {
         .collect();
         let answer = reading(&home, &id, true);
         assert_eq!(answer.len(), 1);
-        assert_eq!(answer[0].text, "newest");
+        assert_eq!(answer[0].text, "progress");
         let activity = reading(&home, &id, false);
         assert_eq!(activity.len(), 4);
         assert!(activity[1].code);

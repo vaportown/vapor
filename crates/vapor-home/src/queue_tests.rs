@@ -1210,6 +1210,7 @@ fn script() -> Home {
         seq: 1,
         moments: moments.into(),
         more: false,
+        superseded: false,
     }];
     home.sessions = vec![session];
     home

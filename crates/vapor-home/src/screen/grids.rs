@@ -104,7 +104,7 @@ impl Screen {
             return;
         }
         let (first, across, space) = if let Some((first, across)) = self.columns.tiles {
-            (first, across, 0..self.high().saturating_sub(1))
+            (first, across, 0..self.high())
         } else if self.in_grid(Which::Sessions)
             && !self.has_tiles()
             && !self.mission_detail()
@@ -150,10 +150,9 @@ impl Screen {
             let selected = cx.focused && (folded || which == Which::Missions && tiles.at.is_none());
             let middle = above.len() / 2;
             above[middle].marked = selected;
-            let mut header = above.len() + tiles.field.len();
-            if which == Which::Sessions && self.has_tiles() && !folded && tiles.field.is_empty() {
-                // Opening the search field should not move the tiles.
-                header += 1;
+            // Give search the bottom rule of a tall heading while it is open.
+            if !tiles.field.is_empty() && above.len() == 3 {
+                above.pop();
             }
             // Folded groups can share a last row. Their hidden contents
             // should not take space away from the other section.
@@ -165,8 +164,7 @@ impl Screen {
                 .filter(|g| !g.last)
                 .map(|g| g.items.len().div_ceil(across) * 2 + usize::from(g.name.is_some()))
                 .sum::<usize>()
-                + last.div_ceil(across)
-                + usize::from(last > 0);
+                + last.div_ceil(across);
             let above = above
                 .into_iter()
                 .map(|line| (margins, line))
@@ -175,7 +173,6 @@ impl Screen {
             Section {
                 tiles,
                 above,
-                header,
                 shelves,
             }
         };
@@ -191,11 +188,10 @@ impl Screen {
             sessions,
             &last_sessions,
         );
-        // Short cards can leave much of a tall pane empty. Let missions
-        // follow the last session, with at most a row of space between them.
+        // Let missions follow the last session even when both lists fit.
         let used = self.tiles.wall.rows;
         if !missions.above.is_empty() && used < self.tiles.body.len() {
-            mid = self.tiles.body.start + used as u16 + u16::from(used > 0);
+            mid = self.tiles.body.start + used as u16;
             self.tiles.area.end = mid;
             self.tiles.body.end = mid;
         }
@@ -223,7 +219,7 @@ impl Screen {
         }
         let rows = area
             .start
-            .saturating_add(section.header as u16)
+            .saturating_add(section.above.len() as u16)
             .min(area.end)..area.end;
         let height = if section.tiles.low {
             Height::Three
@@ -284,9 +280,22 @@ impl Screen {
             .and_then(|key| wall.find(key))
             .map(|p| (p.key.clone(), p.column, p.top));
         let tile = |key: &str, rows| {
-            cards
+            let mut lines = cards
                 .remove(key)
-                .unwrap_or_else(|| part.tile(key, &self.home, &Cx { rows, ..cx }))
+                .unwrap_or_else(|| part.tile(key, &self.home, &Cx { rows, ..cx }));
+            // Measure the words first. Only then extend a short card's ground
+            // and hit area to its neighbor's height. Group labels stay one row.
+            if let Some(first) = lines
+                .first()
+                .filter(|line| line.key == key && line.tap.is_some())
+            {
+                let ground = first.ground;
+                lines.resize_with(usize::from(rows), || Line {
+                    ground,
+                    ..Line::blank()
+                });
+            }
+            lines
         };
         self.frame.tiles(
             (which, first, area.start, rows.clone()),
@@ -361,7 +370,6 @@ impl Screen {
 struct Section {
     tiles: Tiles,
     above: Vec<(Margins, Line)>,
-    header: usize,
     shelves: usize,
 }
 
@@ -375,12 +383,11 @@ impl Section {
         if missions.above.is_empty() {
             return room;
         }
-        let rows = room.saturating_sub(self.header + missions.header);
+        let rows = room.saturating_sub(self.above.len() + missions.above.len());
         if rows < 4 && matches!(focus, Which::Missions | Which::Sessions) {
             return if focus == Which::Missions { 0 } else { room };
         }
-        // A shelf of missions needs both its title and its update. Spend a
-        // spare row on the update, then add gaps only when both lists fit.
+        // A shelf of missions needs both its title and its update.
         let share = rows.div_ceil(6) * 2;
         let shelves = self.shelves + missions.shelves;
         let mission_rows = if self.shelves == 0 {
@@ -398,13 +405,12 @@ impl Section {
             } else {
                 share / shelves
             };
-            let gaps = (missions.shelves / 2).saturating_sub(1);
-            missions.shelves + extra.min(missions.shelves + gaps)
+            missions.shelves + extra.min(missions.shelves)
         } else {
             missions
                 .shelves
                 .min(share.max(rows.saturating_sub(self.shelves)))
         };
-        room.saturating_sub(missions.header + mission_rows)
+        room.saturating_sub(missions.above.len() + mission_rows)
     }
 }

@@ -12,6 +12,8 @@ use vapor_proto::work::{Card, Subject};
 pub(super) struct Cache {
     stamp: Option<(u64, u64, Page, u16)>,
     prompt: Option<(String, Option<String>)>,
+    summary: String,
+    compact: bool,
     work: Vec<Card>,
     work_status: vapor_proto::home::WorkStatus,
     outcomes: Vec<Live>,
@@ -93,11 +95,13 @@ impl Cache {
 
     fn read(&mut self, page: Page, session: &Session, home: &Home, cx: &Cx) {
         let recent = home.recent(&session.id);
+        let request = tiles::need(session, home);
         // Routine updates elsewhere shouldn't rewrap a long answer.
         let version = match page {
             Page::Latest
                 if matches!(session.state, SessionState::Working | SessionState::Done)
                     && session.turn_end.is_none()
+                    && request.is_none()
                     && recent
                         .is_some_and(|r| r.moments.iter().any(|m| m.kind == MomentKind::Said)) =>
             {
@@ -107,6 +111,7 @@ impl Cache {
             _ => home.version,
         };
         let stamp = (version, recent.map_or(0, |r| r.seq), page, cx.width);
+        let compact = cx.rows <= 10;
         let fuel = crate::fuel::session(&home.fuel, &session.id).filter(|_| page != Page::History);
         // A review or handoff can arrive without a new line in the conversation.
         let work = home.work.iter().filter(|card| {
@@ -128,6 +133,8 @@ impl Cache {
                 )
         });
         if self.stamp == Some(stamp)
+            && self.summary == session.summary
+            && self.compact == compact
             && self.fuel.as_ref() == fuel
             && self.work_status == home.work_status
             && self.work.iter().eq(work.clone())
@@ -135,6 +142,8 @@ impl Cache {
         {
             return;
         }
+        self.summary.clone_from(&session.summary);
+        self.compact = compact;
         self.fuel = fuel.cloned();
         self.outcomes.clear();
         self.outcomes.extend(outcomes.cloned());
@@ -157,8 +166,6 @@ impl Cache {
             || crate::work::unavailable(&home.work_status, &Subject::Session(session.id.clone()));
         let work_line = |(tone, text, join)| words(tone, text).joined(join);
         let moments = tiles::conversation(session, recent);
-        let said = moments.iter().rposition(|m| m.kind == MomentKind::Said);
-        let asked = moments.iter().rposition(|m| m.kind == MomentKind::Asked);
         let moment = |this: &mut Self, title: &str, m: &Moment| {
             let when = tiles::time(m.at, cx.now, cx.utc_offset);
             let title = format!("{title} · {when}");
@@ -173,14 +180,18 @@ impl Cache {
         };
         match page {
             Page::Latest => {
-                let current = matches!(
+                let latest = tiles::Latest::new(session, home);
+                if let Some(need) = request {
+                    // The header already says "Needs you". Tell the reader
+                    // what kind of decision the review opens.
+                    self.words(queue::called(need), &need.text, width);
+                } else if tiles::has_landing_summary(session) {
+                    self.prose("Pull requests", &session.summary, width);
+                } else if matches!(
                     session.state,
                     SessionState::NeedsYou | SessionState::WaitingForUsage { .. }
-                ) || session.state == SessionState::Done
-                    && session.turn_end.is_some();
-                if session.state == SessionState::Done && session.turn_end == Some(TurnEnd::Landing)
-                {
-                    self.prose("Pull requests", &session.summary, width);
+                ) {
+                    self.words(status(session), &tiles::doing(session, home, cx), width);
                 }
                 if !self.outcomes.is_empty() {
                     let title = if self.outcomes.len() == 1 {
@@ -214,15 +225,19 @@ impl Cache {
                         .collect::<Vec<_>>()
                         .join("\n");
                     self.words(title, &results, width);
-                } else if current && session.state != SessionState::Done {
-                    if let Some(need) = tiles::need(session, home) {
-                        self.words("Needs you", &need.text, width);
-                        if let Some(detail) = &need.detail {
-                            self.words("", detail, width);
-                        }
-                    } else {
-                        self.words(status(session), &tiles::doing(session, home, cx), width);
-                    }
+                }
+                // [sessions.open] Keep the outcome above the full reply, even
+                // when its summary arrives after the conversation was cached.
+                if compact && latest.answer.is_some() {
+                    self.section("", markdown::excerpt(latest.summary, width, 1, Tone::Text));
+                } else {
+                    self.prose("Summary", latest.summary, width);
+                }
+                if let Some(detail) = request.and_then(|n| n.detail.as_deref()) {
+                    self.words("Request details", detail, width);
+                }
+                if let Some(update) = latest.update {
+                    moment(self, "Latest update", update);
                 }
                 // Requests stay first. The activity tab has room for every detail.
                 let tab = if cx.width < 35 { "Log" } else { "Activity" };
@@ -233,28 +248,19 @@ impl Cache {
                     })
                     .unwrap_or_else(|| crate::work::summary(&self.work, width, tab));
                 self.rows.extend(work.into_iter().map(work_line));
-                let start = asked.max(said).map_or(0, |i| i + 1);
-                if let Some(update) = moments[start..]
-                    .iter()
-                    .rfind(|m| m.kind == MomentKind::Update)
-                {
-                    moment(self, "Latest update", update);
+                if let Some(ask) = latest.ask.filter(|_| latest.previous) {
+                    moment(self, "You asked", ask);
                 }
-                if let Some(i) = asked.filter(|_| asked > said) {
-                    moment(self, "You asked", &moments[i]);
-                }
-                if let Some(i) = said {
-                    let label = if asked > said {
+                if let Some(answer) = latest.answer {
+                    let label = if latest.previous {
                         "Previous answer"
                     } else {
                         "Latest answer"
                     };
-                    moment(self, label, &moments[i]);
-                } else if !current && !session.summary.is_empty() {
-                    self.prose("Summary", &session.summary, width);
+                    moment(self, label, answer);
                 }
-                if let Some(i) = asked.filter(|_| asked < said) {
-                    moment(self, "You asked", &moments[i]);
+                if let Some(ask) = latest.ask.filter(|_| !latest.previous) {
+                    moment(self, "You asked", ask);
                 }
                 if self.rows.is_empty() {
                     let message = match session.state {
@@ -272,21 +278,32 @@ impl Cache {
                 if let Some(branch) = &session.branch {
                     self.words("", branch, width);
                 }
-                if session.state != SessionState::NeedsYou {
-                    self.prose("Summary", &tiles::summary(session, home), width);
+                let summary = (session.state != SessionState::NeedsYou)
+                    .then(|| tiles::summary(session, home));
+                if let Some(summary) = &summary {
+                    self.prose("Summary", summary, width);
                 }
-                for chapter in home
+                for (index, chapter) in home
                     .chapters
                     .iter()
                     .rev()
                     .filter(|c| c.session == session.id)
+                    .enumerate()
                 {
                     self.words(
                         &format!("Chapter {}", chapter.number),
                         &chapter.title,
                         width,
                     );
-                    self.prose("", &chapter.summary, width);
+                    // [sessions.chapters] The first turn often covers the whole
+                    // current chapter. Earlier chapters keep their own context.
+                    if index != 0
+                        || !summary
+                            .as_deref()
+                            .is_some_and(|s| tiles::same_words(s, &chapter.summary))
+                    {
+                        self.prose("", &chapter.summary, width);
+                    }
                 }
                 for m in moments.iter().rev() {
                     match m.kind {
@@ -390,7 +407,7 @@ impl Screen {
         }
         let cx = self.reply_cx();
         let archiving = self.archiving();
-        let input = self.reply_rows(cx, archiving);
+        let (input, review) = self.reply_rows(cx, archiving);
         let margin = self.columns.conversation();
         let region = if self.columns.side.is_some() {
             Region::Side
@@ -443,7 +460,10 @@ impl Screen {
                     .cache
                     .read_message(s, &self.home, question, reader.preview, cx.width);
             } else {
-                reader.cache.read(reader.page, s, &self.home, &cx);
+                let rows = self.rows.saturating_sub(input.len() as u16 + 3);
+                reader
+                    .cache
+                    .read(reader.page, s, &self.home, &Cx { rows, ..cx });
             }
         } else {
             header.push(Piece::new(Tone::Caution, " Session closed"));
@@ -499,7 +519,10 @@ impl Screen {
             navigation.push(Piece::tap(Tone::Text, " ↓ ", "next"));
         }
         let room = bottom.saturating_sub(top).into();
-        let rows = content(&reader.cache.rows, reader.offset, room);
+        let mut rows = content(&reader.cache.rows, reader.offset, room);
+        if let Some(first) = rows.first_mut() {
+            first.right.extend(review);
+        }
         link_hint(&rows, cx.width, &tabs, &mut navigation);
         head.push(Line::new("pages", tabs.into()).right(navigation));
         let mut add = |y, line| self.frame.foot(region, margin, y, (Which::Sessions, line));
@@ -517,22 +540,17 @@ impl Screen {
 
     /// [queue.changed] Reading the words behind a request never opens a reply field.
     /// A separate draft belongs to the session and can outlive this request.
-    fn reply_rows(&self, mut cx: Cx, archiving: bool) -> Vec<Line> {
+    fn reply_rows(&self, mut cx: Cx, archiving: bool) -> (Vec<Line>, Option<Piece>) {
         let reader = self.replies.reader.as_ref().unwrap();
         let narrow = cx.width < 46;
         let available = self.away.is_none() && !self.missed;
         let question = reader.request(&self.home);
-        let review = || {
-            Piece::tap(
-                Tone::On,
-                if narrow {
-                    " Review request "
-                } else {
-                    " Ctrl+G Review request "
-                },
-                "question",
-            )
-        };
+        // When the question scrolls away, keep the way back on the last row.
+        let inline =
+            reader.page == Page::Latest && reader.offset == 0 && cx.width >= 22 && self.rows >= 10;
+        let mut review = question
+            .filter(|_| available)
+            .map(|n| tiles::review(n, cx.width));
         if reader.from_request.is_some() {
             let mut left = Vec::new();
             if !available {
@@ -542,9 +560,11 @@ impl Screen {
                 let gap = if available { "" } else { " · " };
                 left.push(Piece::new(Tone::Text, format!("{gap}{note}")));
             }
-            let review = question.filter(|_| available).map(|_| review());
-            // An empty row stays, so the text doesn't move when one of them comes or goes.
-            return vec![Line::new("buttons", left).right(review.into_iter().collect())];
+            let mut line = Line::new("buttons", left);
+            if !inline {
+                line.right.extend(review.take());
+            }
+            return (vec![line], review);
         }
         let session = self.home.session(&reader.id);
         let draft = &self.replies.drafts[&reader.id];
@@ -653,7 +673,9 @@ impl Screen {
                     ));
                 }
                 if available && question.is_some() {
-                    buttons.push(review());
+                    if !inline {
+                        buttons.extend(review.take());
+                    }
                 } else if available && let Some(timing) = timing {
                     if session.is_some_and(|s| reader.steer(s)) {
                         buttons.push(Piece::tap(
@@ -725,7 +747,11 @@ impl Screen {
             }
             input.push(Line::new("buttons", label).right(buttons));
         }
-        input
+        let ready = draft.pending.is_none()
+            && !voice.is_open()
+            && self.paste_notice.is_none()
+            && !archiving;
+        (input, review.filter(|_| inline && ready))
     }
 
     pub(super) fn detail_visible(&mut self, region: Region, session: Option<String>) {

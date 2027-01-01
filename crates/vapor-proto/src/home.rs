@@ -894,6 +894,10 @@ pub struct Recent {
     pub seq: u64,
     /// Oldest first, at most [`MOMENTS`]. Empty when the client recorded nothing yet.
     pub moments: Vec<Moment>,
+    /// The last reply belongs to history. A filtered request, failed turn,
+    /// or incomplete record can retire it without adding any visible words.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub superseded: bool,
     /// Older moments may follow soon and stand before these. The preview leaves them room.
     #[serde(default, skip_serializing_if = "is_false")]
     pub more: bool,

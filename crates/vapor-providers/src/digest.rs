@@ -395,6 +395,9 @@ mod tests {
             response: "The parser passed. Which file should I check?",
         };
         let request = prompt(&source).unwrap();
+        // [sessions.chapters] The card and the full chapter share one call.
+        assert!(request.contains("first sentence must stand alone"));
+        assert!(request.contains("copy turn_summary exactly"));
         let format = request
             .split("\n\n")
             .find(|section| section.contains("inline Markdown"))

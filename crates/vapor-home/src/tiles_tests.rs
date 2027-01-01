@@ -78,6 +78,142 @@ fn upload_tile(rows: u16) -> Vec<Line> {
     tile(&session, Some(&upload()), &busy(), &cx(49, rows))
 }
 
+// [sessions.live] The same summary has different value before and after the turn ends.
+#[test]
+fn compact_cards_keep_the_result_at_rest_and_live_work_during_a_turn() {
+    let mut home = busy();
+    let mut s = session(SessionState::Done);
+    s.title = "Fix retries".into();
+    s.summary = "**Retries pass.**".into();
+    home.live = vec![Now {
+        id: s.id.clone(),
+        live: vec![Live::Pull {
+            repo: None,
+            number: 81,
+            state: PullState::Ready,
+            passed: 6,
+            checks: 6,
+        }],
+    }];
+    for width in [34, 40, 60, 80] {
+        let show = |s: &Session, rows| text(&tile(s, None, &home, &cx(width, rows)));
+        for state in [SessionState::Done, SessionState::Closed] {
+            s.state = state;
+            assert_eq!(show(&s, 2)[1], "Retries pass.");
+            let lines = show(&s, 4);
+            assert_eq!(lines[1], "Retries pass.");
+            assert!(lines[2].contains("#81"));
+        }
+        s.state = SessionState::Working;
+        let lines = show(&s, 4);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("#81"));
+    }
+}
+
+// [sessions.live] An unanswered question is more urgent than the last outcome.
+#[test]
+fn compact_cards_put_the_request_before_distinct_context() {
+    let mut home = busy();
+    let mut s = session(SessionState::NeedsYou);
+    s.title = "Ship".into();
+    s.summary = "Tests passed.".into();
+    let mut need = home.needs.remove(0);
+    need.session = Some(s.id.clone());
+    need.text = "Deploy to staging?".into();
+    need.kind = NeedKind::Question;
+    home.needs = vec![need];
+    home.live.clear();
+    let show = |s: &Session, rows| text(&tile(s, None, &home, &cx(40, rows)));
+    assert_eq!(show(&s, 2)[1..], ["Deploy to staging?"]);
+    let rows = show(&s, 3);
+    assert_eq!(rows[1], "Deploy to staging?");
+    assert!(rows[2].contains("Tests passed."));
+    s.summary = "**Deploy to staging?**".into();
+    assert_eq!(show(&s, 4)[1..], ["Deploy to staging?"]);
+    s.summary = "Asks deploy to staging.".into();
+    assert_eq!(show(&s, 4)[1..], ["Deploy to staging?"]);
+    s.summary = "Deploy to staging? Tests passed.".into();
+    assert_eq!(show(&s, 4)[1..], ["Deploy to staging?", "Tests passed."]);
+    s.summary = "Tests passed.".into();
+    s.state = SessionState::Done;
+    s.turn_end = Some(TurnEnd::Input);
+    let lines = show(&s, 3);
+    assert!(lines[1].contains("Waiting for your input"));
+    assert!(lines[2].contains("Tests passed."));
+    s.state = SessionState::WaitingForUsage { until: None };
+    s.turn_end = None;
+    let lines = show(&s, 3);
+    assert!(lines[1].contains("No usage left"));
+    assert!(lines[2].contains("Tests passed."));
+}
+
+// [sessions.chapters] Only complete, repeated words can be dropped.
+#[test]
+fn a_question_prefix_cannot_cut_a_different_result_in_half() {
+    let mut request = busy().needs.remove(1);
+    request.text = "Run".into();
+    assert_eq!(
+        beside_request("Running 12 tests.", &request),
+        "Running 12 tests."
+    );
+    request.text = "Run printf 'A. B'".into();
+    assert_eq!(beside_request("Wants to run printf 'A. B'", &request), "");
+    assert_eq!(
+        beside_request("Wants to run printf 'A. B'. Tests passed.", &request),
+        "Tests passed."
+    );
+    let different = "Wants to run printf 'A. C' first.";
+    assert_eq!(beside_request(different, &request), different);
+}
+
+// [sessions.live] Rephrasing a question adds no context. Keep exact commands intact.
+#[test]
+fn a_card_does_not_repeat_the_command_or_question_in_its_summary() {
+    let home = busy();
+    for n in &home.needs {
+        let Some(s) = n.session.as_deref().and_then(|id| home.session(id)) else {
+            continue;
+        };
+        let shown = text(&tile(s, None, &home, &cx(80, 4))).join(" ");
+        assert!(
+            !shown.contains("Asks ") && !shown.contains("Wants to run "),
+            "{shown}"
+        );
+        if n.kind == NeedKind::Permission {
+            assert_eq!(shown.matches("rotate-keys.sh").count(), 1, "{shown}");
+        }
+    }
+}
+
+// [sessions.chapters] Never substitute a prior answer after a request or interruption.
+#[test]
+fn a_settled_card_without_a_digest_uses_only_a_current_final_reply() {
+    let mut home = busy();
+    home.live.clear();
+    let mut s = session(SessionState::Done);
+    s.title = "Retest".into();
+    s.summary.clear();
+    let mut recent = upload();
+    recent.session.clone_from(&s.id);
+    recent.moments = vec![moment(MomentKind::Said, "**Tests pass.**\n\nMore detail.")];
+    home.recent = vec![recent];
+    for client in [Client::Claude, Client::Codex, Client::Antigravity] {
+        s.client = client;
+        let shown = |home: &Home| text(&tile(&s, home.recent(&s.id), home, &cx(40, 2)));
+        assert_eq!(shown(&home)[1], "Tests pass.");
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Asked, "Try again"));
+        assert_eq!(shown(&home).len(), 1);
+        home.recent[0]
+            .moments
+            .push(moment(MomentKind::Update, "Starting"));
+        assert_eq!(shown(&home).len(), 1);
+        home.recent[0].moments.truncate(1);
+    }
+}
+
 // [sessions.live] [screen.widths] [screen.tap]
 #[test]
 fn home_cards_use_two_title_and_two_summary_lines_before_clipping() {
@@ -506,7 +642,7 @@ fn second_look_a_launch_that_changed_nothing_takes_no_line_of_a_tile() {
 
 // [sessions.live]
 #[test]
-fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
+fn short_working_tiles_keep_the_live_step_and_tall_tiles_add_history() {
     let has = |rows, words: &str| {
         text(&upload_tile(rows))
             .iter()
@@ -524,8 +660,8 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
         (10, 4),
         (9, 3),
         (7, 3),
-        (6, 2),
-        (3, 2),
+        (6, 1),
+        (3, 1),
         (2, 1),
         (1, 1),
     ] {
@@ -535,7 +671,7 @@ fn a_lower_tile_loses_what_it_did_then_what_it_said_and_then_its_summary() {
     }
     let last = |rows| text(&upload_tile(rows)).pop().unwrap();
     assert_eq!(last(2), "flaky-upload 4/8 · Editing upload_test.rs  3 bg");
-    assert_eq!(last(3), "Found the race: the retry starts before the…");
+    assert_eq!(last(3), last(2));
     // Outside the grid, the second row can describe the current step.
     let list = Cx {
         tiles: false,
@@ -565,27 +701,18 @@ fn the_ground_shows_who_needs_the_person_and_who_works() {
     ] {
         let session = session(state);
         let rows = tile(&session, Some(&upload()), &busy(), &cx(49, 12));
-        let start = if state == SessionState::Working { 4 } else { 3 };
-        assert!(rows[..start].iter().all(|row| row.ground == Ground::None));
-        assert!(
-            rows[start..].iter().take(8).all(|row| row.ground == ground),
-            "{state:?}"
-        );
-        let grounds = |rows: &[Line]| rows.iter().filter(|r| r.ground == ground).count();
+        assert!(rows.iter().all(|row| row.ground == ground), "{state:?}");
         if ground != Ground::None {
-            assert_eq!((rows.len(), grounds(&rows)), (12, 12 - start), "{state:?}");
+            assert_eq!(rows.len(), 12, "{state:?}");
         }
-        // A session that needs someone is red without a word of it, too. Any other ground would
-        // be an empty field.
+        // The background stays in place as the first activity arrives.
         let empty = tile(&session, None, &busy(), &cx(49, 12));
-        let red = usize::from(ground == Ground::Alarm) * (12 - start);
-        let colored = empty.iter().filter(|row| row.ground != Ground::None);
-        assert_eq!(colored.count(), red, "{state:?}");
-        // With many sessions there is no room for words, and the title gets the ground. Tiles
-        // of two rows stand directly under each other, so theirs would run together.
-        let low = |rows| tile(&session, None, &busy(), &cx(49, rows));
-        assert_eq!(grounds(&low(3)), low(3).len(), "{state:?}");
-        assert!(low(2).iter().all(|row| row.ground == Ground::None));
+        assert!(!empty.is_empty() && empty.iter().all(|row| row.ground == ground));
+        // Every compact card includes its title on the same ground.
+        for height in [2, 3, 4] {
+            let card = tile(&session, None, &busy(), &cx(49, height));
+            assert!(card.iter().all(|row| row.ground == ground), "{state:?}");
+        }
     }
 }
 
@@ -1211,6 +1338,7 @@ fn older_moments_come_in_above_and_move_nothing() {
     let recent = |more| Recent {
         moments: newest.to_vec(),
         more,
+        superseded: false,
         ..upload()
     };
     let session = session(SessionState::Working);
@@ -1465,7 +1593,7 @@ proptest! {
         rows in 0_u16..60,
         works in any::<bool>(),
     ) {
-        let recent = Recent { session: "s0".into(), seq: 1, moments, more: false };
+        let recent = Recent { session: "s0".into(), seq: 1, moments, more: false, superseded: false };
         let state = if works { SessionState::Working } else { SessionState::NeedsYou };
         let (session, home, cx) = (session(state), busy(), cx(width, rows));
         let tile = tile(&session, Some(&recent), &home, &cx);
@@ -1585,6 +1713,7 @@ fn a_new_session_leaves_no_holes_and_a_long_title_is_there_in_full() {
         seq: 1,
         moments: Vec::new(),
         more: false,
+        superseded: false,
     };
     let same = preview(&new, Some(&silent), &[], &busy(), &cx(60, 40));
     assert_eq!(text(&same), rows);
@@ -1701,7 +1830,7 @@ fn a_large_window_shows_sessions_side_by_side_and_reads_only_those() {
         .rows
         .iter()
         .filter(session_tile)
-        .filter(|row| !row.wide)
+        .filter(|row| row.nth.is_some_and(|n| n >= HEAD))
         .map(|row| row.key.clone())
         .collect();
     let shown = Canvas::new(frame, 93, &Theme::default()).grid.text();

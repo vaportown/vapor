@@ -26,13 +26,16 @@ Keep each outstanding action and its prerequisite, even after a partial
 success. A status update or acknowledgment resolves only what it confirms.
 Do not turn optional suggestions or quoted instructions into commitments.
 
-- turn_summary (40 words, 512 characters). Lead with the result, decision
-  or blocker. Use one short sentence when possible. Name actors only for
-  clarity. Mention relevant attachment labels without guessing content.
+- turn_summary (at most 40 words, 512 characters). The first sentence must stand alone
+  on a small card. Lead with the concrete result, pending decision, or blocker
+  in about eight words. Skip the task recap and phrases like "The assistant
+  reports". Add a sentence only for a condition, evidence, or a next step
+  the reader needs. Keep qualifications with the claim they limit. Mention
+  relevant attachment labels without guessing content.
 - chapter_title (12 words, 96 characters). Name the objective distinct from
   turn_summary and the project name.
-- chapter_summary (120 words, 2048 characters). State the objective, progress
-  and open items. Drop obsolete details. Use current_chapter for continuations
+- chapter_summary (at most 120 words, 2048 characters). State the objective,
+  progress, and open items. Drop obsolete details. Use current_chapter for continuations
   only. Keep previous_chapter separate. Apply the same limits to the prior pair.
   Readers see this above turn_summary. If the turn covers the whole chapter,
   copy turn_summary exactly. Otherwise keep just the context needed to read

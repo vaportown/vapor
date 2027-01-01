@@ -179,8 +179,23 @@ pub(crate) fn inline(
             rows.push(line);
         }
     }
-    let local = needs_excerpt(session) && (active.answer.is_some() || active.update.is_some());
-    if session.summary.is_empty() && !local {
+    let local = needs_excerpt(session)
+        && moments
+            .last()
+            .and_then(|m| final_words(session, m))
+            .is_some();
+    if local && room >= 2 && !rows.is_empty() {
+        // Keep the answer and the space for an incoming summary. A short
+        // answer can use the second row for the question it answered.
+        if let Some(ask) = moments.iter().rfind(|m| m.kind == Asked) {
+            rows.push(row(vec![Piece::new(
+                Tone::Dim,
+                cut(&format!("You  {}", ask.text), width),
+            )]));
+        } else {
+            rows.insert(0, row(vec![Piece::new(Tone::Dim, cut("Latest", width))]));
+        }
+    } else if session.summary.is_empty() && !local {
         // Keep the list still when a first summary arrives. Until then the
         // answer gets the first available line.
         rows.push(row(vec![Piece::new(

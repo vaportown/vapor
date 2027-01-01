@@ -569,6 +569,14 @@ pub struct Paragraph {
     pub gap: u8,
 }
 
+/// [screen.tap] The source index of a displayed heading. The title itself
+/// is untrusted and several items can have the same title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderItem {
+    Mission(usize),
+    Request(usize),
+}
+
 impl Reader<'_> {
     fn field(&self, source: u8, at: usize) -> Option<&str> {
         Some(match source {
@@ -593,6 +601,13 @@ impl Reader<'_> {
     }
 
     pub fn paragraphs(&self) -> Option<Vec<Paragraph>> {
+        self.paragraphs_with_items(|_, _| {})
+    }
+
+    pub fn paragraphs_with_items(
+        &self,
+        mut item: impl FnMut(usize, ReaderItem),
+    ) -> Option<Vec<Paragraph>> {
         let flags = u8::from(self.selection.is_some())
             | (u8::from(self.connected) << 1)
             | (u8::from(self.empty) << 2)
@@ -626,8 +641,14 @@ impl Reader<'_> {
             if role > 4 || gap > 32 {
                 return None;
             }
-            let text = self.field(word as u8, usize::try_from(word >> 24).ok()?)?;
+            let at = usize::try_from(word >> 24).ok()?;
+            let text = self.field(word as u8, at)?;
             if !text.is_empty() {
+                match word as u8 {
+                    14 => item(paragraphs.len(), ReaderItem::Mission(at)),
+                    17 => item(paragraphs.len(), ReaderItem::Request(at)),
+                    _ => {}
+                }
                 paragraphs.push(Paragraph {
                     text: text.to_owned(),
                     role,

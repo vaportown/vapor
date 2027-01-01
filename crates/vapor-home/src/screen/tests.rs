@@ -473,7 +473,7 @@ impl Stage {
     fn beside_at(&mut self, row: usize) -> String {
         let end = self.screen.columns.side.unwrap().end() as usize;
         let row: String = self.text()[row].chars().take(end).skip(BESIDE).collect();
-        row.trim().to_owned()
+        row.trim_end_matches('▕').trim().to_owned()
     }
 
     fn beside(&mut self) -> String {
@@ -1575,22 +1575,32 @@ fn places<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<Place> {
 
 // [screen.rows]
 #[test]
-fn a_request_moves_only_the_sessions_under_it() {
+fn a_request_can_move_only_the_inline_grids_under_it() {
     for (cols, rows) in [(54, 30), (80, 24), (120, 40), (160, 50), (360, 93)] {
         let mut stage = Stage::sized(cols, rows, &["s1", "s2", "s3"]);
         let tiles = stage.screen.has_tiles();
         let stays = |stage: &mut Stage| -> Vec<Place> {
             let rows = stage.screen.frame().rows.iter();
-            let rows = rows.filter(|row| tiles || row.which != Which::Sessions);
+            let rows = rows.filter(|row| tiles || row.region != Region::Tiles);
             places(rows)
         };
         let before = stays(&mut stage);
-        assert!(before.len() > 5, "{before:?}");
+        assert!(
+            before.iter().any(|p| p.3 == "text") && before.iter().any(|p| p.3 == "choice"),
+            "{before:?}"
+        );
         let main = before.iter().filter(|place| place.0 == Region::Main);
         let last = main.map(|place| place.2).max();
         assert_eq!(last, Some(rows - 3), "right above the line of the last row");
         stage.needs(2, vec![need("a", "ls"), need("b", "rm")], 1_000);
         assert_eq!(stays(&mut stage), before, "{cols}x{rows}");
+        if !tiles {
+            let sessions = &stage.screen.tiles;
+            let missions = &stage.screen.missions;
+            assert_eq!(missions.area.start, sessions.area.end);
+            assert!(sessions.body.len() <= sessions.wall.rows);
+            assert!(!missions.body.is_empty());
+        }
         let text = stage.text().concat();
         assert!(text.contains("Allow b") && text.contains("s1"), "{text}");
         if !text.contains("s3") {
@@ -2108,6 +2118,7 @@ fn what_sessions_say_is_drawn_four_times_a_second_and_never_kept() {
                 seq: stage.version,
                 moments: Vec::new(),
                 more: false,
+                superseded: false,
             });
         } else {
             change.live.push(Now {

@@ -910,6 +910,7 @@ final class DesktopTests: XCTestCase {
         XCTAssertFalse(balances.isHidden)
         XCTAssertEqual(desktop.table.numberOfRows, 13)
         XCTAssertTrue(desktop.table.visibleRect.contains(desktop.table.rect(ofRow: 12)))
+        XCTAssertGreaterThan(desktop.table.rect(ofRow: 1).height, desktop.table.rect(ofRow: 12).height)
         for row in 0..<desktop.table.numberOfRows {
             let cell = try XCTUnwrap(desktop.table.view(atColumn: 0, row: row, makeIfNecessary: true))
             cell.layoutSubtreeIfNeeded()
@@ -948,6 +949,26 @@ final class DesktopTests: XCTestCase {
         XCTAssertTrue(model.packet?.overview?.rows.allSatisfy { $0.status == choice.label } == true)
         XCTAssertEqual(desktop.editor.string, phrase)
         try checkpoint("filtered")
+        func follow(_ label: String) throws {
+            let range = (desktop.reader.string as NSString).range(of: label)
+            guard range.location != NSNotFound else { return XCTFail("Missing reader action \(label)") }
+            let action = try XCTUnwrap(desktop.reader.attributedString().attribute(.link, at: range.location, effectiveRange: nil))
+            desktop.reader.clicked(onLink: action, at: range.location)
+        }
+        let list = try XCTUnwrap(model.packet)
+        let waiting = try XCTUnwrap(list.overview?.rows.first { $0.excerpt?.text.contains("counters") == true })
+        XCTAssertTrue(model.readSession(epoch: list.epoch, frame: list.frame, id: waiting.id))
+        try wait("open the session with its request") { model.packet?.overview?.reading == waiting.id }
+        try checkpoint("session-request")
+        try follow("Review request")
+        try wait("review this session's question") { model.packet?.overview?.currentRequest == 1 }
+        XCTAssertEqual(desktop.editor.string, phrase)
+        XCTAssertNil(model.packet?.overview?.review)
+        let request = try XCTUnwrap(model.packet)
+        XCTAssertTrue(model.selectRequest(epoch: request.epoch, frame: request.frame, index: 0))
+        try wait("return to the first request") { model.packet?.overview?.currentRequest == 0 }
+        visit(0)
+        try wait("go back to the overview") { model.packet?.overview?.controls?.page == 0 }
         let filtered = try XCTUnwrap(model.packet)
         XCTAssertTrue(model.filter(epoch: filtered.epoch, frame: filtered.frame, section: 0))
         try wait("restore sessions") { desktop.table.numberOfRows == 13 }
@@ -1015,6 +1036,16 @@ final class DesktopTests: XCTestCase {
         let original = try XCTUnwrap(model.packet)
         XCTAssertTrue(model.browse(frame: original.frame, page: 4))
         try wait("mission reader") { model.packet?.overview?.workers?.isEmpty == false }
+        try checkpoint("missions")
+        try follow("Details")
+        try wait("open the first mission") { model.packet?.overview?.mission == "m0" }
+        try checkpoint("mission-detail")
+        try follow("Read session")
+        try wait("read the worker from its mission") { model.packet?.overview?.reading == "m0-w0" }
+        try follow("Mission")
+        try wait("return to the worker's mission") { model.packet?.overview?.mission == "m0" }
+        try follow("All missions")
+        try wait("return to the summaries") { model.packet?.overview?.mission == nil }
         let missions = try XCTUnwrap(model.packet)
         let worker = try XCTUnwrap(missions.overview?.workers?.firstIndex(where: { $0.label.hasPrefix("Fix the resize test") }))
         XCTAssertTrue(desktop.subviews.compactMap { $0 as? NSButton }.contains {

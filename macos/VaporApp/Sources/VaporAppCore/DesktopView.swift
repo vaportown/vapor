@@ -468,6 +468,10 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
         NotificationCenter.default.addObserver(self, selector: #selector(visibleBoundsChanged(_:)),
             name: NSView.boundsDidChangeNotification, object: transcript.contentView)
         reader.isEditable = false
+        reader.onNavigate = { [weak self] epoch, frame, index in
+            guard let self, !hasComposition else { return }
+            if model.follow(epoch: epoch, frame: frame, index: index) { showReader() }
+        }
         reader.usesFindPanel = false
         reader.setAccessibilityLabel("Session reader")
         reader.setAccessibilityHelp("Select any part of a block and press Option Command C to copy the entire block.")
@@ -1281,6 +1285,12 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
+    // A summary needs a second line. A compact working row has only its title and state.
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        guard rows.indices.contains(row), rows[row].excerpt != nil else { return style[7] }
+        return max(style[7], ceil(1.35 * (style[2] + style[3])) + 6)
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard rows.indices.contains(row) else { return nil }
         let item = rows[row]
@@ -1370,11 +1380,11 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
                 if cleared { unfilteredPosition = nil }
             }
             rows = view.rows
-            let twoLines = ceil(1.35 * (style[2] + style[3])) + 6
-            table.rowHeight = rows.contains { $0.excerpt != nil } ? max(style[7], twoLines) : style[7]
+            table.rowHeight = style[7]
             table.reloadData()
             if let (anchor, offset) = position, let at = rows.firstIndex(where: { $0.id == anchor }) {
-                let y = table.rect(ofRow: at).minY + min(offset, table.rowHeight - 1)
+                let row = table.rect(ofRow: at)
+                let y = row.minY + min(offset, row.height - 1)
                 sidebar.contentView.scroll(to: NSPoint(x: 0, y: y))
             } else if filtering && !rows.isEmpty {
                 table.scrollRowToVisible(0)
@@ -1532,28 +1542,34 @@ final class DesktopView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSS
     private func populateReader(_ view: DesktopPacket.Overview) {
         let body = NSMutableAttributedString()
         var blocks: [NSRange] = []
-        func line(_ text: String, _ font: NSFont, secondary: Bool = false, gap: CGFloat = 5) {
-            guard !text.isEmpty else { return }
-            let paragraph = NSMutableParagraphStyle()
-            paragraph.lineBreakMode = .byWordWrapping
-            paragraph.paragraphSpacing = gap
-            paragraph.lineSpacing = 2
-            blocks.append(NSRange(location: body.length, length: text.utf16.count))
-            body.append(NSAttributedString(string: text + "\n", attributes: [
-                .font: font, .paragraphStyle: paragraph,
-                .foregroundColor: secondary ? NSColor.vaporDetail : NSColor.labelColor
-            ]))
-        }
         let heading = NSFont.systemFont(ofSize: style[0], weight: .semibold)
         let prose = NSFont.systemFont(ofSize: style[1])
         let label = NSFont.systemFont(ofSize: style[2], weight: .semibold)
         let small = NSFont.systemFont(ofSize: style[3], weight: .medium)
         let code = NSFont.monospacedSystemFont(ofSize: style[4], weight: .regular)
         let fonts = [heading, prose, label, small, code]
-        for item in view.reader {
-            line(item.text, fonts[item.role], secondary: item.role == 3, gap: CGFloat(item.gap))
+        let links = Dictionary(uniqueKeysWithValues: (view.links ?? []).enumerated().map { ($1.paragraph, $0) })
+        for (number, item) in view.reader.enumerated() where !item.text.isEmpty {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byWordWrapping
+            paragraph.paragraphSpacing = CGFloat(item.gap)
+            paragraph.lineSpacing = 2
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: fonts[item.role], .paragraphStyle: paragraph,
+                .foregroundColor: item.role == 3 ? NSColor.vaporDetail : NSColor.labelColor
+            ]
+            blocks.append(NSRange(location: body.length, length: item.text.utf16.count))
+            body.append(NSAttributedString(string: item.text, attributes: attributes))
+            if let index = links[number], let link = view.links?[index], let packet = model.packet {
+                body.append(NSAttributedString(string: "   ", attributes: attributes))
+                body.append(NSAttributedString(string: link.label, attributes: [
+                    .font: label, .paragraphStyle: paragraph,
+                    .link: reader.link(epoch: packet.epoch, frame: packet.frame, index: index)
+                ]))
+            }
+            body.append(NSAttributedString(string: "\n", attributes: attributes))
         }
-        let identity = view.review?.key ?? "\(view.controls?.page ?? 0)/\(view.reading ?? "")/\(view.currentRequest ?? -1)"
+        let identity = view.review?.key ?? "\(view.controls?.page ?? 0)/\(view.mission ?? "")/\(view.reading ?? "")/\(view.currentRequest ?? -1)"
         let changed = previousReader != identity
         previousReader = identity
         if !changed, reader.attributedString().isEqual(to: body) { return }

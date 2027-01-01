@@ -1303,6 +1303,25 @@ fn only_a_finished_claude_message_supplies_the_reply() {
     assert_eq!(bench.record.last_reply().unwrap().text, "Finished.");
 }
 
+// [sessions.live] A tile can lose its current answer without gaining a message.
+#[test]
+fn a_hidden_request_changes_the_preview_without_changing_history() {
+    let mut bench = Bench::new(ProviderKind::Claude);
+    let answer = json!({"type":"assistant","message":{"id":"one","stop_reason":"end_turn","content":"Sent."}});
+    bench.add(&lines(&[asks("Send it"), answer.clone()]));
+    let history = bench.read();
+    assert!(bench.record.last_reply().is_some());
+    assert!(!bench.record.read(true).unwrap());
+    bench.add(&lines(&[asks("Vapor: Session messages are waiting.")]));
+    assert!(bench.record.read(true).unwrap());
+    assert_eq!(bench.read(), history);
+    assert!(bench.record.last_reply().is_none());
+    assert!(!bench.record.read(true).unwrap());
+    bench.add(&lines(&[answer]));
+    assert!(bench.record.read(true).unwrap());
+    assert!(bench.record.last_reply().is_some());
+}
+
 // [sessions.live] A new request can have no visible item at all.
 #[test]
 fn codex_turn_boundaries_retire_the_reply_without_showing_hidden_input() {
