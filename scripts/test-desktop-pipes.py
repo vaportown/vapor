@@ -24,7 +24,7 @@ def identity(fd):
 
 
 class Window:
-    def __init__(self, terminal, profile, width, role="busy"):
+    def __init__(self, terminal, profile, width, role="history"):
         self.effects = Path(profile) / "saved.effects"
         intents, self.writer = os.pipe()
         self.reader, views = os.pipe()
@@ -193,6 +193,8 @@ class Window:
         self.send("search", query="fl")
         self.send("search", query="flak")
         result = self.ask("search", query="flaky")
+        if result["waiting"]:
+            result = self.receive(lambda p: not p["overview"]["waiting"])["overview"]
         assert result["query"] == "flaky"
         item = next(r for r in result["rows"] if r["title"] == "Fix the flaky upload test")
         self.ask("read", frame=old_frame, session=item["id"], error="stale")

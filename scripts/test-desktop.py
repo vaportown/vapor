@@ -375,7 +375,7 @@ def reopen(binary):
 def native(binary, reviewing=False):
     """[screen.select] [screen.guard] Run the real Home loop in both presentations."""
     os.environ["VAPOR_REDUCE_MOTION"] = "1"
-    os.environ["VAPOR_HOME_TEST_ROLE"] = "review" if reviewing else "busy"
+    os.environ["VAPOR_HOME_TEST_ROLE"] = "review" if reviewing else "history"
     os.environ["VAPOR_HOME_TEST_SAVED"] = str(Path(os.environ["HOME"]) / "screen")
     Gtk = host["Gtk"]
     Gdk = host["Gdk"]

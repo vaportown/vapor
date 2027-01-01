@@ -738,7 +738,7 @@ final class DesktopTests: XCTestCase {
         #!/bin/sh
         set -eu
         cd "$(dirname "$0")"
-        export HOME="$PWD" VAPOR_HOME_TEST_ROLE=\#(reviewing ? "review" : "busy") VAPOR_HOME_TEST_SAVED="$PWD/saved"
+        export HOME="$PWD" VAPOR_HOME_TEST_ROLE=\#(reviewing ? "review" : "history") VAPOR_HOME_TEST_SAVED="$PWD/saved"
         exec "$VAPOR_MAC_TEST_NATIVE_TERMINAL" --exact the_program_in_the_terminal --nocapture
         """#
         try Data(source.utf8).write(to: program)
@@ -891,7 +891,9 @@ final class DesktopTests: XCTestCase {
         try wait("restore sessions") { desktop.table.numberOfRows == 13 }
         desktop.search.stringValue = "flaky"
         desktop.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: desktop.search))
-        try wait("find") { model.packet?.overview?.query == "flaky" }
+        try wait("find") {
+            model.packet?.overview?.query == "flaky" && model.packet?.overview?.waiting == false
+        }
         let title = "Fix the flaky upload test"
         let session = try XCTUnwrap(model.packet?.overview?.rows.first(where: { $0.title == title }))
         let index = try XCTUnwrap(model.packet?.overview?.rows.firstIndex(of: session))
