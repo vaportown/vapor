@@ -884,7 +884,7 @@ pub(crate) fn withheld_input(row: &Value) -> bool {
     reply && other
 }
 
-fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
+pub(crate) fn parse_codex_turn(val: &Value) -> Option<PublicTurn> {
     if withheld_input(val) {
         return None;
     }

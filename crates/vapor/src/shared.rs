@@ -10,6 +10,17 @@ use std::{path::Path, time::Duration};
 use tokio::time::{Instant, timeout_at};
 use vapor_proto::{AccountReadiness, AccountRecord, TaskRecord, TaskState};
 
+pub(crate) const HANDOFF_DEADLINE: Duration = Duration::from_secs(600);
+
+/// A recovery notice can name the local file without exposing a prompt.
+pub(crate) fn handoff_label(path: &Path) -> String {
+    let home = std::env::var_os("HOME");
+    let short = home
+        .and_then(|home| path.strip_prefix(home).ok())
+        .map(|relative| Path::new("~").join(relative));
+    label(&short.as_deref().unwrap_or(path).to_string_lossy())
+}
+
 /// A request id the daemon has not seen: 16 random bytes in hex.
 pub(crate) fn request_id() -> String {
     use std::io::Read;

@@ -719,11 +719,18 @@ pub fn left_unread(bundle: &HandoffBundle) -> bool {
 
 /// [limit.other-client] OpenCode takes no subscription lease. Keep the public
 /// conversation in a private file for this session only, off the command line.
-pub struct OpenCodeHandoff(tempfile::TempPath);
+pub struct OpenCodeHandoff {
+    path: tempfile::TempPath,
+    saved: TranscriptRevision,
+}
 
 impl OpenCodeHandoff {
-    fn path(&self) -> &Path {
-        &self.0
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn unchanged(&self) -> bool {
+        self.saved.unchanged()
     }
 
     pub fn prompt(&self, cwd: &str) -> String {
@@ -782,7 +789,9 @@ pub fn opencode_handoff(
     )
     .ok()?;
     file.flush().ok()?;
-    Some(OpenCodeHandoff(file.into_temp_path()))
+    let path = file.into_temp_path();
+    let saved = TranscriptRevision::read(&path).ok()?;
+    Some(OpenCodeHandoff { path, saved })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1058,8 +1067,14 @@ mod tests {
         assert!(json.contains("fix the parser"));
         assert!(!json.contains("unrelated metadata"));
         assert!(!handoff.prompt("/src").contains("fix the parser"));
+        assert!(handoff.unchanged());
+        fs::write(&path, "{}").unwrap();
+        assert!(!handoff.unchanged());
         drop(handoff);
         assert!(!path.exists());
+        let lost = read().unwrap();
+        fs::remove_file(lost.path()).unwrap();
+        assert!(!lost.unchanged());
         let done = r#"{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Finished."}]}}"#;
         fs::write(&transcript, format!("{row}\n{done}\n")).unwrap();
         assert!(read().is_none());

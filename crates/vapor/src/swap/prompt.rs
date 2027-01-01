@@ -33,9 +33,61 @@ enum Destination {
     PrivateDraft,
 }
 
+/// Native resumes already have the conversation. A new conversation
+/// needs the file we saved before launching the replacement, even when
+/// its terminal can't accept a private paste.
+pub(super) enum HandoffCheck {
+    Unneeded,
+    Resume(Option<String>),
+    Saved(vapor_providers::stage::TranscriptRevision),
+    Failed,
+}
+
+impl HandoffCheck {
+    pub(super) fn new(
+        dir: &std::path::Path,
+        bundle: &super::HandoffBundle,
+        resume: Option<vapor_providers::stage::HandoffAction>,
+    ) -> Self {
+        use vapor_providers::stage::{TranscriptRevision, handoff_json_path};
+        if let Some(action) = resume {
+            return Self::Resume(super::recap::go_on(bundle, action));
+        }
+        if bundle.continuation_prompt.is_empty() {
+            return Self::Unneeded;
+        }
+        TranscriptRevision::read(&handoff_json_path(dir, &bundle.handoff_id))
+            .map(Self::Saved)
+            .unwrap_or(Self::Failed)
+    }
+
+    pub(super) fn draft<'a>(
+        &'a self,
+        bundle: &'a super::HandoffBundle,
+    ) -> Option<(&'a str, Option<&'a str>)> {
+        if bundle.continuation_prompt.is_empty() {
+            return None;
+        }
+        match self {
+            Self::Saved(_) => Some((&bundle.continuation_prompt, Some(&bundle.handoff_id))),
+            Self::Resume(text) => text.as_deref().map(|line| (line, None)),
+            Self::Unneeded | Self::Failed => None,
+        }
+    }
+
+    pub(super) fn recheck(&mut self) -> bool {
+        if let Self::Saved(file) = self
+            && !file.unchanged()
+        {
+            *self = Self::Failed;
+        }
+        !matches!(self, Self::Failed)
+    }
+}
+
 impl LivePty {
     /// The original client still owns input. Only a bracketed, single-line
-    /// draft can go into the private Codex editor. No Enter goes there.
+    /// draft can go into a private editor. No Enter goes there.
     pub(super) fn prepare_handoff(
         &mut self,
         line: &str,
@@ -245,6 +297,7 @@ impl LivePty {
                 // matching draft is still required to hand over the session.
                 return !shows_draft(provider, &pty.screen)
                     || (destination == Destination::PrivateDraft
+                        && pty.provider == ProviderKind::Codex
                         && vapor_vt::codex_editor_at_width(
                             &pty.screen.visible_lines(),
                             Some(pty.screen.cols()),
@@ -254,10 +307,9 @@ impl LivePty {
                 return false;
             }
             matched.set(draft.visible);
-            let confirmed = match destination {
-                Destination::PrivateDraft => draft.echo == Some(vapor_vt::PromptEcho::Complete),
-                Destination::Active => draft.echo.is_some(),
-            };
+            // Once even a plain editor starts echoing, a clipped first
+            // line cannot stand in for the part it hasn't drawn yet.
+            let confirmed = draft.echo == Some(vapor_vt::PromptEcho::Complete);
             if confirmed {
                 saw_our_draft.set(true);
             }
@@ -265,8 +317,7 @@ impl LivePty {
         };
         let drawing = |pty: &Self| {
             before_key(pty, true)
-                && (!matches!(pty.provider, ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Antigravity)
-                    || !pty.screen.frame_complete()
+                && (!pty.screen.frame_complete()
                     || echo_current(pty, false)
                     // A partial echo can repaint through a bare prompt mark
                     // without the footer. A recognized empty editor, changed
@@ -299,13 +350,10 @@ impl LivePty {
                 return destination == Destination::Active
                     && now.duration_since(typed_at) >= step * PROMPT_NO_ECHO_STEPS;
             }
-            // Both clients can redraw their welcome banner after taking
+            // Clients can redraw their welcome banner after taking
             // the paste. Wait for the draft within the same deadline,
             // without pasting twice or submitting a blank editor.
-            !matches!(
-                pty.provider,
-                ProviderKind::Codex | ProviderKind::Claude | ProviderKind::Antigravity
-            ) || echo_current(pty, true)
+            echo_current(pty, true)
         };
         let mut drawn =
             self.pump_while(host_out, answer_query, echo_wait, ready_to_enter, drawing)?;
@@ -346,7 +394,7 @@ impl LivePty {
         // A client can defer echoing until its first read. Only its original,
         // unchanged empty editor can take that first Enter without showing the draft.
         let unchanged_editor = unchanged(self) && is_admitted_state(self.editor_state());
-        if !unchanged_editor && !self.shows_prompt(&collapsed) {
+        if !unchanged_editor && !self.shows_complete_prompt(&collapsed) {
             return Ok(PromptDelivery::EditorChanged { typed: true });
         }
         match self.handoff_allowed(host_out, answer_query)? {
@@ -364,7 +412,7 @@ impl LivePty {
             });
         }
         let before_enter = self.screen.screen_epoch();
-        saw_our_draft.set(self.shows_prompt(&collapsed));
+        saw_our_draft.set(self.shows_complete_prompt(&collapsed));
         let working = |pty: &Self, state| {
             pty.turn_activity() == SessionActivity::Working
                 || osc_status_for_screen(state) == Some(ProgramStatus::Working)

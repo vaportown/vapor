@@ -899,9 +899,12 @@ pub const MESSAGE_TIMEOUT: &str =
     "Vapor couldn't confirm this message after ten minutes. Check the last turn and draft.";
 /// Only a failed handoff has this prefix. The rest can name a private file.
 pub const HANDOFF_TIMEOUT: &str = "Handoff timed out.";
-/// A failed draft check kept the session on its original login.
+/// A confirmed handoff is still visible after repeated submission attempts.
+pub const HANDOFF_WAITING: &str =
+    "The handoff is still in the editor. Check the last turn before pressing Enter.";
+/// A failed file or draft check kept the session on its original login.
 pub const HANDOFF_NOT_SHOWN: &str =
-    "Codex didn't confirm the handoff draft. The session stayed on its original login.";
+    "Vapor couldn't verify the handoff. The session stayed on its original login.";
 
 impl TaskAttention {
     /// Whether the session waits for usage and then goes on by itself.
