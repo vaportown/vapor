@@ -121,7 +121,6 @@ fn both_readers_show_the_real_link_before_opening_and_restore_the_draft() {
 #[test]
 fn tab_chooses_the_next_visible_link_and_waits_until_its_address_has_been_seen() {
     let mut s = replies::finished_with(80, &format!("[Report]({REPORT}) {PULL}"));
-    // Ctrl+O also comes from the Mac Layout button.
     send(&mut s, ctrl('o'));
     assert!(!text(&mut s).contains(REPORT));
     send(&mut s, ctrl('p'));
@@ -159,7 +158,7 @@ fn a_drag_starting_on_a_link_copies_the_displayed_words() {
             .any(|e| matches!(e, Effect::Copy(t) if t.contains("Report"))),
         "{effects:?}"
     );
-    assert!(s.panel.is_none());
+    assert!(s.links.is_none());
 }
 
 // [sessions.chapters] [screen.guard]

@@ -64,6 +64,34 @@ fn reopening_a_store_this_build_migrated_skips_the_schema_scripts() {
 }
 
 #[test]
+fn new_stores_omit_home_views_and_upgrades_leave_saved_data_alone() {
+    let dir = TestDir::new("vapor-schema-attachments");
+    let path = dir.join("vapor.db");
+    let (store, _) = open_counting(&path);
+    assert!(!present(&store, "home_views"));
+    exec(
+        &store,
+        "CREATE TABLE home_views(subject TEXT PRIMARY KEY, state TEXT NOT NULL, preview TEXT);
+         INSERT INTO home_views VALUES('session/s', 'saved', 'previous');",
+    );
+    drop(store);
+    for expected in [1, 0] {
+        let (store, ran) = open_counting(&path);
+        assert_eq!(ran, expected);
+        let db = store.inner.lock().unwrap();
+        let rows = db
+            .conn
+            .query(
+                "SELECT state, preview FROM home_views WHERE subject='session/s'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get_string(0), "saved");
+        assert_eq!(rows[0].get_string(1), "previous");
+    }
+}
+
+#[test]
 fn a_schema_changed_after_migration_is_migrated_again() {
     let dir = TestDir::new("vapor-schema-changed");
     let path = dir.join("vapor.db");

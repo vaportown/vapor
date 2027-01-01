@@ -9,13 +9,11 @@ final class ScreenHeader: NSView {
     private let title = NSTextField(labelWithString: "Vapor")
     private let status = NSTextField(labelWithString: "")
     private let warning = NSImageView()
-    let layoutButton = NSButton(title: "Layout", target: nil, action: nil)
     let menuButton = NSButton(title: "⋯", target: nil, action: nil)
     let recoveryButton = NSButton(title: "", target: nil, action: nil)
     var onBackgroundClick: (() -> Void)?
 
     private lazy var heading = NSStackView(views: [title, warning, status])
-    private lazy var actions = NSStackView(views: [layoutButton, menuButton])
     private lazy var height = heightAnchor.constraint(equalToConstant: 0)
     private let explanation = NSTextField(wrappingLabelWithString: "")
     private lazy var recovery = NSStackView(views: [explanation, recoveryButton])
@@ -35,23 +33,16 @@ final class ScreenHeader: NSView {
         warning.contentTintColor = .systemOrange
         warning.setAccessibilityElement(false)
 
-        for group in [heading, actions] {
-            group.orientation = .horizontal
-            group.alignment = .centerY
-            group.translatesAutoresizingMaskIntoConstraints = false
-        }
+        heading.orientation = .horizontal
+        heading.alignment = .centerY
+        heading.translatesAutoresizingMaskIntoConstraints = false
         heading.spacing = 7
-        actions.spacing = 4
-        for button in [layoutButton, menuButton] {
-            button.bezelStyle = .accessoryBarAction
-            button.showsBorderOnlyWhileMouseInside = true
-            button.font = .systemFont(ofSize: 12, weight: .medium)
-            button.setContentCompressionResistancePriority(.required, for: .horizontal)
-            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 22).isActive = true
-        }
-        layoutButton.toolTip = "Preview the session layout (⌃O)"
-        layoutButton.setAccessibilityLabel("Preview the session layout")
-        layoutButton.isEnabled = false
+        menuButton.translatesAutoresizingMaskIntoConstraints = false
+        menuButton.bezelStyle = .accessoryBarAction
+        menuButton.showsBorderOnlyWhileMouseInside = true
+        menuButton.font = .systemFont(ofSize: 12, weight: .medium)
+        menuButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        menuButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 22).isActive = true
         menuButton.toolTip = "More options"
         menuButton.setAccessibilityLabel("More options")
         if let image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil) {
@@ -88,30 +79,30 @@ final class ScreenHeader: NSView {
 
     func attach(to desktop: NSWindow?) {
         heading.removeFromSuperview()
-        actions.removeFromSuperview()
+        menuButton.removeFromSuperview()
         height.constant = desktop == nil ? 30 : 0
         recoveryTop.constant = height.constant
         isHidden = desktop != nil && recovery.isHidden
         if let desktop {
-            let actionWidth = ceil(actions.fittingSize.width) + 10
+            let menuWidth = ceil(menuButton.fittingSize.width) + 10
             // Leave room for the native window buttons even at the smallest supported width.
-            let titleWidth = desktop.contentMinSize.width - actionWidth - 100
+            let titleWidth = desktop.contentMinSize.width - menuWidth - 100
             install(heading, at: .left, width: titleWidth, in: desktop)
-            install(actions, at: .right, width: actionWidth, in: desktop)
+            install(menuButton, at: .right, width: menuWidth, in: desktop)
         } else {
             addSubview(heading)
-            addSubview(actions)
+            addSubview(menuButton)
             NSLayoutConstraint.activate([
                 heading.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
                 heading.centerYAnchor.constraint(equalTo: topAnchor, constant: height.constant / 2),
-                heading.trailingAnchor.constraint(lessThanOrEqualTo: actions.leadingAnchor, constant: -8),
-                actions.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-                actions.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
+                heading.trailingAnchor.constraint(lessThanOrEqualTo: menuButton.leadingAnchor, constant: -8),
+                menuButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+                menuButton.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
             ])
         }
     }
 
-    private func install(_ group: NSStackView, at edge: NSLayoutConstraint.Attribute,
+    private func install(_ group: NSView, at edge: NSLayoutConstraint.Attribute,
                          width: CGFloat, in window: NSWindow) {
         let accessory = NSTitlebarAccessoryViewController()
         accessory.layoutAttribute = edge

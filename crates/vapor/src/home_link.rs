@@ -630,11 +630,9 @@ fn home_observation(request: &HomeRequest, reply: &HomeReply) -> Option<Event> {
         | HomeRequest::DiskWatch {
             action: wire::DiskAction::Watch { .. } | wire::DiskAction::Pause,
         } => Feature::HomeSettings,
-        HomeRequest::View { edit: Some(_), .. } => Feature::HomeView,
         HomeRequest::Open { .. } => Feature::HomeOpen,
         HomeRequest::ArchivePane { .. }
         | HomeRequest::Input { .. }
-        | HomeRequest::View { .. }
         | HomeRequest::Reclaim { .. }
         | HomeRequest::FindClosed { .. }
         | HomeRequest::ArchiveSession { .. }

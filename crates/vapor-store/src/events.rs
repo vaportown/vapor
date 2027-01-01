@@ -1882,7 +1882,6 @@ mod tests {
                 assert!(!store.event_id_known("daemon", "missing").unwrap());
                 assert!(store.needs_you().unwrap().is_empty());
                 assert!(store.list_tasks().unwrap().is_empty());
-                assert!(store.view_cards().unwrap().is_empty());
                 let _ = read_done_tx.send(());
             })
         };

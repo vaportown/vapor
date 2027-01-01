@@ -29,7 +29,6 @@ pub mod session_input;
 pub mod settings;
 pub mod shepherd_sweep;
 pub mod targets;
-pub mod views;
 pub mod watches;
 pub mod work;
 
@@ -50,6 +49,23 @@ pub use pool_governor::{
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Nonblank single-line text that fits within the byte limit and can appear in the terminal.
+pub fn valid_display_text(s: &str, limit: usize) -> bool {
+    s.len() <= limit
+        && !s.trim().is_empty()
+        && s.chars().all(|ch| {
+            // Preserve joining characters used by scripts and emoji, but refuse
+            // control sequences, directional overrides and Kitty placeholders.
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+                        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{10eeee}'
+                )
+        })
+}
 
 /// Supported AI coding agent providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

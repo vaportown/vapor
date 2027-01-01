@@ -142,7 +142,6 @@ pub enum Feature {
     HomeSettings,
     HomeLogin,
     HomeSwitch,
-    HomeView,
     HomeOpen,
     #[serde(untagged)]
     Desktop(DesktopFeature),

@@ -11,11 +11,9 @@ pub mod bug;
 pub mod link;
 pub mod markdown;
 pub mod view;
-pub mod views;
 mod work;
 
 // The screen: what it shows, and what each key does.
-pub mod appearance;
 pub mod columns;
 mod controls;
 pub mod cursor;
