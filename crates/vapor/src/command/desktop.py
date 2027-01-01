@@ -574,6 +574,7 @@ class Overview:
         self.review_key = self.exposure = self.pressed = None
         self.picker = None
         self.popovers = ()
+        self.menu_release = None
         self.document = None
         self.path_panel = None
         self.timer = None
@@ -585,9 +586,10 @@ class Overview:
         self.timer = GLib.timeout_add(175, self.resized)
 
     def close(self):
-        for tag in (self.timer, self.report_source, self.commit_source):
+        for tag in (self.timer, self.report_source, self.commit_source, self.menu_release):
             if tag is not None:
                 GLib.source_remove(tag)
+        self.menu_release = None
         self.channel.close()
 
     def reset_reader(self):
@@ -615,7 +617,7 @@ class Overview:
         # the current surface, with no credit for anything behind the
         # menu. Never activate a window on the strength of a popup.
         if (not force and mapped and not active and self.visible and self.view
-                and any(menu.get_visible() for menu in self.popovers)):
+                and (self.menu_release is not None or any(menu.get_visible() for menu in self.popovers))):
             return
         if self.packet is not None and (force or self.visible != active):
             self.visible = active
@@ -626,6 +628,9 @@ class Overview:
             self.schedule_report()
 
     def menu_visibility(self, menu, *_):
+        if self.menu_release is not None:
+            GLib.source_remove(self.menu_release)
+            self.menu_release = None
         if menu.get_visible():
             # Revoke the old area even if the menu closes before the
             # next idle report. An earlier mouse press cannot follow it.
@@ -636,10 +641,24 @@ class Overview:
                 frame = self.packet["frame"]
                 self.exposure = (frame, None)
                 self.write(0, {"op": "exposed", "frame": frame, "key": self.review_key, "area": None})
-        else:
-            # Dismissal outside the app is a genuine loss of focus.
-            self.visibility()
+        elif self.visible and self.view and not self.app.closing:
+            # Popdown can notify before X11 has released its keyboard
+            # grab. Stay covered until the resulting focus events arrive.
+            self.menu_release = GLib.idle_add(self.sync_menu)
         self.schedule_report()
+
+    def sync_menu(self):
+        # GTK has finished hiding the popover. Process its queued display
+        # requests, then let GDK deliver focus changes before the next idle.
+        self.app.window.get_display().sync()
+        self.menu_release = GLib.idle_add(self.finish_menu)
+        return False
+
+    def finish_menu(self):
+        self.menu_release = None
+        self.visibility()
+        self.schedule_report()
+        return False
 
     def window_size(self):
         # The pipe can open before the first allocation. Use GTK's requested
@@ -1383,7 +1402,8 @@ class Overview:
             self.commit()
 
     def covered(self):
-        return self.picker is not None or any(menu.get_visible() for menu in self.popovers)
+        return (self.menu_release is not None or self.picker is not None
+                or any(menu.get_visible() for menu in self.popovers))
 
     def shortcut(self, controller, key, code, state):
         if self.root and self.covered():

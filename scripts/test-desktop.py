@@ -36,7 +36,8 @@ def journey(command, steps):
 
     def write(number, intent):
         if number:
-            recent.append((number, intent["op"], intent.get("frame"), intent.get("active")))
+            recent.append((number, intent["op"], intent.get("frame"), intent.get("active"),
+                           app.window.get_mapped(), app.home.covered(), bool(app.home.review_key)))
         send(number, intent)
 
     def receive(packet):
@@ -407,9 +408,10 @@ def check_menu_focus():
     # X11 may transfer focus to a popover just as Home receives a
     # review. A real switch away still has to cancel that review.
     mapped, active, shown = True, True, True
-    window = SimpleNamespace(get_mapped=lambda: mapped, is_active=lambda: active)
+    display = SimpleNamespace(sync=lambda: None)
+    window = SimpleNamespace(get_mapped=lambda: mapped, is_active=lambda: active, get_display=lambda: display)
     menu = SimpleNamespace(get_visible=lambda: shown)
-    home = host["Overview"](SimpleNamespace(window=window))
+    home = host["Overview"](SimpleNamespace(window=window, closing=False))
     home.visible = True
     home.popovers = (menu,)
     home.packet = {"frame": 3}
@@ -436,6 +438,35 @@ def check_menu_focus():
     home.review_or_restore()
     assert not home.waiting and len(sent) == 1
 
+    def settle():
+        # Drive the two main-loop turns explicitly, including focus
+        # notifications delivered after the popover has disappeared.
+        assert home.visible and home.covered() and home.review_area() is None
+        GLib.source_remove(home.menu_release)
+        home.sync_menu()
+        assert home.visible and home.covered()
+        GLib.source_remove(home.menu_release)
+        home.finish_menu()
+
+    # Both event orders occur on X11. Losing focus can precede or
+    # follow the close signal. Neither sequence should cancel review.
+    for early in (True, False):
+        shown = True
+        home.menu_visibility(menu)
+        if early:
+            active = False
+            home.visibility()
+        shown = False
+        home.menu_visibility(menu)
+        active = False
+        home.visibility()
+        assert home.visible and not home.waiting, sent
+        active = True
+        home.visibility()
+        settle()
+        assert not home.covered() and home.visible and not home.waiting
+    assert all(item["op"] == "exposed" and item["area"] is None for item in sent)
+
     # Closing outside the window, unmapping the parent during a
     # popup, and ordinary deactivation revoke the visible surface.
     for mapped, shown in [(True, True), (False, True), (True, False)]:
@@ -445,6 +476,7 @@ def check_menu_focus():
             assert home.visible
             shown = False
             home.menu_visibility(menu)
+            settle()
         assert not home.visible and sent[-1] == dict(op="visible", active=False)
         home.waiting = None
         mapped = active = True
@@ -952,7 +984,7 @@ def native(binary, reviewing=False):
             (lambda app, _: app.home.view["selected"] is not None,
              lambda app: app.home.browse(None, app.home.packet["frame"], 3)),
             (lambda app, _: len(app.home.view.get("requests", [])) == 4, choose_request),
-            (lambda app, _: app.home.view["requests"][1]["selected"], open_missions),
+            (lambda app, _: app.home.view["requests"][1]["selected"] and not app.home.covered(), open_missions),
             (lambda app, _: app.home.view.get("workers"), open_worker),
             (lambda app, _: app.home.view.get("worker"), back_to_missions),
             (lambda app, _: app.home.view.get("workers") and not app.home.view.get("worker"),
