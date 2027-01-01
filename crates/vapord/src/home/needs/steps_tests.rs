@@ -6,7 +6,10 @@ use super::*;
 use crate::rex_link::tests::{FakeRex, groups, tab, until, willing};
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use vapor_proto::home::Rex;
 
 /// A program that answers for Vapor Browser, and what it was asked.
@@ -45,9 +48,10 @@ async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command(
         ("waiting", Ok(())),
         ("returned", Ok(())),
         ("old", Ok(())),
+        ("first reused", Err(Gone)),
         ("old reused", Err(Gone)),
         ("cancelled", Err(Cancelled)),
-        ("other", Err(Unavailable)),
+        ("other", Err(Gone)),
         ("stale", Err(Gone)),
         ("closed", Err(Gone)),
         ("replaced", Err(Gone)),
@@ -55,6 +59,7 @@ async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command(
         ("unknown", Err(Unavailable)),
         ("rejected", Err(Unavailable)),
     ] {
+        let listed = Arc::new(AtomicBool::new(false));
         let (port, calls) = browser_reply(move |ask| {
             let ok = |data| (StatusCode::OK, Json(json!({"ok":true,"data":data})));
             let error = |message| {
@@ -68,7 +73,9 @@ async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command(
                 )
             };
             if ask.get("listTabs").is_some() {
-                let profile = if mode == "old reused" {
+                let profile = if mode == "first reused"
+                    || (mode == "old reused" && listed.swap(true, Ordering::Relaxed))
+                {
                     "other"
                 } else {
                     "work"
@@ -124,6 +131,12 @@ async fn a_sign_in_requires_the_same_browser_handoff_or_the_legacy_show_command(
         .unwrap();
         let calls = calls.lock().unwrap();
         assert_eq!(result, expected, "{mode}");
+        assert_eq!(calls[0], json!({"listTabs":{"profile":"work"}}));
+        if mode == "first reused" {
+            assert_eq!(calls.len(), 1);
+            continue;
+        }
+        let calls = &calls[1..];
         let present = |focus| json!({"presentWindow":{"tabId":"tab-1","message":"Sign in","claim":false,"now":focus}});
         assert_eq!(calls[0], present(false));
         match mode {
@@ -363,7 +376,7 @@ async fn a_sign_in_can_return_only_to_the_google_page_that_asked() {
     slot_switch::notify_switch_needed(&state, &id, "work", "Sign in to Google first.");
     let (old, _) = only(&state);
     let key = format!("{}{}", slot_switch::KEY_PREFIX, id.0);
-    let waiting = SignIn::new(&state, key.clone());
+    let waiting = SignIn::begin(&state, key.clone()).unwrap();
     waiting.show(
         page("Enter any code on Google’s page in Vapor Browser."),
         || panic!("already requested"),
@@ -378,7 +391,7 @@ async fn a_sign_in_can_return_only_to_the_google_page_that_asked() {
     assert!(!waiting.again());
     assert_eq!(only(&state).0, first);
     drop(waiting);
-    let next = SignIn::new(&state, key);
+    let next = SignIn::begin(&state, key).unwrap();
     next.show(page(&first.text), || panic!("already requested"));
     let (second, _) = only(&state);
     assert_ne!(second.seen, first.seen);
@@ -396,7 +409,7 @@ async fn a_sign_in_from_usage_returns_to_the_same_renewal() {
     let state = daemon();
     let id = AccountId("claude:work".into());
     login(&state, &id.0, "claude").await;
-    let waiting = SignIn::new(&state, format!("{}{}", claude_login::KEY_PREFIX, id.0));
+    let waiting = SignIn::begin(&state, format!("{}{}", claude_login::KEY_PREFIX, id.0)).unwrap();
     waiting.show(page("Sign in on Claude’s page."), || {
         claude_login::notify(&state, &id, "work", DaemonState::now_secs() + 86400, None);
     });
@@ -405,6 +418,32 @@ async fn a_sign_in_from_usage_returns_to_the_same_renewal() {
         Ok(HomeReply::Done)
     );
     assert!(waiting.again());
+}
+
+// [queue.changed] Removing the login can race either side of the first prompt.
+#[tokio::test]
+async fn removing_a_google_login_retires_the_switch_and_its_window() {
+    for opened in [true, false] {
+        let state = daemon();
+        let id = AccountId("antigravity:work".into());
+        login(&state, &id.0, "antigravity").await;
+        let key = format!("{}{}", slot_switch::KEY_PREFIX, id.0);
+        let waiting = SignIn::begin(&state, key.clone()).unwrap();
+        let prompt = || {
+            waiting.show(page("Sign in to Google."), || {
+                slot_switch::notify_switch_needed(&state, &id, "work", "Sign in to Google.");
+            })
+        };
+        if opened {
+            prompt();
+            assert!(SignIn::has_request(&state, &key));
+        }
+        state.remove_account(&id, false).await.unwrap();
+        prompt();
+        assert!(waiting.cancelled());
+        assert!(!SignIn::has_request(&state, &key));
+        assert!(!SignIn::reopen(&state, &key));
+    }
 }
 
 #[tokio::test]

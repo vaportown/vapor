@@ -3294,6 +3294,7 @@ impl DaemonState {
 
         self.forget_resets(account_id);
         self.forget_claude_login(account_id);
+        crate::slot_switch::clear_switch_notification(self, account_id);
         self.persist().await.map_err(RemoveAccountStateError::Io)?;
         crate::events_v2::record_harness_removed(self, account_id);
         let snapshot = self.snapshot().await;

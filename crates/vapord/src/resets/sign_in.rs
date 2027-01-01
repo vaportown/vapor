@@ -89,8 +89,12 @@ pub(crate) async fn open(state: &DaemonState, id: &AccountId, warning: &Notifica
         let tab = browser.open_tab(USAGE_PAGE, &profile, until).ok()?;
         match SignInWindow::show(browser.as_ref(), &tab, &profile, AGAIN, true, until) {
             Ok(page) => Some((page, true)),
-            Err(_) => {
-                browser.close_tab(&tab);
+            Err(error) => {
+                if error != SignInError::Gone
+                    && browser.sign_in_state(&tab, &profile, None, until).is_ok()
+                {
+                    browser.close_tab(&tab);
+                }
                 None
             }
         }

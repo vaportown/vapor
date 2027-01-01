@@ -170,6 +170,12 @@ fn is_exact_loopback_origin(origin: &str) -> bool {
         || origin.starts_with("http://localhost:")
 }
 
+// Check the same paths again at click time. Other Google pages can have
+// the expected address and a Continue button, including a verification step.
+const CHOOSERS: [&str; 2] = ["/accountchooser", "/oauthchooseaccount"];
+const AUTH: &str = "/o/oauth2/v2/auth";
+const CONSENT: [&str; 4] = ["/oauth/consent", "/signin/oauth/id", AUTH, "/o/oauth2/auth"];
+
 /// Pure classifier for one Google OAuth page snapshot.
 #[must_use]
 pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -> GooglePageState {
@@ -203,13 +209,9 @@ pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -
     normalized_emails.dedup();
     let matches_expected = normalized_emails.iter().filter(|e| **e == expected).count();
 
-    let lower_path = obs.path.to_ascii_lowercase();
-    let is_chooser =
-        lower_path.contains("accountchooser") || lower_path.contains("oauthchooseaccount");
-    let is_consent = !is_chooser
-        && (lower_path.contains("/oauth/consent")
-            || lower_path.contains("/signin/oauth/id")
-            || lower_path.contains("/o/oauth2/"));
+    let lower_path = obs.path.trim_end_matches('/').to_ascii_lowercase();
+    let is_chooser = CHOOSERS.iter().any(|path| lower_path.ends_with(path));
+    let is_consent = CONSENT.iter().any(|path| lower_path.ends_with(path));
 
     if is_chooser {
         if matches_expected == 1 {
@@ -240,21 +242,18 @@ pub fn classify_google_page(obs: &GooglePageObservation, expected_email: &str) -
                 GooglePageState::ConsentReady
             };
         }
-        if matches_expected == 1 && lower_path.contains("/o/oauth2/v2/auth") {
+        if matches_expected == 1 && lower_path.ends_with(AUTH) {
             return GooglePageState::ChooseAccount;
         }
         return GooglePageState::Loading;
     }
 
-    if normalized_emails.len() == 1 && matches_expected == 1 {
-        let matching_buttons: Vec<&PageButton> = obs
-            .buttons
-            .iter()
-            .filter(|b| is_allow_or_continue_label(&b.text))
-            .collect();
-        if matching_buttons.len() == 1 && !matching_buttons[0].disabled {
-            return GooglePageState::ConsentReady;
-        }
+    if obs
+        .buttons
+        .iter()
+        .any(|b| is_allow_or_continue_label(&b.text))
+    {
+        return GooglePageState::SignInRequired;
     }
 
     GooglePageState::Loading
@@ -283,7 +282,7 @@ macro_rules! google_challenge {
             verification_fields!(),
             r#"')).some(isVisible) ||
     (location.pathname || '').toLowerCase().includes('/challenge/') ||
-    /2-step verification|verify it[’']s you|use your passkey/i.test(document.body ? document.body.innerText : '')"#
+    /2-step\s+verification|verify\s+it[’']s\s+you|use\s+your\s+passkey/i.test(document.body ? document.body.innerText : '')"#
         )
     };
 }
@@ -342,10 +341,13 @@ pub const GOOGLE_PAGE_INSPECTION_JS: &str = concat!(
 #[must_use]
 pub fn select_google_account_js(expected_email: &str) -> String {
     let verification = concat!(google_inputs!(), " || ", google_challenge!());
+    let paths = serde_json::to_string(&[CHOOSERS[0], CHOOSERS[1], AUTH]).expect("paths");
     let email = serde_json::to_string(&expected_email.trim().to_ascii_lowercase()).expect("string");
     format!(
         r#"(() => {{
   if (location.origin !== '{GOOGLE_ACCOUNTS_ORIGIN}') return false;
+  const path = (location.pathname || '').toLowerCase().replace(/\/+$/, '');
+  if (!{paths}.some(p => path.endsWith(p))) return false;
   const expected = {email};
   const isVisible = (el) => {{
     const style = window.getComputedStyle(el);
@@ -368,11 +370,14 @@ pub fn select_google_account_js(expected_email: &str) -> String {
 #[must_use]
 pub fn allow_google_consent_js(expected_email: &str) -> String {
     let verification = concat!(google_inputs!(), " || ", google_challenge!());
+    let paths = serde_json::to_string(&CONSENT).expect("paths");
     let email = serde_json::to_string(&expected_email.trim().to_ascii_lowercase()).expect("string");
     let never = serde_json::to_string(&NEVER_CLICK).expect("strings");
     format!(
         r#"(() => {{
   if (location.origin !== '{GOOGLE_ACCOUNTS_ORIGIN}') return false;
+  const path = (location.pathname || '').toLowerCase().replace(/\/+$/, '');
+  if (!{paths}.some(p => path.endsWith(p))) return false;
   const normalize = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const expected = {email};
   const body = normalize(document.body ? document.body.innerText : '');
@@ -851,9 +856,28 @@ mod tests {
                 let before_click = expression.split(".click()").next().unwrap();
                 assert!(before_click.contains(guard));
             }
+            // Google can wrap a verification heading across lines or use a nonbreaking space.
+            assert!(expression.contains(r"verify\s+it[’']s\s+you"));
+            assert!(expression.contains(r"2-step\s+verification"));
+            assert!(expression.contains(r"use\s+your\s+passkey"));
             assert!(!expression.contains(".value"));
             assert!(!expression.contains("location.search"));
         }
+    }
+
+    #[test]
+    fn a_sign_in_with_an_unrecognized_continue_button_needs_the_person() {
+        let page: GooglePageObservation = serde_json::from_value(json!({
+            "origin": "https://accounts.google.com", "path": "/v3/signin/another-step",
+            "emails": ["ana@example.com"], "hasPasswordOrEmailInput": false,
+            "isChallengePage": false, "isSuccessPage": false,
+            "buttons": [{"text": "Continue", "disabled": false}]
+        }))
+        .unwrap();
+        assert_eq!(
+            classify_google_page(&page, "ana@example.com"),
+            GooglePageState::SignInRequired
+        );
     }
 
     struct MockBrowser {

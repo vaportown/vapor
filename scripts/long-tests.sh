@@ -34,6 +34,7 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
   claude_login::tests::a_sign_in_without_a_date_can_be_cancelled_and_retried
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
+  claude_login::tests::removing_a_login_before_its_first_prompt_cancels_the_renewal
   command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path
   command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon
   home::reclaim::tests::automatic_cleanup_requires_the_original_checkout_at_session_start

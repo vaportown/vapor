@@ -62,7 +62,7 @@ The sign-in address contains a one-time code. Keep it private. Vapor stores it i
 | Claude asks for a verification code | Open the link in the newest email from Claude to see the code. Choose **Open browser** in **Needs you** and enter the code on Claude’s page in Vapor Browser. Keep it out of chat. |
 | You cancelled or the ten minutes ran out | Choose **Renew sign-in** and request a new code. To use Claude Code’s own sign-in, choose **Sign in again…** in Usage. |
 
-Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** starts a browser renewal. **Use Claude Code…** opens Claude Code’s own sign-in in a Rex tab or returns you to the tab that’s waiting. While a browser renewal waits for you, **Open browser** takes you back to that page. Choose **Cancel sign-in** to try the other method.
+Look for one [notification](notifications.md) of type `needs_you` with need `auth` per harness. Its key is `claude-login-expiry:<harness-id>`. **Renew sign-in** starts a browser renewal. **Use Claude Code…** opens Claude Code’s own sign-in in a Rex tab. If Claude Code is waiting in that tab, either action takes you back to it. While a browser renewal waits for you, **Open browser** takes you back to that page. Choose **Cancel sign-in** to try the other method.
 
 **Dismiss** pauses automatic renewal for that expiry. An automatic attempt that fails waits six hours before retrying. Vapor clears the request when it sees a sign-in outside the renewal window or you remove the harness.
 

@@ -47,6 +47,7 @@ struct Account {
     presses: usize,
     visits: usize,
     handoff: Option<Vec<String>>,
+    reused: bool,
 }
 
 struct Browser {
@@ -130,6 +131,23 @@ impl BrowserTransport for Browser {
         }
     }
 
+    fn present_sign_in(
+        &self,
+        tab: &str,
+        _: &str,
+        message: &str,
+        _: bool,
+        by: Instant,
+    ) -> Result<Option<String>, vapor_providers::browser::SignInError> {
+        use vapor_providers::browser::SignInError;
+        if lock(&self.account).reused {
+            return Err(SignInError::Gone);
+        }
+        self.show_window(tab, true, Some(message), by)
+            .map_err(|_| SignInError::Unavailable)?;
+        Ok(None)
+    }
+
     fn show_window(
         &self,
         tab: &str,
@@ -195,6 +213,7 @@ impl Scene {
             presses: 0,
             visits: 0,
             handoff: None,
+            reused: false,
         }));
         let (page, meter) = (Arc::clone(&account), Arc::clone(&account));
         *lock(&state.resets().stand_in) = Some(StandIn {
@@ -1128,6 +1147,28 @@ async fn only_the_person_can_open_a_reset_sign_in_and_only_in_this_profile() {
         assert_eq!(lock(&scene.account).handoff.take().unwrap(), expected);
         assert_eq!(scene.presses(), 0);
     }
+}
+
+// [queue.next] [limit.claim]
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_for_a_reset_never_closes_a_reused_tab() {
+    let scene = Scene::new(9_900).await;
+    scene.change(|account| account.profile = "default");
+    scene.pass().await;
+    scene.change(|account| {
+        account.handoff = Some(Vec::new());
+        account.reused = true;
+    });
+    let need = needs::read(&scene.state).remove(0);
+    assert!(
+        needs::answer(&scene.state, need.id, need.seen, Given::One("open".into()))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        lock(&scene.account).handoff.take().unwrap(),
+        [format!("open claude:work {USAGE_PAGE}")]
+    );
 }
 
 // [queue.next] [limit.claim]

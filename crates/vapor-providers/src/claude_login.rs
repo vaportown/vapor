@@ -626,6 +626,9 @@ pub fn drive<T: BrowserTransport + ?Sized, P: LoginProcess + ?Sized>(
             PageState::Authorize { enabled } => {
                 known = true;
                 if !window.shown {
+                    window
+                        .verify(deadline)
+                        .map_err(|_| Failure::new(NOT_SHOWN))?;
                     client
                         .show_window(
                             &tab,
@@ -947,6 +950,18 @@ mod tests {
         }
         fn close_tab(&self, _: &str) {
             self.closed.set(self.closed.get() + 1);
+        }
+        fn present_sign_in(
+            &self,
+            tab: &str,
+            _: &str,
+            message: &str,
+            _: bool,
+            by: Instant,
+        ) -> Result<Option<String>, crate::browser::SignInError> {
+            self.handoff.get()?;
+            self.show_window(tab, true, Some(message), by).unwrap();
+            Ok(None)
         }
         fn sign_in_state(
             &self,
@@ -1308,6 +1323,37 @@ mod tests {
             assert_eq!(browser.clicks.get(), 0);
             assert_eq!(browser.closed.get(), usize::from(state == Cancelled));
             assert_eq!(browser.shown.borrow().len(), 1 + browser.closed.get());
+        }
+    }
+
+    // [queue.changed] The same number can name someone else's tab before the first handoff.
+    #[test]
+    fn a_sign_in_never_closes_or_authorizes_a_tab_reused_before_presentation() {
+        use crate::browser::SignInError::{Gone, Unavailable};
+        for page in [
+            PageObservation {
+                origin: AUTHORIZE_ORIGIN.into(),
+                path: "/verify".into(),
+                is_challenge_page: true,
+                ..Default::default()
+            },
+            authorize(EMAIL, false),
+        ] {
+            for error in [Gone, Unavailable] {
+                let browser = MockBrowser::new(vec![page.clone()]);
+                browser.handoff.set(Err(error));
+                let mut login = MockLogin {
+                    browser: &browser,
+                    exits_after_click: true,
+                };
+                let result = drive(&browser, &mut login, URL, &who(PERSON), &mut |_| {
+                    panic!("not our window")
+                });
+                assert!(result.is_err());
+                assert_eq!(browser.closed.get(), 0);
+                assert!(browser.shown.borrow().is_empty());
+                assert_eq!(browser.clicks.get(), 0);
+            }
         }
     }
 

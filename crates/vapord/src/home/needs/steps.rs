@@ -13,14 +13,12 @@ use crate::resets::sign_in;
 use crate::slot_switch;
 use crate::state::{DaemonState, Raised};
 use std::collections::BTreeMap;
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use vapor_notify::Need as Asks;
 use vapor_proto::home::{Answer, Given, HomeReply, LoginAct};
 use vapor_proto::{AccountId, ProviderKind, TaskRecord};
 use vapor_providers::browser::SignInProgress;
+use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_store::notifications::NotificationRow;
 
 /// Opens the window where the step waits.
@@ -31,10 +29,14 @@ const CANCEL: &str = "cancel_sign_in";
 
 const AWAY: &str = "Vapor Browser didn't come forward. Go to its window, or open the session.";
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Only the worker that opened the page can show or close it. The queue
 /// sends requests to that worker without receiving a URL or a tab ID.
 #[derive(Default)]
-pub(crate) struct SignIns(Mutex<BTreeMap<String, Arc<Window>>>);
+pub(crate) struct SignIns(Mutex<BTreeMap<String, Arc<Mutex<Attempt>>>>);
 
 impl std::fmt::Debug for SignIns {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,8 +48,8 @@ struct Window {
     attempt: String,
     message: String,
     until: u64,
-    again: AtomicBool,
-    cancel: AtomicBool,
+    again: bool,
+    cancel: bool,
 }
 
 impl Window {
@@ -56,31 +58,64 @@ impl Window {
     }
 }
 
-fn window(state: &DaemonState, key: &str) -> Option<Arc<Window>> {
-    state
-        .home_signal()
-        .sign_ins
-        .0
-        .lock()
-        .unwrap()
-        .get(key)
-        .cloned()
+#[derive(Default)]
+struct Attempt {
+    window: Option<Window>,
+    forgotten: bool,
 }
 
-/// One attempt, including redirects and the wait for the client's callback.
-pub(crate) struct SignIn<'a> {
-    state: &'a DaemonState,
+fn attempt(state: &DaemonState, key: &str) -> Option<Arc<Mutex<Attempt>>> {
+    lock(&state.home_signal().sign_ins.0).get(key).cloned()
+}
+
+fn with_window<R>(
+    state: &DaemonState,
+    key: &str,
+    use_window: impl FnOnce(&mut Window) -> R,
+) -> Option<R> {
+    let active = attempt(state, key)?;
+    lock(&active).window.as_mut().map(use_window)
+}
+
+/// One worker per request from before the first browser call through
+/// confirmation by the client. Only a waiting page offers actions.
+pub(crate) struct SignIn {
+    state: DaemonState,
     key: String,
-    waiting: OnceLock<Arc<Window>>,
+    active: Arc<Mutex<Attempt>>,
 }
 
-impl<'a> SignIn<'a> {
-    pub(crate) fn new(state: &'a DaemonState, key: String) -> Self {
-        Self {
-            state,
+impl SignIn {
+    pub(crate) fn begin(state: &DaemonState, key: String) -> Option<Arc<Self>> {
+        let mut sign_ins = lock(&state.home_signal().sign_ins.0);
+        let std::collections::btree_map::Entry::Vacant(slot) = sign_ins.entry(key.clone()) else {
+            return None;
+        };
+        let active = slot.insert(Default::default()).clone();
+        Some(Arc::new(Self {
+            state: state.clone(),
             key,
-            waiting: OnceLock::new(),
+            active,
+        }))
+    }
+
+    pub(crate) fn running(state: &DaemonState, key: &str) -> bool {
+        attempt(state, key).is_some()
+    }
+
+    /// Order removal against both the first prompt and the final write.
+    /// A late callback cannot recreate a forgotten login's notification.
+    pub(crate) fn forget(state: &DaemonState, key: &str) {
+        if let Some(active) = attempt(state, key) {
+            let mut active = lock(&active);
+            active.forgotten = true;
+            active.window = None;
         }
+    }
+
+    pub(crate) fn if_current<R>(&self, write: impl FnOnce() -> R) -> Option<R> {
+        let active = lock(&self.active);
+        (!active.forgotten).then(write)
     }
 
     pub(crate) fn has_request(state: &DaemonState, key: &str) -> bool {
@@ -90,74 +125,56 @@ impl<'a> SignIn<'a> {
         })
     }
 
-    /// Reuse the saved request, or create one that works after a restart.
-    /// Only a live worker can promise to reopen the page.
     pub(crate) fn show(&self, page: SignInProgress, missing: impl FnOnce()) {
-        let active = self.waiting.get_or_init(|| {
-            Arc::new(Window {
-                attempt: crate::rex_link::random(),
-                message: page.message,
-                until: DaemonState::now_secs().saturating_add(page.remaining.as_secs()),
-                again: AtomicBool::new(false),
-                cancel: AtomicBool::new(false),
-            })
+        let mut active = lock(&self.active);
+        if active.forgotten {
+            return;
+        }
+        active.window.get_or_insert_with(|| Window {
+            attempt: crate::rex_link::random(),
+            message: page.message,
+            until: DaemonState::now_secs().saturating_add(page.remaining.as_secs()),
+            again: false,
+            cancel: false,
         });
-        self.state
-            .home_signal()
-            .sign_ins
-            .0
-            .lock()
-            .unwrap()
-            .insert(self.key.clone(), active.clone());
-        if !Self::has_request(self.state, &self.key) {
+        if !Self::has_request(&self.state, &self.key) {
             missing();
         }
-        crate::home::touch(self.state);
+        drop(active);
+        crate::home::touch(&self.state);
+    }
+
+    pub(crate) fn closed(&self) {
+        if lock(&self.active).window.take().is_some() {
+            crate::home::touch(&self.state);
+        }
     }
 
     pub(crate) fn again(&self) -> bool {
-        self.waiting.get().is_some_and(|w| {
-            !w.cancel.load(Ordering::Relaxed) && w.again.swap(false, Ordering::Relaxed)
-        })
+        lock(&self.active)
+            .window
+            .as_mut()
+            .is_some_and(|w| !w.cancel && std::mem::take(&mut w.again))
     }
 
     pub(crate) fn reopen(state: &DaemonState, key: &str) -> bool {
-        if let Some(active) = window(state, key)
-            && !active.cancel.load(Ordering::Relaxed)
-        {
-            active.again.store(true, Ordering::Relaxed);
-            return true;
-        }
-        false
-    }
-
-    pub(crate) fn cancel(state: &DaemonState, key: &str) {
-        if let Some(active) = window(state, key) {
-            active.cancel.store(true, Ordering::Relaxed);
-        }
+        with_window(state, key, |window| {
+            window.again = !window.cancel;
+            window.again
+        })
+        .unwrap_or(false)
     }
 
     pub(crate) fn cancelled(&self) -> bool {
-        self.waiting
-            .get()
-            .is_some_and(|w| w.cancel.load(Ordering::Relaxed))
+        let active = lock(&self.active);
+        active.forgotten || active.window.as_ref().is_some_and(|w| w.cancel)
     }
 }
 
-impl Drop for SignIn<'_> {
+impl Drop for SignIn {
     fn drop(&mut self) {
-        let Some(active) = self.waiting.get() else {
-            return;
-        };
-        let mut windows = self.state.home_signal().sign_ins.0.lock().unwrap();
-        if windows
-            .get(&self.key)
-            .is_some_and(|w| Arc::ptr_eq(w, active))
-        {
-            windows.remove(&self.key);
-            drop(windows);
-            crate::home::touch(self.state);
-        }
+        lock(&self.state.home_signal().sign_ins.0).remove(&self.key);
+        self.closed();
     }
 }
 
@@ -214,13 +231,16 @@ pub(super) fn offer(
     let Some(step) = of(row) else {
         return;
     };
-    if let Some(active) = window(state, &row.key) {
+    if with_window(state, &row.key, |active| {
         need.seen = active.version(row);
         need.text.clone_from(&active.message);
         need.until = Some(active.until);
         need.reply = wire::Reply::One {
             answers: vec![opens(OPEN, "Open browser"), say(CANCEL, "Cancel sign-in")],
         };
+    })
+    .is_some()
+    {
         return;
     }
     let mut answers = match std::mem::replace(&mut need.reply, wire::Reply::Pane) {
@@ -276,19 +296,18 @@ pub(super) async fn start(
     let current = row.life.updated.millis().to_string() == seen;
     let login = |id: &str| AccountId(id.into());
     let step = of(row)?;
-    if let Some(active) = window(state, &row.key) {
-        if active.version(row) != seen
-            || state.allow_subscriptions().is_err()
-            || active.cancel.load(Ordering::Relaxed)
-        {
-            return Some(Err(changed()));
+    if let Some(reply) = with_window(state, &row.key, |active| {
+        if active.version(row) != seen || state.allow_subscriptions().is_err() || active.cancel {
+            return Err(changed());
         }
         match answer.as_str() {
-            OPEN => active.again.store(true, Ordering::Relaxed),
-            CANCEL => active.cancel.store(true, Ordering::Relaxed),
-            _ => return Some(Err(changed())),
+            OPEN => active.again = true,
+            CANCEL => active.cancel = true,
+            _ => return Err(changed()),
         }
-        return Some(Ok(HomeReply::Done));
+        Ok(HomeReply::Done)
+    }) {
+        return Some(reply);
     }
     Some(match (step, answer.as_str()) {
         (Step::Browser(session), OPEN) => raise(state, session, seen).await,

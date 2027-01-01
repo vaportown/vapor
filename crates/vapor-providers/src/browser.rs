@@ -123,6 +123,8 @@ impl SignInWindow {
         focus: bool,
         deadline: Instant,
     ) -> Result<Self, SignInError> {
+        // Browser can restart and reuse the tab number even before the first handoff.
+        client.sign_in_state(tab, profile, None, deadline)?;
         let receipt = client.present_sign_in(tab, profile, message, focus, deadline)?;
         Ok(Self {
             tab: tab.into(),
@@ -175,6 +177,7 @@ pub(crate) struct SignInTab<'a, T: BrowserTransport + ?Sized> {
     tab: &'a str,
     profile: &'a str,
     pub(crate) shown: bool,
+    lost: bool,
     person: Option<SignInWindow>,
     check_at: Instant,
 }
@@ -186,6 +189,7 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
             tab,
             profile,
             shown: false,
+            lost: false,
             person: None,
             check_at: client.now(),
         }
@@ -201,6 +205,18 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
         deadline.min(self.client.now() + CHECK)
     }
 
+    pub(crate) fn verify(&self, deadline: Instant) -> Result<(), SignInError> {
+        if self.lost {
+            return Err(SignInError::Gone);
+        }
+        let by = self.inspect_by(deadline);
+        match &self.person {
+            Some(window) => window.state(self.client, by),
+            None => self.client.sign_in_state(self.tab, self.profile, None, by),
+        }
+        .map(|_| ())
+    }
+
     /// Check for cancellation since the observation. Only an explicit
     /// false means that the page refused the click. If the reply gets
     /// lost, the click may have run and must not be repeated.
@@ -210,11 +226,7 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<bool, &'static str> {
-        if let Some(window) = &self.person {
-            window
-                .state(self.client, self.inspect_by(deadline))
-                .map_err(SignInError::reason)?;
-        }
+        self.verify(deadline).map_err(SignInError::reason)?;
         if cancelled() {
             return Err(SignInError::Cancelled.reason());
         }
@@ -236,7 +248,8 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
             &message,
             false,
             self.inspect_by(deadline),
-        )?;
+        )
+        .inspect_err(|error| self.lost = *error == SignInError::Gone)?;
         self.shown = true;
         self.check_at = self.client.now() + CHECK;
         self.person = Some(window);
@@ -269,12 +282,10 @@ impl<'a, T: BrowserTransport + ?Sized> SignInTab<'a, T> {
 
 impl<T: BrowserTransport + ?Sized> Drop for SignInTab<'_, T> {
     fn drop(&mut self) {
-        if let Some(window) = &self.person
-            && matches!(
-                window.state(self.client, self.client.now() + CHECK),
-                Err(SignInError::Gone | SignInError::Unavailable)
-            )
-        {
+        if matches!(
+            self.verify(self.client.now() + CHECK),
+            Err(SignInError::Gone | SignInError::Unavailable)
+        ) {
             // An unconfirmed tab number is unsafe to hide or close.
             return;
         }
@@ -454,8 +465,11 @@ impl BrowserTransport for HttpBrowserClient {
             return Ok(None);
         }
         let data = &reply["data"];
-        if reply["ok"] != true || data["tabId"] != tab || data["profile"] != profile {
+        if reply["ok"] != true {
             return Err(SignInError::Unavailable);
+        }
+        if data["tabId"] != tab || data["profile"] != profile {
+            return Err(SignInError::Gone);
         }
         match data["presentation"]["mode"].as_str() {
             Some("shown" | "shownWithoutFocus") => {}
@@ -479,8 +493,8 @@ impl BrowserTransport for HttpBrowserClient {
         deadline: Instant,
     ) -> Result<SignInState, SignInError> {
         let Some(receipt) = receipt else {
-            // Older browsers have no handoff receipt. Check that the tab
-            // is open in this login's profile before using it again.
+            // Before handoff, and on older browsers, only the profile
+            // and tab number can identify the page.
             let reply = self.sign_in_rpc(json!({"listTabs":{"profile":profile}}), deadline)?;
             let tabs = reply["data"]
                 .as_array()

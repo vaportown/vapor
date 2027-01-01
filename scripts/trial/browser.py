@@ -51,6 +51,9 @@ class Browser(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         (what, more), = json.loads(self.rfile.read(int(self.headers["Content-Length"]))).items()
+        if what == "listTabs":
+            return self.answer([{"tabId": key, "profile": tab["profile"]} for key, tab in tabs.items()
+                                if tab["profile"] == more["profile"]])
         if what == "openTab":
             tab = f"tab-{next(ids)}"
             tabs[tab] = {"url": more["url"], "profile": more["profile"], "dialogs": []}

@@ -31,6 +31,7 @@ use vapor_store::locks::Mutex as StdMutex;
 use vapor_store::notifications::{Step, Write, fresh_id};
 
 use crate::agy_login::SignInStamp;
+use crate::home::needs::SignIn;
 use crate::state::DaemonState;
 
 /// Key prefix for exclusive-slot sign-in notifications.
@@ -212,13 +213,17 @@ pub(crate) fn switch_now(state: &DaemonState, id: &AccountId) {
             Ok(done) => done.reason.filter(|_| !done.switched),
             Err(error) => Some(format!("Vapor couldn't save the switch: {error}.")),
         };
-        if let (Some(reason), Some(login)) = (reason, state.account(&id).await) {
+        let ledger = state.ledger().read().await;
+        if let (Some(reason), Some(login)) = (reason, ledger.get_account(&id))
+            && SignIn::has_request(&state, &notify_key(&id))
+        {
             notify_switch_needed(&state, &id, &login.label, &reason);
         }
     });
 }
 
 pub(crate) fn clear_switch_notification(state: &DaemonState, id: &AccountId) {
+    SignIn::forget(state, &notify_key(id));
     let Ok(db) = state.vapor_store() else {
         return;
     };
@@ -806,6 +811,10 @@ impl DaemonState {
             });
         }
         let browser_profile = ExclusiveSlotMeta::browser_profile_for(&target);
+        // Register under the ledger lock so removal reaches even the first browser call.
+        let Some(sign_in) = SignIn::begin(self, notify_key(target_id)) else {
+            return refused("Another sign-in for this login is running.");
+        };
 
         let target_was_active = slot_meta(&target).state == ExclusiveSlotState::Active;
         let marked_rows = {
@@ -906,6 +915,7 @@ impl DaemonState {
         let profile_for_worker = browser_profile.clone();
         let state_for_cancel = self.clone();
         let login = target.id.clone();
+        let waiting = sign_in.clone();
 
         // Run browser preflight BEFORE signing out the working login. Track whether
         // sign_out already ran so a post-sign-out failure never leaves `previous` marked Active.
@@ -915,7 +925,6 @@ impl DaemonState {
         }
         let switch_outcome = crate::blocking::run(move || {
             let browser = browser_factory();
-            let waiting = crate::home::needs::SignIn::new(&state_for_cancel, notify_key(&login));
             let cancelled = || state_for_cancel.event_log().is_closing() || waiting.cancelled();
             let req = SlotSwitchTarget {
                 browser_profile: &profile_for_worker,
@@ -929,11 +938,14 @@ impl DaemonState {
                 return Err((failure, false));
             }
             // The person may have signed in while the browser was opening.
-            if SignInStamp::read(&home) != stamp {
+            if cancelled() || SignInStamp::read(&home) != stamp {
                 return Ok(Attempt::LoginChanged);
             }
             if let Err(err) = driver.sign_out(&home) {
                 return Err((SwitchFailure::new(err), true));
+            }
+            if cancelled() {
+                return Err((SwitchFailure::new("The sign-in stopped."), true));
             }
             let mut progress = |page| {
                 if interactive {
@@ -961,6 +973,7 @@ impl DaemonState {
         })
         .await
         .map_err(|err| format!("slot switch worker failed: {err}"));
+        sign_in.closed();
 
         let failure_and_signed_out = match switch_outcome {
             Ok(Ok(Attempt::LoginChanged)) => {
@@ -1059,10 +1072,11 @@ impl DaemonState {
             for row in restored {
                 self.emit_event(PoolEvent::AccountUpdated(row));
             }
-            let asked = interactive
-                && crate::home::needs::SignIn::has_request(self, &notify_key(&target.id));
+            let asked = interactive && SignIn::has_request(self, &notify_key(&target.id));
             if !enrollment_changed && (asked || !interactive && failure.sign_in) {
-                notify_switch_needed(self, &target.id, &target.label, &failure.reason);
+                sign_in.if_current(|| {
+                    notify_switch_needed(self, &target.id, &target.label, &failure.reason);
+                });
             }
             return Ok(SwitchSlotResponse {
                 account_id: target.id,

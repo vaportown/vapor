@@ -190,14 +190,14 @@ async fn an_automatic_renewal_that_cannot_start_falls_back_to_the_record() {
     let renew = |on| crate::settings::set(&state, [(RenewSignIns, on)].into(), false);
     renew(false).await.unwrap();
     read().await;
-    assert!(!lock(&state.claude_logins().renewing).contains(&id));
+    assert!(!renewing(&state, &id));
     assert!(!lock(&state.claude_logins().failed).contains_key(&id));
     assert_eq!(records(&state, false).len(), 1);
 
     renew(true).await.unwrap();
     read().await;
     for _ in 0..2_000 {
-        if !lock(&state.claude_logins().renewing).contains(&id) {
+        if !renewing(&state, &id) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -214,7 +214,7 @@ async fn an_automatic_renewal_that_cannot_start_falls_back_to_the_record() {
             .contains("Sign in again…")
     );
     read().await;
-    assert!(!lock(&state.claude_logins().renewing).contains(&id));
+    assert!(!renewing(&state, &id));
     assert_eq!(records(&state, false).len(), 1);
 }
 
@@ -328,6 +328,7 @@ struct Browser {
     clicks: Arc<AtomicUsize>,
     shown: Arc<StdMutex<Vec<bool>>>,
     closed: Arc<AtomicUsize>,
+    remove: Option<(DaemonState, AccountId)>,
     /// `down`, `open-error`, or `panic` to fail that way; empty for a working browser.
     mode: &'static str,
 }
@@ -354,6 +355,13 @@ impl BrowserTransport for Browser {
         Ok("tab-1".into())
     }
     fn eval_js(&self, _: &str, expression: &str, _: Instant) -> Result<serde_json::Value, String> {
+        if self.mode == "remove" && self.shown.lock().unwrap().is_empty() {
+            return Ok(
+                json!({"origin":"https://claude.ai","path":"/login","isLoginPage":true})
+                    .to_string()
+                    .into(),
+            );
+        }
         if self.mode == "code" {
             let shows = self.shown.lock().unwrap().len();
             if shows < 2 {
@@ -396,6 +404,11 @@ impl BrowserTransport for Browser {
         _: Instant,
     ) -> Result<(), String> {
         self.shown.lock().unwrap().push(visible);
+        if visible && let Some((state, id)) = &self.remove {
+            tokio::runtime::Handle::current()
+                .block_on(state.remove_account(id, false))
+                .unwrap();
+        }
         Ok(())
     }
 }
@@ -480,6 +493,7 @@ fn browser_with(f: &Fixture, email: &'static str, mode: &'static str) -> Seen {
         shown.clone(),
         closed.clone(),
     );
+    let remove = (mode == "remove").then(|| (f.state.clone(), f.id.clone()));
     let factory: BrowserFactory = Arc::new(move || {
         Box::new(Browser {
             profile: profile.clone(),
@@ -487,10 +501,32 @@ fn browser_with(f: &Fixture, email: &'static str, mode: &'static str) -> Seen {
             clicks: c.clone(),
             shown: s.clone(),
             closed: d.clone(),
+            remove: remove.clone(),
             mode,
         })
     });
     (factory, clicks, shown, closed)
+}
+
+// [queue.changed] The first browser request is in flight when the person removes the login.
+#[tokio::test]
+#[ignore = "after the timed run: starts mock Claude and browser scripts (scripts/long-tests.sh)"]
+async fn removing_a_login_before_its_first_prompt_cancels_the_renewal() {
+    let f = fixture().await;
+    let (browser, clicks, shown, closed) = browser_with(&f, EMAIL, "remove");
+    let guard = begin(&f.state, &f.id).unwrap();
+    let response = f
+        .state
+        .renew_with(&f.id, true, guard, f.bin.clone(), browser)
+        .await
+        .unwrap();
+    assert!(!response.renewed);
+    assert!(f.state.account(&f.id).await.is_none());
+    assert_eq!(*shown.lock().unwrap(), [true, false]);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert_eq!(clicks.load(Ordering::SeqCst), 0);
+    assert!(records(&f.state, false).is_empty());
+    assert!(!renewing(&f.state, &f.id));
 }
 
 // [queue.next] [queue.changed] [queue.answer-once]
@@ -842,9 +878,7 @@ async fn the_renew_action_starts_a_renewal() {
     .await;
     assert_eq!(answer.status(), axum::http::StatusCode::OK);
     for _ in 0..2_000 {
-        if lock(&state.claude_logins().failed).contains_key(&id)
-            && !lock(&state.claude_logins().renewing).contains(&id)
-        {
+        if lock(&state.claude_logins().failed).contains_key(&id) && !renewing(&state, &id) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -867,7 +901,7 @@ async fn the_renew_action_starts_a_renewal() {
     )
     .await;
     assert_eq!(replay.status(), axum::http::StatusCode::OK);
-    assert!(!lock(&state.claude_logins().renewing).contains(&id));
+    assert!(!renewing(&state, &id));
     tokio::task::yield_now().await;
     assert!(!lock(&state.claude_logins().failed).contains_key(&id));
 }
