@@ -1307,6 +1307,9 @@ fn a_terminal_of_24_rows_shows_the_whole_list() {
         for words in [
             "vapor shepherd reclaim --dry-run",
             "Default effort",
+            "Scale missions",
+            "Use spare weekly quota",
+            "local Ollama",
             "GitHub PRs every 2h.",
             "Removes merged worktrees after 7 days.",
             "Money,",
@@ -1417,7 +1420,7 @@ fn the_list_opens_with_the_first_login_whoever_sees_it_first() {
 // [settings.first-run]
 #[test]
 fn somebody_who_types_finds_the_list_as_one_row() {
-    for (cols, rows) in [(40, 50), (80, 30), (156, 50)] {
+    for (cols, rows) in [(40, 50), (40, 60), (80, 30), (156, 50)] {
         let mut screen = Screen::new(parts(), None, None);
         screen.clock(sample::NOW, 3_600);
         screen.resize(cols, rows);
@@ -1439,6 +1442,14 @@ fn somebody_who_types_finds_the_list_as_one_row() {
             });
             assert!(further.count() < 50, "the row is out of reach");
             assert_eq!(press(&mut screen, Code::Enter, ms + 1_000), []);
+            if (cols, rows) == (40, 50) {
+                // The new choice puts the button below the fold here.
+                // The first Enter brings its terms into view without saving.
+                let top = text(&mut screen);
+                assert!(top.contains("Default effort") && !top.contains("Keep these"));
+                assert!(top.lines().last().unwrap().contains("review"));
+                assert_eq!(press(&mut screen, Code::Enter, ms + 1_050), []);
+            }
             assert_eq!(
                 view(&mut screen).1,
                 "Keep these",

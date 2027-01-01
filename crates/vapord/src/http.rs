@@ -55,6 +55,18 @@ impl<T: serde::de::DeserializeOwned> axum::extract::FromRequest<DaemonState> for
     }
 }
 
+/// [missions.reserve] An extra worker cannot send a plain request on
+/// first launch. Older daemons reject the envelope as a missing lease.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LeaseBody {
+    Extra {
+        spare_task: String,
+        request: AcquireLease,
+    },
+    Ordinary(AcquireLease),
+}
+
 /// Request payload for `POST /v1/leases/acquire`.
 #[derive(Debug, Deserialize)]
 struct AcquireLease {
@@ -899,13 +911,37 @@ struct LeaseCaller(bool);
 async fn acquire_lease(
     State(state): State<DaemonState>,
     axum::Extension(LeaseCaller(local)): axum::Extension<LeaseCaller>,
-    Json(ask): Json<AcquireLease>,
+    Json(body): Json<LeaseBody>,
 ) -> Result<Json<Option<Lease>>, (StatusCode, String)> {
+    use crate::state::LeaseSource;
+    let ask = match body {
+        LeaseBody::Extra {
+            spare_task,
+            request,
+        } => {
+            if !local || request.at_limit || request.use_reserve || !request.agy_profiles {
+                return Ok(Json(None));
+            }
+            return state
+                .acquire_by(
+                    request.lease,
+                    LeaseSource::Extra(&spare_task),
+                    false,
+                    false,
+                    request.at_work,
+                    true,
+                )
+                .await
+                .map(Json)
+                .map_err(registration_error);
+        }
+        LeaseBody::Ordinary(ask) => ask,
+    };
     let lease = if !ask.agy_profiles {
         state
             .acquire_by(
                 ask.lease,
-                local,
+                LeaseSource::Ordinary { local },
                 !ask.at_limit && ask.use_reserve,
                 ask.at_limit,
                 ask.at_work.filter(|_| local && !ask.at_limit),
@@ -1516,6 +1552,45 @@ fn internal_error(err: io::Error) -> (StatusCode, String) {
 mod tests {
     use super::*;
     use vapor_proto::ProviderKind;
+
+    // [missions.reserve] Preserve ordinary lease requests, including old
+    // wrappers, and keep the optional start distinct on both versions.
+    #[test]
+    fn a_pending_mission_lease_requires_the_new_service() {
+        use vapor_proto::{HostId, ModelTier, SessionId};
+        let request = AcquireLeaseRequest {
+            session_id: SessionId("s-local".into()),
+            host_id: HostId("h-local".into()),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            exclude_accounts: vec![],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        };
+        let old = serde_json::to_value(&request).unwrap();
+        let LeaseBody::Ordinary(ordinary) = serde_json::from_value(old.clone()).unwrap() else {
+            panic!("ordinary lease")
+        };
+        assert_eq!(ordinary.lease, request);
+        assert!(!ordinary.agy_profiles);
+        let mut body = serde_json::json!({"spare_task":"one","request":old});
+        body["request"]["agy_profiles"] = true.into();
+        assert!(serde_json::from_value::<AcquireLease>(body.clone()).is_err());
+        let LeaseBody::Extra {
+            spare_task,
+            request: extra,
+        } = serde_json::from_value(body.clone()).unwrap()
+        else {
+            panic!("pinned lease")
+        };
+        assert_eq!(spare_task, "one");
+        assert!(extra.agy_profiles);
+        assert_eq!(extra.lease, request);
+        body["request"]["provider"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<LeaseBody>(body).is_err());
+    }
 
     // Regression: only the newer routes turned pages away.
     #[tokio::test]

@@ -1084,6 +1084,9 @@ fn list_rows(missions: &[MissionCheckIn], summary: bool, now: Secs, offset: i32)
         let title = vapor_home::view::cut(&m.title, widest);
         let state = list_state(m, now, offset);
         let mut line = format!("{:<10}  {title:<widest$}  {state}", m.id);
+        if !summary && m.summary.scalable.is_some_and(|s| s.current(now)) {
+            line.push_str("  scalable");
+        }
         if !summary && m.summary.incomplete {
             return format!("{line}  History incomplete. Check the log.");
         }
@@ -1414,7 +1417,10 @@ fn show(shown: &Shown, now: Secs, offset: i32) -> String {
     if !shown.summary.status_first && !mission.status_line.is_empty() {
         lines.push(markdown::report(&mission.status_line));
     }
-    lines.extend(vapor_home::missions::progress_lines(&shown.summary, now));
+    lines.extend(vapor_home::missions::progress_lines(
+        &check_in(shown).summary,
+        now,
+    ));
     if !shown.findings.is_empty() {
         lines.extend([String::new(), "Findings".into()]);
         let mut items: Vec<_> = shown.findings.iter().collect();

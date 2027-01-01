@@ -460,7 +460,11 @@ impl Work<'_> {
         for worker in &mut self.step.manager.workers {
             let session = worker.observed_session().and_then(|id| sessions.get(id));
             let runs = session.is_some_and(|s| !matches!(s.doing, Doing::Closed(_)));
-            if matches!(worker.stage, Stage::Opening { asked: false, .. }) && !runs {
+            // An optional opening must settle under this key, never queue.
+            if matches!(worker.stage, Stage::Opening { asked: false, .. })
+                && !runs
+                && !self.view.manager.optional_start(worker)
+            {
                 worker.stage = Stage::Queued;
                 worker.panes = worker.panes.saturating_sub(1);
             }

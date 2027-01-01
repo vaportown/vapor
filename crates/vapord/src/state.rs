@@ -231,6 +231,13 @@ impl FocusSelection {
     }
 }
 
+/// A local mission worker can identify its task before it has a lease
+/// and therefore before the normal wrapper registration exists.
+pub(crate) enum LeaseSource<'a> {
+    Ordinary { local: bool },
+    Extra(&'a str),
+}
+
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
 #[derive(Clone)]
 pub struct DaemonState {
@@ -3746,7 +3753,7 @@ impl DaemonState {
                 }
                 crate::agy_login::assign_meter(check.as_ref(), ledger, &mut updated);
                 for crate::probe::Observation {
-                    account,
+                    mut account,
                     identity,
                     subscription,
                     codex_plan,
@@ -3754,6 +3761,7 @@ impl DaemonState {
                     renewed,
                     login,
                     summary_windows,
+                    codex_included,
                     payer,
                     banked,
                 } in updated
@@ -3846,7 +3854,9 @@ impl DaemonState {
                         ledger.confirm_account_quota_reset(&account.id);
                     }
                     let mut updated = (update_claude_readiness || private_sign_in || left)
-                        .then(|| ledger.observe_account_readiness(&account.id, account.readiness))
+                        .then(|| {
+                            ledger.observe_account_readiness(&account.id, account.readiness.clone())
+                        })
                         .flatten();
                     let several = ledger
                         .accounts()
@@ -3874,11 +3884,20 @@ impl DaemonState {
                         self.usage_notes().bank(&account.id, banked);
                     }
                     let fresh = account.usage.is_some();
-                    if let Some(mut usage) = account.usage {
-                        if account.provider == ProviderKind::Claude {
-                            let offer = self.usage_notes().offer(&account.id, now);
-                            usage.earned_reset_available = offer.is_some();
-                        }
+                    if account.provider == ProviderKind::Claude
+                        && let Some(usage) = &mut account.usage
+                    {
+                        let offer = self.usage_notes().offer(&account.id, now);
+                        usage.earned_reset_available = offer.is_some();
+                    }
+                    // [missions.reserve] Verify the same reading we put in the ledger.
+                    // A cached profile or paid balance revokes it even with identical usage.
+                    self.usage_notes().note_mission_meter(
+                        &account,
+                        native_reading && (!native || codex_included),
+                        summary_windows,
+                    );
+                    if let Some(usage) = account.usage {
                         // A cached reading can predate the stored one, so a fall in use
                         // between them is no reset. Time a reset by this probe: a
                         // reading can carry an older clock forward.
@@ -4710,8 +4729,15 @@ impl DaemonState {
         use_reserve: bool,
         at_work: Option<u32>,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, use_reserve, false, at_work, true)
-            .await
+        self.acquire_by(
+            req,
+            LeaseSource::Ordinary { local },
+            use_reserve,
+            false,
+            at_work,
+            true,
+        )
+        .await
     }
 
     /// For a session that opens again while no login of its client has room.
@@ -4720,31 +4746,73 @@ impl DaemonState {
         req: AcquireLeaseRequest,
         local: bool,
     ) -> io::Result<Option<Lease>> {
-        self.acquire_by(req, local, false, true, None, true).await
+        self.acquire_by(
+            req,
+            LeaseSource::Ordinary { local },
+            false,
+            true,
+            None,
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn acquire_by(
         &self,
         mut req: AcquireLeaseRequest,
-        local: bool,
+        source: LeaseSource<'_>,
         use_reserve: bool,
         at_limit: bool,
         at_work: Option<u32>,
         agy_profiles: bool,
     ) -> io::Result<Option<Lease>> {
         self.subscription_access()?;
+        let (local, worker) = match source {
+            LeaseSource::Ordinary { local } => (local, None),
+            LeaseSource::Extra(id) => (true, Some(id)),
+        };
         if local {
             let mut asks = req.clone();
             asks.allow_cross_provider &= !self.usage_notes().same_client();
             self.probe_before_lease(&asks).await;
         }
         let switching = crate::settings::is_on(self, vapor_proto::settings::Setting::SwitchLogins);
-        let closed = crate::missions::closed_to(self, &req.session_id).await;
-        req.exclude_accounts.extend(closed);
+        use crate::missions::WorkerLogins;
+        let extra =
+            match crate::missions::closed_to(self, &req.session_id, worker, Self::now_secs()).await
+            {
+                WorkerLogins::Except(closed) => {
+                    req.exclude_accounts.extend(closed);
+                    None
+                }
+                WorkerLogins::One(pass, usage) if !at_limit && !use_reserve => Some((pass, usage)),
+                _ => return Ok(None),
+            };
         let resting = self.resting();
         let (lease, lifted) = {
             let mut ledger = self.inner.ledger.write().await;
             let now = Self::now_secs();
+            // [missions.reserve] The account can change during the probe.
+            // Apply the pin under the lease lock, including newly added logins.
+            if let Some((pass, usage)) = extra {
+                let Some(account) = ledger.get_account(&pass.login) else {
+                    return Ok(None);
+                };
+                let Some(windows) = self.usage_notes().mission_meter(account) else {
+                    return Ok(None);
+                };
+                if req.provider != account.provider || !pass.fits(account, &usage, windows, now) {
+                    return Ok(None);
+                }
+                req.allow_cross_provider = false;
+                req.allow_model_fallback = false;
+                req.exclude_accounts.extend(
+                    ledger
+                        .accounts()
+                        .filter(|row| row.id != pass.login)
+                        .map(|row| row.id.clone()),
+                );
+            }
             // The policy can change during the probe or while waiting for the pool.
             // Renewal and release of a running session have their own paths.
             self.subscription_access()?;
