@@ -27,6 +27,8 @@ use vapor_proto::home::{
 };
 
 mod activity;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 mod detail;
 mod feed;
 mod grids;

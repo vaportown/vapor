@@ -1,0 +1,54 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// Shared desktop presentation. Hosts measure glyphs in their system face and
+/// report window width in logical points. Density changes spacing alone.
+namespace vaporpolicy
+
+priv fn size(points: u16, zoom: u16) -> u16 {
+    ((points.to_u32() * zoom.to_u32() + 50u32) / 100u32).to_u16()
+}
+
+@export("vapor_style_v1")
+pub fn style(width: u32, zoom: u16, compact: u8, mut sizes: [u16]) -> u8 {
+    if zoom < 100 || zoom > 200 || compact > 1 || sizes.len() != 8 { return 0 }
+    sizes[0] = size(21, zoom)
+    sizes[1] = size(15, zoom)
+    sizes[2] = size(14, zoom)
+    sizes[3] = size(12, zoom)
+    sizes[4] = size(13, zoom)
+    sizes[5] = if compact == 1 { 4 } else { 9 }
+    sizes[6] = if width >= size(780, zoom).to_u32() { size(315, zoom) } else { 0 }
+    sizes[7] = if compact == 1 { size(30, zoom) } else { size(42, zoom) }
+    1
+}
+
+/// Edit only the UTF-8 bytes both sides agreed to. ui.doc normally snaps a
+/// range touching a grapheme. A remote editor must get a refusal instead.
+priv fn splice(move source: str, selection: ui.doc.Selection, move insert: str) -> Option<str> {
+    if selection.end() > source.len ||
+        ui.doc.boundary(source, selection.anchor, .Before) != selection.anchor ||
+        ui.doc.boundary(source, selection.caret, .Before) != selection.caret { return .None }
+    let doc = ui.doc.Document.new(move source, ui.doc.HistoryLimit { edits: 0, bytes: 0 })
+    let .Some(_) = doc.apply(0, .Replace { selection, text: move insert }) else { return .None }
+    .Some(doc.to_str())
+}
+
+/// Home owns the undo log, including provenance. No edit handle crosses frames.
+/// Return zero on refusal, otherwise the committed byte count plus one.
+@export("vapor_edit_v1")
+pub fn edit(source: [u8], anchor: u64, caret: u64, insert: [u8], mut out: [u8]) -> u64 {
+    let old = std.text.from_utf8_slice(source) ?? ""
+    let part = std.text.from_utf8_slice(insert) ?? ""
+    if old.len != source.len() || part.len != insert.len() { return 0 }
+    let selection = ui.doc.Selection { anchor, caret }
+    let .Some(value) = splice(move old, selection, move part) else { return 0 }
+    if out.len() != value.len { return 0 }
+    let bytes = std.bytes.of_str(value)
+    let i = 0u64
+    while i < bytes.len() {
+        out[i] = bytes[i]
+        i += 1
+    }
+    value.len + 1
+}

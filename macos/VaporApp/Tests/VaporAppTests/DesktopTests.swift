@@ -459,6 +459,13 @@ final class DesktopTests: XCTestCase {
             XCTAssertNil(item.target)
             XCTAssertEqual(item.keyEquivalentModifierMask, item.title == "Redo" ? [.command, .shift] : .command)
         }
+        let view = try XCTUnwrap(menus.main.item(withTitle: "View")?.submenu)
+        let find = try XCTUnwrap(view.item(withTitle: "Find Sessions…"))
+        XCTAssertNil(find.target)
+        XCTAssertEqual(find.keyEquivalent, "f")
+        XCTAssertEqual(find.action, #selector(DesktopView.findSessions(_:)))
+        let reset = try XCTUnwrap(view.item(withTitle: "Actual Size"))
+        XCTAssertEqual(reset.keyEquivalentModifierMask, [.command, .option])
         let reopen = try XCTUnwrap(menus.window.item(withTitle: "Show Vapor"))
         XCTAssertTrue(reopen.target === delegate)
         XCTAssertEqual(reopen.action, #selector(VaporAppDelegate.showVaporWindow(_:)))
@@ -696,6 +703,93 @@ final class DesktopTests: XCTestCase {
         }
         XCTAssertEqual(pasteboard.string(forType: .string), copied)
         XCTAssertNil(pasteboard.string(forType: .html), "An editor would paste the older text")
+    }
+
+    // [screen.select] [screen.guard] One Home, one pasteboard and two presentations.
+    func testOneNativeDraftFollowsTheRealScreen() throws {
+        guard !(ProcessInfo.processInfo.environment["VAPOR_MAC_TEST_NATIVE_TERMINAL"] ?? "").isEmpty else {
+            return
+        }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let program = folder.appendingPathComponent("program")
+        let source = #"""
+        #!/bin/sh
+        set -eu
+        cd "$(dirname "$0")"
+        export HOME="$PWD" VAPOR_HOME_TEST_ROLE=busy VAPOR_HOME_TEST_SAVED="$PWD/saved"
+        exec "$VAPOR_MAC_TEST_NATIVE_TERMINAL" --exact the_program_in_the_terminal --nocapture
+        """#
+        try Data(source.utf8).write(to: program)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: program.path)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let compact = hiddenWindow()
+        let client = DaemonClient(endpoint: .tcp(host: "127.0.0.1", port: 1), tokenProvider: { nil },
+                                  vaporBinaryProvider: { program.path }, openRexHandler: { false })
+        let owner = VaporPopoverController(daemonClient: client, defaults: defaults)
+        defer { owner.teardownTerminalNow(waitForExit: true) }
+        let host = VaporPresentation(screen: owner, presentPopover: { panel in
+            compact.contentView = panel.contentViewController?.view
+        }, presentWindow: { window in XCTAssertFalse(window.isVisible) })
+        defer { host.close() }
+        host.showPopover()
+        let engine = try XCTUnwrap(owner.engine)
+        let pid = try XCTUnwrap(owner.pty?.pid)
+        let desktop = owner.desktopView
+        let model = desktop.model
+        desktop.editor.pasteSource = pasteboard
+        func wait(_ reason: String, until condition: () -> Bool) throws {
+            let deadline = Date().addingTimeInterval(8)
+            while !condition(), Date() < deadline {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            }
+            _ = try XCTUnwrap(condition() ? true : nil, reason)
+        }
+        try wait("Home did not open") { model.packet?.overview?.draft.editable == true }
+        XCTAssertFalse(desktop.isHidden)
+        XCTAssertTrue(owner.terminalView.isHidden)
+        host.showWindow()
+        // No test window becomes key on the developer's desktop. Report the simulated focus
+        // separately from the native controls under test.
+        model.request(["op": "visible", "active": true])
+        let phrase = "draft 123 👩🏽‍💻\ncafé 更新"
+        pasteboard.setString(phrase, forType: .string)
+        desktop.editor.paste(nil)
+        try wait("paste") { model.packet?.overview?.draft.text == phrase }
+        desktop.editor.undo(nil)
+        try wait("undo") { model.packet?.overview?.draft.text == "" && desktop.editor.string.isEmpty }
+        desktop.editor.redo(nil)
+        try wait("redo") { model.packet?.overview?.draft.text == phrase && desktop.editor.string == phrase }
+        desktop.search.stringValue = "flaky"
+        desktop.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: desktop.search))
+        try wait("find") { model.packet?.overview?.query == "flaky" }
+        let title = "Fix the flaky upload test"
+        let session = try XCTUnwrap(model.packet?.overview?.rows.first(where: { $0.title == title }))
+        let index = try XCTUnwrap(model.packet?.overview?.rows.firstIndex(of: session))
+        desktop.table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        try wait("read") { model.packet?.overview?.selected == session.id }
+        XCTAssertTrue(desktop.reader.string.hasPrefix(title))
+        let selection = NSRange(location: 0, length: title.utf16.count)
+        desktop.reader.setSelectedRange(selection)
+        desktop.setZoom(130)
+        try wait("zoom") { (model.packet?.overview?.style[1] ?? 0) > 15 }
+        XCTAssertEqual(desktop.reader.selectedRange(), selection)
+        let emoji = (phrase as NSString).range(of: "👩🏽‍💻")
+        desktop.editor.setSelectedRange(emoji)
+        desktop.review()
+        try wait("return to terminal") { desktop.isHidden && !owner.terminalView.isHidden }
+        awaitText("draft 123", in: engine)
+        desktop.showOverview()
+        try wait("return to overview") { model.packet?.overview?.draft.text == phrase }
+        XCTAssertEqual(desktop.editor.selectedRange(), emoji)
+        XCTAssertEqual(owner.pty?.pid, pid)
+        XCTAssertTrue(owner.engine === engine)
     }
 
     // [screen.select] The real screen gets the drag and puts the words on the pasteboard.

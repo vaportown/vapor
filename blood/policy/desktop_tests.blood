@@ -1,0 +1,29 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "replace a reversed selection without splitting emoji or an accent" {
+    let joined = "a👩🏽‍💻éb"
+    let reversed = ui.doc.Selection { anchor: 16, caret: 1 }
+    assert splice(joined.clone(), reversed, "café\n更新") == .Some("acafé\n更新éb")
+    assert splice(joined.clone(), reversed, "") == .Some("aéb")
+    assert splice(joined.clone(), ui.doc.Selection { anchor: 5, caret: 16 }, "") == .None
+    assert splice(joined.clone(), ui.doc.Selection { anchor: 16, caret: 17 }, "bad") == .None
+    assert splice(move joined, ui.doc.Selection { anchor: 200, caret: 200 }, "bad") == .None
+}
+
+test "density preserves text size and zoom protects the reader width" {
+    let a: Vec<u16> = [0,0,0,0,0,0,0,0]
+    let b: Vec<u16> = [0,0,0,0,0,0,0,0]
+    assert style(780, 100, 0, mut a[..]) == 1
+    assert style(780, 100, 1, mut b[..]) == 1
+    assert a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] && a[4] == b[4]
+    assert a[5] > b[5] && a[7] > b[7] && a[6] == 315
+    assert style(1164, 200, 0, mut a[..]) == 1
+    assert a[6] == 0 && a[1] == 30 && a[3] == 24
+    assert style(1560, 200, 0, mut a[..]) == 1
+    assert a[6] == 630
+    assert style(780, 99, 0, mut a[..]) == 0
+    assert style(780, 100, 0, mut a[0..7]) == 0
+}

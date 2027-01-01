@@ -714,6 +714,28 @@ pub enum From {
 
 /// One part of the screen.
 pub trait Part {
+    /// Names before fitting them to terminal cells, in this part's display order.
+    #[cfg(feature = "desktop")]
+    fn desktop_sessions<'a>(&'a self, _home: &'a Home) -> Vec<&'a Session> {
+        Vec::new()
+    }
+
+    /// Only the new-session field can lend its draft to the overview.
+    #[cfg(feature = "desktop")]
+    fn desktop_prompt(&self) -> Option<&Field> {
+        None
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_choice(&self, _home: &Home) -> (String, String) {
+        Default::default()
+    }
+
+    #[cfg(feature = "desktop")]
+    fn desktop_edit(&mut self, _edit: &mut dyn FnMut(&mut Field) -> bool, _home: &Home) -> bool {
+        false
+    }
+
     /// The rows to draw, or none when there is nothing to say. Runs for each frame, so it
     /// must be quick and must not change anything.
     fn lines(&self, home: &Home, cx: &Cx) -> Vec<Line>;

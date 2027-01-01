@@ -20,6 +20,16 @@ On an Apple silicon Mac with Rust and Xcode Command Line Tools, build the app an
 bash scripts/build-mac-app.sh
 ```
 
+That command builds the terminal view with the Rust toolchain. To add the native overview, put Blood 0.0.29 on your path, fetch the locked packages, and enable the desktop feature.
+
+```sh
+(cd blood/policy && blood pkg fetch)
+VAPOR_BLOOD_DESKTOP=1 bash scripts/build-mac-app.sh
+./target/Vapor.app/Contents/Helpers/vapor desktop --protocol
+```
+
+A result of `1` means the runtime can show the overview. A result of `0` means the window uses the terminal view. An older runtime can still open that view.
+
 Open the app from Applications. If Vapor can’t find Rex, choose **Install Rex** to download it from Superlogical. Vapor verifies the disk image and the app before copying it to Applications. Choose **Later** to open the Vapor screen without installing Rex. Vapor remembers that choice until you quit. From the screen, set up the service, choose a client, sign in or use a login on this Mac, and start a session.
 
 For development, pass `--app-only` to use a separate CLI from your path or `~/.local/bin`. To override the bundled CLI for one launch, quit any other copy of the app and run
@@ -46,9 +56,15 @@ Option-click the menu bar icon for the small view. Press Command+Return to move 
 
 Command+1 chooses the narrow preset and Command+2 the wide one. Drag a window edge for another size. Command+W closes the screen and leaves Vapor running. Press Command+0 in Vapor to bring the window back. Command+Q quits Vapor.
 
+## Read and edit in the overview
+
+Press Command+F to find a session. Select a result to read its latest messages. Use **View** to return to the summary, change row spacing, or adjust text size. Command+Plus and Command+Minus change the size. Command+Option+0 restores the original size. A narrow window shows one pane at a time. Choose **Sessions** to see the list again.
+
+Press Command+L to focus the new session prompt. Return inserts a line. Choose **Review in terminal** to continue with the same draft and check the destination before you send it. Choose **Terminal** for the full set of controls. To come back, choose **More options** and **Show overview**. If a change cannot be saved, copy the text you want to keep before restoring the saved draft.
+
 Drag over your prompt, or hold Shift and press the arrow keys, to select part of it. Command+A selects all of it. Press Command+C to copy, Command+X to cut, and Command+V to paste over the selection. You can also right-click the prompt or use the **Edit** menu. Pasting multiple lines keeps them in your draft.
 
-Command+Z undoes your last edit, and Command+Shift+Z brings it back. Command+Delete removes the text between the last line break and the cursor. Drag over any other text, such as an answer or a row of a list, to copy it when you let go.
+Command+Z undoes your last edit, and Command+Shift+Z brings it back. Command+Delete removes the text between the last line break and the cursor. In the reader, select text and press Command+C to copy it. In the terminal view, dragging over an answer or a list row copies the text when you let go.
 
 Click an underlined link in an answer or summary to check the full address. In the [reader](prompt-history.md), press Ctrl+P to see the links on screen. Tab moves to the next link. Press Enter to open it, Ctrl+C to copy it, or Esc to go back.
 

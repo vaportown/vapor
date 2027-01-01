@@ -60,6 +60,9 @@ with tempfile.TemporaryDirectory() as tmp:
                                              env={"HOME": str(root), "PATH": "/usr/bin:/bin"})
             assert result.strip() == f"{name} {version}", result
         if "--distribution" in sys.argv:
+            protocol = subprocess.check_output([helpers / "vapor", "desktop", "--protocol"], text=True, timeout=10,
+                                               env={"HOME": str(root), "PATH": "/usr/bin:/bin", "DO_NOT_TRACK": "1"})
+            assert protocol.strip() == "1", "The signed application needs the native Home runtime"
             assert info["SUFeedURL"] == "https://vapor.town/mac/appcast.xml"
             assert info["SUPublicEDKey"] and info["SURequireSignedFeed"] and info["SURequireFeedBundleIdentifier"]
             assert info["SUEnableAutomaticChecks"] and info["SUAutomaticallyUpdate"]

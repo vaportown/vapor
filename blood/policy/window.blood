@@ -1,0 +1,100 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// The two desktop hosts have different widgets. Home sends both of them
+/// the same ordered reader and uses the same control lifetimes.
+namespace vaporpolicy
+
+priv fn target(action: u32, version: u64) -> ui.authority.Target {
+    ui.authority.Target {
+        owner: ui.authority.Owner { key: action.to_u64(), gen: version },
+        window: 1, epoch: version, action,
+    }
+}
+
+/// Picked versions come from the displayed control. Only Home supplies the
+/// current version and live capabilities after checking the connection epoch.
+/// Actions 1 and 2 belong to the frame and editable document respectively.
+/// The terminal may still be reached when the daemon is offline.
+@budget(max_heap_allocs: 0)
+@export("vapor_admit_v1")
+pub fn admit(action: u32, picked: u64, current: u64, caps: u8) -> u8 {
+    if action < 1 || action > 4 || caps > 15 { return 0 }
+    let active = (caps & 1u8) != 0
+    let connected = (caps & 2u8) != 0
+    let editable = (caps & 4u8) != 0
+    let ready = (caps & 8u8) != 0
+    let enabled = active && current != 0 && match action {
+        1 => connected,
+        2 => editable,
+        3 => true,
+        _ => connected && ready,
+    }
+    let pick = ui.authority.Pick {
+        stamp: ui.authority.Stamp { window: 1, rev: picked },
+        target: target(action, picked),
+    }
+    let live = ui.authority.Right { target: target(action, current), enabled }
+    if ui.authority.check_right(pick, .Some(live)) == .Some(pick.target) { 2 } else { 1 }
+}
+
+/// Logical paragraphs. The low byte names a source field, then its font
+/// role and following space in points, then the item's zero-based index.
+priv fn block(field: u64, role: u64, gap: u64, item: u64) -> u64 {
+    field | (role << 8) | (gap << 16) | (item << 24)
+}
+
+@budget(max_heap_allocs: 0)
+@export("vapor_reader_v1")
+pub fn reader(flags: u8, asks: u32, missions: u32, code: [u8], mut out: [u64]) -> u64 {
+    if flags > 31 || out.len() < 10 + 2 * (asks.to_u64() + missions.to_u64() + code.len()) { return 0 }
+    let selected = (flags & 1u8) != 0
+    let online = (flags & 2u8) != 0
+    let empty = (flags & 4u8) != 0
+    let filtered = (flags & 8u8) != 0
+    let usage = (flags & 16u8) != 0
+    let n = 0u64
+    let item = 0u64
+    if selected {
+        out[n] = block(1, 0, 6, 0); n += 1
+        out[n] = block(2, 3, 6, 0); n += 1
+        out[n] = block(3, 4, 12, 0); n += 1
+        out[n] = block(4, 1, 14, 0); n += 1
+        while item < code.len() {
+            if code[item] > 1 { return 0 }
+            out[n] = block(5, 3, 3, item); n += 1
+            out[n] = block(6, if code[item] == 1 { 4u64 } else { 1u64 }, 14, item); n += 1
+            item += 1
+        }
+    } else {
+        out[n] = block(7, 0, 10, 0); n += 1
+        if !online { out[n] = block(8, 2, 8, 0); n += 1 }
+        if empty { out[n] = block(if filtered { 9u64 } else { 10u64 }, 1, 8, 0); n += 1 }
+        if usage {
+            out[n] = block(11, 2, 3, 0); n += 1
+            out[n] = block(12, 1, 12, 0); n += 1
+        }
+        // Long questions cannot push the active mission list off the overview.
+        if missions > 0 {
+            out[n] = block(13, 2, 5, 0); n += 1
+            while item < missions.to_u64() {
+                out[n] = block(14, 1, 1, item); n += 1
+                out[n] = block(15, 3, 6, item); n += 1
+                item += 1
+            }
+        }
+        if asks > 0 {
+            out[n] = block(16, 2, 5, 0); n += 1
+            item = 0
+            while item < asks.to_u64() {
+                out[n] = block(17, 3, 3, item); n += 1
+                out[n] = block(18, 1, 10, item); n += 1
+                item += 1
+            }
+        }
+        if asks == 0 && missions == 0 && !empty {
+            out[n] = block(19, 1, 5, 0); n += 1
+        }
+    }
+    n
+}
