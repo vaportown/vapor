@@ -64,6 +64,10 @@ pub use import::discover_local_accounts;
 use vapor_core::ProviderAdapter;
 use vapor_proto::ProviderKind;
 
+/// Time for one native check during sign-in or initial launch. Background
+/// probes and in-session switches have their own deadlines.
+pub const LOGIN_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// A message can be a string or a list of text and tool blocks. Each client
 /// names its public blocks. Preserve indentation in the reader so that a
 /// question inside an example stays part of the example. [queue.unsure]

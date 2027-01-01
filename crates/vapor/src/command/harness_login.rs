@@ -19,7 +19,7 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ExclusiveSlotMeta, ExclusiveSlotState,
     ProviderKind, Sharing,
 };
-use vapor_providers::{agy_profile, claude_auth, sharing};
+use vapor_providers::{LOGIN_STATUS_TIMEOUT, agy_profile, claude_auth, sharing};
 
 /// What people trip over on Claude's pages. The address goes in first, and then a field asks for
 /// a code next to a button that says "Verify email address".
@@ -693,7 +693,7 @@ impl SignIn {
                 &fresh,
                 &current,
                 &bin,
-                Duration::from_secs(5),
+                LOGIN_STATUS_TIMEOUT,
             )
         })
         .await
@@ -708,7 +708,6 @@ impl SignIn {
         prefer: bool,
         created: &mut Option<logins::Made>,
     ) -> Result<vapor_proto::AgySignIn, String> {
-        const WAIT: Duration = Duration::from_secs(5);
         let client = ProviderKind::Antigravity;
         if row.is_some_and(|a| a.provider != client) {
             return Err("Only Antigravity accepts --private and --default.".into());
@@ -754,7 +753,7 @@ impl SignIn {
             let step = {
                 let (home, dir, bin) = (home.clone(), directory.clone(), bin.clone());
                 tokio::task::spawn_blocking(move || {
-                    agy_profile::prepare(&home, &dir, &bin, enrolled, WAIT)
+                    agy_profile::prepare(&home, &dir, &bin, enrolled, LOGIN_STATUS_TIMEOUT)
                 })
                 .await
                 .map_err(|e| e.to_string())?
@@ -792,7 +791,7 @@ impl SignIn {
                         );
                     }
                     tokio::task::spawn_blocking(move || {
-                        agy_profile::identity(&home, &directory, &bin, WAIT)
+                        agy_profile::identity(&home, &directory, &bin, LOGIN_STATUS_TIMEOUT)
                     })
                     .await
                     .map_err(|e| e.to_string())?
@@ -1228,6 +1227,52 @@ mod tests {
 
     fn login(id: &str, name: &str, folder: Option<&str>) -> (String, String, Option<String>) {
         (id.into(), name.into(), folder.map(str::to_owned))
+    }
+
+    // [usage.actions] Both the first launch and the check after sign-in can
+    // outlast the deadline used for background probes.
+    #[test]
+    #[ignore = "waits for slow Antigravity checks"]
+    fn private_agy_sign_in_waits_for_slow_checks() {
+        alone(|home| async move {
+            home.daemon_runs();
+            let agy = home.0.join("bin/agy");
+            fs::rename(&agy, agy.with_extension("original")).unwrap();
+            vapor_test_support::write_ready_script(
+                &agy,
+                r#"#!/bin/sh
+set -eu
+case "$*" in
+    --version) test -f signed-in || sleep 6; echo 1.6.7 ;;
+    "--no-server login --status")
+        test -f signed-in || exit 1
+        sleep 6
+        echo "Signed in as work@example.org" ;;
+    "--no-server login --no-browser") touch signed-in ;;
+    *) exit 2 ;;
+esac
+"#,
+                0o755,
+            );
+            let address = crate::onboarding::stand_in::serve(|asked| {
+                assert_eq!(
+                    asked.what,
+                    format!("POST {}", vapor_proto::AgySignIn::CHECK)
+                );
+                asked.answer(200, "true");
+            });
+            let mut sign_in = SignIn {
+                client: VaporClient::new(&format!("http://{address}"), None).unwrap(),
+                home: home.0.clone(),
+                person: Person::Away,
+            };
+            let request = sign_in
+                .prepare_agy(None, true, true, &mut None)
+                .await
+                .unwrap();
+            assert_eq!(request.email, "work@example.org");
+            assert!(request.folder.is_some() && request.prefer);
+        });
     }
 
     // [usage.actions] An interruption and a wrong Google account change
