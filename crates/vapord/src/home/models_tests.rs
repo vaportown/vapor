@@ -425,6 +425,38 @@ async fn a_start_gets_a_separate_login_only_by_its_name() {
     assert_eq!(start(None), Ok(()));
 }
 
+// [usage.actions] The picker and the terminal agree about the first login.
+#[tokio::test]
+async fn private_agy_default_leads_only_when_it_can_run_the_model() {
+    let place = Place::new();
+    let kind = ProviderKind::Antigravity;
+    let mut private = Place::account("agy:work", kind, AccountReadiness::Ready);
+    private.host_id = Some(place.1.host_id().clone());
+    private.pinned_host = private.host_id.clone();
+    private.facets.insert(
+        vapor_proto::AGY_PROFILE.into(),
+        json!({"email":"work@example.org", "version":"1.6.7"}),
+    );
+    private
+        .facets
+        .insert(vapor_proto::AGY_DEFAULT.into(), true.into());
+    let shared = Place::account("agy:home", kind, AccountReadiness::Ready);
+    let order = || Shelf::read(&place.1).model(Family::Neon).unwrap().order;
+    {
+        let mut ledger = place.1.ledger().write().await;
+        ledger.upsert_account(shared);
+        ledger.upsert_account(private.clone());
+    }
+    place.answers(&[
+        ("agy:home", "neon", "gemini-4-neon"),
+        ("agy:work", "neon", "gemini-4-neon"),
+    ]);
+    assert_eq!(order(), ["agy:work", "agy:home"]);
+    private.readiness = AccountReadiness::SignedOut;
+    place.1.ledger().write().await.upsert_account(private);
+    assert_eq!(order(), ["agy:home"]);
+}
+
 #[tokio::test]
 async fn a_used_up_model_says_when_the_first_login_returns() {
     let place = Place::new();

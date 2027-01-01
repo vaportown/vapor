@@ -161,6 +161,7 @@ for test in \
   ledger_comparison_rejects_corrupt_fields \
   oracle_lease_handoff_and_deadline_boundaries \
   oracle_catches_planted_rust_disagreements \
+  private_profiles_and_the_default_match_lean_at_lease_expiry \
   wire_formatting_covers_rank_keys_and_commands
 do
   if ! grep -Fxq "test $test ... ok" "$TMP_AUDIT/oracle.log"; then
@@ -170,6 +171,10 @@ do
 done
 
 # The workspace permits a missing oracle. Here a skipped comparison must fail.
+if ! grep -Fxq "Antigravity profile lease choices matched Lean" "$TMP_AUDIT/oracle.log"; then
+  echo "FAIL: missing Antigravity profile lease comparisons" >&2
+  exit 1
+fi
 if ! grep -Fxq "96 grouped readings compared against Lean" "$TMP_AUDIT/oracle.log"; then
   echo "FAIL: no grouped meter comparisons ran" >&2
   exit 1

@@ -53,6 +53,11 @@ impl ExclusiveSlotMeta {
     /// Reads typed slot metadata from `record.facets`, if present and valid.
     #[must_use]
     pub fn from_record(record: &AccountRecord) -> Option<Self> {
+        // On disk a private login looks parked to older versions that only know
+        // the host slot. In this version it never belongs to that slot.
+        if record.has_agy_profile() {
+            return None;
+        }
         record
             .facets
             .get(EXCLUSIVE_SLOT_FACET)
@@ -79,6 +84,9 @@ impl ExclusiveSlotMeta {
     /// Returns the registered or observed email address for `record`, normalized to lowercase.
     #[must_use]
     pub fn email_for(record: &AccountRecord) -> Option<String> {
+        if record.has_agy_profile() {
+            return record.last_email().map(str::to_ascii_lowercase);
+        }
         if let Some(email) = Self::from_record(record)
             .and_then(|meta| meta.email)
             .map(|e| e.trim().to_ascii_lowercase())

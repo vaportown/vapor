@@ -3,9 +3,9 @@
 
 //! Exclusive-slot sign-out and Vapor Browser Google OAuth sign-in for Antigravity (`agy`).
 //!
-//! Because `agy` maintains a single active login per host, switching between enrolled
-//! Antigravity harnesses requires signing out of the current session and completing
-//! Google OAuth in the target harness's Vapor Browser profile.
+//! Only logins that share Antigravity's native sign-in take turns here. A switch
+//! signs out of the shared login and completes Google OAuth in the target
+//! harness's Vapor Browser profile. Private homes stay signed in.
 //!
 //! Safety rules:
 //! - Authorization URLs carry OAuth state. They are never logged, are stored only in a

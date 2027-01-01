@@ -165,15 +165,19 @@ USAGE:
       List resets and limits by login, including early resets and average use
       before a reset. The default is 30 days. Use --since for 1 to 400 days.
   vapor harness switch <harness-id>
-      To switch Antigravity logins, first finish sessions using the active
-      login. Vapor uses Vapor Browser if it needs to sign in.
+      Switch the shared Antigravity login once its sessions finish.
+      Vapor uses Vapor Browser if it needs to sign in.
   vapor harness unhold <harness-id>
       Resume a login paused in an earlier release. Run in your own terminal.
       Vapor handles usage limits automatically.
   vapor harness rm <harness-id> [--force]
   vapor harness claim-reset <harness-id>
-  vapor harness login <claude|codex|antigravity|harness-id>
-                                          Add a login, or sign in to one again
+  vapor harness login <claude|codex|antigravity|harness-id> [--private] [--default]
+      Add a login, or sign in to one again. Run in your own terminal.
+      With Antigravity 1.6.7, --private keeps both logins ready. Antigravity
+      stores the new sign-in in a folder only your user can open.
+      Add --default to try it first for new Antigravity sessions. To choose
+      a ready login, run vapor harness login <harness-id> --default.
   vapor harness renew <harness-id>
       On a Mac with Vapor Browser, renew a Claude Code sign-in before it expires.
       Vapor runs `claude auth login` and can click Authorize in the matching
