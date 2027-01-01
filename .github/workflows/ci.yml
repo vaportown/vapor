@@ -192,6 +192,10 @@ jobs:
       - run: cargo clippy --locked -p vapor-notify --features blood --all-targets -- -D warnings
       - run: cargo test --locked -p vapor-notify --features blood --lib
       - run: cargo test --locked -p vapor-store --features blood --lib notifications::tests
+      - name: Replay Field histories and SQLite transitions against the Blood models
+        run: |
+          cargo build --locked -p vapor-store --example field_trace -p vapor-field --bin vapor-field
+          python3 -IB scripts/field-lab/check_blood.py
       - run: cargo test --locked -p vapord --features vapor-core/blood,vapor-notify/blood --lib -- home::disk::tests home::sessions::tests
       - run: "cargo test --locked -p vapord --features vapor-notify/blood --test daemon_api notifications::"
       - name: Edit a draft across the native Linux and terminal views

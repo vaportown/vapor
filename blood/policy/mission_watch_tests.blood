@@ -1,0 +1,141 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[missions.wait] replay a pulse held through cooldown" (seed: u64, mut t: std.Tape) {
+    let last = t.pick(86400)
+    let wait = 1 + t.pick(600)
+    let early = t.pick(2) == 1
+    let now = last + wait - (if early { 1u64 } else { 0u64 })
+    let times: [u64; 9] = [now, 0, 0, last, 0, last, 0, last, wait]
+    let until: [u64; 1] = [0]
+    // A latched pulse can fire once without a new edge on the final poll.
+    let answer = mission_watch(14, times[..], mut until[..])
+    assert (answer == WATCH_HOLD) == early
+    assert (answer == WATCH_FIRE) == !early
+    if early { assert until[0] == last + wait }
+    assert mission_watch(6, times[..], mut until[..]) == WATCH_STEADY
+}
+
+test "[missions.wait] a gap cannot prove absence or continuous readiness" {
+    let times: [u64; 9] = [100, 0, 10, 0, 0, 0, 0, 0, 0]
+    let until: [u64; 1] = [99]
+    for flags in 0u8..64u8 {
+        if (flags & 3u8) == 0 {
+            let outcome = mission_watch(flags, times[..], mut until[..])
+            assert outcome == (if (flags & 32u8) != 0 { WATCH_DIAGNOSE } else { WATCH_GAP })
+        }
+    }
+    assert mission_watch(1, times[..], mut until[..]) == WATCH_FIRE
+    times[1] = 91
+    assert mission_watch(1, times[..], mut until[..]) == WATCH_WAIT
+    times[1] = 101
+    assert mission_watch(2, times[..], mut until[..]) == WATCH_WAIT
+    times[1] = 90
+    assert mission_watch(22, times[..], mut until[..]) == WATCH_STEADY
+    times[2] = 0
+    times[3] = std.u64.MAX - 1
+    times[4] = 2
+    assert mission_watch(2, times[..], mut until[..]) == WATCH_HOLD
+    assert until[0] == std.u64.MAX
+    times[0] = std.u64.MAX
+    assert mission_watch(2, times[..], mut until[..]) == WATCH_FIRE
+    until[0] = 99
+    assert mission_watch(3, times[..], mut until[..]) == 0
+    assert mission_watch(64, times[..], mut until[..]) == 0
+    assert mission_watch(2, times[0..8], mut until[..]) == 0
+    assert mission_watch(2, times[..], mut until[0..0]) == 0
+    assert until[0] == 99
+}
+
+/// [missions.wait] Compare the shared decision to an edge-triggered
+/// switch. Each poll supplies the state of the cooldown at that instant.
+@derive(Eq, Ord, Hash, Copy)
+pub enum Edge { Low, Pending, Fired, High }
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum Poll { Gap, False, HoldLevel, HoldPulse, Level, Pulse }
+
+@derive(Copy)
+pub struct Trigger {}
+
+impl verify.Named<Poll> for Trigger {
+    fn action_name(_m: Self, a: Poll) -> str {
+        match a {
+            .Gap => "missing input", .False => "false",
+            .HoldLevel => "level in cooldown", .HoldPulse => "pulse in cooldown",
+            .Level => "level", .Pulse => "pulse",
+        }
+    }
+}
+
+impl verify.Model<Edge, Poll> for Trigger {
+    fn init(_m: Self, mut states: Vec<Edge>) { states.push(.Low) }
+    fn actions(_m: Self, _s: Edge, mut out: Vec<Poll>) {
+        out.push(.Gap)
+        out.push(.False)
+        out.push(.HoldLevel)
+        out.push(.HoldPulse)
+        out.push(.Level)
+        out.push(.Pulse)
+    }
+    fn step(_m: Self, s: Edge, a: Poll) -> Option<Edge> {
+        let delivered = s is Edge.Fired || s is Edge.High
+        match a {
+            .Gap => if delivered { .Some(.High) } else { .Some(s) },
+            .False => .Some(.Low),
+            .HoldLevel => if delivered { .Some(.High) } else { .Some(.Pending) },
+            .HoldPulse => .Some(.Pending),
+            .Level => if delivered { .Some(.High) } else { .Some(.Fired) },
+            .Pulse => .Some(.Fired),
+        }
+    }
+    fn check(_m: Self, _s: Edge, mut _failed: Vec<verify.FailureId>) {}
+}
+
+@derive(Copy)
+pub struct TriggerHost { pub previous: bool, pub pending: bool, pub fired: bool, pub fault: u8 }
+
+impl verify.Sut<Edge, Poll> for TriggerHost {
+    fn reset(mut r: Self) {
+        r.previous = false
+        r.pending = false
+        r.fired = false
+    }
+    fn apply(mut r: Self, a: Poll) fails { verify.Refused } {
+        let flags = match a { .Gap => 0u8, .False => 1u8, _ => 2u8 }
+        if r.previous { flags = flags | 4u8 }
+        if r.pending { flags = flags | 8u8 }
+        if a is Poll.HoldPulse || a is Poll.Pulse { flags = flags | 16u8 }
+        let wait = if a is Poll.HoldLevel || a is Poll.HoldPulse { 11u64 } else { 10u64 }
+        let times: [u64; 9] = [10, 0, 0, 0, 0, 0, 0, 0, wait]
+        let until: [u64; 1] = [0]
+        let answer = watch_decision(flags, times[..], mut until[..])
+        r.fired = answer == WATCH_FIRE
+        if answer == WATCH_GAP { return }
+        r.previous = answer != WATCH_WAIT
+        r.pending = answer == WATCH_HOLD
+        if r.fault == 1 { r.pending = false }
+        if r.fault == 2 && answer == WATCH_STEADY { r.fired = true }
+    }
+    fn observe(r: Self) -> Edge {
+        if r.fired { .Fired } else if r.pending { .Pending } else if r.previous { .High } else { .Low }
+    }
+}
+
+test "[missions.wait] a held edge fires once when the cooldown ends" {
+    let spec = verify.spec<Trigger, Edge, Poll>(Trigger {})
+    let graph = spec.try_explore(.{ name: "trigger" })
+    graph.verdict.assert_proved()
+    for fault in 0u8..3u8 {
+        let host = TriggerHost { previous: false, pending: false, fired: false, fault }
+        let result = spec.try_conform(graph.space, mut host, .{ name: "trigger" })
+        if fault == 0 {
+            let assert .Proved { stats: .Graph { states, edges, .. } } = result
+            assert states == 4 && edges == 24
+        } else {
+            verify.breaks("trigger", result, kind: .Some(.ConformDrift)).assert_caught()
+        }
+    }
+}

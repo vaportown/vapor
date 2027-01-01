@@ -13,6 +13,68 @@ thread_local! {
 /// A title, the chapters from the current one back, and what the session did last.
 type Row<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
 
+// [sessions.search] Reusing text must never reuse a rank or a chapter index.
+#[test]
+fn prepared_rows_follow_edits_visibility_order_and_chapter_boundaries() {
+    let mut cache = SearchCache::default();
+    let mut rows = vec![("Build", vec![("Now", "Pause"), ("Été", "Review")], "done"); 35];
+    type Record<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+    let mut compare = |rows: &[Record<'_>]| {
+        for text in [
+            "b",
+            "build",
+            "été",
+            "review",
+            "now",
+            "done",
+            "build review",
+            "",
+        ] {
+            let q = Query::new(text);
+            let iter = rows.iter().map(|(t, c, s)| (*t, c.iter().copied(), *s));
+            let expected: Vec<_> = iter.clone().map(|(t, c, s)| q.reference(t, c, s)).collect();
+            assert_eq!(cache.find_many(&q, iter), expected, "{text}");
+        }
+    };
+    compare(&rows);
+    rows[16].0 = "Moved";
+    rows[17].1.reverse();
+    rows[34].2 = "Paused";
+    rows[0].1.clear();
+    compare(&rows);
+    rows.remove(1);
+    rows.rotate_right(3);
+    compare(&rows);
+    rows.truncate(16);
+    compare(&rows);
+    rows[0] = ("Bu", vec![], "ild");
+    compare(&rows);
+    rows[0] = ("Build", vec![], "");
+    compare(&rows);
+    compare(&[]);
+}
+
+#[cfg(feature = "blood")]
+#[test]
+fn retain_only_bounded_pages_and_drop_them_when_the_query_is_cleared() {
+    let mut cache = SearchCache::default();
+    let search = |cache: &mut SearchCache, words: &str, title: &str| {
+        cache.find_many(&Query::new(words), once((title, std::iter::empty(), "")))
+    };
+    assert!(search(&mut cache, "uni", "unique")[0].is_some());
+    assert!(cache.rows.is_none(), "title hits need no archive");
+    search(&mut cache, "miss", "unique");
+    let first = cache.rows.as_ref().unwrap().lines.as_ptr();
+    assert!(search(&mut cache, "uni", "unique")[0].is_some());
+    assert_eq!(cache.rows.as_ref().unwrap().lines.as_ptr(), first);
+    assert!(!format!("{cache:?}").contains("unique"));
+    assert!(search(&mut cache, "x", &"x".repeat(900_000))[0].is_some());
+    assert!(cache.rows.is_none());
+    search(&mut cache, "old", "row");
+    search(&mut cache, "", "row");
+    assert!(cache.rows.is_none());
+}
+
 fn find(words: &str, (title, chapters, summary): Row) -> Option<Found> {
     Query::new(words).find(title, chapters.iter().copied(), summary)
 }

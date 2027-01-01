@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
-use vapor_core::find::{Found, How, Query, Text};
+use vapor_core::find::{Found, How, Query, SearchCache, Text};
 use vapor_proto::home::{Chapter, Session};
 
 /// The chapters of every session, the current one first.
@@ -35,11 +35,33 @@ impl<'a> Chapters<'a> {
 
     /// Search the same ordered chapters in both presentations.
     pub fn find_many(&self, query: &Query, sessions: &[&Session]) -> Vec<Option<Found>> {
-        query.find_many(sessions.iter().map(|session| {
+        query.find_many(self.rows(sessions))
+    }
+
+    pub(crate) fn search(
+        &self,
+        cache: &mut SearchCache,
+        query: &Query,
+        sessions: &[&Session],
+    ) -> Vec<Option<Found>> {
+        cache.find_many(query, self.rows(sessions))
+    }
+
+    fn rows<'b>(
+        &'b self,
+        sessions: &'b [&'b Session],
+    ) -> impl Iterator<
+        Item = (
+            &'b str,
+            impl Iterator<Item = (&'b str, &'b str)> + Clone,
+            &'b str,
+        ),
+    > + Clone {
+        sessions.iter().map(|session| {
             let chapters = self.get(&session.id).iter();
             let texts = chapters.map(|chapter| (&*chapter.title, &*chapter.summary));
             (&*session.title, texts, &*session.summary)
-        }))
+        })
     }
 }
 

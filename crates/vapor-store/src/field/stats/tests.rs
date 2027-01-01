@@ -93,6 +93,46 @@ fn opt_out_and_reading_the_report_are_side_effect_free() {
     assert_eq!(db.commit_count(), before);
 }
 
+// [field.project] Old rows have no breakdown. Use only measured reads in
+// the denominator and add each interval once, even after a flush.
+#[test]
+fn read_intervals_survive_a_flush_and_do_not_charge_older_requests() {
+    let db = VaporStore::open_in_memory("host").unwrap();
+    let action = read();
+    let key = Key::new("p", READER, &action, DAY).unwrap();
+    let old: Counts = serde_json::from_value(serde_json::json!({"calls":3})).unwrap();
+    enqueue(&db, key, old);
+    let start = Instant::now();
+    let mut timing = ReadTiming::new(start);
+    for (i, phase) in [
+        Phase::Caller,
+        Phase::Project,
+        Phase::Store,
+        Phase::Reader,
+        Phase::Records,
+        Phase::Chapters,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        timing.mark_at(
+            phase,
+            start + Duration::from_micros([2, 5, 10, 17, 28, 41][i]),
+        );
+    }
+    let mut sample = Counts {
+        calls: 1,
+        ..Counts::default()
+    };
+    timing.add_to(&mut sample);
+    enqueue(&db, key, sample.clone());
+    enqueue(&db, key, sample);
+    let c = stats(&db, "p", 1, DAY).total;
+    assert_eq!((c.calls, c.timed_reads), (5, 2));
+    assert_eq!((c.caller_us, c.project_us, c.store_us), (4, 6, 10));
+    assert_eq!((c.reader_us, c.records_us, c.chapters_us), (14, 22, 26));
+}
+
 #[test]
 fn empty_projects_keep_separate_counts_without_creating_boards_or_storing_text() {
     let db = VaporStore::open_in_memory("host").unwrap();

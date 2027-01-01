@@ -12,6 +12,8 @@ python3 -IB scripts/test-desktop-pipes.py "$(python3 -IB scripts/desktop-fixture
 cargo test --locked -p vapord --features vapor-core/blood --lib home::disk::
 cargo test --locked -p vapor-notify --features blood --lib
 cargo test --locked -p vapor-store --features blood --lib notifications::tests
+cargo build --locked -p vapor-store --example field_trace -p vapor-field --bin vapor-field
+python3 -IB scripts/field-lab/check_blood.py
 cargo test --locked -p vapord --features vapor-notify/blood --test daemon_api notifications::
 ```
 
@@ -29,14 +31,24 @@ The terminal and both desktop windows share one Home. A status filter keeps the 
 
 The search adapter supplies normalized Unicode scalars and the original byte positions. Blood ranks the results and finds the text to highlight. The terminal, the desktop, and the daemon use the same query implementation. The Rust reference covers builds without Blood and checks the results in tests.
 
+While you type, Home can reuse up to 4 MiB of prepared text and row data for one open search. It compares the ordered titles, chapter text, and summaries before each reuse. Edits or changes in visibility can replace the prepared rows. Larger inputs use the page reader. Clearing or closing the search drops the buffers.
+
 Blood advances the Home loop after each operation. Rust reads input, supplies clock samples, performs requests, saves drafts, and writes terminal output. Blood orders those operations, defers restarts during paste, and decides which changed cells need repainting. A terminal draw while the window is switching views earns no exposure.
 
 The notification store asks [the lifecycle](../crates/vapor-notify/src/machine.rs) to apply a new report or a command and choose the next timer. Blood uses state flags and timestamps to decide whether a transition can go ahead. It sees no user text. Rust validates the chosen answer against the actual request. The store commits the record, its events, and any delivery together. A failed call on the write path refuses the command. Only the next-timer query can recompute a result using its two original timestamps.
 
 [The scheduling rules](policy/schedule.blood) use one clock reading for a mission pass. A report at the poll deadline takes precedence. The host still checks the actual run, revision, and available login before committing work. For an updated usage forecast, Blood decides whether to keep the time already on screen. The new reset and claim information always wins. Builds without Blood and failed calls use the portable calculation.
 
+[Mission watches](policy/mission_watch.blood) use a single clock sample to decide when an observation can wake a manager. A missing input breaks continuous readiness. A pending event can survive a gap or a cooldown. Rust checks the rule revision, reads the sources, retains the cursors, and records the outcome. It uses the same observation for the portable rule if the library refuses a call.
+
 ## What the tests establish
 
-[The test runner](../scripts/check-blood.py) checks each registered test ran from the current source. It runs the pure rules in the VM and the entire suite in native, release, and guard modes. It runs 128 seeds for each of nine cases. The runner introduces one defect per temporary copy. Two delay a deadline or a visible control. The others hide a section shortcut, stop the prompt from growing, hide balances when the sidebar closes, restart during paste, count a hidden frame as visible, skip part of a review, or allow an answer to a stale question. Each case must fail in the altered copy, fail again on replay, and pass on the original source with the same tape. A copy without the test filesystem capability must refuse the crash test before execution.
+The [mission watch model](policy/mission_watch_tests.blood) checks the shared decision across four states and 24 transitions. It must catch both a lost pending event and a second delivery without a new event. Rust tests also compare the linked and portable rules at 6,912 combinations of inputs and time boundaries. The model takes the cooldown state as input. Rust tests cover rule replacement and late observations.
+
+[The test runner](../scripts/check-blood.py) checks each registered test ran from the current source. It runs the pure rules in the VM and the entire suite in native, release, and guard modes. It runs 128 seeds per case and introduces one defect per temporary copy. For example, delaying a watch until one second after its cooldown must fail exactly at the deadline. Each case must fail in the altered copy, fail again on replay, and pass on the original source with the same tape. A copy without the test filesystem capability must refuse the crash test before execution.
+
+[The Field tests](../scripts/field-lab/check_blood.py) launch separate commands in temporary home folders. Each of 62 histories must admit a serial order that respects calls that finished before another began. Two interrupt a writer after another client sees its change and before the writer can send its reply. Blood has to account for the read without assuming the interrupted command succeeded. The tests also try 50 continuations across copies of one database and 256 combinations of replay prerequisites.
+
+The [reservation model](policy/field_change_tests.blood) explores 207 transitions across nine states. Each file can be at revision one, at revision two, or released. The [Rust example](../crates/vapor-store/examples/field_trace.rs) compares each incremental view with a fresh SQLite read. Blood checks both revisions and each conflict against the model. These checks cover the modeled operations and the sampled histories. Field uses Rust and SQLite in both builds.
 
 The watch model checks the production decision on each transition. A three-page reader model compares the production disclosure and control checks on 81 transitions. A host that accepts an old control must fail conformance. The layout tests cover 192 combinations. A replay catches a regression that hides balances with the sidebar. The inbox model checks 45 transitions. The linked Rust tests compare the notification decisions at zero, an ordinary timestamp, and the latest representable instant. Store tests cover concurrent clients, lost replies, restart, and retention. The review histories and simulated checkpoint failures exercise proposed protocols. The daemon tests still cover actual restarts, storage failures, and delayed replies. Keep those tests when a model changes.
