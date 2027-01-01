@@ -73,6 +73,36 @@ impl Link for StandIn {
             "silent" => {}
             role => {
                 let home = match role.split_once(' ') {
+                    #[cfg(feature = "desktop")]
+                    _ if matches!(role, "reply" | "queue" | "steer") => {
+                        let mut home = sample::busy();
+                        home.needs.clear();
+                        let idle = role == "reply";
+                        let session = home.sessions.iter_mut().find(|s| s.id == "s0").unwrap();
+                        session.client = vapor_proto::home::Client::Codex;
+                        session.state = if idle {
+                            SessionState::Done
+                        } else {
+                            SessionState::Working
+                        };
+                        session.archive_revision = idle.then_some(7);
+                        home
+                    }
+                    #[cfg(feature = "desktop")]
+                    _ if role == "review" => {
+                        use vapor_proto::home::{Cost, Reply};
+                        let mut home = sample::busy();
+                        for model in home.models.iter_mut().flat_map(|row| &mut row.models) {
+                            model.cost = Some(Cost::for_family(model.family));
+                        }
+                        let mut need = home.needs.remove(1);
+                        let Reply::One { answers } = &mut need.reply else {
+                            unreachable!()
+                        };
+                        answers.truncate(2);
+                        home.needs = vec![need];
+                        home
+                    }
                     _ if role == "many" => sample::many(40),
                     _ if role == "markdown" => sample::markdown(),
                     _ if role == "long-request" => {
@@ -93,7 +123,80 @@ impl Link for StandIn {
         self.feeds.lock().unwrap().push(into);
     }
 
-    fn ask(&self, _number: u64, _request: HomeRequest, _into: Sender<FromDaemon>) {}
+    fn ask(&self, _number: u64, _request: HomeRequest, _into: Sender<FromDaemon>) {
+        #[cfg(feature = "desktop")]
+        if matches!(self.role.as_str(), "review" | "reply" | "queue" | "steer") {
+            use vapor_proto::home::{Given, HomeReply, SessionInput};
+            use vapor_proto::session_approval::Subject;
+            use vapor_proto::session_input::{self, Availability, Timing};
+            let effect = match _request {
+                HomeRequest::Look { .. } => return,
+                HomeRequest::Input {
+                    action: SessionInput::Read { session },
+                } if session == "s0" && self.role != "review" => {
+                    let idle = self.role == "reply";
+                    let offer = Availability {
+                        target: session_input::Target {
+                            subject: Subject {
+                                host_id: "home".into(),
+                                task_id: session,
+                                created_at_secs: 1,
+                                session_id: "wrapper-s0".into(),
+                            },
+                            instance: "1".repeat(32),
+                            generation: "2".repeat(32),
+                        },
+                        prompt_revision: 42,
+                        idle,
+                        steer_turn: (!idle).then(|| "3".repeat(32)),
+                    };
+                    _into
+                        .send(FromDaemon::Reply(
+                            _number,
+                            HomeReply::Input {
+                                offer: Box::new(offer),
+                            },
+                        ))
+                        .unwrap();
+                    return;
+                }
+                HomeRequest::Input {
+                    action: SessionInput::Send { input },
+                } if input.target.subject.task_id == "s0"
+                    && input.prompt_revision == 42
+                    && input.text == "Reply for the café"
+                    && !input.request_id.is_empty() =>
+                {
+                    match input.timing {
+                        Timing::Reply if input.steer_turn.is_none() => "reply",
+                        Timing::Queue if input.steer_turn.is_none() => "queue",
+                        Timing::Steer if input.steer_turn == Some("3".repeat(32)) => "steer",
+                        _ => "unexpected",
+                    }
+                }
+                HomeRequest::Start { key, prompt, .. }
+                    if !key.is_empty() && prompt == "Collect the notes\nfor the café" =>
+                {
+                    "prompt"
+                }
+                HomeRequest::Answer {
+                    need,
+                    seen,
+                    given: Given::One(answer),
+                } if need == "need-s2" && !seen.is_empty() && answer == "1" => "question",
+                _ => "unexpected",
+            };
+            // The private test records only a fixed name. Withhold the
+            // reply to exercise the pending state and retry protection.
+            let path = PathBuf::from(std::env::var_os(SAVED).unwrap()).with_extension("effects");
+            let mut log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            writeln!(log, "{effect}").unwrap();
+        }
+    }
 }
 
 /// This many sessions, and each of them works.

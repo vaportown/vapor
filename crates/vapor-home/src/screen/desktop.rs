@@ -4,8 +4,12 @@
 //! The desktop is another presentation of this Home. Only the running
 //! Screen knows the current draft, ordered sessions, and live connection.
 //! The host can request a route. It cannot supply a key, answer or command.
+mod pages;
+mod review;
 use super::{InView, Screen, Since, Which};
+use crate::find::{Excerpt, Marked};
 use crate::run::{DESKTOP_PROTOCOL as VERSION, Event};
+use crate::sessions::DesktopList;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -14,7 +18,10 @@ use std::sync::{
     mpsc::{self, Sender, SyncSender},
 };
 use std::time::Instant;
-use vapor_core::{find::Query, presentation};
+use vapor_core::{
+    find::{At, Text},
+    presentation,
+};
 use vapor_proto::home::{Home, LineKind, MissionState, MomentKind, Session, SessionSection};
 
 const MAX_PACKET: usize = 8 << 20;
@@ -49,6 +56,10 @@ enum Intent {
         rows: Vec<String>,
         reader: Option<String>,
     },
+    Browse {
+        frame: u64,
+        page: u8,
+    },
     Search {
         query: String,
     },
@@ -67,6 +78,40 @@ enum Intent {
         revision: u64,
         redo: bool,
     },
+    Compose {
+        frame: u64,
+        revision: u64,
+        replying: bool,
+        anchor: usize,
+        caret: usize,
+    },
+    Pick {
+        frame: u64,
+        revision: u64,
+        index: usize,
+    },
+    Review {
+        frame: u64,
+        revision: u64,
+        kind: review::Kind,
+    },
+    Exposed {
+        frame: u64,
+        key: String,
+        area: Option<review::Viewport>,
+    },
+    Choose {
+        frame: u64,
+        key: String,
+        index: usize,
+    },
+    Cancel {
+        key: String,
+    },
+    Confirm {
+        frame: u64,
+        key: String,
+    },
     Terminal {
         frame: u64,
         revision: u64,
@@ -76,7 +121,7 @@ enum Intent {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Route {
     Prompt,
@@ -84,6 +129,8 @@ enum Route {
     Requests,
     Missions,
     Usage,
+    Setup,
+    Keys,
     Resume,
 }
 
@@ -170,6 +217,7 @@ impl Writer {
 
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 struct Draft {
+    reply: Option<String>,
     text: String,
     anchor: usize,
     caret: usize,
@@ -186,9 +234,13 @@ struct Row {
     client: &'static str,
     folder: String,
     summary: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<[usize; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    excerpt: Option<Excerpt>,
 }
 
-fn row(session: &Session) -> Row {
+fn row(session: &Session, list: &DesktopList<'_>) -> Row {
     let status = match session.section() {
         SessionSection::NeedsYou => "Needs you",
         SessionSection::Working => "Working",
@@ -197,7 +249,25 @@ fn row(session: &Session) -> Row {
         SessionSection::Idle => "Idle",
         SessionSection::Closed => "Closed",
     };
+    let mut marks = Vec::new();
+    let mut excerpt = None;
+    if let Some(hit) = list.found.get(&session.id) {
+        let highlight = |text, kind| Marked::default().searched(text, kind, list.query, hit.how);
+        marks = highlight(&session.title, Text::Title).excerpt(false).ranges;
+        let words = match hit.at {
+            At::Title => None,
+            At::Summary => Some(highlight(&session.summary, Text::Summary)),
+            At::Chapter(number) => list.chapters.get(&session.id).get(number).map(|chapter| {
+                highlight(&chapter.title, Text::Title)
+                    .plain("  ·  ")
+                    .searched(&chapter.summary, Text::Summary, list.query, hit.how)
+            }),
+        };
+        excerpt = words.map(|part| part.excerpt(true));
+    }
     Row {
+        marks,
+        excerpt,
         id: session.id.clone(),
         title: session.title.clone(),
         status,
@@ -214,12 +284,19 @@ struct Passage {
     code: bool,
 }
 
-fn reading(home: &Home, id: &str) -> Vec<Passage> {
+fn reading(home: &Home, id: &str, latest: bool) -> Vec<Passage> {
     let Some(recent) = home.recent.iter().find(|r| r.session == id) else {
         return vec![];
     };
-    recent
-        .moments
+    let mut items = recent.moments.as_slice();
+    if latest
+        && let Some(at) = items
+            .iter()
+            .rposition(|m| m.kind == MomentKind::Said && !m.text.trim().is_empty())
+    {
+        items = &items[at..=at];
+    }
+    items
         .iter()
         .map(|m| {
             let (label, code) = match m.kind {
@@ -251,14 +328,22 @@ fn reading(home: &Home, id: &str) -> Vec<Passage> {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct Overview {
+    controls: pages::Controls,
+    balances: Vec<pages::Balance>,
+    conversation: super::detail::Conversation,
     style: [u16; 8],
     connected: bool,
     draft: Draft,
     query: String,
+    waiting: bool,
     rows: Vec<Row>,
     selected: Option<String>,
     total: usize,
     reader: Vec<presentation::Paragraph>,
+    destinations: Vec<crate::prompt::destinations::Destination>,
+    launch: bool,
+    question: bool,
+    review: Option<review::Panel>,
 }
 
 #[derive(Serialize)]
@@ -279,14 +364,15 @@ struct State {
     visible: bool,
     acknowledged: bool,
     style: [u16; 8],
-    query: String,
     selected: Option<String>,
+    page: u8,
     frame: u64,
     revision: u64,
     last_ack: u64,
     error: Option<&'static str>,
     changed: bool,
     view: Option<Overview>,
+    review: Option<review::Review>,
 }
 
 impl Screen {
@@ -304,10 +390,26 @@ impl Screen {
 
     fn desktop_draft(&self) -> Draft {
         let home = &self.home;
+        if let Some((id, field, editable)) = self.desktop_composer() {
+            let session = home.session(id);
+            return Draft {
+                reply: Some(id.into()),
+                text: field.text().to_owned(),
+                anchor: field.anchor(),
+                caret: field.at(),
+                model: session.map_or_else(
+                    || "Session unavailable".into(),
+                    |s| format!("Reply to {}", s.title),
+                ),
+                folder: session.map_or_else(String::new, |s| s.folder.clone()),
+                editable,
+            };
+        }
         let prompt = &self.parts[Which::Prompt as usize];
         if let Some(field) = prompt.desktop_prompt() {
             let (model, folder) = prompt.desktop_choice(home);
             Draft {
+                reply: None,
                 text: field.text().to_owned(),
                 anchor: field.anchor(),
                 caret: field.at(),
@@ -322,102 +424,164 @@ impl Screen {
         }
     }
 
+    fn desktop_select_draft(&mut self, draft: &Draft, anchor: usize, caret: usize) -> bool {
+        if !draft.editable || self.desktop_draft() != *draft {
+            return false;
+        }
+        let field = if draft.reply.is_some() {
+            self.replies.field()
+        } else {
+            self.parts[Which::Prompt as usize].field()
+        };
+        field.is_some_and(|field| field.desktop_select(anchor, caret))
+    }
+
     fn desktop_overview(&self, state: &State) -> Option<Overview> {
         let home = &self.home;
         let draft = self.desktop_draft();
-        let list = self.parts[Which::Sessions as usize].desktop_sessions(home);
-        let total = list.len();
-        let query = Query::new(&state.query);
-        let rows: Vec<_> = if query.is_empty() {
-            list.into_iter().map(row).collect()
-        } else {
-            let mut matches: Vec<_> = list
-                .into_iter()
-                .filter_map(|s| {
-                    let chapters = home
-                        .chapters
-                        .iter()
-                        .rev()
-                        .filter(|c| c.session == s.id)
-                        .map(|c| (c.title.as_str(), c.summary.as_str()));
-                    Some((query.find(&s.title, chapters, &s.summary)?.rank(), s))
-                })
-                .collect();
-            matches.sort_by_key(|m| m.0);
-            matches.into_iter().take(50).map(|(_, s)| row(s)).collect()
-        };
+        let list = self.parts[Which::Sessions as usize].desktop_sessions(home)?;
+        let total = list.total;
+        let rows: Vec<_> = list.rows.iter().map(|s| row(s, &list)).collect();
         let selected = state
             .selected
             .clone()
             .filter(|key| rows.iter().any(|r| &r.id == key));
-        let active = rows.iter().find(|row| Some(&row.id) == selected.as_ref());
-        let passages = selected
-            .as_deref()
-            .map(|id| reading(home, id))
-            .unwrap_or_default();
-        let texts: Vec<_> = passages
-            .iter()
-            .map(|p| (p.label, p.text.as_str(), p.code))
-            .collect();
-        let subtitle = active
-            .map(|row| format!("{}  ·  {}", row.client, row.status))
-            .unwrap_or_default();
-        let needs: Vec<_> = home
-            .needs
-            .iter()
-            .map(|n| (n.from.as_str(), n.text.as_str()))
-            .collect();
-        let missions: Vec<_> = home
-            .missions
-            .iter()
-            .filter(|m| !matches!(m.state, MissionState::Archived))
-            .map(|m| {
-                (
-                    m.title.as_str(),
-                    if m.status.is_empty() {
-                        m.brief.as_str()
-                    } else {
-                        m.status.as_str()
-                    },
-                )
-            })
-            .collect();
-        let usage = home
-            .usage
-            .clients
-            .iter()
-            .map(|client| {
-                let left = client
-                    .left
-                    .map_or_else(|| "Unknown".to_string(), |p| format!("{p}% left"));
-                format!("{}  {left}", client.client.name())
-            })
-            .collect::<Vec<_>>()
-            .join("     ");
         let connected = self.connected() && !self.missed;
-        let reader = presentation::Reader {
-            selection: active.map(|row| {
-                [
-                    row.title.as_str(),
-                    subtitle.as_str(),
-                    row.folder.as_str(),
-                    row.summary.as_str(),
-                ]
-            }),
-            passages: &texts,
-            connected,
-            empty: rows.is_empty(),
-            filtered: !query.is_empty(),
-            usage: &usage,
-            missions: &missions,
-            needs: &needs,
-        }
-        .paragraphs()?;
+        let launch = state.review.is_none() && self.eligible(review::Kind::Prompt, &draft);
+        let question = state.review.is_none() && self.eligible(review::Kind::Question, &draft);
+        let controls = pages::Controls::new(
+            state.page,
+            [
+                selected.is_some(),
+                connected,
+                draft.editable,
+                launch,
+                question,
+                state.review.is_some(),
+            ],
+        )?;
+        let conversation = self.desktop_conversation(
+            selected.as_deref().filter(|_| controls.session()),
+            draft.editable,
+            state.review.is_some(),
+        )?;
+        let mut balances = Vec::new();
+        let mut reader = if controls.page >= 3 {
+            self.desktop_page(controls.page, connected)?
+        } else {
+            let active = rows
+                .iter()
+                .find(|row| controls.session() && Some(&row.id) == selected.as_ref());
+            let mut passages = active
+                .map(|row| reading(home, &row.id, controls.page == 1))
+                .unwrap_or_default();
+            if controls.page == 2
+                && let Some(text) = active
+                    .and_then(|row| crate::fuel::session(&home.fuel, &row.id))
+                    .and_then(crate::fuel::summary)
+            {
+                passages.push(Passage {
+                    label: "Recent fuel use",
+                    text,
+                    code: false,
+                });
+            }
+            let texts: Vec<_> = passages
+                .iter()
+                .map(|p| (p.label, p.text.as_str(), p.code))
+                .collect();
+            let subtitle = active
+                .map(|row| format!("{}  ·  {}", row.client, row.status))
+                .unwrap_or_default();
+            let needs: Vec<_> = home
+                .needs
+                .iter()
+                .map(|n| (n.from.as_str(), n.text.as_str()))
+                .collect();
+            let missions: Vec<_> = home
+                .missions
+                .iter()
+                .filter(|m| !matches!(m.state, MissionState::Archived))
+                .map(|m| {
+                    (
+                        m.title.as_str(),
+                        if m.status.is_empty() {
+                            m.brief.as_str()
+                        } else {
+                            m.status.as_str()
+                        },
+                    )
+                })
+                .collect();
+            // On a split view the full balances have their own native row.
+            // Narrow readers keep selectable, wrapping text instead.
+            let usage = if controls.page != 0 || state.review.is_some() {
+                String::new()
+            } else if state.style[6] > 0 && home.usage.clients.len() <= 3 {
+                balances = home
+                    .usage
+                    .clients
+                    .iter()
+                    .map(|c| pages::Balance::new(c, connected))
+                    .collect();
+                String::new()
+            } else {
+                home.usage
+                    .clients
+                    .iter()
+                    .map(|client| {
+                        format!(
+                            "{}  {}",
+                            client.client.name(),
+                            pages::Balance::new(client, connected).label
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("     ")
+            };
+            presentation::Reader {
+                selection: active.map(|row| {
+                    [
+                        row.title.as_str(),
+                        subtitle.as_str(),
+                        row.folder.as_str(),
+                        row.summary.as_str(),
+                    ]
+                }),
+                passages: &texts,
+                connected,
+                empty: rows.is_empty(),
+                filtered: !list.query.is_empty(),
+                usage: &usage,
+                missions: &missions,
+                needs: &needs,
+            }
+            .paragraphs()?
+        };
+        let review = state
+            .review
+            .as_ref()
+            .map(|review| review.panel(self.ms, &mut reader));
+        let destinations =
+            if review.is_none() && draft.reply.is_none() && draft.editable && connected {
+                self.parts[Which::Prompt as usize]
+                    .desktop_destinations(home, &self.cx(Which::Prompt))
+            } else {
+                Vec::new()
+            };
         Some(Overview {
+            balances,
+            destinations,
+            controls,
+            conversation,
+            launch,
+            question,
+            review,
             style: state.style,
             connected,
             draft,
-            query: state.query.clone(),
+            query: list.words.to_owned(),
+            waiting: list.waiting,
             rows,
             total,
             selected,
@@ -454,6 +618,12 @@ impl State {
     fn prepare(&self, screen: &mut Screen) {
         if !self.requested || !screen.can_switch() {
             screen.prepare();
+        } else if self.visible && screen.connected() && !screen.missed {
+            let cx = screen.cx(Which::Sessions);
+            let sessions = &mut screen.parts[Which::Sessions as usize];
+            if let Some(request) = sessions.wants(&screen.home, &cx) {
+                screen.ask(Which::Sessions, request);
+            }
         }
     }
 
@@ -465,18 +635,25 @@ impl State {
         presentation::Availability {
             active: self.current(screen),
             connected: screen.connected() && !screen.missed,
-            editable: self.view.as_ref().is_some_and(|v| v.draft.editable),
-            reviewed: false,
+            editable: self.review.is_none() && self.view.as_ref().is_some_and(|v| v.draft.editable),
+            reviewed: self.has_permission(screen.ms),
         }
     }
 
     fn check_frame(&self, screen: &Screen, frame: u64) -> Result<&Overview, &'static str> {
+        self.check_control(screen, frame, presentation::Control::Frame)
+    }
+
+    fn check_control(
+        &self,
+        screen: &Screen,
+        frame: u64,
+        control: presentation::Control,
+    ) -> Result<&Overview, &'static str> {
         let Some(view) = self.view.as_ref() else {
             return Err("closed");
         };
-        if !self
-            .available(screen)
-            .accepts(presentation::Control::Frame, frame, self.frame)
+        if !self.available(screen).accepts(control, frame, self.frame)
             || Some(view) != screen.desktop_overview(self).as_ref()
         {
             return Err("stale");
@@ -500,7 +677,12 @@ impl State {
         if draft != &screen.desktop_draft() {
             return Err("destination");
         }
-        if !screen.parts[Which::Prompt as usize].desktop_edit(&mut apply, &screen.home) {
+        if let Some(id) = &draft.reply {
+            if !screen.replies.field().is_some_and(apply) {
+                return Err("edit");
+            }
+            screen.replies.note(id, String::new());
+        } else if !screen.parts[Which::Prompt as usize].desktop_edit(&mut apply, &screen.home) {
             return Err("edit");
         }
         screen.stale = true;
@@ -509,7 +691,120 @@ impl State {
     }
 
     fn handle(&mut self, screen: &mut Screen, intent: Intent) -> Result<(), &'static str> {
+        if self.review.is_some()
+            && !matches!(
+                intent,
+                Intent::Exposed { .. }
+                    | Intent::Choose { .. }
+                    | Intent::Cancel { .. }
+                    | Intent::Confirm { .. }
+                    | Intent::Resize { .. }
+                    | Intent::Visible { .. }
+                    | Intent::Presented { .. }
+                    | Intent::Terminal { .. }
+            )
+        {
+            return Err("review");
+        }
+        if screen.desktop_composer().is_some()
+            && matches!(
+                intent,
+                Intent::Browse { .. }
+                    | Intent::Pick { .. }
+                    | Intent::Read { .. }
+                    | Intent::Search { .. }
+            )
+        {
+            return Err("destination");
+        }
         match intent {
+            Intent::Compose {
+                frame,
+                revision,
+                replying,
+                anchor,
+                caret,
+            } => {
+                if revision != self.revision {
+                    return Err("stale");
+                }
+                // Returning switches between existing local drafts. It remains
+                // possible without an offer, including during a feed gap.
+                let control = if replying {
+                    presentation::Control::Frame
+                } else {
+                    presentation::Control::Return
+                };
+                let view = self.check_control(screen, frame, control)?;
+                if replying && view.conversation.enter {
+                    let id = view.selected.as_ref().ok_or("missing")?;
+                    if !screen.desktop_select_draft(&view.draft, anchor, caret) {
+                        return Err("selection");
+                    }
+                    screen.read_session(id.clone());
+                    if let Some(field) = screen.parts[Which::Prompt as usize].field()
+                        && field.text() == view.draft.text
+                    {
+                        field.desktop_select(anchor, caret);
+                    }
+                } else if !replying && view.conversation.back {
+                    if view.draft.editable
+                        && !screen.desktop_select_draft(&view.draft, anchor, caret)
+                    {
+                        return Err("selection");
+                    }
+                    screen.desktop_return_to_prompt();
+                } else {
+                    return Err("destination");
+                }
+                screen.last_key = screen.ms;
+                screen.stale = true;
+            }
+            Intent::Browse { frame, page } => {
+                let view = self.check_frame(screen, frame)?;
+                if !view.controls.choices.iter().any(|item| item.page == page) {
+                    return Err("section");
+                }
+                self.page = page;
+            }
+            Intent::Pick {
+                frame,
+                revision,
+                index,
+            } => {
+                if !self.available(screen).accepts(
+                    presentation::Control::Document,
+                    revision,
+                    self.revision,
+                ) {
+                    return Err("stale");
+                }
+                let item = self
+                    .check_frame(screen, frame)?
+                    .destinations
+                    .get(index)
+                    .ok_or("destination")?;
+                let cx = screen.cx(Which::Prompt);
+                if !screen.parts[Which::Prompt as usize].desktop_pick(item, &screen.home, &cx) {
+                    return Err("destination");
+                }
+                screen.stale = true;
+                screen.last_key = screen.ms;
+            }
+            Intent::Review {
+                frame,
+                revision,
+                kind,
+            } => self.review_offer(screen, frame, revision, kind)?,
+            Intent::Exposed { frame, key, area } => self.exposed(screen, frame, &key, area)?,
+            Intent::Choose { frame, key, index } => self.choose(screen, frame, &key, index)?,
+            Intent::Cancel { key } => {
+                if self.review.as_ref().is_none_or(|r| !r.matches(&key)) {
+                    return Err("changed");
+                }
+                self.review = None;
+            }
+            Intent::Confirm { frame, key } => self.confirm(screen, frame, &key)?,
             Intent::Overview {
                 width,
                 zoom,
@@ -520,6 +815,10 @@ impl State {
                     return Err("busy");
                 }
                 self.requested = true;
+                if let Some((id, _, _)) = screen.desktop_composer() {
+                    self.selected = Some(id.into());
+                    self.page = 1;
+                }
                 screen.leave_surface();
             }
             Intent::Resize {
@@ -527,10 +826,22 @@ impl State {
                 zoom,
                 compact,
             } => {
+                if let Some(review) = &mut self.review {
+                    review.unshow();
+                    // The host may already have reported the new geometry.
+                    // Even with unchanged typography and zero coverage it
+                    // needs a new frame to send another receipt. Invalidate
+                    // old receipts before processing the next input.
+                    self.frame += 1;
+                    self.changed = true;
+                }
                 self.style = presentation::style(width, zoom, compact).ok_or("size")?;
             }
             Intent::Visible { active } => {
                 if self.visible != active {
+                    if !active {
+                        self.review = None;
+                    }
                     self.visible = active;
                     screen.leave_surface();
                 }
@@ -543,12 +854,16 @@ impl State {
             } => {
                 let view = self.check_frame(screen, frame)?;
                 if rows.len() > 512
+                    || (view.review.is_some() && !rows.is_empty())
                     || (!rows.is_empty()
                         && !view
                             .rows
                             .windows(rows.len())
                             .any(|part| part.iter().map(|row| &row.id).eq(rows.iter())))
-                    || (reader.is_some() && reader != view.selected)
+                    || (reader.is_some()
+                        && (!view.controls.session()
+                            || view.review.is_some()
+                            || reader != view.selected))
                 {
                     return Err("viewport");
                 }
@@ -559,7 +874,16 @@ impl State {
                 {
                     return Err("search");
                 }
-                self.query = query;
+                let cx = screen.cx(Which::Sessions);
+                if !screen.parts[Which::Sessions as usize].desktop_search(&query, &screen.home, &cx)
+                {
+                    return Err("search");
+                }
+                if query.is_empty() {
+                    screen.searching = false;
+                }
+                screen.last_key = screen.ms;
+                screen.stale = true;
             }
             Intent::Read { frame, session } => {
                 let view = self.check_frame(screen, frame)?;
@@ -568,6 +892,11 @@ impl State {
                 {
                     return Err("missing");
                 }
+                if let Some(id) = &session {
+                    let cx = screen.cx(Which::Sessions);
+                    screen.parts[Which::Sessions as usize].go_to(id, &screen.home, &cx);
+                }
+                self.page = u8::from(session.is_some());
                 self.selected = session;
             }
             Intent::Replace {
@@ -615,22 +944,37 @@ impl State {
                 if matches!(route, Route::Session) && view.selected.is_none() {
                     return Err("missing");
                 }
-                if view.draft.editable
-                    && (screen.desktop_draft() != view.draft
-                        || !screen.parts[Which::Prompt as usize]
-                            .field()
-                            .is_some_and(|field| field.desktop_select(anchor, caret)))
-                {
+                if view.draft.reply.is_some() && !matches!(route, Route::Resume) {
+                    return Err("destination");
+                }
+                if view.draft.editable && !screen.desktop_select_draft(&view.draft, anchor, caret) {
                     return Err("selection");
                 }
+                self.review = None;
                 screen.leave_surface();
                 match route {
                     Route::Resume => {}
                     Route::Prompt => screen.move_to(Which::Prompt),
-                    Route::Session => screen.read_session(view.selected.clone().unwrap()),
+                    Route::Session => {
+                        let id = view.selected.clone().unwrap();
+                        if screen.home.session(&id).is_some() {
+                            screen.read_session(id);
+                        } else {
+                            // Closed history requires a distinct terminal action
+                            // to reopen it. Here we only select its row.
+                            screen.move_to(Which::Sessions);
+                            let cx = screen.cx(Which::Sessions);
+                            screen.parts[Which::Sessions as usize].go_to(&id, &screen.home, &cx);
+                        }
+                    }
                     Route::Requests => screen.move_to(Which::Queue),
                     Route::Missions => screen.move_to(Which::Missions),
                     Route::Usage => screen.move_to(Which::Usage),
+                    Route::Setup => screen.done(
+                        Which::Prompt,
+                        super::Did::And(super::Then::Focus(Which::Setup)),
+                    ),
+                    Route::Keys => screen.done(Which::Prompt, super::Did::And(super::Then::Keys)),
                 }
                 self.requested = false;
                 self.acknowledged = false;
@@ -644,7 +988,10 @@ impl State {
         if request.v != VERSION || request.epoch != self.epoch {
             return;
         }
-        let receipt = matches!(request.intent, Intent::Presented { .. });
+        let receipt = matches!(
+            request.intent,
+            Intent::Presented { .. } | Intent::Exposed { .. }
+        );
         if receipt {
             let _ = self.handle(screen, request.intent);
         } else if request.id > self.last_ack {
@@ -655,6 +1002,7 @@ impl State {
     }
 
     fn update(&mut self, screen: &mut Screen) -> Option<Vec<u8>> {
+        self.expire(screen);
         if self.requested && screen.known && !screen.can_switch() {
             self.requested = false;
             // Setup may have arrived before the very first overview. In
@@ -683,12 +1031,15 @@ impl State {
             }
             self.frame += 1;
             if let Some(view) = &next {
+                self.page = view.controls.page;
                 self.selected.clone_from(&view.selected);
                 if !view.connected
-                    || self
-                        .view
-                        .as_ref()
-                        .is_none_or(|v| v.selected != view.selected || v.query != view.query)
+                    || view.review.is_some()
+                    || self.view.as_ref().is_none_or(|v| {
+                        v.controls.page != view.controls.page
+                            || v.selected != view.selected
+                            || v.query != view.query
+                    })
                 {
                     screen.watch_desktop(Vec::new(), None);
                 }
@@ -775,6 +1126,10 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn wake_at(&self, ms: u64) -> Option<u64> {
+        self.state.review.as_ref()?.wake(ms)
+    }
+
     pub(crate) fn terminal(&self) -> bool {
         self.writer.is_none() || self.state.visible && self.state.view.is_none()
     }
@@ -795,6 +1150,8 @@ mod tests {
         view::{Code, Key},
     };
     use vapor_proto::home::{HomeChange, HomeEvent, HomeRequest};
+
+    mod conversation;
 
     fn open() -> (Screen, State) {
         let mut screen = Screen::new(screen::parts(), None, None);
@@ -842,6 +1199,50 @@ mod tests {
             .unwrap();
         state.update(s).unwrap();
         assert!(state.revision > revision);
+    }
+
+    // [screen.widths]
+    #[test]
+    fn split_and_compact_views_agree_about_an_unavailable_or_stale_balance() {
+        use vapor_proto::home::Outlook;
+        let (mut screen, mut state) = open();
+        let client = screen.home.usage.clients.first_mut().unwrap();
+        client.left = Some(41);
+        client.outlook = Outlook::Stale { read: 1 };
+        let name = client.client.name();
+        state.update(&mut screen);
+        let first = &state.view.as_ref().unwrap().balances[0];
+        assert_eq!(first.label, "Last read 41%");
+        assert!(first.left.is_none());
+        state
+            .handle(
+                &mut screen,
+                Intent::Resize {
+                    width: 480,
+                    zoom: 100,
+                    compact: true,
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(view.balances.is_empty());
+        assert!(
+            view.reader
+                .iter()
+                .any(|line| line.text.contains(name) && line.text.contains("Last read 41%"))
+        );
+        screen.home.usage.clients[0].left = None;
+        state.update(&mut screen);
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .reader
+                .iter()
+                .any(|p| p.text.contains("Unknown"))
+        );
     }
 
     // [screen.select] [screen.guard]
@@ -936,6 +1337,123 @@ mod tests {
             screen.parts[Which::Prompt as usize].field().unwrap().text(),
             "acafé\n更新e\u{301}b"
         );
+    }
+
+    // [sessions.search] [sessions.open]
+    #[test]
+    fn one_search_orders_both_views_and_discards_a_late_closed_result() {
+        use vapor_proto::home::{Chapter, HomeReply, Place, SessionState};
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "unsent");
+        let mut closed = screen.home.sessions[0].clone();
+        closed.id = "old".into();
+        closed.title = "An older session".into();
+        closed.summary.clear();
+        closed.mission = None;
+        closed.state = SessionState::Closed;
+        closed.place = Place::Nowhere;
+        let mut numbers = Vec::new();
+        for word in ["c", "café"] {
+            state
+                .handle(&mut screen, Intent::Search { query: word.into() })
+                .unwrap();
+            state.prepare(&mut screen);
+            state.update(&mut screen).unwrap();
+            let view = state.view.as_ref().unwrap();
+            assert!(view.draft.editable);
+            assert_eq!(view.query, word);
+            assert!(view.waiting);
+            for effect in screen.effects() {
+                if let Effect::Ask(number, HomeRequest::FindClosed { words }) = effect {
+                    assert_eq!(words, word);
+                    numbers.push(number);
+                }
+            }
+            assert!(state.update(&mut screen).is_none());
+        }
+        assert_eq!(numbers.len(), 2);
+        let found = |hit: &str| HomeReply::Found {
+            sessions: vec![closed.clone()],
+            chapters: vec![Chapter {
+                session: closed.id.clone(),
+                title: "Notes".into(),
+                summary: format!("{} {hit}", "x".repeat(260)),
+                number: 1,
+                at: sample::NOW,
+            }],
+        };
+        screen.daemon(FromDaemon::Reply(numbers[0], found("late café")), 2000);
+        state.update(&mut screen);
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .rows
+                .iter()
+                .all(|r| r.id != "old")
+        );
+        screen.daemon(FromDaemon::Reply(numbers[1], found("café")), 2010);
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert!(!view.waiting);
+        assert_eq!(view.draft.text, "unsent");
+        let item = view.rows.iter().find(|r| r.id == "old").unwrap();
+        let part = item.excerpt.as_ref().unwrap();
+        assert!(part.text.starts_with('…'));
+        assert!(part.text.ends_with("café"));
+        let [start, end] = part.ranges[0];
+        assert_eq!(&part.text[start..end], "café");
+        let list = screen.parts[Which::Sessions as usize]
+            .desktop_sessions(&screen.home)
+            .unwrap();
+        assert!(
+            list.rows
+                .iter()
+                .map(|s| &s.id)
+                .eq(view.rows.iter().map(|r| &r.id))
+        );
+        state
+            .handle(
+                &mut screen,
+                Intent::Read {
+                    frame: state.frame,
+                    session: Some("old".into()),
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        state
+            .handle(
+                &mut screen,
+                Intent::Terminal {
+                    frame: state.frame,
+                    revision: state.revision,
+                    anchor: 0,
+                    caret: 0,
+                    route: Route::Session,
+                },
+            )
+            .unwrap();
+        assert_eq!(screen.focus, Which::Sessions);
+        assert!(
+            screen
+                .effects()
+                .into_iter()
+                .all(|e| matches!(e, Effect::Ask(_, HomeRequest::Look { .. })))
+        );
+    }
+
+    // [sessions.search] [screen.select]
+    #[test]
+    fn native_search_underlines_whole_emoji_and_decomposed_accents() {
+        use vapor_core::find::{How, Query};
+        for (word, text) in [("e", "e\u{301}"), ("👩", "👩🏽‍💻")] {
+            let part = Marked::default()
+                .searched(text, Text::Title, &Query::new(word), How::Start)
+                .excerpt(false);
+            assert_eq!(part.ranges, [[0, text.len()]]);
+        }
     }
 
     // [screen.fast] [sessions.open]
@@ -1043,6 +1561,464 @@ mod tests {
                 .is_err()
         );
         assert!(screen.shown_at.is_none());
+    }
+
+    // [sessions.open] [screen.guard]
+    #[test]
+    fn browsing_keeps_one_draft_and_tracks_only_the_session_being_read() {
+        let (mut screen, mut state) = open();
+        replace(&mut screen, &mut state, 0, 0, "Return here");
+        let revision = state.revision;
+        let unavailable = Intent::Browse {
+            frame: state.frame,
+            page: 2,
+        };
+        assert!(state.handle(&mut screen, unavailable).is_err());
+        let id = state.view.as_ref().unwrap().rows[0].id.clone();
+        let seen = |frame| Intent::Presented {
+            frame,
+            rows: Vec::new(),
+            reader: Some(id.clone()),
+        };
+        state
+            .handle(
+                &mut screen,
+                Intent::Read {
+                    frame: state.frame,
+                    session: Some(id.clone()),
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        state.handle(&mut screen, seen(state.frame)).unwrap();
+        assert_eq!(screen.look.wanted.selected(), Some(id.as_str()));
+
+        for page in [3, 4, 5, 6, 7, 0, 1, 2] {
+            let frame = state.frame;
+            state
+                .handle(&mut screen, Intent::Browse { frame, page })
+                .unwrap();
+            state.update(&mut screen);
+            assert!(
+                state
+                    .handle(&mut screen, Intent::Browse { frame, page: 3 })
+                    .is_err()
+            );
+            assert!(screen.look.wanted.selected().is_none());
+            let view = state.view.as_ref().unwrap();
+            assert_eq!(view.controls.page, page);
+            assert_eq!(view.selected.as_ref(), Some(&id));
+            assert_eq!(view.draft.text, "Return here");
+            assert_eq!(state.revision, revision);
+            assert!(!view.reader.is_empty());
+            if page == 3 {
+                assert!(
+                    view.reader
+                        .iter()
+                        .any(|p| p.text.contains(&screen.home.needs[0].text))
+                );
+            }
+            assert_eq!(
+                state.handle(&mut screen, seen(state.frame)).is_ok(),
+                matches!(page, 1 | 2)
+            );
+            no_writes(&mut screen);
+        }
+        state
+            .handle(
+                &mut screen,
+                Intent::Search {
+                    query: "no matched sessions anywhere".to_string(),
+                },
+            )
+            .unwrap();
+        state.update(&mut screen);
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(view.controls.page, 0);
+        assert!(view.selected.is_none());
+        assert!(screen.look.wanted.selected().is_none());
+    }
+
+    // [sessions.open]
+    #[test]
+    fn the_latest_answer_is_readable_without_scanning_the_command_log() {
+        use vapor_proto::home::Moment;
+        let mut home = sample::busy();
+        let recent = home.recent.first_mut().unwrap();
+        let id = recent.session.clone();
+        recent.moments = [
+            (MomentKind::Said, "older"),
+            (MomentKind::Ran, "check"),
+            (MomentKind::Said, "newest"),
+            (MomentKind::Update, "progress"),
+        ]
+        .into_iter()
+        .map(|(kind, text)| Moment {
+            at: sample::NOW,
+            kind,
+            open: false,
+            text: text.into(),
+            lines: Vec::new(),
+            added: None,
+            removed: None,
+        })
+        .collect();
+        let answer = reading(&home, &id, true);
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[0].text, "newest");
+        let activity = reading(&home, &id, false);
+        assert_eq!(activity.len(), 4);
+        assert!(activity[1].code);
+        assert!(!activity[2].code);
+    }
+
+    // [prompt.names] [screen.guard]
+    #[test]
+    fn choices_belong_to_a_specific_frame_and_do_not_rewrite_defaults_or_send() {
+        use vapor_proto::home::Cost;
+        for group in ["Folder", "Model", "Effort", "Login"] {
+            let (mut screen, mut state) = open();
+            for model in screen.home.models.iter_mut().flat_map(|r| &mut r.models) {
+                model.cost = Some(Cost::for_family(model.family));
+            }
+            replace(&mut screen, &mut state, 0, 0, "one café");
+            let frame = state.frame;
+            let revision = state.revision;
+            let initial = screen.home.choices.clone();
+            let data = serde_json::to_value(&state.view.as_ref().unwrap().destinations).unwrap();
+            let options = data.as_array().unwrap();
+            let index = options
+                .iter()
+                .position(|o| o["group"] == group && o["selected"] == false)
+                .unwrap_or_else(|| panic!("Missing {group} in {options:?}"));
+            assert!(options.iter().all(|o| o.as_object().unwrap().len() == 3));
+            let pick = |frame| Intent::Pick {
+                frame,
+                revision,
+                index,
+            };
+            assert!(state.handle(&mut screen, pick(frame - 1)).is_err());
+            assert!(
+                state
+                    .handle(
+                        &mut screen,
+                        Intent::Pick {
+                            frame,
+                            revision,
+                            index: options.len()
+                        }
+                    )
+                    .is_err()
+            );
+            state.handle(&mut screen, pick(frame)).unwrap();
+            state.update(&mut screen);
+            let view = state.view.as_ref().unwrap();
+            assert_eq!(view.draft.text, "one café");
+            assert_eq!(screen.home.choices, initial);
+            if group == "Folder" {
+                assert_eq!(view.draft.folder, "/src/site");
+            }
+            assert!(state.handle(&mut screen, pick(frame)).is_err());
+            no_writes(&mut screen);
+        }
+    }
+
+    #[test]
+    fn an_updated_folder_list_or_price_invalidates_an_open_picker() {
+        use vapor_proto::home::Cost;
+        let (mut screen, mut state) = open();
+        let view = state.view.as_ref().unwrap();
+        assert!(!view.destinations.is_empty());
+        let intent = Intent::Pick {
+            frame: state.frame,
+            revision: state.revision,
+            index: 0,
+        };
+        screen.home.choices.folders.clear();
+        assert!(state.handle(&mut screen, intent).is_err());
+        for model in screen.home.models.iter_mut().flat_map(|r| &mut r.models) {
+            model.cost = Some(Cost::PerRequest);
+        }
+        state.update(&mut screen);
+        assert!(state.view.as_ref().unwrap().destinations.is_empty());
+        no_writes(&mut screen);
+    }
+
+    fn prepared(kind: review::Kind) -> (Screen, State, String) {
+        use vapor_proto::home::{Cost, Reply};
+        let (mut screen, mut state) = open();
+        screen.effects();
+        match kind {
+            review::Kind::Reply | review::Kind::Steer => unreachable!(),
+            review::Kind::Prompt => {
+                for model in screen.home.models.iter_mut().flat_map(|r| &mut r.models) {
+                    model.cost = Some(Cost::for_family(model.family));
+                }
+                replace(
+                    &mut screen,
+                    &mut state,
+                    0,
+                    0,
+                    "Collect the notes\nfor the café",
+                );
+            }
+            review::Kind::Question => {
+                let mut question = screen.home.needs[1].clone();
+                let Reply::One { answers } = &mut question.reply else {
+                    unreachable!()
+                };
+                answers.truncate(2);
+                screen.home.needs = vec![question];
+            }
+        }
+        state.update(&mut screen);
+        state
+            .handle(
+                &mut screen,
+                Intent::Review {
+                    frame: state.frame,
+                    revision: state.revision,
+                    kind,
+                },
+            )
+            .unwrap();
+        state.update(&mut screen).unwrap();
+        let panel = state.view.as_ref().unwrap().review.as_ref().unwrap();
+        assert!(!panel.ready);
+        assert_eq!(panel.picked, None);
+        let key = panel.key.clone();
+        (screen, state, key)
+    }
+
+    fn visible(top: u32, bottom: u32) -> review::Viewport {
+        review::Viewport {
+            width: 480,
+            height: 100,
+            top,
+            bottom,
+        }
+    }
+
+    // [screen.guard] Gaps, a cursory scroll, changed wrapping and new choices
+    // cannot count as presenting the full operation.
+    #[test]
+    fn a_long_review_needs_every_part_of_the_current_layout() {
+        let (mut screen, mut state, key) = prepared(review::Kind::Question);
+        let present = |screen: &mut Screen, state: &mut State, area, elapsed, expected| {
+            state
+                .exposed(screen, state.frame, &key, Some(area))
+                .unwrap();
+            screen.ms += elapsed;
+            state.update(screen);
+            let panel = state.view.as_ref().unwrap().review.as_ref().unwrap();
+            assert_eq!(panel.through, expected);
+            assert_eq!(panel.complete, expected == 100);
+            assert_eq!(panel.ready, expected == 100 && panel.picked.is_some());
+            no_writes(screen);
+        };
+        let pause = presentation::HOLD_MS;
+        present(&mut screen, &mut state, visible(70, 100), pause, 0);
+        present(&mut screen, &mut state, visible(0, 35), pause - 1, 0);
+        present(&mut screen, &mut state, visible(30, 75), pause, 0);
+        present(&mut screen, &mut state, visible(0, 50), pause, 50);
+        present(&mut screen, &mut state, visible(51, 100), pause, 50);
+        present(&mut screen, &mut state, visible(49, 100), pause, 100);
+        state.choose(&screen, state.frame, &key, 0).unwrap();
+        state.update(&mut screen);
+        present(&mut screen, &mut state, visible(49, 100), pause, 0);
+        present(&mut screen, &mut state, visible(0, 90), pause, 90);
+        let resized = review::Viewport {
+            width: 470,
+            ..visible(90, 100)
+        };
+        present(&mut screen, &mut state, resized, pause, 0);
+        present(&mut screen, &mut state, visible(0, 0), pause, 0);
+        present(&mut screen, &mut state, visible(0, 70), pause, 70);
+        present(&mut screen, &mut state, visible(69, 100), pause, 100);
+        state.exposed(&screen, state.frame, &key, None).unwrap();
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        no_writes(&mut screen);
+    }
+
+    // [screen.guard]
+    #[test]
+    fn resize_invalidates_an_early_receipt_even_if_the_layout_style_did_not_change() {
+        let (mut screen, mut state, key) = prepared(review::Kind::Prompt);
+        let old = state.frame;
+        let style = state.style;
+        let area = Some(visible(0, 100));
+        state.exposed(&screen, old, &key, area).unwrap();
+        screen.ms += presentation::HOLD_MS - 1;
+        state
+            .handle(
+                &mut screen,
+                Intent::Resize {
+                    width: 1164,
+                    zoom: 100,
+                    compact: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(state.style, style);
+        assert!(state.exposed(&screen, old, &key, area).is_err());
+        state.update(&mut screen).unwrap();
+        assert_ne!(state.frame, old);
+        screen.ms += presentation::HOLD_MS;
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        read_all(&mut screen, &mut state, &key);
+        assert!(state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
+        no_writes(&mut screen);
+    }
+
+    // [screen.guard]
+    #[test]
+    fn reselecting_the_same_answer_preserves_the_current_receipt() {
+        let (mut screen, mut state, key) = prepared(review::Kind::Question);
+        state.choose(&screen, state.frame, &key, 0).unwrap();
+        state.update(&mut screen);
+        let frame = state.frame;
+        state
+            .exposed(&screen, frame, &key, Some(visible(0, 100)))
+            .unwrap();
+        screen.ms += 1;
+        state.choose(&screen, frame, &key, 0).unwrap();
+        screen.ms += presentation::HOLD_MS;
+        state.update(&mut screen);
+        assert!(state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
+        state.choose(&screen, state.frame, &key, 1).unwrap();
+        state.update(&mut screen);
+        assert!(!state.view.as_ref().unwrap().review.as_ref().unwrap().ready);
+        no_writes(&mut screen);
+    }
+
+    fn read_all(screen: &mut Screen, state: &mut State, key: &str) {
+        state
+            .exposed(screen, state.frame, key, Some(visible(0, 100)))
+            .unwrap();
+        let time = screen.ms;
+        screen.ms += presentation::HOLD_MS - 1;
+        assert!(state.confirm(screen, state.frame, key).is_err());
+        screen.ms = time + presentation::HOLD_MS;
+        state.update(screen);
+    }
+
+    fn no_writes(screen: &mut Screen) {
+        assert!(
+            screen
+                .effects()
+                .into_iter()
+                .all(|e| matches!(e, Effect::Ask(_, HomeRequest::Look { .. })))
+        );
+    }
+
+    // [screen.guard] [prompt.names]
+    #[test]
+    fn only_a_fully_displayed_current_subscription_offer_can_start_once() {
+        let (mut screen, mut state, key) = prepared(review::Kind::Prompt);
+        let frame = state.frame;
+        assert!(state.confirm(&mut screen, frame, &key).is_err());
+        state.exposed(&screen, frame, &key, None).unwrap();
+        screen.ms += 5000;
+        assert!(state.confirm(&mut screen, frame, &key).is_err());
+        read_all(&mut screen, &mut state, &key);
+        assert!(state.confirm(&mut screen, frame, &key).is_err());
+        assert!(state.confirm(&mut screen, state.frame, "other").is_err());
+        no_writes(&mut screen);
+        let frame = state.frame;
+        state.confirm(&mut screen, frame, &key).unwrap();
+        state.update(&mut screen);
+        assert!(state.view.is_none());
+        assert!(state.confirm(&mut screen, frame, &key).is_err());
+        let effects = screen.effects();
+        assert!(matches!(&effects[..], [
+            Effect::Started, Effect::Ask(_, HomeRequest::Start { key, prompt, choice, .. })
+        ] if !key.is_empty() && prompt == "Collect the notes\nfor the café" &&
+            choice.folder.as_deref() == Some("/src/api")));
+        no_writes(&mut screen);
+    }
+
+    #[test]
+    fn cancellation_focus_changes_revised_prices_and_changed_logins_revoke_review() {
+        use vapor_proto::home::{Cost, LoginState};
+        for case in 0..5 {
+            let (mut screen, mut state, key) = prepared(review::Kind::Prompt);
+            read_all(&mut screen, &mut state, &key);
+            let frame = state.frame;
+            match case {
+                0 => state
+                    .handle(&mut screen, Intent::Cancel { key: key.clone() })
+                    .unwrap(),
+                1 => state
+                    .handle(&mut screen, Intent::Visible { active: false })
+                    .unwrap(),
+                2 => {
+                    for model in screen.home.models.iter_mut().flat_map(|r| &mut r.models) {
+                        model.cost = Some(Cost::PerRequest);
+                    }
+                }
+                3 => {
+                    for login in &mut screen.home.usage.logins {
+                        login.state = LoginState::SignedOut;
+                    }
+                }
+                _ => {
+                    for model in screen.home.models.iter_mut().flat_map(|r| &mut r.models) {
+                        model.release = Some("new".into());
+                    }
+                }
+            }
+            assert!(state.confirm(&mut screen, frame, &key).is_err());
+            state.update(&mut screen);
+            assert!(state.review.is_none());
+            assert!(screen.desktop_draft().text.ends_with("café"));
+            no_writes(&mut screen);
+        }
+    }
+
+    // [queue.answer-once] [screen.guard]
+    #[test]
+    fn choosing_an_answer_requires_a_new_receipt_and_keeps_the_observed_version() {
+        use vapor_proto::home::Given;
+        let (mut screen, mut state, key) = prepared(review::Kind::Question);
+        read_all(&mut screen, &mut state, &key);
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        assert!(state.choose(&screen, state.frame, &key, 4).is_err());
+        state.choose(&screen, state.frame, &key, 1).unwrap();
+        state.update(&mut screen);
+        assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+        read_all(&mut screen, &mut state, &key);
+        let need = screen.home.needs[0].clone();
+        no_writes(&mut screen);
+        let frame = state.frame;
+        state.confirm(&mut screen, frame, &key).unwrap();
+        assert!(state.confirm(&mut screen, frame, &key).is_err());
+        let effects = screen.effects();
+        assert!(matches!(&effects[..], [Effect::Ask(_, HomeRequest::Answer {
+            need: id, seen, given: Given::One(answer)
+        })] if *id == need.id && *seen == need.seen && answer == "1"));
+    }
+
+    #[test]
+    fn a_replaced_withdrawn_or_newly_sensitive_question_loses_its_answer() {
+        for case in 0..7 {
+            let (mut screen, mut state, key) = prepared(review::Kind::Question);
+            state.choose(&screen, state.frame, &key, 0).unwrap();
+            state.update(&mut screen);
+            read_all(&mut screen, &mut state, &key);
+            match case {
+                0 => screen.home.needs.clear(),
+                1 => screen.home.needs[0].seen.push('x'),
+                2 => screen.home.needs[0].text.push('?'),
+                3 => screen.home.needs[0].care = true,
+                4 => screen.home.needs[0].text = "Line\n".repeat(7),
+                5 => screen.home.needs[0].unchecked = true,
+                _ => screen.home.needs[0].kind = vapor_proto::home::NeedKind::Permission,
+            }
+            assert!(state.confirm(&mut screen, state.frame, &key).is_err());
+            state.update(&mut screen);
+            assert!(state.review.is_none());
+            no_writes(&mut screen);
+        }
     }
 
     // [screen.restart] The terminal stays in use if setup wins the race

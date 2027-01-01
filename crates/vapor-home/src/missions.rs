@@ -301,7 +301,7 @@ fn close(mission: &Mission) -> Option<u64> {
 }
 
 /// `118 fuel in 7 days`, and `940 in all`.
-fn used(mission: &Mission) -> Option<(String, String)> {
+pub(crate) fn used(mission: &Mission) -> Option<(String, String)> {
     let (week, fuel) = (week(mission)?, mission.fuel?);
     let least = |more| if more { "at least " } else { "" };
     let week = format!(

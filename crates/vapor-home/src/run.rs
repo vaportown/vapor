@@ -578,6 +578,8 @@ fn drive_loop<'a>(
         let changes = clock.begins(screen.changes_at());
         let due = [
             screen.wake_at(),
+            #[cfg(feature = "desktop")]
+            desktop.wake_at(clock.ms()),
             screen.reply_due(),
             parser_due,
             keep_due,
