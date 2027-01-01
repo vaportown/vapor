@@ -1843,6 +1843,12 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
         async move {
             let r = reply.await.unwrap();
             let status = r.status();
+            if matches!(status, StatusCode::OK | StatusCode::CONFLICT) {
+                assert_eq!(r.headers()["content-type"], "application/json");
+            }
+            if status == StatusCode::OK {
+                assert_eq!(r.headers()["cache-control"], "no-store");
+            }
             let body = to_bytes(r.into_body(), 65536).await.unwrap();
             (
                 status,
@@ -2086,6 +2092,21 @@ async fn field_links_a_file_to_one_chapter_and_never_follows_a_rewrite() {
     if metrics["stats"]["recording"] == true {
         assert_eq!(metrics["stats"]["total"]["files_renewed"], 1);
         assert_eq!(metrics["stats"]["total"]["replays"], 1);
+        // [field.project] Count the compact JSON body, including the project
+        // label, cursor, and the explanation sent alongside a stale release.
+        for (operation, reply) in [("changes", &delta), ("done", &conflict)] {
+            let row = metrics["stats"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["caller"] == "session" && row["operation"] == operation)
+                .unwrap();
+            assert_eq!(row["calls"], 1);
+            assert_eq!(
+                row["response_bytes"],
+                serde_json::to_vec(reply).unwrap().len()
+            );
+        }
         let total = &metrics["stats"]["total"];
         assert_eq!(total["repeat_peer_notes_30m"], 1);
         assert_eq!(total["files_after_peer_conflict_1h"], 1);

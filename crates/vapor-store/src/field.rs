@@ -193,7 +193,17 @@ impl VaporStore {
         action: Action,
         now: impl FnOnce() -> u64,
     ) -> Result<Board, String> {
-        let start = std::time::Instant::now();
+        let (db, author) = Self::open_local_field(path, name, &action)?;
+        db.field_action(project, author, &action, now)
+    }
+
+    /// [field.project] Validate the standalone request before opening a
+    /// database. The CLI keeps the handle until it has encoded its reply.
+    pub fn open_local_field<'a>(
+        path: &std::path::Path,
+        name: Option<&'a str>,
+        action: &Action,
+    ) -> Result<(Self, Author<'a>), String> {
         let author = if action.is_read() {
             if name.is_some() {
                 return Err("Use --as only when writing a record.".into());
@@ -206,19 +216,7 @@ impl VaporStore {
             return Err("Use vapor field in Vapor to cite a chapter.".into());
         }
         action.check()?;
-        let db = Self::field_open(path)?;
-        let mut at = None;
-        let result = db.field_action(project, author, &action, || *at.insert(now()));
-        stats::record(
-            &db,
-            project,
-            stats::Client::Standalone(author),
-            &action,
-            result.as_ref().map_err(String::as_str),
-            at.unwrap_or_else(vapor_os::time::now_secs),
-            start.elapsed(),
-        );
-        result
+        Ok((Self::field_open(path)?, author))
     }
 
     /// Both clients use the same writer transaction and conflict details.

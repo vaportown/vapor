@@ -14,10 +14,10 @@ use axum::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use vapor_field::{board_project, project};
+use vapor_field::{project, stats};
 use vapor_proto::{
     TaskState,
-    field::{Action, Board, Citation, PAGE, ProjectSource, Query, Request, chapter_id},
+    field::{Action, Board, Citation, PAGE, Query, Request, chapter_id},
 };
 use vapor_store::field::Author;
 
@@ -61,40 +61,28 @@ pub(crate) async fn handle(
         })?;
         let author = session.as_deref().map_or(Author::Person, Author::Session);
         let result = answer(&state, &db, &project, author, &request.action);
-        if !request.skip_stats {
-            vapor_store::field::stats::record(
-                &db,
-                &project,
-                vapor_store::field::stats::Client::Vapor(author),
-                &request.action,
-                result.as_ref().map_err(String::as_str),
-                DaemonState::now_secs(),
-                start.elapsed(),
-            );
-        }
-        let mut board = result.map_err(|message| (StatusCode::CONFLICT, message))?;
-        if request.skip_stats
-            && let Some(stats) = &mut board.stats
-        {
-            stats.recording = false;
-        }
-        let source = if session.is_some() {
-            ProjectSource::SessionStart
-        } else {
-            ProjectSource::CurrentFolder
+        let output = stats::Output::Daemon {
+            author,
+            skip_stats: request.skip_stats,
         };
-        board.project = Some(board_project(&project, source));
-        Ok(board)
+        stats::reply(&db, &project, output, &request.action, result, start)
+            .map_err(|message| (StatusCode::CONFLICT, message))
     })
     .await;
     match result {
-        Ok(Ok(board)) if !board.conflicts.is_empty() => (
-            StatusCode::CONFLICT,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(vapor_field::conflict_reply(&board)),
+        Ok(Ok(reply)) => (
+            if reply.conflict {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::OK
+            },
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            reply.body,
         )
             .into_response(),
-        Ok(Ok(board)) => ([(header::CACHE_CONTROL, "no-store")], Json(board)).into_response(),
         Ok(Err((status, message))) => {
             (status, Json(json!({"error":message.trim_end_matches('.')}))).into_response()
         }

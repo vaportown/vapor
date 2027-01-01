@@ -1,11 +1,90 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! [field.project] Summarize a project without printing any stored record.
+//! [field.project] Measure encoded replies and display aggregate Field activity.
 
-use std::{collections::BTreeMap, fmt::Write};
-use vapor_os::time::utc_day;
-use vapor_proto::field::stats::{Counts, Stats};
+use std::{collections::BTreeMap, fmt::Write, time::Instant};
+use vapor_os::time::{now_secs, utc_day};
+use vapor_proto::field::{
+    Action, Board, ProjectSource,
+    stats::{Counts, Stats},
+};
+use vapor_store::{
+    VaporStore,
+    field::{
+        Author,
+        stats::{Client, record},
+    },
+};
+
+/// A daemon always sends JSON. The standalone command writes its chosen
+/// format directly to the terminal.
+pub enum Output<'a> {
+    Daemon {
+        author: Author<'a>,
+        skip_stats: bool,
+    },
+    Standalone {
+        author: Author<'a>,
+        json: bool,
+    },
+}
+
+pub struct Reply {
+    pub body: String,
+    pub conflict: bool,
+}
+
+/// [field.project] Encode once, then count the bytes we hand to the transport.
+/// A conflict includes the recovery message and can repeat paths and names.
+/// Stop the timer at the board result so rendering and recording stay separate.
+pub fn reply(
+    db: &VaporStore,
+    project: &str,
+    output: Output<'_>,
+    action: &Action,
+    result: Result<Board, String>,
+    start: Instant,
+) -> Result<Reply, String> {
+    let elapsed = start.elapsed();
+    let at = now_secs();
+    let (client, json, skip) = match output {
+        Output::Daemon { author, skip_stats } => (Client::Vapor(author), true, skip_stats),
+        Output::Standalone { author, json } => (Client::Standalone(author), json, false),
+    };
+    let encoded = result.and_then(|mut board| {
+        if skip && let Some(stats) = &mut board.stats {
+            stats.recording = false;
+        }
+        let source = match client {
+            Client::Vapor(Author::Session(_)) => ProjectSource::SessionStart,
+            _ => ProjectSource::CurrentFolder,
+        };
+        board.project = Some(crate::board_project(project, source));
+        let conflict = !board.conflicts.is_empty();
+        let body = match (json, conflict) {
+            (true, true) => crate::conflict_reply(&board).to_string(),
+            (true, false) => serde_json::to_string(&board).map_err(|e| e.to_string())?,
+            (false, true) => crate::conflict_message(&board),
+            (false, false) => {
+                let (page, suggest) = match action {
+                    Action::Read(q) => (q.page, q.suggest),
+                    _ => (0, false),
+                };
+                crate::render(&board, page, suggest, "vapor-field")
+            }
+        };
+        Ok((board, Reply { body, conflict }))
+    });
+    if !skip {
+        let sample = encoded
+            .as_ref()
+            .ok()
+            .map(|(board, reply)| (board, reply.body.len()));
+        record(db, project, client, action, sample, at, elapsed);
+    }
+    encoded.map(|(_, reply)| reply)
+}
 
 pub fn render(s: &Stats) -> String {
     let start = s
@@ -44,7 +123,7 @@ pub fn render(s: &Stats) -> String {
     }
     let _ = write!(
         out,
-        "\nCalls {} · Errors {} · Pending {} · Dropped {} · Estimated reply bytes {}\n\
+        "\nCalls {} · Errors {} · Pending {} · Dropped {} · Reply bytes {}\n\
          Read hits {} · Misses {} · Hits from other writers {} · Truncated {}\n\
          Files reserved {} · Renewed {} · Finished {} · Replays {}\n\
          Conflicts {} · Own {} · Other writers {} · Stale revisions {}",

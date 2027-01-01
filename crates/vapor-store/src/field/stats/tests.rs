@@ -5,8 +5,8 @@
 
 use super::*;
 use vapor_proto::field::{
-    Change, Citation, Conflict, Draft, Match, Query, RequestImpact, Reservation, Reserve, Status,
-    StatusPage,
+    Change, Citation, Conflict, Draft, Entry, Match, Query, RequestImpact, Reservation, Reserve,
+    Status, StatusPage,
 };
 use vapor_proto::home::Chapter;
 
@@ -17,6 +17,10 @@ fn read() -> Action {
         "query-private".into(),
         Some("file-private".into()),
     ))
+}
+
+fn encoded(board: &Board) -> Option<(&Board, usize)> {
+    Some((board, serde_json::to_vec(board).unwrap().len()))
 }
 
 fn entry(session: &str, kind: Kind) -> Entry {
@@ -45,7 +49,7 @@ fn miss(db: &VaporStore, project: &str, at: u64) {
     let counts = measure(
         READER,
         &action,
-        Ok(&Board::default()),
+        encoded(&Board::default()),
         at,
         Duration::from_micros(100),
     );
@@ -81,7 +85,7 @@ fn opt_out_and_reading_the_report_are_side_effect_free() {
             days: 1,
             storage: false,
         },
-        Ok(&board),
+        encoded(&board),
         DAY,
         Duration::ZERO,
     );
@@ -102,19 +106,19 @@ fn empty_projects_keep_separate_counts_without_creating_boards_or_storing_text()
         ],
         ..Board::default()
     };
-    let mut hit = measure(READER, &action, Ok(&board), DAY, Duration::from_micros(101));
+    let mut hit = measure(
+        READER,
+        &action,
+        encoded(&board),
+        DAY,
+        Duration::from_micros(101),
+    );
     follow_through(&db.field_stats, key, READER, &board, DAY, &mut hit);
     enqueue(&db, key, hit);
     enqueue(
         &db,
         key,
-        measure(
-            READER,
-            &action,
-            Err("error-private"),
-            DAY,
-            Duration::from_micros(101),
-        ),
+        measure(READER, &action, None, DAY, Duration::from_micros(101)),
     );
     miss(&db, "other-private", DAY);
     let s = stats(&db, project, 1, DAY);
@@ -130,7 +134,11 @@ fn empty_projects_keep_separate_counts_without_creating_boards_or_storing_text()
     );
     assert_eq!((s.total.peer_records, s.total.own_records), (1, 1));
     assert_eq!(s.total.p95_us, Some(250));
-    assert!(s.total.response_bytes > 0);
+    // [field.project] Additional failures without a board do not add bytes.
+    assert_eq!(
+        s.total.response_bytes,
+        serde_json::to_vec(&board).unwrap().len() as u64
+    );
     let wire = serde_json::to_string(&s).unwrap();
     assert!(!wire.contains("private"));
     let decoded: Stats = serde_json::from_str(&wire).unwrap();
@@ -185,8 +193,14 @@ fn chapter_and_related_hits_count_responses_and_exclude_direct_matches() {
         chapters: true,
         ..Query::default()
     });
-    let c = measure(READER, &find, Ok(&board), DAY, Duration::ZERO);
-    let skipped = measure(READER, &find, Ok(&Board::default()), DAY, Duration::ZERO);
+    let c = measure(READER, &find, encoded(&board), DAY, Duration::ZERO);
+    let skipped = measure(
+        READER,
+        &find,
+        encoded(&Board::default()),
+        DAY,
+        Duration::ZERO,
+    );
     assert_eq!(skipped.chapter_lookups, 0);
     assert_eq!(
         (c.hits, c.chapter_lookups, c.chapter_hits, c.chapters),
@@ -206,7 +220,7 @@ fn chapter_and_related_hits_count_responses_and_exclude_direct_matches() {
             }],
             ..Board::default()
         };
-        let c = measure(READER, &ask, Ok(&board), DAY, Duration::ZERO);
+        let c = measure(READER, &ask, encoded(&board), DAY, Duration::ZERO);
         assert_eq!(
             (c.hits, c.related_lookups, c.related_hits),
             (1, 1, expected)
@@ -239,7 +253,7 @@ fn peer_exposure_ages_and_links_have_separate_denominators() {
         }),
         ..Board::default()
     };
-    let c = measure(READER, &action, Ok(&board), 8 * DAY, Duration::ZERO);
+    let c = measure(READER, &action, encoded(&board), 8 * DAY, Duration::ZERO);
     assert_eq!(
         (c.hits, c.misses, c.peer_hits, c.peer_records),
         (1, 0, 1, 3)
@@ -256,7 +270,13 @@ fn peer_exposure_ages_and_links_have_separate_denominators() {
         (c.linked_requests, c.stale_requests, c.checked_requests),
         (4, 2, 1)
     );
-    let anonymous = measure(Author::Person, &action, Ok(&board), DAY, Duration::ZERO);
+    let anonymous = measure(
+        Author::Person,
+        &action,
+        encoded(&board),
+        DAY,
+        Duration::ZERO,
+    );
     assert_eq!(
         (anonymous.peer_hits, anonymous.unattributed_records),
         (0, 3)
@@ -281,7 +301,7 @@ fn note_retries_count_on_the_day_of_the_retry_and_keep_the_original_reply() {
         (DAY, Author::Session("another"), 0),
     ] {
         let board = db.field_action("app", author, &action, || at).unwrap();
-        let counts = measure(author, &action, Ok(&board), at, Duration::ZERO);
+        let counts = measure(author, &action, encoded(&board), at, Duration::ZERO);
         assert_eq!((counts.calls, counts.replays), (1, replays));
         let bytes = serde_json::to_vec(&board).unwrap();
         if replays != 0 {
@@ -321,7 +341,8 @@ fn conflicts_and_replays_count_attempts_without_inflating_acquisitions_or_renewa
             .collect(),
         ..Board::default()
     };
-    let sample = |action: &Action, b: &Board| measure(READER, action, Ok(b), DAY, Duration::ZERO);
+    let sample =
+        |action: &Action, b: &Board| measure(READER, action, encoded(b), DAY, Duration::ZERO);
     let c = sample(&reserve, &b);
     assert_eq!(
         (
@@ -529,12 +550,12 @@ fn queue_capacity_and_latency_buckets_are_bounded() {
         c.add(&measure(
             READER,
             &action,
-            Err("timeout"),
+            None,
             DAY,
             Duration::from_micros(100),
         ));
     }
-    let overflow = measure(READER, &action, Err("timeout"), DAY, Duration::MAX);
+    let overflow = measure(READER, &action, None, DAY, Duration::MAX);
     c.add(&overflow);
     assert_eq!(c.p95_us, Some(100));
     c.add(&overflow);
@@ -572,7 +593,7 @@ fn observe(
     board: &Board,
     at: u64,
 ) -> Counts {
-    let mut c = measure(author, action, Ok(board), at, Duration::ZERO);
+    let mut c = measure(author, action, encoded(board), at, Duration::ZERO);
     let key = Key::new(project, author, action, at).unwrap();
     follow_through(buffer, key, author, board, at, &mut c);
     c

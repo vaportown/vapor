@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vapor_proto::field::{
-    Action, Board, ConflictKind, Entry, Kind, MatchReason,
+    Action, Board, ConflictKind, Kind, MatchReason,
     stats::{Caller, Counts, LATENCY_US, MAX_DAYS, Operation, Row, Stats, Storage},
 };
 
@@ -98,42 +98,6 @@ impl Key {
     }
 }
 
-// Fixed allowances for JSON keys, punctuation, and numbers plus variable
-// strings. Avoid serializing or copying the board a second time.
-fn entry_bytes(e: &Entry) -> usize {
-    let d = &e.draft;
-    140 + d.topic.len()
-        + d.text.len()
-        + d.file.as_ref().map_or(0, String::len)
-        + d.source.as_ref().map_or(0, String::len)
-        + e.session.as_ref().map_or(0, String::len)
-        + e.worker.as_ref().map_or(0, String::len)
-}
-
-fn response_bytes(b: &Board) -> u64 {
-    let mut bytes = 42 + b.entries.iter().map(entry_bytes).sum::<usize>() + b.matches.len() * 48;
-    for conflict in &b.conflicts {
-        bytes += 40 + conflict.entry.as_ref().map_or(0, entry_bytes);
-    }
-    for impact in &b.request_impact {
-        bytes += 48 + impact.topic.len();
-    }
-    for c in &b.chapters {
-        bytes += 96
-            + c.source.len()
-            + c.chapter.session.len()
-            + c.chapter.summary.len()
-            + c.chapter.title.len();
-    }
-    if let Some(s) = &b.status {
-        bytes += 80
-            + s.removed.len() * 8
-            + s.next.as_ref().map_or(0, String::len)
-            + s.cursor.as_ref().map_or(0, String::len);
-    }
-    bytes as u64
-}
-
 fn read_counts(c: &mut Counts, b: &Board, author: Author<'_>, at: u64) {
     let reader = author.identity().ok().flatten();
     for entry in &b.entries {
@@ -189,7 +153,7 @@ fn read_counts(c: &mut Counts, b: &Board, author: Author<'_>, at: u64) {
 fn measure(
     author: Author<'_>,
     action: &Action,
-    result: Result<&Board, &str>,
+    reply: Option<(&Board, usize)>,
     at: u64,
     elapsed: Duration,
 ) -> Counts {
@@ -211,11 +175,11 @@ fn measure(
         ..Counts::default()
     };
     c.latency[LATENCY_US.partition_point(|&bound| bound < c.max_us)] = 1;
-    let Ok(board) = result else {
+    let Some((board, bytes)) = reply else {
         c.errors = 1;
         return c;
     };
-    c.response_bytes = response_bytes(board);
+    c.response_bytes = bytes as u64;
     c.replays = u64::from(board.replayed || board.reused_note);
     for conflict in &board.conflicts {
         c.conflicts += 1;
@@ -471,12 +435,14 @@ pub enum Client<'a> {
 }
 
 /// A standalone process writes before it exits. Daemon calls share a batch.
+/// Only a board reply has an encoded length. Count other failures as errors
+/// without passing their messages to the recorder.
 pub fn record(
     db: &VaporStore,
     project: &str,
     client: Client<'_>,
     action: &Action,
-    result: Result<&Board, &str>,
+    reply: Option<(&Board, usize)>,
     at: u64,
     elapsed: Duration,
 ) {
@@ -490,8 +456,8 @@ pub fn record(
     if matches!(client, Client::Standalone(_)) {
         key.caller = Caller::Standalone;
     }
-    let mut counts = measure(author, action, result, at, elapsed);
-    if let Ok(board) = result {
+    let mut counts = measure(author, action, reply, at, elapsed);
+    if let Some((board, _)) = reply {
         follow_through(&db.field_stats, key, author, board, at, &mut counts);
     }
     enqueue(db, key, counts);

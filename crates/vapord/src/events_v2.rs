@@ -1713,13 +1713,15 @@ pub(crate) mod tests {
         state.emit_event(PoolEvent::TaskUpdated(task));
         // [field.project] Stop with a batch smaller than the flush threshold.
         let db = state.vapor_store().unwrap();
+        let board = Board::default();
+        let bytes = serde_json::to_vec(&board).unwrap().len();
         for _ in 0..2 {
             stats::record(
                 &db,
                 "project",
                 stats::Client::Vapor(Author::Person),
                 &Action::Read(Default::default()),
-                Ok(&Board::default()),
+                Some((&board, bytes)),
                 1,
                 Duration::ZERO,
             );
@@ -1745,6 +1747,10 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(report.pending, 0);
         assert_eq!(report.total.calls, if stats::enabled() { 2 } else { 0 });
+        assert_eq!(
+            report.total.response_bytes,
+            report.total.calls * bytes as u64
+        );
         let (busy, log, checkpointed) = db.checkpoint_passive().unwrap();
         assert_eq!(busy, 0);
         assert_eq!(checkpointed, log);

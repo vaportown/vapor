@@ -6,11 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::{env, path::PathBuf, process::ExitCode};
-use vapor_field::verification;
-use vapor_field::{
-    board_project, check_action, conflict_message, conflict_reply, parse, project, render,
-};
-use vapor_proto::field::{Action, Board, ProjectSource};
+use vapor_field::{check_action, parse, project, stats, verification};
 use vapor_store::{VaporStore, default_vapor_db_path};
 
 const HELP: &str = "\
@@ -65,7 +61,7 @@ Run vapor field in Vapor to search and cite chapters from sessions.";
 
 enum Failure {
     Message(String),
-    Conflict(Box<Board>),
+    Conflict(String),
 }
 
 impl From<String> for Failure {
@@ -147,34 +143,20 @@ fn run(args: &[String]) -> Result<(String, bool), Failure> {
     }
     let (action, json) = parse(args).map_err(|e| e.replace("vapor field", "vapor-field"))?;
     check_action(&action)?;
-    let (page, suggest) = match &action {
-        Action::Read(q) => (q.page, q.suggest),
-        _ => (0, false),
-    };
     let folder = env::current_dir()
         .ok()
         .and_then(|path| path.into_os_string().into_string().ok())
         .and_then(|path| project(&path))
         .ok_or("Field could not find the project folder.")?;
-    let mut board = VaporStore::field_local(
-        &default_vapor_db_path(&home),
-        &folder,
-        name,
-        action,
-        vapor_os::time::now_secs,
-    )?;
-    board.project = Some(board_project(&folder, ProjectSource::CurrentFolder));
-    if !board.conflicts.is_empty() {
-        return Err(Failure::Conflict(Box::new(board)));
+    let start = std::time::Instant::now();
+    let (db, author) = VaporStore::open_local_field(&default_vapor_db_path(&home), name, &action)?;
+    let result = db.field_action(&folder, author, &action, vapor_os::time::now_secs);
+    let output = stats::Output::Standalone { author, json };
+    let reply = stats::reply(&db, &folder, output, &action, result, start)?;
+    if reply.conflict {
+        return Err(Failure::Conflict(reply.body));
     }
-    if json {
-        Ok((
-            serde_json::to_string(&board).map_err(|e| e.to_string())?,
-            true,
-        ))
-    } else {
-        Ok((render(&board, page, suggest, "vapor-field"), true))
-    }
+    Ok((reply.body, true))
 }
 
 fn main() -> ExitCode {
@@ -206,9 +188,7 @@ fn main() -> ExitCode {
                 Failure::Message(message) if json => {
                     serde_json::json!({"error":message}).to_string()
                 }
-                Failure::Message(message) => message,
-                Failure::Conflict(board) if json => conflict_reply(&board).to_string(),
-                Failure::Conflict(board) => conflict_message(&board),
+                Failure::Message(message) | Failure::Conflict(message) => message,
             };
             eprintln!("{}", safe(message));
             ExitCode::FAILURE

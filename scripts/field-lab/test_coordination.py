@@ -121,6 +121,30 @@ class Coordination(unittest.TestCase):
         self.assertEqual(delta["status"]["removed"], [n])
         self.assertEqual([e["kind"] for e in delta["entries"]], ["note"])
 
+    def test_reply_bytes_include_the_project_and_escaped_conflict(self):
+        # [field.project] Compare with the complete JSON replies, excluding
+        # stdout's trailing newline. Reading the count must leave it unchanged.
+        replies = [
+            self.call("find", "--file", "missing.rs"),
+            self.call("work", "edit", 'Keep "café" in the file.', "--file", "a", name="ada"),
+            self.call("work", "edit", "Same path", "--file", "a", name="ben", error=True),
+        ]
+        page = self.call("status", "--file", "a")
+        replies.extend([page, self.call("status", "--file", "a", "--after", page["status"]["cursor"])])
+        counts = self.call("stats")["stats"]["total"]
+        self.assertEqual(counts["calls"], len(replies))
+        encoded = [json.dumps(r, ensure_ascii=False, separators=(",", ":")).encode() for r in replies]
+        self.assertEqual(counts["response_bytes"], sum(map(len, encoded)))
+        self.assertEqual(counts, self.call("stats")["stats"]["total"])
+
+        # The standalone text path writes its rendered reply directly.
+        text = subprocess.check_output([BINARY, "find", "--file", "a"],
+                                       cwd=self.folder, env=self.env, timeout=15)
+        self.assertIn("café".encode(), text)
+        after = self.call("stats")["stats"]["total"]
+        self.assertEqual(after["response_bytes"] - counts["response_bytes"],
+                         len(text.removesuffix(b"\n")))
+
     def test_repeated_note_counts_a_retry_without_changing_the_reply(self):
         # [field.project] A lost reply can produce two calls for one note.
         note = ("note", "handoff", "Run the parser tests.")
