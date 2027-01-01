@@ -252,26 +252,36 @@ impl Step {
     /// Letters typed one after another undo together, a word at a time. So do letters
     /// deleted one after another.
     fn join(&mut self, next: &Self) -> bool {
-        if !(self.typing && next.typing && self.after == next.before) {
-            return false;
-        }
-        let space = |c: Option<char>| c.is_some_and(char::is_whitespace);
-        // The first letter may have taken the place of a selection.
-        if (self.old.text.is_empty() || !self.new.text.is_empty())
-            && next.old.text.is_empty()
-            && self.start + self.new.text.len() == next.start
-            && (!space(self.new.text.chars().next_back()) || space(next.new.text.chars().next()))
-        {
-            self.new.text.push_str(&next.new.text);
-        } else if self.new.text.is_empty()
-            && next.new.text.is_empty()
-            && next.start + next.old.text.len() == self.start
-        {
-            let mut old = next.old.clone();
-            old.add(mem::take(&mut self.old));
-            (self.start, self.old) = (next.start, old);
-        } else {
-            return false;
+        use vapor_core::presentation::{Group, group};
+        let facts = [
+            self.typing && next.typing && self.after == next.before,
+            self.old.text.is_empty(),
+            next.new.text.is_empty(),
+            self.new
+                .text
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace),
+            next.new
+                .text
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace),
+        ];
+        match group(
+            facts,
+            self.start,
+            self.new.text.len(),
+            next.start,
+            next.old.text.len(),
+        ) {
+            Group::Insert => self.new.text.push_str(&next.new.text),
+            Group::Delete => {
+                let mut old = next.old.clone();
+                old.add(mem::take(&mut self.old));
+                (self.start, self.old) = (next.start, old);
+            }
+            Group::Separate => return false,
         }
         self.after = next.after;
         true

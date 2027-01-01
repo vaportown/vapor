@@ -67,6 +67,11 @@ pub fn correspond(flags: u8) -> u8 {
 @export("vapor_read_v1")
 pub fn read_to(seen: u32, top: u32, bottom: u32, height: u32,
                since: u64, now: u64) -> u64 {
+    steady_prefix(seen, top, bottom, height, since, now)
+}
+
+pub fn steady_prefix(seen: u32, top: u32, bottom: u32, height: u32,
+                     since: u64, now: u64) -> u64 {
     if top >= bottom || bottom > height || seen > height { return 0 }
     if top <= seen && bottom > seen && held(.Shown(since), now) {
         return bottom.to_u64() + 1

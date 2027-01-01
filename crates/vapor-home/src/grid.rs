@@ -172,8 +172,41 @@ impl Grid {
     /// Adds the bytes that turn `old`, which has the same size, into this. It adds nothing
     /// when they are the same.
     pub fn changes(&self, old: &Self, out: &mut String) {
+        self.redraw(old, out, cfg!(feature = "desktop"));
+    }
+
+    fn redraw(&self, old: &Self, out: &mut String, _blood: bool) {
         let mut pen = Pen::default();
+        #[cfg(feature = "desktop")]
+        let mut facts = Vec::with_capacity(usize::from(self.cols));
         for (y, (row, before)) in self.rows().zip(old.rows()).enumerate() {
+            #[cfg(feature = "desktop")]
+            if _blood {
+                // No text crosses the boundary. Blood plans the dirty cells
+                // and trailing erase. Pen alone emits terminal escapes.
+                facts.clear();
+                facts.extend(row.iter().zip(before).map(|(a, b)| {
+                    let many =
+                        matches!(a.glyph, Glyph::Many(_)) || matches!(b.glyph, Glyph::Many(_));
+                    u8::from(a != b)
+                        | u8::from(*a != BLANK) << 1
+                        | u8::from(*b != BLANK) << 2
+                        | u8::from(many) << 3
+                }));
+                if let Some((ink, erase)) = vapor_core::presentation::paint(&mut facts) {
+                    for (x, &write) in ink.iter().enumerate() {
+                        if write == 1 {
+                            pen.write((x, y), &row[x], out);
+                        }
+                    }
+                    if erase {
+                        pen.go((ink.len(), y), out);
+                        pen.dip(Look::default(), out);
+                        out.push_str("\x1b[K");
+                    }
+                    continue;
+                }
+            }
             // The empty end of a row is erased in one go.
             let end = row.iter().rposition(|c| *c != BLANK).map_or(0, |x| x + 1);
             // Terminals disagree about the width of a letter made of several code points, so
@@ -627,6 +660,12 @@ pub(crate) mod tests {
         fn the_changes_turn_one_frame_into_the_next(old in any_grid(), new in any_grid()) {
             let mut bytes = String::new();
             new.changes(&old, &mut bytes);
+            #[cfg(feature = "desktop")]
+            {
+                let mut reference = String::new();
+                new.redraw(&old,&mut reference,false);
+                prop_assert_eq!(&bytes, &reference);
+            }
             let mut screen = old;
             play(&mut screen, &bytes);
             prop_assert_eq!(screen.text(), new.text());
