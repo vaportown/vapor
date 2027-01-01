@@ -291,6 +291,20 @@ async fn git_uses_only_project_refs_and_never_treats_a_ref_as_an_option() {
         let mut s = source(Kind::Git, "HEAD");
         s.test = Test::Eq;
         s.value = git(&["rev-parse", "HEAD"]);
+        // On macOS, PATH can select a different Git during setup. Let the
+        // system launcher resolve its toolchain before timing the two reads.
+        #[cfg(target_os = "macos")]
+        {
+            let version = std::process::Command::new("/usr/bin/git")
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("LC_ALL", "C")
+                .arg("--version")
+                .output()
+                .unwrap();
+            assert!(version.status.success(), "System Git failed to start");
+        }
         assert_eq!(local::observe(root, &s).unwrap().matched, Some(true));
         for invalid in ["--help", "HEAD:secret", "HEAD~1"] {
             s.target = invalid.into();
