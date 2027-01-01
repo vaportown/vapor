@@ -1000,8 +1000,12 @@ proptest! {
             }
             let name = item.name(usize::MAX).concat();
             whole.extend(words(&name).into_iter().map(|(_, name)| name.to_owned()));
-            if !rows.short || item.must {
+            if rows.short && first && !item.fixed && item.what == What::Switch(Setting::QuestionHints) {
+                whole.push("Lines to local Ollama.".into());
+            } else if !rows.short || item.must {
                 whole.push(item.says.clone());
+            } else if item.what == What::Switch(Setting::MissionScaling) {
+                whole.push("Use spare weekly quota.".into());
             } else if item.what == What::Switch(Setting::Shepherd) && (first || !item.on) {
                 whole.push("GitHub PRs every 2h.".into());
             }

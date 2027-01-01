@@ -1966,9 +1966,10 @@ mod tests {
         let changes = prepare(&current, keep.into(), None, None, true).unwrap();
         let mut file = changes.saved.unwrap();
         assert!(file.confirmed.take().is_some());
-        // Hints have a launch default, not a fixed service override. Save
-        // the choice shown at confirmation even when it matches the default.
+        // Save both choices as shown at confirmation. Neither has a
+        // fixed service override, even when it matches the default.
         assert_eq!(file.question_hints.take(), Some(false));
+        assert_eq!(file.mission_scaling.take(), Some(true));
         assert_eq!(file, Saved::read(Some(saved)).unwrap());
         assert_eq!(fs::read_to_string(approvals).unwrap(), r#"{"mode":"auto"}"#);
         current.env = |_| Some("on".into());
