@@ -24,9 +24,12 @@ use vapor_providers::{LOGIN_STATUS_TIMEOUT, agy_profile, claude_auth, sharing};
 /// What people trip over on Claude's pages. The address goes in first, and then a field asks for
 /// a code next to a button that says "Verify email address".
 const CLAUDE_PAGES: &str = "\
-Claude asks you to sign in again, even when claude.ai is open in that browser.
-If it asks for a verification code, open the link in the newest email from Claude to see the code, \
-because the code of an older email is refused.";
+Claude can ask you to sign in even if
+claude.ai is open in that browser.
+For an email verification code, open
+the link in Claude’s newest email.
+Enter that code on the sign-in page
+in your browser.";
 
 const USAGE: &str =
     "usage: vapor harness login <claude|codex|antigravity|harness-id> [--private] [--default]";
@@ -546,7 +549,7 @@ impl SignIn {
     ) -> Result<Account, Failed> {
         let client = name(place.client);
         if !*done {
-            println!("{client} opens your browser to sign in. Vapor never sees your password.");
+            println!("{client} opens your browser.\nVapor never sees your password.");
             if place.client == ProviderKind::Claude {
                 println!("{CLAUDE_PAGES}");
             }

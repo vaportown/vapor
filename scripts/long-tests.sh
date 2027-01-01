@@ -7,8 +7,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # The daemon's unit tests that wait on script runtimes, timeouts, polls on processes, or a
-# second run of their own binary. The guard in crates/vapord/src/long_run.rs checks that
-# this list is exactly the ignored unit tests (except those that need local prerequisites).
+# second run of their own binary. The guard in crates/vapord/src/long_run.rs checks both
+# lists against the ignored unit tests, except those that need local prerequisites.
 VAPORD_LONG_RUN=(
   approvals::tests::a_trail_without_record_approvals_is_detected
   auto_claim::tests::a_codex_reset_is_used_before_it_is_lost
@@ -30,8 +30,11 @@ VAPORD_LONG_RUN=(
   claude_login::tests::a_panicking_renewal_is_a_failure_with_the_retry_wait
   claude_login::tests::a_probe_pass_reads_the_expiry_of_a_profile_one_harness_owns
   claude_login::tests::a_renewal_clicks_authorize_once_verifies_the_new_expiry_and_clears_the_record
+  claude_login::tests::a_sign_in_can_return_from_needs_you_without_a_session
   claude_login::tests::a_sign_in_that_lands_inside_the_window_counts_as_a_failure
+  claude_login::tests::a_sign_in_without_a_date_can_be_cancelled_and_retried
   claude_login::tests::an_unreachable_browser_stops_before_claude_code_starts
+  claude_login::tests::removing_a_login_before_its_first_prompt_cancels_the_renewal
   command::shutdown::tests::a_signal_right_after_registration_reaches_the_shutdown_path
   command::shutdown::tests::a_stop_in_the_last_moments_of_a_restart_ends_the_daemon
   home::reclaim::tests::automatic_cleanup_requires_the_original_checkout_at_session_start
@@ -72,6 +75,12 @@ VAPORD_LONG_RUN=(
   state::slot_owner::only_the_named_login_gets_a_lease_across_a_restart
   state::tests::usage_probes_sync_meter_readiness_across_exhaustion_and_recovery
   update::tests::the_next_release_starts_in_the_place_of_the_service
+)
+
+# Give the real Git probe its own process. Running it alongside the other
+# subprocess fixtures can exhaust the same five seconds it has in the daemon.
+VAPORD_GIT_PROBE=(
+  missions::observe::tests::git_uses_only_project_refs_and_never_treats_a_ref_as_an_option
 )
 
 # Cargo's options for the packages of this run. What is tested together decides the features of what it shares, so
@@ -128,10 +137,11 @@ case "$1" in
     fi
     # Without names, --ignored would run every ignored unit test in the workspace,
     # including ones that write tracked files or need the network.
-    if [[ "${#VAPORD_LONG_RUN[@]}" -eq 0 ]]; then
-      echo "VAPORD_LONG_RUN is empty" >&2
+    if [[ "${#VAPORD_LONG_RUN[@]}" -eq 0 || "${#VAPORD_GIT_PROBE[@]}" -ne 1 ]]; then
+      echo "Expected one isolated Git probe and a nonempty list of daemon tests." >&2
       exit 1
     fi
+    cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --lib --quiet -- --ignored --exact "${VAPORD_GIT_PROBE[@]}"
     cargo test --manifest-path "$ROOT_DIR/Cargo.toml" "${tested[@]}" --lib --quiet -- --ignored --exact "${VAPORD_LONG_RUN[@]}"
     ;;
 esac

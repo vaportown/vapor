@@ -57,8 +57,25 @@ impl Reader {
 
     /// Reads on, for about `limit` bytes. Says what models answered, and whether more is left.
     pub fn read(&mut self, path: &Path, limit: u64) -> io::Result<(Vec<Answer>, bool)> {
+        self.scan(path, limit, true)
+    }
+
+    /// [sessions.live] The chart has a separate cursor. It needs the same
+    /// answers, but the meter already tracks helper activity for each login.
+    pub fn read_usage(&mut self, path: &Path, limit: u64) -> io::Result<(Vec<Answer>, bool)> {
+        self.scan(path, limit, false)
+    }
+
+    fn scan(
+        &mut self,
+        path: &Path,
+        limit: u64,
+        track_agents: bool,
+    ) -> io::Result<(Vec<Answer>, bool)> {
         let mut file = open_record(path)?;
-        let (mut answers, more) = self.place.read(&mut file, self.writer, &self.own, limit)?;
+        let (mut answers, more) =
+            self.place
+                .scan(&mut file, self.writer, &self.own, limit, track_agents)?;
         // Only an older Claude Code leaves out the calls that shorten a conversation.
         let shortened = |a: &Answer| a.tokens.is_none() && a.model.is_empty();
         if self.writer == Writer::Claude && answers.iter().any(shortened) {

@@ -502,6 +502,17 @@ final class VaporAppTests: XCTestCase {
         XCTAssertEqual(deliverer.delivered.count, 2)
         let login = Need(id: "login", kind: .signIn, from: "Work", text: "Sign in again.")
         XCTAssertEqual(NotificationCoordinator.makePayload(for: login).subtitle, "Needs sign-in")
+        let page = Need(id: "login", kind: .signIn, from: "Work",
+                        text: "Enter any code on Claude’s page in Vapor Browser.",
+                        reply: .one([Answer(id: "open", label: "Open browser", opens: true)]), seen: "waiting")
+        show([page])
+        XCTAssertEqual(deliverer.delivered.last?.subtitle, "Needs you in Vapor Browser")
+        XCTAssertNil(deliverer.delivered.last?.target)
+        show([page])
+        XCTAssertEqual(deliverer.delivered.count, 3)
+        show([login])
+        XCTAssertEqual(deliverer.delivered.last?.subtitle, "Needs sign-in")
+        XCTAssertEqual(deliverer.delivered.count, 4)
     }
 
     // [queue.next] A question asked while another pane is in front can outlive that pane.

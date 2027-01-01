@@ -22,6 +22,7 @@ pub mod findings;
 mod limit;
 pub mod pacing;
 pub mod recovery;
+pub mod scaling;
 pub mod stop;
 pub mod wake;
 pub mod watches;
@@ -38,8 +39,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use vapor_proto::dispatch::Started;
 use vapor_proto::home::{Client, Effort, Family, MissionState, ModelRow, Secs, SessionState};
 use vapor_proto::missions::{
-    ANSWER, Act, Author, AutoStop, Entry, EntryKind, Limit, ManagerAnswer, MissionRecord,
-    NO_ANSWER, Status,
+    ANSWER, Act, Author, AutoStop, Entry, EntryKind, Limit, ManagerAnswer, MissionActivity,
+    MissionRecord, MissionReport, MissionReview, MissionSummary, NO_ANSWER, Status,
 };
 use vapor_proto::settings::Quality;
 use vapor_proto::{AccountId, MessageDeliveryMode};
@@ -89,7 +90,8 @@ const MAX_BRIEF: usize = 20_000;
 const MAX_TOLD: usize = 8_000;
 /// How much of a worker's last answer goes into the log. A turn gets all of it in a file.
 const RESULT: usize = 2_000;
-const HEADLINE: usize = 240;
+/// Maximum characters in a routine mission update, including the ellipsis.
+pub const HEADLINE: usize = 240;
 /// Ended workers that stay in the record.
 const REMEMBERED: usize = 12;
 /// This many pending entries call for a review even if none asks for one.
@@ -112,6 +114,7 @@ const CARRY_ON: &str = "This session ended in the middle of its work, and Vapor 
 pub struct Manager {
     pub plan: vapor_proto::missions::Plan,
     pub pace: pacing::Pace,
+    pub scaling: scaling::Extra,
     pub wake: wake::Wake,
     pub watches: watches::State,
     pub findings: vapor_proto::missions::Findings,
@@ -138,6 +141,9 @@ pub struct Manager {
     pub started_through: u64,
     /// Entries a successful turn read beyond a gap in the log.
     pub read_ahead: BTreeSet<u64>,
+    /// Display only. Never base scheduling or authority on this record.
+    #[serde(default, deserialize_with = "read_review")]
+    pub review: Option<MissionReview>,
     /// Results of retired scheduled workers. Retirement must not turn a routine
     /// result into a request for review.
     pub scheduled_results: Vec<u64>,
@@ -170,6 +176,14 @@ pub struct Manager {
     pub archived: bool,
 }
 
+// A future display format must not stop a manager from doing its work.
+fn read_review<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<MissionReview>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value)
+        .ok()
+        .filter(MissionReview::valid))
+}
+
 // The encoding of the turn counter depends on the plan. Stream both in one
 // pass, without building a second tree of the workers and their messages.
 // Destructure exhaustively so a new field must join the saved record.
@@ -179,7 +193,7 @@ impl Serialize for Manager {
         let mut row = serializer.serialize_map(None)?;
         macro_rules! fields {
             ($($name:ident),* $(,)?) => {{
-                let Self { turns, watches, findings, expected_findings, decisions, read_ahead, scheduled_results, $($name,)* } = self;
+                let Self { turns, scaling, watches, findings, expected_findings, decisions, read_ahead, review, scheduled_results, $($name,)* } = self;
                 $(row.serialize_entry(stringify!($name), $name)?;)*
                 // A log cutoff survives removing the last rule. It grants no
                 // authority and does not require an observer-aware scheduler.
@@ -192,20 +206,33 @@ impl Serialize for Manager {
                     row.serialize_entry("watches", watches)?;
                     vapor_proto::missions::TurnCount::Watched { watched: *turns }
                 };
-                if findings.is_empty() && expected_findings.is_none() {
-                    row.serialize_entry("turns", &count)?;
+                if !scaling.is_empty() {
+                    row.serialize_entry("scaling", scaling)?;
+                }
+                let count = if findings.is_empty() && expected_findings.is_none() {
+                    count
                 } else {
                     row.serialize_entry("findings", findings)?;
                     if let Some(expected) = expected_findings {
                         row.serialize_entry("expected_findings", expected)?;
                     }
-                    row.serialize_entry("turns", &vapor_proto::missions::TurnCount::Findings { findings: *turns })?;
+                    vapor_proto::missions::TurnCount::Findings { findings: *turns }
+                };
+                // An older daemon must not treat a pending extra start as
+                // ordinary work after a rollback.
+                if self.extra_opening() {
+                    row.serialize_entry("turns", &vapor_proto::missions::TurnCount::Scaling { scaling: *turns })?;
+                } else {
+                    row.serialize_entry("turns", &count)?;
                 }
                 if !decisions.is_empty() {
                     row.serialize_entry("decisions", decisions)?;
                 }
                 if !read_ahead.is_empty() {
                     row.serialize_entry("read_ahead", read_ahead)?;
+                }
+                if let Some(review) = review {
+                    row.serialize_entry("review", review)?;
                 }
                 if !scheduled_results.is_empty() {
                     row.serialize_entry("scheduled_results", scheduled_results)?;
@@ -274,6 +301,9 @@ pub struct Worker {
     /// The schedule started it. Only auto-stop needs a review of a routine result.
     #[serde(default)]
     pub scheduled: bool,
+    /// One bounded task on a subscription. It cannot take follow-up instructions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
     pub stage: Stage,
     /// The key of its last opening.
     #[serde(default)]
@@ -1159,6 +1189,198 @@ pub fn finished_with_sessions(
         })
 }
 
+/// [missions.stop] Only the recorded deadline of this plan explains a
+/// report pause. An expired date on its own is not enough.
+pub fn report_pause(shown: &vapor_proto::missions::Shown) -> Option<Secs> {
+    if shown.mission.status != Status::Paused || shown.mission.done {
+        return None;
+    }
+    let wake = &shown.progress.as_ref()?["wake"];
+    shown
+        .plan
+        .as_ref()?
+        .reported_deadline(wake["reported_at"].as_u64(), !wake["observed_at"].is_null())
+}
+
+/// [missions.list] Project on the daemon, or on the client when connected
+/// to an older daemon. Never infer a disposition from a line of prose.
+pub fn check_in(shown: &vapor_proto::missions::Shown) -> vapor_proto::missions::MissionCheckIn {
+    use vapor_proto::missions::{MissionCheckIn, PauseReason};
+    let m = &shown.mission;
+    let progress = |key: &str| shown.progress.as_ref()?.get(key);
+    let paused_for_report_at = report_pause(shown);
+    let pause = if m.status != Status::Paused {
+        None
+    } else if progress("stop").is_some_and(|s| s["outcome"] == "failed") {
+        Some(PauseReason::Failed)
+    } else if shown.state == MissionState::Done {
+        Some(PauseReason::Complete)
+    } else if paused_for_report_at.is_some() {
+        Some(PauseReason::Report)
+    } else if progress("stop").is_some_and(|s| !s["asked"].is_null()) {
+        Some(PauseReason::StopLimit)
+    } else {
+        None
+    };
+    let short = |s: &str| head(&redact_secrets(&one_line(s)), HEADLINE);
+    let mut summary = shown.summary.clone();
+    if m.status != Status::Archived
+        && summary.is_empty()
+        && let Some(objectives) = progress("watches").and_then(|w| w.get("objectives"))
+    {
+        summary.objectives = watches::State::earlier_objectives(objectives);
+    }
+    if summary.scalable.is_none() {
+        summary.scalable = scaling::possible(
+            m,
+            shown.plan.as_ref(),
+            shown.workers.len(),
+            summary.objectives.as_ref(),
+            &shown.findings,
+        );
+    }
+    MissionCheckIn {
+        id: m.id.clone(),
+        title: m.title.clone(),
+        status: m.status,
+        state: shown.state,
+        done: m.done,
+        check_at: m.check_at,
+        run_at: m.run_at,
+        report_at: shown.plan.as_ref().and_then(|p| p.report_at),
+        paused_for_report_at,
+        pause,
+        until: m.auto_stop.and_then(|s| s.until),
+        checks_passed: m.checks.as_ref().map(|c| c.problem.is_none()),
+        checks_summary: m.checks.as_ref().map(|c| short(&c.summary())),
+        updated: m.updated,
+        brief_revision: m.brief_revision,
+        last_line: m.last_line,
+        read_through: m.read_to,
+        open_request: progress("open_request").and_then(serde_json::Value::as_bool),
+        failures: progress("failures").and_then(serde_json::Value::as_u64),
+        rejected_action_limit: progress("rejected_action_limit")
+            .and_then(serde_json::Value::as_u64),
+        working: shown
+            .workers
+            .iter()
+            .filter(|w| w.state == Some(SessionState::Working))
+            .count(),
+        headline: short(&m.status_line),
+        summary,
+        expected_findings: shown.expected_findings,
+        findings_summary: (!shown.findings.is_empty()).then(|| findings::summary(&shown.findings)),
+    }
+}
+
+/// [missions.list] Preserve the manager's answer and cursor. A worker's
+/// update can arrive in the same second or while an earlier turn runs.
+pub fn summary(
+    mission: &MissionRecord,
+    manager: &Manager,
+    state: MissionState,
+    landing: bool,
+    reports: &[Entry],
+) -> MissionSummary {
+    let objectives = (mission.status != Status::Archived)
+        .then(|| manager.watches.summary())
+        .flatten();
+    let activity = if state != MissionState::Resting {
+        None
+    } else if landing {
+        Some(MissionActivity::Landing)
+    } else if objectives.as_ref().is_some_and(|p| p.remaining > 0)
+        && manager
+            .watches
+            .objectives
+            .values()
+            .all(|o| !o.open() || o.needs_review())
+        && !manager
+            .workers
+            .iter()
+            .any(|worker| stop::worker_busy(worker, None))
+    {
+        Some(MissionActivity::ManagerReview)
+    } else if mission.run_at.is_some() && mission.run_at == mission.check_at {
+        Some(MissionActivity::Scheduled)
+    } else {
+        None
+    };
+    let accepts_reports = mission.status == Status::Active
+        || (state == MissionState::Paused
+            && manager
+                .plan
+                .reported_deadline(manager.wake.reported_at, manager.wake.observed_at.is_some())
+                .is_some());
+    let report = |e: &Entry| {
+        if !accepts_reports
+            || manager.has_read(mission, e)
+            || e.seq > mission.last_line
+            || manager.watches.obsolete(e)
+        {
+            return None;
+        }
+        // Use the same redaction as the log before collapsing line breaks.
+        // A problem can contain diagnostics that belong only in the log.
+        let text = match e.kind {
+            EntryKind::Problem if e.author == Author::Worker => String::new(),
+            EntryKind::Result | EntryKind::Problem => {
+                head(&redact_secrets(&one_line(&for_a_model(e))), HEADLINE)
+            }
+            _ => return None,
+        };
+        let by = match e.author {
+            Author::Worker => e
+                .by(&mission.id)
+                .strip_prefix('w')
+                .and_then(|n| n.parse::<u32>().ok())
+                .map_or_else(|| "worker".into(), |n| format!("w{n}")),
+            Author::Vapor => "vapor".into(),
+            _ => return None,
+        };
+        let text = if text.trim().is_empty() {
+            format!("See log entry {}.", e.seq)
+        } else {
+            text
+        };
+        Some(MissionReport {
+            seq: e.seq,
+            at: e.at,
+            kind: e.kind,
+            by,
+            text,
+        })
+    };
+    let latest = reports.first().and_then(report);
+    let earlier = latest.as_ref().and_then(|last| {
+        reports
+            .get(1)
+            .filter(|e| e.seq < last.seq && e.kind != last.kind)
+            .and_then(report)
+    });
+    let review = manager
+        .review
+        .as_ref()
+        .filter(|r| {
+            r.brief_revision == mission.brief_revision
+                && r.read_through <= mission.read_to
+                && r.seq.is_none_or(|seq| seq <= mission.last_line)
+        })
+        .map(|r| MissionReview {
+            headline: head(&redact_secrets(&one_line(&r.headline)), HEADLINE),
+            ..r.clone()
+        });
+    MissionSummary {
+        scalable: manager.scalability(mission, objectives.as_ref()),
+        review,
+        activity,
+        latest,
+        earlier,
+        objectives,
+        ..Default::default()
+    }
+}
+
 /// What the list shows. `asked` says whether a question of this mission is open.
 pub fn shown(
     mission: &MissionRecord,
@@ -1337,6 +1559,7 @@ impl<'a> View<'a> {
         let workers = &mut work.step.manager.workers;
         let i = workers.iter().position(|w| w.key == key)?;
         let worker = &mut workers[i];
+        let extra = self.manager.optional_start(worker);
         // A failed local check on replay says nothing about the earlier
         // request. Keep its place until the session opens or is fenced.
         let pane = if matches!(pane, Pane::Stuck(_) | Pane::Later(_))
@@ -1357,6 +1580,21 @@ impl<'a> View<'a> {
             (Pane::Started(session), Stage::Opening { .. }) => {
                 worker.stage = Stage::Open;
                 worker.session = Some(session);
+            }
+            // [missions.reserve] A lost reply must settle under its original
+            // key. Never downgrade a refused extra to queued ordinary work.
+            (Pane::Later(_) | Pane::Stuck(_), Stage::Opening { since, asked }) if extra => {
+                *asked = true;
+                *since = self.now.saturating_sub(OPENING);
+            }
+            (Pane::Never(_), Stage::Opening { .. }) if extra => {
+                worker.stage = Stage::Ended {
+                    why: Why::Stopped,
+                    closing: false,
+                };
+                worker.owes = false;
+                let text = format!("Skipped {}. Extra work no longer fits.", worker.name);
+                work.line(Author::Vapor, EntryKind::Note, text, None);
             }
             // It opens when the mission goes on.
             (Pane::Never(_), Stage::Opening { asked: false, .. }) if !active => {
@@ -1447,6 +1685,9 @@ impl<'a> View<'a> {
     /// The chat or the person asks for something. Returns the name of a worker that starts.
     pub fn act(self, by: &Author, act: &Act) -> Result<(Step, Option<String>), String> {
         let mut work = Work::new(self);
+        if matches!(act, Act::Scale { .. }) {
+            return Err("Only a manager answer can offer extra work.".into());
+        }
         if self.manager.blocks_assignments(self.now)
             && matches!(act, Act::Start { .. } | Act::Tell { .. })
         {
@@ -1475,8 +1716,10 @@ impl<'a> View<'a> {
             _ => false,
         };
         if invalidates_answer && !work.step.lines.is_empty() {
-            if matches!(act, Act::Finding { .. }) {
-                work.step.manager.request_check(self.mission, self.now);
+            match act {
+                Act::Finding { .. } => work.step.manager.request_check(self.mission, self.now),
+                Act::Track { key, .. } => work.review_objective(key),
+                _ => {}
             }
             work.retire_completion();
         }
@@ -1549,6 +1792,12 @@ impl<'a> View<'a> {
         for (i, worker) in manager.workers.iter().enumerate() {
             let (key, session) = (worker.key.clone(), worker.session.clone());
             match &worker.stage {
+                Stage::Opening { asked: false, .. }
+                    if manager.optional_start(worker)
+                        && self.extra_login(&worker.name).is_none() =>
+                {
+                    todo.push(Do::Settle { key, session });
+                }
                 Stage::Opening { asked: false, .. }
                     if may_open
                         && !manager.blocks_assignments(now)
@@ -1779,11 +2028,18 @@ impl<'a> Work<'a> {
         if m.look_at.is_none() && mission.run_at.is_some() && mission.effort.is_some() {
             m.look_at = Some(now + 7 * DAY);
         }
+        // An older manager could request a long quiet wait even with an
+        // unresolved obstacle. Bound that wait on the first scheduler pass.
+        if m.watches.needs_review()
+            && let Some(at) = &mut m.look_at
+        {
+            *at = (*at).min(now.saturating_add(DAY));
+        }
         if m.look_at.is_none_or(|at| {
             at > now + FURTHEST
                 && Some(at) != mission.run_at
                 && Some(at) != m.watches.earlier
-                && !(m.watches.long_review() && at <= now.saturating_add(366 * DAY))
+                && at > now.saturating_add(m.watches.review_days(mission.run_at.is_some()) * DAY)
         }) {
             m.look_at = Some(now);
         }
@@ -2183,6 +2439,7 @@ impl<'a> Work<'a> {
     }
 
     fn closed(&mut self, i: usize, how: &How) {
+        let extra = self.step.manager.workers[i].optional && self.step.manager.workers[i].owes;
         let worker = &mut self.step.manager.workers[i];
         let (name, owes) = (worker.name.clone(), worker.owes);
         let why = match how {
@@ -2208,6 +2465,7 @@ impl<'a> Work<'a> {
                 return;
             }
             How::Crashed(why) => return self.failed(i, why),
+            How::Lost if extra => return self.failed(i, "the optional worker lost its pane"),
             // It goes on where it was, or with what it was told.
             How::Quit | How::Lost => {
                 worker.keep_words();
@@ -2251,6 +2509,28 @@ impl<'a> Work<'a> {
 
     /// [missions.recover] Retry once. A second failure belongs to the manager.
     fn failed(&mut self, i: usize, why: &str) {
+        if self.step.manager.workers[i].optional {
+            let worker = &mut self.step.manager.workers[i];
+            worker.stage = Stage::Ended {
+                why: Why::Failed,
+                closing: false,
+            };
+            worker.owes = false;
+            worker.failure = Some(failure_reason(why));
+            if worker.ran {
+                let text = format!(
+                    "{} couldn't finish the extra work. Review it before another attempt.",
+                    worker.name
+                );
+                self.vapor(EntryKind::Problem, i, text);
+            } else {
+                // A reservation is optional. Its expiry or refusal must not
+                // wake the manager or move the next scheduled review.
+                let text = format!("Skipped {}. The extra pass did not start.", worker.name);
+                self.vapor(EntryKind::Note, i, text);
+            }
+            return;
+        }
         let when = if self.active() {
             ""
         } else {
@@ -2302,7 +2582,10 @@ impl<'a> Work<'a> {
         let every = every.max(MINUTE);
         self.step.run_at =
             Some(run_at.saturating_add(((now - run_at) / every + 1).saturating_mul(every)));
-        if !self.step.manager.plan.judge && self.step.manager.look_at == Some(run_at) {
+        if !self.step.manager.plan.judge
+            && self.step.manager.look_at == Some(run_at)
+            && !self.step.manager.watches.needs_review()
+        {
             self.step.manager.look_at = self.step.run_at;
         }
         // [missions.stop] A final report waiting for the chat must not cost
@@ -2369,6 +2652,7 @@ impl<'a> Work<'a> {
             weaker: None,
             brief: brief.into(),
             scheduled,
+            optional: false,
             stage: Stage::Queued,
             key: String::new(),
             panes: 0,
@@ -2456,20 +2740,23 @@ impl<'a> Work<'a> {
 
     /// Closes a worker that is done, once the manager has read its result.
     fn make_room(&mut self) {
+        if let Some(i) = self.finished_slot(false) {
+            self.end(i, Why::MadeRoom);
+        }
+    }
+
+    fn finished_slot(&self, extra: bool) -> Option<usize> {
         let workers = &self.step.manager.workers;
         let closes = |w: &Worker| w.ended() && w.holds_place();
         // A result of this very step is in the log at the next look.
         if workers.iter().any(closes) || !self.step.lines.is_empty() {
-            return;
+            return None;
         }
         let news = |w: &Worker, e: &Entry| e.kind == EntryKind::Result && e.session == w.session;
-        let done = workers.iter().enumerate().position(|(i, w)| {
-            let read = w.scheduled || !self.view.new_entries().any(|e| news(w, e));
-            read && w.tell.is_none() && self.at_rest(i)
-        });
-        if let Some(i) = done {
-            self.end(i, Why::MadeRoom);
-        }
+        workers.iter().enumerate().position(|(i, w)| {
+            let read = (w.scheduled && !extra) || !self.view.new_entries().any(|e| news(w, e));
+            read && (!extra || w.reported.is_some()) && w.tell.is_none() && self.at_rest(i)
+        })
     }
 
     /// Whether an entry asks for a turn of the manager.
@@ -2555,7 +2842,7 @@ impl<'a> Work<'a> {
         self.step.manager.empty = None;
         let unread = self.view.new_entries();
         let waking: Vec<&Entry> = unread.clone().filter(|e| self.wakes(e)).collect();
-        let due = (!self.step.manager.watches.quiet || self.step.manager.wake.judging)
+        let due = (!self.step.manager.watches.waits_quietly() || self.step.manager.wake.judging)
             && self.step.manager.look_at.is_some_and(|at| at <= now);
         let pending = self
             .view
@@ -2750,13 +3037,16 @@ impl<'a> Work<'a> {
         let mut status = redact_secrets(&one_line(&answer.status));
         // A worker can delay the notice past a restart. Save the final result
         // with the mission so the notice and the log have the same words.
-        if answer.done && mission.auto_stop.is_some() {
+        let final_report = answer.done && mission.auto_stop.is_some();
+        if final_report {
             if status.len() > Entry::MAX_BYTES {
                 status.truncate(status.floor_char_boundary(Entry::MAX_BYTES - '…'.len_utf8()));
                 status.push('…');
             }
         } else {
-            status = head(&status, HEADLINE);
+            // The screen only has room for a headline. Keep the same
+            // amount of detail in the log as for a worker's answer.
+            status = head(&status, RESULT);
         }
         if status.is_empty() {
             return Err("The status is empty.".into());
@@ -2764,6 +3054,9 @@ impl<'a> Work<'a> {
         if answer.actions.len() > MAX_ACTIONS {
             return Err(Trouble::action_limit());
         }
+        // An offer lasts at most one accepted answer, even when the
+        // manager keeps the same status and check time.
+        self.step.manager.scaling.offer = None;
         for (i, act) in answer.actions.iter().enumerate() {
             if matches!(act, Act::CorrectCount { .. }) && answer.totals.is_none() {
                 return Err("Give the corrected P0 and P1 totals.".into());
@@ -2794,12 +3087,26 @@ impl<'a> Work<'a> {
         // partial batch and ask for the missing records before auto-stop.
         let missing = self.step.manager.reconcile(answer);
         let recount = held.is_none() && missing.is_some();
-        let status = held.map(str::to_owned).or(missing).unwrap_or(status);
+        let note = held.map(str::to_owned).or(missing).unwrap_or(status);
         self.step.done = answer.done && held.is_none() && !recount;
         let blocked = self.block_unverified_completion();
+        let mut note_seq = None;
         if !blocked {
-            if status != mission.status_line {
-                self.line(Author::Manager, EntryKind::Note, status.clone(), None);
+            let status = if final_report {
+                note.clone()
+            } else {
+                head(&note, HEADLINE)
+            };
+            // Equal headlines don't imply equal conclusions. Only skip
+            // an update when the saved line contains the entire note.
+            if note != mission.status_line {
+                self.line(Author::Manager, EntryKind::Note, note, None);
+                // The entire step commits against this exact revision.
+                // An idempotent receipt can reuse an earlier line, so
+                // never predict a sequence across one.
+                if self.step.lines.iter().all(|line| line.key.is_none()) {
+                    note_seq = mission.last_line.checked_add(self.step.lines.len() as u64);
+                }
             }
             self.step.status_line = status;
         }
@@ -2809,6 +3116,15 @@ impl<'a> Work<'a> {
         ahead.extend(turn.shown.iter().copied());
         while ahead.remove(&(self.step.read_to + 1)) {
             self.step.read_to += 1;
+        }
+        if !blocked && held.is_none() && !recount {
+            self.step.manager.review = Some(MissionReview {
+                at: now,
+                brief_revision: turn.brief,
+                read_through: self.step.read_to,
+                seq: note_seq,
+                headline: head(&self.step.status_line, HEADLINE),
+            });
         }
         for entry in self.view.unread {
             if entry.seq > turn.read {
@@ -2838,13 +3154,7 @@ impl<'a> Work<'a> {
             now + DONE[(before as usize).min(DONE.len() - 1)] * DAY
         } else {
             // Watches can replace a periodic review. Keep checking stalled work.
-            let days = if manager.watches.long_review() {
-                366
-            } else if self.step.run_at.is_some() {
-                7
-            } else {
-                1
-            };
+            let days = manager.watches.review_days(self.step.run_at.is_some());
             next.clamp(now + 5 * MINUTE, now + days * DAY)
         });
         if manager.wake.judging {
@@ -2854,7 +3164,13 @@ impl<'a> Work<'a> {
                 && !recount
                 && let Some(next_run) = self.step.run_at
             {
-                let earlier = next.max(now.saturating_add(5 * MINUTE));
+                // A quiet judgment can omit an objective. Do not let it
+                // replace the follow-up above with a distant run date.
+                let earlier = if manager.watches.needs_review() {
+                    next.clamp(now + 5 * MINUTE, now + DAY)
+                } else {
+                    next.max(now.saturating_add(5 * MINUTE))
+                };
                 manager.watches.earlier = (earlier < next_run).then_some(earlier);
                 manager.look_at = Some(earlier.min(next_run));
             }
@@ -2907,7 +3223,14 @@ impl<'a> Work<'a> {
             | Act::Track { .. }
             | Act::Cancel { .. }
             | Act::Signal { .. } => self.arrange(by, act)?,
-            Act::Start {
+            Act::Scale {
+                client,
+                model,
+                effort,
+                brief,
+                ..
+            }
+            | Act::Start {
                 client,
                 model,
                 effort,
@@ -2923,6 +3246,10 @@ impl<'a> Work<'a> {
                 }
                 if brief.is_empty() || brief.len() > MAX_BRIEF {
                     return Err("A worker's brief has 1 to 20,000 bytes.".into());
+                }
+                if let Act::Scale { by, .. } = act {
+                    self.offer(*by, *model, *effort, brief)?;
+                    return Ok(None);
                 }
                 let workers = &self.step.manager.workers;
                 let queued = workers.iter().filter(|w| w.stage == Stage::Queued).count();
@@ -2940,6 +3267,12 @@ impl<'a> Work<'a> {
                 let i = find(self, session)?;
                 if text.is_empty() || text.len() > MAX_TOLD {
                     return Err("Text for a worker has 1 to 8,000 bytes.".into());
+                }
+                if self.step.manager.workers[i].optional {
+                    return Err(
+                        "This worker has one optional task. Give the next task to another worker."
+                            .into(),
+                    );
                 }
                 let worker = &mut self.step.manager.workers[i];
                 let tell = worker.tell.get_or_insert_default();
@@ -3136,7 +3469,7 @@ impl<'a> Work<'a> {
             } else {
                 at
             };
-            if manager.watches.quiet && manager.turn.is_none() && self.wait.is_none() {
+            if manager.watches.waits_quietly() && manager.turn.is_none() && self.wait.is_none() {
                 poll
             } else {
                 next.min(poll)
@@ -3169,6 +3502,7 @@ impl<'a> Work<'a> {
             .fold(next, Secs::min);
         self.step.check_at = (self.step.status == Status::Active).then_some(next);
         manager.check_at = self.step.check_at;
+        self.seal_offer();
         (self.step != unchanged(self.view)).then_some(self.step)
     }
 }

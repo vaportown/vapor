@@ -1,8 +1,8 @@
 // Copyright 2026 XTE Industries LLC
 // SPDX-License-Identifier: MIT
 
-//! Each mission tile shows its title, project, and state above the manager's
-//! latest update. The detail shows usage and limits.
+//! Each mission tile shows its title, project, and state above the current
+//! update. The detail shows the reports, usage, and limits.
 //!
 //! Tap a mission or press Enter to read its brief and log. Opening the
 //! detail puts actions and worker links above the updates.
@@ -19,6 +19,10 @@ use vapor_core::usage_outlook::{clock, short, until, when};
 use vapor_proto::home::{
     FuelHistory, Home, HomeReply, HomeRequest, LogLine, Mission, MissionAct, MissionState, Need,
     ReportPause, Secs, Session, SessionState,
+};
+
+use vapor_proto::missions::{
+    EntryKind, MissionActivity, MissionReport, MissionSummary, ScaleBy, Scaling,
 };
 
 /// From this width on, the log in the list says who wrote each line.
@@ -120,20 +124,11 @@ impl Action {
     const fn of(mission: &Mission) -> &'static [Self] {
         match mission.state {
             MissionState::Archived => &[Self::Open, Self::Set(MissionAct::Reopen)],
-            MissionState::Paused => &[
+            _ if !active(mission) => &[
                 Self::Open,
                 Self::Set(MissionAct::Resume),
                 Self::Set(MissionAct::Archive),
             ],
-            MissionState::Done | MissionState::NeedsYou
-                if mission.auto_stop.is_some() && mission.next_check.is_none() =>
-            {
-                &[
-                    Self::Open,
-                    Self::Set(MissionAct::Resume),
-                    Self::Set(MissionAct::Archive),
-                ]
-            }
             _ => &[
                 Self::Open,
                 Self::Set(MissionAct::Pause),
@@ -180,7 +175,7 @@ impl Action {
 
 /// What needs the person, then what works, then what Vapor looks at next, and at last what is
 /// paused. Of the archived ones, the newest comes first.
-fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
+pub(crate) fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
     let place = |m: &Mission| match m.state {
         MissionState::NeedsYou => (0, 0),
         MissionState::Working => (1, 0),
@@ -200,10 +195,12 @@ fn in_order(home: &Home, archived: bool) -> Vec<&Mission> {
 }
 
 const fn active(mission: &Mission) -> bool {
-    !matches!(mission.state, MissionState::Paused | MissionState::Archived)
-        && !(matches!(mission.state, MissionState::Done | MissionState::NeedsYou)
-            && mission.auto_stop.is_some()
-            && mission.next_check.is_none())
+    match mission.state {
+        MissionState::Paused | MissionState::Archived => false,
+        MissionState::Done => mission.next_check.is_some(),
+        MissionState::NeedsYou if mission.auto_stop.is_some() => mission.next_check.is_some(),
+        _ => true,
+    }
 }
 
 /// For a week after the last archive, the heading stays, so that the mission is within reach.
@@ -213,18 +210,9 @@ fn any(home: &Home, now: Secs) -> bool {
     home.missions.iter().any(shows)
 }
 
-// [missions.stop] A manual pause can leave a question open. Keep the Resume action.
+// [missions.stop] A pause can leave a question open. Its answer does not resume work.
 fn request<'a>(mission: &Mission, home: &'a Home) -> Option<&'a Need> {
-    if mission.state != MissionState::NeedsYou
-        && (mission.state != MissionState::Paused
-            || mission.failed
-            || mission.report_pause.is_some())
-    {
-        return None;
-    }
-    home.needs
-        .iter()
-        .find(|need| need.mission.as_ref() == Some(&mission.id) && queue::stops(need))
+    mission.request(&home.needs)
 }
 
 /// The sign of a session in the same state, as `tiles::sign` has it.
@@ -257,10 +245,10 @@ pub const fn request_status(active: bool) -> &'static str {
 pub fn doing(state: MissionState, workers: usize, now: Secs, utc_offset: i32) -> Option<String> {
     Some(match state {
         MissionState::NeedsYou => "needs you".into(),
-        MissionState::WaitingForUsage { until: Some(at) } => {
+        MissionState::WaitingForUsage { until: Some(at) } if at > now => {
             format!("waits {}", until(at, now, utc_offset))
         }
-        MissionState::WaitingForUsage { until: None } => "waits for usage".into(),
+        MissionState::WaitingForUsage { .. } => "waits for usage".into(),
         MissionState::Working => match workers {
             0 => "working".into(),
             1 => "1 worker".into(),
@@ -286,7 +274,7 @@ pub(crate) fn next_check(mission: &Mission) -> Option<Secs> {
     mission.next_check
 }
 
-pub(crate) fn check(mission: &Mission, cx: &Cx) -> Option<String> {
+fn check(mission: &Mission, cx: &Cx) -> Option<String> {
     let at = next_check(mission)?;
     // The row has the minute, so this has it, too. `when` rounds to hours from a day on.
     let words = match at.saturating_sub(cx.now) {
@@ -349,13 +337,96 @@ fn models(mission: &Mission) -> String {
 }
 
 // A deadline can pass while the person reads this screen.
-pub(crate) fn report_pause(mission: &Mission, now: Secs) -> Option<ReportPause> {
+fn report_pause(mission: &Mission, now: Secs) -> Option<ReportPause> {
     let pause = mission.report_pause?;
     Some(if mission.auto_stop.is_some_and(|p| p.expired(now)) {
         ReportPause::Limited
     } else {
         pause
     })
+}
+
+pub fn activity_label(activity: MissionActivity) -> &'static str {
+    match activity {
+        MissionActivity::Landing => "landing",
+        MissionActivity::ManagerReview => "manager follow-up",
+        MissionActivity::Scheduled => "scheduled",
+    }
+}
+
+fn completion(mission: &Mission) -> &'static str {
+    if active(mission) {
+        "done, still checking"
+    } else {
+        "brief complete"
+    }
+}
+
+fn pause(mission: &Mission, now: Secs) -> &'static str {
+    if mission.failed {
+        "failed"
+    } else if report_pause(mission, now) == Some(ReportPause::Limited) {
+        "paused at report time, stop limit reached"
+    } else if mission.report_pause.is_some() {
+        "paused at report time"
+    } else {
+        "paused"
+    }
+}
+
+/// The session reader has room for both the state and the next check.
+pub(crate) fn session_status(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
+    let state = session_state(mission, needs_you, cx);
+    match check(mission, cx) {
+        Some(next) => format!("{state} · {next}"),
+        None => state,
+    }
+}
+
+fn session_state(mission: &Mission, needs_you: bool, cx: &Cx) -> String {
+    match mission.state {
+        MissionState::Resting => mission
+            .summary
+            .activity
+            .map_or("resting", activity_label)
+            .into(),
+        MissionState::Done => completion(mission).into(),
+        MissionState::NeedsYou => request_status(active(mission)).into(),
+        MissionState::Paused if needs_you => {
+            format!("{}, needs you", pause(mission, cx.now))
+        }
+        MissionState::Paused => pause(mission, cx.now).into(),
+        state => doing(state, mission.workers.len(), cx.now, cx.utc_offset).unwrap_or_default(),
+    }
+}
+
+/// [missions.list] The native reader gives an estimate its own line only
+/// while connected. A saved time cannot tell us that usage has returned.
+#[cfg(feature = "desktop")]
+pub(crate) fn desktop_title(mission: &Mission, home: &Home, cx: &Cx) -> String {
+    let state = match mission.state {
+        MissionState::WaitingForUsage { .. } => "waits for usage".into(),
+        _ => session_state(mission, request(mission, home).is_some(), cx),
+    };
+    format!("{}  ·  {state}", mission.title)
+}
+
+/// The overview has room for one update. Leave the full reports and the
+/// manager's review on the Missions page.
+#[cfg(feature = "desktop")]
+pub(crate) fn overview(home: &Home, cx: &Cx, connected: bool) -> Vec<(String, String)> {
+    in_order(home, false)
+        .into_iter()
+        .map(|mission| {
+            let mut title = desktop_title(mission, home, cx);
+            if connected && let Some(next) = check(mission, cx) {
+                title.push_str(" · ");
+                title.push_str(&next);
+            }
+            let update = list_status(mission, cx);
+            (title, cut(&update, vapor_core::missions::HEADLINE))
+        })
+        .collect()
 }
 
 /// What it does, or when Vapor looks at it again, and shorter words for a narrow row.
@@ -374,29 +445,60 @@ fn state(mission: &Mission, home: &Home, cx: &Cx) -> Token {
             words.or(5, format!("until {at}")).or(8, at)
         }
         (MissionState::WaitingForUsage { .. }, _) => dim("waits for usage".into()).or(5, "waits"),
-        (MissionState::Paused, _) if mission.failed => Token::new(Tone::NeedsYou, "failed"),
-        (MissionState::Paused, _) if mission.report_pause.is_some() => {
-            if report_pause(mission, cx.now) == Some(ReportPause::Limited) {
-                dim("paused at report, stop limit reached".into()).or(5, "stop limit")
+        (MissionState::Paused, _) if request(mission, home).is_some() => {
+            if mission.failed {
+                Token::new(Tone::NeedsYou, "failed, needs you").or(8, "needs you")
+            } else if mission.report_pause.is_some() {
+                Token::new(Tone::Caution, "report pause, needs you")
+                    .or(5, "report, needs you")
+                    .or(8, "needs you")
             } else {
-                dim("paused at report time".into()).or(5, "report pause")
+                asking()
             }
         }
-        (MissionState::Paused, _) if request(mission, home).is_some() => asking(),
-        (MissionState::Paused, _) => dim("paused".into()),
+        (MissionState::Paused, _) if mission.failed => {
+            Token::new(Tone::NeedsYou, pause(mission, cx.now))
+        }
+        (MissionState::Paused, _) if mission.report_pause.is_some() => {
+            let words = dim(pause(mission, cx.now).into());
+            if report_pause(mission, cx.now) == Some(ReportPause::Limited) {
+                words.or(5, "stop limit")
+            } else {
+                words.or(5, "report pause")
+            }
+        }
+        (MissionState::Paused, _) => dim(pause(mission, cx.now).into()),
         (MissionState::Archived, _) => dim(age(cx.now, mission.updated)),
         (_, Some(used)) => {
             let words = Token::new(Tone::Caution, format!("{used}% of its limit"));
             words.or(5, format!("{used}% limit"))
         }
         (MissionState::Working, _) => Token::new(Tone::Working, "working"),
-        (MissionState::Done, _) if !active(mission) => {
-            dim("brief complete".into()).or(5, "complete")
+        (MissionState::Done, _) => dim(completion(mission).into()).or(
+            5,
+            if active(mission) {
+                "checking"
+            } else {
+                "complete"
+            },
+        ),
+        (MissionState::Resting, _) => {
+            let Some(at) = mission.next_check.map(time) else {
+                return Token::none();
+            };
+            match mission.summary.activity {
+                Some(activity) => {
+                    let label = activity_label(activity);
+                    let short = match activity {
+                        MissionActivity::Scheduled => at.as_str(),
+                        MissionActivity::ManagerReview => "follow-up",
+                        MissionActivity::Landing => label,
+                    };
+                    dim(format!("{label} {at}")).or(5, short)
+                }
+                None => dim(at),
+            }
         }
-        (MissionState::Done, _) => dim("done".into()),
-        (MissionState::Resting, _) => mission
-            .next_check
-            .map_or_else(Token::none, |at| dim(time(at))),
     }
 }
 
@@ -412,7 +514,12 @@ fn table(missions: &[&Mission], home: &Home, cx: &Cx) -> Vec<Line> {
             Token::title(Tone::Title, one_line(&mission.title), least),
             Token::new(Tone::Dim, &*mission.code).or(30, "").gap("  "),
         ];
-        (left, vec![state(mission, home, cx).cells(STATE).ends()])
+        let mut right = Vec::new();
+        if mission.summary.scalable.is_some_and(|s| s.current(cx.now)) {
+            right.push(Token::new(Tone::Dim, "scalable").or(1, ""));
+        }
+        right.push(state(mission, home, cx).cells(STATE).ends());
+        (left, right)
     };
     fit::table(missions.iter().map(row).collect(), cx.width)
 }
@@ -430,7 +537,12 @@ fn titled(mission: &Mission, home: &Home, cx: &Cx) -> Line {
     }
     let title = Token::title(Tone::Title, title, least).gap(" ");
     let left = vec![Token::of(sign(mission, home)), title];
-    fit::line(left, vec![state], cx.width)
+    let mut right = Vec::new();
+    if mission.summary.scalable.is_some_and(|s| s.current(cx.now)) {
+        right.push(Token::new(Tone::Dim, "scalable").or(1, ""));
+    }
+    right.push(state);
+    fit::line(left, right, cx.width)
 }
 
 /// A mission may have workers on several clients. A single logo only
@@ -462,7 +574,7 @@ fn card(mission: &Mission, home: &Home, cx: &Cx) -> Vec<Line> {
     }
     right.push(state(mission, home, cx).gap(" "));
     let title = crate::find::Marked::default().plain(&one_line(&mission.title));
-    let mut words = list_status(mission);
+    let mut words = list_status(mission, cx);
     if words.is_empty() {
         words = mission.every.map(every).unwrap_or_default();
     }
@@ -680,14 +792,263 @@ fn open_workers<'a>(mission: &Mission, home: &'a Home) -> Vec<&'a Session> {
         .collect()
 }
 
+/// A turn can finish after a report arrived without having seen it.
+pub fn status_heading(summary: &MissionSummary) -> &'static str {
+    if summary.earlier.is_some() {
+        "Status without these reports"
+    } else {
+        "Status without this report"
+    }
+}
+
+/// [missions.list] Keep the source and the time attached to a report,
+/// including when a later note pushes it past the visible log.
+pub fn report_heading(report: &MissionReport, now: Secs) -> String {
+    let kind = if report.kind == EntryKind::Problem {
+        "problem"
+    } else {
+        "result"
+    };
+    format!(
+        "{} {kind} #{} · {}",
+        report.by,
+        report.seq,
+        age(now, report.at)
+    )
+}
+
+/// [missions.list] The recorded step is evidence of a plan. It cannot
+/// prove that a worker started, a wait ended, or the whole brief is met.
+pub fn progress_lines(summary: &MissionSummary, now: Secs) -> Vec<String> {
+    let mut lines = Vec::new();
+    if summary.incomplete {
+        lines.push("History incomplete. New reports may be missing.".into());
+    }
+    if let Some(review) = &summary.review {
+        let note = review.seq.map(|n| format!(" #{n}")).unwrap_or_default();
+        let covered = if review.read_through == 0 {
+            String::new()
+        } else {
+            format!(" · read through #{}", review.read_through)
+        };
+        lines.push(format!(
+            "Manager review{note} · {}{covered}",
+            age(now, review.at)
+        ));
+        if summary.incomplete {
+            lines.push(format!(
+                "Last reviewed status · {}",
+                one_line(&review.headline)
+            ));
+        }
+    }
+    if let Some(s) = summary.scalable.filter(|s| s.current(now)) {
+        let pass = |by| match by {
+            ScaleBy::Parallel => "another worker",
+            ScaleBy::Earlier => "an earlier pass",
+        };
+        lines.push(match s {
+            Scaling::Possible { parallel } => {
+                let what = if parallel { "another worker or an earlier pass" } else { "an earlier pass" };
+                format!("Scalable · the manager can propose {what}.")
+            }
+            Scaling::Offered { by, until } => {
+                let minutes = (until - now).div_ceil(60);
+                let left = if minutes > 60 { format!("{}h", minutes.div_ceil(60)) }
+                    else { format!("{minutes}m") };
+                format!("Scalable · the manager proposed {} if there’s spare weekly quota. The offer expires in {left}.", pass(by))
+            }
+            Scaling::Working { by, worker } =>
+                format!("Scalable · w{worker} has spare weekly usage for {}.", pass(by)),
+        });
+    }
+    let Some(p) = &summary.objectives else {
+        return lines;
+    };
+    lines.push(format!(
+        "Objectives · {} done · {} left",
+        p.done, p.remaining
+    ));
+    let mut notes = Vec::new();
+    if p.waiting != 0 {
+        notes.push(format!("{} waiting", p.waiting));
+    }
+    if p.uncertain != 0 {
+        notes.push(format!("{} to verify", p.uncertain));
+    }
+    if !notes.is_empty() {
+        lines.push(notes.join(" · "));
+    }
+    if let Some(step) = &p.step {
+        if !step.evidence.is_empty() {
+            lines.push(format!(
+                "Evidence for {} · {} · {}",
+                one_line(&step.key),
+                age(now, step.changed_at),
+                one_line(&step.evidence)
+            ));
+        }
+        lines.push(format!(
+            "Next for {} · {}",
+            one_line(&step.key),
+            one_line(&step.next)
+        ));
+        if step.unchanged >= 2 {
+            lines.push(format!(
+                "Same evidence for {} manager checks",
+                step.unchanged
+            ));
+        }
+    }
+    lines
+}
+
+/// [missions.list] The full log uses display names and longer excerpts.
+/// Keep a report’s short version in previews, including its log pointer
+/// when the worker’s diagnostics belong only in the log.
+pub(crate) fn covered(mission: &Mission, entry: &LogLine) -> bool {
+    use vapor_proto::home::LogKind;
+    let kind = match entry.kind {
+        LogKind::Result => EntryKind::Result,
+        LogKind::Problem => EntryKind::Problem,
+        _ => return false,
+    };
+    mission.summary.incomplete
+        || mission.summary.reports().any(|report| {
+            report.at == entry.at
+                && report.kind == kind
+                && (entry.by.eq_ignore_ascii_case(&report.by)
+                    || entry
+                        .by
+                        .strip_prefix("Worker ")
+                        .is_some_and(|id| report.by.strip_prefix('w') == Some(id)))
+        })
+}
+
+pub(crate) fn status_lines(mission: &Mission, status: &str, width: usize, now: Secs) -> Vec<Line> {
+    let mut lines = Vec::new();
+    if mission.summary.status_first {
+        lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
+    }
+    for report in mission.summary.reports() {
+        let tone = if report.kind == EntryKind::Problem {
+            Tone::Caution
+        } else {
+            Tone::Dim
+        };
+        lines.push(under(vec![Piece::new(
+            tone,
+            cut(&report_heading(report, now), width),
+        )]));
+        lines.extend(tiles::prose(&report.text, width, 3, Tone::Text));
+    }
+    if !mission.summary.status_first {
+        if mission.summary.latest.is_some() && !mission.status.is_empty() {
+            lines.extend(words_in(
+                Tone::Dim,
+                flow(status_heading(&mission.summary), width, 0),
+            ));
+        }
+        lines.extend(tiles::prose(status, width, usize::MAX, Tone::Text));
+    }
+    for text in progress_lines(&mission.summary, now) {
+        lines.extend(words_in(Tone::Dim, flow(&text, width, 0)));
+    }
+    lines
+}
+
+// [missions.reserve] This is the same pool forecast as Usage. It cannot
+// say whether the proposed model and login will pass their own checks.
+fn with_usage(mission: &Mission, status: &str, home: &Home, width: usize, now: Secs) -> Vec<Line> {
+    use vapor_proto::home::Outlook;
+    use vapor_proto::settings::Setting;
+
+    let mut lines = status_lines(mission, status, width, now);
+    if !mission.summary.scalable.is_some_and(|s| s.current(now)) {
+        return lines;
+    }
+    let text = match home.settings.row(Setting::MissionScaling) {
+        None => "This service has no setting for extra work.".into(),
+        Some(row) if !row.on => "Scale missions is off. No extra work will start.".into(),
+        Some(_) if !home.settings.confirmed => {
+            "Review Settings before extra work can start.".into()
+        }
+        Some(_) => match home.usage.outlook {
+            Outlook::Spare {
+                percent, expires, ..
+            } if (1..=100).contains(&percent) && expires > now => {
+                format!(
+                    "Vapor expects {percent}% of the weekly quota to expire unused. Each start still needs room on an eligible login."
+                )
+            }
+            Outlook::OnPace { .. } | Outlook::Depleted { .. } | Outlook::Empty { .. } => {
+                "Regular work could use the remaining quota. No extra work will start.".into()
+            }
+            Outlook::NoneUsable | Outlook::NotSetUp => {
+                "Extra work needs an available subscription login.".into()
+            }
+            _ => "Extra work needs a current usage forecast.".into(),
+        },
+    };
+    lines.extend(words_in(Tone::Dim, flow(&text, width, 0)));
+    lines
+}
+
 /// [missions.stop] A receiving mission can verify a repair after the
 /// manager's final line. Keep the dated report in the details.
-fn list_status(mission: &Mission) -> String {
+pub(crate) fn list_status(mission: &Mission, cx: &Cx) -> String {
+    if mission.summary.incomplete {
+        return "History incomplete. Check the log.".into();
+    }
     if mission.state == MissionState::Done
         && !active(mission)
         && let Some(counts) = mission.findings.first()
     {
         return one_line(&counts.text);
+    }
+    let show_update = matches!(mission.state, MissionState::Resting | MissionState::Working)
+        || (mission.state == MissionState::Done && active(mission))
+        || (mission.state == MissionState::Paused
+            && mission.report_pause.is_some()
+            && !mission.failed);
+    if show_update && let Some(report) = &mission.summary.latest {
+        // A result cannot override a failed required check.
+        if let Some(checks) = &mission.checks
+            && checks.problem.is_some()
+        {
+            return one_line(&checks.summary());
+        }
+        if mission.summary.status_first {
+            return status(mission);
+        }
+        let problem = if report.kind == EntryKind::Problem {
+            " problem"
+        } else {
+            ""
+        };
+        let earlier = if report.kind == EntryKind::Result && mission.summary.earlier.is_some() {
+            if cx.narrow() {
+                " + problem"
+            } else {
+                " · earlier problem"
+            }
+        } else {
+            ""
+        };
+        let text = one_line(&report.text);
+        let age = age(cx.now, report.at);
+        let update = format!("{}{problem} {age}{earlier} · {text}", report.by);
+        // A wrapped update costs a line across the entire row of cards.
+        // Keep the author and the problem. Leave the age in the details
+        // only when that saves a line without clipping the report.
+        let room = usize::from(cx.width.saturating_sub(2));
+        if cx.tiles && update.width() > room {
+            let compact = format!("{}{problem}{earlier} · {text}", report.by);
+            if compact.width() <= room {
+                return compact;
+            }
+        }
+        return update;
     }
     status(mission)
 }
@@ -891,7 +1252,7 @@ impl Missions {
             let words = if more && !cx.tiles {
                 String::new()
             } else {
-                list_status(mission)
+                list_status(mission, cx)
             };
             let below = below(mission, &words, cx, more);
             lines.extend(Some(below).filter(|row| !more || !row.left.is_empty()));
@@ -926,7 +1287,7 @@ impl Missions {
         } else {
             (mission.status.as_str(), brief)
         };
-        let mut lines = tiles::prose(status, width, usize::MAX, Tone::Text);
+        let mut lines = with_usage(mission, status, home, width, cx.now);
         // Keep every action within reach even with several long work descriptions.
         let work = work(mission, home, width);
         let has_work = !work.is_empty() || !mission.findings.is_empty();
@@ -947,7 +1308,13 @@ impl Missions {
         // The newest entry often is the status, which stands above.
         let newest = mission.log.first().map(|entry| one_line(&entry.text));
         let known = newest.is_some_and(|text| text == one_line(status));
-        for entry in mission.log.iter().skip(known.into()).take(NEWEST) {
+        for entry in mission
+            .log
+            .iter()
+            .skip(known.into())
+            .filter(|entry| !covered(mission, entry))
+            .take(NEWEST)
+        {
             let mut head = format!("{:<4} ", age(cx.now, entry.at));
             // In a narrow pane, the words need all the room.
             if cx.width >= ROOMY {
@@ -1438,6 +1805,11 @@ impl Part for Missions {
                 tiles::begin(&mission.title, width, 3, 0),
             ));
         }
+        let status = with_usage(mission, &mission.status, home, width, cx.now);
+        if !status.is_empty() {
+            lines.extend(status);
+            lines.push(Line::blank());
+        }
         if !(cx.tiles && self.shows_more(mission)) {
             lines.extend(finding_lines(mission, home, width));
         }
@@ -1447,11 +1819,6 @@ impl Part for Missions {
         let brief = tiles::prose(brief(mission), width, usize::from(cx.rows / 3), Tone::Dim);
         if !brief.is_empty() {
             lines.extend(brief);
-            lines.push(Line::blank());
-        }
-        let status = tiles::prose(&mission.status, width, usize::MAX, Tone::Text);
-        if !status.is_empty() {
-            lines.extend(status);
             lines.push(Line::blank());
         }
         let most = if workers.len() > 1 {

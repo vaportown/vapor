@@ -11,6 +11,9 @@ use vapor_proto::home::{
     MissionFuel, MissionState, Model, ModelRow, Need, NeedKind, Now, Outlook, Place, PullState,
     Recent, Reply, Rex, Role, Room, Secs, Session, SessionState, Target, Window,
 };
+use vapor_proto::missions::{
+    EntryKind, MissionActivity, MissionReport, ObjectiveStep, ObjectiveSummary,
+};
 use vapor_proto::settings::{Quality, QualityRow, Row, Setting, Settings};
 
 /// Thursday, 24 December 2026, 3:20pm UTC.
@@ -81,8 +84,14 @@ pub fn packed() -> Home {
         true
     });
     home.sessions[0].title = "Keep two upload workers from writing the same part twice".into();
+    let reset_reports = |mission: &mut Mission| {
+        mission.brief = format!("{}.", mission.title);
+        mission.summary = Default::default();
+        mission.log.clear();
+    };
     home.missions[0].title = "Check every draft release on the supported platforms".into();
     home.missions[0].status = "The Linux tests passed. Two workers are checking macOS.".into();
+    reset_reports(&mut home.missions[0]);
     for language in [
         "Dutch",
         "Polish",
@@ -103,7 +112,8 @@ pub fn packed() -> Home {
         mission.chat = None;
         mission.title = format!("Review the latest installation guide in {language}");
         mission.status = "The new commands match the examples.".into();
-        mission.log.clear();
+        mission.every = None;
+        reset_reports(&mut mission);
         home.missions.push(mission);
     }
     home
@@ -456,7 +466,7 @@ pub fn rough() -> Home {
         session.state = SessionState::WaitingForUsage { until };
     }
     // Two missions with long titles, and one that nobody counted yet.
-    home.missions[0].title = "整理所有翻译文件 🚀 and keep them together with the pages, the \
+    home.missions[4].title = "整理所有翻译文件 🚀 and keep them together with the pages, the \
                               letters, and the pictures that people see"
         .into();
     home.missions[1].title = "Move billing, invoices, and refunds to a service of their own \
@@ -1025,12 +1035,64 @@ fn missions() -> Vec<Mission> {
                 checks: None,
                 auto_stop: None,
                 failed: false,
+                summary: Default::default(),
                 report_pause: None,
             }
         })
         .collect();
     missions[1].models = vec![Family::Opus, Family::Sol];
-    missions[2].every = Some(DAY);
+    let suite = &mut missions[0];
+    suite.summary.objectives = Some(ObjectiveSummary {
+        done: 4,
+        remaining: 2,
+        waiting: 1,
+        uncertain: 0,
+        step: Some(ObjectiveStep {
+            key: "screen".into(),
+            evidence: "The layout passed at 60 and 80 columns.".into(),
+            next: "Rerun the two screen tests at 40 columns.".into(),
+            unchanged: 0,
+            changed_at: suite.updated,
+        }),
+    });
+    // A morning run finished before the next manager turn.
+    let issues = &mut missions[2];
+    issues.every = Some(DAY);
+    issues.summary.activity = Some(MissionActivity::Scheduled);
+    issues.summary.latest = Some(MissionReport {
+        seq: 4,
+        by: "w1".into(),
+        kind: EntryKind::Result,
+        at: issues.updated,
+        text: issues.status.clone(),
+    });
+    issues.status = "Six issues need a reply this morning.".into();
+    issues.summary.earlier = Some(MissionReport {
+        seq: 3,
+        by: "w1".into(),
+        kind: EntryKind::Problem,
+        at: issues.updated - 5 * MINUTE,
+        text: "See log entry 3.".into(),
+    });
+    issues.log[0].by = "w1".into();
+    issues.log.insert(
+        1,
+        entry(
+            issues.updated - 5 * MINUTE,
+            LogKind::Problem,
+            "w1",
+            "The first check timed out.",
+        ),
+    );
+    issues.log.insert(
+        2,
+        entry(
+            issues.updated - 15 * MINUTE,
+            LogKind::Result,
+            "Manager",
+            &issues.status,
+        ),
+    );
     // This one is close to its limit.
     let packages = &mut missions[3];
     (packages.every, packages.limit) = (Some(7 * DAY), Some(300));

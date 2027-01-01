@@ -269,6 +269,13 @@ impl<'a> Current<'a> {
                     .any(|m| m.status == vapor_proto::missions::Status::Active);
                 return Ok((Some(active), None));
             }
+            Setting::MissionScaling => {
+                let saved = self.saved()?;
+                return Ok((
+                    saved.mission_scaling.or(saved.confirmed.map(|_| true)),
+                    None,
+                ));
+            }
             Setting::OtherClients if !self.state.policy().allow_cross_provider => {
                 return Err("The Vapor service only allows the same client.".into());
             }
@@ -719,6 +726,7 @@ async fn change(
                 | Setting::SummarizeWithClaudeCodexAntigravity
                 | Setting::LocalSummaries
                 | Setting::RenewSignIns
+                | Setting::MissionScaling
                 | Setting::Shepherd
                 | Setting::ContinueTurns
         )
@@ -882,6 +890,26 @@ mod tests {
         assert!(!is_on(&daemon(&dir), setting));
     }
 
+    // [missions.reserve] [settings.on] [settings.first-run]
+    #[tokio::test]
+    async fn automatic_extra_work_waits_for_setup_and_remembers_opt_out() {
+        let dir = crate::TempDir::new("mission-scaling");
+        let setting = Setting::MissionScaling;
+        let state = daemon(&dir);
+        assert!(read(&state).row(setting).unwrap().on);
+        assert!(!is_on(&state, setting));
+        fs::write(dir.join(Saved::FILE), r#"{"confirmed":8}"#).unwrap();
+        let state = daemon(&dir);
+        assert!(is_on(&state, setting));
+        set(&state, [(setting, false)].into(), false).await.unwrap();
+        assert!(!is_on(&state, setting));
+        assert!(!read(&daemon(&dir)).row(setting).unwrap().on);
+        set(&state, [(setting, true)].into(), false).await.unwrap();
+        assert!(is_on(&daemon(&dir), setting));
+        fs::write(dir.join(Saved::FILE), "{").unwrap();
+        assert!(!is_on(&daemon(&dir), setting));
+    }
+
     #[tokio::test]
     async fn settings_on_but_summaries_wait_for_the_person() {
         let dir = crate::TempDir::new("settings");
@@ -900,7 +928,12 @@ mod tests {
                 is_on(&state, setting),
                 !matches!(
                     setting,
-                    SummarizeSessions | Shepherd | QuestionHints | LocalSummaries | CloseFinished
+                    SummarizeSessions
+                        | Shepherd
+                        | MissionScaling
+                        | QuestionHints
+                        | LocalSummaries
+                        | CloseFinished
                 )
             );
         }
@@ -910,6 +943,7 @@ mod tests {
         let again = daemon(&dir);
         assert!(read(&again).confirmed);
         assert!(is_on(&again, SummarizeSessions));
+        assert!(is_on(&again, MissionScaling));
         assert!(is_on(&again, Shepherd));
         assert!(!is_on(&again, CloseFinished));
         assert!(!ApprovalSettings::path(&dir).exists());
@@ -1932,9 +1966,10 @@ mod tests {
         let changes = prepare(&current, keep.into(), None, None, true).unwrap();
         let mut file = changes.saved.unwrap();
         assert!(file.confirmed.take().is_some());
-        // Hints have a launch default, not a fixed service override. Save
-        // the choice shown at confirmation even when it matches the default.
+        // Save both choices as shown at confirmation. Neither has a
+        // fixed service override, even when it matches the default.
         assert_eq!(file.question_hints.take(), Some(false));
+        assert_eq!(file.mission_scaling.take(), Some(true));
         assert_eq!(file, Saved::read(Some(saved)).unwrap());
         assert_eq!(fs::read_to_string(approvals).unwrap(), r#"{"mode":"auto"}"#);
         current.env = |_| Some("on".into());

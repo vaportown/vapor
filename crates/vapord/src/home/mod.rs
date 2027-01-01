@@ -59,6 +59,7 @@ pub(crate) struct Signal {
     disk: disk::Monitor,
     reclaim: reclaim::Monitor,
     pub(crate) manual: crate::awake::Manual,
+    pub(crate) sign_ins: needs::SignIns,
     update: vapor_store::locks::Mutex<wire::Update>,
 }
 

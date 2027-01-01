@@ -18,6 +18,7 @@ mod questions;
 pub(super) use questions::read_answer;
 pub(crate) use questions::report as report_question;
 mod steps;
+pub(crate) use steps::{SignIn, SignIns};
 
 pub(crate) use held::Place;
 pub(crate) use menus::{MAX_BODY as MENU_BODY, report, wrapper as verified_wrapper};

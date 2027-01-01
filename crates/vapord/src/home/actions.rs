@@ -61,7 +61,7 @@ pub(crate) struct NewSession {
 
 /// Only the local screen can request a connection or review an OpenRouter start.
 enum Launch {
-    Model(NewSession),
+    Model(NewSession, Option<crate::missions::Spare>),
     OpenRouter(NewSession, OpenRouterReview),
     Connection {
         key: String,
@@ -83,7 +83,7 @@ impl Launch {
             return Err(review_again());
         }
         match (self, connections::saved(task)?) {
-            (Self::Model(_), None) => Ok(done(task)),
+            (Self::Model(_, _), None) => Ok(done(task)),
             (Self::Connection { choice, folder, .. }, Some(saved))
                 if *folder == task.cwd
                     && vapor_core::choice::same(choice, &Choice::on_connection(&saved)) =>
@@ -376,7 +376,7 @@ pub(crate) async fn start(
         (new.family, new.effort, new.ultra) = (wanted, effort, ultra);
     }
     let stands_in = instead_of.clone().map(|default| (default, choice.clone()));
-    let id = begin_from(state, Launch::Model(new), from, stands_in, project).await?;
+    let id = begin_from(state, Launch::Model(new, None), from, stands_in, project).await?;
     // Nobody chose what stood in for the default.
     if let Some(default) = instead_of {
         let folder = choice.folder;
@@ -564,10 +564,18 @@ fn unknown() -> No {
 /// Returns the session's ID once its record is written and Rex has the request. An error means
 /// that nothing started and nothing will.
 pub(crate) async fn begin(state: &DaemonState, new: NewSession) -> Result<String, No> {
-    begin_from(state, Launch::Model(new), None, None, None).await
+    begin_from(state, Launch::Model(new, None), None, None, None).await
 }
 
 /// `stands_in` is the default and what the person saw in its place.
+pub(crate) async fn begin_worker(
+    state: &DaemonState,
+    new: NewSession,
+    pass: Option<crate::missions::Spare>,
+) -> Result<String, No> {
+    begin_from(state, Launch::Model(new, pass), None, None, None).await
+}
+
 async fn begin_from(
     state: &DaemonState,
     launch_request: Launch,
@@ -578,8 +586,12 @@ async fn begin_from(
     let state = state.clone();
     // A start goes on when the screen that asked for it is gone.
     let begun = crate::spawn_background(async move {
+        let pass = match &launch_request {
+            Launch::Model(_, pass) => pass.clone(),
+            _ => None,
+        };
         let (key, folder, review) = match &launch_request {
-            Launch::Model(new) => (&new.key, &new.folder, None),
+            Launch::Model(new, _) => (&new.key, &new.folder, None),
             Launch::OpenRouter(new, review) => (&new.key, &new.folder, Some(review.clone())),
             Launch::Connection { key, folder, .. } => (key, folder, None),
         };
@@ -595,7 +607,7 @@ async fn begin_from(
             }
             // Check before asking a previous shell to leave its pane, then
             // recheck under the session lock before launching.
-            if matches!(launch_request, Launch::Model(_)) {
+            if matches!(launch_request, Launch::Model(_, _)) {
                 connections::ordinary(&state, folder).await?;
             }
             leaves(&state, &id).await
@@ -631,9 +643,12 @@ async fn begin_from(
             return Err(super::projects::changed());
         }
         let mut task = match launch_request {
-            Launch::Model(new) | Launch::OpenRouter(new, _) => {
+            Launch::Model(new, _) | Launch::OpenRouter(new, _) => {
                 let (family, login) = (new.family, new.login.clone());
                 let mut task = record(&state, id, new)?;
+                if let Some(pass) = pass {
+                    pass.pin(&mut task);
+                }
                 if let Some(review) = &review {
                     pin_openrouter(&state, &mut task, review)?;
                 }
@@ -1049,6 +1064,16 @@ async fn launch(
     // An older Vapor must fail on an unknown command before it can pick a login.
     // Other conversations may have moved to another client since the start.
     let client = match super::sessions::client(task) {
+        _ if task.facets.contains_key(vapor_proto::missions::SPARE) => {
+            let choice = vapor_proto::missions::SPARE_WRAPPERS
+                .into_iter()
+                .find(|(_, kind)| {
+                    vapor_providers::model_cache::client(*kind) == super::sessions::client(task)
+                });
+            choice
+                .map(|(command, _)| command)
+                .ok_or_else(|| No::new(Refusal::Failed, "Extra work needs a subscription."))?
+        }
         _ if task.uses_connection() => "connection-wrapper",
         Client::Claude => "claude",
         Client::Codex => "codex",

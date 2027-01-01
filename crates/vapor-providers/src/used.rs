@@ -111,6 +111,17 @@ impl Place {
         own: &str,
         limit: u64,
     ) -> io::Result<(Vec<Answer>, bool)> {
+        self.scan(file, writer, own, limit, true)
+    }
+
+    fn scan(
+        &mut self,
+        file: &mut File,
+        writer: Writer,
+        own: &str,
+        limit: u64,
+        track_agents: bool,
+    ) -> io::Result<(Vec<Answer>, bool)> {
         let len = file.metadata()?.len();
         if self.before(file)? != self.mark {
             *self = Self::default();
@@ -118,7 +129,12 @@ impl Place {
         // Older cursors passed the rollout header before they tracked agents.
         // Recover just the child's identity when new lines arrive. Leave the
         // answers, running totals, and position exactly where they were.
-        if writer == Writer::Codex && !self.agents.checked_header && self.at < len && limit > 0 {
+        if track_agents
+            && writer == Writer::Codex
+            && !self.agents.checked_header
+            && self.at < len
+            && limit > 0
+        {
             if self.at != 0 {
                 file.rewind()?;
                 let line = files::first_line(file.by_ref().take(self.at))?;
@@ -144,7 +160,9 @@ impl Place {
             self.at += read;
             // The end of a line that is too long isn't one, so nobody can read it.
             if whole && let Ok(text) = std::str::from_utf8(&line) {
-                self.agents.observe(writer, own, text);
+                if track_agents {
+                    self.agents.observe(writer, own, text);
+                }
                 answers.extend(writer.read_text(text, own, &mut self.memory));
             }
         }

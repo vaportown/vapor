@@ -474,7 +474,14 @@ const LONG: &str = "The worker that holds the lock writes its number first, and 
 // [screen.select]
 #[test]
 fn a_line_that_is_cut_at_an_edge_goes_on_out_of_view() {
-    let mut mission = opened(sample::busy(), true, 80, 48);
+    // Exercise both edges even when the status comes first in the column.
+    let mut home = sample::busy();
+    home.missions
+        .iter_mut()
+        .find(|m| m.id == "m1")
+        .unwrap()
+        .status = [LONG; 4].join(" ");
+    let mut mission = opened(home, true, 80, 48);
     tap(&mut mission, "mission m1", 1_000);
     let mut found = opened(sample::busy(), true, 80, 48);
     key(&mut found, Code::Char('f'), true, 1_000);

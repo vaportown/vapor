@@ -116,6 +116,15 @@ macro_rules! counters {
 
 counters!(
     calls,
+    // [field.project] Sum of disjoint intervals from successful daemon
+    // reads. Older clients and standalone commands have no timed_reads.
+    timed_reads,
+    caller_us,
+    project_us,
+    store_us,
+    reader_us,
+    records_us,
+    chapters_us,
     activity_samples,
     active_sessions_sum_60s,
     calls_with_four_sessions_60s,

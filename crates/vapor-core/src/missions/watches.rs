@@ -56,8 +56,24 @@ pub struct Objective {
 }
 
 impl Objective {
+    fn valid(key: &str, state: &str, evidence: &str, next: &str) -> bool {
+        valid_name(key)
+            && matches!(
+                state,
+                "open" | "working" | "blocked" | "uncertain" | "done" | "dropped"
+            )
+            && !evidence.trim().is_empty()
+            && evidence.len() <= 512
+            && next.len() <= 512
+            && (matches!(state, "done" | "dropped") || !next.trim().is_empty())
+    }
+
     pub(super) fn open(&self) -> bool {
         !matches!(self.state.as_str(), "done" | "dropped")
+    }
+
+    pub(super) fn needs_review(&self) -> bool {
+        vapor_proto::missions::objective_needs_review(&self.state, u64::from(self.unchanged))
     }
 }
 
@@ -90,6 +106,73 @@ pub struct Observation {
 }
 
 impl State {
+    /// Older daemons include structured objectives in progress, without
+    /// the summary. Ignore unfamiliar records instead of guessing a count.
+    pub(super) fn earlier_objectives(
+        raw: &serde_json::Value,
+    ) -> Option<vapor_proto::missions::ObjectiveSummary> {
+        if !(1..=16).contains(&raw.as_object()?.len()) {
+            return None;
+        }
+        let objectives = BTreeMap::<String, Objective>::deserialize(raw).ok()?;
+        if !objectives
+            .iter()
+            .all(|(key, o)| Objective::valid(key, &o.state, &o.evidence, &o.next))
+        {
+            return None;
+        }
+        Self {
+            objectives,
+            ..Self::default()
+        }
+        .summary()
+    }
+
+    /// [missions.list] Select one recorded step deterministically. Verify
+    /// uncertain effects before repeating them. Otherwise prefer work that
+    /// can move, then the oldest evidence. The map breaks ties by key.
+    pub(super) fn summary(&self) -> Option<vapor_proto::missions::ObjectiveSummary> {
+        use vapor_proto::missions::{ObjectiveStep, ObjectiveSummary};
+        let open = || self.objectives.values().filter(|o| o.open());
+        let done = self
+            .objectives
+            .values()
+            .filter(|o| o.state == "done")
+            .count();
+        let remaining = open().count();
+        if done + remaining == 0 {
+            return None;
+        }
+        let step = self
+            .objectives
+            .iter()
+            .filter(|(_, o)| o.open() && !o.next.trim().is_empty())
+            .min_by_key(|(_, o)| {
+                (
+                    match o.state.as_str() {
+                        "uncertain" => 0,
+                        "blocked" => 2,
+                        _ => 1,
+                    },
+                    o.changed_at,
+                )
+            })
+            .map(|(key, o)| ObjectiveStep {
+                key: head(&redact_secrets(&one_line(key)), 64),
+                evidence: head(&redact_secrets(&one_line(&o.evidence)), HEADLINE),
+                next: head(&redact_secrets(&one_line(&o.next)), HEADLINE),
+                unchanged: o.unchanged,
+                changed_at: o.changed_at,
+            });
+        Some(ObjectiveSummary {
+            done,
+            remaining,
+            waiting: open().filter(|o| o.state == "blocked").count(),
+            uncertain: open().filter(|o| o.state == "uncertain").count(),
+            step,
+        })
+    }
+
     /// [missions.stop] Recheck the rule before each read and at commit.
     /// A timeout or expiry is evaluated locally, without a final poll.
     pub fn accepts_sample(&self, key: &str, now: Secs) -> bool {
@@ -110,14 +193,29 @@ impl State {
         Some(&self.rules.get(key)?.rule)
     }
 
-    /// A matching observation can replace daily reviews except when the
-    /// manager needs to reconcile uncertain effects or resolve a stall.
-    pub fn long_review(&self) -> bool {
-        !self.rules.is_empty()
-            && !self
-                .objectives
-                .values()
-                .any(|o| o.open() && (o.state == "uncertain" || o.unchanged >= 2))
+    /// [missions.recover] These objectives need a follow-up even if no
+    /// observation changes. A wait by itself does not require a paid turn.
+    pub fn needs_review(&self) -> bool {
+        self.objectives.values().any(Objective::needs_review)
+    }
+
+    // A timer added before the first turn can set quiet after chat already
+    // requested a follow-up. Check saved state as well as newly added rules.
+    pub(super) fn waits_quietly(&self) -> bool {
+        self.quiet && !self.needs_review()
+    }
+
+    /// Keep the manager's instructions and the scheduler's bound together.
+    pub fn review_days(&self, scheduled: bool) -> u64 {
+        if self.needs_review() {
+            1
+        } else if !self.rules.is_empty() {
+            366
+        } else if scheduled {
+            7
+        } else {
+            1
+        }
     }
 
     pub(super) fn dormant(&self) -> bool {
@@ -212,16 +310,7 @@ impl State {
     ) -> Result<bool, String> {
         let evidence = redact_secrets(&one_line(evidence));
         let next = redact_secrets(&one_line(next));
-        if !valid_name(key)
-            || !matches!(
-                state,
-                "open" | "working" | "blocked" | "uncertain" | "done" | "dropped"
-            )
-            || evidence.trim().is_empty()
-            || evidence.len() > 512
-            || next.len() > 512
-            || (!matches!(state, "done" | "dropped") && next.trim().is_empty())
-        {
+        if !Objective::valid(key, state, &evidence, &next) {
             return Err("Choose an objective key and state. Include evidence and a next step for unfinished work, up to 512 bytes each.".into());
         }
         let mut item = Objective {
@@ -379,6 +468,34 @@ impl Manager {
 }
 
 impl Work<'_> {
+    /// [missions.recover] Let an existing one-shot observation collect
+    /// evidence before paying for the first turn. A match or timeout wakes
+    /// the manager immediately. Polls and chat edits cannot move the bound.
+    pub(super) fn review_objective(&mut self, key: &str) {
+        let manager = &mut self.step.manager;
+        let watches = &manager.watches;
+        let Some(goal) = watches.objectives.get(key).filter(|o| o.needs_review()) else {
+            return;
+        };
+        let plan = manager.plan.watches.as_deref();
+        if manager.turns == 0
+            && watches.quiet
+            && watches.rules.values().any(|w| w.once && w.external(plan))
+        {
+            // Before the first obstacle, look_at can be a dormant creation
+            // time. Once a review is pending, honor the earlier deadline.
+            let by = goal.changed_at.min(self.view.now).saturating_add(DAY);
+            manager.look_at = Some(
+                manager
+                    .look_at
+                    .filter(|_| self.view.manager.watches.needs_review())
+                    .map_or(by, |at| at.min(by)),
+            );
+        } else {
+            manager.request_check(self.view.mission, self.view.now);
+        }
+    }
+
     pub(super) fn arrange(&mut self, by: &Author, act: &Act) -> Result<(), String> {
         let now = self.view.now;
         let manager = &mut self.step.manager;
@@ -707,73 +824,248 @@ impl Watch {
                 gates = every(gates, matched);
             }
         }
-        let Some(mut ready) = every(alternative, gates) else {
-            // Unknown breaks continuous evidence. Keep the last emitted edge
-            // and any newer pulse whose other gates have not reported yet.
-            self.since = None;
-            self.changed = None;
-            self.pending |= pulse && self.rule.absent_secs == 0;
+        let level = every(alternative, gates);
+        let absence = self.rule.absent_secs > 0;
+        if absence && heartbeat && level == Some(true) {
             self.heartbeat = now;
-            self.failures = self.failures.saturating_add(1);
-            self.message = "Waiting for a complete observation.".into();
-            return (self.failures == 3)
-                .then_some("needs diagnosis after three missing observations");
+        }
+        let reading = Reading {
+            level,
+            pulse,
+            now,
+            since: self.since.unwrap_or(now),
+            changed: if change {
+                now
+            } else {
+                self.changed.unwrap_or(now)
+            },
         };
-        self.failures = 0;
-        if self.rule.absent_secs > 0 {
-            if heartbeat && ready {
+        let decision = self.evaluate(reading);
+        if level.is_some() {
+            self.failures = 0;
+            if absence || decision == Decision::Fire {
+                for obs in self.observed.values_mut() {
+                    obs.changed = false;
+                }
+            }
+            self.ready = decision != Decision::Wait;
+            self.pending = matches!(decision, Decision::Hold(_));
+        }
+        if matches!(decision, Decision::Fire | Decision::Hold(_)) {
+            self.since = Some(reading.since);
+            self.changed = Some(reading.changed);
+        }
+        match decision {
+            Decision::Gap | Decision::Diagnose => {
+                // Unknown breaks continuous evidence. Keep the emitted edge
+                // and any pulse whose other gates have not reported yet.
+                self.since = None;
+                self.changed = None;
+                self.pending |= pulse && !absence;
                 self.heartbeat = now;
+                self.failures = self.failures.saturating_add(1);
+                self.message = "Waiting for a complete observation.".into();
+                return (decision == Decision::Diagnose)
+                    .then_some("needs diagnosis after three missing observations");
             }
-            ready = now.saturating_sub(self.heartbeat) >= self.rule.absent_secs;
-            pulse = false;
-            for obs in self.observed.values_mut() {
-                obs.changed = false;
+            Decision::Wait => {
+                self.since = None;
+                self.changed = None;
+                self.message = "Waiting for the condition.".into();
+            }
+            Decision::Steady => self.message = "Waiting for a new edge.".into(),
+            Decision::Hold(until) => self.message = format!("Condition pending until {until}."),
+            Decision::Fire => {
+                self.message = "Condition met.".into();
+                return Some(if absence {
+                    "missed its heartbeat"
+                } else {
+                    "matched"
+                });
             }
         }
+        None
+    }
+
+    fn evaluate(&self, reading: Reading) -> Decision {
+        #[cfg(feature = "blood")]
+        if let Some(choice) = self.linked(reading) {
+            return choice;
+        }
+        self.reference(reading)
+    }
+
+    #[cfg(feature = "blood")]
+    fn linked(&self, reading: Reading) -> Option<Decision> {
+        let level = match reading.level {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        let flags = level
+            | u8::from(self.ready) << 2
+            | u8::from(self.pending) << 3
+            | u8::from(reading.pulse) << 4
+            | u8::from(self.failures == 2) << 5;
+        // One clock sample, then the start and duration of each window.
+        // A missing previous emission has no cooldown, even at time zero.
+        let times = [
+            reading.now,
+            self.heartbeat,
+            self.rule.absent_secs,
+            reading.since,
+            self.rule.for_secs,
+            reading.changed,
+            self.rule.debounce_secs,
+            self.last.unwrap_or(0),
+            self.last.map_or(0, |_| self.rule.cooldown_secs),
+        ];
+        match (reading.level, crate::blood::watch(flags, &times)?) {
+            (None, (1, 0)) if self.failures != 2 => Some(Decision::Gap),
+            (None, (2, 0)) if self.failures == 2 => Some(Decision::Diagnose),
+            (Some(_), (3, 0)) => Some(Decision::Wait),
+            (Some(_), (4, 0)) => Some(Decision::Steady),
+            (Some(_), (5, at)) if at > reading.now => Some(Decision::Hold(at)),
+            (Some(_), (6, 0)) => Some(Decision::Fire),
+            _ => None,
+        }
+    }
+
+    fn reference(&self, reading: Reading) -> Decision {
+        let Some(level) = reading.level else {
+            return if self.failures == 2 {
+                Decision::Diagnose
+            } else {
+                Decision::Gap
+            };
+        };
+        let absent = self.rule.absent_secs;
+        let ready = if absent > 0 {
+            reading.now.saturating_sub(self.heartbeat) >= absent
+        } else {
+            level
+        };
         if !ready {
-            self.since = None;
-            self.changed = None;
-            self.pending = false;
-            self.ready = false;
-            self.message = "Waiting for the condition.".into();
-            return None;
+            return Decision::Wait;
         }
-        if !self.ready || pulse {
-            self.pending = true;
+        let fresh = reading.pulse && absent == 0;
+        if self.ready && !self.pending && !fresh {
+            return Decision::Steady;
         }
-        self.ready = true;
-        if !self.pending {
-            self.message = "Waiting for a new edge.".into();
-            return None;
-        }
-        if change || self.changed.is_none() {
-            self.changed = Some(now);
-        }
-        let since = *self.since.get_or_insert(now);
-        let allowed = since
+        let allowed = reading
+            .since
             .saturating_add(self.rule.for_secs)
-            .max(
-                self.changed
-                    .unwrap_or(now)
-                    .saturating_add(self.rule.debounce_secs),
-            )
+            .max(reading.changed.saturating_add(self.rule.debounce_secs))
             .max(
                 self.last
                     .map_or(0, |at| at.saturating_add(self.rule.cooldown_secs)),
             );
-        if now < allowed {
-            self.message = format!("Condition pending until {allowed}.");
-            return None;
-        }
-        self.pending = false;
-        self.message = "Condition met.".into();
-        for obs in self.observed.values_mut() {
-            obs.changed = false;
-        }
-        Some(if self.rule.absent_secs > 0 {
-            "missed its heartbeat"
+        if reading.now < allowed {
+            Decision::Hold(allowed)
         } else {
-            "matched"
-        })
+            Decision::Fire
+        }
+    }
+}
+
+/// All I/O, names, cursors, rule versions, and text stay with the host.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    level: Option<bool>,
+    pulse: bool,
+    now: Secs,
+    since: Secs,
+    changed: Secs,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Gap,
+    Diagnose,
+    Wait,
+    Steady,
+    Hold(Secs),
+    Fire,
+}
+
+#[cfg(all(test, feature = "blood"))]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    // [missions.wait] Compare the foreign result itself. A fallback must not
+    // turn a refused call or a mismatched deadline into a passing test.
+    fn compare(watch: &Watch, reading: Reading) {
+        assert_eq!(
+            watch.linked(reading),
+            Some(watch.reference(reading)),
+            "{watch:?} {reading:?}"
+        );
+    }
+
+    #[test]
+    fn watch_facts_and_deadline_boundaries() {
+        for facts in 0u8..16 {
+            for level in [None, Some(false), Some(true)] {
+                let mut watch = Watch {
+                    ready: facts & 1 != 0,
+                    pending: facts & 2 != 0,
+                    failures: if facts & 4 != 0 { 2 } else { 3 },
+                    heartbeat: 10,
+                    ..Watch::default()
+                };
+                for absence in [0, 10] {
+                    watch.rule.absent_secs = absence;
+                    for (hold, debounce, cool) in [(0, 0, 0), (20, 7, 5), (1, 10, 5), (1, 3, 8)] {
+                        watch.rule.for_secs = hold;
+                        watch.rule.debounce_secs = debounce;
+                        watch.rule.cooldown_secs = cool;
+                        for last in [None, Some(0), Some(12)] {
+                            watch.last = last;
+                            for now in [0, 9, 19, 20, 21, u64::MAX] {
+                                compare(
+                                    &watch,
+                                    Reading {
+                                        level,
+                                        pulse: facts & 8 != 0,
+                                        now,
+                                        since: 0,
+                                        changed: 10,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn watch_clocks_and_durations(
+            t in any::<[u64; 9]>(),
+            flags in any::<u8>(),
+            level in proptest::option::of(any::<bool>()),
+        ) {
+            let watch = Watch {
+                rule: Rule {
+                    absent_secs: if flags & 16 == 0 { 0 } else { t[2] },
+                    for_secs: t[4],
+                    debounce_secs: t[6],
+                    cooldown_secs: t[8],
+                    ..Rule::default()
+                },
+                ready: flags & 1 != 0,
+                pending: flags & 2 != 0,
+                failures: if flags & 4 == 0 { 2 } else { u32::MAX },
+                heartbeat: t[1],
+                last: (flags & 32 != 0).then_some(t[7]),
+                ..Watch::default()
+            };
+            compare(&watch, Reading {
+                level, pulse: flags & 8 != 0, now: t[0], since: t[3], changed: t[5]
+            });
+        }
     }
 }

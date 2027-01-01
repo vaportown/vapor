@@ -309,10 +309,14 @@ class Home:
 
     def free_reset(self, client_folder, login="claude:ana-example", days=8):
         """Gives a Claude login a free reset of its week, and a stand-in for Vapor Browser in which it is signed in. Goes before `begin`."""
+        self.meter(client_folder, org=str(uuid.uuid4()), free=int(time.time()) + days * 86400)
+        self.browser(client_folder, login)
+
+    def browser(self, client_folder, login="claude:ana-example"):
+        """Start a private Vapor Browser stand-in before the daemon."""
         # The words are those that `scripts/runtime-sizes.py` looks for in a release.
         if b"A build for tests opens no password store." in (self.bin / "vapor").read_bytes():
             raise Skip("these programs were built with their tests, and then Vapor opens no browser")
-        self.meter(client_folder, org=str(uuid.uuid4()), free=int(time.time()) + days * 86400)
         port = free_port()
         self.env["VAPOR_BROWSER_URL"] = f"http://127.0.0.1:{port}"
         self.start("browser", sys.executable, str(HERE / "browser.py"), str(port), login, str(client_folder))
@@ -381,18 +385,20 @@ class Home:
         file = self.x / f"logs/{name}.log"
         return " ".join(file.read_text(errors="replace").split())[-400:] if file.exists() else ""
 
-    def front(self, *words, within=20, picture=None, vapor=False):
+    def front(self, *words, within=20, picture=None, vapor=False, ready=None):
         """Waits until the pane in front of the person shows these words, and returns all of its text. Vapor's own screen
-        counts only with `vapor`, because its preview repeats what a session said."""
+        counts only with `vapor`, because its preview repeats what a session said. `ready` sees the original rows."""
         own = set() if vapor else {screen.tab for screen in self.screens if screen.command in (("vapor",), ("vapor", "home"))}
 
         def shown():
-            text = " ".join(self.app.text().split())
-            return text if self.app.front_tab() not in own and all(w in text for w in words) else None
-        text = until(shown, lambda: f"no {' and '.join(words)} in the pane in front, but {' '.join(self.app.text().split())[:300]}", within)
+            frame = self.app.text()
+            text = " ".join(frame.split())
+            if text and self.app.front_tab() not in own and all(w in text for w in words) and (ready is None or ready(frame)):
+                return text, frame
+        text, frame = until(shown, lambda: f"no {' and '.join(words)} in the pane in front, but {' '.join(self.app.text().split())[:300]}", within)
         self.say("sees in front", *words)
         if picture:
-            self.picture(picture, self.app.text())
+            self.picture(picture, frame)
         return text
 
     def none_panicked(self):

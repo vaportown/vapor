@@ -12,17 +12,171 @@ use crate::home::usage::{act, items};
 use crate::resets::sign_in;
 use crate::slot_switch;
 use crate::state::{DaemonState, Raised};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use vapor_notify::Need as Asks;
 use vapor_proto::home::{Answer, Given, HomeReply, LoginAct};
 use vapor_proto::{AccountId, ProviderKind, TaskRecord};
+use vapor_providers::browser::SignInProgress;
+use vapor_store::locks::{Mutex, MutexGuard};
 use vapor_store::notifications::NotificationRow;
 
 /// Opens the window where the step waits.
 const OPEN: &str = "open";
 /// The client's own sign-in in a pane. It uses the browser that the person has anyway.
 const SIGN_IN: &str = "sign_in";
+const CANCEL: &str = "cancel_sign_in";
 
 const AWAY: &str = "Vapor Browser didn't come forward. Go to its window, or open the session.";
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Only the worker that opened the page can show or close it. The queue
+/// sends requests to that worker without receiving a URL or a tab ID.
+#[derive(Default)]
+pub(crate) struct SignIns(Mutex<BTreeMap<String, Arc<Mutex<Attempt>>>>);
+
+impl std::fmt::Debug for SignIns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignIns").finish_non_exhaustive()
+    }
+}
+
+struct Window {
+    attempt: String,
+    message: String,
+    until: u64,
+    again: bool,
+    cancel: bool,
+}
+
+impl Window {
+    fn version(&self, row: &NotificationRow) -> String {
+        format!("{}:{}", row.life.updated.millis(), self.attempt)
+    }
+}
+
+#[derive(Default)]
+struct Attempt {
+    window: Option<Window>,
+    forgotten: bool,
+}
+
+fn attempt(state: &DaemonState, key: &str) -> Option<Arc<Mutex<Attempt>>> {
+    lock(&state.home_signal().sign_ins.0).get(key).cloned()
+}
+
+fn with_window<R>(
+    state: &DaemonState,
+    key: &str,
+    use_window: impl FnOnce(&mut Window) -> R,
+) -> Option<R> {
+    let active = attempt(state, key)?;
+    lock(&active).window.as_mut().map(use_window)
+}
+
+/// One worker per request from before the first browser call through
+/// confirmation by the client. Only a waiting page offers actions.
+pub(crate) struct SignIn {
+    state: DaemonState,
+    key: String,
+    active: Arc<Mutex<Attempt>>,
+}
+
+impl SignIn {
+    pub(crate) fn begin(state: &DaemonState, key: String) -> Option<Arc<Self>> {
+        let mut sign_ins = lock(&state.home_signal().sign_ins.0);
+        let std::collections::btree_map::Entry::Vacant(slot) = sign_ins.entry(key.clone()) else {
+            return None;
+        };
+        let active = slot.insert(Default::default()).clone();
+        Some(Arc::new(Self {
+            state: state.clone(),
+            key,
+            active,
+        }))
+    }
+
+    pub(crate) fn running(state: &DaemonState, key: &str) -> bool {
+        attempt(state, key).is_some()
+    }
+
+    /// Order removal against both the first prompt and the final write.
+    /// A late callback cannot recreate a forgotten login's notification.
+    pub(crate) fn forget(state: &DaemonState, key: &str) {
+        if let Some(active) = attempt(state, key) {
+            let mut active = lock(&active);
+            active.forgotten = true;
+            active.window = None;
+        }
+    }
+
+    pub(crate) fn if_current<R>(&self, write: impl FnOnce() -> R) -> Option<R> {
+        let active = lock(&self.active);
+        (!active.forgotten).then(write)
+    }
+
+    pub(crate) fn has_request(state: &DaemonState, key: &str) -> bool {
+        state.vapor_store().is_ok_and(|db| {
+            db.unresolved_notification(key)
+                .is_ok_and(|row| row.is_some())
+        })
+    }
+
+    pub(crate) fn show(&self, page: SignInProgress, missing: impl FnOnce()) {
+        let mut active = lock(&self.active);
+        if active.forgotten {
+            return;
+        }
+        active.window.get_or_insert_with(|| Window {
+            attempt: crate::rex_link::random(),
+            message: page.message,
+            until: DaemonState::now_secs().saturating_add(page.remaining.as_secs()),
+            again: false,
+            cancel: false,
+        });
+        if !Self::has_request(&self.state, &self.key) {
+            missing();
+        }
+        drop(active);
+        crate::home::touch(&self.state);
+    }
+
+    pub(crate) fn closed(&self) {
+        if lock(&self.active).window.take().is_some() {
+            crate::home::touch(&self.state);
+        }
+    }
+
+    pub(crate) fn again(&self) -> bool {
+        lock(&self.active)
+            .window
+            .as_mut()
+            .is_some_and(|w| !w.cancel && std::mem::take(&mut w.again))
+    }
+
+    pub(crate) fn reopen(state: &DaemonState, key: &str) -> bool {
+        with_window(state, key, |window| {
+            window.again = !window.cancel;
+            window.again
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        let active = lock(&self.active);
+        active.forgotten || active.window.as_ref().is_some_and(|w| w.cancel)
+    }
+}
+
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        lock(&self.state.home_signal().sign_ins.0).remove(&self.key);
+        self.closed();
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Step<'a> {
@@ -44,7 +198,16 @@ fn of(row: &NotificationRow) -> Option<Step<'_>> {
         return waits.then_some(Step::Browser(session));
     }
     let login = |prefix| row.key.strip_prefix(prefix);
-    let renew = login(claude_login::KEY_PREFIX).map(Step::Renew);
+    let renew =
+        login(claude_login::KEY_PREFIX)
+            .filter(|&id| {
+                row.content.origin.signal == "daemon"
+                    && row.content.refs.harness.as_deref() == Some(id)
+                    && row.content.request.as_ref().is_some_and(|ask| {
+                        ask.actions.iter().any(|action| action.id == RENEW_ACTION)
+                    })
+            })
+            .map(Step::Renew);
     renew
         .or_else(|| sign_in::offered(row).map(Step::ClaudePage))
         .or_else(|| login(items::SIGN_IN).map(Step::SignIn))
@@ -68,6 +231,18 @@ pub(super) fn offer(
     let Some(step) = of(row) else {
         return;
     };
+    if with_window(state, &row.key, |active| {
+        need.seen = active.version(row);
+        need.text.clone_from(&active.message);
+        need.until = Some(active.until);
+        need.reply = wire::Reply::One {
+            answers: vec![opens(OPEN, "Open browser"), say(CANCEL, "Cancel sign-in")],
+        };
+    })
+    .is_some()
+    {
+        return;
+    }
     let mut answers = match std::mem::replace(&mut need.reply, wire::Reply::Pane) {
         wire::Reply::One { answers } => answers,
         _ => Vec::new(),
@@ -83,16 +258,19 @@ pub(super) fn offer(
         }
         Step::Renew(login) => {
             mark(&mut answers);
-            let login = AccountId(login.into());
-            if state.claude_logins().failed(&login) {
-                // The words say where to find it, for those who read them somewhere else.
-                let ask = claude_login::sign_in_yourself(&login);
+            // The client's own sign-in also works after a service restart
+            // when there's no worker or failure history in memory.
+            if let Some(at) = answers.iter().position(|a| a.id == RENEW_ACTION) {
+                let ask = claude_login::sign_in_yourself(&AccountId(login.into()));
                 need.text = need.text.trim_end_matches(&ask).trim_end().to_owned();
-                answers.insert(1, opens(SIGN_IN, "Sign in again…"));
+                answers.insert(at + 1, opens(SIGN_IN, "Use Claude Code…"));
             }
         }
         Step::SignIn(_) => mark(&mut answers),
-        Step::ClaudePage(_) => answers.insert(0, opens(OPEN, sign_in::LABEL)),
+        Step::ClaudePage(_) => {
+            need.kind = NeedKind::SignIn;
+            answers.insert(0, opens(OPEN, sign_in::LABEL));
+        }
         Step::Switch(_) => answers.insert(0, opens(OPEN, "Sign in")),
     }
     need.reply = wire::Reply::One { answers };
@@ -117,8 +295,23 @@ pub(super) async fn start(
     };
     let current = row.life.updated.millis().to_string() == seen;
     let login = |id: &str| AccountId(id.into());
-    Some(match (of(row)?, answer.as_str()) {
+    let step = of(row)?;
+    if let Some(reply) = with_window(state, &row.key, |active| {
+        if active.version(row) != seen || state.allow_subscriptions().is_err() || active.cancel {
+            return Err(changed());
+        }
+        match answer.as_str() {
+            OPEN => active.again = true,
+            CANCEL => active.cancel = true,
+            _ => return Err(changed()),
+        }
+        Ok(HomeReply::Done)
+    }) {
+        return Some(reply);
+    }
+    Some(match (step, answer.as_str()) {
         (Step::Browser(session), OPEN) => raise(state, session, seen).await,
+        (_, CANCEL) => Err(changed()),
         (_, OPEN | SIGN_IN | RENEW_ACTION) if !current => Err(changed()),
         (_, OPEN | SIGN_IN | RENEW_ACTION) if state.allow_subscriptions().is_err() => {
             Err(changed())
@@ -134,7 +327,7 @@ pub(super) async fn start(
                     && crate::trail::local_enrollment(&row, state.host_id())
             }) {
                 Err(changed())
-            } else if sign_in::open(state, &id).await {
+            } else if sign_in::open(state, &id, row).await {
                 Ok(HomeReply::Done)
             } else {
                 Err(No::new(Refusal::Failed, sign_in::instructions(&id)))

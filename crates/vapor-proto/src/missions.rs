@@ -127,6 +127,17 @@ pub struct MissionRecord {
 /// The facet that ties a session to its mission. It is part of the session's own record, so a
 /// session that is resumed under a new record must take it along.
 pub const FACET: &str = "vapor.mission";
+/// A one-pass mission worker must ask the service for its own subscription
+/// before the client has a wrapper registration.
+pub const SPARE: &str = "vapor.mission.spare";
+
+/// [missions.reserve] Older wrappers must refuse the command before
+/// choosing an ordinary login. Keep the client's usual invocation intact.
+pub const SPARE_WRAPPERS: [(&str, crate::ProviderKind); 3] = [
+    ("mission-claude", crate::ProviderKind::Claude),
+    ("mission-codex", crate::ProviderKind::Codex),
+    ("mission-agy", crate::ProviderKind::Antigravity),
+];
 
 pub fn facet(mission: &str, role: Role) -> serde_json::Value {
     facet_in(mission, role, None)
@@ -362,6 +373,16 @@ pub enum Act {
     Signal {
         name: String,
         key: String,
+    },
+    /// A manager can offer one independent assignment for spare usage.
+    /// It is optional and creates no ordinary queue entry.
+    Scale {
+        by: ScaleBy,
+        client: Client,
+        model: Family,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<Effort>,
+        brief: String,
     },
     /// Starts a worker. It waits while the mission has as many as it may.
     Start {
@@ -692,6 +713,10 @@ pub enum TurnCount {
     Findings {
         findings: u64,
     },
+    /// Until the worker starts, the scheduler must recheck spare capacity.
+    Scaling {
+        scaling: u64,
+    },
 }
 
 impl TurnCount {
@@ -700,7 +725,8 @@ impl TurnCount {
             Self::Ordinary(n)
             | Self::Planned { planned: n }
             | Self::Watched { watched: n }
-            | Self::Findings { findings: n } => n,
+            | Self::Findings { findings: n }
+            | Self::Scaling { scaling: n } => n,
         })
     }
 }
@@ -974,6 +1000,9 @@ pub enum Request {
     List {
         /// Archived missions too.
         all: bool,
+        /// Older daemons ignore this key and return full records.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        summary: bool,
     },
     Show {
         mission: Option<String>,
@@ -1020,6 +1049,9 @@ pub enum Reply {
     Missions {
         missions: Vec<Shown>,
     },
+    Summaries {
+        missions: Vec<MissionCheckIn>,
+    },
     Mission {
         mission: Box<Shown>,
     },
@@ -1041,9 +1073,268 @@ pub enum Reply {
     },
 }
 
+/// [missions.list] Allowlist the fields for a check-in. This reply never
+/// contains a mission folder, assignment, brief, question, or raw log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionCheckIn {
+    pub id: String,
+    pub title: String,
+    pub status: Status,
+    pub state: MissionState,
+    pub done: bool,
+    pub check_at: Option<Secs>,
+    pub run_at: Option<Secs>,
+    pub report_at: Option<Secs>,
+    pub paused_for_report_at: Option<Secs>,
+    pub pause: Option<PauseReason>,
+    pub until: Option<Secs>,
+    pub checks_passed: Option<bool>,
+    pub checks_summary: Option<String>,
+    pub updated: Secs,
+    pub brief_revision: u64,
+    pub last_line: u64,
+    pub read_through: u64,
+    pub open_request: Option<bool>,
+    pub failures: Option<u64>,
+    pub rejected_action_limit: Option<u64>,
+    pub working: usize,
+    pub headline: String,
+    pub summary: MissionSummary,
+    pub expected_findings: Option<FindingTotals>,
+    pub findings_summary: Option<String>,
+}
+
+/// A paused schedule alone says nothing about who paused it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    Complete,
+    Report,
+    StopLimit,
+    Failed,
+}
+
+/// [missions.reserve] More work can fit alongside the current work, or before
+/// the next review. Neither changes a schedule or a worker limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleBy {
+    Parallel,
+    Earlier,
+}
+
+/// A display hint, never permission to start a worker. No assignment,
+/// login, or forecast history goes into a mission summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Scaling {
+    /// Work history suggests a way to scale. No assignment is available.
+    Possible { parallel: bool },
+    /// A manager identified work. All checks still apply at launch.
+    Offered { by: ScaleBy, until: Secs },
+    /// This worker was admitted with spare weekly usage.
+    Working { by: ScaleBy, worker: u32 },
+}
+
+impl Scaling {
+    pub fn current(self, now: Secs) -> bool {
+        !matches!(self, Self::Offered { until, .. } if until <= now)
+    }
+}
+
+/// [missions.list] The list shows new activity without changing the saved status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct MissionSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scalable: Option<Scaling>,
+    /// The most recent accepted review of this brief, independent of any
+    /// later worker report, status warning, or change to the schedule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<MissionReview>,
+    /// A gap or a record this version cannot verify. Never show new
+    /// reports as current when the history cannot establish their scope.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<MissionActivity>,
+    /// The latest report the manager hasn't read, independent of the log page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<MissionReport>,
+    /// The other kind of report in the same unread range. A result from one
+    /// worker does not clear a problem from another.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<MissionReport>,
+    /// An objective can wait for evidence while other work continues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objectives: Option<ObjectiveSummary>,
+    /// An operational warning takes the row. Keep the report in the details.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub status_first: bool,
+}
+
+// As with Home's live session rows, a newer daemon can describe activity
+// this client can't show. Drop just that hint. Scheduling stays strict.
+impl<'de> Deserialize<'de> for MissionSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let serde_json::Value::Object(mut fields) = serde_json::Value::deserialize(d)? else {
+            return Ok(Self::default());
+        };
+        let scalable = fields
+            .remove("scalable")
+            .and_then(|v| serde_json::from_value::<Scaling>(v).ok())
+            .filter(|s| {
+                !matches!(
+                    s,
+                    Scaling::Working { worker: 0, .. } | Scaling::Offered { until: 0, .. }
+                )
+            });
+        let activity = fields
+            .remove("activity")
+            .and_then(|v| serde_json::from_value(v).ok());
+        let review = fields
+            .remove("review")
+            .and_then(|v| serde_json::from_value::<MissionReview>(v).ok())
+            .filter(MissionReview::valid);
+        let incomplete = fields.get("incomplete").is_some_and(|v| v != false);
+        let mut report = |key: &str| {
+            fields
+                .remove(key)
+                .and_then(|v| serde_json::from_value::<MissionReport>(v).ok())
+                .filter(|r| {
+                    matches!(r.kind, EntryKind::Result | EntryKind::Problem)
+                        && r.seq != 0
+                        && !r.text.trim().is_empty()
+                        && !r.by.trim().is_empty()
+                })
+        };
+        let latest = report("latest").filter(|_| !incomplete);
+        let earlier = report("earlier").filter(|r| {
+            latest
+                .as_ref()
+                .is_some_and(|last| last.kind != r.kind && last.seq > r.seq)
+        });
+        let objectives = fields
+            .remove("objectives")
+            .and_then(|v| serde_json::from_value::<ObjectiveSummary>(v).ok())
+            .filter(ObjectiveSummary::valid);
+        let status_first = latest.is_some()
+            && fields
+                .get("status_first")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+        Ok(Self {
+            scalable,
+            activity,
+            review,
+            incomplete,
+            latest,
+            earlier,
+            objectives,
+            status_first,
+        })
+    }
+}
+
+impl MissionSummary {
+    pub fn is_empty(&self) -> bool {
+        self.scalable.is_none()
+            && self.activity.is_none()
+            && self.review.is_none()
+            && !self.incomplete
+            && self.latest.is_none()
+            && self.objectives.is_none()
+    }
+
+    pub fn reports(&self) -> impl Iterator<Item = &MissionReport> {
+        self.latest.iter().chain(&self.earlier)
+    }
+}
+
+/// What the mission waits for between turns. The scheduler only uses [`Status`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionActivity {
+    Landing,
+    #[serde(alias = "blocked")]
+    ManagerReview,
+    Scheduled,
+}
+
+/// [missions.list] A review is descriptive. It supplies no authority to
+/// schedule work, advance the cursor, or mark a brief complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionReview {
+    pub at: Secs,
+    pub brief_revision: u64,
+    pub read_through: u64,
+    /// A repeated headline may not add a new line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    pub headline: String,
+}
+
+impl MissionReview {
+    pub fn valid(&self) -> bool {
+        !self.headline.trim().is_empty() && self.seq != Some(0)
+    }
+}
+
+/// [missions.recover] A scheduled worker tick cannot replace the manager's
+/// investigation. Apply the same rule when resuming a saved report.
+pub fn objective_needs_review(state: &str, unchanged: u64) -> bool {
+    matches!(state, "blocked" | "uncertain")
+        || (matches!(state, "open" | "working") && unchanged >= 2)
+}
+
+/// Only the currently tracked objectives. Completed entries can age out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectiveSummary {
+    pub done: usize,
+    pub remaining: usize,
+    pub waiting: usize,
+    pub uncertain: usize,
+    /// A recorded next step, independent of the latest report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<ObjectiveStep>,
+}
+
+impl ObjectiveSummary {
+    fn valid(&self) -> bool {
+        (1..=16).contains(&self.done.saturating_add(self.remaining))
+            && self.waiting.saturating_add(self.uncertain) <= self.remaining
+            && self.step.as_ref().is_none_or(|s| {
+                self.remaining > 0 && !s.key.trim().is_empty() && !s.next.trim().is_empty()
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectiveStep {
+    pub key: String,
+    /// The manager's evidence, distinct from a worker's later report.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub evidence: String,
+    pub next: String,
+    /// Manager turns since the evidence last changed, including omitted turns.
+    pub unchanged: u32,
+    pub changed_at: Secs,
+}
+
+/// A redacted excerpt. The sequence number points to the full log entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionReport {
+    pub seq: u64,
+    pub at: Secs,
+    pub by: String,
+    pub kind: EntryKind,
+    pub text: String,
+}
+
 /// A mission as the commands print it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shown {
+    #[serde(default, skip_serializing_if = "MissionSummary::is_empty")]
+    pub summary: MissionSummary,
     /// Earlier counts that exceed the saved records, even after a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_findings: Option<FindingTotals>,

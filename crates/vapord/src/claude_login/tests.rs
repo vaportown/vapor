@@ -40,6 +40,21 @@ fn records(state: &DaemonState, all: bool) -> Vec<NotificationRow> {
         .collect()
 }
 
+// [usage.actions] The fallback can be copied into a terminal.
+#[test]
+fn a_sign_in_command_displays_only_a_login_that_is_one_shell_word() {
+    for login in [
+        "claude:one;two",
+        "claude:one two",
+        "--private",
+        "claude:one\ntwo",
+    ] {
+        let help = sign_in_yourself(&AccountId(login.into()));
+        assert!(help.contains("Sign in again…"));
+        assert!(!help.contains("vapor harness login"), "{help}");
+    }
+}
+
 #[test]
 fn renewal_waits_six_hours_after_a_failure_and_clears_outside_the_window() {
     let now = 1_000_000;
@@ -47,6 +62,8 @@ fn renewal_waits_six_hours_after_a_failure_and_clears_outside_the_window() {
     let soon = Some(Expiry::from(latest));
     assert_eq!(plan(soon, now, false, true, None, None), Plan::Renew);
     assert_eq!(plan(soon, now, true, true, None, None), Plan::Wait);
+    assert_eq!(plan(None, now, true, false, None, None), Plan::Wait);
+    assert_eq!(plan(soon, now - 1, true, false, None, None), Plan::Wait);
     assert_eq!(
         plan(soon, now, false, true, Some(now - 3_600), None),
         Plan::Notify,
@@ -188,14 +205,14 @@ async fn an_automatic_renewal_that_cannot_start_falls_back_to_the_record() {
     let renew = |on| crate::settings::set(&state, [(RenewSignIns, on)].into(), false);
     renew(false).await.unwrap();
     read().await;
-    assert!(!lock(&state.claude_logins().renewing).contains(&id));
+    assert!(!renewing(&state, &id));
     assert!(!lock(&state.claude_logins().failed).contains_key(&id));
     assert_eq!(records(&state, false).len(), 1);
 
     renew(true).await.unwrap();
     read().await;
     for _ in 0..2_000 {
-        if !lock(&state.claude_logins().renewing).contains(&id) {
+        if !renewing(&state, &id) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -212,7 +229,7 @@ async fn an_automatic_renewal_that_cannot_start_falls_back_to_the_record() {
             .contains("Sign in again…")
     );
     read().await;
-    assert!(!lock(&state.claude_logins().renewing).contains(&id));
+    assert!(!renewing(&state, &id));
     assert_eq!(records(&state, false).len(), 1);
 }
 
@@ -319,6 +336,76 @@ async fn a_signed_out_reading_drops_the_facet_and_the_record() {
     );
 }
 
+// [queue.next] A previous sign-in can outlive the daemon. Failure to check
+// its pane must leave a retry, including when the first attempt was automatic.
+#[tokio::test]
+async fn a_sign_in_that_rex_cannot_check_gets_a_request_and_a_retry_delay() {
+    use crate::rex_link::tests::{FakeRex, groups, tab, until, willing};
+    use vapor_proto::home::{LoginAct, Rex};
+    let fake = FakeRex::new();
+    let state = fake.daemon();
+    let id = AccountId("claude:work".into());
+    state.upsert_account(claude_row(&id.0, None)).await.unwrap();
+    let requests = fake.serve(groups(), |ask| {
+        if ask["run"] == "look" {
+            return Some(json!({"no":"code=refused status=409"}));
+        }
+        let mut answer = willing(ask)?;
+        if ask["run"] == "open" {
+            let group =
+                json!({"id":"made-Sessions", "name":"Sessions", "tabs":[tab("w-9", "b-new")]});
+            answer["layout"] = json!({"groups":[groups()[0],group]});
+        }
+        if ask["run"] == "focus" {
+            answer["done"]["shown"] = true.into();
+        }
+        Some(answer)
+    });
+    until(&state, Rex::Connected).await;
+    crate::home::usage::act(&state, id.0.clone(), LoginAct::SignIn)
+        .await
+        .unwrap();
+    let guard = begin(&state, &id).unwrap();
+    let expires = Expiry::from(DaemonState::now_secs() + DAY);
+    state
+        .note_claude_logins(vec![(id.clone(), Some(expires))])
+        .await;
+    assert!(records(&state, false).is_empty());
+    let outcome = state
+        .renew_with(
+            &id,
+            false,
+            guard,
+            "unused".into(),
+            Arc::new(|| panic!("cannot open a second login")),
+        )
+        .await
+        .unwrap();
+    assert!(outcome.reason.unwrap().contains("Rex"));
+    assert_eq!(records(&state, false).len(), 1);
+    let failed_at = lock(&state.claude_logins().failed)[&id].0;
+    assert_eq!(
+        plan(
+            Some(expires),
+            failed_at + 1,
+            false,
+            true,
+            Some(failed_at),
+            None
+        ),
+        Plan::Notify
+    );
+    assert_eq!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["run"] == "look")
+            .count(),
+        1
+    );
+}
+
 /// The authorize page for `email`, with real time and a short poll.
 struct Browser {
     profile: PathBuf,
@@ -326,6 +413,7 @@ struct Browser {
     clicks: Arc<AtomicUsize>,
     shown: Arc<StdMutex<Vec<bool>>>,
     closed: Arc<AtomicUsize>,
+    remove: Option<(DaemonState, AccountId)>,
     /// `down`, `open-error`, or `panic` to fail that way; empty for a working browser.
     mode: &'static str,
 }
@@ -352,6 +440,26 @@ impl BrowserTransport for Browser {
         Ok("tab-1".into())
     }
     fn eval_js(&self, _: &str, expression: &str, _: Instant) -> Result<serde_json::Value, String> {
+        if self.mode == "remove" && self.shown.lock().unwrap().is_empty() {
+            return Ok(
+                json!({"origin":"https://claude.ai","path":"/login","isLoginPage":true})
+                    .to_string()
+                    .into(),
+            );
+        }
+        if self.mode == "code" {
+            let shows = self.shown.lock().unwrap().len();
+            if shows < 2 {
+                assert!(!expression.contains("el.click()"));
+                return Ok(json!({
+                    "origin": "https://claude.ai",
+                    "path": if shows == 0 { "/login" } else { "/verify" },
+                    "isLoginPage": shows == 0,
+                })
+                .to_string()
+                .into());
+            }
+        }
         if expression.contains("el.click()") {
             assert!(expression.contains(&format!("\"{EMAIL}\"")));
             if self.email != EMAIL {
@@ -381,6 +489,11 @@ impl BrowserTransport for Browser {
         _: Instant,
     ) -> Result<(), String> {
         self.shown.lock().unwrap().push(visible);
+        if visible && let Some((state, id)) = &self.remove {
+            tokio::runtime::Handle::current()
+                .block_on(state.remove_account(id, false))
+                .unwrap();
+        }
         Ok(())
     }
 }
@@ -465,6 +578,7 @@ fn browser_with(f: &Fixture, email: &'static str, mode: &'static str) -> Seen {
         shown.clone(),
         closed.clone(),
     );
+    let remove = (mode == "remove").then(|| (f.state.clone(), f.id.clone()));
     let factory: BrowserFactory = Arc::new(move || {
         Box::new(Browser {
             profile: profile.clone(),
@@ -472,10 +586,191 @@ fn browser_with(f: &Fixture, email: &'static str, mode: &'static str) -> Seen {
             clicks: c.clone(),
             shown: s.clone(),
             closed: d.clone(),
+            remove: remove.clone(),
             mode,
         })
     });
     (factory, clicks, shown, closed)
+}
+
+// [queue.changed] The first browser request is in flight when the person removes the login.
+#[tokio::test]
+#[ignore = "after the timed run: starts mock Claude and browser scripts (scripts/long-tests.sh)"]
+async fn removing_a_login_before_its_first_prompt_cancels_the_renewal() {
+    let f = fixture().await;
+    let (browser, clicks, shown, closed) = browser_with(&f, EMAIL, "remove");
+    let guard = begin(&f.state, &f.id).unwrap();
+    let response = f
+        .state
+        .renew_with(&f.id, true, guard, f.bin.clone(), browser)
+        .await
+        .unwrap();
+    assert!(!response.renewed);
+    assert!(f.state.account(&f.id).await.is_none());
+    assert_eq!(*shown.lock().unwrap(), [true, false]);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert_eq!(clicks.load(Ordering::SeqCst), 0);
+    assert!(records(&f.state, false).is_empty());
+    assert!(!renewing(&f.state, &f.id));
+}
+
+// [queue.next] [queue.changed] [queue.answer-once]
+#[tokio::test]
+#[ignore = "after the timed run: starts mock Claude and browser scripts (scripts/long-tests.sh)"]
+async fn a_sign_in_can_return_from_needs_you_without_a_session() {
+    use crate::home::needs;
+    use vapor_proto::home::{Given, HomeReply, Reply};
+    let f = fixture().await;
+    let state = &f.state;
+    let expiry = DaemonState::now_secs() + DAY;
+    lock(&state.claude_logins().failed).insert(f.id.clone(), (0, login::SIGNED_OUT_PROFILE.into()));
+    state
+        .note_claude_logins(vec![(f.id.clone(), Some(expiry.into()))])
+        .await;
+    let before = needs::read(state).remove(0);
+    let (browser, clicks, shown, closed) = browser_with(&f, EMAIL, "code");
+    let guard = begin(state, &f.id).unwrap();
+    let mut changes = state.home_signal().subscribe();
+    let person = async {
+        let step = loop {
+            changes.changed().await.unwrap();
+            if let Some(step) = needs::read(state)
+                .into_iter()
+                .find(|step| step.text != before.text)
+            {
+                break step;
+            }
+        };
+        assert_eq!(step.id, before.id);
+        assert!(step.session.is_none());
+        assert!(step.until.is_some_and(|end| end > DaemonState::now_secs()));
+        assert!(
+            step.text.contains("Vapor Browser") && step.text.contains("code"),
+            "{}",
+            step.text
+        );
+        assert!(!step.text.contains("state="));
+        let Reply::One { answers } = &step.reply else {
+            panic!("expected an opening action")
+        };
+        assert_eq!(answers[0].label, "Open browser");
+        assert!(answers[0].opens);
+        assert!(
+            !answers
+                .iter()
+                .any(|a| a.id == "sign_in" || a.id == RENEW_ACTION)
+        );
+        let press = |seen: String, id: &str| {
+            needs::answer(state, step.id.clone(), seen, Given::One(id.into()))
+        };
+        state.note_claude_logins(vec![(f.id.clone(), None)]).await;
+        assert_eq!(needs::read(state), std::slice::from_ref(&step));
+        assert!(press(before.seen, "open").await.is_err());
+        assert!(press(step.seen.clone(), "sign_in").await.is_err());
+        assert_eq!(
+            press(step.seen.clone(), &answers[0].id).await,
+            Ok(HomeReply::Done)
+        );
+        step
+    };
+    let renew = state.renew_with(&f.id, true, guard, f.bin.clone(), browser);
+    let (step, renewed) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(person, renew)
+    })
+    .await
+    .unwrap();
+    assert!(renewed.unwrap().renewed);
+    assert_eq!(*shown.lock().unwrap(), [true, true, false]);
+    assert_eq!(clicks.load(Ordering::SeqCst), 1);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    assert!(needs::read(state).is_empty());
+    assert!(
+        needs::answer(state, step.id, step.seen, Given::One("open".into()))
+            .await
+            .is_err()
+    );
+}
+
+// [queue.next] [queue.changed] A manual renewal need not have a known expiry.
+#[tokio::test]
+#[ignore = "after the timed run: starts mock Claude and browser scripts (scripts/long-tests.sh)"]
+async fn a_sign_in_without_a_date_can_be_cancelled_and_retried() {
+    use crate::home::needs;
+    use vapor_proto::home::{Given, HomeReply, Reply};
+    let f = fixture().await;
+    std::fs::write(
+        f.profile.join("status"),
+        json!({"loggedIn":true,"email":EMAIL,"orgId":"org-1"}).to_string(),
+    )
+    .unwrap();
+    let state = &f.state;
+    let (browser, clicks, shown, closed) = browser_with(&f, EMAIL, "code");
+    let guard = begin(state, &f.id).unwrap();
+    let mut changes = state.home_signal().subscribe();
+    let person = async {
+        loop {
+            changes.changed().await.unwrap();
+            let Some(step) = needs::read(state).into_iter().next() else {
+                continue;
+            };
+            if !step.text.contains("code") {
+                continue;
+            }
+            assert!(
+                !records(state, false)[0]
+                    .content
+                    .body
+                    .as_ref()
+                    .unwrap()
+                    .contains(&step.text)
+            );
+            let answer = Given::One("cancel_sign_in".into());
+            assert_eq!(
+                needs::answer(state, step.id.clone(), step.seen.clone(), answer).await,
+                Ok(HomeReply::Done)
+            );
+            break step;
+        }
+    };
+    let renew = state.renew_with(&f.id, true, guard, f.bin.clone(), browser);
+    let (step, result) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(person, renew)
+    })
+    .await
+    .unwrap();
+    assert!(!result.unwrap().renewed);
+    assert_eq!(*shown.lock().unwrap(), [true, false]);
+    assert_eq!(clicks.load(Ordering::SeqCst), 0);
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
+    let [retry] = &needs::read(state)[..] else {
+        panic!("expected a retry")
+    };
+    assert_eq!(step.id, retry.id);
+    assert_ne!(step.seen, retry.seen);
+    assert!(retry.text.contains("cancelled"));
+    assert!(retry.until.is_none());
+    let Reply::One { answers } = &retry.reply else {
+        panic!("expected a retry action")
+    };
+    assert_eq!(answers[0].label, "Renew sign-in");
+    assert_eq!(answers[1].label, "Use Claude Code…");
+    state.note_claude_logins(vec![(f.id.clone(), None)]).await;
+    assert_eq!(needs::read(state), std::slice::from_ref(retry));
+    assert!(
+        needs::answer(state, step.id, step.seen, Given::One("open".into()))
+            .await
+            .is_err()
+    );
+    let (browser, _, _, _) = browser_for(&f, EMAIL);
+    let guard = begin(state, &f.id).unwrap();
+    assert!(
+        state
+            .renew_with(&f.id, true, guard, f.bin.clone(), browser)
+            .await
+            .unwrap()
+            .renewed
+    );
+    assert!(needs::read(state).is_empty());
 }
 
 #[tokio::test]
@@ -668,9 +963,7 @@ async fn the_renew_action_starts_a_renewal() {
     .await;
     assert_eq!(answer.status(), axum::http::StatusCode::OK);
     for _ in 0..2_000 {
-        if lock(&state.claude_logins().failed).contains_key(&id)
-            && !lock(&state.claude_logins().renewing).contains(&id)
-        {
+        if lock(&state.claude_logins().failed).contains_key(&id) && !renewing(&state, &id) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -693,7 +986,7 @@ async fn the_renew_action_starts_a_renewal() {
     )
     .await;
     assert_eq!(replay.status(), axum::http::StatusCode::OK);
-    assert!(!lock(&state.claude_logins().renewing).contains(&id));
+    assert!(!renewing(&state, &id));
     tokio::task::yield_now().await;
     assert!(!lock(&state.claude_logins().failed).contains_key(&id));
 }
@@ -784,7 +1077,7 @@ async fn an_unreachable_browser_stops_before_claude_code_starts() {
             panic!("missing renewal action")
         };
         let answers: Vec<_> = answers.iter().map(|a| a.label.as_str()).collect();
-        assert_eq!(answers, ["Renew sign-in", "Sign in again…", "Dismiss"]);
+        assert_eq!(answers, ["Renew sign-in", "Use Claude Code…", "Dismiss"]);
         read(Expiry::from(now + 28 * DAY)).await;
         assert!(crate::home::needs::read(&f.state).is_empty());
     }
@@ -817,7 +1110,7 @@ async fn the_same_reading_does_not_rewrite_the_record() {
         .note_claude_logins(vec![(id.clone(), Some(expires))])
         .await;
     let first = records(&state, false).remove(0);
-    let later = content(&id, "Work", expires, at - 60, None);
+    let later = content(&id, "Work", Some(expires), at - 60, None);
     assert_eq!(
         first.content.title, later.title,
         "the countdown must not reopen the request"

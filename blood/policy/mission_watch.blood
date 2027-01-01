@@ -1,0 +1,52 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// [missions.wait] Decide one observation after the host verifies the mission
+/// revision and checks expiry. A missing observation cannot prove absence.
+namespace vaporpolicy
+
+priv const WATCH_GAP: u8 = 1
+priv const WATCH_DIAGNOSE: u8 = 2
+priv const WATCH_WAIT: u8 = 3
+priv const WATCH_STEADY: u8 = 4
+priv const WATCH_HOLD: u8 = 5
+priv const WATCH_FIRE: u8 = 6
+
+priv fn watch_deadline(start: u64, delay: u64) -> u64 {
+    if delay > std.u64.MAX - start { std.u64.MAX } else { start + delay }
+}
+
+/// The low two bits encode unknown, false, and true. The other bits record
+/// the previous level, a pending edge, a fresh pulse, and two prior gaps.
+/// The clock sample precedes four (start, duration) pairs for absence,
+/// continuous evidence, debounce, and cooldown. Only a hold writes a deadline.
+@budget(max_heap_allocs: 0)
+@export("vapor_watch_v1")
+pub fn mission_watch(flags: u8, times: [u64], mut until: [u64]) -> u8 {
+    watch_decision(flags, times, mut until)
+}
+
+priv fn watch_decision(flags: u8, times: [u64], mut until: [u64]) -> u8 {
+    let level = flags & 3u8
+    if flags > 63 || level == 3 || times.len() != 9 || until.len() != 1 { return 0 }
+    if level == 0 {
+        return if (flags & 32u8) != 0 { WATCH_DIAGNOSE } else { WATCH_GAP }
+    }
+    let now = times[0]
+    let absence = times[2] > 0
+    if absence {
+        if now < times[1] || now - times[1] < times[2] { return WATCH_WAIT }
+    } else if level == 1 { return WATCH_WAIT }
+    let pulse = !absence && (flags & 16u8) != 0
+    if (flags & 4u8) != 0 && (flags & 8u8) == 0 && !pulse { return WATCH_STEADY }
+    let allowed = watch_deadline(times[3], times[4])
+    let stable = watch_deadline(times[5], times[6])
+    let cool = watch_deadline(times[7], times[8])
+    if stable > allowed { allowed = stable }
+    if cool > allowed { allowed = cool }
+    if now < allowed {
+        until[0] = allowed
+        return WATCH_HOLD
+    }
+    WATCH_FIRE
+}

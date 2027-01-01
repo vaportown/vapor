@@ -164,12 +164,14 @@ pub(super) trait Hands: Send + Sync {
     fn poll_run(&self, repo: &str, run: u64) -> vapor_core::monitors::GithubRunObservation;
     fn rex(&self) -> bool;
     fn logins(&self) -> Vec<AccountRecord>;
+    /// None if the person disabled extra work or settings could not be read.
+    fn spare_usage(&self) -> Option<vapor_proto::home::Usage>;
     /// What a worker could start with, in a mission that may use these models.
     fn worker_models(&self, allowed: &[Family]) -> Vec<ModelRow>;
     fn room(&self, manager: &Manager, repairs: u32, now: Secs) -> Room;
     /// The client refused a turn with this model.
     fn empty(&self, login: &AccountId, model: Family);
-    fn begin(&self, new: NewSession) -> Result<String, No>;
+    fn begin(&self, new: NewSession, pass: Option<super::Spare>) -> Result<String, No>;
     fn begin_chat(&self, mission: &str, key: &str) -> Result<String, No>;
     fn reopen(&self, session: &str, key: &str, prompt: Option<String>) -> Result<String, No>;
     /// A session has the key of its first opening as its ID.
@@ -203,6 +205,11 @@ impl Hands for Real {
 
     fn logins(&self) -> Vec<AccountRecord> {
         self.1.block_on(self.0.accounts())
+    }
+
+    fn spare_usage(&self) -> Option<vapor_proto::home::Usage> {
+        crate::settings::is_on(&self.0, vapor_proto::settings::Setting::MissionScaling)
+            .then(|| crate::home::usage::read(&self.0))
     }
 
     fn worker_models(&self, allowed: &[Family]) -> Vec<ModelRow> {
@@ -245,8 +252,8 @@ impl Hands for Real {
         self.1.block_on(manager_limit(&self.0, login, model));
     }
 
-    fn begin(&self, new: NewSession) -> Result<String, No> {
-        self.1.block_on(actions::begin(&self.0, new))
+    fn begin(&self, new: NewSession, pass: Option<super::Spare>) -> Result<String, No> {
+        self.1.block_on(actions::begin_worker(&self.0, new, pass))
     }
 
     fn begin_chat(&self, mission: &str, key: &str) -> Result<String, No> {

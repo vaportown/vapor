@@ -921,6 +921,7 @@ fn collect_with(
         upgrades: work.upgrades,
         unknowns,
         worktrees_unreadable: git.unreadable,
+        worktrees_skipped: git.skipped,
         truncated: truncated || git.truncated,
         worker_reports_known,
     };
@@ -934,6 +935,7 @@ struct Inspections {
     roots: Vec<WorktreeFact>,
     unknowns: Vec<SweepUnknown>,
     unreadable: usize,
+    skipped: usize,
     truncated: bool,
 }
 
@@ -986,13 +988,21 @@ impl Inspections {
         if self.has_root(name) {
             return Ok(Some(name.into()));
         }
-        if self.truncated {
-            self.unreadable += 1;
+        // [shepherd.disk] Reaching the time or count limit is no evidence
+        // of a Git failure. Report the boundary once and count each skip.
+        if self.truncated
+            || self.roots.len() + self.unreadable >= MAX_WORKTREES
+            || Instant::now() >= deadline
+        {
+            if !self.truncated {
+                self.unknowns.push(SweepUnknown {
+                    scope: folder.to_string_lossy().into_owned(),
+                    reason: "Skipped Git inspection after reaching the sweep budget.".into(),
+                });
+                self.truncated = true;
+            }
+            self.skipped += 1;
             return Ok(None);
-        }
-        if self.roots.len() + self.unreadable >= MAX_WORKTREES || Instant::now() >= deadline {
-            self.truncated = true;
-            return Err("Skipped Git inspection after reaching the sweep budget.".into());
         }
         let mut wt = if mission.is_some() && !has_own_git {
             // A missing worker .git must never attribute a parent repository to the mission.
@@ -2410,6 +2420,25 @@ mod tests {
 
     // [shepherd.disk]
     #[test]
+    fn sweep_counts_skips_separately_from_failed_reads_after_the_deadline() {
+        let dir = crate::TempDir::new("sweep-coverage");
+        let repo = dir.join("project");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let mut git = Inspections::default();
+        let deadline = Instant::now();
+        for _ in 0..2 {
+            git.inspect(&dir.join("missing-before"), None, deadline);
+            git.inspect(&repo, None, deadline);
+            git.inspect(&dir.join("missing-after"), None, deadline);
+        }
+        assert!(git.truncated && git.roots.is_empty());
+        assert_eq!((git.unreadable, git.skipped), (2, 1));
+        assert_eq!(git.unknowns.len(), 3);
+        assert!(git.unknowns[1].reason.contains("sweep budget"));
+    }
+
+    // [shepherd.disk]
+    #[test]
     fn sweep_limits_broken_worktrees_too() {
         let dir = crate::TempDir::new("sweep-budget");
         let state = test_daemon(&dir);
@@ -2422,7 +2451,16 @@ mod tests {
         let report = collect_and_evaluate(&state, &SessionSweepRequest::default());
         assert!(report.summary.truncated);
         assert_eq!(report.summary.worktrees_scanned, MAX_WORKTREES);
-        assert_eq!(report.summary.worktrees_unreadable, 2);
+        assert_eq!(report.summary.worktrees_unreadable, 0);
+        assert_eq!(report.summary.worktrees_skipped, Some(2));
+        assert_eq!(
+            report
+                .unknowns
+                .iter()
+                .filter(|u| u.reason.contains("sweep budget"))
+                .count(),
+            1
+        );
     }
 
     // [shepherd.disk]
