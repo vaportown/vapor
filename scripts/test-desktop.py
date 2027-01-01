@@ -578,6 +578,38 @@ def native(binary, reviewing=False):
         assert chosen == [3]
         window.destroy()
 
+    def check_page_targets():
+        home = host["Overview"](SimpleNamespace())
+        home.width = 1600
+        home.page_buttons = {}
+        home.direct_pages = None
+        home.page_bar = Gtk.Box()
+        home.page_strip = Gtk.ScrolledWindow()
+        home.topbar = Gtk.Box()
+        home.find = Gtk.SearchEntry()
+        home.home = Gtk.Button()
+        sent = []
+        home.open_reader = sent.append
+
+        def activity(epoch, frame, session):
+            home.packet = {"epoch": epoch, "frame": frame}
+            home.view = {"connected": True, "query": "", "draft": {}, "selected": session,
+                         "controls": {"page": 1, "toolbar": [{"page": 2, "label": "Activity"}]}}
+            home.show_pages(True, False)
+            return home.page_buttons[2]
+
+        first = activity("original", 1, "A")
+        assert activity("original", 2, "A") == first
+        second = activity("original", 3, "B")
+        first.emit("clicked")
+        assert not sent
+        current = activity("restart", 1, "B")
+        second.emit("clicked")
+        assert not sent
+        current.emit("clicked")
+        assert sent == [dict(op="browse", frame=1, page=2)]
+
+    check_page_targets()
     check_choices()
     check_menu_focus()
 

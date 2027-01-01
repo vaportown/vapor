@@ -854,7 +854,7 @@ class Overview:
         self.page_bar.add_css_class("linked")
         self.page_bar.update_property([Gtk.AccessibleProperty.LABEL], ["Pages"])
         self.page_buttons = {}
-        self.direct_pages = []
+        self.direct_pages = None
         self.page_strip = Gtk.ScrolledWindow()
         self.page_strip.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
         self.page_strip.set_propagate_natural_width(True)
@@ -1615,8 +1615,12 @@ class Overview:
     def show_pages(self, split, fallback):
         controls = self.view.get("controls", {})
         pages = [(entry["page"], entry["label"]) for entry in controls.get("toolbar", [])]
-        if pages != self.direct_pages:
-            self.direct_pages = pages
+        # Activity and Latest answer can keep their labels when a
+        # different session takes over the reader. Retire those buttons,
+        # but keep keyboard focus across updates to the same session.
+        target = (self.packet["epoch"], self.view["selected"], pages)
+        if target != self.direct_pages:
+            self.direct_pages = target
             for button in self.page_buttons.values():
                 self.page_bar.remove(button)
             self.page_buttons.clear()
