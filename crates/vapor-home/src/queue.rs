@@ -136,14 +136,20 @@ struct Place {
     open: bool,
 }
 
-/// An item that was answered here.
+/// Only a submitted answer can give the next request the highlight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    Answer,
+    Window,
+    Control,
+}
+
 #[derive(Debug)]
 struct Sent {
     version: (String, String),
     from: String,
     until: Secs,
-    /// It opens the window where the person goes on, and the item stays.
-    opens: bool,
+    action: Action,
     /// A question that comes back before the reply can be answered again.
     given: Given,
     /// What stood in the field when the answer went out. Below a session, the question can come
@@ -419,10 +425,14 @@ fn target(choice: Choice, need: &Need) -> String {
     format!("{choice:?} {}", key(need))
 }
 
-/// Whether this answer opens the window where the person goes on.
-fn opens(need: &Need, given: &Given) -> bool {
-    matches!((&need.reply, given), (Reply::One { answers }, Given::One(id))
-        if answers.iter().any(|answer| answer.opens && answer.id == *id))
+fn action(need: &Need, answer: &Answer) -> Action {
+    if answer.opens {
+        Action::Window
+    } else if is_terminal_control(need, &answer.id) {
+        Action::Control
+    } else {
+        Action::Answer
+    }
 }
 
 fn answers(need: &Need) -> &[Answer] {
@@ -1166,14 +1176,14 @@ impl Queue {
         (cx.now < until && cx.now + CLEAR >= until).then_some(rows)
     }
 
-    /// Whether the daemon has an answer to this item that `opens` a window, or one that doesn't.
-    fn is_sent(&self, need: &Need, opens: bool, cx: &Cx) -> bool {
-        let mut sent = self.sent.iter();
-        sent.any(|s| s.opens == opens && is(need, &s.version) && cx.now < s.until)
+    fn is_sent(&self, need: &Need, action: Action, cx: &Cx) -> bool {
+        self.sent
+            .iter()
+            .any(|s| s.action == action && is(need, &s.version) && cx.now < s.until)
     }
 
     fn items<'a>(&self, home: &'a Home, cx: &Cx) -> Vec<&'a Need> {
-        let hidden = |need: &Need| self.is_sent(need, false, cx);
+        let hidden = |need: &Need| self.is_sent(need, Action::Answer, cx);
         let mut items: Vec<_> = home.needs.iter().filter(|need| !hidden(need)).collect();
         // Those that nobody put off have no place there, and that comes first.
         items.sort_by_key(|need| self.later.iter().position(|v| is(need, v)));
@@ -1407,8 +1417,16 @@ impl Queue {
             return Did::And(Then::Say("Read these rows first.".into()));
         }
         let need = shown.need;
-        let opens = opens(need, &given);
-        if opens && self.is_sent(need, true, cx) {
+        let action = match &given {
+            Given::One(id) => answers(need)
+                .iter()
+                .find(|a| &a.id == id)
+                .map_or(Action::Answer, |a| action(need, a)),
+            _ => Action::Answer,
+        };
+        // [queue.first] A reveal or scroll changes this form. Until the
+        // client redraws it, another Enter belongs to the same control.
+        if action != Action::Answer && self.is_sent(need, action, cx) {
             return Did::Done;
         }
         let version = version(need);
@@ -1426,13 +1444,13 @@ impl Queue {
             version,
             from: need.from.clone(),
             until: cx.now + HIDE,
-            opens,
+            action,
             given: given.clone(),
             words,
             taken: false,
             field: None,
         });
-        if !opens {
+        if action == Action::Answer {
             let last = self.items(home, cx).is_empty();
             self.clear = last.then_some((cx.now + CLEAR, rows));
             // Spoken words go out a moment after Enter, and the person can be elsewhere by then.
@@ -1779,9 +1797,8 @@ impl Part for Queue {
                 a.label.is_empty()
                     || a.id.is_empty()
                     || a.covers.is_some()
-                    || a.opens
                     || a.id == OTHER
-                    || is_terminal_control(need, &a.id)
+                    || action(need, a) != Action::Answer
                     || a.label.chars().any(char::is_control)
                     || answers
                         .iter()
@@ -2009,11 +2026,12 @@ impl Part for Queue {
                     Some(covers) => format!("{}: {covers}", answer.label),
                     None => answer.label.clone(),
                 };
-                let enter = match answer.opens {
-                    true => "↵ open",
-                    false if answer.id == "reveal" => "↵ show",
-                    false if ticks(need, n) || is_terminal_control(need, &answer.id) => "↵ choose",
-                    false => "↵ send",
+                let enter = match action(need, answer) {
+                    Action::Window => "↵ open",
+                    Action::Control if answer.id == "reveal" => "↵ show",
+                    Action::Control => "↵ choose",
+                    Action::Answer if ticks(need, n) => "↵ choose",
+                    Action::Answer => "↵ send",
                 };
                 (does, enter)
             }
@@ -2770,7 +2788,7 @@ impl Part for Queue {
         };
         let HomeReply::Refused { why, say } = reply else {
             if let Some(index) = sent {
-                if self.sent[index].opens {
+                if self.sent[index].action == Action::Window {
                     self.sent.remove(index);
                     return Did::And(Then::Say(GOES_ON.into()));
                 }

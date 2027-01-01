@@ -2178,6 +2178,57 @@ fn a_refusal_names_its_item_and_brings_it_back() {
     assert!(first_row(&queue, &home).contains("Rotate the signing keys"));
 }
 
+// [queue.first] [queue.next] [queue.answer-once] A second Enter
+// during a reveal or a scroll cannot select another session's answer.
+#[test]
+fn a_question_control_keeps_its_place_until_the_form_changes() {
+    for (id, label) in [("reveal", "Show question"), ("pick-1", "Next option")] {
+        let reply = Reply::One {
+            answers: answers(&[(id, label)]),
+        };
+        let mut item = need("build", "Try", "Which step?", reply);
+        item.seen = "question-1-1".into();
+        let start = home([item.clone(), store()]);
+        let mut queue = entered(&start);
+        let Did::And(Then::Ask(to)) = press(&mut queue, &start, &[Code::Enter]) else {
+            panic!("expected the control");
+        };
+        assert_eq!(
+            to,
+            HomeRequest::Answer {
+                need: item.id.clone(),
+                seen: item.seen.clone(),
+                given: Given::One(id.into()),
+            }
+        );
+        assert_eq!(press(&mut queue, &start, &[Code::Enter]), Did::Done);
+        assert!(queue.is_at(&item));
+        assert_eq!(
+            queue.reply_to(&to, HomeReply::Done, &start, &cx(WIDE)),
+            Did::Done
+        );
+        assert_eq!(press(&mut queue, &start, &[Code::Enter]), Did::Done);
+
+        // A redraw can give a real answer the exact same label and ID.
+        item.seen = vapor_proto::below::terminal_version(2, 2, true);
+        item.reply = Reply::One {
+            answers: answers(&[("pick-1", label)]),
+        };
+        let next = home([store(), item.clone()]);
+        queue.changed(&next, &cx(WIDE));
+        assert!(queue.is_at(&item));
+        assert_eq!(
+            press(&mut queue, &next, &[Code::Enter]),
+            ask(HomeRequest::Answer {
+                need: item.id,
+                seen: item.seen,
+                given: Given::One("pick-1".into()),
+            })
+        );
+        assert!(queue.is_at(&store()));
+    }
+}
+
 /// A step in another window: one answer opens it, and the other ends the item.
 fn step() -> Need {
     let mut answers = answers(&[("open", "Open browser"), ("dismiss", "Dismiss")]);
