@@ -80,7 +80,10 @@ pub struct CommandSpec {
 const FIELD: CommandSpec = CommandSpec {
     name: "field",
     description: "Read project decisions, notes, and work in progress",
-    subcommands: &["find", "note", "decide", "work", "done"],
+    subcommands: &[
+        "status", "stats", "ask", "find", "note", "decide", "work", "renew", "done", "checks",
+        "replay",
+    ],
     flags: &[
         "--file",
         "--source",
@@ -92,6 +95,16 @@ const FIELD: CommandSpec = CommandSpec {
         "--until",
         "--history",
         "--page",
+        "--worker",
+        "--key",
+        "--notes",
+        "--next",
+        "--after",
+        "--related",
+        "--days",
+        "--storage",
+        "--review",
+        "--diagnostic",
         "--json",
         "-h",
         "--help",
@@ -994,6 +1007,28 @@ mod tests {
         "update",
         "completions",
     ];
+
+    #[test]
+    fn field_and_board_complete_the_commands_and_options_in_help() {
+        for name in ["field", "board"] {
+            let spec = COMMANDS.iter().find(|cmd| cmd.name == name).unwrap();
+            for line in vapor_field::HELP.lines() {
+                if let Some(command) = line
+                    .strip_prefix("  vapor field ")
+                    .and_then(|s| s.split_whitespace().next())
+                    && command.starts_with(char::is_alphabetic)
+                {
+                    assert!(spec.subcommands.contains(&command), "{name} {command}");
+                }
+                for flag in line
+                    .split(|c: char| c != '-' && !c.is_alphanumeric())
+                    .filter(|s| s.starts_with("--") && s.len() > 2)
+                {
+                    assert!(spec.flags.contains(&flag), "{name} {flag}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn completions_offer_message_conditions_and_receipts() {

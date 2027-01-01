@@ -553,6 +553,9 @@ pub fn spawn_wal_checkpoint(state: DaemonState) -> tokio::task::JoinHandle<()> {
                     let Some(db) = state.vapor_store_if_open() else {
                         return Ok(None);
                     };
+                    // [field.project] Include a partial batch even when no
+                    // further Field calls arrive before shutdown.
+                    vapor_store::field::stats::flush(&db);
                     let commits = db.commit_count();
                     db.checkpoint_passive().map(|_| Some(commits))
                 })
@@ -579,7 +582,8 @@ pub fn spawn_wal_checkpoint(state: DaemonState) -> tokio::task::JoinHandle<()> {
                 _ = tick.tick() => {
                     state
                         .vapor_store_if_open()
-                        .is_some_and(|db| db.commit_count() != last_commits)
+                        .is_some_and(|db| db.commit_count() != last_commits
+                            || vapor_store::field::stats::pending(&db))
                 }
                 changed = head.changed() => {
                     if changed.is_err() {
@@ -1701,15 +1705,47 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn wal_checkpointer_enables_background_mode_and_checkpoints_on_shutdown() {
+        use vapor_proto::field::{Action, Board};
+        use vapor_store::field::{Author, stats};
+
         let (_dir, state, task) = with_session("wal-ckpt");
         let handle = spawn_wal_checkpoint(state.clone());
         state.emit_event(PoolEvent::TaskUpdated(task));
+        // [field.project] Stop with a batch smaller than the flush threshold.
+        let db = state.vapor_store().unwrap();
+        for _ in 0..2 {
+            stats::record(
+                &db,
+                "project",
+                stats::Client::Vapor(Author::Person),
+                &Action::Read(Default::default()),
+                Ok(&Board::default()),
+                1,
+                Duration::ZERO,
+            );
+        }
         state.event_log().close();
         tokio::time::timeout(Duration::from_secs(5), handle)
             .await
             .expect("wal checkpointer exits promptly on shutdown")
             .unwrap();
-        let (busy, log, checkpointed) = state.vapor_store().unwrap().checkpoint_passive().unwrap();
+        assert!(!stats::pending(&db));
+        let report = db
+            .field_action(
+                "project",
+                Author::Person,
+                &Action::Stats {
+                    days: 1,
+                    storage: false,
+                },
+                || 1,
+            )
+            .unwrap()
+            .stats
+            .unwrap();
+        assert_eq!(report.pending, 0);
+        assert_eq!(report.total.calls, if stats::enabled() { 2 } else { 0 });
+        let (busy, log, checkpointed) = db.checkpoint_passive().unwrap();
         assert_eq!(busy, 0);
         assert_eq!(checkpointed, log);
     }

@@ -16,6 +16,7 @@ from lab import offline, run
 from retrieve import Index
 from sample import HARBOR, HERE, Sample, write_snapshot
 from test_bench_fuel import BenchFuelTest  # noqa: F401 - executed by unittest.main()
+from test_coordination import Coordination  # noqa: F401 - executed by unittest.main()
 
 BINARY = Path(os.environ.get("FIELD_BIN", HERE.parents[1] / "target/debug/vapor-field"))
 FIXTURE = json.loads(HARBOR.read_text())
@@ -136,6 +137,16 @@ class Lab(unittest.TestCase):
             self.assertEqual(after["revision"], written["revision"])
             self.assertEqual(after["board"], before["board"])
             self.assertEqual(after["entries"][1:], before["entries"])
+            # [field.project] An extension changes the saved view, even in
+            # the same second. A lost reply must not change it twice.
+            job = sample.run("--as", "ada", "work", "repair", "Fix it.", "--file", "new.rs")
+            held = sample.export()
+            args = ("--as", "ada", "renew", f'{job["entries"][0]["id"]}:1', "--key", "round-1")
+            sample.run(*args)
+            self.assertTrue(sample.run(*args)["replayed"])
+            renewed = sample.export()
+            self.assertEqual(renewed["revision"], held["revision"] + 1)
+            self.assertEqual(renewed["entries"][0]["id"], held["entries"][0]["id"])
 
 
 if __name__ == "__main__":

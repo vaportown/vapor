@@ -223,13 +223,19 @@ impl VaporStore {
         let conn = SqliteConn::open_durable(path)?;
         if conn
             .query(
-                "SELECT number FROM field_attempts INDEXED BY field_attempt_order LIMIT 0",
+                "SELECT number FROM field_attempts INDEXED BY field_attempt_order
+                 UNION ALL SELECT seq FROM field_renewals
+                 UNION ALL SELECT seq FROM field_edits
+                 UNION ALL SELECT seq FROM field_edit_ids
+                 UNION ALL SELECT day FROM field_stats
+                 UNION ALL SELECT id FROM field_entries INDEXED BY field_active
+                 WHERE kind='work' AND ended IS NULL LIMIT 0",
                 &[],
             )
             .is_err()
         {
             conn.with_tx(|c| {
-                c.exec_batch(include_str!("field.sql"))?;
+                c.exec_batch(include!("field/schema.rs"))?;
                 c.exec_batch(include_str!("verification.sql"))
             })?;
         }

@@ -6,6 +6,10 @@
 use crate::home::Chapter;
 use serde::{Deserialize, Serialize};
 
+mod coordination;
+pub use coordination::*;
+pub mod stats;
+
 pub const ROUTE: &str = "/v1/field";
 pub const PAGE: usize = 25;
 pub const TEXT_BYTES: usize = 2048;
@@ -13,9 +17,12 @@ pub const TEXT_BYTES: usize = 2048;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    /// Only for a terminal outside a session. A session uses its registered folder.
+    /// A session uses its registered folder. On writes, this folder must
+    /// resolve to the same project, including across linked worktrees.
     pub folder: String,
     pub action: Action,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_stats: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -24,6 +31,46 @@ pub enum Action {
     Read(Query),
     Write(Draft),
     Done(u64),
+    Reserve(Reserve),
+    Renew(Change),
+    Finish(Change),
+    Status(Status),
+    Stats {
+        days: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        storage: bool,
+    },
+}
+
+impl Action {
+    pub fn is_read(&self) -> bool {
+        matches!(self, Self::Read(_) | Self::Status(_) | Self::Stats { .. })
+    }
+
+    pub fn source(&self) -> Option<&str> {
+        match self {
+            Self::Write(draft) => draft.source.as_deref(),
+            Self::Reserve(batch) => batch.source.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn check(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Read(q) => q.check(),
+            Self::Write(draft) => draft.check(),
+            Self::Done(id) if !valid_id(*id) => {
+                Err("Give the number of the reservation to release.")
+            }
+            Self::Reserve(batch) => batch.check(),
+            Self::Finish(change) | Self::Renew(change) => change.check(),
+            Self::Status(status) => status.check(),
+            Self::Stats { days, .. } if !(1..=stats::MAX_DAYS).contains(days) => {
+                Err("Use --days with a number from 1 to 30.")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +109,9 @@ pub struct Query {
     /// Rank current decisions by the question in words, without citations from chapters.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suggest: bool,
+    /// Also match alternate wording in notes on a current decision's topic.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub related: bool,
     pub kind: Option<Kind>,
     pub topic: Option<String>,
     pub file: Option<String>,
@@ -83,6 +133,10 @@ pub struct Entry {
     pub session: Option<String>,
     pub expires: Option<u64>,
     pub ended: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
     #[serde(flatten)]
     pub draft: Draft,
 }
@@ -116,9 +170,25 @@ pub struct Board {
     pub project: Option<BoardProject>,
     pub entries: Vec<Entry>,
     pub chapters: Vec<Citation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub searched_chapters: bool,
     pub more: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub request_impact: Vec<RequestImpact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<Conflict>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
+    /// Keep the original note reply byte for byte. Only the local counters
+    /// need to distinguish a retry from an insert.
+    #[serde(skip)]
+    pub reused_note: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<StatusPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<stats::Stats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matches: Vec<Match>,
 }
 
 /// Counts only. A board reader may have no access to the requests.
@@ -237,6 +307,7 @@ pub enum Read<'a> {
     Ask {
         question: &'a str,
         file: Option<&'a str>,
+        related: bool,
     },
     Find(&'a Query),
 }
@@ -277,6 +348,9 @@ impl Query {
         {
             return Err("Use up to 512 bytes of search text and a session ID of up to 256 bytes.");
         }
+        if self.related && !self.suggest {
+            return Err("Use --related with ask.");
+        }
         if self.suggest
             && (self.words.is_empty()
                 || self.history
@@ -300,6 +374,7 @@ impl Query {
             Ok(Read::Ask {
                 question: &self.words,
                 file: self.file.as_deref(),
+                related: self.related,
             })
         } else {
             Ok(Read::Find(self))
@@ -315,7 +390,8 @@ fn questions_use_the_same_wire_fields_but_cannot_select_history() {
         q.read(),
         Ok(Read::Ask {
             question: "Which retry?",
-            file: Some("lib.rs")
+            file: Some("lib.rs"),
+            related: false,
         })
     ));
     assert_eq!(q.kind, Some(Kind::Decision));
