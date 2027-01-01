@@ -110,3 +110,34 @@ test "[screen.widths] replay a sidebar collapse" (seed: u64, mut t: std.Tape) {
     assert (reading & 64u32) == (collapsed & 64u32)
     assert ((collapsed & 64u32) != 0) == balances
 }
+
+test "[screen.widths] the toolbar offers only routes Home can display" {
+    for section in 0u8..8u8 {
+        for caps in 0u8..128u8 {
+            let plan = navigation(section, caps)
+            let page = ((plan & 255u32) - 1).to_u8()
+            let menu = ((plan >> 8) & 255u32).to_u8()
+            let bar = toolbar(page, menu, 1)
+            assert (bar & menu) == bar
+            assert (bar == 0) == ((caps & 34u8) != 2u8)
+            if bar != 0 {
+                assert (bar & 1u8) == 1u8
+                if page == 1 || page == 2 { assert bar == 7 }
+                else { assert bar == 57 }
+            }
+            assert toolbar(page, menu, 0) == 0
+            assert toolbar(page, menu, 2) == 0
+            assert toolbar(page, menu, 3) == 0
+        }
+    }
+    assert toolbar(8, 255, 1) == 0
+    assert toolbar(0, 255, 4) == 0
+}
+
+test "[screen.guard] replay a toolbar during a reply" (seed: u64, mut t: std.Tape) {
+    let page = t.pick(8).to_u8()
+    let mode = t.pick(4).to_u8()
+    let bits = toolbar(page, 255, mode)
+    assert (bits != 0) == (mode == 1)
+    assert (bits & 192u8) == 0
+}

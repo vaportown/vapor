@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn vapor_turn_v1(step: u8, flags: u8, now: u64, due: u64) -> u8;
     fn vapor_reach_v1(flags: u8, column: u16, start: u16, width: u16) -> u8;
     fn vapor_panes_v1(flags: u8) -> u32;
+    fn vapor_toolbar_v1(page: u8, menu: u8, mode: u8) -> u8;
     fn vapor_navigation_v1(section: u8, caps: u8) -> u32;
     fn vapor_admit_v1(action: u32, picked: u64, current: u64, caps: u8) -> u8;
     fn vapor_reader_v1(
@@ -506,6 +507,24 @@ pub struct Navigation {
     pub menu: u8,
     pub action: u8,
     pub terminal: u8,
+}
+
+impl Navigation {
+    /// A failed shortcut lookup leaves the complete menu available.
+    pub fn toolbar(&self, wide: bool, replying: bool) -> u8 {
+        let mode = u8::from(wide) | (u8::from(replying) << 1);
+        // SAFETY: Three scalar bytes in and one out. Only routes already
+        // offered by this frame may appear on the toolbar.
+        let (links, trap) = unsafe {
+            let links = vapor_toolbar_v1(self.page, self.menu, mode);
+            (links, vaporpolicy_rt_last_trap_code())
+        };
+        if trap == 0 && links & !self.menu == 0 {
+            links
+        } else {
+            0
+        }
+    }
 }
 
 pub fn navigation(section: u8, caps: [bool; 7]) -> Option<Navigation> {

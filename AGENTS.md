@@ -57,6 +57,15 @@ without editing the text replaces the previous selection in the window.
 dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py --native "$terminal"
 ```
 
+To repeat the native checks under Wayland, use a private compositor with a keyboard,
+a private D-Bus session, and an isolated clipboard. Inside that session, run
+`GDK_BACKEND=wayland GSK_RENDERER=cairo /usr/bin/python3 -I scripts/test-desktop.py --native "$terminal"`.
+Run this on a disposable desktop. The test replaces the clipboard.
+GTK's test backend checks that the fields have accessible labels. For an AT-SPI pass,
+set `GTK_A11Y=atspi` on the private accessibility bus. Check that Find sessions and
+Sessions have distinct names, then open a long review. Find should search the reader.
+Esc closes Find and leaves the review open.
+
 ## Protect the person and their work
 
 - Keep private material local. Never read or log tokens, passwords, signing keys, or other secrets.

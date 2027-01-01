@@ -114,6 +114,7 @@ jobs:
           terminal=$(python3 -I scripts/desktop-fixture.py)
           dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py
           dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop.py "$terminal"
+          dbus-run-session -- xvfb-run -a /usr/bin/python3 -I scripts/test-desktop-entry.py target/debug/vapor
       - name: Test the app protocol with disposable logins
         if: ${{ !cancelled() && steps.programs.outcome == 'success' }}
         run: python3 scripts/test-agent.py

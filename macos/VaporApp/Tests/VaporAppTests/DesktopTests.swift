@@ -796,8 +796,10 @@ final class DesktopTests: XCTestCase {
         window.setContentSize(NSSize(width: 1164, height: 726))
         window.contentView?.layoutSubtreeIfNeeded()
         try wait("wide overview") { (model.packet?.overview?.style[6] ?? 0) > 0 }
+        // No test window becomes key on the developer's desktop. Report the simulated focus
+        // separately from the native controls under test.
+        model.request(["op": "visible", "active": true])
         if reviewing {
-            model.request(["op": "visible", "active": true])
             let draft = (1...75).map { "Line \($0) · Check the next item" }.joined(separator: "\n")
             pasteboard.setString(draft, forType: .string)
             desktop.editor.paste(nil)
@@ -847,10 +849,54 @@ final class DesktopTests: XCTestCase {
             return
         }
         try checkpoint("overview")
+        let toolbar = desktop.toolbar
+        func pages() -> [String] { toolbar.buttons.map(\.title) }
+        func visit(_ index: Int) {
+            window.contentView?.layoutSubtreeIfNeeded()
+            XCTAssertFalse(toolbar.isHidden, "Link \(index) needs \(toolbar.intrinsicContentSize) in \(desktop.bounds)")
+            XCTAssertTrue(toolbar.isEnabled)
+            guard toolbar.buttons.indices.contains(index) else { return XCTFail("Missing shortcut") }
+            toolbar.buttons[index].performClick(nil)
+        }
+        XCTAssertEqual(pages(), ["Overview", "Needs you", "Missions", "Usage"])
+        XCTAssertEqual(toolbar.buttons.first?.accessibilityLabel(), "Overview, current page")
+        let controls = toolbar.subviews.compactMap { $0 as? DesktopActionButton }
+        XCTAssertEqual(controls.map(\.title), pages())
+        let usage = try XCTUnwrap(controls.last)
+        XCTAssertEqual(usage.accessibilityLabel(), "Usage and connections")
+        XCTAssertTrue(usage.isAccessibilityElement())
+        XCTAssertEqual(usage.accessibilityRole(), .button)
+        XCTAssertTrue(usage.isAccessibilityEnabled())
+        XCTAssertTrue(usage.wantsLayer)
+        let initialFrame = model.packet?.frame
+        usage.trackPress {
+            let frame = usage.frame
+            usage.frame.origin.x += 20
+            XCTAssertFalse(usage.stillCurrent)
+            _ = usage.sendAction(usage.action, to: usage.target)
+            usage.frame = frame
+        }
+        XCTAssertEqual(model.packet?.frame, initialFrame)
+        XCTAssertTrue(usage.accessibilityPerformPress())
+        try wait("usage shortcut") { model.packet?.overview?.controls?.page == 5 }
+        XCTAssertEqual(usage.accessibilityLabel(), "Usage and connections, current page")
+        visit(0)
+        try wait("overview shortcut") { model.packet?.overview?.controls?.page == 0 }
         desktop.choosePage(nil)
         XCTAssertFalse(desktop.palette.isHidden)
         try checkpoint("go-to")
+        XCTAssertEqual(desktop.accessibilityChildren()?.count, 1)
+        XCTAssertTrue(desktop.accessibilityChildren()?.first as? NSView === desktop.palette)
+        XCTAssertTrue(desktop.palette.isAccessibilityElement())
+        XCTAssertEqual(desktop.palette.accessibilityLabel(), "Go to")
+        XCTAssertFalse(usage.accessibilityPerformPress())
         desktop.palette.dismiss()
+        XCTAssertTrue(usage.isEnabled)
+        XCTAssertEqual(desktop.editor.accessibilityLabel(), "Prompt")
+        XCTAssertEqual(desktop.search.accessibilityLabel(), "Find sessions")
+        XCTAssertEqual(desktop.table.accessibilityLabel(), "Sessions")
+        XCTAssertEqual(desktop.reader.accessibilityLabel(), "Session reader")
+        XCTAssertGreaterThan(desktop.accessibilityChildren()?.count ?? 0, 1)
         let balances = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSStackView }.first {
             !$0.isHidden && $0.arrangedSubviews.count == 3
         })
@@ -879,9 +925,6 @@ final class DesktopTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(field.drawingRect(forBounds: label.bounds).width, text, label.stringValue)
             }
         }
-        // No test window becomes key on the developer's desktop. Report the simulated focus
-        // separately from the native controls under test.
-        model.request(["op": "visible", "active": true])
         let reviewButton = try XCTUnwrap(desktop.subviews.compactMap { $0 as? NSButton }.first {
             !$0.isHidden && $0.title == "Review prompt…"
         })
@@ -919,6 +962,33 @@ final class DesktopTests: XCTestCase {
         XCTAssertEqual(index, 0)
         XCTAssertTrue(desktop.control(desktop.search, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
         try wait("read") { model.packet?.overview?.selected == session.id }
+        XCTAssertEqual(pages(), ["Overview", "Latest answer", "Activity"])
+        XCTAssertFalse(usage.accessibilityPerformPress(), "A retired shortcut must not change pages")
+        try checkpoint("session-links")
+        visit(2)
+        try wait("direct activity") { model.packet?.overview?.controls?.page == 2 }
+        XCTAssertEqual(model.packet?.overview?.selected, session.id)
+        XCTAssertEqual(desktop.editor.string, phrase)
+        let activity = try XCTUnwrap(model.packet)
+        XCTAssertFalse(model.readSession(epoch: "expired", frame: activity.frame, id: session.id))
+        XCTAssertFalse(model.readSession(epoch: activity.epoch, frame: page.frame, id: session.id))
+        XCTAssertFalse(model.readSession(epoch: activity.epoch, frame: activity.frame, id: "absent"))
+        desktop.choosePage(nil)
+        desktop.palette.search.stringValue = "upload test \(session.folder)"
+        desktop.palette.filter()
+        XCTAssertEqual(desktop.palette.visible.map(\.target), [.session(session.id)])
+        try checkpoint("jump-to-session")
+        XCTAssertTrue(desktop.palette.control(desktop.palette.search, textView: NSTextView(),
+                                             doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        try wait("back to latest") { model.packet?.overview?.controls?.page == 1 }
+        XCTAssertEqual(model.packet?.overview?.selected, session.id)
+        XCTAssertEqual(model.packet?.overview?.query, "flaky")
+        XCTAssertEqual(model.packet?.revision, activity.revision)
+        XCTAssertEqual(desktop.editor.string, phrase)
+        visit(2)
+        try wait("reopen activity") { model.packet?.overview?.controls?.page == 2 }
+        visit(1)
+        try wait("latest answer link") { model.packet?.overview?.controls?.page == 1 }
         let beforeRequests = try XCTUnwrap(model.packet)
         XCTAssertTrue(model.browse(frame: beforeRequests.frame, page: 3))
         try wait("matching request list") { model.packet?.overview?.requests?.count == 4 }
@@ -1002,6 +1072,8 @@ final class DesktopTests: XCTestCase {
         window.setContentSize(NSSize(width: max(480, window.contentMinSize.width), height: 320))
         window.contentView?.layoutSubtreeIfNeeded()
         try wait("compact reader") { model.packet?.overview?.style[6] == 0 }
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(toolbar.isHidden)
         desktop.choosePage(nil)
         XCTAssertFalse(desktop.palette.isHidden)
         desktop.palette.search.stringValue = "mis"

@@ -14,6 +14,8 @@ POLICY = Path(__file__).resolve().parents[1] / "blood" / "policy"
 # Each fault must produce a failing tape for one named test, and that
 # exact tape must pass against the unmodified package.
 FAULTS = (
+    ("[screen.guard] replay a toolbar during a reply", "navigation.blood",
+     "mode != 1 || page > 7", "(mode & 1u8) == 0 || page > 7"),
     ("[screen.widths] replay a growing prompt", "desktop.blood",
      "sizes[9] = size(168, zoom)", "sizes[9] = sizes[8]"),
     ("[screen.widths] replay a sidebar collapse", "navigation.blood",
@@ -31,6 +33,7 @@ FAULTS = (
 TAPES = {"vaporpolicy." + title for title, *_ in FAULTS}
 TESTS = {
     *TAPES,
+    "vaporpolicy.[screen.widths] the toolbar offers only routes Home can display",
     "vaporpolicy.[screen.widths] every layout has a way to read or select work",
     "vaporpolicy.[missions.wait] only an active wait can be polled before its deadline",
     "vaporpolicy.[usage.forecast] a nearby reset takes priority over a steady estimate",
