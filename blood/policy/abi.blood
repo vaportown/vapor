@@ -1,0 +1,22 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// The caller treats zero as a failed call and reads the trap on the same thread.
+/// Rust builds the presence bits from typed inputs before crossing this boundary.
+namespace vaporpolicy
+
+@export("vapor_held_v1")
+pub fn abi_held(first: u64, at: u64) -> u8 {
+    if held(.Shown(first), at) { 2 } else { 1 }
+}
+
+@export("vapor_observe_v1")
+pub fn abi_observe(flags: u8, reserve: u64, recover: u64, prior: u64, current: u64) -> u8 {
+    // Refuse an invalid tag at the boundary, before calling the decision.
+    if flags > 7 { return 0 }
+    let before: Option<u64> = if (flags & 2u8) != 0 { .Some(prior) } else { .None }
+    let now: Option<u64> = if (flags & 4u8) != 0 { .Some(current) } else { .None }
+    match observe((flags & 1u8) != 0, reserve, recover, before, now) {
+        .Open => 1, .Recover => 2, .Keep => 3,
+    }
+}

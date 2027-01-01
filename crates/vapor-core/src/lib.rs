@@ -3,6 +3,8 @@
 
 pub mod activity;
 pub mod approval;
+#[cfg(feature = "blood")]
+mod blood;
 pub mod capacity;
 pub mod choice;
 pub mod codes;
@@ -25,6 +27,7 @@ pub mod monitors;
 pub mod naming;
 pub mod obligations;
 pub mod order;
+pub mod presentation;
 pub mod project;
 pub mod question;
 pub mod quota_history;

@@ -22,16 +22,17 @@ with tempfile.TemporaryDirectory(prefix="field-package-") as workspace:
     receipt = root / "SOURCE_COMMIT"
     receipt.write_text(source + "\n")
     with tarfile.open(archive, "w:gz") as package:
-        for path in (binary, Path("LICENSE"), receipt):
+        for path in (binary, Path("LICENSE"), Path("blood/Blood-LICENSE.txt"), receipt):
             package.add(path, arcname=f"{name}/{path.name}", recursive=False)
     with tarfile.open(archive) as package:
         members = package.getmembers()
-        assert [m.name for m in members] == [f"{name}/{f}" for f in ("vapor-field", "LICENSE", "SOURCE_COMMIT")]
+        assert [m.name for m in members] == [f"{name}/{f}" for f in ("vapor-field", "LICENSE", "Blood-LICENSE.txt", "SOURCE_COMMIT")]
         assert all(m.isfile() for m in members)
         package.extractall(root, filter="data")
     field = root / name / "vapor-field"
     assert (field.parent / "SOURCE_COMMIT").read_text().strip() == source
     assert (field.parent / "LICENSE").read_bytes() == Path("LICENSE").read_bytes()
+    assert (field.parent / "Blood-LICENSE.txt").read_bytes() == Path("blood/Blood-LICENSE.txt").read_bytes()
     if target.endswith("-linux-musl"):
         subprocess.run(["sh", "scripts/check-static-binary.sh", field], check=True)
     elif target.endswith("-linux-gnu"):

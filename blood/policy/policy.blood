@@ -1,0 +1,40 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// The caller supplies time and observations. These decisions do no I/O.
+namespace vaporpolicy
+
+@derive(Eq, Copy)
+pub enum Since { Pending, Shown(u64) }
+
+/// Only a completed presentation can start the clock. Repainting preserves the start.
+pub fn show(s: Since, ms: u64) -> Since {
+    match s { .Pending => .Shown(ms), .Shown(_) => s }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn held(s: Since, at: u64) -> bool {
+    match s {
+        .Pending => false,
+        .Shown(first) => at >= first && at - first >= 400u64,
+    }
+}
+
+@derive(Eq, Copy)
+pub enum Change { Open, Recover, Keep }
+
+priv fn healthy(n: Option<u64>, threshold: u64) -> bool {
+    match n { .None => false, .Some(v) => v >= threshold }
+}
+
+/// The caller owns persistence, identifies the watch and clears prior on a gap or restart.
+@budget(max_heap_allocs: 0)
+pub fn observe(low: bool, reserve: u64, recover: u64, previous: Option<u64>, current: Option<u64>) -> Change
+    ensures { change => !(change is Change.Recover) || low }
+{
+    if low {
+        if healthy(previous, recover) && healthy(current, recover) { .Recover } else { .Keep }
+    } else {
+        match current { .Some(free) => if free < reserve { .Open } else { .Keep }, .None => .Keep }
+    }
+}

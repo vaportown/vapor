@@ -108,6 +108,21 @@ pub fn observe(
     previous: Option<u64>,
     current: Option<u64>,
 ) -> Change {
+    #[cfg(feature = "blood")]
+    if let Some(change) = crate::blood::observe(low, reserve, recover, previous, current) {
+        return change;
+    }
+    // The decision has no effects. A failed library call can still use the same samples.
+    observe_rust(low, reserve, recover, previous, current)
+}
+
+pub(crate) fn observe_rust(
+    low: bool,
+    reserve: u64,
+    recover: u64,
+    previous: Option<u64>,
+    current: Option<u64>,
+) -> Change {
     match current {
         Some(n) if !low && n < reserve => Change::Open,
         Some(n) if low && n >= recover && previous.is_some_and(|p| p >= recover) => Change::Recover,
