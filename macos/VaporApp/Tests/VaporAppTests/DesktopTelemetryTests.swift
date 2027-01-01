@@ -33,10 +33,10 @@ final class DesktopTelemetryTests: XCTestCase {
 
     func testOnlyInteractiveLaunchCanShowTheSharingNotice() {
         for launch in [VaporLaunch.rex, .window, .menuBar] {
-            XCTAssertFalse(launch.isInteractive(login: true, afterUpdate: false))
-            XCTAssertFalse(launch.isInteractive(login: false, afterUpdate: true))
-            XCTAssertFalse(launch.isInteractive(login: true, afterUpdate: true))
-            XCTAssertEqual(launch.isInteractive(login: false, afterUpdate: false), launch != .menuBar)
+            XCTAssertEqual(launch.atLaunch(login: true, afterUpdate: false), .menuBar)
+            XCTAssertEqual(launch.atLaunch(login: false, afterUpdate: true), .menuBar)
+            XCTAssertEqual(launch.atLaunch(login: true, afterUpdate: true), .menuBar)
+            XCTAssertEqual(launch.atLaunch(login: false, afterUpdate: false), launch)
         }
     }
 
