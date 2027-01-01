@@ -194,7 +194,7 @@ public final class NotificationCoordinator {
         case .checkSession:
             subtitle = "Check the session"
         case .signIn:
-            if need.session != nil, case .one(let answers) = need.reply,
+            if case .one(let answers) = need.reply,
                answers.contains(where: { $0.opens && $0.id == "open" }) {
                 subtitle = "Needs you in Vapor Browser"
             } else {

@@ -185,9 +185,16 @@ def claude_quiet():
         on = bool(LOGIN.get("signed_in"))
         out({"loggedIn": on, "authMethod": "claude.ai" if on else "none", "apiProvider": "firstParty", **({
             "email": LOGIN["email"], "orgId": LOGIN.get("org", "org-" + LOGIN["email"]), "orgName": LOGIN.get("name", "Ana"),
+            **({"loginExpiresAt": LOGIN["expires"]} if "expires" in LOGIN else {}),
             "subscriptionType": LOGIN.get("plan", "max"), "planTier": LOGIN.get("tier", "max_20x"), "configDirectory": CFG} if on else {})})
         return 0 if on else 1
     if ARGS[:2] == ["auth", "login"]:
+        if "expires" in LOGIN and "BROWSER" in os.environ:
+            note("renewal")
+            subprocess.run([os.environ["BROWSER"], "https://claude.ai/oauth/authorize"], check=True)
+            while read(f"{CFG}/trial.json", {}).get("expires", LOGIN["expires"]) == LOGIN["expires"]:
+                time.sleep(0.05)
+            return 0
         return sign_in()
     if ARGS[:2] == ["auth", "logout"]:
         LOGIN["signed_in"] = False
