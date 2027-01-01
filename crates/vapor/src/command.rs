@@ -2042,6 +2042,9 @@ https://vapor.town/docs/grid#host
         Command::PoolRenew { account_id } => {
             let client = VaporClient::from_env()?;
             println!("Renewing the Claude Code sign-in for `{account_id}` in Vapor Browser...");
+            println!(
+                "Enter any verification code on Claude’s page. To return to it, choose Open browser in Needs you."
+            );
             let resp = client.renew_sign_in(&AccountId(account_id)).await?;
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

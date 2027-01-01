@@ -10,7 +10,7 @@ pub(crate) mod items;
 pub(crate) mod plans;
 mod rows;
 
-pub(crate) use acts::{act, add};
+pub(crate) use acts::{act, add, login_command};
 pub(crate) use agents::manager_agent;
 
 use super::{No, Reply};
