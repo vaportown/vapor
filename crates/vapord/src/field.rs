@@ -14,10 +14,10 @@ use axum::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use vapor_field::{board_project, project};
+use vapor_field::{project, stats};
 use vapor_proto::{
     TaskState,
-    field::{Action, Board, Citation, PAGE, ProjectSource, Query, Request, chapter_id},
+    field::{Action, Board, Citation, PAGE, Query, Request, chapter_id},
 };
 use vapor_store::field::Author;
 
@@ -29,7 +29,8 @@ pub(crate) async fn handle(
 ) -> Response {
     let peer = peer.map(|p| p.0.0);
     let result = crate::blocking::run(move || {
-        let Some((folder, session)) = caller(&state, &writer, peer, request.folder) else {
+        let start = std::time::Instant::now();
+        let Some((folder, session)) = caller(&state, &writer, peer, request.folder.clone()) else {
             return Err((
                 StatusCode::FORBIDDEN,
                 "Use Field from a local terminal or a running Vapor session.".to_owned(),
@@ -41,24 +42,47 @@ pub(crate) async fn handle(
                 "Vapor could not find the project folder.".into(),
             ));
         };
-        let mut board = answer(
-            &state,
-            &project,
-            session.as_deref().map_or(Author::Person, Author::Session),
-            request.action,
-        )
-        .map_err(|message| (StatusCode::CONFLICT, message))?;
-        let source = if session.is_some() {
-            ProjectSource::SessionStart
-        } else {
-            ProjectSource::CurrentFolder
+        // [field.project] The registered project is authoritative. A
+        // changed working directory can only veto a write, never redirect it.
+        if session.is_some()
+            && !request.action.is_read()
+            && vapor_field::project(&request.folder).as_deref() != Some(project.as_str())
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "Run this command in the project where the session started".into(),
+            ));
+        }
+        let db = state.vapor_store().map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Vapor could not open Field.".to_owned(),
+            )
+        })?;
+        let author = session.as_deref().map_or(Author::Person, Author::Session);
+        let result = answer(&state, &db, &project, author, &request.action);
+        let output = stats::Output::Daemon {
+            author,
+            skip_stats: request.skip_stats,
         };
-        board.project = Some(board_project(&project, source));
-        Ok(board)
+        stats::reply(&db, &project, output, &request.action, result, start)
+            .map_err(|message| (StatusCode::CONFLICT, message))
     })
     .await;
     match result {
-        Ok(Ok(board)) => ([(header::CACHE_CONTROL, "no-store")], Json(board)).into_response(),
+        Ok(Ok(reply)) => (
+            if reply.conflict {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::OK
+            },
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            reply.body,
+        )
+            .into_response(),
         Ok(Err((status, message))) => {
             (status, Json(json!({"error":message.trim_end_matches('.')}))).into_response()
         }
@@ -160,72 +184,71 @@ pub(crate) fn caller(
 
 fn answer(
     state: &DaemonState,
+    db: &vapor_store::VaporStore,
     project: &str,
     author: Author<'_>,
-    action: Action,
+    action: &Action,
 ) -> Result<Board, String> {
-    let db = state
-        .vapor_store()
-        .map_err(|_| "Vapor could not open Field.")?;
     let now = DaemonState::now_secs;
-    let entry = match action {
-        Action::Read(q) => {
-            let at = now();
-            let page = db.field_read(project, &q, at)?;
-            let mut board = Board {
-                project: None,
-                entries: page.entries,
-                more: page.more,
-                chapters: Vec::new(),
-                request_impact: page.request_impact,
-            };
-            if q.chapters && q.kind.is_none() && q.source.as_deref().is_none_or(chapter_id) {
-                let linked = q.topic.is_some() || q.file.is_some();
-                if q.topic.is_none() || !page.sources.is_empty() {
-                    let mut hits = chapters(state, project, &q, |id| {
-                        !linked || page.sources.contains(id)
-                    });
-                    hits.sort_unstable_by(|a, b| {
-                        b.chapter
-                            .at
-                            .cmp(&a.chapter.at)
-                            .then_with(|| a.source.cmp(&b.source))
-                    });
-                    let mut page = hits
-                        .into_iter()
-                        .skip((q.page as usize).saturating_mul(PAGE));
-                    board.chapters = page.by_ref().take(PAGE).collect();
-                    board.more |= page.next().is_some();
-                }
+    if let Action::Read(q) = action {
+        let page = db.field_read(project, q, now())?;
+        let mut board = Board {
+            entries: page.entries,
+            more: page.more,
+            request_impact: page.request_impact,
+            matches: page.matches,
+            ..Board::default()
+        };
+        if q.chapters && q.kind.is_none() && q.source.as_deref().is_none_or(chapter_id) {
+            let linked = q.topic.is_some() || q.file.is_some();
+            if q.topic.is_none() || !page.sources.is_empty() {
+                board.searched_chapters = true;
+                let mut hits =
+                    chapters(state, project, q, |id| !linked || page.sources.contains(id));
+                hits.sort_unstable_by(|a, b| {
+                    b.chapter
+                        .at
+                        .cmp(&a.chapter.at)
+                        .then_with(|| a.source.cmp(&b.source))
+                });
+                let mut page = hits
+                    .into_iter()
+                    .skip((q.page as usize).saturating_mul(PAGE));
+                board.chapters = page.by_ref().take(PAGE).collect();
+                board.more |= page.next().is_some();
             }
-            return Ok(board);
         }
-        Action::Write(draft) => {
-            vapor_field::check_draft(&draft)?;
-            if let Some(id) = draft.source.as_deref().filter(|s| chapter_id(s)) {
-                let q = Query {
-                    source: Some(id.into()),
-                    ..Query::default()
-                };
-                if chapters(state, project, &q, |_| true).is_empty() {
-                    return Err("That chapter changed or is unavailable. Search again with vapor field find.".into());
-                }
+        return Ok(board);
+    }
+    vapor_field::check_action(action)?;
+    if let Some(id) = action.source().filter(|s| chapter_id(s)) {
+        let q = Query {
+            source: Some(id.into()),
+            ..Query::default()
+        };
+        if chapters(state, project, &q, |_| true).is_empty() {
+            if let Action::Reserve(request) = action
+                && let Some(receipt) =
+                    db.field_reservation_receipt(project, author, request, now)?
+            {
+                return Ok(receipt);
             }
-            let reply = db.field_write_board(project, author, &draft, now)?;
-            if draft.kind == vapor_proto::field::Kind::Decision {
-                crate::home::touch(state);
-                state
-                    .mission_memory()
-                    .invalidate_checks(state, Some(project), &draft.topic);
-            }
-            return Ok(reply);
+            return Err(
+                "That chapter changed or is unavailable. Search again with vapor field find."
+                    .into(),
+            );
         }
-        Action::Done(id) => db.field_done(project, author, id, now)?,
-    };
-    Ok(Board {
-        entries: vec![entry],
-        ..Board::default()
-    })
+    }
+    let reply = db.field_action(project, author, action, now)?;
+    if let Action::Write(draft) = action
+        && draft.kind == vapor_proto::field::Kind::Decision
+    {
+        crate::home::touch(state);
+        state
+            .mission_memory()
+            .invalidate_checks(state, Some(project), &draft.topic);
+    }
+    Ok(reply)
 }
 
 /// Sessions can resume and chapter numbers can move. Cite the original turn

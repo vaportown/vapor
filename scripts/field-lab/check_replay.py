@@ -68,6 +68,13 @@ def verify(bins):
             return subprocess.run([bins / "vapor", *args], env=env, cwd=cwd, text=True,
                                   capture_output=True, timeout=90)
 
+        # Help must be usable before a daemon exists.
+        for help_result in (cli("field", "find", "--help"),
+                            subprocess.run([sample.binary, "find", "-h"], env=env, cwd=folder,
+                                           text=True, capture_output=True, timeout=10)):
+            assert not help_result.returncode and "--kind" in help_result.stdout
+            assert "--session" in help_result.stdout and "--history" in help_result.stdout
+
         def field(*args, cwd=folder, passed=True):
             result = cli("field", *args, cwd=cwd)
             if bool(result.returncode) == passed:
@@ -122,6 +129,24 @@ def verify(bins):
             assert state("passed")["attempts"] == first["attempts"]
             peer = home / "peer"
             git(folder, env, "worktree", "add", "-q", "--detach", str(peer))
+            # [field.project] A standalone writer on a linked worktree
+            # changes the same live inventory. Check both transports.
+            paths = ["--file", "one.rs", "--file", "two.rs"]
+            preview = cli("field", "status", *paths, "--json")
+            token = json.loads(preview.stdout)["status"]["cursor"]
+            claim = sample.run("--as", "ada", "work", "batch", "Test changes.", *paths, folder=peer)
+            conflict = cli("field", "work", "batch", "Competing edit.", *paths, "--json")
+            assert conflict.returncode and len(json.loads(conflict.stderr)["conflicts"]) == 2
+            changes = cli("field", "status", *paths, "--after", token, "--json")
+            delta = json.loads(changes.stdout)
+            assert delta["entries"] == list(reversed(claim["entries"]))
+            ids = [e["id"] for e in claim["entries"]]
+            sample.run("--as", "ada", "renew", *(f"{n}:1" for n in ids))
+            stale = cli("field", "done", str(ids[0]), "--json")
+            assert stale.returncode and json.loads(stale.stderr)["conflicts"][0]["kind"] == "stale"
+            finished = cli("field", "done", *(f"{n}:2" for n in ids), "--json", cwd=peer)
+            assert not finished.returncode, finished.stderr
+            assert not sample.run("status", *paths)["entries"]
             state("passed", peer)
             (peer / "upload.mjs").write_text("invalid")
             state("stale", peer)

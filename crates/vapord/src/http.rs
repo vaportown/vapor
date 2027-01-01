@@ -284,7 +284,8 @@ fn scoped_router(
                     .route(
                         vapor_proto::field::ROUTE,
                         post(crate::field::handle)
-                            .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+                            // [field.project] Allow JSON escaping on 32 paths.
+                            .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
                     )
                     .route(
                         vapor_proto::verification::ROUTE,
