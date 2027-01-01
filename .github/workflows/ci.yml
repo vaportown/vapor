@@ -218,21 +218,14 @@ jobs:
       - *rust
       - *restore
       # With these helpers inside, the tests hear a recorded prompt and check the guide helper.
-      - name: Build macOS helpers
+      - name: Prepare macOS helpers and the Blood compiler
         if: matrix.part == 'rest'
-        run: |
-          sh scripts/build-voice.sh "$RUNNER_TEMP/vapor-voice"
-          echo "VAPOR_VOICE=$RUNNER_TEMP/vapor-voice" >> "$GITHUB_ENV"
-          sh scripts/build-guide.sh "$RUNNER_TEMP/vapor-guide"
-          echo "VAPOR_GUIDE=$RUNNER_TEMP/vapor-guide" >> "$GITHUB_ENV"
+        run: bash scripts/prepare-mac.sh
       - name: Exercise the private macOS 14.0 address waits
         if: matrix.part == 'rest'
         run: |
           clang -std=c11 -target arm64-apple-macos14.0 -O2 -Wall -Wextra -Werror scripts/test-apple-wait.c -o "$RUNNER_TEMP/test-wait"
           "$RUNNER_TEMP/test-wait"
-      - name: Set up Blood for the Mac desktop
-        if: matrix.part == 'rest'
-        run: bash scripts/setup-blood.sh
       - name: Test Vapor.app with the Rust terminals
         if: matrix.part == 'rest'
         run: |
