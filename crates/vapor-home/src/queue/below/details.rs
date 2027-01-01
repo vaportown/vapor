@@ -588,14 +588,11 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
             if matches!(s.state, SessionState::WaitingForUsage { .. }) {
                 add(&mut lines, Tone::Caution, &tiles::doing(s, home, cx));
             }
-            // [sessions.live] A busy login can have many lines of activity.
-            // Keep the session's own result in view when F6 opens.
-            if let Some(text) = std::iter::once(s.summary.as_str())
-                .chain(data.chapters.first().map(|c| c.summary.as_str()))
-                .find(|text| !text.trim().is_empty() && *text != s.title)
-            {
+            // [sessions.live] Only a verified answer takes priority over
+            // activity. A digest or chapter can belong to a previous turn.
+            if data.answered && s.summary != s.title && !s.summary.trim().is_empty() {
                 lines.push(Line::blank());
-                add(&mut lines, Tone::Text, text);
+                add(&mut lines, Tone::Text, &s.summary);
                 if !data.live.is_empty() {
                     lines.push(Line::blank());
                 }
@@ -613,6 +610,14 @@ fn body(page: Page, data: &Details, home: &Home, cx: &Cx, through: u64) -> Vec<L
                     }
                 };
                 add(&mut lines, Tone::Changed, &words);
+            }
+            if !data.answered
+                && let Some(text) = std::iter::once(s.summary.as_str())
+                    .chain(data.chapters.first().map(|c| c.summary.as_str()))
+                    .find(|text| !text.trim().is_empty() && *text != s.title)
+            {
+                lines.push(Line::blank());
+                add(&mut lines, Tone::Text, text);
             }
             lines.push(Line::blank());
             if let Some(m) = &data.mission {

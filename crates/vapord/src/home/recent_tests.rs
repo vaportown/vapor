@@ -2233,6 +2233,50 @@ async fn done_keeps_only_a_receipt_and_shows_the_full_verified_reply_on_return()
     assert!(sessions::read(&bed.state, &[]).1.is_empty());
 }
 
+// [sessions.open] Words can race the session refresh in either direction.
+// The card must receive the saved answer after its old preview is retired,
+// even when the screen keeps the same tiles in view.
+#[tokio::test(start_paused = true)]
+async fn a_saved_answer_follows_its_finished_session_in_both_orders() {
+    use crate::home::finish;
+    use sha2::{Digest, Sha256};
+    for early in [true, false] {
+        let bed = Bed::new().await;
+        let mut eyes = Eyes::new(&bed.state, None);
+        eyes.sessions(&sessions::read(&bed.state, &[]).1);
+        bed.look(None, &["a"]);
+        assert_eq!(eyes.news().await.recent[0].moments[0].text, "One");
+        let answer = "The build failed.";
+        bed.append(
+            &format!(".claude/projects/-work-api/{TALK}.jsonl"),
+            &json!({"type":"assistant","message":{"role":"assistant","content":[
+                {"type":"text","text":answer}
+            ]}}),
+        );
+        let mut done = bed.state.get_task("a").unwrap();
+        done.state = TaskState::Idle;
+        finish::mark(&mut done, 150, Sha256::digest(answer.as_bytes()).into());
+        if early {
+            // The receipt is in the store while the feed waits to send Done.
+            bed.put(done);
+            assert!(eyes.news().await.recent.is_empty());
+            eyes.sessions(&sessions::read(&bed.state, &[]).1);
+        } else {
+            // The old live read completes after the screen switched to Done.
+            let release = eyes.hold_read().await;
+            bed.put(done);
+            eyes.sessions(&sessions::read(&bed.state, &[]).1);
+            release.send(()).unwrap();
+            assert!(eyes.news().await.recent.is_empty());
+        }
+        assert!(eyes.all().is_empty());
+        let saved = eyes.news().await.recent;
+        assert_eq!(saved[0].moments.len(), 1);
+        assert_eq!(saved[0].moments[0].text, answer);
+        assert!(eyes.news().await.recent.is_empty());
+    }
+}
+
 // [sessions.open] A finished card never borrows another answer from the same file.
 #[tokio::test(start_paused = true)]
 async fn a_finished_card_refuses_an_unrelated_answer_and_rechecks_a_new_receipt() {
@@ -2261,6 +2305,9 @@ async fn a_finished_card_refuses_an_unrelated_answer_and_rechecks_a_new_receipt(
     assert!(screen.words("a").is_empty());
     finish::mark(&mut done, 151, Sha256::digest(answer.as_bytes()).into());
     bed.put(done);
+    touch(&bed.state);
+    assert!(screen.next().await);
+    assert_eq!(screen.home.session("a").unwrap().updated, 151);
     assert!(screen.next().await);
     assert_eq!(screen.words("a"), [answer]);
     assert_eq!(

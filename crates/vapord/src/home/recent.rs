@@ -207,6 +207,8 @@ pub(super) struct Eyes {
     lines: Lines,
     /// The last words sent stay available while the worker owns the records.
     visible: HashMap<String, Option<Recent>>,
+    /// Completion times in the session list this screen has received.
+    finished: HashMap<String, Secs>,
     // The screen keeps words after a tile leaves view. Keep only their source here.
     published: HashMap<String, Place>,
     seq: u64,
@@ -250,6 +252,7 @@ impl Eyes {
             feed,
             lines: Lines::default(),
             visible: HashMap::new(),
+            finished: HashMap::new(),
             published: HashMap::new(),
             seq: 0,
             reading: None,
@@ -348,7 +351,14 @@ impl Eyes {
             let look = self.look.borrow();
             // What the screen dropped during this read comes again from the start.
             let kept = |id: &String| !look.tiles.contains(id) || self.visible.contains_key(id);
-            seen.retain(|id, seen| seen.stays(id, &look) && kept(id));
+            // [sessions.open] A read can finish on either side of the
+            // session change. Retry it if the screen has a different
+            // receipt, so the transition to Done cannot erase its answer.
+            seen.retain(|id, seen| {
+                seen.stays(id, &look)
+                    && kept(id)
+                    && seen.finished.map(|(at, _)| at) == self.finished.get(id).copied()
+            });
         }
         let mut news = Vec::new();
         for (id, recent, mut facts) in found {
@@ -397,6 +407,18 @@ impl Eyes {
     /// so that both travel together.
     pub(super) fn sessions(&mut self, sessions: &[Session]) -> Vec<Now> {
         self.keep_visible();
+        let finished: HashMap<_, _> = sessions
+            .iter()
+            .filter(|s| s.finished())
+            .map(|s| (s.id.clone(), s.updated))
+            .collect();
+        // A full refresh can include the last words even during a read.
+        for (id, recent) in &mut self.visible {
+            if self.finished.get(id) != finished.get(id) {
+                *recent = None;
+            }
+        }
+        self.finished = finished;
         self.lines.sessions(sessions);
         self.live()
     }

@@ -615,6 +615,35 @@ fn the_pane_reader_puts_the_latest_reply_before_activity() {
     }
 }
 
+// [sessions.live] Previous results are context while another turn runs.
+#[test]
+fn the_pane_reader_keeps_live_work_above_an_older_result() {
+    use vapor_proto::home::{Live, SessionState};
+    for width in [40, 60, 80, 120] {
+        for chapter in [true, false] {
+            let mut pane = Pane::new(width, 22, vec![]);
+            let mut data = details();
+            data.session.state = SessionState::Working;
+            data.session.summary.clear();
+            let previous = if chapter {
+                &mut data.chapters[0].summary
+            } else {
+                &mut data.session.summary
+            };
+            *previous = "Tests passed.".into();
+            data.live = vec![Live::Doing("Retrying failed checks".into())];
+            pane.below.details(Some(data), pane.ms);
+            pane.below.shown(pane.ms);
+            assert!(pane.types(F6).is_empty());
+            let shown = pane.text();
+            assert!(
+                shown.find("Retrying").unwrap() < shown.find("Tests passed.").unwrap(),
+                "{width} {shown}"
+            );
+        }
+    }
+}
+
 // [missions.stop] A newer finding takes priority over an earlier manager
 // report in the pane as well as in Home.
 #[test]
