@@ -678,6 +678,289 @@ fn the_private_codex_editor_never_gets_enter_or_an_unbracketed_line() {
     }
 }
 
+// [limit.switch] [limit.safe] Codex 0.180 can show the empty editor for
+// one frame before its welcome animation covers the prompt for 15 seconds.
+#[test]
+#[ignore = "waits for the Codex welcome editor to settle (scripts/long-tests.sh)"]
+fn codex_admission_waits_out_the_first_empty_welcome_frame() {
+    let welcome = vapor_vt::samples::CODEX_IDLE.replace("• Done.", "  >_ OpenAI Codex (v0.180.0)");
+    let covered = welcome.replace(
+        "› Ask Codex to do anything",
+        "›⠁Ask Codex to do anything   ⠈",
+    );
+    for cancel in [false, true] {
+        let (mut rep, tx, written, _) = idle_handoff_client();
+        rep.provider = ProviderKind::Codex;
+        rep.modes.bracketed_paste = true;
+        let show = |frame: &str| {
+            tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
+                .unwrap()
+        };
+        show(&welcome);
+        let mut frames = 0;
+        // The final repaint can arrive at the admission deadline. Make
+        // the ordinary budget shorter than the stable editor check.
+        let result = wait_for_replacement_admission(
+            &mut rep,
+            Duration::from_millis(100),
+            &SessionApproval::new(true),
+            FolderAnswerer::finished(Instant::now()),
+            |rep, view| {
+                if frames == 0 && view.at_empty_prompt {
+                    frames += 1;
+                    show(&covered);
+                } else if frames == 1 && !view.at_empty_prompt {
+                    assert!(shows_draft(to_vt_provider(rep.provider), &rep.screen));
+                    frames += 1;
+                    if cancel {
+                        return false;
+                    }
+                    show(&welcome);
+                }
+                true
+            },
+        );
+        assert_eq!(frames, 2, "the first empty frame was too early");
+        assert!(matches!(
+            (cancel, result),
+            (false, AdmissionResult::Admitted) | (true, AdmissionResult::Unwanted)
+        ));
+        assert!(written.text().is_empty());
+    }
+}
+
+// [limit.safe] A quoted recap can remain above a later turn. Even a
+// private editor must not receive Escape for that.
+#[test]
+fn a_recap_in_codex_history_gets_no_key_during_admission() {
+    let (mut rep, tx, written, _) = idle_handoff_client();
+    rep.provider = ProviderKind::Codex;
+    let past =
+        vapor_vt::samples::CODEX_RECAP_CARD.replace("› Ask Codex", "• Done.\r\n\r\n› Ask Codex");
+    tx.send(PtyEvent::Output(past.into_bytes())).unwrap();
+    let result = wait_for_replacement_admission(
+        &mut rep,
+        Duration::from_secs(1),
+        &SessionApproval::new(true),
+        FolderAnswerer::finished(Instant::now()),
+        |_, view| !view.recap_card,
+    );
+    assert!(matches!(result, AdmissionResult::Unwanted));
+    assert!(written.text().is_empty());
+}
+
+// [limit.safe] A later card may cover a native continuation too. Never
+// dismiss it for a queued message, a reset, or a turn already submitted.
+#[test]
+fn the_recap_needs_an_untouched_handoff_waiting_for_its_first_enter() {
+    use keeper::{Keeper, Kind};
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let line = "Continue the previous request";
+    let card = vapor_vt::samples::CODEX_RECAP_CARD.replace("Ask Codex to do anything", line);
+    pty.draw(card.as_bytes());
+    let now = Instant::now();
+    for kind in [Kind::Handoff, Kind::Own, Kind::Queued] {
+        let mut keep = Keeper::new(kind, line, 7, now);
+        assert!(!keep.recap_over_draft(&pty, 7));
+        keep.wrote(Some(pty.last_change), false, now);
+        assert_eq!(keep.recap_over_draft(&pty, 7), kind == Kind::Handoff);
+        assert!(!keep.recap_over_draft(&pty, 8));
+        pty.skip_handoff = true;
+        assert!(!keep.recap_over_draft(&pty, 7));
+        pty.skip_handoff = false;
+        keep.wrote(None, true, now);
+        assert!(!keep.recap_over_draft(&pty, 7));
+    }
+}
+
+// [limit.safe] After an update, the inherited client keeps control of its
+// own card. A later login switch launches a fresh client in that wrapper.
+#[test]
+fn the_recap_of_a_new_login_after_a_wrapper_update_can_be_dismissed() {
+    let (mut pty, _tx, _, _) = idle_handoff_client();
+    pty.provider = ProviderKind::Codex;
+    let router = InputRouter::new(Arc::clone(&pty.writer));
+    let line = "Continue the previous request";
+    pty.draw(
+        vapor_vt::samples::CODEX_RECAP_CARD
+            .replace("Ask Codex to do anything", line)
+            .as_bytes(),
+    );
+    let adopted = true;
+    assert!(!pty.owns_recap(true, adopted, router.typing()));
+    assert!(!pty.owns_recap(false, adopted, router.typing()));
+    let now = Instant::now();
+    let mut keep = keeper::Keeper::handoff(line, None, 0, now);
+    keep.wrote(Some(pty.last_change), false, now);
+    pty.keeper = Some(Box::new(keep));
+    assert!(pty.owns_recap(false, adopted, router.typing()));
+    router.forward(b"\r");
+    assert!(!pty.owns_recap(false, adopted, router.typing()));
+}
+
+// [limit.safe] A visible draft can have an unreadable footer. A lost
+// resize can also leave the reader waiting for a frame that never comes.
+#[test]
+fn a_stalled_codex_handoff_gets_one_redraw_and_yields_to_manual_enter() {
+    use keeper::{Keeper, Kind, Update};
+    use vapor_vt::samples::CODEX_IDLE;
+    let line = "Continue the previous request";
+    let draft = CODEX_IDLE.replace("Ask Codex to do anything", line);
+    let stale = draft.replace("← for agents · ? for shortcuts", "unrecognized status");
+    for case in ["footer", "status", "resize", "manual", "empty", "changed"] {
+        let (mut pty, _tx, written, _) = idle_handoff_client();
+        pty.provider = ProviderKind::Codex;
+        let config = RunnerConfig::new(pty.provider, "/work");
+        let router = InputRouter::new(Arc::clone(&pty.writer));
+        let mut reader = FailureReader::new(&pty, "/work");
+        if case == "status" {
+            pty.screen.resize(24, 60);
+        }
+        pty.draw(draft.as_bytes());
+        let mut keep = Keeper::handoff(line, None, 0, Instant::now());
+        keep.wrote(Some(pty.last_change), false, Instant::now());
+        pty.keeper = Some(Box::new(keep));
+        if case == "resize" {
+            pty.screen.resize(24, 80);
+        } else if case == "status" {
+            // With only one status row, the indented fragment looks
+            // like another row of the draft.
+            let rule = "─".repeat(60);
+            pty.draw(
+                format!("\x1b[2J\x1b[21;1H{rule}\r\n› {line}\r\n{rule}\r\n  partial status")
+                    .as_bytes(),
+            );
+            assert!(shows_draft(vapor_vt::ProviderKind::Codex, &pty.screen));
+            assert!(!pty.shows_complete_prompt(line));
+        } else {
+            pty.draw(stale.as_bytes());
+        }
+        let start = Instant::now();
+        let mut tick = |pty: &mut LivePty, seconds| {
+            pty.keep_prompt(
+                &mut io::sink(),
+                router.typing(),
+                &config,
+                &mut reader,
+                &ScreenView::read(pty),
+                start + Duration::from_secs(seconds),
+            )
+            .unwrap()
+        };
+        assert!(tick(&mut pty, 0) == Update::Waiting, "{case}");
+        assert!(tick(&mut pty, 3) == Update::Redraw, "{case}");
+        let size = TermSize {
+            rows: 24,
+            cols: pty.screen.cols() as u16,
+        };
+        pty.force_redraw(size);
+        // A cursor query can arrive while the old grid has moved up
+        // one row. It is not a repaint of the draft.
+        pty.draw(b"\x1b[6n");
+        pty.redraw_restore = Some(Instant::now());
+        assert!(pty.regains(size));
+        if case == "footer" {
+            // A fresh footer under old rows looks like the complete text.
+            // It must not receive a key until the editor is repainted too.
+            pty.draw("\x1b[6;1H\x1b[2K  ← for agents · ? for shortcuts".as_bytes());
+            assert!(pty.shows_complete_prompt(line));
+        }
+        assert!(!pty.screen.redrawn());
+        assert!(tick(&mut pty, 6) == Update::Waiting, "{case}");
+        assert!(written.text().is_empty());
+        if case == "manual" {
+            router.forward(b"\r");
+        }
+        match case {
+            "empty" => pty.draw(CODEX_IDLE.as_bytes()),
+            "changed" => pty.draw(
+                CODEX_IDLE
+                    .replace("Ask Codex to do anything", "other")
+                    .as_bytes(),
+            ),
+            _ => pty.draw(draft.as_bytes()),
+        }
+        let next = tick(&mut pty, 7);
+        let send = matches!(case, "footer" | "status" | "resize");
+        assert_eq!(next == Update::Enter(Kind::Handoff), send, "{case}");
+        if send {
+            // After a resize Codex can spend two seconds waiting for
+            // a cursor position report before it reads that Enter.
+            assert!(tick(&mut pty, 8) == Update::Waiting);
+            assert!(tick(&mut pty, 9) == Update::Waiting);
+        } else {
+            tick(&mut pty, 45);
+        }
+        let expected = if send || case == "manual" { "\r" } else { "" };
+        assert_eq!(written.text(), expected, "{case}");
+        assert_eq!(pty.enters_written.get(), u64::from(send));
+    }
+}
+
+// [limit.switch] [limit.safe] A recap can arrive between the paste and
+// its first echo. Escape closes it. Only a fresh draft can finish the check.
+#[test]
+#[ignore = "waits for a recap redraw around each paste (scripts/long-tests.sh)"]
+fn a_recap_over_the_private_codex_handoff_gets_only_escape() {
+    use vapor_vt::samples::{CODEX_IDLE, CODEX_RECAP_CARD};
+    let line = "Continue from the handoff file";
+    let placeholder = "Ask Codex to do anything";
+    let editor = CODEX_IDLE.replace(placeholder, line);
+    let paste = format!("\x1b[200~{line}\x1b[201~");
+    for case in [
+        "before", "shown", "edited", "typing", "lost", "clipped", "stays",
+    ] {
+        let (mut pty, tx, written, mut pace) = idle_handoff_client();
+        pace.enter_delay = Duration::from_millis(5);
+        pty.provider = ProviderKind::Codex;
+        pty.modes.bracketed_paste = true;
+        let first = if case == "before" {
+            CODEX_RECAP_CARD
+        } else {
+            CODEX_IDLE
+        };
+        pty.draw(first.as_bytes());
+        let sent = Cell::new(false);
+        let closed = Cell::new(false);
+        let show = |frame: &str| {
+            tx.send(PtyEvent::Output(frame.as_bytes().to_vec()))
+                .unwrap()
+        };
+        let ready = pty
+            .prepare_handoff(line, &pace, || {
+                let keys = written.text();
+                if keys.ends_with(&paste) && !sent.replace(true) {
+                    match case {
+                        "before" => show(&editor),
+                        "edited" => show(&CODEX_RECAP_CARD.replace(placeholder, "Different text")),
+                        _ => show(&CODEX_RECAP_CARD.replace(placeholder, line)),
+                    }
+                } else if keys.ends_with('\x1b') && !closed.replace(true) {
+                    match case {
+                        "before" | "lost" => show(CODEX_IDLE),
+                        "clipped" => {
+                            show(&CODEX_IDLE.replace(placeholder, "Continue"));
+                            show(&editor);
+                        }
+                        "stays" => {}
+                        _ => show(&editor),
+                    }
+                }
+                case == "typing" && sent.get()
+            })
+            .unwrap();
+        assert_eq!(ready, matches!(case, "before" | "shown"), "{case}");
+        let keys = match case {
+            "before" => format!("\x1b{paste}"),
+            "edited" | "typing" => paste.clone(),
+            _ => format!("{paste}\x1b"),
+        };
+        assert_eq!(written.text(), keys, "{case}");
+        assert_eq!(pty.enters_written.get(), 0, "{case}");
+    }
+}
+
 // [limit.other-client] [limit.safe] A prefix can fill the row before the
 // handoff even names the file. Check both the paste and the last look.
 #[test]

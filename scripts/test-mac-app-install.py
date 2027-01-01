@@ -47,6 +47,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (fresh / "Contents/Frameworks/Sparkle.framework/Sparkle").is_file()
     if "--bundled" in sys.argv:
         # [settings.first-run] Finder has no shell profile. The app must bring every program.
+        assert (resources / "Blood-LICENSE.txt").read_bytes() == (repo / "blood/Blood-LICENSE.txt").read_bytes()
         marks = repo / "crates/vapor-home/src/marks/LobeHub-LICENSE.txt"
         assert (resources / marks.name).read_bytes() == marks.read_bytes()
         helpers = fresh / "Contents/Helpers"

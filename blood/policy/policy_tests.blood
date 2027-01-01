@@ -1,0 +1,57 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+namespace vaporpolicy
+
+test "[screen.guard] pending rows and backward time cannot arm a click" {
+    assert !held(.Pending, std.u64.MAX)
+    let first = show(.Pending, 2000)
+    let second = show(first, 2399)
+    assert !held(second, 10)
+    assert !held(second, 2399)
+    assert held(second, 2400)
+    assert !held(show(.Pending, std.u64.MAX - 399), std.u64.MAX)
+}
+
+/// Changing >= to > in held should give a shrunken, replayable counterexample.
+test "[screen.guard] presented boundary" (seed: u64, mut t: std.Tape) {
+    let start = t.pick(1000000)
+    let repaint = t.pick(300)
+    let elapsed = 398u64 + t.pick(5)
+    let since = show(show(.Pending, start), start + repaint)
+    assert held(since, start + elapsed) == (elapsed >= 400)
+}
+
+test "[shepherd.disk] watch comparisons across 64 bit samples" {
+    verify.property(seed: 1729, trials: 1024) { mut t =>
+        let floor = t.draw<u64>()
+        let sample = t.draw<u64>()
+        let stays = observe(false, floor, floor, .None, .Some(sample))
+        let with_gap = observe(true, floor, floor, .None, .Some(sample))
+        let pair = observe(true, floor, floor, .Some(sample), .Some(sample))
+        (stays is Change.Open) == (sample < floor) &&
+        (with_gap is Change.Keep) &&
+        (pair is Change.Recover) == (sample >= floor)
+    }
+}
+
+test "[shepherd.disk] both sides of the watch threshold must be exercised" {
+    let tracker = verify.ReachTracker.new()
+    tracker.expect(.Sometimes, "low")
+    tracker.expect(.Sometimes, "cleared")
+    tracker.expect(.Sometimes, "gap interrupted")
+    let prior: Option<u64> = .None
+    let low = false
+    let readings: Vec<Option<u64>> = [.Some(9), .Some(12), .None, .Some(12), .Some(12)]
+    for sample in readings {
+        let result = observe(low, 10, 12, prior, sample)
+        let _ = tracker.sometimes("low", result is Change.Open)
+        let _ = tracker.sometimes("cleared", result is Change.Recover)
+        let _ = tracker.sometimes("gap interrupted", low && prior is Option.None && sample is Option.Some(_) && result is Change.Keep)
+        if result is Change.Open { low = true }
+        if result is Change.Recover { low = false }
+        prior = sample
+    }
+    tracker.assert_all()
+    assert !low
+}

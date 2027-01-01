@@ -1,0 +1,59 @@
+// Copyright 2027 XTE Industries LLC
+// SPDX-License-Identifier: MIT
+
+/// A synthetic *disposable* cache, not a production write or a model of SQLite.
+/// Both designs use durable file replacement. The second can tear across two files.
+namespace vaporpolicy
+
+priv layer Together: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.write("/v/state", std.bytes.of_str("7|old"))?
+    }
+    fn run() fails { std.sys.IoError } {
+        std.sys.Fs.write_durable("/v/state", std.bytes.of_str("8|new"), .Stable)?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if !std.sys.Fs.exists("/v/state")? { return false }
+        let saved = std.sys.Fs.read("/v/state")?
+        saved == std.bytes.of_str("7|old") || saved == std.bytes.of_str("8|new")
+    }
+}
+
+priv layer Apart: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/v")?
+        std.sys.Fs.write("/v/cursor", std.bytes.of_str("7"))?
+        std.sys.Fs.write("/v/rows", std.bytes.of_str("old"))?
+    }
+    fn run() fails { std.sys.IoError } {
+        std.sys.Fs.write_durable("/v/cursor", std.bytes.of_str("8"), .Stable)?
+        std.sys.Fs.write_durable("/v/rows", std.bytes.of_str("new"), .Stable)?
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let cursor = std.sys.Fs.read("/v/cursor")?
+        let rows = std.sys.Fs.read("/v/rows")?
+        (cursor == std.bytes.of_str("7") && rows == std.bytes.of_str("old")) ||
+        (cursor == std.bytes.of_str("8") && rows == std.bytes.of_str("new"))
+    }
+}
+
+@tag("crash")
+test "a feed checkpoint must tie its cursor and rows together" {
+    let joined: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, Together } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert joined.baseline()
+    assert joined.passed()
+    assert joined.edges() == 5
+    assert joined.checks() == 176
+    let split: std.sim.CutSweep = provide { std.sim.SimDisk, std.sys.SimFs, Apart } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert split.baseline()
+    assert !split.passed()
+    assert split.edges() == 2 * joined.edges()
+    assert split.checks() == 336
+    let (edge, _before) = split.first_bad()
+    assert edge > 0 && edge <= split.edges()
+}

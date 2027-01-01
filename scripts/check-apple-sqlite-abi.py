@@ -15,7 +15,17 @@ TRIPLE = "arm64-apple-macos14.0"
 def imports(path):
     # Weak references are guarded by their caller. Strong ones must resolve at load time.
     output = subprocess.check_output(["nm", "-arch", "arm64", "-um", path], text=True)
-    return set(re.findall(r"^\s*\(undefined\) external _(sqlite3_\w+)\b", output, re.M))
+    return strong_imports(path, output)
+
+
+def strong_imports(path, output):
+    symbols = set(re.findall(r"^\s*\(undefined\) external _(\w+)\b", output, re.M))
+    # An exported contract check can pull the Blood runtime's mutex trap
+    # handler into the binary. Darwin's address waits require macOS 14.4.
+    newer = sorted(s for s in symbols if s.startswith(("os_sync_wait_on_address", "os_sync_wake_by_address")))
+    if newer:
+        raise SystemExit(f"{path} requires macOS 14.4 for {newer}. Check the macOS 14.0 build.")
+    return {s for s in symbols if s.startswith("sqlite3_")}
 
 
 # SQLITE_SOURCE_ID from the 3.54.1 amalgamation in the locked libsqlite3-sys crate.
