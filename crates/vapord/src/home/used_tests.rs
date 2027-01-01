@@ -4,6 +4,7 @@
 //! One made-up mission, in files of the shape that Claude Code 2.1.357, Codex 0.180.0, and
 //! Antigravity 1.6.3 write.
 
+use super::Meter::{CatchingUp, Current};
 use super::*;
 use crate::missions::bench::task;
 use crate::tasks::note_conversation;
@@ -182,6 +183,16 @@ impl Bed {
         for row in rows {
             writeln!(file, "{row}").unwrap();
         }
+    }
+
+    /// A sparse, malformed record that spans a whole meter batch.
+    fn large_record(&self, path: &str) {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.path(path))
+            .unwrap();
+        file.set_len(file.metadata().unwrap().len() + MOST).unwrap();
+        writeln!(file).unwrap();
     }
 
     fn look(&mut self) -> bool {
@@ -365,13 +376,7 @@ async fn the_first_chart_includes_both_sides_of_a_large_transcript() {
     bed.session("chat", ProviderKind::Claude, "one", &id(1));
     let path = chat("one");
     bed.write(&path, &[claude("first", NOON, WORK)]);
-    // A sparse, malformed record separates the two answers.
-    let mut file = std::fs::OpenOptions::new()
-        .append(true)
-        .open(bed.path(&path))
-        .unwrap();
-    file.set_len(file.metadata().unwrap().len() + MOST).unwrap();
-    writeln!(file).unwrap();
+    bed.large_record(&path);
     bed.write(&path, &[claude("last", bed.now, HELP)]);
     bed.write(&helper("one", "x"), &[claude("helper", NOON + HOUR, HELP)]);
 
@@ -414,14 +419,14 @@ async fn the_first_chart_includes_both_sides_of_a_large_transcript() {
     // At the end of a time slice, save the position without pricing a prefix.
     let mut interrupted = Books::default();
     let mut no_quote = |_: &str, _: &str, _: Tokens| panic!("unfinished chart");
-    assert!(interrupted.charts(&state, &db, &at, true, || false, &mut no_quote));
+    assert!(interrupted.charts(&state, &db, &at, CatchingUp, || false, &mut no_quote));
     assert!(state.used().charts(&[], &[shown("chat")]).is_empty());
     assert_eq!(interrupted.readers.len(), 1);
-    assert!(!interrupted.charts(&state, &db, &at, true, || false, &mut price));
+    assert!(!interrupted.charts(&state, &db, &at, CatchingUp, || false, &mut price));
     check();
     // A new scan keeps the last finished chart until it can replace it.
     interrupted.readers.clear();
-    assert!(interrupted.charts(&state, &db, &at, true, || false, &mut no_quote));
+    assert!(interrupted.charts(&state, &db, &at, CatchingUp, || false, &mut no_quote));
     check();
     // Stop at the next batch if the reader closed during a scan.
     let close = || {
@@ -429,7 +434,7 @@ async fn the_first_chart_includes_both_sides_of_a_large_transcript() {
         true
     };
     let mut cancelled = Books::default();
-    assert!(!cancelled.charts(&state, &db, &at, true, close, &mut no_quote));
+    assert!(!cancelled.charts(&state, &db, &at, CatchingUp, close, &mut no_quote));
     assert!(cancelled.readers.is_empty());
     assert!(state.used().charts(&[], &[shown("chat")]).is_empty());
 
@@ -446,7 +451,7 @@ async fn the_first_chart_includes_both_sides_of_a_large_transcript() {
     assert!(complete.contains_key(&bed.mission.id));
     assert!(
         !bed.books
-            .charts(&state, &db, &at, true, || true, &mut no_quote)
+            .charts(&state, &db, &at, CatchingUp, || true, &mut no_quote)
     );
     assert_eq!(missions(), complete);
 
@@ -528,7 +533,7 @@ fn the_session_chart_follows_the_selected_reader_only() {
         };
         looks.update(None, view, None);
         assert!(
-            !books.charts(&state, &db, &at, false, || true, &mut |_, _, _| panic!(
+            !books.charts(&state, &db, &at, Current, || true, &mut |_, _, _| panic!(
                 "price already known"
             ))
         );
@@ -579,10 +584,14 @@ fn the_session_chart_follows_the_selected_reader_only() {
         now: now + 9 * DAY,
         ..at
     };
-    assert!(
-        !bed.books
-            .charts(&state, &db, &later, false, || true, &mut |_, _, _| Err(()))
-    );
+    assert!(!bed.books.charts(
+        &state,
+        &db,
+        &later,
+        Current,
+        || true,
+        &mut |_, _, _| Err(())
+    ));
     let older = state.used().charts(&[], &[shown("chat")]);
     assert_eq!(older[0].start, NOON);
     assert_eq!(older[0].microfuel.iter().sum::<u64>(), 60_000_000);
@@ -636,7 +645,7 @@ fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
             asked = true;
             Ok(quote(p, m, tokens))
         };
-        assert!(!books.charts(&state, &db, &at, false, || true, &mut price));
+        assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
         let charts = state.used().charts(&[], &[shown("w1")]);
         assert_eq!(charts.len(), 1);
         assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 32_000_000);
@@ -645,7 +654,7 @@ fn an_old_idle_session_finds_its_helpers_outside_the_token_window() {
         assert_eq!(books.sessions.len(), 1);
         assert!(helper().is_none());
         looks.update(None, View::default(), None);
-        assert!(!books.charts(&state, &db, &at, false, || true, &mut price));
+        assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
         assert_eq!(asked, reprice);
         assert!(books.readers.is_empty());
     }
@@ -660,6 +669,7 @@ fn an_idle_reader_finds_later_helpers_during_catch_up() {
     let db = bed.db();
     let mut task = bed.personal_codex(&db);
     task.state = vapor_proto::TaskState::Idle;
+    db.upsert_task(&task).unwrap();
     let state = DaemonState::new(Default::default(), None, None);
     state.hold_tasks().upsert(task);
     let _pane = state.used().pane_reader("w1");
@@ -680,10 +690,95 @@ fn an_idle_reader_finds_later_helpers_during_catch_up() {
     };
     let mut books = Books::default();
     let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
-    assert!(!books.charts(&state, &db, &at, true, || true, &mut price));
+    assert!(!books.charts(&state, &db, &at, CatchingUp, || true, &mut price));
     let charts = state.used().charts(&[], &[shown("w1")]);
     assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 48_000_000);
     assert!(books.sessions.is_empty());
+
+    // A first open on the last catch-up pass needs discovery too.
+    // The meter doesn't list new sessions until the following pass.
+    let mut finishing = Books {
+        catching_up: true,
+        ..Books::default()
+    };
+    assert!(!finishing.refresh(&state, &db, &at, &mut price).unwrap());
+    assert_eq!(state.used().charts(&[], &[shown("w1")]), charts);
+}
+
+// [sessions.live] A helper can write today's answer to a rollout it
+// opened before the chart's week began.
+#[test]
+fn the_first_chart_finds_an_older_helpers_new_answer() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let mut task = bed.personal_codex(&db);
+    task.state = vapor_proto::TaskState::Working;
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let _pane = state.used().pane_reader("w1");
+    let now = NOON + 9 * DAY;
+    for n in [2, 4] {
+        bed.write(
+            &rollout(n),
+            &[codex(
+                &id(n),
+                &format!("new-{n}"),
+                now,
+                "gpt-6.3-astra",
+                OTHER,
+            )],
+        );
+    }
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now,
+        read_at: &|| now,
+        offset: &|_| 0,
+    };
+    let mut books = Books::default();
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(!books.charts(&state, &db, &at, CatchingUp, || true, &mut price));
+    let first = state.used().charts(&[], &[shown("w1")]);
+    assert!(!books.count_sessions(&db, &at, &[task]).unwrap());
+    assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
+    assert_eq!(first[0].microfuel.iter().sum::<u64>(), 32_000_000);
+    assert_eq!(first, state.used().charts(&[], &[shown("w1")]));
+}
+
+// [sessions.live] The meter can finish its backlog before it looks for
+// new helpers again. The chart must finish the helper it already found.
+#[test]
+fn a_chart_keeps_its_helper_across_the_last_meter_batch() {
+    use crate::home::sessions::tests::shown;
+    let bed = Bed::whole();
+    let db = bed.db();
+    let task = bed.personal_codex(&db);
+    let state = DaemonState::new(Default::default(), None, None);
+    state.hold_tasks().upsert(task.clone());
+    let _pane = state.used().pane_reader("w1");
+    let at = At {
+        home: bed.dir.path(),
+        logins: &bed.logins(),
+        now: bed.now,
+        read_at: &|| bed.now,
+        offset: &|_| 0,
+    };
+    let mut books = Books::default();
+    assert!(!books.count_sessions(&db, &at, &[task]).unwrap());
+    let file = rollout(5);
+    let answer = |name| codex(&id(5), name, bed.now, "gpt-6.3-astra", OTHER);
+    bed.write(&file, &[codex_head(&id(5), Some(&id(2))), answer("first")]);
+    bed.large_record(&file);
+    bed.write(&file, &[answer("last")]);
+    let mut price = |p: &str, m: &str, tokens| Ok(quote(p, m, tokens));
+    assert!(books.charts(&state, &db, &at, CatchingUp, || false, &mut price));
+    assert!(state.used().charts(&[], &[shown("w1")]).is_empty());
+    assert!(!books.charts(&state, &db, &at, Current, || true, &mut price));
+    let charts = state.used().charts(&[], &[shown("w1")]);
+    assert_eq!(charts[0].microfuel.iter().sum::<u64>(), 64_000_000);
+    assert!(!charts[0].partial);
 }
 
 // [missions.fuel] A chart can encounter a new model before its price is
@@ -721,7 +816,7 @@ fn a_missing_chart_price_never_delays_a_mission_price() {
     for _ in 0..2 {
         assert!(
             !bed.books
-                .charts(&state, &db, &at, false, || true, &mut |_, _, _| {
+                .charts(&state, &db, &at, Current, || true, &mut |_, _, _| {
                     asked += 1;
                     Ok(None)
                 })
@@ -732,7 +827,7 @@ fn a_missing_chart_price_never_delays_a_mission_price() {
     let mut no_quote = |_: &str, _: &str, _: Tokens| unreachable!();
     assert!(
         !bed.books
-            .charts(&state, &db, &at, false, || true, &mut no_quote)
+            .charts(&state, &db, &at, Current, || true, &mut no_quote)
     );
     assert!(bed.books.chart_prices.is_empty());
     assert_eq!(bed.fuel(), exactly(ALL));

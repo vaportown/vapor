@@ -348,12 +348,13 @@ impl Books {
         state: &DaemonState,
         db: &VaporStore,
         at: &At<'_>,
-        backlog: bool,
+        meter: Meter,
         mut time_left: impl FnMut() -> bool,
         ask: &mut Ask<'_>,
     ) -> bool {
         let readers = open_readers(state);
         let mut charts = Charts::default();
+        let backlog = meter == Meter::CatchingUp;
         if !backlog {
             for (id, shown) in &self.shown {
                 if let Some(week) = &shown.week
@@ -405,29 +406,39 @@ impl Books {
             let since = if idle { last } else { through }
                 .saturating_sub(WEEK)
                 .max(task.created_at_secs);
-            let cutoff = at.now.saturating_sub(vapor_store::token_rates::HISTORY);
-            if backlog || (mission.is_none() && since < cutoff) {
+            // Look for files over the same period as the meter. A helper
+            // can answer today in a rollout it opened before this week.
+            let cutoff = if mission.is_some() {
+                0
+            } else {
+                at.now.saturating_sub(vapor_store::token_rates::HISTORY)
+            };
+            if meter != Meter::Current || since < cutoff {
                 let past = reader.past.get_or_insert_with(Past::default);
                 if since < cutoff {
                     past.watch(&task, at, since, last.min(cutoff));
                 }
                 // A helper can start after the last prompt. Search recent
                 // days too, skipping the gap for a long-idle session.
-                if backlog && through >= cutoff {
-                    past.watch(&task, at, since.max(cutoff), through);
+                if meter != Meter::Current && through >= cutoff {
+                    past.watch(&task, at, cutoff, through);
                 }
-            } else {
-                reader.past = None;
+            } else if let Some(past) = &mut reader.past {
+                // Release the directory index. Keep the files with this
+                // reader so an interrupted helper can finish its scan.
+                past.sources = Sources::default();
             }
             // [sessions.live] Fill one chart before pricing or publishing it.
             // Recheck demand between batches and give accounting the same
             // chance to run as it gets during a meter backlog.
             let again = || time_left() && open_readers(state).contains(&id);
-            if reader.read(files, &task, since..=through, &mut budget, again) {
-                if open_readers(state).contains(&id) {
-                    self.readers.insert(id.clone(), reader);
-                    pending.push(id);
-                }
+            let more = reader.read(files, &task, since..=through, &mut budget, again);
+            if !open_readers(state).contains(&id) {
+                continue;
+            }
+            if more {
+                self.readers.insert(id.clone(), reader);
+                pending.push(id);
                 continue;
             }
             let end = if idle {

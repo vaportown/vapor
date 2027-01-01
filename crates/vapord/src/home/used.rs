@@ -312,6 +312,14 @@ enum Scan {
     Partial,
 }
 
+/// The last batch finishes the count without looking for new files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meter {
+    CatchingUp,
+    LastBatch,
+    Current,
+}
+
 impl Books {
     fn look_at(
         &mut self,
@@ -341,10 +349,16 @@ impl Books {
         at: &At<'_>,
         ask: &mut Ask<'_>,
     ) -> Result<bool, String> {
+        let catching_up = self.catching_up;
         let more = self.count(state, db, at, ask);
+        let meter = match more {
+            Ok(true) => Meter::CatchingUp,
+            _ if catching_up => Meter::LastBatch,
+            _ => Meter::Current,
+        };
         let started = tokio::time::Instant::now();
         let time_left = || started.elapsed() < SOON;
-        if self.whole && self.charts(state, db, at, matches!(more, Ok(true)), time_left, ask) {
+        if self.whole && self.charts(state, db, at, meter, time_left, ask) {
             // The reader already yielded to accounting. Resume on the
             // next turn without adding the meter's one-second delay.
             state.used().wake.notify_one();
